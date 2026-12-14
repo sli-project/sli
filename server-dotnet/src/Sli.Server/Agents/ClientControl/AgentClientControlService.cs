@@ -5,6 +5,7 @@ using Sli.Agent.Core;
 using Sli.Server.Access;
 using Sli.Server.Agents.Control;
 using Sli.Server.Agents.Ingress;
+using Sli.Server.Agents.FileAudit;
 using Sli.Server.Agents.Registry;
 using Sli.Server.Agents.Updates;
 namespace Sli.Server.Agents.ClientControl;
@@ -22,7 +23,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     { await using var command=new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_agent_update_waves'))",db,tx);await command.ExecuteNonQueryAsync(ct); }
     public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
-        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false)
+        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -47,8 +48,16 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         ntlm &= optionalLogs && liveDc;
         dpapi &= liveDc && agent["machine_role"]?.ToString() == "domain_controller";
         authSmb &= optionalLogs && liveDc && agent["machine_role"]?.ToString() == "domain_controller";
+        firewall = firewall && optionalLogs && liveDc && agent["machine_role"]?.ToString() == "domain_controller"
+            && await AgentDcFirewallSupport.AvailableAsync(db, tx, ct);
+        hostIntegrity &= liveDc && agent["machine_role"]?.ToString() == "domain_controller"
+            || workstationAuditClientV1 && workstationAdmitted && agent["machine_role"]?.ToString() == "workstation"
+                 && await WorkstationJournalAdmission.IntegrityAsync(db, tx, ct);
+        sessions &= workstationAuditClientV1 && workstationAdmitted && agent["machine_role"]?.ToString() == "workstation"
+            && agent["rights_probe"]?["windows_product_type"]?.ToString() == "WinNT"
+            && await WorkstationJournalAdmission.SessionsAsync(db,tx,ct);
         var result=AgentClientPolicy.CheckIn(agent,fileHook,dcAuditClientV1,workstationAuditClientV1,workstationAdmitted,optionalLogs,
-            dcLdapAuditClientV1,dcCertificatesClientV1,ntlm,authSmb,authSmbManagement && authSmb,dpapi);
+            dcLdapAuditClientV1,dcCertificatesClientV1,ntlm,authSmb,authSmbManagement && authSmb,dpapi,hostIntegrity,sessions,firewall);
         result[AgentPolicy.ModuleReportingSupported] = true;
         if (agent["rights_probe"]?["windows_product_type"] is null) result["windows_product_type_required"] = true;
         if (agent["rights_probe"]?["windows_product_type"]?.ToString() is null or "WinNT") result["windows_product_requested"] = true;
@@ -78,6 +87,11 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         var probe = agent["rights_probe"]!.AsObject();
         var added = new JsonObject();
         var removed = new List<string>();
+        bool spnCapable = fileSpn && result["file_audit_activity"]?.GetValue<bool>() == true
+            && FileServerSpnControl.Server(agent);
+        TrackAuditSupport(FileServerSpn.Capability, spnCapable);
+        if (spnCapable)
+            await FileServerSpnControl.OfferAsync(db, tx, agent, result, ct);
         TrackAuditSupport("dc_audit_client_v1", dcAuditClientV1);
         TrackAuditSupport("dc_optional_logs", optionalLogs);
         TrackAuditSupport("dc_ldap_audit_client_v1", dcLdapAuditClientV1);
@@ -86,7 +100,16 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         TrackAuditSupport(DcAuditPlan.AuthSmbCapability, authSmb);
         TrackAuditSupport(DcAuthSmbSettings.Capability, authSmbManagement && authSmb);
         TrackAuditSupport(DcDpapiAudit.CapabilityKey, dpapi);
+        TrackAuditSupport(HostIntegrityAudit.CapabilityKey, hostIntegrity);
+        TrackAuditSupport(DcFirewallAudit.Capability, firewall);
+        TrackAuditSupport(WorkstationSessions.Capability, sessions);
         TrackAuditSupport(AgentWorkstationAuditConsent.CapabilityKey, workstationAuditClientV1);
+        bool defenderCapable = defender && workstationAuditClientV1 && workstationAdmitted
+            && agent["machine_role"]?.ToString() == "workstation"
+            && agent["rights_probe"]?["windows_product_type"]?.ToString() == "WinNT";
+        TrackAuditSupport(WorkstationDefender.Capability, defenderCapable);
+        if (defenderCapable)
+            await WorkstationDefenderControl.OfferAsync(db,tx,agent,result,ct);
         await AgentNpsAuditPlanService.PrepareCheckInAsync(db, tx, configuration, agent, result, npsAuditClientV1, added, removed, ct);
         if (added.Count != 0 || removed.Count != 0)
         {

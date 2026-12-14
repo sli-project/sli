@@ -14,6 +14,8 @@ public sealed class HomeSummaryService(IHomeSummaryAccess access, IDomainReposit
 {
     public async Task<JsonObject> BuildAsync(Principal principal, HomeSummaryQuery query, CancellationToken ct)
     {
+        if (query.Section is "weekly-review" or "weekly-print")
+            return await new HomeWeeklyReview(domains, reads, problems).BuildAsync(principal, await access.LoadWeeklyAsync(principal, ct), query, ct);
         var reports = await access.LoadAsync(principal, ct);
         if (query.Section is "score" or "score-history")
         {

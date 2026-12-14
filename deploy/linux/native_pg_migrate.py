@@ -195,6 +195,13 @@ alter table public.schema_migrations add column if not exists sha256 text;
                     "0324d5607e89cfbb19713583e402caabb9351a615b42db9d96ab931e7694fde4"):
                 raise ValueError("native_pg_sql_inventory_mismatch")
             enter = "reset role;"
+        elif (item.version, item.name) == (593, "weekly_domain_print"):
+            # Native grants leave the report catalogs and schema_migrations
+            # owned by sli_migration. Publish as their owner for this SQL only.
+            if manifest["files"][item.path.relative_to(root).as_posix()] != (
+                    "9c484e7ec9819d181506975ffbe133659d1918e89dc585893a7a66dd02398876"):
+                raise ValueError("native_pg_sql_inventory_mismatch")
+            enter = "set local role sli_migration;"
         parts.extend([
             f"select not exists(select 1 from public.schema_migrations where version={item.version})"
             " as sli_upgrade_pending \\gset\n\\if :sli_upgrade_pending\n",

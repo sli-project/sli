@@ -15,10 +15,13 @@ public static class WorkstationAuditPlan
     public static readonly IReadOnlyDictionary<string, Group> Groups = new Dictionary<string, Group>(StringComparer.Ordinal)
     {
         ["logons"] = new("logons", [4624, 4625], ["logon"]),
+        [WorkstationSessions.Group] = new(WorkstationSessions.Family, WorkstationSessions.EventIds, ["other_logon"]),
         ["local_admins"] = new("local_admins", [4732, 4733], ["security_group_management"]),
         ["scheduled_tasks"] = new("protection", [4698], ["other_object_access"]),
         ["processes"] = new("processes", [4688], ["process_creation"]),
         ["usb"] = new("usb", [6416], ["pnp_activity"]),
+        [HostIntegrityAudit.Integrity] = new("protection", [5038], ["system_integrity"]),
+        [HostIntegrityAudit.Devices] = new("protection", [6423, 6424], ["pnp_activity"]),
     };
 
     public static bool Allows(WorkstationPolicy policy, string group) =>
@@ -38,6 +41,16 @@ public static class WorkstationAuditPlan
     public static AuditRequirement[] Requirements(string group)
     {
         var spec = Groups[group];
-        return WindowsAuditManager.Families[spec.Family].Where(row => spec.Subcategories.Contains(row.Name)).ToArray();
+        return group switch
+        {
+            WorkstationSessions.Group => [WorkstationSessions.Requirement],
+            HostIntegrityAudit.Integrity => [HostIntegrityAudit.IntegrityRequirement],
+            HostIntegrityAudit.Devices => [HostIntegrityAudit.DeviceRequirement],
+            _ => WindowsAuditManager.Families[spec.Family].Where(row => spec.Subcategories.Contains(row.Name)).ToArray(),
+        };
     }
+
+    public static AuditRequirement[] IntegrityObservation(WorkstationPolicy policy) =>
+        HostIntegrityAudit.Groups.Where(group => group != HostIntegrityAudit.Boot && Allows(policy, group))
+            .SelectMany(Requirements).ToArray();
 }

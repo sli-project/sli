@@ -7,11 +7,14 @@ import { t, type MessageKey } from "../../i18n";
 import { ru } from "../../i18n/ru";
 import { formatDateTime } from "../../shared/date-time";
 import { AuditPurpose } from "./agent-audit-explanations";
-import { authenticationPolicyChannel, smbAuditChannel } from "./agent-actions";
+import { authenticationPolicyChannel, dcFirewallChannel, smbAuditChannel } from "./agent-actions";
 import "./agent-audit-plan.css";
 
 const groups = ["logons", "accounts", "directory_changes", "replication", "policy_changes", "scheduled_tasks", "processes",
   "powershell", "dns", "dfsr", "ldap_audit", "kerberos_certificates", "group_policy"] as const;
+const hostIntegrityGroups = ["boot_configuration", "code_integrity", "device_installation"];
+const firewallGroups = ["firewall_policy", "firewall_blocks", "firewall_operational"];
+const collectionOnlyGroups = ["ldap_audit", "kerberos_certificates", "boot_configuration", ...firewallGroups];
 const protocolLogs: Record<string, string> = {
   authentication_policies: authenticationPolicyChannel, smb_server_audit: smbAuditChannel,
 };
@@ -19,6 +22,7 @@ const optionalLogs: Record<string, string> = {
   ...protocolLogs,
   ntlm_dc: "Microsoft-Windows-NTLM/Operational",
   dc_laps: "Microsoft-Windows-LAPS/Operational", dns_records: "Microsoft-Windows-DNSServer/Audit",
+  firewall_operational: dcFirewallChannel,
 };
 const protocolConsents = {
   audit_dc_auth_policy_channel: { group: "authentication_policies", setting: authenticationPolicyChannel },
@@ -80,12 +84,18 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const stale = preview !== undefined && (preview.input.expected_revision !== agent.policy_revision || preview.plan.can_apply && !current);
   const previewObservationCurrent = current && !stale && !preview?.plan.awaiting_current_report && !preview?.plan.requires_agent_update;
   const optionalIssue = (group: string): MessageKey | undefined => {
+    if (hostIntegrityGroups.includes(group) && !agent.host_integrity_audit_v1) return "agents.auditPlan.upgrade";
+    if (firewallGroups.includes(group) && !agent.dc_firewall_audit_v1) return "agents.auditPlan.upgrade";
     const log = optionalLogs[group];
     if (!log) return undefined;
     if (!agent.dc_optional_logs || group === "ntlm_dc" && !agent.dc_ntlm_v1
       || protocolLogs[group] && !agent.dc_auth_smb_v1) return "agents.auditPlan.optionalUpgrade";
     if (!current) return "agents.auditPlan.checkPending";
     const item = settings.get(log);
+    if (group === "firewall_operational" && item?.enabled !== true) {
+      return item?.state === "managed_by_gpo" ? "agents.auditPlan.managed_by_gpo"
+        : item?.state === "missing" ? "agents.auditPlan.readOnlyLogDisabled" : "agents.auditPlan.optionalUnavailable";
+    }
     if (agent.collection_policy?.manage_windows_audit && agent.collection_policy.dc_audit_managed_event_channels?.includes(log))
       return undefined; // An earlier consent can still be revoked if the log becomes unavailable.
     if (protocolLogs[group] && (item?.enabled === true || agent.dc_auth_smb_manage_v1
@@ -96,7 +106,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     return undefined;
   };
   const ldap = report?.dc_ldap_audit;
-  const standardWindowsTask = selected.some(group => !["ldap_audit", "kerberos_certificates"].includes(group) && !protocolLogs[group]);
+  const standardWindowsTask = selected.some(group => !collectionOnlyGroups.includes(group) && !protocolLogs[group]);
   const canChangeWindows = !selected.length || standardWindowsTask || Boolean(agent.dc_auth_smb_manage_v1 && selected.some(group => protocolLogs[group]));
   const relevantChecks = new Set(preview?.plan.tasks?.flatMap(task => task.checks.map(check => check.name)));
   const previewChannels = preview?.plan.collection.channels.filter(row => !relevantChecks.size || relevantChecks.has(row.name)
@@ -239,7 +249,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
       </Button></div>
     </form> : null}
 
-    {preview ? <section className="sli-agent-audit-preview" aria-label={t("agents.auditPlan.preview")}>
+    {canManage && preview ? <section className="sli-agent-audit-preview" aria-label={t("agents.auditPlan.preview")}>
       <div className="sli-agent-audit-preview__heading">
         <div><h4 ref={previewHeading} tabIndex={-1}>{t("agents.auditPlan.preview")}</h4><p><AuditPlanGroups value={preview.input.groups}/></p></div>
         <Button disabled={disabled} onClick={discard}>{t("agents.auditPlan.editPlan")}</Button>

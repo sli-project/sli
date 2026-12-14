@@ -631,6 +631,8 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         Assert.Equal(2L, enabled["policy_revision"]!.GetValue<long>());
         var initial = enabled["assigned_modules"]![0]!["config"]!.AsObject();
         Assert.True(JsonNode.DeepEquals(expected.Value["allow_event_ids"], initial["allow_event_ids"]));
+        Assert.Equal(new[] { 1102, 4624, 4625, 4688, 4698, 4732, 4733, 5001, 5010, 5012, 6416, 7036, 7040, 7045 },
+            initial["allow_event_ids"]!.AsArray().Select(id => id!.GetValue<int>()));
         Assert.True(initial["families"]!["processes"]!.GetValue<bool>());
         Assert.True(initial["families"]!["usb"]!.GetValue<bool>());
 
@@ -674,6 +676,13 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
             var error = JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))!;
             Assert.Equal("workstation_journal_profile_unsupported", error["error"]?.GetValue<string>());
             Assert.Equal(WorkstationJournalAdmission.EventIds, error["allowed_event_ids"]!.AsArray().Select(id => id!.GetValue<int>()));
+        }
+        using (var response = await AssignRole(legacyAgent, true, 1,
+            new JsonObject { ["allow_event_ids"] = new JsonArray(4624, 4826, 5038, 6423, 6424, 4778, 4779) }))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            var error = JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))!;
+            Assert.Equal("agent_audit_plan_agent_upgrade", error["error"]?.GetValue<string>());
         }
         await using (var unmodified = new NpgsqlCommand("""
             select policy_revision=1 and assigned_modules->0->'config'=@config::jsonb

@@ -43,21 +43,8 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
                 checks = result.Checks.Select(c => new { key = c.Key, state = c.State }) });
         }
 
-        var points = new JsonArray();
-        Point? previous = null;
-        foreach (var group in rows.Where(row => row.Stamp("at") is not null).GroupBy(row => row.Stamp("at")!.Value).OrderBy(group => group.Key))
-        {
-            var point = Evaluate(group.Key, group);
-            bool comparable = previous?.Score is not null && point.Score is not null
-                && point.At - previous.At <= TimeSpan.FromHours(24)
-                && point.Controllers.SequenceEqual(previous.Controllers)
-                && StringComparer.OrdinalIgnoreCase.Equals(point.LdapController, previous.LdapController);
-            points.Add(Object(new { at = point.At, score = point.Score, connected = comparable,
-                changed_checks = comparable ? point.Checks.Zip(previous!.Checks).Where(pair => pair.First.State != pair.Second.State)
-                    .Select(pair => new { key = pair.First.Key, state = pair.First.State }).ToArray() : null }));
-            previous = point;
-        }
-        return Object(new { state = "available", method = "ad-controls-v1", domain_id = domain.Id, points });
+        return Object(new { state = "available", method = "ad-controls-v1", domain_id = domain.Id,
+            points = Timeline(rows).Select(p => new { at = p.At, score = p.Score, connected = p.Connected, changed_checks = p.ChangedChecks?.Select(CheckJson) }) });
     }
 
     internal static bool AllowsDomain(HomeReport report, long domain)
@@ -73,6 +60,47 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
                     && policy.Valid && !policy.Global && policy.Scope.Text("kind") != "domain")
                 && capabilities.DecideForResourceGroups(capability, resources).Allowed;
         });
+    }
+
+    internal async Task<JsonObject> WeeklyAsync(long domain, HomeWindow window, string zone, CancellationToken ct)
+    {
+        var rows = await reads.Read(Sql(true, weekly: true), ct, ("domain", domain), ("from", window.From.ToUniversalTime()),
+            ("to", window.To.ToUniversalTime()), ("zone", zone), ("sections", Sections));
+        var points = Timeline(rows);
+        var observed = points.Where(point => point.Score.HasValue).ToArray();
+        bool edgesCovered = points.Length > 0 && points[0].At - window.From <= TimeSpan.FromHours(24)
+            && window.To - points[^1].At <= TimeSpan.FromHours(24);
+        bool comparable = points.Length >= 2 && edgesCovered && points[0].Score.HasValue && points.Skip(1).All(point => point.Connected);
+        return Object(new { state = observed.Length == 0 ? "missing" : comparable ? "available" : "partial",
+            method = "ad-controls-v1", expected_count = CheckIds.Length,
+            first = Observation(observed.FirstOrDefault()), last = Observation(observed.LastOrDefault()), observations = observed.Length,
+            delta = comparable ? points[^1].Score - points[0].Score : null,
+            changes = points.Where(p => p.ChangedChecks?.Length > 0).Select(p => new { at = p.At, checks = p.ChangedChecks!.Select(CheckJson) }),
+            issues = points.Select(p => p.Issue).Append(edgesCovered ? null : "window_gap").Where(issue => issue is not null).Distinct() });
+    }
+
+    private static object CheckJson(Check check) => new { key = check.Key, state = check.State };
+    private static object? Observation(TimelinePoint? point) => point is null ? null : new { at = point.At, score = point.Score };
+
+    private sealed record TimelinePoint(DateTimeOffset At, int? Score, bool Connected, Check[]? ChangedChecks, string? Issue);
+
+    private static TimelinePoint[] Timeline(IReadOnlyList<JsonObject> rows)
+    {
+        var points = new List<TimelinePoint>();
+        Point? previous = null;
+        foreach (var group in rows.Where(row => row.Stamp("at") is not null).GroupBy(row => row.Stamp("at")!.Value).OrderBy(group => group.Key))
+        {
+            var point = Evaluate(group.Key, group);
+            string? issue = point.Score is null ? "incomplete_observation" : previous is null ? null
+                : previous.Score is null ? "incomplete_observation" : point.At - previous.At > TimeSpan.FromHours(24) ? "observation_gap"
+                : !point.Controllers.SequenceEqual(previous.Controllers) || !StringComparer.OrdinalIgnoreCase.Equals(point.LdapController, previous.LdapController)
+                    ? "source_changed" : null;
+            bool comparable = previous is not null && issue is null;
+            points.Add(new(point.At, point.Score, comparable, comparable ? point.Checks.Zip(previous!.Checks)
+                .Where(pair => pair.First.State != pair.Second.State).Select(pair => pair.First).ToArray() : null, issue));
+            previous = point;
+        }
+        return points.ToArray();
     }
 
     private sealed record Source(string Section, string State);
@@ -116,14 +144,14 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
         return new(at, observed, ldapController, controllers, sources, checks, score);
     }
 
-    private static string Sql(bool history) => $$"""
+    private static string Sql(bool history, bool weekly = false) => $$$"""
         with points as materialized (
-            {{(history ? """
-            select distinct on (date_trunc('day',r.observed_at_utc,'UTC')) r.observed_at_utc as at
-            from public.ad_context_runs r where r.domain_id=@domain and r.observed_at_utc>@to-interval '30 days' and r.observed_at_utc<=@to
+            {{{(history ? $$"""
+            select distinct on (date_trunc('day',r.observed_at_utc,{{(weekly ? "@zone" : "'UTC'")}})) r.observed_at_utc as at
+            from public.ad_context_runs r where r.domain_id=@domain and {{(weekly ? "r.observed_at_utc>=@from and r.observed_at_utc<@to" : "r.observed_at_utc>@to-interval '30 days' and r.observed_at_utc<=@to")}}
               and exists(select 1 from public.ad_context_sections s where s.run_id=r.run_id and s.section_name=any(@sections))
-            order by date_trunc('day',r.observed_at_utc,'UTC'),r.observed_at_utc desc
-            """ : "select @to::timestamptz as at")}}
+            order by date_trunc('day',r.observed_at_utc,{{(weekly ? "@zone" : "'UTC'")}}),r.observed_at_utc desc
+            """ : "select @to::timestamptz as at")}}}
         ), inputs as materialized (
             select point.at,expected.section,r.run_id,r.observed_at_utc,r.status,r.section_status,r.record_count
             from points point cross join unnest(@sections::text[]) expected(section)
@@ -152,7 +180,7 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
                   or (kind.value='ad_computer' and v.source_section='domain_health'
                     and v.attributes_json#>>'{attributes,infrastructure_role}'='domain_controller'))
               and v.valid_from_utc<=@to
-              and (v.valid_to_utc is null or v.valid_to_utc>=@to-interval '{{(history ? "31 days" : "24 hours")}}')
+              and (v.valid_to_utc is null or v.valid_to_utc>={{{(weekly ? "@from-interval '24 hours'" : history ? "@to-interval '31 days'" : "@to-interval '24 hours'")}}})
               and exists(select 1 from selected_runs picked where picked.section=v.source_section)
         ), observations as materialized (
             select distinct on (picked.run_id,picked.section,v.id) picked.run_id,picked.section,

@@ -44,6 +44,18 @@ def test_changed_package_sql_is_refused_before_connecting(release, monkeypatch):
         subject.migrate(release)
 
 
+def test_weekly_domain_print_uses_the_report_owner_for_its_pinned_sql():
+    from deploy.linux import native_pg_migrate as subject
+
+    upgrade = subject.upgrade_sql(ROOT)
+    before, marker, after = upgrade.partition("\\echo PostgreSQL: migration 593\n")
+    assert marker and "\nbegin;\n" in before
+    weekly, reset, read_back = after.partition("\nreset role;\n")
+    assert weekly.startswith("set local role sli_migration;\n")
+    assert reset and read_back.startswith("do $$ begin\n")
+    assert "\ncommit;\nselect pg_advisory_unlock" in read_back
+
+
 @pytest.mark.parametrize("error", ["native_pg_migration_checksum_mismatch", "private-synthetic-row"])
 def test_peer_runner_redacts_errors_and_never_inherits_credentials(monkeypatch, capsys, error):
     from deploy.linux import native_pg_migrate as subject

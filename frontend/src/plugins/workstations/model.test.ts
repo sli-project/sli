@@ -93,3 +93,12 @@ it("restores a workstation-local fleet URL and carries the exact server-provided
   expect(link.searchParams.get("return_to")).toBe(original);
   expect(eventHistory(new URLSearchParams('event_history=[null,"bound-event-cursor"]'))).toEqual([null, "bound-event-cursor"]);
 });
+
+it("uses only approved single-session labels from workstation Security events", () => {
+  const row = { event_id: 4778, channel: "Security", time_created_utc: "2026-12-13T08:00:00Z", event_count: 1,
+    workstation_event: { session_kind: "rdp_label" } };
+  const result = eventRows([row, { ...row, event_id: 4779, workstation_event: { session_kind: "console" } },
+    { ...row, channel: "System" }, { ...row, event_count: 3 }, { ...row, workstation_event: { session_kind: "untrusted" } }]);
+  expect(result.map(value => value.sessionKind)).toEqual(["rdp_label", "console", undefined, undefined, undefined]);
+  expect(JSON.stringify(result)).not.toContain("untrusted");
+});

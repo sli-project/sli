@@ -787,7 +787,7 @@ it.each(["ru", "en"] as const)("routes File Servers views to their declared data
     expect(requested.some(url => url.includes(`/file-audit.${view}/data?`))).toBe(true);
     for (const action of ["file-audit.resources.enable", "file-audit.resources.disable"] as const) {
       const button = { name: t(action) };
-      if (view === "audit-state") expect(screen.getByRole("button", button)).toBeTruthy();
+      if (view === "audit-state" && action === "file-audit.resources.enable") expect(screen.getByRole("button", button)).toBeTruthy();
       else expect(screen.queryByRole("button", button)).toBeNull();
     }
   }

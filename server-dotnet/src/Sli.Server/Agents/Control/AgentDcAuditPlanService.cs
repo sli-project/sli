@@ -50,6 +50,10 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         supported &= !requested.Contains(DcKerberosCertificateAudit.Group)
             || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcDpapiAudit.Group) || AgentDcAuditConsent.SupportsDpapi(agent);
+        bool firewall = requested.Any(DcFirewallAudit.Group);
+        supported &= !firewall || AgentDcFirewallSupport.Supported(agent) && await AgentDcFirewallSupport.AvailableAsync(db, tx, ct);
+        supported &= !requested.Any(HostIntegrityAudit.Groups.Contains)
+            || agent["machine_role"]?.ToString() == "domain_controller" && agent["rights_probe"]?[HostIntegrityAudit.CapabilityKey]?.GetValue<bool>() == true;
         bool current = HasCurrentObservation(report, expected, agent["applied_policy_revision"]?.GetValue<long>(),
             agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60, AgentControlJson.Now())
             && (!ldap || report?[DcLdapAudit.ReportKey] is JsonObject);
@@ -74,7 +78,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 && row["state"]?.ToString() is ("ok" or "missing" or "restored"));
             bool RequestedEnable(string name) => authSmbConsents.Any(item => item.Value.ValueKind == JsonValueKind.True
                 && DcAuthSmbSettings.Consents[item.Name].Setting == name);
-            unavailable = optional.Any(name => !revoking.Contains(name) && (DcCursor.AuthSmbLog(name)
+            unavailable = optional.Any(name => !revoking.Contains(name) && (DcCursor.FixedPositionLog(name)
                 ? !(Observed(name, row => row["enabled"]?.GetValue<bool>() == true) || RequestedEnable(name) && Manageable(name))
                 : !Manageable(name)));
             unavailable |= authSmbConsents.Any(item => item.Value.ValueKind == JsonValueKind.True
@@ -116,7 +120,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             {
                 agent_id = id, expected_revision = revision, module_id = AdDcModule.ModuleId,
                 enabled = true, config = change.Config,
-            }), actor, ct, optionalPlan: optional.Length > 0, dpapiPlan: requested.Contains(DcDpapiAudit.Group));
+            }), actor, ct, optionalPlan: optional.Length > 0, dpapiPlan: requested.Contains(DcDpapiAudit.Group),
+                hostIntegrityPlan: requested.Any(HostIntegrityAudit.Groups.Contains), firewallPlan: firewall);
             revision = result.GetProperty("policy_revision").GetInt64();
         }
         if (change.Policy.Count != 0)
@@ -183,7 +188,10 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             || AgentPolicyAssignments.FindCurrent(modules, AdDcModule.ModuleId) is not JsonObject live
             || live["enabled"]?.GetValue<bool>() != true || live["config"]?["channels"] is not JsonObject channels)
             return managed;
-        return managed.Concat(DcAuditPlan.Groups.Where(item => item.Value.Channels.Any(DcCursor.AuthSmbLog)
+        var allowed = live["config"]?["allow_event_ids"] as JsonArray ?? [];
+        var ids = allowed.OfType<JsonValue>().Where(value => value.TryGetValue<int>(out _)).Select(value => value.GetValue<int>()).ToHashSet();
+        return managed.Concat(DcAuditPlan.Groups.Where(item => (item.Value.Channels.Any(DcCursor.AuthSmbLog)
+            || DcFirewallAudit.Group(item.Key) && AgentDcFirewallSupport.Supported(agent) && item.Value.EventIds.All(ids.Contains))
             && item.Value.Channels.All(name => channels[name]?.GetValue<bool>() == true)).Select(item => item.Key));
     }
 

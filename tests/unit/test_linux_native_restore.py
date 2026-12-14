@@ -17,6 +17,34 @@ from deploy.linux import native_restore as restore, sli_secrets
 from deploy.linux.sli_core.ca import IssuingCA
 
 
+def test_restore_drops_weekly_binding_and_preserves_ordinary_notification_credentials(tmp_path, monkeypatch):
+    monkeypatch.setattr(restore.install, 'SECRETS', tmp_path)
+    monkeypatch.setattr(restore.install, 'trusted_path', lambda path: path)
+    monkeypatch.setattr(restore, 'write_secret', lambda path, body: path.write_bytes(body))
+    synced = []
+    monkeypatch.setattr(restore.upgrade, 'sync_tree', lambda path, *, recursive: synced.append((path, recursive)))
+    weekly = tmp_path / 'weekly-notifications'
+    weekly.mkdir()
+    bindings = weekly / 'telegram-weekly-bindings.json'
+    bindings.write_bytes(b'synthetic private state')
+    lock = weekly / 'telegram-weekly.lock'
+    lock.touch()
+    notifications = tmp_path / 'notifications'
+    notifications.mkdir()
+    token = notifications / 'notification_telegram_token'
+    token.write_bytes(b'synthetic former token')
+    smtp = notifications / 'smtp.json'
+    smtp.write_bytes(b'synthetic former settings')
+
+    restore.restore_credentials({'notifications/notification_telegram_token': b'synthetic restored token'}, {})
+
+    assert token.read_bytes() == b'synthetic restored token'
+    assert not bindings.exists()
+    assert not smtp.exists()
+    assert lock.is_file()
+    assert (weekly, False) in synced
+
+
 def test_rollback_uses_complete_cached_kit_or_exact_repository_versions(tmp_path, monkeypatch):
     packages = ('sli', 'sli-host', 'sli-rollback-hold', 'sli-server-dotnet')
     version = '1.0-1~deb13'

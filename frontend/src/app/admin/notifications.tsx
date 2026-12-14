@@ -13,6 +13,7 @@ import { useEffectiveAccess } from "../App";
 import { SmtpSetupPanel, smtpStatusValid } from "./smtp-setup";
 import { TelegramSetupPanel, telegramStatusOptions, telegramStatusView, telegramDestination } from "./telegram-setup";
 import { resultLabel } from "./channel-test";
+import { WeeklyTelegramPanel } from "./weekly-telegram";
 
 const kindLabel = (kind: NotificationKind) => t(`reports.v2.notifications.channels.columns.kind.labels.${kind}`);
 const known = (value: number | null | undefined) => value == null ? "—" : String(value);
@@ -42,6 +43,7 @@ export function NotificationsPage() {
   const [editing, setEditing] = useState<{ kind: NotificationKind; focusTest?: boolean } | null>(null);
   const [binding, setBinding] = useState<NotificationSubscription | "new" | null>(null);
   const [delivery, setDelivery] = useState<NotificationDelivery | null>(null);
+  const [weekly, setWeekly] = useState(false);
   const effectiveAccess = useEffectiveAccess();
   const findingId = initial.get("finding_id");
   const filters = new URLSearchParams({ days: String(days) });
@@ -119,12 +121,14 @@ export function NotificationsPage() {
             : tab === "rules" ? <>
               <ProblemAutoCloseSetting/>
               <NotificationRules data={data} destination={destination} onEdit={setBinding} onSave={refresh}/>
+              {data.can_configure && <Button onClick={() => setWeekly(true)}>{t("notify.weeklyTelegram.title")}</Button>}
             </>
               : <NotificationJournal data={data} items={items} days={days} channel={channel} status={status} setDays={setDays} setChannel={setChannel} setStatus={setStatus}
                 collapse={collapse} setCollapse={setCollapse}
                 onOpen={setDelivery} hasMore={query.hasNextPage} loadingMore={query.isFetchingNextPage} loadMore={() => void query.fetchNextPage()}/>}
         </TabPanel>
       </Tabs>
+      {weekly && data.can_configure && <WeeklyTelegramPanel subscriptions={data.subscriptions} onClose={() => setWeekly(false)}/>}
       {editing?.kind === "telegram" && data.channels.find((item) => item.kind === "telegram") ? <TelegramSetupPanel item={data.channels.find((item) => item.kind === "telegram")!}
         canConfigure={data.can_configure} onClose={() => setEditing(null)} onRefresh={refresh}/>
         : editing?.kind === "smtp" && smtpItem ? <SmtpSetupPanel item={smtpItem} subscriptions={data.subscriptions} canConfigure={data.can_configure}

@@ -1,6 +1,6 @@
 import { t, type MessageKey } from "../../i18n";
 import { ru } from "../../i18n/ru";
-import { authenticationPolicyChannel, smbAuditChannel } from "./agent-actions";
+import { authenticationPolicyChannel, dcFirewallChannel, smbAuditChannel } from "./agent-actions";
 
 const numberedDetections: Record<number, MessageKey> = {
   1: "security.problems.presentation.qw.password-brute-force.title",
@@ -60,6 +60,7 @@ const sourceExplanation: Record<string, string> = {
   "Microsoft-Windows-NTLM/Operational": "ntlm_log",
   [authenticationPolicyChannel]: "authentication_policy_log",
   [smbAuditChannel]: "smb_server_audit_log",
+  [dcFirewallChannel]: "firewall_event_log",
   "Microsoft-Windows-DNSServer/Audit": "dns_audit_log",
 };
 

@@ -174,7 +174,7 @@ public sealed partial class WorkerSqlPostgresTests(ITestOutputHelper output)
         Assert.Equal("startup:operation_failed", WorkerFailure.Describe(new InvalidOperationException("synthetic-private-value"), "startup"));
     }
 
-    private static async Task AuthorizeStorageAsync(NpgsqlConnection db, string archive, CancellationToken ct)
+    internal static async Task AuthorizeStorageAsync(NpgsqlConnection db, string archive, CancellationToken ct)
     {
         var now = DateTime.UtcNow;
         var record = new Sli.Server.Storage.Direct.DirectRuntimeRecord("v2", "storage-v2-fresh-bootstrap/v1", new string('a', 64), archive,

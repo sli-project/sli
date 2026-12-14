@@ -19,7 +19,9 @@ export const extendedDcChannels = [...currentDcChannels, ...optionalDcChannels] 
 export const ntlmChannel = "Microsoft-Windows-NTLM/Operational";
 export const authenticationPolicyChannel = "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController";
 export const smbAuditChannel = "Microsoft-Windows-SMBServer/Audit";
-const dcChannelExtensions = [ntlmChannel, authenticationPolicyChannel, smbAuditChannel] as const;
+export const dcFirewallChannel = "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall";
+const firewallLiveIds = new Set([4954, 4957, 4958, 5027, 5028, 5157, 2004, 2005, 2006, 2008, 2009, 2010, 2032, 2033, 2084, 2097]);
+const dcChannelExtensions = [ntlmChannel, authenticationPolicyChannel, smbAuditChannel, dcFirewallChannel] as const;
 export const liveOnlyDcChannels = [...optionalDcChannels, ...dcChannelExtensions] as const;
 export const managedDcChannels = [...currentDcChannels, ...liveOnlyDcChannels] as const;
 export function dcPolicyChannels(configured: unknown) {
@@ -89,8 +91,10 @@ export function AgentActions({ agent, busy, change, openAudit, canRemove = false
             <MenuItem id="probe" isDisabled={!active || busy || Boolean(agent.rights_probe.pending)} onAction={() => change("rights-probe", { agent_id: agent.id })}>{t("agents.checkAccess")}</MenuItem>
             {typeof dc === "object" && dc.enabled ? <MenuItem id="backfill-dc" isDisabled={!active || busy || agent.dc_collection_suspended === true || (history !== undefined && !Object.values(history).some(Boolean))} onAction={() => {
               const generation = crypto.randomUUID();
+              const allowed = dc.config.allow_event_ids;
               change("modules", { agent_id: agent.id, module_id: "sli.windows.ad-dc-history", enabled: true, expected_revision: agent.policy_revision,
                 config: { ...dc.config, ...(history ? { channels: history } : {}), initial_read_hours: "all", batch_size: 4, history_before_utc: new Date().toISOString(),
+                  ...(Array.isArray(allowed) ? { allow_event_ids: allowed.filter(id => !firewallLiveIds.has(id)) } : {}),
                   channel_generations: Object.fromEntries(dcPolicyChannels(history ?? dc.config.channels).map((channel) => [channel, generation])) } });
             }}>{t(history ? "agents.backfillDcStandard" : "agents.backfillDc")}</MenuItem> : null}
             {openAudit ? <MenuItem id="windows-audit" onAction={openAudit}>{t("agents.windowsAudit")}</MenuItem>

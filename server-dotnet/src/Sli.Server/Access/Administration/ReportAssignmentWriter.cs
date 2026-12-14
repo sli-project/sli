@@ -86,6 +86,7 @@ public sealed class ReportAssignmentWriter(IPostgresConnectionFactory connection
 
     private static HashSet<string> SupportedScopes(string dataset)
     {
+        if (dataset == "home.weekly-review") return ["domain"];
         var result = new HashSet<string>(StringComparer.Ordinal) { "all" };
         if (dataset is "entities.v2" or "ad.audit.snapshot" or "ad.accounts.privileged" or "ad.accounts.vpn" or "ad.gpo.governance" or "events.v2") result.UnionWith(["server", "domain"]);
         if (dataset == "events.v2") result.Add("channel");

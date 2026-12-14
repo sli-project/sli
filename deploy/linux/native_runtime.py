@@ -381,6 +381,7 @@ def environment(service, config, *, dotnet=False):
         env = {"SLI_DEPLOYMENT_MODE": "native", "PYTHONDONTWRITEBYTECODE": "1",
                "SLI_NATIVE_NOTIFICATION_SETUP": "1",
                "SLI_TELEGRAM_SECRET_DIR": "/etc/sli/secrets/notifications",
+               "SLI_WEEKLY_TELEGRAM_STATE_DIR": "/etc/sli/secrets/weekly-notifications",
                "SLI_TELEGRAM_SETUP_SOCKET": "/run/sli/notification-setup/control.sock",
                "SLI_PUBLIC_URL": config.get("public_url") or clickhouse.public_url(config),
                "SLI_NOTIFICATION_PROXY": config.get("notification_proxy", "")}
@@ -475,7 +476,7 @@ def application_unit(config, service, spec, apps, *, dotnet=False):
     env, secrets = environment(service, config, dotnet=dotnet)
     before_api = "After=" + " ".join(unit_name(s) for s in apps if s != "api") + "\n" if service == "api" else ""
     setup = service == "notification-setup"
-    writable = ("/etc/sli/secrets/notifications" if setup else " ".join(
+    writable = ("/etc/sli/secrets/notifications /etc/sli/secrets/weekly-notifications" if setup else " ".join(
         "/var/lib/sli/" + name for name, (_, group) in DATA_DIRECTORIES.items() if group == "sli-data"))
     if service in DOTNET_ONLY_SERVICES:
         writable = ""
@@ -497,7 +498,7 @@ def application_unit(config, service, spec, apps, *, dotnet=False):
         f"ReadWritePaths=/run/sli/{service} {writable}\n"
         "InaccessiblePaths=/var/lib/sli/state /var/lib/sli/transactions /var/lib/sli/recovery\n" +
         ("TemporaryFileSystem=/etc/sli:ro\nBindReadOnlyPaths=/etc/sli/runtime.json\n"
-         "BindPaths=/etc/sli/secrets/notifications\n" if setup else "InaccessiblePaths=/etc/sli/secrets\n") +
+         "BindPaths=/etc/sli/secrets/notifications /etc/sli/secrets/weekly-notifications\n" if setup else "InaccessiblePaths=/etc/sli/secrets\n") +
         "".join(f"LoadCredential={s}:/etc/sli/secrets/{s}\n" for s in sorted(secrets)) +
         "".join(f'Environment="{k}={v}"\n' for k, v in sorted(env.items())))
     if dotnet and config.get("radius_accounting_prepared") and service in {"api", "post-collection"}:
@@ -676,6 +677,7 @@ def configure(config):
         for name, (mode, group) in DATA_DIRECTORIES.items():
             machine.directory("/var/lib/sli/" + name, mode, group_name=group)
         machine.directory("/etc/sli/secrets/notifications", 0o750, group_name="sli-secrets")
+        machine.directory("/etc/sli/secrets/weekly-notifications", 0o750, group_name="sli-secrets")
         machine.write(str(CONFIG), json.dumps(config, sort_keys=True) + "\n", 0o644)
         if replace_helper:
             native_preinstall.write_guard(helper, body, 0o644)

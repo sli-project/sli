@@ -74,9 +74,15 @@ public static class DcAuditPlan
         ["smb_server_audit"] = new([DcCursor.SmbAudit], SmbAuditEvents, []),
         ["dc_laps"] = new([DcCursor.Laps], [10031,10043,10044], []),
         ["dns_records"] = new([DcCursor.DnsAudit], [513,514,515,516,517,518,519,520], []),
+        [HostIntegrityAudit.Boot] = new(["Security"], [4826], []),
+        [HostIntegrityAudit.Integrity] = new(["Security"], [5038], [HostIntegrityAudit.IntegrityRequirement]),
+        [HostIntegrityAudit.Devices] = new(["Security"], [6423, 6424], [HostIntegrityAudit.DeviceRequirement]),
         [DcDpapiAudit.Group] = new([DcDpapiAudit.Channel], DcDpapiAudit.EventIds, [Item("dpapi_activity", "922d", 3)]),
         [DcLdapAudit.Group] = new([DcLdapAudit.Channel], DcLdapAudit.EventIds, []),
         [DcKerberosCertificateAudit.Group] = new([DcKerberosCertificateAudit.Channel], DcKerberosCertificateAudit.EventIds, []),
+        [DcFirewallAudit.Policy] = new(["Security"], DcFirewallAudit.PolicyIds, [DcFirewallAudit.Rules, DcFirewallAudit.PolicyErrors]),
+        [DcFirewallAudit.Blocks] = new(["Security"], DcFirewallAudit.BlockIds, [DcFirewallAudit.RejectedConnections]),
+        [DcFirewallAudit.Operational] = new([DcFirewallAudit.Channel], DcFirewallAudit.OperationalIds, []),
         ["group_policy"] = new(["Security","System"], [5136,5137,5141,6144,6145,1058],
             [DirectoryChanges, Item("other_policy_change","9234",3)])
     };
@@ -98,6 +104,8 @@ public static class DcAuditPlan
     public static int[] EventIds(IEnumerable<string> groups) =>
         Selected(groups).SelectMany(group => group.EventIds).Distinct().Order().ToArray();
 
-    public static bool IsCollectionOnly(string group) => group is DcLdapAudit.Group or DcKerberosCertificateAudit.Group;
-    public static readonly int[] ExplicitEventIds = [.. DcLdapAudit.EventIds, .. DcKerberosCertificateAudit.EventIds, .. DcDpapiAudit.EventIds];
+    public static bool IsCollectionOnly(string group) => group is DcLdapAudit.Group or DcKerberosCertificateAudit.Group or HostIntegrityAudit.Boot
+        || DcFirewallAudit.Group(group);
+    public static readonly int[] ExplicitEventIds = [.. DcLdapAudit.EventIds, .. DcKerberosCertificateAudit.EventIds,
+        .. DcDpapiAudit.EventIds, .. HostIntegrityAudit.EventIds, .. DcFirewallAudit.EventIds];
 }

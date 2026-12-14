@@ -10,6 +10,7 @@ public interface IReportEligibility { AccessDecision Compose(AccessFacts facts, 
 
 public sealed class ReportEligibility : IReportEligibility
 {
+    internal const string WeeklyPrintKey = "home.weekly-review";
     private static readonly IReadOnlyDictionary<string, string> ActionCapabilities = new Dictionary<string, string>
     {
         ["export"] = "reports.export", ["create_task"] = "tasks.create", ["start_case"] = "investigations.manage",
@@ -38,12 +39,19 @@ public sealed class ReportEligibility : IReportEligibility
             var version = definition.Get("version").GetInt64();
             var datasetVersion = definition.Get("dataset_version").GetInt64();
             var grants = new List<AtomicReportGrant>();
-            if (facts.IsOwner)
+            bool weeklyPrint = key == WeeklyPrintKey;
+            bool owner = facts.IsOwner && !weeklyPrint;
+            if (weeklyPrint && (definition.Text("dataset_key") != WeeklyPrintKey || definition.Text("dataset_status") != "published"
+                || version != 1 || datasetVersion != 1)) continue;
+            if (owner)
             {
                 if (actions.Contains("view")) grants.Add(new(JsonSerializer.SerializeToElement(new { kind = "all" }), datasetFields, actions, version, datasetVersion));
             }
-            else if (sources.TryGetValue(key, out var rows))
+            else if (weeklyPrint || sources.ContainsKey(key))
             {
+                // Only a deliberate domain assignment grants the printable summary, including for owners.
+                var rows = weeklyPrint ? facts.ReportAssignments.Where(r => r.Text("report_key") == key
+                    && r.Text("effect") == "allow" && r.Get("scope_json").Text("kind") == "domain") : sources[key];
                 foreach (var row in rows)
                 {
                     var fields = row.Get("field_categories").Strings();
@@ -63,7 +71,7 @@ public sealed class ReportEligibility : IReportEligibility
                 }
             }
             var allowed = grants.Count > 0 && json.Get("required_capabilities").Strings().IsSubsetOf(available)
-                && (facts.IsOwner || !denied.Contains(key));
+                && (owner || !denied.Contains(key));
             reports.Add(new(key, allowed, grants));
         }
         return new(facts.Role, capabilities, reports);

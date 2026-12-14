@@ -1,16 +1,21 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import { DefenderStatus } from "./defender-status";
 import { api, ApiResponseError, type AgentItem } from "../../api/client";
+import { AuditPurpose } from "./agent-audit-explanations";
 import type { WorkstationAuditInput, WorkstationAuditPlan } from "../../api/agent-audit-types";
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 
 const groupLabels: Record<string, MessageKey> = {
   logons: "agents.auditPlan.logons",
+  session_connections: "agents.auditPlan.session_connections",
   local_admins: "agents.workstationAudit.localAdmins",
   scheduled_tasks: "agents.auditPlan.scheduled_tasks",
   processes: "agents.auditPlan.processes",
   usb: "agents.workstationAudit.usb",
+  code_integrity: "agents.auditPlan.code_integrity",
+  device_installation: "agents.auditPlan.device_installation",
 };
 
 const reasons: Record<string, MessageKey> = {
@@ -99,6 +104,9 @@ export function WorkstationAuditPlanControls({ agent, onSaved, timeZone }: { age
               onChange={event => { setSelected(event.target.checked ? [...selected, item.group] : selected.filter(group => group !== item.group)); }} />
             {groupLabel(item.group)} · Security · {item.event_ids.join(", ")}</label>
             {item.unavailable ? <div>{reasonLabel(item.unavailable)}</div> : null}
+            {["code_integrity", "device_installation"].includes(item.group) ? <details>
+              <summary>{t("agents.auditWhy.column")}</summary><AuditPurpose group={item.group}/>
+            </details> : null}
             {item.checks.map(check => <Requirement key={check.name} check={check}/>)}
           </div>)}
           {selected.includes("processes") || scope.active_groups.includes("processes") ? <label>
@@ -125,6 +133,7 @@ export function WorkstationAuditPlanControls({ agent, onSaved, timeZone }: { age
         <button type="button" className="sli-ds-button" disabled={busy} onClick={() => setPreview(undefined)}>{t("pluginPage.checks.cancel")}</button>{" "}
         <button type="button" className="sli-ds-button" disabled={disabled || !preview.plan.can_apply} onClick={() => void run("apply")}>{t("agents.auditPlan.apply")}</button>
       </div>}
+      {!preview && savedRevision === undefined && <DefenderStatus agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>}
       <h4>{t("agents.auditPlan.powershell")}</h4>
       <p>{t("agents.workstationAudit.powershellUnavailable")}</p>
       <dl>

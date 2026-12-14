@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError, type AgentItem } from "../../api/client";
-import type { NpsAuditPlan, NpsAuditRequest } from "../../api/nps-audit-types";
+import type { NpsAuditPlan, NpsAuditRequest, NpsPacketStatus } from "../../api/nps-audit-types";
 import { Button, FactList } from "../../design-system";
 import { t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
@@ -13,6 +13,26 @@ function observedState(observation: NonNullable<NpsAuditPlan["windows"]>) {
   if (observation.state !== "missing") return t(`agents.auditPlan.${observation.state}`);
   return t(observation.actual_mask === 1 ? "agents.npsAudit.failureMissing" : observation.actual_mask === 2
     ? "agents.npsAudit.successMissing" : "agents.npsAudit.maskMissing");
+}
+
+function PacketReceipt({ packet, timeZone, security = false }: {
+  packet: NpsPacketStatus; timeZone: string; security?: boolean;
+}) {
+  const confirmed = packet.state === "received" || packet.state === "stale";
+  const collecting = confirmed || packet.state === "unconfirmed";
+  const label = t(`agents.npsAudit.packet.${packet.state}`);
+  return <>
+    <FactList facts={[
+      { label: t("agents.npsAudit.packet.mode"), value: collecting ? t("agents.npsAudit.packet.active") : label },
+      ...(security && confirmed && packet.observed_at ? [{
+        label: t(packet.observation_stale ? "agents.npsAudit.packet.lastCheckOld" : "agents.npsAudit.packet.lastCheck"),
+        value: formatDateTime(packet.observed_at, timeZone),
+      }] : []),
+      ...(collecting ? [{ label: t("agents.npsAudit.packet.label"), value: confirmed && packet.received_at
+        ? `${label} · ${formatDateTime(packet.received_at, timeZone)}` : label }] : []),
+    ]}/>
+    {confirmed ? <p>{t(security ? "agents.npsAudit.packet.note" : "agents.npsAudit.packet.accountingNote")}</p> : null}
+  </>;
 }
 
 export function AgentNpsAudit({ agent, timeZone, onSaved }: {
@@ -40,11 +60,15 @@ export function AgentNpsAudit({ agent, timeZone, onSaved }: {
   const error = apply.error || prepare.error || status.error;
   const changed = preview !== undefined && preview.plan.policy_revision !== agent.policy_revision;
   const observation = displayed?.windows;
+  const inspection = !status.error && !changed && status.data?.policy_revision === agent.policy_revision
+    && status.data.availability === displayed?.availability && agent.status === "active" ? status.data : undefined;
 
   return <section className="sli-agent-audit-plan" aria-label={t("agents.npsAudit.title")}>
     <h3>{t("agents.npsAudit.title")}</h3>
     {displayed ? <>
       <p>{t(`agents.npsAudit.availability.${displayed.availability}`)}</p>
+      {inspection?.availability === "ready" && inspection.security_packet
+        ? <PacketReceipt packet={inspection.security_packet} timeZone={timeZone} security/> : null}
       {observation ? <>
         <p>{t("agents.npsAudit.eventPurpose", { events: displayed.event_ids.join(", ") })}</p>
         <FactList facts={[
@@ -78,6 +102,8 @@ export function AgentNpsAudit({ agent, timeZone, onSaved }: {
         <h4>{t("agents.npsAudit.accounting")}</h4>
         <p>{t(`agents.npsAudit.accounting.${displayed.accounting_state}`)}</p>
         {displayed.accounting_checked_at ? <p>{formatDateTime(displayed.accounting_checked_at, timeZone)}</p> : null}
+        {inspection?.accounting_packet && !["not_assigned", "route_unavailable"].includes(inspection.accounting_state)
+          ? <PacketReceipt packet={inspection.accounting_packet} timeZone={timeZone}/> : null}
       </section> : null}
     </> : !error ? <p role="status">{t("agents.npsAudit.loading")}</p> : null}
     {error ? <p role="alert">{t(error instanceof ApiResponseError && ["agent_nps_audit_changed", "agent_policy_revision_conflict"].includes(error.code ?? "")

@@ -8,6 +8,33 @@ from deploy.linux import native_runtime as runtime
 from deploy.linux import native_host, native_install, native_upgrade
 
 
+def test_only_notification_setup_can_access_weekly_binding_state():
+    config = dict(profiles=['light', 'heavy', 'long'], bind='192.0.2.1', radius_pilot=False,
+                  public_url='https://sli.example.test:8443',
+                  health_url='https://192.0.2.1:8443/api/health/ready')
+    notifications = '/etc/sli/secrets/notifications'
+    weekly = '/etc/sli/secrets/weekly-notifications'
+    units = runtime.dotnet_units('candidate', config)
+    setup_name = runtime.dotnet_unit_name('notification-setup')
+    setup = units[setup_name]
+
+    def paths(directive):
+        prefix = directive + '='
+        return [path for line in setup.splitlines() if line.startswith(prefix)
+                for path in line.removeprefix(prefix).split()]
+
+    assert f'Environment="SLI_WEEKLY_TELEGRAM_STATE_DIR={weekly}"\n' in setup
+    assert paths('TemporaryFileSystem') == ['/etc/sli:ro']
+    assert paths('BindReadOnlyPaths') == ['/etc/sli/runtime.json']
+    assert paths('BindPaths') == [notifications, weekly]
+    assert paths('ReadWritePaths') == ['/run/sli/notification-setup', notifications, weekly]
+    assert not paths('LoadCredential')
+    for name, unit in units.items():
+        if name != setup_name:
+            assert weekly not in unit
+            assert 'SLI_WEEKLY_TELEGRAM_STATE_DIR' not in unit
+
+
 @pytest.mark.parametrize("radius_pilot", [False, True])
 def test_beta_units_cannot_configure_retired_event_reads(radius_pilot):
     config = dict(profiles=['light', 'heavy', 'long'], radius_pilot=radius_pilot, bind='192.0.2.1',

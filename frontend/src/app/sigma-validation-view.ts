@@ -40,6 +40,7 @@ const reasons: Record<string, MessageKey> = {
   field_unavailable: "security.sigma.reason.field_unavailable",
   field_missing: "security.sigma.reason.field_missing",
   field_null: "security.sigma.reason.field_null",
+  field_ip_invalid: "security.sigma.reason.field_ip_invalid",
   field_size_limit: "security.sigma.reason.field_size_limit",
   mapping_version_mismatch: "security.sigma.reason.mapping",
   mapping_schema_unsupported: "security.sigma.reason.mapping",

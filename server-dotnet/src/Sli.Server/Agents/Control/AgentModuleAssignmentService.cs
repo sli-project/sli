@@ -73,7 +73,8 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         return JsonSerializer.SerializeToElement(new { agent_id = id, policy_revision = revision });
     }
 
-    internal async Task<JsonElement> AssignAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonElement body,string actor,CancellationToken ct, bool optionalPlan = false, bool dpapiPlan = false)
+    internal async Task<JsonElement> AssignAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonElement body,string actor,CancellationToken ct,
+        bool optionalPlan = false, bool dpapiPlan = false, bool hostIntegrityPlan = false, bool firewallPlan = false)
     {
         if (body.ValueKind==JsonValueKind.Object && body.TryGetProperty("password_detection_domain",out _)) return await PasswordDomainAsync(db,tx,body,actor,ct);
         if (body.ValueKind!=JsonValueKind.Object || body.EnumerateObject().Any(p=>p.Name is not ("agent_id" or "module_id" or "enabled" or "config" or "expected_revision"))
@@ -149,15 +150,17 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         var priorAssignment = AgentPolicyAssignments.FindCurrent(oldModules, module);
         // A numeric allow-list in the ordinary editor cannot opt a machine into DPAPI collection.
         if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
-            && config["allow_event_ids"] is JsonArray requestedIds && !dpapiPlan
+            && config["allow_event_ids"] is JsonArray requestedIds
             && requestedIds.Any(id => id is JsonValue v && v.TryGetValue<int>(out var code)
-                && DcDpapiAudit.EventIds.Contains(code) && (priorAssignment?["enabled"]?.GetValue<bool>() != true
+                && (!dpapiPlan && DcDpapiAudit.EventIds.Contains(code) || !hostIntegrityPlan && HostIntegrityAudit.EventIds.Contains(code)
+                    || !firewallPlan && DcFirewallAudit.EventIds.Contains(code))
+                && (priorAssignment?["enabled"]?.GetValue<bool>() != true
                     || (priorAssignment?["config"]?["allow_event_ids"] as JsonArray)?.Any(previous => JsonNode.DeepEquals(previous, id)) != true)))
             throw new AgentControlException("invalid_agent_module_config");
         var old = priorAssignment?["config"]?["channels"] as JsonObject;
         // A disabled key can still own a durable cursor. Keep it in the signed
         // shape to withhold incompatible assignments from earlier clients.
-        if (module == AdDcModule.ModuleId && old is not null && old.Any(p => DcCursor.AuthSmbLog(p.Key)
+        if (module == AdDcModule.ModuleId && old is not null && old.Any(p => DcCursor.FixedPositionLog(p.Key)
             && config["channels"]?[p.Key] is null))
             throw new AgentControlException("invalid_agent_module_config");
         // Only a verified audit-plan preview can activate an optional log.
@@ -174,15 +177,40 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         }
         if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
             && (AgentDcAuditConsent.NeedsUpgrade(config, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true,
-                AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent))
+                AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent),
+                AgentDcFirewallSupport.Supported(agent))
                 || config["allow_event_ids"] is JsonArray allowed
                     && AgentDcAuditConsent.UnavailableExplicitIds(agent) is { Length: > 0 } unavailable
                     && allowed.Any(id => id is JsonValue value && value.TryGetValue<int>(out var code) && unavailable.Contains(code)
                         && (priorAssignment?["config"]?["allow_event_ids"] as JsonArray)?.Any(previous => JsonNode.DeepEquals(previous, id)) != true)))
             throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
-        if (workstation && flag.GetBoolean() && !WorkstationJournalAdmission.SupportsConfig(config, workstationEvents))
-            throw new AgentControlException("workstation_journal_profile_unsupported")
-                { AllowedEventIds = workstationEvents };
+        if (workstation && flag.GetBoolean())
+        {
+            bool integrity = await WorkstationJournalAdmission.IntegrityAsync(db, tx, ct);
+            bool sessions = integrity && await WorkstationJournalAdmission.SessionsAsync(db,tx,ct);
+            var admitted = sessions ? WorkstationJournalAdmission.SessionEventIds
+                : integrity ? WorkstationJournalAdmission.IntegrityEventIds : workstationEvents;
+            bool supportsIntegrity = integrity && AgentDcAuditConsent.SupportsHostIntegrity(agent);
+            bool supportsSessions = sessions && WorkstationSessions.Supported(agent);
+            // The schema admits retained assignments, but the editor may only
+            // advertise additional event IDs the current MSI can receive.
+            if (!WorkstationJournalAdmission.SupportsConfig(config, admitted))
+                throw new AgentControlException("workstation_journal_profile_unsupported")
+                {
+                    AllowedEventIds = [.. workstationEvents,
+                        .. supportsIntegrity ? HostIntegrityAudit.EventIds : Array.Empty<int>(),
+                        .. supportsSessions ? WorkstationSessions.EventIds : Array.Empty<int>()],
+                };
+            if (!supportsSessions && config["allow_event_ids"] is JsonArray sessionIds
+                && sessionIds.Any(node => node is JsonValue value && value.TryGetValue<int>(out int code)
+                    && WorkstationSessions.EventIds.Contains(code)
+                    && (priorAssignment?["config"]?["allow_event_ids"] as JsonArray)?.Any(previous => JsonNode.DeepEquals(previous,node)) != true))
+                throw new AgentControlException("agent_audit_plan_agent_upgrade",409);
+            if (!supportsIntegrity && config["allow_event_ids"] is JsonArray requested
+                && requested.Any(node => node is JsonValue value && value.TryGetValue<int>(out int code) && HostIntegrityAudit.EventIds.Contains(code)
+                    && (priorAssignment?["config"]?["allow_event_ids"] as JsonArray)?.Any(previous => JsonNode.DeepEquals(previous, node)) != true))
+                throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
+        }
         if (workstation && flag.GetBoolean() && !await WorkstationGroupSource.PrepareAsync(db, tx, id, installerApprovalAvailable, ct))
             throw new AgentControlException("agent_source_not_bound", 409);
         if (module == NpsPolicy.Accounting && flag.GetBoolean())

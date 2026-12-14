@@ -16,6 +16,32 @@ export type DomainScoreHistory = { state: "available"; domain_id: number; points
   at: string; score: number | null; connected: boolean; changed_checks: DomainScoreCheck[] | null;
 }[] } | { state: "denied" | "select_domain" };
 
+type WeeklyUnavailable = { state: "denied" | "unavailable" };
+type WeeklyScoreObservation = { at: string; score: number };
+export type HomeWeeklyReview = { state: "denied" | "select_domain" } | {
+  state: "available";
+  domain_id: number;
+  domain_name: string;
+  time_zone: string;
+  period: { from_utc: string; to_utc: string };
+  generated_at: string;
+  can_print: boolean;
+  score: WeeklyUnavailable | {
+    state: "available" | "missing" | "partial";
+    expected_count: number;
+    first: WeeklyScoreObservation | null;
+    last: WeeklyScoreObservation | null;
+    delta: number | null;
+    changes: { at: string; checks: DomainScoreCheck[] }[];
+    issues: ("window_gap" | "incomplete_observation" | "observation_gap" | "source_changed")[];
+  };
+  decisions: WeeklyUnavailable | { state: "available" | "empty"; marked_fixed: number; expected: number; false_positive: number };
+  risks: WeeklyUnavailable | ({ state: "available" | "empty" | "partial" | "stale"; observed_at: string } & (
+    { items: { id: number; severity: "critical" | "high"; rule: string | null; label: { text: string } | null; last_seen: string | null }[] }
+    | { counts: Record<"critical" | "high", number> }
+  ));
+};
+
 export type HomeSeverity = "critical" | "high" | "medium" | "low" | "unknown";
 export type TrendSeverity = Exclude<HomeSeverity, "unknown">;
 export type TrendCounts = Record<TrendSeverity, number>;

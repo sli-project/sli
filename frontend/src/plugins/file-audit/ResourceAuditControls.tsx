@@ -8,7 +8,7 @@ import type { FileAuditRow } from "./report";
 type Action = "apply" | "restore";
 type Target = {
   id: string; share: string; server: string; agent: string; source: string; scope: string; revision: number;
-  state: string; canRestore: boolean;
+  state: string; canRestore: boolean; restoreCount: number;
 };
 
 function target(row: FileAuditRow): Target | undefined {
@@ -16,9 +16,12 @@ function target(row: FileAuditRow): Target | undefined {
   if (typeof id !== "string" || typeof share_name !== "string" || typeof source_name !== "string"
     || typeof agent_id !== "string" || typeof source_instance_id !== "string" || typeof collection_scope_id !== "string"
     || typeof audit_revision !== "number" || typeof audit_state !== "string"
-    || audit_state === "applying" || audit_state === "restoring") return undefined;
+    || !Number.isSafeInteger(audit_revision) || row.audit_management_disabled === true || row.check_pending === true
+    || !["enabled", "disabled", "error"].includes(audit_state)) return undefined;
   return { id, share: share_name.slice(0, 256), server: source_name.slice(0, 256), agent: agent_id, source: source_instance_id,
-    scope: collection_scope_id, revision: audit_revision, state: audit_state, canRestore: audit_state === "enabled" || row.audit_can_restore === true };
+    scope: collection_scope_id, revision: audit_revision, state: audit_state,
+    restoreCount: typeof row.audit_restore_count === "number" ? row.audit_restore_count : 0,
+    canRestore: audit_state === "enabled" || row.audit_can_restore === true };
 }
 
 export function useResourceAuditControls(rows: FileAuditRow[], page: string, refresh: () => void) {
@@ -41,7 +44,9 @@ export function useResourceAuditControls(rows: FileAuditRow[], page: string, ref
   const targets = displayRows.flatMap(row => target(row) ?? []);
   const selected = targets.filter(row => selection.page === page && selection.ids.includes(row.id));
   const canChange = (action: Action, row: Target) => action === "apply"
-    ? row.state !== "enabled" : row.canRestore;
+    ? !row.restoreCount && row.state !== "enabled" : row.canRestore;
+  const incompleteRestore = selected.some(row => row.restoreCount > 0 &&
+    selected.filter(item => item.agent === row.agent).length !== row.restoreCount);
   const change = (action: Action) => {
     const affected = selected.filter(row => canChange(action, row));
     const groups = new Map<string, Target[]>();
@@ -92,7 +97,7 @@ export function useResourceAuditControls(rows: FileAuditRow[], page: string, ref
     });
   };
   const label = t("file-audit.resources.selectPage");
-  const column: TableColumn<FileAuditRow> | undefined = targets.length || displayRows.some(row => typeof row.audit_revision === "number") ? {
+  const column: TableColumn<FileAuditRow> | undefined = targets.length ? {
     key: "select", label, width: "3rem",
     renderHeader: () => <Checkbox aria-label={label} disabled={busy || targets.length === 0}
       checked={targets.length > 0 && targets.length === selected.length} indeterminate={selected.length > 0 && selected.length < targets.length}
@@ -111,8 +116,11 @@ export function useResourceAuditControls(rows: FileAuditRow[], page: string, ref
         {t(expanded ? "file-audit.audit.hide_disabled" : "file-audit.audit.show_disabled")}
       </Button></> : null}
     {column ? <>
-      <Button disabled={busy || !selected.some(row => canChange("apply", row))} onClick={() => change("apply")}>{t("file-audit.resources.enable")}</Button>
-      <Button disabled={busy || !selected.some(row => canChange("restore", row))} onClick={() => change("restore")}>{t("file-audit.resources.disable")}</Button>
+      {targets.some(row => canChange("apply", row)) ? <Button disabled={busy || !selected.some(row => canChange("apply", row))}
+        onClick={() => change("apply")}>{t("file-audit.resources.enable")}</Button> : null}
+      {targets.some(row => canChange("restore", row)) ? <Button disabled={busy || incompleteRestore || !selected.some(row => canChange("restore", row))}
+        onClick={() => change("restore")}>{t("file-audit.resources.disable")}</Button> : null}
+      {incompleteRestore ? <small>{t("file-audit.audit.restoreGroup")}</small> : null}
     </> : null}
   </> : undefined, errors };
 }

@@ -5,7 +5,7 @@ import { localizeReportCatalog, localizeReportDefinition, localizeReportResult, 
 import type { JournalValidationEvidence, ReportCatalogV2Dto, ReportDefinitionDto, ReportResultDto, ReportStateDetails } from "./report-v2-types";
 import type { SigmaLiveRulesResponse, SigmaValidationRequest, SigmaValidationResponse, SigmaRuleScope, SigmaRuleListResponse } from "./sigma-types";
 import type { PluginSettings } from "./plugin-settings-types";
-import type { DomainScore, DomainScoreHistory, HomePeriod, ProblemsTrendData } from "./home-period";
+import type { DomainScore, DomainScoreHistory, HomePeriod, HomeWeeklyReview, ProblemsTrendData } from "./home-period";
 import type { SoftwareResultDto, SoftwareReviewDto } from "./workstation-software-types";
 import type { AgentAuditPlan, AgentAuditPlanInput, AgentAuditPlanOption, DcAuditSetting, DcAuditTaskObservation, WorkstationAuditInput, WorkstationAuditPlan } from "./agent-audit-types";
 import type { NpsAuditPlan, NpsAuditRequest } from "./nps-audit-types";
@@ -107,10 +107,13 @@ export type AgentItem = {
   audit_plan_ready?: boolean;
   dc_dfs_supported?: boolean;
   dc_unavailable_event_ids?: number[];
+  host_integrity_audit_v1?: boolean;
+  workstation_sessions_v1?: boolean;
   dc_collection_suspended?: boolean;
   dc_optional_logs?: boolean;
   dc_ntlm_v1?: boolean;
   dc_auth_smb_v1?: boolean;
+  dc_firewall_audit_v1?: boolean;
   dc_auth_smb_manage_v1?: boolean;
   audit_plan_tasks?: DcAuditTaskObservation[];
   applied_collection_state?: "unknown" | "active" | "paused";
@@ -2351,6 +2354,10 @@ export const api = {
   agentPolicyHistory: (agentId: string, before: string) => request<{ policy_audit: AgentPolicyAuditEntry[]; policy_audit_next_cursor: string | null }>(
     `/api/v1/admin/agents?agent_id=${encodeURIComponent(agentId)}&history_before=${encodeURIComponent(before)}`),
   previewAgentAuditPlan: (body: AgentAuditPlanInput) => requestMutation<AgentAuditPlan>("/api/v1/admin/agents/audit-plan", "POST", body),
+  previewDefender: (body: import("./agent-audit-types").DefenderInput) =>
+    requestMutation<import("./agent-audit-types").DefenderPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
+  applyDefender: (body: import("./agent-audit-types").DefenderInput & { plan_sha256: string }) =>
+    requestMutation<{ status: "saved"; enabled: boolean }>("/api/v1/admin/agents/workstation-audit-plan/apply", "POST", body),
   previewWorkstationAuditPlan: (body: WorkstationAuditInput) => requestMutation<WorkstationAuditPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
   applyWorkstationAuditPlan: (body: WorkstationAuditInput & { plan_sha256: string }) =>
     requestMutation<{ policy_revision: number; status: "saved" }>("/api/v1/admin/agents/workstation-audit-plan/apply", "POST", body),
@@ -2415,6 +2422,11 @@ export const api = {
   homeDomainScoreHistory: (domain: number, signal?: AbortSignal) => {
     const query = new URLSearchParams({ contract: "v5", section: "score-history", domain_id: String(domain) });
     return request<DomainScoreHistory>(`/api/v1/home/summary?${query}`, signal);
+  },
+  homeWeeklyReview: (domain: string, zone: string, signal?: AbortSignal, print = false) => {
+    const query = new URLSearchParams({ contract: "v5", section: print ? "weekly-print" : "weekly-review", tz: zone });
+    if (domain) query.set("domain_id", domain);
+    return request<HomeWeeklyReview>(`/api/v1/home/summary?${query}`, signal);
   },
   homeDecisions: (params = new URLSearchParams()) => {
     const query = new URLSearchParams(params);
@@ -2541,6 +2553,9 @@ export const api = {
   updateNotificationChannel: (kind: string, body: { enabled: boolean; tls_mode: string; secret_ref: string; revision: number }) => requestMutation<{ item: import("./notification-types").NotificationChannel }>(`/api/v1/notification-channels/${encodeURIComponent(kind)}`, "POST", body),
   saveNotificationSubscription: (id: string | null, body: import("./notification-types").NotificationSubscriptionSave) => requestMutation<{ item: import("./notification-types").NotificationSubscription }>(`/api/v1/notification-subscriptions${id ? `/${encodeURIComponent(id)}` : ""}`, "POST", body),
   notificationSchedules: () => request<{ items: import("./notification-types").NotificationSchedule[] }>("/api/v1/notification-subscriptions/schedules"),
+  weeklyTelegram: () => request<import("./notification-types").WeeklyTelegramStatus>("/api/v1/notification-subscriptions/weekly-telegram"),
+  weeklyTelegramAction: (action: "enable" | "disable" | "begin" | "confirm" | "revoke",
+    body: Record<string, unknown>) => requestMutation<{ state: string }>(`/api/v1/notification-subscriptions/weekly-telegram/${action}`, "POST", body),
   saveNotificationSchedule: (id: string | null, body: import("./notification-types").NotificationScheduleInput & { revision?: number }) => requestMutation<{ item: import("./notification-types").NotificationSchedule }>(`/api/v1/notification-subscriptions/schedules${id ? `/${encodeURIComponent(id)}` : ""}`, "POST", body),
   testNotificationChannel: (id: string, problemId: string) => requestMutation<{ item: import("./notification-types").NotificationDelivery }>(`/api/v1/notification-subscriptions/${encodeURIComponent(id)}/test`, "POST", { problem_id: problemId }),
   platformSettings: () => request<{ items: PlatformSetting[] }>("/api/v1/platform-settings"),

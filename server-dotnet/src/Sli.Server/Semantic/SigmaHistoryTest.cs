@@ -17,6 +17,10 @@ internal sealed class SigmaHistoryTest : ISigmaHistoryReader, IAsyncDisposable
     private const string CeilingSql = "select public.sigma_test_ceiling411($1,$2,$3,$4)";
     private const string NextSql = "select * from public.sigma_test_next411($1,$2,$3,$4,$5,$6)";
     private const string PayloadSql = "select * from public.sigma_test_payload411($1,$2,$3,$4,$5,$6,$7)";
+    private const string CidrScopeSql = "select public.sigma_test_cidr_scope599($1,$2)";
+    private const string CidrCeilingSql = "select public.sigma_test_cidr_ceiling599($1,$2,$3,$4)";
+    private const string CidrNextSql = "select * from public.sigma_test_cidr_next599($1,$2,$3,$4,$5,$6)";
+    private const string CidrSchemaUnavailable = "sigma_test_cidr_schema_unavailable";
     private const string PermissionDenied = "permission_denied";
     private const string SnapshotChanged = "sigma_test_snapshot_changed";
     private readonly string job;
@@ -35,6 +39,7 @@ internal sealed class SigmaHistoryTest : ISigmaHistoryReader, IAsyncDisposable
 
     private sealed record Candidate(long Id, DateTimeOffset At, int Kind, string Channel, string? Provider,
         long? RecordId, string Sha, string? RepresentationSha);
+    private sealed record CidrCandidate(long Id, DateTimeOffset At, int Kind, string Sha, string? IpAddress);
 
     private SigmaHistoryTest(string job, string manifestSha, SigmaRule[] rules, Dictionary<string, int> ruleKinds,
         NpgsqlConnection access, NpgsqlConnection enumerator, NpgsqlTransaction snapshot,
@@ -74,7 +79,7 @@ internal sealed class SigmaHistoryTest : ISigmaHistoryReader, IAsyncDisposable
             var s = inputs[i];
             partitions[i].Validate();
             if (s.Start.Ticks % 10 != 0 || s.End.Ticks % 10 != 0 || s.Kinds.Length is < 1 or > 3
-                || s.Kinds.Except(kinds.Values).Any())
+                || s.Kinds.Except(kinds.Values).Any() || s.Kinds.Any(kind => CidrKind(kind)) && !s.Kinds.All(kind => CidrKind(kind)))
                 throw new InvalidDataException("sigma_history_request_invalid");
             if (inputs.Take(i).Any(prior => JsonNode.DeepEquals(prior.Scope, s.Scope) && s.Start < prior.End && prior.Start < s.End))
                 throw new InvalidDataException("sigma_history_partition_overlap");
@@ -86,6 +91,13 @@ internal sealed class SigmaHistoryTest : ISigmaHistoryReader, IAsyncDisposable
         try
         {
             await SetWorkerAsync(access, ct);
+            if (inputs.Any(input => CidrKind(input.Kinds[0])))
+            {
+                await using var available = Command(
+                    "select to_regprocedure('public.sigma_test_cidr_scope599(jsonb,integer[])') is not null", access);
+                if (await available.ExecuteScalarAsync(ct) is not true)
+                    throw new InvalidDataException(CidrSchemaUnavailable);
+            }
             if (!await CheckAccessAsync(access, inputs, ct)) throw new InvalidDataException(PermissionDenied);
             enumerator = await source.OpenConnectionAsync(ct);
             await SetWorkerAsync(enumerator, ct);
@@ -94,7 +106,8 @@ internal sealed class SigmaHistoryTest : ISigmaHistoryReader, IAsyncDisposable
                 await readOnly.ExecuteNonQueryAsync(ct);
             for (int i = 0; i < inputs.Length; i++)
             {
-                await using var ceiling = SelectionCommand(CeilingSql, enumerator, snapshot, inputs[i]);
+                string sql = CidrKind(inputs[i].Kinds[0]) ? CidrCeilingSql : CeilingSql;
+                await using var ceiling = SelectionCommand(sql, enumerator, snapshot, inputs[i]);
                 partitions[i] = partitions[i] with { HighWatermark = (long)(await ceiling.ExecuteScalarAsync(ct))! };
             }
             return new(job, manifestSha, rules.ToArray(), kinds, access, enumerator, snapshot, partitions,
@@ -151,6 +164,8 @@ internal sealed class SigmaHistoryTest : ISigmaHistoryReader, IAsyncDisposable
             var selection = selections[part.Key];
             if (!await CheckAccessAsync(access, [selection], ct))
                 throw new InvalidDataException(PermissionDenied);
+            if (CidrKind(selection.Kinds[0]))
+                return await ReadCidrAsync(part, selection, after, maxBytes, ct);
             var candidate = await ReadCandidateAsync(part, selection, after, ct);
             if (candidate is null) return null;
 
@@ -205,6 +220,38 @@ internal sealed class SigmaHistoryTest : ISigmaHistoryReader, IAsyncDisposable
         }
     }
 
+    private async Task<SigmaHistoryRecord?> ReadCidrAsync(SigmaHistoryPartition part, SigmaHistoryTestSelection selection,
+        long after, int maxBytes, CancellationToken ct)
+    {
+        var candidate = await ReadCidrCandidateAsync(enumerator, snapshot, selection, after, part.HighWatermark, ct);
+        if (candidate is null) return null;
+
+        // The bounded projection is the only persisted payload this path reads.
+        // Check it again on the fresh ACL connection before evaluating it.
+        var current = await ReadCidrCandidateAsync(access, null, selection, candidate.Id - 1, candidate.Id, ct);
+        if (current != candidate) throw new InvalidDataException(SnapshotChanged);
+        var reference = new JsonObject { ["storage_kind"] = part.StorageKind,
+            ["native_id"] = candidate.Id.ToString(CultureInfo.InvariantCulture), ["sha256"] = candidate.Sha };
+        var fields = new JsonObject { ["EventID"] = candidate.Kind };
+        if (candidate.IpAddress is not null) fields["IpAddress"] = candidate.IpAddress;
+        int bytes = System.Text.Encoding.UTF8.GetByteCount(fields.ToJsonString());
+        if (bytes > eventBytes)
+            return new(candidate.Id, reference, part.Scope, candidate.At, null, ["source_payload_oversized"], 1, candidate.Kind, true);
+        var mapped = bytes > maxBytes ? null : new SigmaEvent(candidate.Kind, "Security", "", candidate.At, fields, []);
+        return new(candidate.Id, reference, part.Scope, candidate.At, mapped, [], bytes, candidate.Kind);
+    }
+
+    private static async Task<CidrCandidate?> ReadCidrCandidateAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        SigmaHistoryTestSelection selection, long after, long ceiling, CancellationToken ct)
+    {
+        await using var command = SelectionCommand(CidrNextSql, connection, transaction, selection);
+        command.Parameters.AddWithValue(after);
+        command.Parameters.AddWithValue(ceiling);
+        await using var row = await command.ExecuteReaderAsync(ct);
+        return !await row.ReadAsync(ct) ? null : new(row.GetInt64(0), row.GetFieldValue<DateTimeOffset>(1),
+            row.GetInt32(2), row.GetString(3), row.IsDBNull(4) ? null : row.GetString(4));
+    }
+
     private async Task<Candidate?> ReadCandidateAsync(SigmaHistoryPartition part, SigmaHistoryTestSelection selection, long after, CancellationToken ct)
     {
         await using var command = SelectionCommand(NextSql, enumerator, snapshot, selection);
@@ -220,15 +267,23 @@ internal sealed class SigmaHistoryTest : ISigmaHistoryReader, IAsyncDisposable
     {
         foreach (var selection in inputs)
         {
-            await using var check = Command(ScopeSql, connection);
+            bool cidr = CidrKind(selection.Kinds[0]);
+            await using var check = Command(cidr ? CidrScopeSql : ScopeSql, connection);
             check.Parameters.AddWithValue(NpgsqlDbType.Jsonb, selection.Scope.ToJsonString());
             check.Parameters.AddWithValue(selection.Kinds);
-            if (await check.ExecuteScalarAsync(ct) is not true) return false;
+            try
+            {
+                if (await check.ExecuteScalarAsync(ct) is not true) return false;
+            }
+            catch (PostgresException error) when (cidr && error.SqlState == PostgresErrorCodes.UndefinedFunction)
+            {
+                throw new InvalidDataException(CidrSchemaUnavailable);
+            }
         }
         return true;
     }
 
-    private static NpgsqlCommand SelectionCommand(string sql, NpgsqlConnection connection, NpgsqlTransaction snapshot, SigmaHistoryTestSelection selection)
+    private static NpgsqlCommand SelectionCommand(string sql, NpgsqlConnection connection, NpgsqlTransaction? snapshot, SigmaHistoryTestSelection selection)
     {
         var command = Command(sql, connection, snapshot);
         command.Parameters.AddWithValue(NpgsqlDbType.Jsonb, selection.Scope.ToJsonString());
@@ -260,11 +315,21 @@ internal sealed class SigmaHistoryTest : ISigmaHistoryReader, IAsyncDisposable
             _ => false
         };
         long[] kinds = EventKinds(rule.Expression).Distinct().ToArray();
-        if (kinds.Length != 1 || kinds[0] is not (4698 or 4702 or 7045) || !RequiresKind(rule.Expression, kinds[0])
+        static bool HasCidr(SigmaExpression expr) => expr.Network is not null || expr.Args.Any(HasCidr);
+        if (kinds.Length != 1 || !RequiresKind(rule.Expression, kinds[0])
             || rule.LogSource != (kinds[0] == 7045 ? "system" : "security"))
+            throw new InvalidDataException("sigma_test_rule_kind_unsupported");
+        if (CidrKind(kinds[0]))
+        {
+            if (!HasCidr(rule.Expression) || rule.Fields.Any(field => field is not ("EventID" or "IpAddress")))
+                throw new InvalidDataException("sigma_test_rule_kind_unsupported");
+        }
+        else if (kinds[0] is not (4698 or 4702 or 7045))
             throw new InvalidDataException("sigma_test_rule_kind_unsupported");
         return (int)kinds[0];
     }
+
+    private static bool CidrKind(long kind) => kind is 4624 or 4625 or 4768 or 4769;
 
     public async ValueTask DisposeAsync()
     {

@@ -104,6 +104,9 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public string? FileAuditRetryVersion { get; init; }
     public bool DcAuditReportV1 { get; init; }
     public bool WorkstationAuditReportV1 { get; init; }
+    public bool HostIntegrityReport { get; init; }
+    public bool FirewallAudit { get; init; }
+    public bool SessionReport { get; init; }
     public bool NpsAuditReportV1 { get; init; }
     public bool NpsAuditManage { get; init; }
     public bool NtlmDcLog { get; init; }
@@ -131,14 +134,20 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         bool optionalLogs = supportsDcAudit && body["dc_optional_logs"] is JsonValue extra && extra.TryGetValue<bool>(out var capable) && capable;
         bool ntlm = optionalLogs && body["dc_ntlm_v1"] is JsonValue v && v.TryGetValue<bool>(out var log) && log;
         bool authSmb = optionalLogs && body[DcAuditPlan.AuthSmbCapability] is JsonValue a && a.TryGetValue<bool>(out var auditLogs) && auditLogs;
+        bool firewall = optionalLogs && body[DcFirewallAudit.Capability] is JsonValue firewallFlag
+            && firewallFlag.TryGetValue<bool>(out var firewallAudit) && firewallAudit;
         bool authSmbManagement = authSmb && body[DcAuthSmbSettings.Capability] is JsonValue mgmt && mgmt.TryGetValue<bool>(out var manages) && manages;
         if (!authSmbManagement && (control.DcAuthSmbSettings.Length > 0 || control.DcAuditGroups?.Any(group => DcAuthSmbSettings.OwnsGroup(group)) == true))
             throw new AgentException("agent_collection_policy_invalid");
         bool UnsupportedChannel(string name) => !optionalLogs && DcCursor.Optional(name)
-            || !ntlm && name == DcCursor.Ntlm || !authSmb && DcCursor.AuthSmbLog(name);
+            || !ntlm && name == DcCursor.Ntlm || !authSmb && DcCursor.AuthSmbLog(name) || !firewall && name == DcFirewallAudit.Channel;
         if (control.DcAuditGroups is not null && (!supportsDcAudit || DcAuditPlan.Channels(control.DcAuditGroups).Any(UnsupportedChannel)))
             throw new AgentException("agent_collection_policy_invalid");
         bool supportsWorkstationAudit = body["workstation_audit_report_v1"] is JsonValue wsFlag && wsFlag.TryGetValue<bool>(out var wsSupported) && wsSupported;
+        bool sessions = supportsWorkstationAudit && body[WorkstationSessions.Capability] is JsonValue sessionFlag
+            && sessionFlag.TryGetValue<bool>(out var enabledSessions) && enabledSessions;
+        if (control.WorkstationAuditGroups?.Contains(WorkstationSessions.Group) == true && !sessions)
+            throw new AgentException("agent_collection_policy_invalid");
         if (control.WorkstationAuditGroups is not null && !supportsWorkstationAudit)
             throw new AgentException("agent_collection_policy_invalid");
         if (body["assigned_modules"] is not JsonArray modules || modules.Count > 64) throw new AgentException("agent_module_config_invalid");
@@ -167,12 +176,16 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
                 var parsed = AdDcConfig.Parse(config, catalog);
                 if (parsed.Channels.Keys.Any(UnsupportedChannel) || !authSmb && parsed.AllowEventIds?.Any(DcAuditPlan.AuthSmbNewIds.Contains) == true)
                     throw new AgentException("agent_ad_dc_config_invalid");
+                if (!firewall && parsed.AllowEventIds?.Any(DcFirewallAudit.EventIds.Contains) == true)
+                    throw new AgentException("agent_ad_dc_config_invalid");
                 config["batch_size"] = Math.Min(parsed.BatchSize, control.BatchSize);
                 dc = config;
             }
             else if (moduleId == WorkstationsModule.ModuleId)
             {
                 var parsed = WorkstationPolicy.Parse(config);
+                if (!sessions && WorkstationSessions.EventIds.Any(parsed.SessionEnabled))
+                    throw new AgentException("agent_collection_policy_invalid");
                 config["batch_size"] = Math.Min(parsed.BatchSize, control.BatchSize);
                 workstation = config;
             }
@@ -200,6 +213,9 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         }
         return new((long)revision, control, (JsonArray)modules.DeepClone(), dc, workstation, request) {
             DcAuditReportV1 = supportsDcAudit, OptionalDcLogs = optionalLogs, NtlmDcLog = ntlm, AuthSmbDcLogs = authSmb, AuthSmbManagement = authSmbManagement, WorkstationAuditReportV1 = supportsWorkstationAudit,
+            SessionReport = sessions,
+            FirewallAudit = firewall,
+            HostIntegrityReport = body[HostIntegrityAudit.CapabilityKey] is JsonValue integrityFlag && integrityFlag.TryGetValue<bool>(out var integrity) && integrity,
             NpsAuditReportV1 = supportsNpsAudit, NpsAuditManage = manageNpsAudit,
             DcLdapAuditReportV1 = supportsLdapAudit,
             Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, UnsupportedModules = unsupported,

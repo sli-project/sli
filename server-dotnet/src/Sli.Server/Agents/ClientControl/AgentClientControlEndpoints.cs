@@ -73,7 +73,12 @@ public static class AgentClientControlEndpoints
                     ntlm: context.Request.Headers[DcAuditPlan.NtlmHeader].ToString() == "1",
                     authSmb: context.Request.Headers[DcAuditPlan.AuthSmbHeader].ToString() == "1",
                     authSmbManagement: context.Request.Headers[DcAuthSmbSettings.Header].ToString() == "1",
-                    dpapi: context.Request.Headers[DcDpapiAudit.SupportHeader].ToString() == "1");
+                    dpapi: context.Request.Headers[DcDpapiAudit.SupportHeader].ToString() == "1",
+                    fileSpn: context.Request.Headers[FileServerSpn.Header].ToString() == "1",
+                    hostIntegrity: context.Request.Headers[HostIntegrityAudit.Header].ToString() == "1",
+                    defender: context.Request.Headers[WorkstationDefender.Header].ToString() == "1",
+                    sessions: context.Request.Headers[WorkstationSessions.Header].ToString() == "1",
+                    firewall: context.Request.Headers[DcFirewallAudit.Header].ToString() == "1");
                 await ReportServerTrustAsync(agent,result);
                 if (result["assigned_modules"] is JsonArray modules && modules.OfType<JsonObject>().Any(module =>
                         module["module_id"]?.ToString() == WorkstationsModule.ModuleId && module["enabled"]?.GetValue<bool>() == true))

@@ -129,7 +129,7 @@ export function AccessCenterContent() {
     const option = grantOptions.data?.items.find((item) => item.report_key === key);
     setAllowedActions(option?.allowed_actions.includes("view") ? ["view"] : []);
     setFieldCategories(option?.field_categories.map((item) => item.key) ?? []);
-    setScopeKind("all");
+    setScopeKind(option?.scope_kinds[0] ?? "all");
     setScopeValues("");
   };
   const toggleChoice = (values: string[], value: string, setter: (next: string[]) => void) => setter(values.includes(value) ? values.filter((item) => item !== value) : [...values, value]);
@@ -268,7 +268,7 @@ export function AccessCenterContent() {
         <div className="sli-ds-field"><label htmlFor="grant-reason">{t("access.center.audit.basis")}</label>
           <input id="grant-reason" required value={reason} onChange={(event) => setReason(event.target.value)} placeholder={t("access.center.report.field.reason.placeholder")}/></div>
       </div>
-      {selectedGrant ? <p className="sli-ds-header__subtitle">{selectedGrant.purpose} · {t("access.center.report.dataset", { dataset: selectedGrant.dataset_key })}</p> : null}
+      {selectedGrant ? <p className="sli-ds-header__subtitle">{selectedGrant.report_key === "home.weekly-review" ? t("home.weekly.printGrantPurpose") : selectedGrant.purpose} · {t("access.center.report.dataset", { dataset: selectedGrant.dataset_key })}</p> : null}
       {scopeKind === "all" ? <p className="sli-ds-header__subtitle">{t("access.center.report.scopeAll")}</p> : null}
       {selectedGrant && effect === "allow" && missingForSubject.length
         ? <Note title={t("access.center.report.note.title")}>{t("access.center.report.note.text", { caps: missingForSubject.join(", ") })}</Note> : null}

@@ -12,17 +12,20 @@ internal sealed record ClientPolicyReport(JsonObject Output, JsonObject Probe, l
 internal static class AgentClientPolicy
 {
     internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false,
-        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false)
+        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false)
     {
         dcLdapAuditClientV1 &= dcAuditClientV1;
         dcCertificatesClientV1 &= dcAuditClientV1;
         optionalLogs &= dcAuditClientV1;
         ntlm &= optionalLogs;
         dpapi &= dcAuditClientV1;
+        sessions &= workstationAuditClientV1 && workstationAdmitted;
+        hostIntegrity &= dcAuditClientV1 || workstationAuditClientV1 && workstationAdmitted;
         authSmb &= optionalLogs;
+        firewall &= optionalLogs;
         authSmbManagement &= authSmb;
-        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1, optionalLogs, ntlm, authSmb, authSmbManagement, dpapi);
-        AgentWorkstationAuditConsent.Limit(effective, agent, workstationAuditClientV1, workstationAdmitted);
+        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1, optionalLogs, ntlm, authSmb, authSmbManagement, dpapi, hostIntegrity);
+        AgentWorkstationAuditConsent.Limit(effective, agent, workstationAuditClientV1, workstationAdmitted, hostIntegrity, sessions);
         var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(JsonSerializer.SerializeToElement(effective)).GetRawText())!.AsObject();
         if(!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=agent["assigned_modules"]!.DeepClone(),
@@ -34,8 +37,22 @@ internal static class AgentClientPolicy
         if (authSmb) result[DcAuditPlan.AuthSmbCapability] = true;
         if (authSmbManagement) result[DcAuthSmbSettings.Capability] = true;
         if (workstationAuditClientV1) result["workstation_audit_report_v1"] = true;
+        if (hostIntegrity) result[HostIntegrityAudit.CapabilityKey] = true;
+        if (firewall) result[DcFirewallAudit.Capability] = true;
+        if (sessions) result[WorkstationSessions.Capability] = true;
+        if ((!hostIntegrity || !sessions) &&
+            AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(),WorkstationsModule.ModuleId)?["config"] is JsonObject config)
+        {
+            int[] hidden = [.. hostIntegrity ? Array.Empty<int>() : HostIntegrityAudit.EventIds,
+                .. sessions ? Array.Empty<int>() : WorkstationSessions.EventIds];
+            RemoveUnavailableIds(config,hidden);
+            if (config["family_filters"] is JsonObject filters)
+                foreach (var filter in filters.Select(pair => pair.Value).OfType<JsonObject>()) RemoveUnavailableIds(filter,hidden);
+            if (config["rate_limits"] is JsonObject rates)
+                foreach (int id in hidden) rates.Remove(id.ToString(CultureInfo.InvariantCulture));
+        }
         if (dcLdapAuditClientV1) result["dc_ldap_audit_report_v1"] = true;
-        var unavailable = AgentDcAuditConsent.UnavailableExplicitIds(dcLdapAuditClientV1, dcCertificatesClientV1, dpapi);
+        var unavailable = AgentDcAuditConsent.UnavailableExplicitIds(dcLdapAuditClientV1, dcCertificatesClientV1, dpapi, hostIntegrity, firewall);
         if (unavailable.Length > 0)
         {
             // These profiles add IDs within existing channels. Strip IDs only
@@ -49,7 +66,7 @@ internal static class AgentClientPolicy
         }
         if(agent["source_host_id"] is JsonValue host && JsonRead.TryString(host,out var source) && source.Length>0)
             result["runtime_handoff"]=new JsonObject { ["source_host_id"]=source,["cursors"]=agent["runtime_resume"]?.DeepClone() ?? new JsonObject() };
-        AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1, optionalLogs, ntlm, authSmb);
+        AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1, optionalLogs, ntlm, authSmb, firewall);
         if (fileAuditHook && agent["file_audit"] is JsonObject audit && audit["request"] is JsonObject { Count: > 0 } request
             && (request["command"]?["action"]?.ToString() != "check" || request["config"]?["source_kind"]?.ToString() == "workstation"
                 || FileAuditResult.OfferCheck(agent, audit)))
@@ -61,6 +78,15 @@ internal static class AgentClientPolicy
         }
         return result;
     }
+    private static void RemoveUnavailableIds(JsonObject config,int[] hidden)
+    {
+        foreach (string key in new[] { "allow_event_ids", "deny_event_ids" })
+            if (config[key] is JsonArray ids)
+                for (int i = ids.Count - 1; i >= 0; i--)
+                    if (ids[i] is JsonValue id && id.TryGetValue<int>(out int code) && hidden.Contains(code))
+                        ids.RemoveAt(i);
+    }
+
     internal static ClientPolicyReport Report(JsonObject agent, JsonNode? body, DateTimeOffset now)
     {
         var probe=(JsonObject)agent["rights_probe"]!.DeepClone();

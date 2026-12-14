@@ -83,6 +83,11 @@ internal static class EventListProjection
     static JsonObject? Entry(JsonObject row)
     {
         string channel=Text(row["channel"]).Trim(),provider=Or(row["provider_name"],row["provider"]).Trim();
+        if (channel == Sli.Agent.Core.HostIntegrityAudit.Channel && provider == Sli.Agent.Core.HostIntegrityAudit.Provider
+            && Text(row["event_id"]) is "4778" or "4779")
+            return new JsonObject { ["channel"]=channel, ["provider_name"]=provider,
+                ["event_id"]=row["event_id"]?.DeepClone(),
+                ["title"]=Text(row["event_id"])=="4778" ? "Сеанс переподключён" : "Сеанс отключён" };
         return Catalog.Value.Where(e=>Text(e["event_id"])==Text(row["event_id"]) && (Text(e["channel"])=="" || Text(e["channel"]).Equals(channel,StringComparison.OrdinalIgnoreCase)) && (Text(e["provider_name"])=="" || Text(e["provider_name"]).Equals(provider,StringComparison.OrdinalIgnoreCase))).OrderByDescending(e=>(Text(e["channel"]).Length>0?1:0)+(Text(e["provider_name"]).Length>0?1:0)).FirstOrDefault();
     }
     internal static JsonObject Project(JsonObject row)

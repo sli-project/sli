@@ -22,7 +22,7 @@ internal sealed partial class SemanticProduction
             var available = linked.Select(x => Guid.Parse(x.Text("normalized_event_id")!)).ToHashSet();
             if (p.Evidence.Length == 0 || p.Evidence.Any(id => !available.Contains(id))) throw new InvalidDataException("scenario_evidence_not_linked_to_source");
         }
-        await VerifyNative(session, p.Native, ct);
+        await VerifyNative(session, p.Native, ct, p.TaskProof);
         await session.QueryAsync("select pg_advisory_xact_lock(hashtextextended($1,0))", ct, p.Identity);
         byte[] identity = Convert.FromHexString(p.Identity), contribution = Convert.FromHexString(p.Contribution), step = Convert.FromHexString(p.Step);
         var replay = (await session.QueryAsync("select * from semantic_risk_contributions where contribution_key=$1", ct, contribution)).FirstOrDefault();
@@ -204,7 +204,7 @@ internal sealed partial class SemanticProduction
             await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding3, ct, sid);
             var contributions = await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding4, ct, sid);
             if (contributions.Count == 0 || contributions.Any(x => !x.Flag("admitted") || x.Text("lifecycle_status") is not ("shadow" or "enabled") || string.IsNullOrEmpty(x.Text("policy_sha256")) || x.Text("policy_sha256") != x.Text("definition_sha256"))) throw new InvalidOperationException("finding_contributions_not_admitted");
-            await VerifyNative(session, await ScenarioNative(session, sid, ct), ct);
+            await VerifyNative(session, await ScenarioNative(session, sid, ct, p.TaskProof), ct, p.TaskProof);
         }
         string fingerprint = "semantic:" + scenario.Text("scenario_key"), rule = "semantic." + scenario.Text("scenario_kind"); var strict = scenario["strict_keys_json"]!.AsObject(); string? actor = strict.Text("actor") ?? strict.Text("session_principal"), target = strict.Text("target_entity") ?? strict.Text("container_entity"), source = strict.Text("source_host") ?? strict.Text("source_ip");
         if (p.DcCatalogEvidence is { } dcEvidence)
@@ -273,11 +273,12 @@ internal sealed partial class SemanticProduction
         }
         else
         {
-            var native = await ScenarioNative(session, sid, ct); await VerifyNative(session, native, ct);
+            var native = await ScenarioNative(session, sid, ct, p.TaskProof); await VerifyNative(session, native, ct, p.TaskProof);
             foreach (var reference in native)
             {
                 var scope = reference!["scope"]!;
-                var linked = await session.QueryAsync("select public.link_finding_evidence_ref($1,$2,$3,$4,$5,$6,$7,$8,$9) as added",
+                var linked = p.TaskProof is not null ? await p.TaskProof.Link(session, job, id, sid, ct)
+                    : await session.QueryAsync("select public.link_finding_evidence_ref($1,$2,$3,$4,$5,$6,$7,$8,$9) as added",
                     ct, id, Guid.Parse(scope.Text("installation_id")!), scope.Text("plugin_id"), scope.Text("source_instance_id"),
                     scope.Text("source_generation"), scope.Text("collection_scope_id"), reference.Text("storage_kind"),
                     reference.Text("native_id"), reference.Text("sha256"));
@@ -422,9 +423,17 @@ internal sealed partial class SemanticProduction
             on conflict do nothing
             """, ct, scenario, finding);
     }
-    private static async Task<JsonArray> ScenarioNative(ISemanticSession session, Guid scenario, CancellationToken ct)
+    private static async Task<JsonArray> ScenarioNative(ISemanticSession session, Guid scenario, CancellationToken ct, PendingTaskProof? proof)
     {
         var documents = await session.QueryAsync("select s.source_kind,d.document_json as detection,q.document_json as qw from semantic_scenario_steps s left join semantic_detection_matches d on d.match_id=s.detection_match_id left join semantic_qw_signals q on q.signal_id=s.qw_signal_id where s.scenario_id=$1 and s.source_kind in('detection_match','qw_signal') order by s.occurred_at_utc,s.step_id", ct, scenario); var result = new JsonArray();
+        if (proof is not null)
+        {
+            if (documents.Count != 1 || documents[0].Text("source_kind") != "qw_signal"
+                || !JsonNode.DeepEquals(proof.Document, documents[0]!["qw"]))
+                throw new InvalidDataException("dc_task_step_conflict");
+            await VerifyQWContext(session, proof.Document, ct);
+            return proof.Document["evidence_refs"]!.DeepClone().AsArray();
+        }
         foreach (var row in documents)
         {
             if (row.Text("source_kind") == "detection_match") result.Add(row!["detection"]!["evidence"].Copy());

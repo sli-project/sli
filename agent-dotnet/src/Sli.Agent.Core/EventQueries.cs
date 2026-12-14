@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using Sli.Agent.Protocol;
 
 namespace Sli.Agent.Core;
@@ -8,33 +9,45 @@ namespace Sli.Agent.Core;
 /// </summary>
 public static class EventQueries
 {
+    private const int DirectComparisonLimit = 20;
+    private const int SelectComparisonBudget = 16;
+    private sealed record Clause(string Text, int Comparisons = 1);
+
     /// <summary>Use exact IDs for optional DC logs and a compact prefilter for Security and DFS Replication.</summary>
-    public static string? CatalogFilter(string channel, ChannelProgress progress, EventCatalog catalog)
+    public static string? CatalogFilter(string channel, ChannelProgress progress, EventCatalog catalog,
+        IReadOnlySet<int>? firewallSecurity = null)
     {
-        if (DcCursor.Optional(channel))
-        {
-            var allowed = catalog.EventIds(channel).Select(id => $"EventID={id}").ToList();
-            if (progress.Bookmark.Length > 0 && progress.RecordId is { } saved) allowed.Add($"EventRecordID={saved}");
-            return string.Join(" or ", allowed);
-        }
+        var clauses = CatalogClauses(channel, catalog, firewallSecurity);
+        return clauses is null ? null : WithAnchor(clauses, progress);
+    }
+
+    private static Clause[]? CatalogClauses(string channel, EventCatalog catalog, IReadOnlySet<int>? firewallSecurity)
+    {
+        if (DcCursor.Optional(channel)) return catalog.EventIds(channel).Select(id => new Clause($"EventID={id}")).ToArray();
         if (channel is not ("Security" or DcCursor.DfsReplication)) return null;
         var groups = new List<List<int>>();
-        foreach (var id in catalog.EventIds(channel))
+        foreach (var id in catalog.EventIds(channel).Where(id => channel != "Security" || !DcFirewallAudit.SecurityIds.Contains(id)))
         {
             // Keep 4662 separate so its neighbouring file-access events never widen the DC query.
-            if (groups.Count > 0 && id - groups[^1][^1] <= 16 && id != 4662 && groups[^1][^1] != 4662) groups[^1].Add(id);
+            // An ordinary range must not span an opt-in Firewall event.
+            if (groups.Count > 0 && id - groups[^1][^1] <= 16 && id != 4662 && groups[^1][^1] != 4662
+                && (channel != "Security" || !DcFirewallAudit.SecurityIds.Any(optional => optional > groups[^1][^1] && optional < id)))
+                groups[^1].Add(id);
             else groups.Add([id]);
         }
         var terms = groups.Select(group => group.Count == 1
-            ? $"EventID={group[0]}"
-            : $"(EventID >= {group[0]} and EventID <= {group[^1]})").ToList();
-        // A pre-upgrade bookmark may point at a filtered-out event: keep that anchor queryable.
-        if (progress.Bookmark.Length > 0 && progress.RecordId is { } anchor) terms.Add($"EventRecordID={anchor}");
-        return string.Join(" or ", terms);
+            ? new Clause($"EventID={group[0]}")
+            : new Clause($"(EventID >= {group[0]} and EventID <= {group[^1]})", 2)).ToList();
+        if (channel == "Security" && firewallSecurity is not null)
+            terms.AddRange(DcFirewallAudit.SecurityIds.Where(firewallSecurity.Contains).Select(id => new Clause($"EventID={id}")));
+        return terms.ToArray();
     }
 
-    public static string Build(string channel, ChannelProgress progress, EventCatalog catalog) =>
-        Build(progress, CatalogFilter(channel, progress, catalog));
+    public static string Build(string channel, ChannelProgress progress, EventCatalog catalog, IReadOnlySet<int>? firewallSecurity = null) =>
+        Build(progress, CatalogFilter(channel, progress, catalog, firewallSecurity));
+
+    public static string BuildWindows(string channel, ChannelProgress progress, EventCatalog catalog, IReadOnlySet<int>? firewallSecurity = null) =>
+        BuildWindows(channel, progress, CatalogClauses(channel, catalog, firewallSecurity));
 
     public static string BuildWorkstation(string channel, ChannelProgress progress, WorkstationPolicy policy)
     {
@@ -42,29 +55,70 @@ public static class EventQueries
         if (index < 0) throw new AgentException("agent_workstations_channel_invalid");
         var terms = WorkstationPolicy.FamilyEvents.SelectMany(family => family.Value
             .Where(id => WorkstationPolicy.ChannelEvents[index].Contains(id) && policy.EventEnabled(id, family.Key)))
-            .Select(id => $"EventID={id}").ToList();
-        if (progress.Bookmark.Length > 0 && progress.RecordId is { } anchor) terms.Add($"EventRecordID={anchor}");
-        return Build(progress, terms.Count > 0 ? string.Join(" or ", terms) : "EventRecordID=0");
+            .Distinct().Select(id => new Clause($"EventID={id}")).ToArray();
+        return BuildWindows(channel, progress, terms);
     }
 
-    private static string Build(ChannelProgress progress, string? filter)
+    private static string BuildWindows(string channel, ChannelProgress progress, Clause[]? clauses)
     {
-        var hasBookmark = progress.Bookmark.Length > 0;
-        var after = progress.RecordId;
-        var selector = hasBookmark || after is null ? "*" : $"*[System[EventRecordID > {after}]]";
-        if (filter is not null)
+        if (clauses is null) return Build(progress, null);
+        long? anchor = Anchor(progress);
+        var bounds = Bounds(progress);
+        int comparisons = clauses.Sum(clause => clause.Comparisons) + bounds.Count + (anchor is null ? 0 : 1);
+        if (comparisons <= DirectComparisonLimit) return Build(progress, WithAnchor(clauses, progress));
+
+        // One native query on one channel. Each selector covers a disjoint
+        // set of event IDs, with a separate selector for the seek record.
+        var query = new XElement("Query", new XAttribute("Id", 0), new XAttribute("Path", channel));
+        void AddSelect(string filter, IEnumerable<string> conditions) =>
+            query.Add(new XElement("Select", new XAttribute("Path", channel), Selector(filter, conditions)));
+        if (anchor is { } saved) AddSelect($"EventRecordID={saved}", bounds);
+        var dataBounds = new List<string>(bounds);
+        if (anchor is { } existing) dataBounds.Add($"EventRecordID != {existing}");
+        var terms = new List<string>();
+        int used = dataBounds.Count;
+        foreach (var clause in clauses)
         {
-            var bound = hasBookmark || after is null ? string.Empty : $" and EventRecordID > {after}";
-            selector = $"*[System[({filter}){bound}]]";
+            if (used + clause.Comparisons > SelectComparisonBudget)
+            {
+                AddSelect(string.Join(" or ", terms), dataBounds);
+                terms.Clear();
+                used = dataBounds.Count;
+            }
+            terms.Add(clause.Text);
+            used += clause.Comparisons;
         }
-        var bounds = new List<string>();
-        if (progress.SinceUtc is not null && !hasBookmark) bounds.Add($"TimeCreated[@SystemTime >= '{UtcText(progress.SinceUtc)}']");
-        if (progress.BeforeUtc is not null) bounds.Add($"TimeCreated[@SystemTime < '{UtcText(progress.BeforeUtc)}']");
-        if (bounds.Count == 0) return selector;
-        if (after is not null && !hasBookmark) bounds.Add($"EventRecordID > {after}");
-        if (filter is not null) bounds.Add($"({filter})");
-        return "*[System[" + string.Join(" and ", bounds) + "]]";
+        if (terms.Count != 0) AddSelect(string.Join(" or ", terms), dataBounds);
+        return new XElement("QueryList", query).ToString(SaveOptions.DisableFormatting);
     }
+
+    private static long? Anchor(ChannelProgress progress) => progress.Bookmark.Length > 0 ? progress.RecordId : null;
+
+    private static string WithAnchor(Clause[] clauses, ChannelProgress progress)
+    {
+        var terms = clauses.Select(clause => clause.Text).ToList();
+        // The saved record may no longer pass the current event filter.
+        if (Anchor(progress) is { } anchor) terms.Add($"EventRecordID={anchor}");
+        return terms.Count > 0 ? string.Join(" or ", terms) : "EventRecordID=0";
+    }
+
+    private static List<string> Bounds(ChannelProgress progress)
+    {
+        bool hasBookmark = progress.Bookmark.Length > 0;
+        var bounds = new List<string>();
+        if (!hasBookmark && progress.RecordId is { } after) bounds.Add($"EventRecordID > {after}");
+        if (!hasBookmark && progress.SinceUtc is not null) bounds.Add($"TimeCreated[@SystemTime >= '{UtcText(progress.SinceUtc)}']");
+        if (progress.BeforeUtc is not null) bounds.Add($"TimeCreated[@SystemTime < '{UtcText(progress.BeforeUtc)}']");
+        return bounds;
+    }
+
+    private static string Selector(string? filter, IEnumerable<string> bounds)
+    {
+        string[] conditions = filter is null ? bounds.ToArray() : [$"({filter})", .. bounds];
+        return conditions.Length == 0 ? "*" : "*[System[" + string.Join(" and ", conditions) + "]]";
+    }
+
+    private static string Build(ChannelProgress progress, string? filter) => Selector(filter, Bounds(progress));
 
     private static string UtcText(string text)
     {

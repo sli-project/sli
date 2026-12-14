@@ -75,12 +75,12 @@ internal static class DcAuditEvents
 
     // Populate the card from the same scoped, hash-matched event used to
     // authorize publication, never from a free-form value in the signal.
-    internal static async Task ReadFacts(ISemanticSession session, JsonObject document, JsonObject strict, CancellationToken ct)
+    internal static async Task ReadFacts(ISemanticSession session, JsonObject document, JsonObject strict, CancellationToken ct, PendingTaskProof? proof = null)
     {
         var policy = AttackPrecursors.Validate(document);
         var reference = DetectionRef.Read(document["evidence_refs"]!.AsArray().Single());
         var at = D.Time(document["occurred_at_utc"]);
-        var evidence = (await session.QueryAsync("""
+        var evidence = proof?.Evidence ?? (await session.QueryAsync("""
             select event_id,source_xml from public.read_t109_native($1::jsonb,$2,$2)
             where native_id=$3 and sha256=$4
             """, ct, reference.Scope.Document, at, reference.NativeId, reference.Sha256)).Single();

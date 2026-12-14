@@ -36,6 +36,7 @@ public static class HomeSummaryEndpoints
             }
             var clock = services.GetService<TimeProvider>() ?? TimeProvider.System;
             var query = HomeSummaryQuery.Parse(context.Request.Query, clock.GetUtcNow()) with { Language = context.Request.Headers.AcceptLanguage.ToString() };
+            if (query.Section is "weekly-review" or "weekly-print") context.Response.Headers.CacheControl = "no-store";
             var payload = await services.GetRequiredService<HomeSummaryService>().BuildAsync(principal, query, ct);
             await DomainHttp.WriteAsync(context, payload, 200, ct);
         }

@@ -12,6 +12,7 @@ namespace Sli.Server.InstallationSetup;
 // completeness evidence are independent. Never infer delivery from last_seen.
 public static class SetupCollectionHealth
 {
+    private static readonly Lazy<EventCatalog> DcCatalog = new(EventCatalog.Load);
     static string T(JsonNode? n) => InstallationPackages.Text(n);
     static bool B(JsonNode? n) => n is JsonValue v && v.TryGetValue<bool>(out bool b) && b;
     static long N(JsonNode? n, long fallback = 0) => n is JsonValue v && v.TryGetValue<long>(out long l) ? l
@@ -61,8 +62,9 @@ public static class SetupCollectionHealth
         {
             var configured = config["channels"] as JsonObject;
             // An implicit or partial legacy assignment only defaulted the first three channels on.
-            return AdDcConfig.PolicyChannels(configured).Where((channel, index) => B(configured?[channel])
-                || index < DcCursor.LegacyChannelCount && configured?[channel] is null).ToArray();
+            return AdDcConfig.PolicyChannels(configured).Where((channel, index) =>
+                (B(configured?[channel]) || index < DcCursor.LegacyChannelCount && configured?[channel] is null)
+                && (channel != DcFirewallAudit.Channel || HasFirewallOperationalEvents(config))).ToArray();
         }
         if (module is "sli.vpn-nps" or "sli.radius-accounting")
         {
@@ -75,6 +77,14 @@ public static class SetupCollectionHealth
         if (module != "sli.workstations") return [];
         var workstation = WorkstationPolicy.Parse(config);
         return Enumerable.Range(0, WorkstationPolicy.Channels.Length).Where(workstation.ChannelEnabled).Select(i => WorkstationPolicy.Channels[i]).ToArray();
+    }
+    private static bool HasFirewallOperationalEvents(JsonObject config)
+    {
+        try
+        {
+            return AdDcConfig.Parse(config, DcCatalog.Value).AllowEventIds?.Any(DcFirewallAudit.OperationalIds.Contains) == true;
+        }
+        catch (AgentException) { return false; }
     }
     static long Budget(string module, JsonObject config, long interval, int channels)
     {
