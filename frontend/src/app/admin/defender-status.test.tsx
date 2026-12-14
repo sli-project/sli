@@ -20,7 +20,7 @@ const snapshot: DefenderPlan = {
   state: "observed", enabled: true, fresh_seconds: 120,
   observation: {
     revision: 4, observed_at: "2026-09-02T12:00:00Z", from_utc: "2026-09-01T12:00:00Z",
-    engine_version: "1.1.321.4", snapshot: { state: "available", components: { antivirus_enabled: true, tamper_protected: false } },
+    engine_version: "1.1.12345.4", snapshot: { state: "available", components: { antivirus_enabled: true, tamper_protected: false } },
     journal: "partial", counts: { "1116": 2, "1117": 1, "1122": 4, "5013": 1, "999": 9 },
   },
 };
@@ -41,7 +41,7 @@ it("requires a separate confirmation and never includes a Windows write in the D
 it("keeps separate facts for detections, actions, blocked changes, current state and incomplete sampling", async () => {
   vi.spyOn(api,"previewDefender").mockResolvedValue(snapshot);
   open();
-  expect(await screen.findByText("1.1.321.4")).toBeTruthy();
+  expect(await screen.findByText("1.1.12345.4")).toBeTruthy();
   expect(screen.getByText(t("agents.defender.offValue"))).toBeTruthy();
   expect(screen.getByText(t("agents.defender.partial"))).toBeTruthy();
   expect(screen.getByText(t("agents.defender.interpret"))).toBeTruthy();
@@ -56,7 +56,7 @@ it.each(["hidden","upgrade","changed","no_current_report","off","offline","pause
     await waitFor(()=>expect(preview).toHaveBeenCalled());
     if (state==="hidden") await waitFor(()=>expect(screen.queryByText(t("agents.defender.title"))).toBeNull());
     else await screen.findByRole("status");
-    expect(screen.queryByText("1.1.321.4")).toBeNull();
+    expect(screen.queryByText("1.1.12345.4")).toBeNull();
     expect(screen.queryByText(/1116/)).toBeNull();
     if (state!=="off") expect(screen.queryByRole("button")).toBeNull();
   });
@@ -65,5 +65,5 @@ it("expires a stale response even before the next network reply", async () => {
   vi.spyOn(api,"previewDefender").mockResolvedValue({...snapshot,fresh_seconds:0});
   open();
   await screen.findByText(t("agents.defender.no_current_report"));
-  expect(screen.queryByText("1.1.321.4")).toBeNull();
+  expect(screen.queryByText("1.1.12345.4")).toBeNull();
 });

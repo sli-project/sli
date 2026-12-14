@@ -87,9 +87,10 @@ public sealed class SetupAgentCollectionTests
         Assert.Equal(smbChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
 
         channels[DcCursor.AuthenticationPolicy] = true;
-        Assert.Equal(DcCursor.AllChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
+        string[] authSmbChannels = [.. ntlmChannels, DcCursor.AuthenticationPolicy, DcCursor.SmbAudit];
+        Assert.Equal(authSmbChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
         var checks = Source()["modules"]![0]!["channels"]!.AsArray();
-        Assert.Equal(DcCursor.AllChannels, checks.Select(row => T(row!["channel"])));
+        Assert.Equal(authSmbChannels, checks.Select(row => T(row!["channel"])));
         foreach (string channel in new[] { DcCursor.AuthenticationPolicy, DcCursor.SmbAudit })
         {
             var check = Assert.Single(checks, row => T(row!["channel"]) == channel)!;
@@ -110,6 +111,51 @@ public sealed class SetupAgentCollectionTests
         channels[DcCursor.DnsAudit] = false;
         channels[DcCursor.DfsReplication] = false;
         Assert.Equal(DcCursor.Channels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
+        Assert.Equal("current", T(Source()["state"]));
+    }
+
+    [Theory]
+    [InlineData(null, "[2004]", true, false)]
+    [InlineData("false", "[2004]", true, false)]
+    [InlineData("\"true\"", "[2004]", true, false)]
+    [InlineData("true", null, true, false)]
+    [InlineData("true", "[]", true, false)]
+    [InlineData("true", "[4954,5157]", true, false)]
+    [InlineData("true", "[\"2004\"]", true, false)]
+    [InlineData("true", "[2004,42424]", true, false)]
+    [InlineData("true", "[2004]", false, false)]
+    [InlineData("true", "[2004]", true, true)]
+    public void Setup_checks_firewall_only_for_a_valid_explicit_operational_subscription(
+        string? channelFlag, string? eventIds, bool completeShape, bool expected)
+    {
+        var now = DateTimeOffset.Parse(Stamp);
+        var agents = Agents();
+        agents[0]!["created_at"] = now.AddHours(-1).ToString("O");
+        agents[0]!["last_seen"] = Stamp;
+        var config = agents[0]!["assigned_modules"]![0]!["config"]!.AsObject();
+        config["connect_address"] = "dc.example.test";
+        string[] historical = ["Security", "System", "Directory Service"];
+        var channels = config["channels"]!.AsObject();
+        channels["System"] = true;
+        channels["Directory Service"] = true;
+        if (channelFlag is not null) channels[DcFirewallAudit.Channel] = JsonNode.Parse(channelFlag);
+        if (!completeShape) channels.Remove("System");
+        if (eventIds is not null) config["allow_event_ids"] = JsonNode.Parse(eventIds);
+
+        string[] requested = expected ? [.. historical, DcFirewallAudit.Channel] : historical;
+        Assert.Equal(requested, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
+        JsonObject Stream(string channel) => new()
+        {
+            ["agent_id"] = "agent-1", ["module_id"] = Dc, ["revision"] = "1", ["channel"] = channel,
+            ["last_packet_at"] = Stamp, ["last_import_at"] = Stamp,
+        };
+        var streams = new JsonArray(historical.Select(channel => (JsonNode?)Stream(channel)).ToArray());
+        JsonNode Source() => Assert.Single(SetupCollectionHealth.View(agents, streams, now)["items"]!.AsArray())!;
+        var checks = Source()["modules"]![0]!["channels"]!.AsArray();
+        Assert.Equal(requested, checks.Select(row => T(row!["channel"])));
+        if (expected)
+            Assert.Equal("packet_missing", T(Assert.Single(checks, row => T(row!["channel"]) == DcFirewallAudit.Channel)!["failure_reason"]));
+        streams.Add(Stream(DcFirewallAudit.Channel));
         Assert.Equal("current", T(Source()["state"]));
     }
 
