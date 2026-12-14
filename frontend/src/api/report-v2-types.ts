@@ -2,6 +2,16 @@ import type { ApiMessage } from "../i18n/messages";
 
 /** Wire types of /api/v2/reports (ADR 0010). */
 
+export type JournalValidationEvidence = { state: "choose_domain" } | { state: "outside_window" } | { state: "unavailable" } | {
+  state: "available";
+  from_utc: string;
+  to_utc: string;
+  as_of_utc: string;
+  readable_recorders: number;
+  counted_state: "included" | "restricted" | "unavailable";
+  buckets: Array<{ at: string; wrong_password: string; exact_unknown: string; counted_unknown: string | null }>;
+};
+
 export type ReportParamKind = "text" | "choice" | "multichoice" | "period" | "int" | "domain";
 export type ReportColumnKind = "text" | "number" | "datetime" | "date" | "boolean" | "code" | "list" | "state";
 export type ReportResultState = "ok" | "empty" | "denied" | "not_collected" | "partial" | "processing" | "stale" | "error";

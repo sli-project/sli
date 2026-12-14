@@ -15,6 +15,7 @@ import { preserveNavigationView } from "../navigation";
 import { safeInvestigationReturnTo } from "../investigation-context";
 import { readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets } from "../workspace-period";
 import { CopyFactsButton } from "./DetailSection";
+import { JournalValidationEvidence } from "./JournalValidationEvidence";
 import { withReturnTo } from "./legacy";
 import { ReportDenied } from "./ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../first-ad-source";
@@ -683,6 +684,9 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       busy={data.isFetching && !data.isLoading} drawer={!wide ? drawer : undefined} inlineDrawer={wide ? drawer : undefined}>
       <TabPanel>{overview && windowBounds && typeof first?.journal_change_count === "number" && first.journal_change_count > 0
         ? <a href={`/app/report/security.events.chains?${overviewLinks}`}>{journalText("changes_in_period", { count: formatNumber(first.journal_change_count) })}</a> : null}
+        {(overview || active === "authentication" || active === "failures") && !finding && windowBounds && !failed &&
+          <JournalValidationEvidence domain={typeof values.domain === "string" ? values.domain : ""}
+            from={windowBounds.from} to={windowBounds.to}/>}
         {content}{data.isFetchNextPageError ? <div role="alert">{loadFailure}</div> : null}
         {summaryFailed ? <div role="status">{journalText("summary_failed")} <Button onClick={() => void summary.refetch()}>{t("state.retry")}</Button></div> : null}
         {csv.data?.truncated && csv.data.input === fixedParams.toString() ? <span role="status">{journalText("export_truncated")}</span> : null}
