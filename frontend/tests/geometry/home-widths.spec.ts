@@ -27,7 +27,7 @@ for (const width of [1000, 1366]) {
     await expect(page.getByText('5 из 17 в подборке')).toBeVisible();
     await expect(page.getByText('Примеры из доступных отчётов об изменениях в домене, паролях и групповых политиках.')).toBeVisible();
     await expect(page.getByText(/Показано 1–50 из 55/)).toBeVisible();
-    await expect(page.locator('[data-problems-trend]')).toContainText('55');
+    await expect(page.locator('[data-problems-trend] .sli-ds-analytics-widget__count')).toHaveText('52');
     await expect(page.getByText('Примеры из доступных отчётов об AD, пользователях, компьютерах и групповых политиках.')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
     await page.evaluate(() => document.fonts.ready);
@@ -44,31 +44,32 @@ async function checkBox(locator: Locator, expected: number[]) {
   });
 }
 
+// The current dashboard includes the domain assessment and weekly review above the queue.
 const layout: Record<number, { widgets: number[][]; modes: number[][]; table: number[]; columns: number[];
   filters: number[]; searchWidth: number }> = {
   1000: {
-    widgets: [[240, 146, 216, 214], [468, 146, 516, 197], [240, 372, 744, 123]],
-    modes: [[704, 156, 89, 24], [795, 156, 62, 24]],
-    table: [241, 597, 885, 35], columns: [32, 96, 104, 94, 220, 84, 98, 75, 82],
-    filters: [253, 516, 471, 32], searchWidth: 214,
+    widgets: [[240, 146, 193, 235], [441, 146, 296, 233], [746, 146, 238, 220]],
+    modes: [[452, 178, 81, 24], [535, 178, 54, 24]],
+    table: [241, 527, 742, 35], columns: [26, 94, 80, 76, 168, 67, 96, 65, 70],
+    filters: [253, 446, 471, 32], searchWidth: 214,
   },
   1280: {
     widgets: [[240, 146, 215, 214], [467, 146, 519, 197], [998, 146, 266, 222]],
     modes: [[704, 156, 89, 24], [795, 156, 62, 24]],
-    table: [241, 470, 1022, 35], columns: [32, 96, 104, 123, 301, 102, 107, 75, 82],
-    filters: [253, 389, 471, 32], searchWidth: 240,
+    table: [241, 556, 1022, 35], columns: [32, 96, 104, 123, 301, 102, 107, 75, 82],
+    filters: [253, 475, 471, 32], searchWidth: 240,
   },
   1366: {
     widgets: [[240, 146, 233, 214], [485, 146, 564, 197], [1061, 146, 289, 222]],
     modes: [[722, 156, 89, 24], [813, 156, 62, 24]],
-    table: [241, 430, 1108, 35], columns: [32, 100, 104, 133, 355, 111, 116, 75, 82],
-    filters: [253, 389, 471, 32], searchWidth: 160,
+    table: [241, 516, 1108, 35], columns: [32, 100, 104, 133, 355, 111, 116, 75, 82],
+    filters: [253, 475, 471, 32], searchWidth: 160,
   },
   1600: {
     widgets: [[240, 106, 282, 214], [534, 106, 688, 197], [1235, 106, 349, 222]],
     modes: [[771, 116, 89, 24], [862, 116, 62, 24]],
-    table: [241, 390, 1342, 35], columns: [32, 121, 121, 161, 443, 134, 141, 90, 99],
-    filters: [253, 349, 519, 32], searchWidth: 231,
+    table: [241, 476, 1342, 35], columns: [32, 121, 121, 161, 443, 134, 141, 90, 99],
+    filters: [253, 435, 519, 32], searchWidth: 231,
   },
 };
 
@@ -135,7 +136,12 @@ for (const width of [1000, 1280, 1366, 1600]) {
     expect(Math.round((await page.locator('[data-queue-search]').boundingBox())!.width)).toBe(expected.searchWidth);
     await checkBox(page.locator('[data-queue-tools] .sli-ds-filter-chips'), expected.filters);
     await checkBox(list.locator('thead'), expected.table);
-    await checkBox(list.locator('tbody tr').first(), [tableX, tableY + 35, tableWidth, 54]);
+    if (width === 1366) {
+      const top = (await list.locator('thead').boundingBox())!.y;
+      console.log(JSON.stringify({ width, top }));
+      expect(top).toBeCloseTo(516, 0);
+    }
+    await checkBox(list.locator('tbody tr').first(), [tableX, tableY + 35, tableWidth, narrow ? 59 : 54]);
     await checkBox(list.locator('.sli-ds-table__footer'), [241, tableY + 430, width - 258, 39]);
     const columns = list.getByRole('columnheader');
     await expect(columns).toHaveText(['', /^Важность/, /^Последнее/, 'Объект', 'Проблема и главный факт',

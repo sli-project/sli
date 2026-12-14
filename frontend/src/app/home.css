@@ -359,6 +359,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.sli-ds-top-row:is(:hover, :focus-visible) .sli-ds-top-row__name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .sli-ds-top-row__sub {
   font-size: 12px;
   color: var(--sli-text-subtle);
@@ -415,7 +419,31 @@
 .sli-ds-shape--medium   { width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-bottom: 8.5px solid var(--sli-severity-medium); }
 .sli-ds-shape--low      { width: 8px; height: 8px; background: var(--sli-severity-low); border-radius: 50%; }
 
-@container home (width < 900px) {
+.sli-home-assessment { display: contents; }
+@container home (690px <= width < 900px) {
+  .sli-home-assessment { display: flex; align-items: start; gap: 4px; flex-wrap: wrap; }
+  .sli-home-assessment > :is(.sli-domain-score, .sli-domain-score__status) { flex: 1 1 420px; margin-block: 0; }
+  .sli-home-assessment > .sli-domain-score[open] { flex-basis: 100%; }
+  .sli-ds-analytics-grid {
+    grid-template-columns: clamp(180px, 26cqw, 210px) minmax(0, 1fr) clamp(225px, 32cqw, 255px);
+    gap: 8px;
+  }
+  .sli-ds-analytics-widget__head { padding-inline: 7px; flex-wrap: wrap; gap: 4px; }
+  .sli-ds-analytics-widget__title { font-size: 13px; white-space: normal; }
+  .sli-ds-sev-matrix { padding-inline: 5px; }
+  .sli-ds-analytics-widget__count { padding-inline: 4px; }
+  .sli-ds-sev-row { grid-template-columns: 12px auto 1fr auto; gap: 5px; padding-inline: 5px; }
+  .sli-ds-sev-matrix__foot { flex-wrap: wrap; gap: 4px; }
+  [data-trend-heading] .sli-ds-mini-tabs button { padding-inline: 5px; }
+  .sli-ds-chart-legend > div { gap: 2px 6px; line-height: 1.2; }
+  .sli-ds-chart-wrap { padding-inline: 4px; }
+  .sli-ds-top-list { padding-inline: 4px; }
+  .sli-ds-top-row { gap: 4px; padding-inline: 3px; }
+  .sli-ds-top-row__bar { width: 40px; }
+  .sli-ds-dc-table :is(th,td) { padding-inline: 3px; overflow-wrap: anywhere; }
+  [data-trend-select]:focus-within { grid-column: 1 / -1; }
+}
+@container home (width < 690px) {
   .sli-ds-analytics-grid { grid-template-columns: clamp(200px, 29cqw, 242px) minmax(0, 1fr); }
   .sli-ds-analytics-grid > .sli-ds-analytics-widget:nth-child(3) { grid-column: 1 / -1; }
   .sli-ds-top-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -1,5 +1,5 @@
 import { expect, test, type Locator } from '@playwright/test';
-import { longHomeObjects, setupHome } from './home-fixture';
+import { longHomeObjects, setupHome, mockPartialAssessment } from './home-fixture';
 
 test.use({ timezoneId: 'Asia/Bangkok', channel: process.env.SLI_BROWSER_CHANNEL,
   launchOptions: { executablePath: process.env.SLI_TEST_CHROMIUM_EXECUTABLE_PATH } });
@@ -45,6 +45,7 @@ for (const width of [1000, 1366, 1600]) {
     test('Home fits the available width at ' + width + 'px with ' + (collapsed ? 'collapsed' : 'expanded') + ' navigation', async ({ page }, info) => {
       await page.setViewportSize({ width, height: 900 });
       await setupHome(page, undefined, true, true);
+      await mockPartialAssessment(page);
       await page.goto('/app/?period=24h&domain=7');
       const list = page.locator('[data-home-list]');
       const scroll = list.locator('.sli-ds-table__scroll');
@@ -75,12 +76,17 @@ for (const width of [1000, 1366, 1600]) {
       const pageWidth = await page.evaluate(() => document.documentElement.scrollWidth);
       expect(pageWidth).toBe(width);
       const top = (await list.boundingBox())!.y;
-      expect(top).toBeLessThan(width === 1000 ? (collapsed ? 530 : 660) : 475);
+      // Wide layouts now include the assessment and the weekly review above the filters.
+      const assessmentAndReview = 94;
+      if (width === 1366) {
+        console.log(JSON.stringify({ width, collapsed, top }));
+        expect(top).toBeCloseTo(568, 0);
+      } else {
+        expect(top).toBeLessThan(width === 1000 && !collapsed ? 555 : (width === 1000 ? 530 : 475) + assessmentAndReview);
+      }
       const horizontal = await scroll.evaluate(node => node.scrollWidth - node.clientWidth);
-      expect(horizontal).toBeLessThanOrEqual(width === 1000 && !collapsed ? 145 : 1);
-      if (width === 1000 && !collapsed) await list.getByRole('columnheader', { name: 'Состояние' }).scrollIntoViewIfNeeded();
+      expect(horizontal).toBeLessThanOrEqual(1);
       await expect(list.getByRole('columnheader', { name: 'Состояние' })).toBeInViewport({ ratio: 0.98 });
-      await scroll.evaluate(node => { node.scrollLeft = 0; });
       const toolbar = page.locator('[data-queue-tools]');
       expect(await fitsLine(toolbar.getByRole('button', { name: 'Группы проблем' }).locator('span:visible'))).toBe(true);
       if (width >= 1366) {

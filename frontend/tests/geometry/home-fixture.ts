@@ -67,11 +67,20 @@ const trend = {
     { name: 'LAB-DC01', count: 3, severity: 'high', events: 96 },
   ],
   bucket: 'hour', from: stamp('12.12, 09:00'), to: stamp('13.12, 09:00'), kinds: [],
-  open_by_severity: { critical: 3, high: 11, medium: 2, low: 1 },
   items: [3,2,3,2,1,1,2,1,2,2,0,0,1,3,3,3,4,3,5,5,4,4,3,3].map((high, i) => ({
     at: new Date(Date.UTC(2026, 11, 12, 2 + i)).toISOString(), high, critical: 0, medium: 0, low: 0,
     kinds: {}, new_by_kind: {}, new_by_severity: { critical: 0, high, medium: 0, low: 0 },
   })),
+};
+
+const englishHeadlines: Record<number, string> = {
+  10482: 'Successful sign-in after repeated password attempts',
+  10479: 'User account added to Domain Admins',
+  10474: 'Security log cleared on the domain controller',
+  10480: 'Repeated password attempts against one account',
+  10481: 'Multiple accounts targeted from an external address',
+  10478: 'Large number of service ticket requests (Kerberoasting)',
+  10477: 'Scheduled task created on the domain controller',
 };
 
 const sidebarDemoRows = [
@@ -81,8 +90,6 @@ const sidebarDemoRows = [
     id: 20001 + index, entity_text: `User-${String(index + 1).padStart(2, '0')}`,
   })),
 ];
-const sidebarDemoSeverities = { critical: 0, high: 0, medium: 0, low: 0 };
-for (const item of sidebarDemoRows) sidebarDemoSeverities[item.severity] += 1;
 const sidebarDemoChanges = {
   href: '/app/report/security.events.chains?domain=7', total: 4,
   items: [
@@ -102,7 +109,17 @@ export const longHomeObjects = [
 ];
 
 export async function setupHome(page: Page, changes: typeof context.changes | { total: 0; href: string; items: [] } = context.changes,
-  confirmedSidebar = false, longContent = false, locale: 'ru' | 'en' = 'ru') {
+  confirmedSidebar = false, longContent = false, locale: 'ru' | 'en' = 'ru', kindLabels: string[] = []) {
+  // The current queue in this fixture contains only new and active group representatives.
+  // Deferred and resolved groups contribute to All, never to the open severity buckets.
+  const current = confirmedSidebar ? sidebarDemoRows : items;
+  const open = current.filter(row => row.status === 'new');
+  const active = current.filter(row => row.status === 'active');
+  const openBySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
+  for (const row of open) openBySeverity[row.severity] += 1;
+  const deferred = 1, resolved = 4;
+  const counts = { current: current.length, open: open.length, active: active.length, deferred, resolved,
+    all: current.length + deferred + resolved };
   const read = (path: string) => JSON.parse(readFileSync(new URL('../../../' + path, import.meta.url), 'utf8'));
   const definition = read('server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json')
     .find((item: { key: string }) => item.key === 'security.problems');
@@ -123,7 +140,11 @@ export async function setupHome(page: Page, changes: typeof context.changes | { 
         .map(report_key => ({ report_key, allowed: true })) };
     if (pathname === '/api/v2/reports') json = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     if (pathname === '/api/v1/home/summary') json = searchParams.get('section') === 'trend'
-      ? { ...trend, ...(confirmedSidebar ? { open_by_severity: sidebarDemoSeverities } : {}),
+      ? { ...trend, ...(kindLabels.length ? {
+        kinds: kindLabels.map((label, index) => ({ key: 'kind' + index, label })),
+        items: trend.items.map((item, index) => ({ ...item, kinds: { ['kind' + index % kindLabels.length]: item.high },
+          new_by_kind: { ['kind' + index % kindLabels.length]: item.new_by_severity.high } })),
+      } : {}), open_by_severity: openBySeverity,
         ...(longContent ? { top_objects: longHomeObjects.map((name, i) => ({ ...trend.top_objects[i % trend.top_objects.length], name })) } : {}) } : {
       ...context, changes, ...(confirmedSidebar ? {
         domain_id: 7, weak_spots: { ...context.weak_spots, total: 17 }, changes: sidebarDemoChanges,
@@ -136,7 +157,7 @@ export async function setupHome(page: Page, changes: typeof context.changes | { 
       const cohort = searchParams.get('cohort');
       const group = cohort ? items.find(item => JSON.stringify(item.problem_cohort) === cohort) : undefined;
       const selected = group ? [{ ...group, problem_cohort: null, occurrence_count: 1 },
-        { ...group, problem_cohort: null, occurrence_count: 1, id: group.id - 100, queue_participant: 'it.support' }] : cohort ? [] : confirmedSidebar ? sidebarDemoRows : items;
+        { ...group, problem_cohort: null, occurrence_count: 1, id: group.id - 100, queue_participant: 'it.support' }] : cohort ? [] : current;
       const display = longContent ? selected.map(row => row.id === 10477 ? {
         ...row, entity_text: longHomeObjects[2], actor_text: longHomeObjects[4],
         queue_fact: `Создана задача планировщика. Путь: ${longHomeObjects[0]}`,
@@ -144,9 +165,29 @@ export async function setupHome(page: Page, changes: typeof context.changes | { 
       const limit = Number(searchParams.get('limit')) || 50;
       const hasMore = selected.length > limit;
       json = { contract_id: 'sli.report-result.v2', report_key: 'security.problems',
-        items: display.slice(0, limit), state: 'ok', filtered_count: selected.length, has_more: hasMore, next_cursor: hasMore ? 'fixture-page-2' : null, filter_options: {},
-        series: { queue_counts: { current: confirmedSidebar ? 55 : 17, open: confirmedSidebar ? 52 : 14, active: 3, deferred: 1, resolved: 4, all: confirmedSidebar ? 60 : 22 } } };
+        metrics: [], limitations: [],
+        items: display.slice(0, limit).map(row => locale === 'en' && englishHeadlines[row.id] ? {
+          ...row, title_text: englishHeadlines[row.id],
+          queue_fact: row.id === 10479 ? 'Member: i.petrova · Added by: adm.sidorov' : row.queue_fact,
+        } : row), state: 'ok', filtered_count: selected.length, has_more: hasMore, next_cursor: hasMore ? 'fixture-page-2' : null, filter_options: {},
+        series: { queue_counts: counts } };
     }
     await route.fulfill({ json });
+  });
+}
+
+export async function mockPartialAssessment(page: Page) {
+  await page.route('/api/v1/home/summary?**', async route => {
+    const section = new URL(route.request().url()).searchParams.get('section');
+    if (section === 'score') return route.fulfill({ json: {
+      state: 'incomplete', domain_id: 7, domain_name: 'example.test', score: null, checked_count: 6, expected_count: 8,
+      observed_at: '2026-12-13T02:00:00Z', controller_count: 1, ldap_controller: null, sources: [],
+      checks: ['dc.advertising', 'dc.connectivity', 'dc.services', 'dc.sysvol', 'dc.netlogon', 'dc.dns',
+        'domain.ldap_signing', 'domain.ldap_channel_binding'].map((key, index) =>
+        ({ key, state: index < 5 ? 'passed' : index === 5 ? 'failed' : 'unknown' })),
+    } });
+    if (section === 'score-history') return route.fulfill({ json: { state: 'available', domain_id: 7, points: [] } });
+    if (section === 'weekly-review') return route.fulfill({ json: { state: 'denied' } });
+    await route.fallback();
   });
 }
