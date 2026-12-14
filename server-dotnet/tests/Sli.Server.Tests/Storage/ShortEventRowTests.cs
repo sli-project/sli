@@ -248,6 +248,21 @@ public sealed class ShortEventRowTests
     }
 
     [Fact]
+    public void Backup_key_read_preserves_the_object_and_logon_without_replication_rights()
+    {
+        const string dn = "CN=BCKUPKEY_PREFERRED,CN=System,DC=example,DC=test";
+        var row = Assert.IsType<ShortEventRow>(Project(Native(4662, new() {
+            ["SubjectUserName"] = "operator", ["ObjectName"] = dn, ["ObjectType"] = "secret",
+            ["SubjectLogonId"] = "0x123", ["AccessMask"] = "0x110"
+        })));
+        Assert.Equal(dn, row.Fields["ObjectName"]);
+        Assert.Equal("secret", row.Fields["ObjectType"]);
+        Assert.Equal("0x110", row.Fields["AccessMask"]);
+        Assert.Equal("0x123", row.Fields["SubjectLogonId"]);
+        Assert.Contains("operator", row.Method);
+    }
+
+    [Fact]
     public void Native_userdata_named_leaves_are_available_without_keeping_the_wrapper()
     {
         XNamespace provider = "urn:synthetic-provider";

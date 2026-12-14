@@ -27,6 +27,7 @@ const taskRules: Record<string, MessageKey[]> = {
   logons: [1, 2, 3, 4, 5].map(id => numberedDetections[id]),
   accounts: [numberedDetections[6], dsrm],
   directory_changes: [objectAudit],
+  dpapi_backup_key_sacl: [rule("dc-dpapi-backup-key")],
   policy_changes: [auditPolicy, rule("dc-log-cleared"), auditLoss, rule("dc-time-changed"), ...trustChanges],
   scheduled_tasks: [numberedDetections[10], taskUpdated],
   processes: [ransomware, agentTamper],
@@ -34,6 +35,8 @@ const taskRules: Record<string, MessageKey[]> = {
 };
 
 const checkRules: Record<string, MessageKey[]> = {
+  dpapi_backup_key_sacl: [rule("dc-dpapi-backup-key")],
+  directory_service_access: [rule("dc-dpapi-backup-key")],
   other_account_management: [dsrm],
   other_object_access: [taskUpdated],
   audit_policy_change: [auditPolicy, objectAudit, rule("dc-user-audit-changed")],

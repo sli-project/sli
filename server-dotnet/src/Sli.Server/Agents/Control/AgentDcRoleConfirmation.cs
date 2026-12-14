@@ -15,7 +15,7 @@ internal static class AgentDcRoleConfirmation
     internal static bool Waiting(JsonObject agent) => agent["rights_probe"]?[Pending] is not null;
 
     internal static bool RequiresRole(string group) => DcAuthSmbSettings.OwnsGroup(group)
-        || group == DcDpapiAudit.Group || HostIntegrityAudit.Groups.Contains(group) || DcFirewallAudit.Group(group);
+        || group is DcDpapiAudit.Group or DcAuditPlan.DpapiBackupKey || HostIntegrityAudit.Groups.Contains(group) || DcFirewallAudit.Group(group);
 
     internal static string? Review(JsonObject agent)
     {

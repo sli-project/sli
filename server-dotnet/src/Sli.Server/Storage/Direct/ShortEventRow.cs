@@ -126,7 +126,15 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             }
         }
         var rights = meaning.ReplicationRights.Where(g => ContainsGuid(data.GetValueOrDefault("Properties"), g)).ToArray();
-        if (meaning.ReplicationRights.Length > 0 && rights.Length == 0) return null;
+        if (meaning.ReplicationRights.Length > 0)
+        {
+            if (DcBackupKeyAudit.ReadObject(data.GetValueOrDefault("ObjectName"), data.GetValueOrDefault("ObjectType"),
+                data.GetValueOrDefault("AccessMask"), projection.Keywords) is not null)
+                meaning = meaning with { Fields = [new("ObjectName", ["ObjectName"], 1024),
+                    new("ObjectType", ["ObjectType"], 256), new("AccessMask", ["AccessMask"], 32),
+                    new("SubjectLogonId", ["SubjectLogonId"], 64)], TargetFields = ["ObjectName"] };
+            else if (rights.Length == 0) return null;
+        }
         string computer = Bound(row["computer_name"]?.GetValue<string>(), limit)
             ?? throw new InvalidDataException("short_event_computer_missing");
         data["$computer"] = computer;

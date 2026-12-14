@@ -40,7 +40,7 @@ type ProtocolConsent = keyof typeof protocolConsents;
 const protocolFlags = Object.keys(protocolConsents) as ProtocolConsent[];
 const isProtocol = (flag: string): flag is ProtocolConsent => Object.hasOwn(protocolConsents, flag);
 const flags = ["audit_event_channels", "audit_process_command_line", "audit_powershell_script_block", "audit_powershell_modules",
-  "audit_gpo_children_sacl", "audit_replication_rights_sacl", "manage_domain_root_sacl", ...protocolFlags] as const;
+  "audit_gpo_children_sacl", "audit_replication_rights_sacl", "audit_dpapi_backup_key_sacl", "manage_domain_root_sacl", ...protocolFlags] as const;
 export const auditPlanLabel = (name: string) => {
   const key = `agents.auditPlan.${name}` as MessageKey;
   const subcategory = `agents.auditSubcategory.${name}` as MessageKey;
@@ -89,10 +89,11 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const current = measured && agent.audit_plan_ready === true;
   const confirmation = agent.dc_role_confirmation;
   const optionalIssue = (group: string): MessageKey | undefined => {
-    if (protocolLogs[group] || group === "dpapi_activity" || hostIntegrityGroups.includes(group) || firewallGroups.includes(group)) {
+    if (protocolLogs[group] || group === "dpapi_activity" || group === "dpapi_backup_key_sacl" || hostIntegrityGroups.includes(group) || firewallGroups.includes(group)) {
       if (confirmation === "pending") return "agents.auditPlan.rolePending";
       if (agent.machine_role !== "domain_controller" || confirmation) return "agents.auditPlan.dcRoleRequired";
     }
+    if (group === "dpapi_backup_key_sacl" && !agent.dc_dpapi_backup_key_v1) return "agents.auditPlan.capabilityMissing";
     if (group === "dpapi_activity" && !agent.dc_dpapi_audit_v1) return "agents.auditPlan.capabilityMissing";
     if (hostIntegrityGroups.includes(group) && !agent.host_integrity_audit_v1) return "agents.auditPlan.upgrade";
     if (firewallGroups.includes(group) && !agent.dc_firewall_audit_v1) return "agents.auditPlan.upgrade";
@@ -146,6 +147,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     || key === "audit_process_command_line" && selected.includes("processes")
     || (key === "audit_powershell_script_block" || key === "audit_powershell_modules") && selected.includes("powershell")
     || (key === "manage_domain_root_sacl" || key === "audit_gpo_children_sacl") && selected.some(item => item === "directory_changes" || item === "group_policy")
+    || key === "audit_dpapi_backup_key_sacl" && selected.includes("dpapi_backup_key_sacl")
     || key === "audit_replication_rights_sacl" && selected.includes("directory_changes"));
   const columns: TableColumn<AgentAuditPlan["collection"]["channels"][number]>[] = [
     { key: "name", label: t("agents.channels"), value: row => row.name, wrap: true },
@@ -264,7 +266,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
           {applicableFlags.map(key => {
             const observed = isProtocol(key) ? settings.get(protocolConsents[key].setting) : undefined;
             const blocked = isProtocol(key) && !canManageSetting(observed);
-            const approved = isProtocol(key) && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key];
+            const approved = (isProtocol(key) || key === "audit_dpapi_backup_key_sacl") && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key];
             const description = descriptionId + "-" + key;
             return <div key={key}>
               <Checkbox aria-describedby={description} checked={changes[key] === true}

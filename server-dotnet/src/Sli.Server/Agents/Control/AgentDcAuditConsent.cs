@@ -10,19 +10,21 @@ internal static class AgentDcAuditConsent
 
     // Runtime replacement deliberately retains collection assignments and policy history.
     // Explicit Windows management must be authorized again for the new registration.
-    internal static JsonObject Effective(JsonObject agent, bool supportsPlan = true, bool optionalLogs = true, bool ntlm = true, bool authSmb = true, bool authSmbManagement = true, bool dpapi = true, bool hostIntegrity = true)
+    internal static JsonObject Effective(JsonObject agent, bool supportsPlan = true, bool optionalLogs = true, bool ntlm = true, bool authSmb = true, bool authSmbManagement = true, bool dpapi = true, bool hostIntegrity = true, bool backupKey = true)
     {
         var control = agent["collection_policy"]?.DeepClone().AsObject() ?? [];
         // A previous MSI still understands the other groups. Remove only the
         // unsupported component of this response, never the stored consent.
+        if (!backupKey) control.Remove(DcAuditPlan.BackupKeyConsent);
         if (control["dc_audit_groups"] is JsonArray selected)
             foreach (var item in selected.Where(row => !dpapi && row?.ToString() == DcDpapiAudit.Group
+                || !backupKey && row?.ToString() == DcAuditPlan.DpapiBackupKey
                 || !hostIntegrity && HostIntegrityAudit.Groups.Contains(row?.ToString())).ToArray())
                 selected.Remove(item);
         if (control.ContainsKey("dc_audit_groups") && (!supportsPlan || !IsBound(control, agent["id"])
             || !authSmb && control["dc_audit_groups"] is JsonArray readOnly && readOnly.Any(group =>
                 group?.ToString() is "authentication_policies" or "smb_server_audit")
-            || (!dpapi || !hostIntegrity) && control["dc_audit_groups"] is JsonArray { Count: 0 }
+            || (!dpapi || !hostIntegrity || !backupKey) && control["dc_audit_groups"] is JsonArray { Count: 0 }
             || !ntlm && control["dc_audit_groups"] is JsonArray targeted && targeted.Any(group => group?.ToString() == "ntlm_dc")
             || !optionalLogs && control["dc_audit_groups"] is JsonArray groups
                 && groups.Any(group => group?.ToString() is "dc_laps" or "dns_records")))

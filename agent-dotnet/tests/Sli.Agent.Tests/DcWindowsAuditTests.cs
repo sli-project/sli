@@ -17,6 +17,8 @@ public sealed class DcWindowsAuditTests : IDisposable
         public Dictionary<string,int> Masks { get; } = [];
         public Dictionary<string,int?> Settings { get; } = new() { [DcAuditPlan.ScriptBlock] = null };
         public List<string> Writes { get; } = [];
+        public Dictionary<string, string> Secrets { get; } = [];
+        public Guid[] BackupKeyObjects() => Secrets.Keys.Select(key => Guid.Parse(key.Split('/')[1])).ToArray();
         public List<string> Reads { get; } = [];
         public string Owner { get; set; } = "ok";
         public string Scope { get; set; } = "fixture";
@@ -36,6 +38,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         public int? ReadDcSetting(string name)
         {
             Reads.Add(name);
+            if (OperatingSystem.IsWindows() && Secrets.TryGetValue(name, out string? sddl)) return WindowsAuditApi.DirectoryAuditMask(name, sddl);
             return name == Absent ? throw new NotSupportedException() : Settings.GetValueOrDefault(name, 0);
         }
         public string DcSettingOwnership(string name) => Owner;
@@ -43,8 +46,42 @@ public sealed class DcWindowsAuditTests : IDisposable
         {
             Assert.Equal(expected, ReadDcSetting(name));
             Writes.Add(name);
-            if (!IgnoreWrites) Settings[name] = value;
+            if (IgnoreWrites) return;
+            if (OperatingSystem.IsWindows() && Secrets.TryGetValue(name, out string? sddl))
+                Secrets[name] = WindowsAuditApi.WithDirectoryMask(name, sddl, value!.Value);
+            else Settings[name] = value;
         }
+    }
+
+    [Fact]
+    public void Backup_key_audit_verifies_every_secret_and_restores_only_owned_entries_after_restart()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string group = DcAuditPlan.DpapiBackupKey;
+        Assert.DoesNotContain(group, DcAuditPlan.CoreGroups);
+        var profile = Profile(group);
+        var enabled = CollectionControl.Parse(JsonNode.Parse("""
+            {"manage_windows_audit":true,"dc_audit_groups":["dpapi_backup_key_sacl"],"audit_dpapi_backup_key_sacl":true}
+            """));
+        string State(CollectionControl control) => Run(control)["dc_settings"]!.AsArray().OfType<JsonObject>()
+            .Single(item => item["name"]!.ToString() == group)["state"]!.ToString();
+        Assert.Equal("unavailable", State(enabled));
+        string owned = $"{group}/{Guid.NewGuid():D}", external = $"{group}/{Guid.NewGuid():D}";
+        const string other = "S:(AU;FA;RP;;;AU)";
+        _api.Secrets[owned] = other;
+        _api.Secrets[external] = "S:(AU;SA;RPCR;;;WD)";
+        Assert.Equal("missing", State(profile));
+        Assert.Empty(_api.Writes);
+        Assert.Equal("ok", State(enabled));
+        Assert.Equal("S:(AU;FA;RP;;;AU)(AU;SA;RPCR;;;WD)", _api.Secrets[owned]);
+        Assert.Equal("ok", State(enabled));
+        Assert.Equal([owned], _api.Writes);
+        Assert.Equal("restored", State(profile));
+        Assert.Equal(other, _api.Secrets[owned]);
+        Assert.Equal("S:(AU;SA;RPCR;;;WD)", _api.Secrets[external]);
+        Assert.Equal([owned, owned], _api.Writes);
+        _api.IgnoreWrites = true;
+        Assert.Equal("conflict", State(enabled));
     }
 
     private JsonObject Run(CollectionControl control, bool extra = false)

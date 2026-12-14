@@ -71,7 +71,8 @@ public static class AgentWindowsAuditReport
         bool workstationCapable = agent["rights_probe"]?[AgentWorkstationAuditConsent.CapabilityKey]?.GetValue<bool>() == true;
         var policy=AgentDcAuditConsent.Effective(agent, dcAuditClientV1, AgentDcAuditPlanService.SupportsOptionalLogs(agent),
             AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent), AgentDcAuditPlanService.SupportsAuthSmbManagement(agent),
-            AgentDcAuditConsent.SupportsDpapi(agent), AgentDcAuditConsent.SupportsHostIntegrity(agent));
+            AgentDcAuditConsent.SupportsDpapi(agent), AgentDcAuditConsent.SupportsHostIntegrity(agent),
+            agent["rights_probe"]?[DcAuditPlan.BackupKeyCapability]?.GetValue<bool>() == true);
         bool hostIntegrity = AgentDcAuditConsent.SupportsHostIntegrity(agent);
         bool sessions = WorkstationSessions.Supported(agent);
         AgentWorkstationAuditConsent.Limit(policy, agent, workstationCapable, hostIntegrity: hostIntegrity, sessions: sessions);
@@ -246,6 +247,8 @@ public static class AgentWindowsAuditReport
         if (authSmb) names = [.. names, .. DcAuditPlan.AuthSmbSettingNames];
         if (authSmbManagement) names = [.. names, .. DcAuthSmbSettings.ReportNames];
         if (firewall) names = [.. names, DcFirewallAudit.Channel];
+        if (groupJson is JsonArray selected && selected.Any(entry => entry?.ToString() == DcAuditPlan.DpapiBackupKey))
+            names = [.. names, DcAuditPlan.DpapiBackupKey];
         if (!isDc || !AgentDcAuditPlanService.HasSupport(value) || value["dc_settings"] is not JsonArray settings
             || settings.Count != names.Length || current is not null && expectedGroups != reportedGroups) throw Invalid();
         for (int index = 0; index < settings.Count; index++)

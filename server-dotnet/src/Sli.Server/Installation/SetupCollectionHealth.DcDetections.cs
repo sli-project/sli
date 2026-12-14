@@ -44,6 +44,7 @@ public static partial class SetupCollectionHealth
         4776 => "credential_validation",
         4728 or 4729 or 4732 or 4733 or 4756 or 4757 => "security_group_management",
         4720 or 4722 or 4723 or 4724 or 4725 or 4726 or 4738 or 4740 or 4767 or 4781 => "user_account_management",
+        4662 => "directory_service_access",
         4794 => "other_account_management",
         4698 or 4702 => "other_object_access",
         4697 => "security_system_extension",
@@ -103,7 +104,10 @@ public static partial class SetupCollectionHealth
                 var channel = code switch { 104 or 7036 or 7040 or 7045 => "System", 4104 => DcAuditPlan.PowerShell, _ => "Security" };
                 var group = DcAuditPlan.Groups.FirstOrDefault(pair => pair.Value.EventIds.Contains(code)
                     && pair.Value.Channels.Contains(channel)).Key;
+                if (code == 4662) group = DcAuditPlan.DpapiBackupKey;
                 string? reason = group is null ? "unavailable"
+                    : code == 4662 && (!B(policy["manage_windows_audit"]) || !B(policy[DcAuditPlan.BackupKeyConsent])
+                        || failed.Contains(DcAuditPlan.DpapiBackupKey)) ? DcAuditPlan.DpapiBackupKey
                     : !channels.Contains(channel) || refused.Contains(channel) || failed.Contains(channel) ? channel
                     : allowed?.Contains(code) == false || groups?.Contains(group) == false ? group
                     : Subcategory(code) is { } name && MissingAudit(name, code) ? name : null;
