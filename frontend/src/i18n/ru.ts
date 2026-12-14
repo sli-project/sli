@@ -7869,6 +7869,8 @@ export const ru = {
   "shell.sidebar.count.problemsExpanded": "Активные проблемы без группировки — {count}",
   "shell.sidebar.count.security-events": "Изменения за период при свёрнутых повторах — {count}",
   "shell.sidebar.count.ad-report": "Проверки AD с отклонениями — {count}",
+  "shell.sidebar.count.ad-report.partial": "Проверки AD с отклонениями — {count}. Учтены доступные данные. Охват неполный.",
+  "shell.sidebar.count.ad-report.stale": "Проверки AD с отклонениями — {count}. Показан последний доступный снимок. Данные устарели.",
   "home.collapsePanel": "Свернуть «{title}»",
   "home.expandPanel": "Развернуть «{title}»",
   "problems.queue.sources": "Источники",

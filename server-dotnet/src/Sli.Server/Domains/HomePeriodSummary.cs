@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Globalization;
 using Sli.Server.Entities;
 using Sli.Server.Access;
 using Sli.Server.Ad;
@@ -72,6 +73,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             ? reads.Read(HomePeriodSql.OperatorContext, ct, ("session", principal.Type == "session"), ("user", principal.Id))
             : Task.FromResult<IReadOnlyList<JsonObject>>([]));
         long? adFailures = null, allDomainChanges = null;
+        string? adFailureState = null;
         var checkReaders = new (string Key, Task<WeakSpot[]?> Read)[]
         {
             ("ad.infrastructure", ReadAdWeakSpots(infrastructure, "controls")),
@@ -222,6 +224,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             if (includeContext)
                 result["sidebar_counts"] = Object(new {
                     ad_failures = query.Domain.HasValue ? adFailures : null,
+                    ad_failures_state = query.Domain.HasValue ? adFailureState : null,
                     domain_changes = query.Domain.HasValue && events is not null ? allDomainChanges : null
                 });
             result["weak_spots"] = Object(new {
@@ -315,9 +318,15 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             {
                 // The sidebar links to failed infrastructure controls only. Other checks and
                 // the sample of weak spots have separate scopes and independent limits.
-                if (data.Text("state") is "ok" or "empty" &&
-                    long.TryParse(data["filtered_count"]?.ToString(), out long failed) && failed >= 0)
+                var state = data.Text("state");
+                bool limited = state is "partial" or "stale";
+                if (data["filtered_count"] is JsonValue count && count.GetValueKind() == JsonValueKind.Number
+                    && long.TryParse(count.ToJsonString(), NumberStyles.None, CultureInfo.InvariantCulture, out long failed)
+                    && (state is "ok" or "empty" || limited && failed > 0))
+                {
                     adFailures = failed;
+                    adFailureState = limited ? state : null;
+                }
                 var localized = ReportPresentation.Apply(data, english);
                 return Rows(localized["items"]).Where(row => row.Text("qualification") == "failed" && row.Text("row_id") is not null)
                     .DistinctBy(row => row.Text("row_id"))

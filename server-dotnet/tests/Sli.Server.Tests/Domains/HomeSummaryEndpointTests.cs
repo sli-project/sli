@@ -60,8 +60,8 @@ public sealed partial class HomeSummaryEndpointTests
     [Theory]
     [InlineData("available", 24, 23, "ok", 24, 2)]
     [InlineData("empty", 1, 0, "empty", 1, 0)]
-    [InlineData("not_collected", 1, 0, "stale", 1, null)]
-    [InlineData("empty", 0, 0, "partial", 0, null)]
+    [InlineData("not_collected", 1, 0, "stale", 1, 2)]
+    [InlineData("empty", 0, 0, "partial", 0, 2)]
     [InlineData("empty_unverified", 0, 0, "not_collected", null, null)]
     [InlineData("not_collected", 0, 0, "unavailable", null, null)]
     [InlineData("denied", 8, 8, "ok", null, 2)]
@@ -85,6 +85,8 @@ public sealed partial class HomeSummaryEndpointTests
         var result = await Read(Report("ad.infrastructure"), Report("ad.users.v2"), Report("ad.gpo.v2"), target);
         var counts = result["sidebar_counts"]!.AsObject();
         Assert.Equal(expectedAd, (int?)counts["ad_failures"]);
+        Assert.Equal(expectedAd > 0 && (controlsState is "partial" or "stale") ? controlsState : null,
+            counts.Text("ad_failures_state"));
         Assert.Equal(expectedChanges, (int?)counts["domain_changes"]);
         Assert.Equal(1, changes.Calls);
         Assert.Single(ad.Requests, item => item.Tab == "controls");
@@ -104,6 +106,25 @@ public sealed partial class HomeSummaryEndpointTests
         var allDomains = await Read(Report("ad.infrastructure"), target);
         Assert.Null(allDomains["sidebar_counts"]!["domain_changes"]);
         Assert.Null(allDomains["sidebar_counts"]!["ad_failures"]);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("\"4\"")]
+    [InlineData("4.5")]
+    [InlineData("4.0")]
+    [InlineData("-1")]
+    [InlineData("9223372036854775808")]
+    public async Task Sidebar_does_not_convert_invalid_ad_totals_into_badges(string countJson)
+    {
+        var home = new HomeSummaryService(new Reports(Report("ad.infrastructure")), new Domains(true),
+            new HomeSummaryReaders(new Rows(false)), ad: new WeakSpotAdStore(controlsCountJson: countJson));
+        var context = new DefaultHttpContext();
+        context.Request.QueryString = new QueryString("?contract=v5&section=context&period=24h&domain_id=7");
+        var result = await home.BuildAsync(new("session", 1, "viewer"), HomeSummaryQuery.Parse(context.Request.Query, Now),
+            TestContext.Current.CancellationToken);
+        Assert.Null(result["sidebar_counts"]!["ad_failures"]);
+        Assert.Null(result["sidebar_counts"]!["ad_failures_state"]);
     }
 
     private sealed class SidebarChanges(string state, int all, int preview) : Sli.Server.Ad.IAdReportStore
@@ -126,7 +147,7 @@ public sealed partial class HomeSummaryEndpointTests
         public Task<bool> HasSourceAsync(string kind, long domain, CancellationToken ct) => throw new NotSupportedException();
     }
 
-    private sealed class WeakSpotAdStore(string controlsState = "ok") : IAdV2Store
+    private sealed class WeakSpotAdStore(string controlsState = "ok", string? controlsCountJson = null) : IAdV2Store
     {
         public List<AdV2Request> Requests { get; } = [];
         public Task<IReadOnlyList<JsonObject>> DomainsAsync(DomainGrant grant, CancellationToken ct) => throw new NotSupportedException();
@@ -151,10 +172,14 @@ public sealed partial class HomeSummaryEndpointTests
                     new { key = "new_computer", title = "New computers", objects = new[] { new { entity_id = 31, name = "WS31" } } } }
             };
             if (request.Tab == "controls")
-                return Task.FromResult(HomeJson.Object(new {
+            {
+                var result = HomeJson.Object(new {
                     state = controlsState, filtered_count = controlsState == "empty" ? 0 : 2,
                     items = controlsState == "empty" ? System.Array.Empty<object>() : items,
-                }));
+                });
+                if (controlsCountJson is not null) result["filtered_count"] = JsonNode.Parse(controlsCountJson);
+                return Task.FromResult(result);
+            }
             return Task.FromResult(HomeJson.Object(new { state = "ok", items }));
         }
     }

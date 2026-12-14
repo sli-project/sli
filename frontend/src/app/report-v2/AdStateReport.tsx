@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQueries } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto } from "../../api/report-v2-types";
-import { DataTable, DetailDrawer, Icon, ReportLayout, SeverityBadge, TabList, Tabs, type TableColumn } from "../../design-system";
+import { DataTable, DetailDrawer, formatDateTime, Icon, ReportLayout, SeverityBadge, TabList, Tabs, type TableColumn } from "../../design-system";
 import { getLocale, plural, t, type MessageKey } from "../../i18n";
 import { formatNumber, EMPTY_VALUE } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
@@ -365,6 +365,8 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
     ];
   }
   const resultState = current.data?.state;
+  const controlsCoverage = active.key === "controls" && (resultState === "partial" || resultState === "stale") ? resultState : undefined;
+  const observedAt = typeof current.data?.coverage.observed_at_utc === "string" ? current.data.coverage.observed_at_utc : undefined;
   const confirmed = resultState === "ok" || resultState === "empty";
   const collectionTab = active.key === "spn_collisions" || active.key === "semantic" || history;
   const hasCollection = confirmed || (resultState === "partial" || resultState === "stale") &&
@@ -378,7 +380,8 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
     return { key: view.key, label: <>{copy(`tab.${view.key}`)}{typeof count === "number" && count > 0 ? <> <strong>{formatNumber(count)}</strong></> : null}</> };
   })} active={displayKey} onChange={select}>
     <ReportLayout title={copy("title")} domain={domain} domainPicker={domainField} tabs={<TabList label={t("reports.views.tabs_aria")}/>} tabbed panel
-      state={denied ? "denied" : failed ? "error" : current.isLoading ? "loading" : "ok"}
+      state={denied ? "denied" : failed ? "error" : current.isLoading ? "loading" : controlsCoverage ?? "ok"}
+      staleAge={controlsCoverage === "stale" && observedAt ? formatDateTime(observedAt, true, timeZone) : undefined}
       stateView={denied ? <ReportDenied reportKey={definition.key} title={copy("title")}/> : failed ? <Failure subject={title} retry={() => void current.refetch()}/> : undefined}
       controls={denied ? undefined : {
         onRefresh: ready ? () => {
@@ -386,7 +389,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
           else for (const query of queries) if (query.isEnabled) void query.refetch({ cancelRefetch: false });
         } : undefined,
         refreshing: current.isFetching,
-        dataAsOf: !failed && typeof current.data?.coverage.observed_at_utc === "string" ? current.data.coverage.observed_at_utc : undefined,
+        dataAsOf: !failed ? observedAt : undefined,
       }}
       actions={definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`} download><Icon name="download"/>{t("reports.renderer.export_csv")}</a> : null}>
       {active.key === "controls" ? <Parameters key={domain} rows={controls} filters={filters} setFilters={setFilters} selectedId={selectedCheck} setSelectedId={selectCheck}/> : <>

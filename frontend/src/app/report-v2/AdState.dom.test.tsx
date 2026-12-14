@@ -55,6 +55,19 @@ function renderReport() {
   return render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={definition.key}/></QueryClientProvider>);
 }
 
+it.each([
+  ["partial", "Data is incomplete"], ["stale", "Data is stale"],
+] as const)("keeps observed AD deviations visible with a %s coverage warning", async (state, warning) => {
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "controls"
+    ? { ...result(controls), state, coverage: { observed_at_utc: observed } }
+    : result());
+  renderReport();
+  const check = await screen.findByRole("button", { name: "Lockout threshold" });
+  expect(check.closest("table")).toBe(screen.getByRole("table", { name: "Parameters" }));
+  expect(screen.getByText(warning).closest('[role="status"]')).toBeTruthy();
+  expect(screen.getByText(/^Data as of /)).toBeTruthy();
+});
+
 it("translates LDAP and replication facts and shows observed quota without a requirement", async () => {
   vi.mocked(api.reportV2Data).mockResolvedValue(result([
     { row_id: "7:ldap", control_id: "domain.ldap_signing", label: "LDAP signing", actual_value: "not_required", actual_text: "not_required", qualification: "failed" },

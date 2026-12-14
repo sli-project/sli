@@ -226,21 +226,26 @@ describe("AppShell", () => {
     expect(await screen.findByRole("heading", { name: "Журнал событий" })).toBeTruthy();
   });
 
-  it.each(["24h", "custom"] as const)("links the three confirmed %s counters to their own destination", async (preset) => {
+  it.each([
+    ["24h", undefined, "Проверки AD с отклонениями — 4"],
+    ["custom", undefined, "Проверки AD с отклонениями — 4"],
+    ["24h", "partial", "Проверки AD с отклонениями — 4. Учтены доступные данные. Охват неполный."],
+    ["24h", "stale", "Проверки AD с отклонениями — 4. Показан последний доступный снимок. Данные устарели."],
+  ] as const)("links %s counters to their destination (AD coverage %s)", async (preset, adFailuresState, adHint) => {
     state.access = { ...userAccess, reports: [
       ...userAccess.reports, ...["security.queue", "security.events.chains", "ad.state"].map((report_key) => ({ report_key, allowed: true })),
     ] };
     const custom = { from: "2026-11-27", to: "2026-11-28", tz: "Asia/Bangkok" };
     const query = new URLSearchParams({ period: preset, domain: "7", collapse: "off", ...(preset === "custom" ? custom : {}) });
     await renderShell(`/?${query}`, false, true, false, {
-      counts: { problems: 55, "security-events": 1, "ad-report": 4 }, reportDomain: 7,
+      counts: { problems: 55, "security-events": 1, "ad-report": 4 }, reportDomain: 7, adFailuresState,
       problemSearch: { domain: 7, queue_view: "current", collapse: "off" },
     });
     const nav = within(await screen.findByRole("navigation", { name: "Разделы" }));
     for (const [name, path, count, description] of [
       ["Проблемы", "/", "55", "Активные проблемы без группировки — 55"],
       ["Изменения в домене", "/report/security.events.chains", "1", "Изменения за период при свёрнутых повторах — 1"],
-      ["Состояние AD", "/report/ad.infrastructure", "4", "Проверки AD с отклонениями — 4"],
+      ["Состояние AD", "/report/ad.infrastructure", "4", adHint],
     ]) {
       const link = await nav.findByRole("link", { name });
       await waitFor(() => expect(link.querySelector(".sli-ds-nav-item__badge")?.textContent).toBe(count));

@@ -68,7 +68,7 @@ export type HomeChange = {
 
 export type HomePeriod = {
   section?: "queue" | "context";
-  sidebar_counts?: { ad_failures: number | null; domain_changes: number | null };
+  sidebar_counts?: { ad_failures: number | null; ad_failures_state?: "partial" | "stale" | null; domain_changes: number | null };
   domains: { id: number; name: string }[];
   domain_id: number | null;
   from: string;

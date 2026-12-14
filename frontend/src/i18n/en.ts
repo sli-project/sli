@@ -7873,6 +7873,8 @@ export const en: Record<MessageKey, string> = {
   "shell.sidebar.count.problemsExpanded": "Active problems without grouping — {count}",
   "shell.sidebar.count.security-events": "Changes in the selected period with repeats collapsed — {count}",
   "shell.sidebar.count.ad-report": "AD checks with deviations — {count}",
+  "shell.sidebar.count.ad-report.partial": "AD checks with deviations — {count}. Based on available data. Coverage is incomplete.",
+  "shell.sidebar.count.ad-report.stale": "AD checks with deviations — {count}. Based on the last available snapshot. Data is stale.",
   "home.collapsePanel": "Collapse {title}",
   "home.expandPanel": "Expand {title}",
   "problems.queue.sources": "Sources",

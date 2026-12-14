@@ -226,6 +226,19 @@ it.each([
   }));
 });
 
+it.each([
+  ["partial", 4, 4], ["stale", 4, 4], ["partial", 0, undefined], ["stale", null, undefined],
+] as const)("publishes a %s AD count only for observed deviations (%s)", async (state, supplied, expected) => {
+  vi.mocked(api.homePeriod).mockResolvedValue({ ...example,
+    sidebar_counts: { ad_failures: supplied, ad_failures_state: state, domain_changes: 1 },
+  });
+  const published = vi.fn<(value: SidebarCounts) => void>();
+  show(period, published);
+  await waitFor(() => expect(published.mock.lastCall?.[0]).toMatchObject({
+    adFailuresState: state, counts: { "ad-report": expected, "security-events": 1 },
+  }));
+});
+
 it("keeps uncollected problems distinct from a known empty open queue", async () => {
   vi.mocked(api.reportV2Data).mockResolvedValue({ ...queue, state: "not_collected", items: [], filtered_count: null });
   show();
