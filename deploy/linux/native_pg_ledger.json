@@ -825,6 +825,8 @@
     "config/postgres_migrations/597_workstation_defender_status.sql": "7af111afa7d254b9e5b2fe5ab6e58bd4589f5a21d69b71db887811fb4e2c958a",
     "config/postgres_migrations/598_workstation_sessions.rollback.sql": "1a20ad83777836cebc1b2d52e7d26a041e853086e620a6f346a149bb48079fa0",
     "config/postgres_migrations/598_workstation_sessions.sql": "efd291ac7cecec2dbdd6395d103cc51aece03dcdbdb718435b05536f8561b2ef",
+    "config/postgres_migrations/599_sigma_cidr_history.rollback.sql": "21fec7afcd416968e7cd235c7b852bdb7643cb8d84ee6b724d73927393309aab",
+    "config/postgres_migrations/599_sigma_cidr_history.sql": "c37c3276dea2c9af0f1521b8c3ee1af5da8ae3620666501a28c8ce8f66922780",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

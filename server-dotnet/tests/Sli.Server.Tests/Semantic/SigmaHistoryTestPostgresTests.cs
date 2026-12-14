@@ -16,6 +16,171 @@ public sealed class SigmaHistoryTestPostgresTests
     private sealed record TestSource(Guid Agent, Guid Host, long Server, string Name);
 
     [Fact]
+    public async Task Cidr_history_reads_only_bound_retained_security_addresses_and_survives_rollback()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var first = new TestSource(Guid.NewGuid(), Guid.NewGuid(), 930011, "sigma-cidr-a.example.test");
+        var second = new TestSource(Guid.NewGuid(), Guid.NewGuid(), 930012, "sigma-cidr-b.example.test");
+        foreach (var source in new[] { first, second })
+            await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, source.Agent, source.Host, source.Server,
+                1, source.Name, "Security", ct, "System", completePolicy: true);
+        var firstScope = await ScopeAsync(owner, first, ct);
+        var secondScope = await ScopeAsync(owner, second, ct);
+        await BindAsync(owner, firstScope, first, ct);
+
+        var start = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1));
+        string stamp = SemanticJson.Stamp(start.AddHours(1));
+        const string invalid = "fixture-malformed-address";
+        const string protectedName = "fixture-account-hidden-from-cidr";
+        async Task SeedAddressAsync(TestSource source, int record, int kind, string address)
+        {
+            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [kind], eventChannel: "Security",
+                registered: (source.Agent, source.Host, source.Server, 1), nativeTimestamp: stamp, packetId: Guid.NewGuid(),
+                sequence: record, firstRecordId: record, hostName: source.Name,
+                nativeAddresses: [address], nativeAccounts: [protectedName], nativeVersion: 0);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        }
+        await SeedAddressAsync(first, 410, 4625, "192.0.2.7");
+        await SeedAddressAsync(first, 420, 4625, "2001:db8::7");
+        await SeedAddressAsync(first, 430, 4625, "198.51.100.7");
+        await SeedAddressAsync(first, 440, 4625, invalid);
+        await SeedAddressAsync(first, 450, 4625, "-");
+        await SeedAddressAsync(first, 470, 4624, "192.0.2.8");
+        await SeedAddressAsync(first, 480, 4768, "2001:db8::8");
+        await SeedAddressAsync(first, 490, 4769, "192.0.2.9");
+        await SeedAddressAsync(second, 510, 4625, "192.0.2.77");
+
+        const string networks = "['192.0.2.0/24', '2001:db8::/32']";
+        static string CidrYaml(int kind, string networks, string extra = "", string condition = "selection") => $$"""
+            title: Synthetic scoped IP history
+            id: {{Guid.NewGuid()}}
+            author: Fixture Team
+            logsource:
+                product: windows
+                service: security
+            detection:
+                selection:
+                    EventID: {{kind}}
+                    IpAddress|cidr: {{networks}}
+            {{extra}}    condition: {{condition}}
+            """;
+        string yaml = CidrYaml(4625, networks);
+        var rule = SigmaRule.Compile(yaml);
+        var selection = new SigmaHistoryTestSelection(firstScope, start, start.AddDays(1), [4625]);
+        var secondSelection = selection with { Scope = secondScope };
+        using var database = NpgsqlDataSource.Create(fixture.Dsn("sli_semantic_login"));
+        Task<SigmaHistoryTest> OpenAsync(string job, SigmaRule[] rules, SigmaHistoryTestSelection part) =>
+            SigmaHistoryTest.OpenAsync(database, job, new string('a', 64), rules, [part], ct);
+        var denied = await Assert.ThrowsAsync<InvalidDataException>(() => OpenAsync("other-source", [rule], secondSelection));
+        Assert.Equal("permission_denied", denied.Message);
+        var otherGeneration = firstScope.DeepClone().AsObject();
+        otherGeneration["source_generation"] = Guid.NewGuid().ToString();
+        denied = await Assert.ThrowsAsync<InvalidDataException>(() => OpenAsync("stale-source", [rule],
+            selection with { Scope = otherGeneration }));
+        Assert.Equal("permission_denied", denied.Message);
+
+        var extraField = SigmaRule.Compile(CidrYaml(4625, networks, "        TargetUserName: 'fixture'\n"));
+        var optionalId = SigmaRule.Compile(CidrYaml(4625, networks, "    fallback:\n        IpAddress|cidr: '192.0.2.0/24'\n", "selection or fallback"));
+        var withoutCidr = Rule(4625, "security", "IpAddress");
+        foreach (var unsupported in new[] { extraField, optionalId, withoutCidr })
+        {
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => OpenAsync("unsupported", [unsupported], selection));
+            Assert.Equal("sigma_test_rule_kind_unsupported", error.Message);
+        }
+        var legacy = Rule(4698, "security", "TaskContent");
+        var invalidMix = await Assert.ThrowsAsync<InvalidDataException>(() => OpenAsync("mixed", [rule, legacy],
+            selection with { Kinds = [4625, 4698] }));
+        Assert.Equal("sigma_history_request_invalid", invalidMix.Message);
+
+        await using (var history = await OpenAsync("scoped-cidr", [rule], selection))
+        {
+            // CIDR reads the retained observation even if the original XML has expired.
+            await PostCollectionPostgres.Sql(owner, "delete from event_source_representations_v2 where event_id=900410", ct);
+            var result = await history.RunPageAsync(new(Rows: 1), ct);
+            for (int i = 0; i < 6 && result.Status == "partial"; i++)
+                result = await history.RunPageAsync(new(Rows: 1), ct);
+            Assert.Equal("completed", result.Status);
+            var counts = Assert.Single(result.Checkpoint["counts"]!.AsArray());
+            AssertCounts(counts, scanned: 5, evaluable: 3, matched: 2, unknown: 2, rejected: 0, skipped: 0);
+            Assert.Equal(1, Reason(counts, "field_ip_invalid"));
+            Assert.Equal(1, Reason(counts, "field_missing"));
+            string response = result.Checkpoint.ToJsonString();
+            Assert.DoesNotContain("192.0.2.", response, StringComparison.Ordinal);
+            Assert.DoesNotContain("2001:db8:", response, StringComparison.Ordinal);
+            Assert.DoesNotContain(invalid, response, StringComparison.Ordinal);
+            Assert.DoesNotContain(protectedName, response, StringComparison.Ordinal);
+            Assert.DoesNotContain(second.Name, response, StringComparison.Ordinal);
+        }
+        int[] kinds = [4624, 4768, 4769];
+        var otherRules = kinds.Select(kind => SigmaRule.Compile(CidrYaml(kind, networks))).ToArray();
+        await using (var other = await OpenAsync("additional-kinds", otherRules, selection with { Kinds = kinds }))
+        {
+            var result = await other.RunPageAsync(new(), ct);
+            Assert.Equal("completed", result.Status);
+            foreach (var counts in result.Checkpoint["counts"]!.AsArray())
+                AssertCounts(counts, scanned: 3, evaluable: 1, matched: 1, unknown: 0, rejected: 0, skipped: 2);
+        }
+        string planPath = Path.Combine(fixture.Pg.Root, "sigma-cidr-plan.json");
+        string rulePath = Path.Combine(fixture.Pg.Root, "sigma-cidr-rule.yaml");
+        var plan = new JsonObject { ["job"] = "cidr-cli", ["partitions"] = new JsonArray(new JsonObject
+        {
+            ["scope"] = firstScope.DeepClone(), ["start"] = SemanticJson.Stamp(start), ["end"] = SemanticJson.Stamp(start.AddDays(1)),
+            ["event_ids"] = new JsonArray(4625)
+        }) };
+        await File.WriteAllTextAsync(planPath, plan.ToJsonString(), ct);
+        await File.WriteAllTextAsync(rulePath, yaml, ct);
+        var cli = await RunCliAsync(fixture, planPath, rulePath, ct);
+        Assert.Equal("event_hot_only", cli.Text("coverage"));
+        Assert.Equal("completed", cli.Text("status"));
+        AssertCounts(Assert.Single(cli!["result"]!["counts"]!.AsArray()),
+            scanned: 5, evaluable: 3, matched: 2, unknown: 2, rejected: 0, skipped: 0);
+        Assert.DoesNotContain(protectedName, cli.ToJsonString(), StringComparison.Ordinal);
+
+        await using (var changed = await OpenAsync("changed-ip", [rule], selection))
+        {
+            await PostCollectionPostgres.Sql(owner, """
+                update event_hot set method=jsonb_set(method,'{$principals,IpAddress}','"198.51.100.22"')
+                where event_id=900410
+                """, ct);
+            var result = await changed.RunPageAsync(new(), ct);
+            Assert.Equal("sigma_test_snapshot_changed", result.Reason);
+            Assert.Empty(result.Checkpoint);
+        }
+        await using (var revoked = await OpenAsync("revoked-cidr", [rule], selection))
+        {
+            Assert.Equal("partial", (await revoked.RunPageAsync(new(Rows: 1), ct)).Status);
+            await PostCollectionPostgres.Sql(owner,
+                "delete from finding_evidence_source_bindings where principal_name='sli_semantic_login'", ct);
+            var result = await revoked.RunPageAsync(new(), ct);
+            Assert.Equal("permission_denied", result.Reason);
+            Assert.Empty(result.Checkpoint);
+        }
+        await BindAsync(owner, firstScope, first, ct);
+
+        Assert.Equal(false, await ScalarAsync(owner, """
+            select has_table_privilege('adlog_semantic_worker','event_hot','SELECT')
+                or has_table_privilege('adlog_semantic_worker','event_source_representations_v2','SELECT')
+                or has_function_privilege('adlog_user','public.sigma_test_cidr_scope599(jsonb,integer[])','EXECUTE')
+                or has_function_privilege('adlog_storage_worker','public.sigma_test_cidr_next599(jsonb,timestamptz,timestamptz,integer[],bigint,bigint)','EXECUTE')
+                or has_function_privilege('adlog_semantic_worker','public.sigma_test_cidr_candidates599(jsonb,timestamptz,timestamptz,integer[])','EXECUTE')
+            """, ct));
+        Assert.Equal(0L, await ScalarAsync(owner, "select count(*) from semantic_detection_matches", ct));
+        var files = await fixture.RollbackAfterAsync(598, ct);
+        Assert.EndsWith("599_sigma_cidr_history.sql", Assert.Single(files));
+        var oldSchema = await Assert.ThrowsAsync<InvalidDataException>(() => OpenAsync("old-schema", [rule], selection));
+        Assert.Equal("sigma_test_cidr_schema_unavailable", oldSchema.Message);
+        await using (var old = await OpenAsync("legacy-unaffected", [legacy], selection with { Kinds = [4698] }))
+            Assert.Equal("completed", (await old.RunPageAsync(new(), ct)).Status);
+        await fixture.Pg.ApplyMigrationsAsync(files, ct);
+        await using var reapplied = await OpenAsync("reapplied", [rule], selection);
+        Assert.Equal("completed", (await reapplied.RunPageAsync(new(), ct)).Status);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
     public async Task Reads_scoped_original_xml_with_pinned_pagination_and_distinct_outcomes()
     {
         var ct = TestContext.Current.CancellationToken;

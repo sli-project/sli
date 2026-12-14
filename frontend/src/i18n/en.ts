@@ -3218,6 +3218,7 @@ export const en: Record<MessageKey, string> = {
   "security.sigma.reason.field_unavailable": "Required field unavailable.",
   "security.sigma.reason.field_missing": "Required field missing from the event.",
   "security.sigma.reason.field_null": "Required field contains null.",
+  "security.sigma.reason.field_ip_invalid": "The event does not contain a usable IP address in the required field.",
   "security.sigma.reason.field_size_limit": "Field size exceeds the evaluation limit.",
   "security.sigma.reason.mapping": "Mapping version or schema incompatible.",
   "security.sigma.reason.budget": "Evaluation work or time limit reached.",

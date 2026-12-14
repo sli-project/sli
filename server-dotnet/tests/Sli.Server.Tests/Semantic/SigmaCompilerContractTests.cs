@@ -14,6 +14,143 @@ public sealed class SigmaCompilerContractTests
         "\ndetection:\n" + detection;
 
     [Theory]
+    [InlineData("192.0.2.0/25", "192.0.2.0", true)]
+    [InlineData("192.0.2.0/25", "192.0.2.127", true)]
+    [InlineData("192.0.2.0/25", "192.0.2.128", false)]
+    [InlineData("192.0.2.0/255.255.255.128", "192.0.2.126", true)]
+    [InlineData("192.0.2.0/0.0.0.127", "192.0.2.128", false)]
+    [InlineData("192.0.2.1", "192.0.2.1", true)]
+    [InlineData("192.0.2.1/32", "192.0.2.2", false)]
+    [InlineData("0.0.0.0/0", "203.0.113.255", true)]
+    [InlineData("0.0.0.0/0", "::ffff:192.0.2.7", false)]
+    [InlineData("2001:DB8::/33", "2001:db8:7fff::1", true)]
+    [InlineData("2001:db8::/33", "2001:db8:8000::", false)]
+    [InlineData("2001:db8::1/128", "2001:0db8:0:0:0:0:0:1", true)]
+    [InlineData("::/0", "192.0.2.1", false)]
+    [InlineData("::/0", "2001:db8::1", true)]
+    [InlineData("::ffff:192.0.2.0/120", "::ffff:192.0.2.7", true)]
+    public void Cidr_matches_only_native_addresses_within_the_same_family(string network, string address, bool matches)
+    {
+        var rule = SigmaRule.Compile(Rule($"  selection:\n    IpAddress|cidr: '{network}'\n  condition: selection"));
+        Assert.Equal("cidr", (string?)rule.PlanDocument["expression"]?["value"]?["kind"]);
+        Assert.Equal(matches ? "matched" : "not_matched", rule.Match(new JsonObject { ["IpAddress"] = address }));
+    }
+
+    [Fact]
+    public void Cidr_lists_default_to_or_and_only_all_uses_and()
+    {
+        const string networks = "['192.0.2.0/255.255.255.0', '2001:DB8::/32']";
+        var either = SigmaRule.Compile(Rule($"  selection:\n    IpAddress|cidr: {networks}\n  condition: selection"));
+        var both = SigmaRule.Compile(Rule($"  selection:\n    IpAddress|cidr|all: {networks}\n  condition: selection"));
+        var scalar = new JsonObject { ["IpAddress"] = "192.0.2.7" };
+        Assert.Equal("matched", either.Match(scalar));
+        Assert.Equal("not_matched", both.Match(scalar));
+        Assert.Equal("matched", both.Match(new JsonObject { ["IpAddress"] = new JsonArray("192.0.2.7", "2001:db8::7") }));
+        Assert.Equal("192.0.2.0/24", (string?)either.PlanDocument["expression"]?["args"]?[0]?["value"]?["scalar"]);
+        Assert.Equal("2001:db8::/32", (string?)either.PlanDocument["expression"]?["args"]?[1]?["value"]?["scalar"]);
+    }
+
+    [Theory]
+    [InlineData("''")]
+    [InlineData("'-'")]
+    [InlineData("' 192.0.2.0/24'")]
+    [InlineData("'192.0.2.7/24'")]
+    [InlineData("'192.0.2.0/33'")]
+    [InlineData("'192.0.2.0/-1'")]
+    [InlineData("'192.0.2.0/+24'")]
+    [InlineData("'192.0.2.0/24/24'")]
+    [InlineData("'192.0.2.0/24 '")]
+    [InlineData("\"192.0.2.0/24\\u0000\"")]
+    [InlineData("'192.0.2.0/255.0.255.0'")]
+    [InlineData("'192.000.2.0/24'")]
+    [InlineData("'192.2/16'")]
+    [InlineData("'192.0.2.0/2001:db8::'")]
+    [InlineData("'2001:db8::1/64'")]
+    [InlineData("'2001:db8::/129'")]
+    [InlineData("'2001:db8::%1/32'")]
+    [InlineData("'::ffff:192.0.002.0/120'")]
+    [InlineData("true")]
+    [InlineData("1")]
+    [InlineData("null")]
+    public void Invalid_cidr_rule_values_are_rejected_without_echoing_input(string value)
+    {
+        var error = Assert.Throws<InvalidDataException>(() => SigmaRule.Compile(Rule(
+            $"  selection:\n    IpAddress|cidr: {value}\n  condition: selection")));
+        Assert.Equal("cidr_value_invalid", error.Message);
+    }
+
+    [Fact]
+    public void Unsupported_NUL_escape_is_rejected_by_the_rule_reader_before_Cidr_lowering()
+    {
+        var error = Assert.Throws<InvalidDataException>(() => SigmaRule.Compile(Rule(
+            "  selection:\n    IpAddress|cidr: \"192.0.2.0/24\\0\"\n  condition: selection")));
+        Assert.Equal("yaml_mapping_invalid", error.Message);
+    }
+
+    [Theory]
+    [InlineData("IpAddress|contains|cidr", "modifier_chain_unsupported")]
+    [InlineData("IpAddress|cidr|re", "modifier_chain_unsupported")]
+    [InlineData("IpAddress|cidr|cidr", "modifier_chain_unsupported")]
+    [InlineData("IpAddress|all|cidr", "modifier_chain_unsupported")]
+    [InlineData("TargetUserName|cidr", "modifier_field_unsupported")]
+    public void Cidr_requires_an_ip_field_and_does_not_mix_with_string_modifiers(string field, string reason)
+    {
+        var error = Assert.Throws<InvalidDataException>(() => SigmaRule.Compile(Rule(
+            $"  selection:\n    {field}: '192.0.2.0/24'\n  condition: selection")));
+        Assert.Equal(reason, error.Message);
+    }
+
+    [Theory]
+    [InlineData("", "field_ip_invalid")]
+    [InlineData("-", "field_ip_invalid")]
+    [InlineData("unknown.example.test", "field_ip_invalid")]
+    [InlineData("192.0.2.7:1234", "field_ip_invalid")]
+    [InlineData("192.0.2.7/32", "field_ip_invalid")]
+    [InlineData("[2001:db8::1]:1234", "field_ip_invalid")]
+    [InlineData("2001:db8::7%1", "field_ip_invalid")]
+    [InlineData(" 192.0.2.7", "field_ip_invalid")]
+    [InlineData("192.000.2.7", "field_ip_invalid")]
+    [InlineData("192.0.2.7\0", "field_ip_invalid")]
+    [InlineData(null, "field_null")]
+    public void Negation_cannot_match_an_unknown_ip(string? observed, string reason)
+    {
+        var rule = SigmaRule.Compile(Rule("  selection:\n    IpAddress|cidr: '192.0.2.0/24'\n  condition: not selection"));
+        var result = rule.Evaluate(new JsonObject { ["IpAddress"] = observed });
+        Assert.Equal("not_evaluable", result.Status);
+        Assert.Equal([reason], result.Reasons);
+        Assert.Equal(["field_missing"], rule.Evaluate(new JsonObject()).Reasons);
+        Assert.Equal(["field_unavailable"], rule.Evaluate(new JsonObject { ["IpAddress"] = "192.0.2.1" },
+            new HashSet<string> { "IpAddress" }).Reasons);
+        Assert.Equal("matched", rule.Match(new JsonObject { ["IpAddress"] = "198.51.100.1" }));
+        Assert.Equal("not_evaluable", rule.Match(new JsonObject { ["IpAddress"] = 1 }));
+        Assert.Equal("not_evaluable", rule.Match(new JsonObject { ["IpAddress"] = new JsonArray() }));
+        Assert.Equal("not_evaluable", rule.Match(new JsonObject { ["IpAddress"] = new JsonArray("198.51.100.1", "-") }));
+        Assert.Equal("not_matched", rule.Match(new JsonObject { ["IpAddress"] = new JsonArray("-", "192.0.2.1") }));
+    }
+
+    [Theory]
+    [InlineData(4624, 2)]
+    [InlineData(4625, 0)]
+    [InlineData(4768, 0)]
+    [InlineData(4769, 2)]
+    public void Cidr_matches_the_real_windows_security_field_in_a_synthetic_xml_event(int id, int version)
+    {
+        var rule = SigmaRule.Compile(Rule($"  selection:\n    EventID: {id}\n    IpAddress|cidr: '2001:db8::/32'\n  condition: selection"));
+        var input = SigmaEvent.Map($"""
+            <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+              <System>
+                <Provider Name="Microsoft-Windows-Security-Auditing" />
+                <EventID>{id}</EventID><Version>{version}</Version>
+                <TimeCreated SystemTime="2026-01-02T03:04:05Z" />
+                <EventRecordID>1</EventRecordID><Channel>Security</Channel><Computer>example.test</Computer>
+              </System>
+              <EventData><Data Name="IpAddress">2001:db8::7</Data></EventData>
+            </Event>
+            """);
+        Assert.Equal("matched", rule.Match(input.Fields, input.Unavailable));
+    }
+
+    [Theory]
     [InlineData("1 of them", "or")]
     [InlineData("any of them", "or")]
     [InlineData("all of them", "and")]
