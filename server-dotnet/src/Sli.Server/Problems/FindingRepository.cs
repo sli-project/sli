@@ -162,7 +162,7 @@ public sealed partial class ProblemRepository
                     from finding_event_details337 copy where copy.finding_id=findings.id)
         ) then true else semantic_finding_suppressed_v160(findings.id,findings.rule_code) end else false end
         """;
-    private const string BuiltInWindowsTask = """
+    internal const string BuiltInWindowsTask = """
         case when findings.rule_code='semantic.security.dc_scheduled_task_created' then coalesce((
             select count(distinct copy.event_id)=findings.evidence_count and bool_and(coalesce(
                 copy.event_kind=4698 and copy.method->>'$channel'='Security'

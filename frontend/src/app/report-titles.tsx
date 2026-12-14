@@ -9,6 +9,7 @@ export function reportCatalogTitle(items: ReadonlyArray<{ key: string; title: st
   if (key === "workstations.overview") return t("shell.section.workstations");
   if (key === "watch.registry") return t("watch.title");
   if (key === "decoys.registry") return t("decoys.title");
+  if (key === "home.weekly-review") return t("home.weekly.printGrant");
   const path = reportTargetPath({ report_key: key, target_path: targetPath });
   const match = /^\/report\/([^/?#]+)/.exec(path);
   const catalogKey = match ? decodeURIComponent(match[1]) : key;

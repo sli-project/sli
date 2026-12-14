@@ -21,7 +21,8 @@ export function AssignDrawer({ report, presetUserId, onClose }: { report: { repo
   const grantOptions = useQuery({ queryKey: ["v4", "grant-options", "management"], queryFn: api.v4AccessGrantOptions, retry: false });
   const option = grantOptions.data?.items.find((item) => item.report_key === report.report_key);
   const [subjectId, setSubjectId] = useState(presetUserId ? String(presetUserId) : "");
-  const [scopeKind, setScopeKind] = useState("all");
+  const [requestedScope, setScopeKind] = useState("all");
+  const scopeKind = option?.scope_kinds.some(kind => kind === requestedScope) ? requestedScope : option?.scope_kinds[0] ?? "all";
   const [scopeValues, setScopeValues] = useState("");
   const [validUntil, setValidUntil] = useState("");
   const [reason, setReason] = useState("");

@@ -813,6 +813,8 @@
     "config/postgres_migrations/591_ad_dc_ntlm.sql": "e5fcdfff5869b476e5fba27c8f46a8b5f63271e1819ad2d3f67846929d09cf2e",
     "config/postgres_migrations/592_ad_dc_auth_smb.rollback.sql": "152faa8c03f85f565ee87c03c7ccc6f770f36bacda8debc51f51b357860793fa",
     "config/postgres_migrations/592_ad_dc_auth_smb.sql": "7d1bc8259c7245fd4ec5e8441b20b1c9d0fe6d73eb4839c63a76aef336ad7e2a",
+    "config/postgres_migrations/593_weekly_domain_print.rollback.sql": "f99a14b76d85af4158ec88d261a639bde1f726d36d47be100927dd10cfaca455",
+    "config/postgres_migrations/593_weekly_domain_print.sql": "9c484e7ec9819d181506975ffbe133659d1918e89dc585893a7a66dd02398876",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

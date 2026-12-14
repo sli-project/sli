@@ -12,6 +12,7 @@ public sealed record HomeReport(ReportRule Rule, ReportDecision Decision, JsonEl
     public bool Registered { get; init; } = true;
     public Func<bool> Available { get; init; } = () => true;
     public bool RequiresDomain { get; init; }
+    internal bool WeeklyDenied { get; init; }
     public Func<HomeSummaryReaders, long[], HomeSummaryQuery, CancellationToken, Task<JsonObject>>? Reader { get; init; }
     public IReadOnlyDictionary<string, IReadOnlySet<string>> MetricCategories { get; init; } = new Dictionary<string, IReadOnlySet<string>>();
     public IReadOnlyList<HomeContribution> Contributions { get; init; } = HomeContribution.BuiltIn(Rule.RegistryKey);
@@ -47,11 +48,15 @@ public sealed record HomeReport(ReportRule Rule, ReportDecision Decision, JsonEl
 public interface IHomeSummaryAccess
 {
     Task<IReadOnlyList<HomeReport>> LoadAsync(Principal principal, CancellationToken ct);
+    Task<IReadOnlyList<HomeReport>> LoadWeeklyAsync(Principal principal, CancellationToken ct) => LoadAsync(principal, ct);
 }
 
 public sealed class HomeSummaryAccess(IPostgresConnectionFactory connections, IReportCatalogProvider catalog, IAccessFactsRepository? repository = null) : IHomeSummaryAccess
 {
-    public async Task<IReadOnlyList<HomeReport>> LoadAsync(Principal principal, CancellationToken ct)
+    public Task<IReadOnlyList<HomeReport>> LoadAsync(Principal principal, CancellationToken ct) => Load(principal, false, ct);
+    public Task<IReadOnlyList<HomeReport>> LoadWeeklyAsync(Principal principal, CancellationToken ct) => Load(principal, true, ct);
+
+    private async Task<IReadOnlyList<HomeReport>> Load(Principal principal, bool weekly, CancellationToken ct)
     {
         var captured = catalog.Capture();
         var facts = (await (repository ?? new AccessFactsRepository(connections)).LoadAsync(principal, true, ct)) with { ReportCatalog = captured };
@@ -67,6 +72,16 @@ public sealed class HomeSummaryAccess(IPostgresConnectionFactory connections, IR
             .Select(r => new HomeReport(r.Rule, r.Decision!, facts.Definitions.FirstOrDefault(d => d.Text("report_key") == r.Rule.ReportKey),
                 facts.Preferences.FirstOrDefault(d => d.Text("report_key") == r.Rule.ReportKey)) { Capabilities = capabilities,
                     Available = () => catalog.Recheck(current).Rules.Any(rule => rule.RegistryKey == r.Rule.RegistryKey) }).ToList();
+        if (weekly)
+        {
+            var explicitlyDenied = facts.ReportAssignments.Where(row => row.Text("effect") == "deny").Select(row => row.Text("report_key")).ToHashSet();
+            var print = decision.Reports.FirstOrDefault(report => report.ReportKey == ReportEligibility.WeeklyPrintKey && report.Allowed);
+            if (print is not null)
+                reports.Add(new(new(print.ReportKey, print.ReportKey, "domain", new HashSet<string> { "security" },
+                    new HashSet<string>(), null, false), print, default, default) { Registered = false, Capabilities = capabilities });
+            return reports.Select(report => report with { WeeklyDenied = explicitlyDenied.Contains(report.Rule.ReportKey) })
+                .ToArray();
+        }
         foreach (var preference in facts.Preferences.Where(p => p.Get("pinned").ValueKind == JsonValueKind.True))
         {
             var key = preference.Text("report_key");
@@ -77,4 +92,5 @@ public sealed class HomeSummaryAccess(IPostgresConnectionFactory connections, IR
         }
         return reports;
     }
+
 }
