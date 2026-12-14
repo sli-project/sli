@@ -154,6 +154,10 @@ public static class AgentControlEndpoints
                 ("POST", AgentDcAuditPlanService.PreviewPath or AgentDcAuditPlanService.ApplyPath) =>
                     await services.GetRequiredService<AgentDcAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentDcAuditPlanService.ApplyPath, durable),
                 ("POST", AgentWorkstationAuditPlanService.PreviewPath or AgentWorkstationAuditPlanService.ApplyPath)
+                    when body!.RootElement.ValueKind == JsonValueKind.Object && body.RootElement.TryGetProperty(WorkstationSysmon.Key, out _) =>
+                    await WorkstationSysmonControl.ExecuteAsync(db, tx, body.RootElement, principal, facts,
+                        route == AgentWorkstationAuditPlanService.ApplyPath, services.GetRequiredService<IAgentControlAudit>(), durable),
+                ("POST", AgentWorkstationAuditPlanService.PreviewPath or AgentWorkstationAuditPlanService.ApplyPath)
                     when body!.RootElement.ValueKind == JsonValueKind.Object && body.RootElement.TryGetProperty(WorkstationSigma.Key, out _) =>
                     await WorkstationSigmaControl.ExecuteAsync(db, tx, body.RootElement, principal, facts,
                         route == AgentWorkstationAuditPlanService.ApplyPath, services.GetRequiredService<IAgentControlAudit>(), durable),

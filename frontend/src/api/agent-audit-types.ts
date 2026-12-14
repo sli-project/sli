@@ -43,6 +43,23 @@ export type WorkstationAuditInput = {
   restore: boolean;
 };
 
+export type WorkstationSysmonChange = "probe" | "subscribe" | "stop";
+export type WorkstationSysmonInput = {
+  agent_id: string;
+  expected_revision: number;
+  sysmon_1: "inspect" | "recent" | WorkstationSysmonChange;
+};
+export type WorkstationSysmonPlan = {
+  state: "hidden" | "recent" | "off" | "pending" | "offline" | "unconfirmed" | "paused" | "upgrade" | "excluded"
+    | "probing" | "expired" | "changed" | "stale" | "waiting" | "read" | "gap" | "available" | "denied"
+    | "unavailable" | "unsupported" | "disabled" | "missing" | "clock";
+  enabled?: boolean; limit?: number;
+  can_probe?: boolean; can_subscribe?: boolean; can_stop?: boolean; can_read?: boolean;
+  can_apply?: boolean; plan_sha256?: string; received_at?: string | null;
+  summary?: { count: number; present: number; omitted: number; more: boolean } | null;
+  events?: { at: string; record: string; image: string; hash_status: "present" | "missing" | "invalid" | "other"; sha256: string | null }[];
+};
+
 export type WorkstationSigmaInput = { agent_id: string; expected_revision: number; sigma_4688: boolean | null };
 export type WorkstationSigmaPlan = {
   state: "hidden" | "off" | "active" | "expired" | "changed" | "rules" | "pending" | "offline" | "unconfirmed" | "paused" | "upgrade" | "excluded";

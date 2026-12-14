@@ -155,6 +155,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
                     if (OperatingSystem.IsWindows()) request.Headers.Add(FileServerSpn.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationDefender.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationSigma.Header, "1");
+                    if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationSysmon.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationAppControl.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationOutlookNtlm.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationSmbClient.Header, "1");
