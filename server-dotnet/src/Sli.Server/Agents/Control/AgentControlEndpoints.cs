@@ -34,6 +34,7 @@ public static class AgentControlEndpoints
         endpoints.MapPost(AgentInstallPackages.SettingsPath + "/revoke", context => HandleAsync(context, AgentInstallPackages.SettingsPath + "/revoke", noStoreOnly: true));
         endpoints.MapGet(AgentInstallPackages.DownloadPath, context => HandleAsync(context, AgentInstallPackages.DownloadPath, noStoreOnly: true));
         endpoints.MapPost("/api/v1/admin/agents/role", context => HandleAsync(context, "/api/v1/admin/agents/role"));
+        endpoints.MapGet(AgentDcGapHistory.Path, context => HandleAsync(context, AgentDcGapHistory.Path, noStoreOnly: true));
         endpoints.MapPost(AgentDcAuditPlanService.PreviewPath, context => HandleAsync(context, AgentDcAuditPlanService.PreviewPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapPost(AgentDcAuditPlanService.ApplyPath, context => HandleAsync(context, AgentDcAuditPlanService.ApplyPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapPost(AgentWorkstationAuditPlanService.PreviewPath, context => HandleAsync(context, AgentWorkstationAuditPlanService.PreviewPath, maxBodyBytes: 4096, noStoreOnly: true));
@@ -131,6 +132,8 @@ public static class AgentControlEndpoints
             {
                 ("GET", "/api/v1/admin/agents") => await management.ListAgentsAsync(db, tx, Values(context, "agent_id").FirstOrDefault(), actor, durable,
                     Values(context, "after").FirstOrDefault(), Values(context, "history_before").FirstOrDefault()),
+                ("GET", AgentDcGapHistory.Path) => await AgentDcGapHistory.ReadAsync(db, tx, context.Request.Query,
+                    services.GetRequiredService<IAgentControlAudit>(), actor, AgentControlJson.Now(), durable),
                 ("GET", ConsoleTokens) => await management.ListConsoleTokensAsync(db, tx, actor, durable),
                 ("GET", ConsoleTokens + "/settings") => await management.ReadConsoleSettingsAsync(db, tx, durable),
                 ("GET", _) => await management.ListTokensAsync(db, tx, actor, durable),

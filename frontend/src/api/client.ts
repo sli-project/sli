@@ -79,6 +79,16 @@ export type AgentInstallPackage = { server_url: string | null; preferred_server_
 export type AgentInstallPackageSettings = { server_url?: string; host_limit?: number | null; expires_at?: string | null };
 export type AgentPolicyAuditEntry = { id: number; action: "module_assign" | "policy_update" | "policy_ack"; actor: string; occurred_at: string; details: Record<string, unknown> };
 
+export type AgentDcGapSummary = {
+  from_utc: string; to_utc: string; supported: boolean; capped: boolean; checked_packets: number;
+  last_gap_observed_utc: string | null; suggested_end_utc: string | null; can_read_earlier: boolean;
+  items: Array<{
+    channel: string | null; last_received_utc: string; packets: number; unknown: number;
+    read_errors: number; channel_resets: number; bookmark_recoveries: number; transport_gaps: number;
+    oversized_packets: number; oversized_records: number;
+  }>;
+};
+
 export type AgentItem = {
   certificate_rejection_reason?: "untrusted_root" | "unexpected_chain_length" | "wrong_eku" | "expired" | "not_yet_valid" | "revoked" | "invalid_chain";
   delivery_diagnostics?: AgentDeliveryDiagnostics | null;
@@ -2375,6 +2385,11 @@ export const api = {
     `/api/v1/admin/agents${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : after ? `?after=${encodeURIComponent(after)}` : ""}`),
   agentPolicyHistory: (agentId: string, before: string) => request<{ policy_audit: AgentPolicyAuditEntry[]; policy_audit_next_cursor: string | null }>(
     `/api/v1/admin/agents?agent_id=${encodeURIComponent(agentId)}&history_before=${encodeURIComponent(before)}`),
+  agentDcGaps: (agentId: string, minutes: 5 | 20, before: string | null, signal: AbortSignal) => {
+    const query = new URLSearchParams({ agent_id: agentId, minutes: String(minutes) });
+    if (before) query.set("before", before);
+    return request<AgentDcGapSummary>(`/api/v1/admin/agents/dc-gaps?${query}`, signal);
+  },
   previewAgentAuditPlan: (body: AgentAuditPlanInput) => requestMutation<AgentAuditPlan>("/api/v1/admin/agents/audit-plan", "POST", body),
   previewFirewallAuditPlan: (body: FirewallAuditInput) =>
     requestMutation<FirewallAuditPlan>("/api/v1/admin/agents/firewall-audit-plan", "POST", body),

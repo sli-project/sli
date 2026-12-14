@@ -22,6 +22,7 @@ import { AgentRemovalStatus, OldAgentsTable } from "./agent-removal-status";
 import { AgentDeploymentPanel } from "./agent-deployment";
 import { AgentDeliveryDiagnostics } from "./agent-delivery-diagnostics";
 import { AgentEventlogDiagnostics } from "./agent-eventlog-diagnostics";
+import { AgentDcGapHistory } from "./agent-dc-gap-history";
 import { securityEventAgeCardEligible, securityEventAgeFacts, validSecurityEventAge } from "./agent-event-age-view";
 import { AgentSequenceRecovery } from "./agent-sequence-recovery";
 import { AgentConsoleEnrollment } from "./agent-console-enrollment";
@@ -412,6 +413,11 @@ function AgentsContent() {
           : selectedState && selectedState.action !== EMPTY_VALUE ? <p>{selectedState.state}. {collectionAction(selectedState)}</p> : null}
         {computerRole(selected) === "file_server" ? <a href="/app/report/file-audit.overview?tab=overview">{t("file-audit.screen.overview")}</a> : null}
         <AgentRemovalStatus removal={selected.removal}/>
+        {!(listed ? inventory.isError : card.isError)
+          && (access?.platform_owner || access?.capabilities.includes("access.manage"))
+          && selected.assigned_modules.some((module) => moduleId(module) === "sli.windows.ad-dc")
+          ? <AgentDcGapHistory key={JSON.stringify([sessionKey, selected.id, selected.policy_revision, timeZone])}
+            agentId={selected.id} sessionKey={sessionKey} timeZone={timeZone}/> : null}
         {selected.certificates.length ? <AgentTechnicalDetails key={`technical:${selected.id}`} agent={selected} timeZone={timeZone}/> : null}
       </section> : null}
       {activeCardTab === "collection" ? <section>

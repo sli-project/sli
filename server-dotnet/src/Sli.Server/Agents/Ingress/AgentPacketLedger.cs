@@ -119,12 +119,23 @@ public sealed class AgentPacketLedger(NpgsqlConnection connection, NpgsqlTransac
         return await reader.ReadAsync(ct) ? (reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4)) : null;
     }
 
-    public async Task StoreAsync(Envelope envelope, JsonObject payload, JsonArray? rows, JsonObject receipt, CancellationToken ct)
+    public Task StoreAsync(Envelope envelope, JsonObject payload, JsonArray? rows, JsonObject receipt, CancellationToken ct)
+        => StoreAsync(envelope, payload, rows, receipt, ct, null);
+
+    internal async Task StoreAsync(Envelope envelope, JsonObject payload, JsonArray? rows, JsonObject receipt, CancellationToken ct,
+        short? dcGap)
     {
-        await using var command = Command("""
+        // A legacy bookmark can contain escaped text not representable as a nested PostgreSQL jsonb.
+        // Keep the original opaque cursor and omit the optional annotation in that case.
+        await using var command = Command(dcGap.HasValue ? """
+            insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,dc_gap607)
+            values(@agent,@module,@sequence,@packet,@hash,@envelope,@receipt,
+                case when pg_input_is_valid(@envelope#>>'{cursor_after,token}','jsonb') then @dcGap end)
+            """ : """
             insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt)
             values(@agent,@module,@sequence,@packet,@hash,@envelope,@receipt)
             """);
+        if (dcGap is short marker) command.Parameters.AddWithValue("dcGap", marker);
         command.Parameters.AddWithValue("agent", Guid.Parse(envelope.AgentId)); command.Parameters.AddWithValue("module", envelope.ModuleId);
         command.Parameters.AddWithValue("sequence", envelope.Sequence); command.Parameters.AddWithValue("packet", Guid.Parse(envelope.PacketId));
         command.Parameters.AddWithValue("hash", Packets.Digest(envelope.ToJson())); Json(command,"envelope",envelope.ToJson()); Json(command,"receipt",receipt);
