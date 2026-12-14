@@ -24,6 +24,65 @@ namespace Sli.Server.Tests.Agents;
 public sealed partial class AdDcImportPerformanceTests
 {
     [Fact]
+    public async Task Lost_inbox_session_reports_the_first_import_error_and_releases_both_locks()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        await using var ingest = await VolumeIngest.CreateAsync(fixture, owner, environment, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            create function public.test_close_own_inbox_session() returns trigger
+            language plpgsql set search_path=pg_catalog,pg_temp as $$
+            begin
+                perform pg_terminate_backend(pg_backend_pid());
+                return new;
+            end $$;
+            create trigger test_close_own_inbox_session before update of imported_at on public.sli_agent_packet_inbox
+            for each row when (old.imported_at is null and new.imported_at is not null)
+            execute function public.test_close_own_inbox_session()
+            """, ct);
+
+        var previousError = Console.Error;
+        using var log = new StringWriter();
+        NpgsqlException error;
+        try
+        {
+            Console.SetError(log);
+            error = await Assert.ThrowsAnyAsync<NpgsqlException>(() => ingest.WriteAsync([
+                new(4625, DateTimeOffset.UtcNow.AddSeconds(-2), "synthetic-inbox", "192.0.2.4", AccountId: 1),
+            ], "Security", ct));
+        }
+        finally { Console.SetError(previousError); }
+        var diagnostic = Assert.Single(log.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => line.TrimStart().StartsWith('{'))
+            .Select(line => JsonNode.Parse(line))
+            .Where(row => (string?)row?["code"] == AdDcProjectionFailure.Code));
+        Assert.Equal("hot_events", (string?)diagnostic?["step"]);
+        Assert.Equal(error.GetType().Name, (string?)diagnostic?["exception_type"]);
+        Assert.Equal((error as PostgresException)?.SqlState, (string?)diagnostic?["sql_state"]);
+        Assert.DoesNotContain("synthetic-inbox", diagnostic!.ToJsonString());
+
+        await using var status = new NpgsqlCommand("""
+            select count(*) filter (where i.imported_at is null and q.packet_id is null),
+                   count(*) filter (where r.packet_id is not null),
+                   pg_try_advisory_xact_lock(hashtextextended(@agent,0)),
+                   pg_try_advisory_xact_lock(hashtext('ad_log_reports_plugin_runtime_v76'))
+            from public.sli_agent_packet_inbox i
+            left join public.sli_agent_receipts r on r.packet_id=i.packet_id
+            left join public.sli_agent_packet_quarantine q on q.packet_id=i.packet_id
+            """, owner);
+        status.Parameters.AddWithValue("agent", "sli-agent-import:" + Agent.ToString("D"));
+        await using var result = await status.ExecuteReaderAsync(ct);
+        Assert.True(await result.ReadAsync(ct));
+        Assert.Equal(1L, result.GetInt64(0));
+        Assert.Equal(1L, result.GetInt64(1));
+        Assert.True(result.GetBoolean(2));
+        Assert.True(result.GetBoolean(3));
+    }
+
+    [Fact]
     public async Task Signed_dc_packet_counts_unknown_ntlm_names_and_keeps_other_failures()
     {
         var ct = TestContext.Current.CancellationToken;
