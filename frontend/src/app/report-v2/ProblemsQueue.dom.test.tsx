@@ -10,7 +10,7 @@ import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/r
 import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { WorkspacePeriodContext } from "../workspace-period";
-import { category } from "./ProblemsQueue";
+import { category, ProblemsQueue } from "./ProblemsQueue";
 import { ReportRenderer } from "./ReportRenderer";
 
 const access = vi.hoisted(() => ({ canManage: true }));
@@ -118,6 +118,10 @@ it("opens a row without a cohort directly and shows its exact evidence", async (
     .toBe("/app/report/events.journal?finding=41&domain=7&hide_open_problem_evidence=off");
   await user.click(within(panel).getByRole("button", { name: "Next problem" }));
   const audit = await problemPage("Audit policy changed");
+  const journal = await within(audit).findByRole<HTMLAnchorElement>("link", { name: "Open in event journal" });
+  expect(Object.fromEntries(new URL(journal.href).searchParams)).toEqual({
+    finding: "43", domain: "7", view: "all", hide_open_problem_evidence: "off",
+  });
   expect(within(audit).getAllByText("Audit policy changed")).toHaveLength(1);
   expect(within(audit).queryByRole("heading", { name: t("problems.queue.rule") })).toBeNull();
   await user.click(screen.getByRole("button", { name: "Close problem" }));
@@ -222,6 +226,21 @@ it("keeps copied observations and the journal available after the original event
   expect(panel.getByRole("link", { name: "Open in event journal" }).getAttribute("href")).toContain("finding=41");
 });
 
+it("hides the journal link when access to previously loaded evidence is removed", async () => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(page([third]));
+  const details = vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const card = (report: ReportDefinitionDto) => <QueryClientProvider client={client}><OverlayProvider>
+    <ProblemsQueue definition={report} initialSearch="id=43&domain=7"/>
+  </OverlayProvider></QueryClientProvider>;
+  const view = render(card(definition));
+  const journal = { name: "Open in event journal" };
+  expect(await screen.findByRole("link", journal)).toBeTruthy();
+  view.rerender(card({ ...definition, detail: "none" }));
+  expect(screen.queryByRole("link", journal)).toBeNull();
+  expect(details).toHaveBeenCalledTimes(1);
+});
+
 it("shows the file episode response without an empty journal events section", async () => {
   const user = userEvent.setup();
   const title = "Mass file changes · Files · 110 files in 1 min";
@@ -232,6 +251,7 @@ it("shows the file episode response without an empty journal events section", as
   expect(within(panel).getByText(t("reports.v2.security.problems.columns.next.label"))).toBeTruthy();
   expect(within(panel).getByText(next)).toBeTruthy();
   expect(within(panel).queryByRole("heading", { name: "Events" })).toBeNull();
+  expect(within(panel).queryByRole("link", { name: "Open in event journal" })).toBeNull();
   expect(api.reportV2Detail).not.toHaveBeenCalled();
 });
 
@@ -377,7 +397,7 @@ it("opens the finding's evidence period and links back to the same problem", asy
   expect(within(eventLink.closest("td")!).getByText("Logon failed")).toBeTruthy();
   expect(screen.getByRole("link", { name: "Problem #41" }).getAttribute("href")).toBe("/app/report/security.problems?id=41&domain=7");
   expect(readJournal).toHaveBeenCalledWith(journalKey, expect.any(URLSearchParams), expect.any(AbortSignal));
-  expect(Object.fromEntries(readJournal.mock.calls[0][1])).toMatchObject({ finding: "41", domain: "7" });
+  expect(Object.fromEntries(readJournal.mock.calls[0][1])).toMatchObject({ finding: "41", domain: "7", view: "failures" });
   expect(readJournal.mock.calls[0][1].get("period")).not.toBe("custom");
   expect(new URLSearchParams(window.location.search).has("period")).toBe(false);
 });
