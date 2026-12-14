@@ -94,12 +94,12 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         var native = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "ws-audit"), new PhysicalDurableFiles(), native);
 
-        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false, bool sessions = false, bool firewallPlan = false, bool appControl = false, int clockOffset = 0)
+        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false, bool sessions = false, bool firewallPlan = false, bool appControl = false, int clockOffset = 0, bool outlook = false)
         {
             await using var tx = await db.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(db, tx, ct);
             var identity = await identities.AuthenticateAsync(db, tx, certificate, false, ct);
-            var wire = await control.CheckInAsync(db, tx, identity, ct, agentClock: appControl ? DateTimeOffset.UtcNow.AddSeconds(clockOffset) : null, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender, sessions: sessions, firewallPlan: firewallPlan, appControl: appControl);
+            var wire = await control.CheckInAsync(db, tx, identity, ct, agentClock: appControl ? DateTimeOffset.UtcNow.AddSeconds(clockOffset) : null, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender, sessions: sessions, firewallPlan: firewallPlan, appControl: appControl, outlookNtlm: outlook);
             var policy = AgentPolicy.Parse(wire, id.ToString("D"), catalog);
             if (report)
             {
@@ -196,6 +196,13 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         await WorkstationAppControlFixture.VerifyAsync(db, fixture, id, host, key, first.Policy.Revision,
             async (capable, offset) => (await CheckIn(false, appControl: capable, clockOffset: offset)).Wire,
             (body, apply, status) => Send(body, apply, status), ct);
+        appControlProbe["app_control"] = WorkstationOutlookNtlm.Key;
+        await Send(appControlProbe, status: HttpStatusCode.Unauthorized, session: null);
+        await Send(appControlProbe, status: HttpStatusCode.Forbidden, session: deniedToken);
+        // A 604-only agent still advertises App Control.
+        await WorkstationAppControlFixture.VerifyAsync(db, fixture, id, host, key, first.Policy.Revision,
+            async (capable, offset) => (await CheckIn(false, appControl: true, clockOffset: offset, outlook: capable)).Wire,
+            (body, apply, status) => Send(body, apply, status), ct, outlook: true);
         await WorkstationDefenderFixture.VerifyAsync(db, fixture, id, host, key, first.Policy.Revision,
             async capable =>
             {

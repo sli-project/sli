@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { AppControlStatus } from "./app-control-status";
+import { AppControlStatus, OutlookNtlmStatus } from "./app-control-status";
 import { DefenderStatus } from "./defender-status";
 import { api, ApiResponseError, type AgentItem } from "../../api/client";
 import { AuditPurpose } from "./agent-audit-explanations";
@@ -136,6 +136,8 @@ export function WorkstationAuditPlanControls({ agent, onSaved, timeZone, session
       </div>}
       {!preview && savedRevision === undefined && <DefenderStatus agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>}
       {!preview && savedRevision === undefined && <AppControlStatus sessionKey={sessionKey} key={agent.id + agent.policy_revision}
+        agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>}
+      {!preview && savedRevision === undefined && <OutlookNtlmStatus sessionKey={sessionKey} key={"ntlm-" + agent.id + agent.policy_revision}
         agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>}
       <h4>{t("agents.auditPlan.powershell")}</h4>
       <p>{t("agents.workstationAudit.powershellUnavailable")}</p>

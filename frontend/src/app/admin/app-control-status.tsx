@@ -1,19 +1,52 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import type { AppControlAction, AppControlInput, AppControlLog, AppControlPlan } from "../../api/agent-audit-types";
+import type { AppControlAction, AppControlInput, AppControlLog, AppControlPlan, OutlookProcessMatch } from "../../api/agent-audit-types";
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 
-const logs = {
+const appControlLogs = {
   deployment: "Microsoft-Windows-AppLocker/Packaged app-Deployment",
   script: "Microsoft-Windows-AppLocker/MSI and Script",
   integrity: "Microsoft-Windows-CodeIntegrity/Operational",
 };
-const ids = { deployment: [8023, 8039, 8040], script: [8029, 8039, 8040], integrity: [3076, 3077, 3089] };
+const ntlmProvider = "Microsoft-Windows-NTLM";
+const logs = { ...appControlLogs, outlook_ntlm: ntlmProvider + "/Operational" };
+const ids = { deployment: [8023, 8039, 8040], script: [8029, 8039, 8040], integrity: [3076, 3077, 3089], outlook_ntlm: [4020, 4021] };
+const matches: OutlookProcessMatch[] = ["classic_path", "new_path", "classic_name", "new_name", "outlook_stem", "olk_stem"];
 const label = (key: string | number) => t(("agents.appControl." + key) as MessageKey);
 type Props = { sessionKey?: string; agentId: string; revision: number; timeZone: string };
 type Observation = NonNullable<AppControlPlan["observation"]>;
+
+function OutlookSample({ observation, timeZone }: { observation: Observation; timeZone: string }) {
+  if (observation.provider !== ntlmProvider || observation.channel !== logs.outlook_ntlm
+    || !observation.enhanced_logging || !ids.outlook_ntlm.every(id => observation.supported.includes(id)))
+    return <p role="alert">{label("failed")}</p>;
+  const events = observation.events.filter(item => ids.outlook_ntlm.includes(item.id)
+    && item.process_match && matches.includes(item.process_match));
+  if (events.length !== observation.events.length) return <p role="alert">{label("failed")}</p>;
+  return <>
+    <p>{label("outlook.sample")}</p>
+    <p>{formatDateTime(observation.from_utc, timeZone)} – {formatDateTime(observation.observed_at, timeZone)}</p>
+    {events.length > 0 ? <>
+      <ul>{matches.map(match => {
+        const subset = events.filter(item => item.process_match === match);
+        return subset.length > 0 && <li key={match}><span>{label("outlook." + match)}</span>
+          <ul>{ids.outlook_ntlm.map(id => {
+            const count = subset.filter(item => item.id === id).length;
+            return count > 0 && <li key={id}>{id} · {label(id)} · <strong>{count}</strong></li>;
+          })}</ul>
+        </li>;
+      })}</ul>
+      <details>
+        <summary>{label("records")}</summary>
+        <ul>{events.map(item => <li key={item.record}>
+          {formatDateTime(item.at, timeZone)} · {item.id} · #{item.record} · {label("outlook." + item.process_match)}
+        </li>)}</ul>
+      </details>
+    </> : <p>{label(observation.status === "partial" ? "outlook.incomplete" : "outlook.empty")}</p>}
+  </>;
+}
 
 function Sample({ observation, log, timeZone }: { observation: Observation; log: AppControlLog; timeZone: string }) {
   const events = observation.events.filter(item => ids[log].includes(item.id) && observation.supported.includes(item.id));
@@ -37,6 +70,7 @@ function Sample({ observation, log, timeZone }: { observation: Observation; log:
 }
 
 function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log: AppControlLog }) {
+  const outlook = log === "outlook_ntlm";
   const [confirm, setConfirm] = useState<{ action: AppControlAction; digest: string; selected: number[] }>();
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -57,7 +91,8 @@ function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log
   }, [plan, deadline]);
   if (current.isFetching) return <p role="status">{t("agents.auditPlan.checkPending")}</p>;
   if (plan?.state === "hidden") return <p role="status">{label("hidden")}</p>;
-  if (!plan || current.isError || !current.isFetchedAfterMount || plan.revision !== revision || plan.channel !== logs[log])
+  if (!plan || current.isError || !current.isFetchedAfterMount || plan.revision !== revision || plan.channel !== logs[log]
+    || outlook && plan.provider !== ntlmProvider)
     return <p role="alert">{label("failed")}</p>;
   const observation = plan.state === "observed" && deadline > Math.max(expired, Date.now()) ? plan.observation : null;
   const reported = observation && (observation.status === "read" || observation.status === "partial") && plan.subscribed;
@@ -80,7 +115,9 @@ function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log
         await current.refetch();
       } else {
         const preview = await api.previewAppControl(input(action));
-        if (!preview.can_apply || !preview.plan_sha256 || preview.channel !== logs[log] || preview.revision !== revision)
+        if (!preview.can_apply || !preview.plan_sha256 || preview.channel !== logs[log] || preview.revision !== revision
+          || outlook && (preview.provider !== ntlmProvider || (action === "enable" || action === "subscribe")
+            && (!preview.observation?.enhanced_logging || preview.observation.supported.join() !== ids.outlook_ntlm.join())))
           throw new Error();
         setConfirm({ action, digest: preview.plan_sha256, selected: preview.observation?.supported ?? [] });
       }
@@ -95,23 +132,25 @@ function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log
     <p>{logs[log]}</p>
     <p>{label(plan.subscribed ? "subscribed" : "unsubscribed")}</p>
     {plan.restore_required && <p role="status">{label("outstanding")}</p>}
-    {plan.excluded && <p>{t("agents.workstationAudit.excludedByProfile")}</p>}
+    {plan.excluded && <p>{outlook ? label("outlook.excluded") : t("agents.workstationAudit.excludedByProfile")}</p>}
     {failed && <p role="alert">{label("failed")}</p>}
     {observation ? <>
-      <p role="status">{label(observation.status)} · {formatDateTime(observation.observed_at, timeZone)}</p>
+      <p role="status">{label(outlook && observation.status === "unsupported" ? "outlook.unsupported" : observation.status)} · {formatDateTime(observation.observed_at, timeZone)}</p>
+      {outlook && observation.enhanced_logging === true && ["available", "disabled", "read", "partial"].includes(observation.status)
+        && <p>{label("outlook.allowed")}</p>}
       {Math.abs(observation.clock_difference_seconds ?? 0) >= 5 && <p>{t("agents.appControl.clock", {
         seconds: String(observation.clock_difference_seconds),
       })}</p>}
       <p>{label("owner." + observation.owner)} · {label("management." + observation.management)}</p>
       {observation.supported.length > 0 && <p>{label("supported")} · {observation.supported.join(", ")}</p>}
-      {reported && <>
+      {reported && (outlook ? <OutlookSample observation={observation} timeZone={timeZone}/> : <>
         <p>{label("sample")}</p>
         <Sample observation={observation} log={log} timeZone={timeZone}/>
-      </>}
+      </>)}
     </> : <p role="status">{label(plan.state === "observed" ? "no_current_report" : plan.state)}</p>}
     {confirm && actions.includes(confirm.action) ? <>
       <p><strong>{label(confirm.action)}</strong> · {logs[log]}</p>
-      <p>{label("explain." + confirm.action)}</p>
+      <p>{label(outlook && confirm.action === "subscribe" ? "outlook.subscribe" : "explain." + confirm.action)}</p>
       {(confirm.action === "enable" || confirm.action === "subscribe") && <ul>
         {confirm.selected.map(id => <li key={id}>{id} · {label(id)}</li>)}
       </ul>}
@@ -133,10 +172,22 @@ export function AppControlStatus(props: Props) {
       <p>{label("scope")}</p>
       <label>{label("channel")}{" "}
         <select value={log} onChange={event => setLog(event.target.value as AppControlLog)}>
-          {(Object.keys(logs) as AppControlLog[]).map(key => <option key={key} value={key}>{label(key)}</option>)}
+          {Object.keys(appControlLogs).map(key => <option key={key} value={key}>{label(key)}</option>)}
         </select>
       </label>
       <Channel {...props} log={log} key={log}/>
+    </div>}
+  </details>;
+}
+
+export function OutlookNtlmStatus(props: Props) {
+  const [open, setOpen] = useState(false);
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{label("outlook.title")}</summary>
+    {open && <div className="sli-app-control-channel sli-outlook-ntlm">
+      <p>{label("outlook.scope")}</p>
+      <p>{label("outlook.evidence")}</p>
+      <Channel {...props} log="outlook_ntlm"/>
     </div>}
   </details>;
 }

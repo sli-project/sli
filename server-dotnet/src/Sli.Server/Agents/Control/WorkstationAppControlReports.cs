@@ -11,20 +11,22 @@ internal static partial class WorkstationAppControlService
 {
     // Only one bounded observation is offered per check-in, with commands ahead of routine reads.
     internal static async Task OfferAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonObject agent, JsonObject response,
-        bool capable, DateTimeOffset? agentClock, CancellationToken ct)
+        bool capable, bool outlookCapable, DateTimeOffset? agentClock, CancellationToken ct)
     {
         if (!await AvailableAsync(db, tx, ct)) return;
-        if (!capable)
+        if (!capable || !outlookCapable && agent["rights_probe"]?[WorkstationOutlookNtlm.Capability]?.GetValue<bool>() == true)
         {
             // An older MSI cannot acknowledge a pending write. Keep its restore lease, discard stale commands.
             await using var stop = new NpgsqlCommand("""
                 update public.sli_workstation_app_control604 set offered=null,command=null,observation=null,
                     subscribed=false,generation=generation+1
-                where agent_id=@id and (command is not null or subscribed or observation is not null)
+                where agent_id=@id and (@all or log_key='outlook_ntlm')
+                    and (command is not null or subscribed or observation is not null)
                 """, db, tx);
             stop.Parameters.AddWithValue("id", Guid.Parse(agent["id"]!.ToString()));
+            stop.Parameters.AddWithValue("all", !capable);
             await stop.ExecuteNonQueryAsync(ct);
-            return;
+            if (!capable) return;
         }
         if (agentClock is null) return;
         var sent = Iso8601.Truncate(agentClock.Value);
@@ -33,6 +35,7 @@ internal static partial class WorkstationAppControlService
             select log_key,coalesce(command,'read'),lease,event_ids,changed_at,generation
             from public.sli_workstation_app_control604
             where agent_id=@id and binding_sha256=@binding
+                and (@outlook or log_key<>'outlook_ntlm')
                 and (command is not null and changed_at>=statement_timestamp()-interval '15 minutes'
                     or subscribed and (received_at is null or received_at<=statement_timestamp()-interval '5 minutes'))
                 and (offered is null or (offered->>'issued_at')::timestamptz<statement_timestamp()-interval '2 minutes')
@@ -40,6 +43,7 @@ internal static partial class WorkstationAppControlService
             """, db, tx);
         candidate.Parameters.AddWithValue("id", target.Id);
         candidate.Parameters.AddWithValue("binding", target.Binding);
+        candidate.Parameters.AddWithValue("outlook", outlookCapable);
         var now = AgentControlJson.Now();
         var difference = sent - now;
         if (difference.Duration() > TimeSpan.FromSeconds(90)) return;
@@ -103,7 +107,9 @@ internal static partial class WorkstationAppControlService
             || observed < sent || observed - sent > TimeSpan.FromMinutes(2)
             || !Iso8601.TryParseUtc(result["from_utc"]?.ToString(), out var from)
             || from != (start > observed.AddHours(-24) ? start : observed.AddHours(-24)) || from > observed
-            || request["event_ids"] is not JsonArray ids || !WorkstationAppControl.ValidateIds(log, ids, out var selected))
+            || request["event_ids"] is not JsonArray ids || !WorkstationAppControl.ValidateIds(log, ids, out var selected)
+            || log.Key == WorkstationOutlookNtlm.Key && selected.Length == 1
+            || (command is "read" or "enable") != (selected.Length > 0))
             throw Invalid();
         try
         {
@@ -113,7 +119,7 @@ internal static partial class WorkstationAppControlService
         catch (Exception e) when (e is FormatException or CryptographicException or ProtocolException) { throw Invalid(); }
         ValidateObservation(log, command, selected, result, from, observed);
         var agent = await LoadAsync(db, tx, id, true, ct);
-        if (await ResolveAsync(db, tx, agent, ct) is not { Blocker: null } target
+        if (await ResolveAsync(db, tx, agent, ct, outlook: name == WorkstationOutlookNtlm.Key) is not { Blocker: null } target
             || request["agent_id"]?.ToString() != id.ToString("D") || request["source_id"]?.ToString() != target.Source
             || !JsonRead.TryInteger(request["revision"], out var revision) || revision != target.Revision
             || command is "read" or "enable" && !WorkstationAppControl.Allowed(target.Profile, log)) throw Conflict();
@@ -148,24 +154,28 @@ internal static partial class WorkstationAppControlService
     internal static void ValidateObservation(WorkstationAppControl.Log log, string command, int[] selected,
         JsonObject result, DateTimeOffset from, DateTimeOffset observed)
     {
-        if (!JsonRead.HasExactly(result, "observed_at", "from_utc", "channel", "provider", "enabled", "owner",
-                "management", "supported", "status", "events")
+        bool ntlm = log.Key == WorkstationOutlookNtlm.Key;
+        string[] fields = ["observed_at", "from_utc", "channel", "provider", "enabled", "owner",
+            "management", "supported", "status", "events"];
+        if (!JsonRead.HasExactly(result, ntlm ? [.. fields, "enhanced_logging"] : fields)
+            || result["enhanced_logging"] is { } enhanced && (enhanced is not JsonValue value || !value.TryGetValue<bool>(out _))
             || result["observed_at"]?.ToString() != Iso8601.Format(observed) || result["from_utc"]?.ToString() != Iso8601.Format(from)
             || result["channel"]?.ToString() != log.Channel || result["provider"]?.ToString() != log.Provider
             || result["owner"]?.ToString() is not ("ok" or "managed_by_gpo" or "unknown" or "denied")
             || result["management"]?.ToString() is not ("unknown" or "none" or "applied" or "restored" or "conflict")
             || result["supported"] is not JsonArray allowed || !WorkstationAppControl.ValidateIds(log, allowed, out var supported)
             || !JsonRead.TryString(result["status"], out var status)
-            || status is not ("available" or "disabled" or "read" or "partial" or "denied" or "unavailable" or "unsupported" or "changed")
+            || status is not ("available" or "disabled" or "read" or "partial" or "denied" or "unavailable" or "unsupported"
+                or "changed" or "policy_unknown" or "policy_disabled")
             || result["events"] is not JsonArray events || events.Count > WorkstationAppControl.Limit
             || status is not ("read" or "partial") && events.Count != 0
             || result["enabled"] is not null && (result["enabled"] is not JsonValue flag || !flag.TryGetValue<bool>(out _))) throw Invalid();
         bool? enabled = result["enabled"]?.GetValue<bool>();
         if (status is not ("unavailable" or "denied"))
         {
-            string expected = enabled == false ? "disabled" : supported.Length == 0 ? "unsupported"
-                : command != "read" ? "available" : !selected.SequenceEqual(supported) ? "changed"
-                : status == "partial" ? "partial" : "read";
+            string expected = WorkstationAppControl.Status(log, enabled == true, result["enhanced_logging"]?.GetValue<bool>(),
+                supported, command, selected.SequenceEqual(supported));
+            if (expected == "read" && status == "partial") expected = "partial";
             if (enabled is null || status != expected || result["management"]?.ToString() == "unknown"
                 || result["management"]?.ToString() == "applied" && enabled != true
                 || result["management"]?.ToString() == "restored" && enabled != false) throw Invalid();
@@ -173,7 +183,8 @@ internal static partial class WorkstationAppControlService
         var seen = new HashSet<long>();
         foreach (var node in events)
         {
-            if (node is not JsonObject row || !JsonRead.HasExactly(row, "id", "record", "at", "activity")
+            if (node is not JsonObject row || !JsonRead.HasExactly(row, "id", "record", "at", ntlm ? "process_match" : "activity")
+                || ntlm && (!JsonRead.TryString(row["process_match"], out var match) || !WorkstationOutlookNtlm.IsMatch(match))
                 || !JsonRead.TryInteger(row["id"], out var id) || !selected.Any(item => item == id)
                 || !JsonRead.TryString(row["record"], out var record)
                 || !long.TryParse(record, NumberStyles.None, CultureInfo.InvariantCulture, out var number)
