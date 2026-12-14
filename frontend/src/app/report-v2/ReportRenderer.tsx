@@ -776,9 +776,10 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     setValues((current) => ({ ...current, ...Object.fromEntries(directoryFilters.map((key) => [key, resetValues[key]])) }));
   };
   const directoryEmpty = (message: Parameters<typeof t>[0]) => {
+    if ((independentUsers || computerReport) && view.key === "changes" && state === "partial"
+      && first?.state_details?.reason === "history_missing")
+      return <span role="status">{t("reports.ad.directory.history_missing")}</span>;
     if (state === "not_collected") {
-      if (computerReport && view.key === "changes" && first?.coverage.reason !== "snapshot_history_not_collected")
-        return <span role="status">{t("reports.ad.directory.history_missing")}</span>;
       return <span role="status"><a href="/app/agents">{t(computerLogons || disabledActivity ? "reports.computers.collect_logons" : "reports.ad.directory.snapshot_missing")}</a></span>;
     }
     if (state === "partial" || state === "stale") return <span role="status">{t(state === "partial"

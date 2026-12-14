@@ -87,39 +87,54 @@ internal static class AdSnapshotChanges
                 if (account?.Text("dnsHostName") is { Length: > 0 } hostname)
                     changes.AddRange(await ComputerHostChangesAsync(db, request.Access, target, hostname, domain, period, ct, config));
             }
-            var previous=await AdV2Store.PreviousSnapshot(db,source,users?"users_v2":"computers_v6",ct);
+            string family = users ? "users_v2" : "computers_v6";
+            var previous=await AdV2Store.PreviousSnapshot(db,source,family,ct,forChanges:true);
             var currentAt=AdInventoryRows.Date(source["observed_at_utc"]);var previousAt=AdInventoryRows.Date(previous?["observed_at_utc"]);
             if(source["snapshot"] is not JsonObject now||previous?["snapshot"] is not JsonObject prior||currentAt is null||previousAt is null||currentAt<=previousAt){missing.Add(source.Text("fqdn")??source.Int("domain_id").ToString());continue;}
-            partial|=source.Text("source_state")!="complete"||previous.Text("source_state")!="complete";now=(JsonObject)now.DeepClone();prior=(JsonObject)prior.DeepClone();
-            if(config is not null&&SnapshotChangeStore.PostgresReads(config))
+            partial|=source.Text("source_state")!="complete"||previous.Text("source_state")!="complete";
+            if(config is not null && SnapshotChangeStore.PostgresReads(config)
+                && await SnapshotChangeStore.DisplayAsync(db,Guid.Parse(source.Text("manifest_id")!),source.Int("domain_id"),family,ct) is {} stored)
             {
-                var stored=await SnapshotChangeStore.DisplayAsync(db,Guid.Parse(source.Text("manifest_id")!),source.Int("domain_id"),users?"users_v2":"computers_v6",ct);
-                if(stored is null){missing.Add(source.Text("fqdn")??source.Int("domain_id").ToString());continue;}
-                changes.AddRange(stored.Value.Items.Where(r=>!users||Visible(r,fields)));
-                if(users){if(stored.Value.Header.Text("from_utc") is {} from)fromTimes.Add(from);if(stored.Value.Header.Text("to_utc") is {} to)toTimes.Add(to);}
+                changes.AddRange(stored.Items.Where(r=>!users||Visible(r,fields)));
+                if(users){if(stored.Header.Text("from_utc") is {} from)fromTimes.Add(from);if(stored.Header.Text("to_utc") is {} to)toTimes.Add(to);}
                 continue;
             }
+            // Publication can lag behind ingestion. Compare the verified pair in
+            // the report's read-only transaction without writing history.
             if(users)
             {
                 if(prior["metadata"].Text("observed_at") is {} from)fromTimes.Add(from);
                 if(now["metadata"].Text("observed_at") is {} to)toTimes.Add(to);
-                foreach(var snapshot in new[]{now,prior})foreach(var user in snapshot["users"]!.AsArray().OfType<JsonObject>())AdInventoryRows.RedactUser(user,fields);
-                foreach(var row in CompareUsers(now,prior).Where(r=>r.Text("type")!="source_status_changed"))
+                if (!fields(["identity_basic", "technical", "security", "privilege", "contact", "hr"]))
+                {
+                    var redact = AdInventoryRows.UserRedactor(fields);
+                    now = now.DeepClone().AsObject();
+                    prior = prior.DeepClone().AsObject();
+                    foreach (var snapshot in new[] { now, prior })
+                        foreach (var user in snapshot["users"]!.AsArray().OfType<JsonObject>()) redact(user);
+                }
+                foreach(var row in CompareUsers(now,prior).Where(r=>Visible(r,fields)))
                 {
                     row["observed_at_utc"]=now["metadata"]?["observed_at"]?.DeepClone();
                     row["domain_id"]=source["domain_id"]?.DeepClone();
                     row["domain_name"]=source["fqdn"]?.DeepClone();
-                    changes.Add(row);
+                    changes.Add(SnapshotChangeStore.DisplayItem(row));
                 }
             }
-            else changes.AddRange(CompareComputers(now,prior,source.Int("domain_id"),source.Text("fqdn"),currentAt.Value));
+            else changes.AddRange(CompareComputers(now,prior,source.Int("domain_id"),source.Text("fqdn"),currentAt.Value).Select(SnapshotChangeStore.DisplayItem));
         }
         if (computer is {} selected)
             changes = changes.Where(row => Guid.TryParse(row.Text("object_guid"), out var candidate) && candidate == selected).ToList();
         string? q=request.Params.Text("q");if(q is not null)changes=changes.Where(r=>new[]{"display_name","sam","domain_name","computer_type","operating_system","ou_path"}.Any(k=>r.Text(k)?.Contains(q,StringComparison.OrdinalIgnoreCase)==true)).ToList();
-        string state=sources.Count==0||missing.Count==sources.Count?"not_collected":partial||missing.Count>0?"partial":sources.Any(s=>s.Time("observed_at_utc")<DateTimeOffset.UtcNow.AddDays(-1))?"stale":changes.Count>0?"ok":"empty";
-        if (computer is not null && state == "not_collected" && changes.Count > 0) state = "partial";
-        var coverage=AdV2Store.Coverage(sources);coverage["comparison_missing_domains"]=Array(missing);coverage["history_mode"]="latest_compatible_agent_pair";var result=AdV2Store.Result(request.Key,state,changes,coverage);
+        bool noPair = missing.Count == sources.Count && changes.Count == 0;
+        bool hasSnapshot = sources.Any(s => s["snapshot"] is JsonObject);
+        string state = noPair && !hasSnapshot ? "not_collected" : partial || missing.Count > 0 ? "partial"
+            : sources.Any(s=>s.Time("observed_at_utc")<DateTimeOffset.UtcNow.AddDays(-1)) ? "stale" : changes.Count>0 ? "ok" : "empty";
+        var coverage=AdV2Store.Coverage(sources);
+        coverage["comparison_missing_domains"]=Array(missing);
+        coverage["history_mode"]="latest_compatible_agent_pair";
+        if (noPair) coverage["reason"] = hasSnapshot ? "history_missing" : "snapshot_history_not_collected";
+        var result=AdV2Store.Result(request.Key,state,changes,coverage);
         if(users)
         {
             AdV2Store.Page(result,request,changes);
@@ -129,8 +144,9 @@ internal static class AdSnapshotChanges
         {
             changes=changes.OrderByDescending(r=>r.Text("observed_at_utc"),StringComparer.Ordinal).ThenByDescending(r=>r.Text("row_id"),StringComparer.Ordinal).ToList();int offset=0;
             if(request.Cursor is {} cursor){int index=changes.FindIndex(r=>r.Text("row_id")==cursor);if(index<0)throw new AdInputException("computer_changes_cursor_invalid");offset=index+1;}
-            var page=changes.Skip(offset).Take(request.Limit).ToArray();bool more=offset+page.Length<changes.Count;result["items"]=Array(page);result["filtered_count"]=state=="not_collected"?null:JsonValue.Create(changes.Count);result["has_more"]=more;result["next_cursor"]=more?page[^1].Text("row_id"):null;
+            var page=changes.Skip(offset).Take(request.Limit).ToArray();bool more=offset+page.Length<changes.Count;result["items"]=Array(page);result["filtered_count"]=changes.Count;result["has_more"]=more;result["next_cursor"]=more?page[^1].Text("row_id"):null;
         }
+        if (noPair) result["filtered_count"] = null;
         result["collections"]!["changes"]=result["items"]!.DeepClone();return result;
     }
 

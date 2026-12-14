@@ -200,14 +200,16 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
 
         await PostCollectionPostgres.Sql(data.Db, "delete from ad_snapshot_manifests where domain_id=2 and slot_start_utc=(select min(slot_start_utc) from ad_snapshot_manifests where domain_id=2)", Ct);
         var missing = await data.Read(Request());
-        Assert.Equal("not_collected", missing["state"]!.ToString());
+        Assert.Equal("partial", missing["state"]!.ToString());
+        Assert.Equal("history_missing", missing["state_details"]!["reason"]!.ToString());
         Assert.Null(missing["filtered_count"]);
         Assert.Empty(missing["items"]!.AsArray());
 
         await data.Seed(2, Computer(), publishChanges: true);
         await PostCollectionPostgres.Sql(data.Db, "update ad_snapshot_manifest_sources set observed_at_utc=null where manifest_id in(select manifest_id from ad_snapshot_manifests where domain_id=2)", Ct);
         var invalidClock = await data.Read(Request());
-        Assert.Equal("not_collected", invalidClock["state"]!.ToString());
+        Assert.Equal("partial", invalidClock["state"]!.ToString());
+        Assert.Equal("history_missing", invalidClock["state_details"]!["reason"]!.ToString());
         Assert.Null(invalidClock["filtered_count"]);
     }
 
