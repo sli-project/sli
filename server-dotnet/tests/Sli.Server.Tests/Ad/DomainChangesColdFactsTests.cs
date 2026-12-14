@@ -16,7 +16,7 @@ using Xunit;
 
 namespace Sli.Server.Tests.Ad;
 
-public sealed class DomainChangesColdFactsTests
+public sealed partial class DomainChangesColdFactsTests
 {
     private const string Actor = "S-1-5-21-100000001-200000002-300000003-1001";
     private const string Target = "S-1-5-21-100000001-200000002-300000003-1002";
@@ -614,6 +614,8 @@ public sealed class DomainChangesColdFactsTests
             distinct["items"]!.AsArray().Select(item => AdJson.Int(item, "event_db_id")));
         Assert.Equal(5L, AdJson.Int(distinct, "filtered_count"));
         Assert.Equal(5L, AdJson.Int(distinct["change_counts"], "all"));
+
+        await CheckTemplatesAsync(db, current, ct);
 
         // Record the S2 admission boundary without weakening it for this reader.
         // A separately numbered migration is required before API-role rollout.

@@ -202,7 +202,7 @@ internal sealed class AdSecurityQuery
             $"count(*) filter (where tab='{name}' and group_anchor=event_db_id) as \"{name}\""));
         const string requiresField = "4719,4728,4729,4732,4733,4756,4757,5136";
         string groupId = request.Filters.Text("repeat_mode") == "collapsed"
-            ? $"case when initiator_key is null or object_key is null or (event_id in ({requiresField}) and object_field is null) then event_db_id else 0 end"
+            ? $"case when template_marker is not null or initiator_key is null or object_key is null or (event_id in ({requiresField}) and object_field is null) then event_db_id else 0 end"
             : "event_db_id";
         string filter = request.Filters["batch"] is not null
             ? $"group_anchor={Param(request.Filters.Int("batch"))}"
@@ -303,10 +303,12 @@ internal sealed class AdSecurityQuery
                     and added.op_correlation=removed.op_correlation
                     and added.time_created_utc between removed.time_created_utc and removed.time_created_utc+interval '2 seconds'
                 where removed.op_type='%%14675' and added.op_type='%%14674'
+                    and removed.template_marker is null and added.template_marker is null
                     and removed.object_field in ('description','displayname','userprincipalname','versionnumber')
             ) pairs where old_matches=1 and new_matches=1
                 and both_match and {NativeValue("old_value")} and {NativeValue("new_value")}
                 and old_value !~ '^%%[0-9]+$' and new_value !~ '^%%[0-9]+$'
+            {CertificateTemplateChange.Pairs}
             """;
         string problemColumns = "", problemJoin = "", auditJoin = "";
         string auditProblem = "null::bigint";
@@ -368,7 +370,10 @@ internal sealed class AdSecurityQuery
                     {actorSid} as subject_user_sid, {actorName} as subject_user_name,
                     {targetSid} as target_user_sid,{targetName} as target_user_name,
                     facts.membership_member_sid,facts.membership_member_name,facts.account_name_before,facts.account_name_after,
-                    facts.result_code,event.source_core_sha256,facts.source_facts_sha256,event.fields::text as compact_fields,
+                    facts.result_code,event.source_core_sha256,facts.source_facts_sha256,
+                    case when event.event_id=5136 and event.method ? '$certificate_template' then (event.fields-'AttributeValue')::text
+                         else event.fields::text end as compact_fields,
+                    {CertificateTemplateChange.Projection},
                     coalesce(event.fields->>'CallerComputerName',event.fields->>'CallerComputer') as caller_computer,
                     coalesce(event.method->'$principals'->>'IpAddress', event.method->'$principals'->>'ClientAddress',
                              event.method->'$principals'->>'SourceNetworkAddress',event.source) as source_ip,
@@ -393,7 +398,8 @@ internal sealed class AdSecurityQuery
                          when event.event_id=5136 then lower(nullif(btrim(event.fields->>'AttributeLDAPDisplayName'),''))
                          when event.event_id=4719 then lower(nullif(btrim(event.fields->>'SubcategoryGuid'),''))
                     end as object_field,
-                    case when event.event_id not in ({stableOperation},4728,4729,4732,4733,4756,4757)
+                    case when event.event_id=5136 and event.method ? '$certificate_template' then null
+                         when event.event_id not in ({stableOperation},4728,4729,4732,4733,4756,4757)
                          then event.fields end as operation_values,
                     case when event.event_id=5136 and pg_input_is_valid(event.target,'uuid')
                         then nullif(event.target::uuid,'00000000-0000-0000-0000-000000000000'::uuid) end as op_object_guid,
@@ -446,7 +452,7 @@ internal sealed class AdSecurityQuery
                         when 4781 then {NativeValue("account_name_after")}
                         when 4719 then audit_has_value
                         when 4739 then {NativeValue("fields->>'MinPasswordLength'")} or {NativeValue("fields->>'PasswordHistoryLength'")} or {NativeValue("fields->>'LockoutThreshold'")}
-                        when 5136 then lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber')
+                        when 5136 then template_origin is not null or lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber')
                             and {NativeValue("fields->>'AttributeValue'")}
                         else event_id in ({stableOperation})
                             or event_id in (4723,4724)
@@ -475,6 +481,7 @@ internal sealed class AdSecurityQuery
                 group by member.tab,member.group_anchor
             )
             select page.*,counts.*,columns.*{problemColumns},previous.old_value as directory_previous_value,
+                previous.main_id is not null as directory_pair,
                 audit_deltas.observed_values as audit_delta_values,
                 (select jsonb_agg(jsonb_build_object('event_db_id',side_id,'event_id',side.event_id,
                     'event_record_id',side.event_record_id,'time_created_utc',side.time_created_utc) order by side.time_created_utc,side_id)

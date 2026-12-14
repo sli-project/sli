@@ -267,6 +267,28 @@ it("shows an undetermined password-reset outcome and the CSV limit before downlo
   expect(csv.getAttribute("href")).toContain("changes_view=passwords");
 });
 
+it("keeps template evidence separate from values and marks unpaired operations", async () => {
+  setLocale("ru");
+  const items = ["pair", "removed", "added", "untrusted-value"].map((operation, index) => ({
+    ...attributeChange, event_db_id: 51 + index, event_id: 5136, change_text: "Изменение шаблона сертификата",
+    change: { kind: "certificate_template", operation, template_attribute: index ? "untrusted-value" : "usage",
+      attribute_key: "display_name", observed_before: "untrusted-before", observed_value: "untrusted-after" },
+  }));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => new Response(
+    JSON.stringify(String(input).includes("/data?") ? {
+      contract_id: "sli.report-result.v2", report_key: key, state: "ok", items, has_more: false, window: windowBounds,
+    } : definition), { headers: { "Content-Type": "application/json" } },
+  )));
+  render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={key}/></QueryClientProvider>);
+  const table = within(await screen.findByRole("table", { name: "Изменения в домене" }));
+  expect(table.getByText("Расширенное использование ключа")).toBeTruthy();
+  expect(table.getByText("Подтверждены удаление и добавление значений")).toBeTruthy();
+  expect(table.getByText("Удалено значение · пара не подтверждена")).toBeTruthy();
+  expect(table.getByText("Добавлено значение · пара не подтверждена")).toBeTruthy();
+  expect(table.getByText("Фрагмент изменения · операция не установлена")).toBeTruthy();
+  expect(table.queryByText(/untrusted-/)).toBeNull();
+});
+
 it("localizes audit deltas and directory attributes and opens the lockout's account events", async () => {
   setLocale("ru");
   const directory = {

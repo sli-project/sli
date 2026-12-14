@@ -103,6 +103,7 @@
   "reports.v2.security.events.chains.actions.4776.failure": "Failed sign-in",
   "reports.v2.security.events.chains.actions.4776.unknown": "Credential validation",
   "reports.v2.security.events.chains.actions.4781": "Account renamed",
+  "reports.v2.security.events.chains.actions.5136.certificate_template": "Certificate template change",
   "reports.v2.security.events.chains.actions.5136": "Directory attribute changed",
   "reports.v2.security.events.chains.actions.4739": "Domain policy changed",
   "reports.v2.security.events.chains.actions.5137": "Directory object created",

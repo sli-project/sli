@@ -106,6 +106,30 @@ MSI restores the assignment with its saved reading positions. Events may be
 missing if Windows overwrote the logs in the meantime. A new registration
 requires fresh consent for Windows changes.
 
+## Certificate template changes on a domain controller
+
+Open **Directory object changes** in the DC agent audit settings and check
+Security collection and event 5136 in the plan. Check Directory Service Changes
+auditing in Windows separately. The directory owner configures a write SACL
+for the relevant template attributes in the Configuration partition. Assigning
+collection leaves that SACL untouched. This observation requires no agent
+on the certification authority.
+
+Select 5136 in Domain changes. For newly received events with a confirmed
+template class, SLI shows the attribute category and operation without raw
+values. The collapsed view links a removal to a subsequent addition only for
+a unique pair within the authorized period with matching source, initiator,
+operation ID, object ID and attribute. Individual events can be fragments.
+Historical events without class evidence stay in the general view. These
+observations cannot establish the current attribute value or certificate issuance.
+
+Microsoft references include [event 5136](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-5136)
+and the [certificate template class](https://learn.microsoft.com/en-us/windows/win32/adschema/c-pkicertificatetemplate).
+
+Class and provider matching at ingestion is case-insensitive. The report index
+requires the exact provider spelling `Microsoft-Windows-Security-Auditing`.
+Other capitalizations stay out of the report. The original spelling is preserved.
+
 ## Kerberos certificate mapping on a domain controller
 
 Select **Kerberos certificate mapping** in **Windows audit** to preview collection of

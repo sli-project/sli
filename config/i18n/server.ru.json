@@ -103,6 +103,7 @@
   "reports.v2.security.events.chains.actions.4776.failure": "Неудачный вход",
   "reports.v2.security.events.chains.actions.4776.unknown": "Проверка учётных данных",
   "reports.v2.security.events.chains.actions.4781": "Переименование учётной записи",
+  "reports.v2.security.events.chains.actions.5136.certificate_template": "Изменение шаблона сертификата",
   "reports.v2.security.events.chains.actions.5136": "Изменение атрибута каталога",
   "reports.v2.security.events.chains.actions.4739": "Изменена политика домена",
   "reports.v2.security.events.chains.actions.5137": "Создан объект каталога",
