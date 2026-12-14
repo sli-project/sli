@@ -552,6 +552,16 @@ public sealed class AgentDcAuditPlanIntegrationTests
         Assert.True(JsonNode.DeepEquals(protocolsPreview["collection"]!["allow_event_ids_before"], protocolsPreview["collection"]!["allow_event_ids_after"]));
         await Send("/audit-plan/apply", new { protocols.agent_id, protocols.expected_revision, protocols.groups, protocols.windows,
             plan_sha256 = protocolsPreview["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var sources = new NpgsqlCommand("select name from log_sources where name=any(@channels)", db))
+        {
+            string[] channels = [DcCursor.SmbAudit, DcCursor.Ntlm, DcCursor.AuthenticationPolicy];
+            sources.Parameters.AddWithValue("channels", channels);
+            await using var reader = await sources.ExecuteReaderAsync(ct);
+            var registered = new HashSet<string>();
+            while (await reader.ReadAsync(ct)) registered.Add(reader.GetString(0));
+            Assert.All(channels, channel => Assert.Contains(channel, registered));
+        }
         var savedProtocols = await State();
         Assert.True(JsonNode.DeepEquals(explicitlyDenied["control"], savedProtocols["control"]));
         var currentProtocols = await CheckInAndReport(true, true, true, ntlm: true, authSmb: true);
