@@ -5,6 +5,7 @@ namespace Sli.Agent.Core;
 
 public interface IWindowsAudit
 {
+    string? ReadbackError => null;
     JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now);
 }
 
