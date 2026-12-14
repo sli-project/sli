@@ -347,7 +347,7 @@ internal static partial class JournalPage
         from (
             select page.time_created_utc,coalesce(page.id,0) as row_id,page.summary_key,to_jsonb(page)
                 {(includeMembers ? "||jsonb_build_object('_journal_members',page_members.members)" : "")} as payload
-            from page {(includeMembers ? "left join page_members on page_members.anchor_id=page.id" : "")}
+            from page {(includeMembers ? "left join page_members on page_members.anchor_id=page.id and page_members.anchor_time=page.time_created_utc" : "")}
             union all
             select problem.time_created_utc,0,problem.summary_key,problem.payload
             from page_keys key join journal_overview_problems problem using(summary_key) where key.problem

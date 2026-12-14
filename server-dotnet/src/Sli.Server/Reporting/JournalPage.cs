@@ -197,8 +197,19 @@ internal static partial class JournalPage
         // Both sides of every logon pairing are in the authentication category.
         string focus = servicePage ? ServiceFocus(sql.Parameter(Views["authentication"]), workstation) + " and "
             : pageLogonKinds is null ? "" : $"h.event_kind=any({sql.Parameter(pageLogonKinds)}) and ";
+        string countedFocus = "";
         if (searchKinds is not null && start >= boundary)
-            focus += "h.event_kind=any(" + sql.Parameter(searchKinds) + ") and ";
+        {
+            string kinds = sql.Parameter(searchKinds);
+            focus += $"h.event_kind=any({kinds}) and ";
+            countedFocus = $" and c.event_kind=any({kinds})";
+            if (overviewDomain is not null && archivedWorkstationDomains is not null)
+            {
+                // Bound the index scan without replacing the later source and ACL predicates.
+                focus += $"h.domain_id=any(array_prepend({overviewDomain}::bigint,array{archivedWorkstationDomains})) and ";
+                countedFocus += $" and c.domain_id={overviewDomain}";
+            }
+        }
         if (security && options.EventCode is { } exactCode) focus += "h.event_kind=" + sql.Parameter(exactCode) + " and ";
         string pageResult = options.View == "failures" ? "failure" : options.Result;
         if (pageLogonKinds is not null && pageResult.Length > 0)
@@ -251,19 +262,30 @@ internal static partial class JournalPage
                 .Replace("from event_cold_daily d where ", "from event_cold_daily d where " + dateRange + dailyFocus, StringComparison.Ordinal))
             .ToArray();
         bool countedFailures = security && technical && !workstation && options.Before is null && options.Expand is null
+            && (searchKinds is null || searchKinds.Any(kind => kind is 4625 or 4771 or 4776))
             && options.SourceInstanceId is null && options.View is "all" or "authentication" or "failures";
         if (countedFailures)
         {
             string onlyFinding = options.Finding is { } linked
                 ? $"and c.finding_id={sql.Parameter(linked.Id)} and (c.server_id::text||':Security')=any({sql.Parameter(linked.Origins)})" : "";
-            sources = [..sources, EntityShortSql.FailedLogonCounts(from, to, onlyFinding, indexedSearch)];
+            sources = [..sources, EntityShortSql.FailedLogonCounts(from, to, onlyFinding + countedFocus, indexedSearch)];
         }
         // The hot copy has the same storage key as its cold fact. Bound the
         // probe to this window so PostgreSQL prunes the hot partitions.
-        if (pageOnly && findingSource is null)
-            sources = sources.Select(part => part.Replace("hot.event_id=h.event_id and hot.time_created_utc>=",
-                $"hot.event_id=h.event_id and hot.time_created_utc=h.time_created_utc and hot.time_created_utc>={from} and hot.time_created_utc<{to} and hot.time_created_utc>=",
-                StringComparison.Ordinal)).ToArray();
+        if ((pageOnly || searchKinds is not null) && findingSource is null)
+        {
+            string duplicate = $"""
+                not exists(select 1 from event_hot hot
+                    where (hot.time_created_utc,hot.event_id)=(h.time_created_utc,h.event_id)
+                      and hot.time_created_utc>={sourceBoundary} and hot.time_created_utc>={from} and hot.time_created_utc<{to})
+                """;
+            // A plain anti-join lets the planner compare the two sets once for
+            // an all-hot period. In mixed windows a cold-only day always survives.
+            if (!summaryOnly || searchKinds is null || start < boundary)
+                duplicate = $"(h.time_created_utc<{sourceBoundary} or {duplicate})";
+            sources = sources.Select(part => part.Replace(EntityShortSql.ColdFactVisibility(sourceBoundary),
+                duplicate, StringComparison.Ordinal)).ToArray();
+        }
         string source = string.Join("\nunion all\n", sources.Select(part => $"({part})"));
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
@@ -426,13 +448,30 @@ internal static partial class JournalPage
                 {ConnectionJoin(accounts, stationDetails)}
                 {rowFilter}
             """;
+        // A numeric summary still needs both witnesses, their service classification,
+        // the exact ACL, and (when collapsed) the repeat key. Don't materialize the
+        // display payload or evaluate unrelated field projections for a whole day.
+        bool numericSummary = summaryOnly && pairActions && searchCode is 4624 or 4672 or 4771 &&
+            options.View == "all" && options.Finding is null && !stationActivity &&
+            options.Expand is null && !options.SourceExport;
+        string projection = numericSummary ? """
+            id,time_created_utc,event_id,domain_id,server_id,channel,provider_name,event_count,
+            journal_category,journal_result,journal_search_match,logon_session,journal_server_role,
+            auth_package,local_account_key,journal_address,journal_workstation
+            """ : "*";
+        if (numericSummary && groupRepeats)
+            projection += """
+                ,journal_account,journal_account_sid,journal_computer,journal_logon_type,
+                journal_status,journal_substatus,journal_service_name,journal_service_change,
+                journal_process,journal_parent_process,workstation_event,journal_initiator
+                """;
         string statement = $"""
             with short_events as {(stationPage ? "materialized " : "")}({source}),
             scoped as (
                 {ScopedRows("short_events", eventWhere)}
             ),
             candidates as materialized (
-                select *,{service} as journal_service from scoped
+                select {projection},{service} as journal_service from scoped
                 {resultFilter}
             )
             """;
@@ -643,7 +682,7 @@ internal static partial class JournalPage
                     string scopeChannels = sql.Parameter(allowed.Select(origin => origin.Channel).ToArray());
                     statement += $"""
                         , open_problem_evidence as materialized (
-                            select distinct event.id
+                            select distinct event.id,event.time_created_utc
                             from candidates event
                             join unnest({scopeIds}::bigint[],{scopeChannels}::text[]) allowed(server_id,channel)
                                 on (allowed.server_id,allowed.channel)=(event.server_id,event.channel)
@@ -655,25 +694,27 @@ internal static partial class JournalPage
                                   and copy.event_id=event.id
                             )
                             {(servicePage ? pairActions
-                                ? "and (event.journal_service or event.id in (select companion_id from pairs where primary_service))"
+                                ? "and (event.journal_service or (event.id,event.time_created_utc) in (select companion_id,companion_time from pairs where primary_service))"
                                 : "and event.journal_service" : "")}
                         ),
                         hidden_events as materialized (
-                            select distinct id from (
-                                select id from open_problem_evidence
+                            select distinct id,time_created_utc from (
+                                select id,time_created_utc from open_problem_evidence
                                 {(pairActions ? """
                                 union all
-                                select pairs.companion_id
+                                select pairs.companion_id,pairs.companion_time
                                 from pairs join open_problem_evidence evidence on evidence.id=pairs.primary_id
+                                    and evidence.time_created_utc=pairs.primary_time
                                 union all
-                                select pairs.primary_id
+                                select pairs.primary_id,pairs.primary_time
                                 from pairs join open_problem_evidence evidence on evidence.id=pairs.companion_id
+                                    and evidence.time_created_utc=pairs.companion_time
                                 """ : "")}
                             ) hidden
                         ),
                         admitted as {(includeTotals ? "materialized " : "not materialized ")}(
                             select * from candidates event
-                            where not exists(select 1 from hidden_events hidden where hidden.id=event.id)
+                            where not exists(select 1 from hidden_events hidden where hidden.id=event.id and hidden.time_created_utc=event.time_created_utc)
                         )
                         """;
                     population = "admitted";
@@ -732,20 +773,33 @@ internal static partial class JournalPage
         {
             string pairedSearch = search.Length > 0 ? """
                 where candidate.journal_search_match or pairs.search_match
-                   or exists(select 1 from pairs primary_pair where primary_pair.primary_id=candidate.id and primary_pair.search_match)
+                   or exists(select 1 from pairs primary_pair where primary_pair.primary_id=candidate.id
+                             and primary_pair.primary_time=candidate.time_created_utc and primary_pair.search_match)
                 """ : "";
             statement += $"""
                 , classified as not materialized (
                     select candidate.*,coalesce(pairs.primary_service,candidate.journal_service) as action_service,
                            pairs.companion_id is not null as is_companion
                     from {population} candidate left join pairs on pairs.companion_id=candidate.id
+                        and pairs.companion_time=candidate.time_created_utc
                     {pairedSearch}
                 ),
                 selected as (select * from classified {categoryWhere})
-                """ + PairedActions(stationActivity, groupRepeats,
+                """;
+            if (!numericSummary || groupRepeats)
+                statement += PairedActions(stationActivity, groupRepeats,
                     options.View == "service" || options.Finding is not null && options.View == "all");
             population = "classified";
-            if (options.Expand is { } expand)
+            if (numericSummary)
+                // A null key is one independent action, not one shared group.
+                statement += groupRepeats ? """
+                    , visible as (
+                        select 1 from actions where repeat_key is null
+                        union all
+                        select 1 from actions where repeat_key is not null group by repeat_key
+                    )
+                    """ : ", visible as (select 1 from selected where not is_companion)";
+            else if (options.Expand is { } expand)
                 statement += $"""
                     , anchor as materialized (
                         select id,repeat_key from actions where id={sql.Parameter(expand)} limit 1
@@ -779,6 +833,7 @@ internal static partial class JournalPage
                         select *,min(least(time_created_utc,companion_time)) over w as group_start,
                                max(greatest(time_created_utc,companion_time)) over w as group_end,
                                count(*) over w as group_count,first_value(id) over w as group_anchor,
+                               first_value(time_created_utc) over w as group_anchor_time,
                                count(*) over w + count(companion_id) over w as source_count,
                                case when count(journal_initiator) over w=count(*) over w
                                     and min(lower(journal_initiator)) over w=max(lower(journal_initiator)) over w
@@ -793,9 +848,9 @@ internal static partial class JournalPage
                                      rows between unbounded preceding and unbounded following)
                     ),
                     visible as (
-                        select *,source_count>1 as journal_expandable from repeated where id=group_anchor
+                        select *,source_count>1 as journal_expandable from repeated where id=group_anchor and time_created_utc=group_anchor_time
                         union all
-                        select *,null,null,1,null,case when companion_id is null then 1 else 2 end,
+                        select *,null,null,1,null,null,case when companion_id is null then 1 else 2 end,
                                journal_initiator,journal_computer,false,action_workstation,companion_id is not null
                         from actions where repeat_key is null
                     )
@@ -843,19 +898,20 @@ internal static partial class JournalPage
         string memberLookup = includeMembers ? $"""
             , page_actions as (
                 {(groupRepeats ? """
-                select action.group_anchor as anchor_id,action.id,action.companion_id,action.server_id
+                select action.group_anchor as anchor_id,action.group_anchor_time as anchor_time,action.id,action.companion_id,action.server_id
                 from repeated action
-                where action.group_anchor=any(array(select id from page where journal_expandable and repeat_key is not null))
+                where (action.group_anchor,action.group_anchor_time) in
+                    (select id,time_created_utc from page where journal_expandable and repeat_key is not null)
                 union all
                 """ : "")}
-                select id as anchor_id,id,companion_id,server_id from page
+                select id as anchor_id,time_created_utc as anchor_time,id,companion_id,server_id from page
                 where repeat_key is null and companion_id is not null
             ),
             page_members as (
-                select anchor_id,jsonb_agg(jsonb_build_array(member.id,server_id) order by member.id,server_id) as members
+                select anchor_id,anchor_time,jsonb_agg(jsonb_build_array(member.id,server_id) order by member.id,server_id) as members
                 from page_actions cross join lateral unnest(array[id,companion_id]) member(id)
                 where member.id is not null
-                group by anchor_id
+                group by anchor_id,anchor_time
             )
             """ : "";
         string shape = overview is not null ? "(select count(*) from journal_overview_window) as fetched"
@@ -878,7 +934,7 @@ internal static partial class JournalPage
                               offset ({pageLimit}-2) limit 1) boundary
                         join page anchor on (anchor.time_created_utc,anchor.id,anchor.summary_key)
                             >=(boundary.time_created_utc,coalesce(boundary.id,0),boundary.summary_key)
-                        join page_actions action on action.anchor_id=anchor.id
+                        join page_actions action on action.anchor_id=anchor.id and action.anchor_time=anchor.time_created_utc
                         join journal_overview_window member on member.id in (action.id,action.companion_id)
                         where (member.time_created_utc,member.id,member.summary_key)
                             <(boundary.time_created_utc,coalesce(boundary.id,0),boundary.summary_key)
@@ -908,7 +964,7 @@ internal static partial class JournalPage
         statement += "\n" + (overview is not null ? OverviewResultSql(includeMembers) : summaryOnly ? "select meta.* from meta" : $"""
             select meta.*,(
                 select coalesce(jsonb_agg(
-                    (to_jsonb(page)-array['repeat_key','group_anchor','journal_account_sid','journal_account_match','journal_service','action_service','is_companion','journal_search_match','journal_process','journal_parent_process','journal_process_context','journal_service_change','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
+                    (to_jsonb(page)-array['repeat_key','group_anchor','group_anchor_time','journal_account_sid','journal_account_match','journal_service','action_service','is_companion','journal_search_match','journal_process','journal_parent_process','journal_process_context','journal_service_change','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
                     {(includeMembers ? "||jsonb_build_object('_journal_members',page_members.members)" : "")}
                     {(identity && options.Finding is not null ? """
                     ||jsonb_build_object('event_link_available',
@@ -916,7 +972,7 @@ internal static partial class JournalPage
                         or exists(select 1 from public.event_cold_facts f where f.event_id=page.id and f.time_created_utc=page.time_created_utc))
                     """ : "")}
                     order by {priority}page.time_created_utc desc,coalesce(page.id,0) desc,page.summary_key desc
-                ),'[]'::jsonb) from page {(includeMembers ? "left join page_members on page_members.anchor_id=page.id" : "")}
+                ),'[]'::jsonb) from page {(includeMembers ? "left join page_members on page_members.anchor_id=page.id and page_members.anchor_time=page.time_created_utc" : "")}
             ) as items from meta
             """);
         JsonObject meta = new();
@@ -943,6 +999,12 @@ internal static partial class JournalPage
         }
         else
         {
+            // The channel and provider are extracted from JSON. Their combined
+            // selectivity can leave a one-row estimate for thousands of session
+            // witnesses, causing repeated full scans of the materialized pairs.
+            // Restrict the planner change to this transaction's paired summary.
+            if (numericSummary && searchCode is 4624 or 4672)
+                await db.QueryAsync("set local enable_nestloop=off", [], ct);
             meta = (await db.QueryAsync(statement, sql.Values, ct)).Single();
             rows = meta.Array("items").OfType<JsonObject>().ToArray();
         }
@@ -1140,18 +1202,22 @@ internal static partial class JournalPage
             return parameter;
         }
         var filters = new List<string>();
+        string? selectedDomain = null, archivedWorkstationDomains = null;
         if (stationPage)
             filters.Add(StationSourceFilter(options, "h", Value, daily: false));
         else if (options.Domain is { } domain)
         {
-            string selected = Value(domain);
-            filters.Add(options.ServerId is not null || options.Finding is not null ? $"h.domain_id={selected}" : $$"""
-                (h.domain_id={{selected}} or (h.method#>>'{$origin,plugin_id}'='sli.workstations'
-                    and h.domain_id in (select id from domains where is_archived and fqdn={{Value(WorkstationJournalAdmission.InstallerDomain)}})))
+            selectedDomain = Value(domain);
+            if (options.ServerId is null && options.Finding is null)
+                archivedWorkstationDomains = $"select id from domains where is_archived and fqdn={Value(WorkstationJournalAdmission.InstallerDomain)}";
+            filters.Add(archivedWorkstationDomains is null ? $"h.domain_id={selectedDomain}" : $$"""
+                (h.domain_id={{selectedDomain}} or (h.method#>>'{$origin,plugin_id}'='sli.workstations'
+                    and h.domain_id in ({{archivedWorkstationDomains}})))
                 """);
         }
         if (options.EventCode is { } eventCode) filters.Add($"h.event_kind={Value(eventCode)}");
-        if (searchKinds is not null) filters.Add($"h.event_kind=any({Value(searchKinds)})");
+        string? seekKinds = searchKinds is null ? null : Value(searchKinds);
+        if (seekKinds is not null) filters.Add($"h.event_kind=any({seekKinds})");
         if (expand.HasValue) filters.Add($"h.event_id={Value(expand.Value)}");
         if (options.View == "service") filters.Add(ServiceFocus(Value(Views["authentication"]), options.SourcePlugin == "sli.workstations"));
         if (logonKinds is not null)
@@ -1214,8 +1280,27 @@ internal static partial class JournalPage
             ? $"(select max(window_event) from (select time_created_utc as window_event from {table} where {WindowFilter(text)} offset 0) witness)"
             : $"(select time_created_utc from {table} where {WindowFilter(text)} order by time_created_utc desc limit 1)";
         string? findingTable = options.Finding is { } finding ? FindingSource(Value(finding.Id), Value(finding.Origins)) : null;
-        string Seek(bool scanPeriod) => $"select greatest({Newest("event_hot h", eventText, scanPeriod)},{Newest("event_cold_facts h", eventText, scanPeriod)}{dailySeek}{countedSeek}) as window_event";
-        string seek = findingTable is null ? Seek(seekText) : $"""
+        // Each exact domain and kind can seek the existing (domain, kind, time) index.
+        bool indexedHotSeek = !seekText && seekKinds is not null && selectedDomain is not null && archivedWorkstationDomains is not null;
+        string newestHot = indexedHotSeek
+            ? $"""
+                (select max(candidate.time_created_utc)
+                 from (select {selectedDomain}::bigint as domain_id union {archivedWorkstationDomains}) origin
+                 cross join unnest({seekKinds}::bigint[]) kind(code)
+                 cross join lateral (
+                     select h.time_created_utc from event_hot h
+                     where {WindowFilter("")} and h.domain_id=origin.domain_id and h.event_kind=kind.code
+                     order by h.time_created_utc desc limit 1
+                 ) candidate)
+                """
+            : Newest("event_hot h", eventText, seekText);
+        // An older cold row cannot change the seek result when there is a newer hot match.
+        string seek = indexedHotSeek ? $"""
+            select greatest(hot.at,(select h.time_created_utc from event_cold_facts h
+                where {WindowFilter("")} and h.time_created_utc>=coalesce(hot.at,@p0)
+                order by h.time_created_utc desc limit 1){dailySeek}{countedSeek}) as window_event
+            from (select {newestHot} as at offset 0) hot
+            """ : findingTable is null ? $"select greatest({newestHot},{Newest("event_cold_facts h", eventText, seekText)}{dailySeek}{countedSeek}) as window_event" : $"""
             select greatest((select time_created_utc from {findingTable}
                     and time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
                     order by time_created_utc desc limit 1){countedSeek}) as window_event
@@ -1410,7 +1495,7 @@ internal static partial class JournalPage
     // Numeric searches outside the logon-pair families have no pair witnesses.
     private const string NoPairs = """
         , pairs as (
-            select null::bigint as primary_id,null::bigint as companion_id,null::timestamptz as companion_time,
+            select null::bigint as primary_id,null::timestamptz as primary_time,null::bigint as companion_id,null::timestamptz as companion_time,
                    false as privileged,false as primary_service,null::text as companion_address,
                    null::text as companion_workstation,false as search_match where false
         )
@@ -1435,7 +1520,8 @@ internal static partial class JournalPage
         pairable as materialized (select candidate.* from pair_candidates candidate join service_keys using (domain_id,server_id,match_key)),
         """ : "")}
         matches as (
-            select primary_event.id as primary_id,companion.id as companion_id,companion.time_created_utc as companion_time,
+            select primary_event.id as primary_id,primary_event.time_created_utc as primary_time,
+                   companion.id as companion_id,companion.time_created_utc as companion_time,
                    primary_event.event_id=4624 as privileged,
                    primary_event.journal_service as primary_service,
                    primary_event.journal_address as primary_address,
@@ -1448,22 +1534,23 @@ internal static partial class JournalPage
             join pairable companion on companion.domain_id=primary_event.domain_id and companion.server_id=primary_event.server_id
                 and companion.bucket=buckets.bucket and companion.match_key=primary_event.match_key
                 and companion.event_id=case primary_event.event_id when 4624 then 4672 when 4625 then 4776 end
-            where abs(extract(epoch from primary_event.time_created_utc-companion.time_created_utc))<=2
+            where primary_event.event_id in (4624,4625) and companion.event_id in (4672,4776)
+              and abs(extract(epoch from primary_event.time_created_utc-companion.time_created_utc))<=2
               and (primary_event.event_id=4624 or primary_event.journal_address is null
                    or companion.journal_address is null or primary_event.journal_address=companion.journal_address)
         ),
         ranked as (
             select *,
-                   rank() over (partition by primary_id order by same_address desc,delta) as primary_rank,
-                   rank() over (partition by companion_id order by same_address desc,delta) as companion_rank,
-                   count(*) over (partition by primary_id,same_address,delta) as primary_ties,
-                   count(*) over (partition by companion_id,same_address,delta) as companion_ties,
-                   min(primary_address) over (partition by companion_id) as first_address,
-                   max(primary_address) over (partition by companion_id) as last_address
+                   rank() over (partition by primary_id,primary_time order by same_address desc,delta) as primary_rank,
+                   rank() over (partition by companion_id,companion_time order by same_address desc,delta) as companion_rank,
+                   count(*) over (partition by primary_id,primary_time,same_address,delta) as primary_ties,
+                   count(*) over (partition by companion_id,companion_time,same_address,delta) as companion_ties,
+                   min(primary_address) over (partition by companion_id,companion_time) as first_address,
+                   max(primary_address) over (partition by companion_id,companion_time) as last_address
             from matches
         ),
         pairs as materialized (
-            select primary_id,companion_id,companion_time,privileged,primary_service,companion_address,companion_workstation,search_match from ranked
+            select primary_id,primary_time,companion_id,companion_time,privileged,primary_service,companion_address,companion_workstation,search_match from ranked
             where primary_rank=1 and companion_rank=1 and primary_ties=1 and companion_ties=1
               and (privileged or same_address or first_address is not distinct from last_address)
         )
@@ -1541,7 +1628,7 @@ internal static partial class JournalPage
                     {processRepeat}
                    end
                    """ : "null::text[]")} as action_key
-            from selected left join pairs on pairs.primary_id=selected.id
+            from selected left join pairs on pairs.primary_id=selected.id and pairs.primary_time=selected.time_created_utc
             where not selected.is_companion
         )
         , bucketed as (

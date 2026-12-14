@@ -440,6 +440,154 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
     }
 
     [Fact]
+    public async Task Numeric_search_and_summary_preserve_cold_workstation_evidence_and_scoped_counts()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            insert into domains(id,forest_id,fqdn,is_archived) values(2,1,'second.example.test',false),(3,1,'workstations.invalid',true);
+            insert into servers(id,domain_id,hostname,fqdn,role) values
+                (900002,2,'dc02','dc02.second.example.test','domain_controller'),
+                (900003,3,'ws03','ws03.workstations.invalid','workstation');
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select id,@end-seconds*interval '1 second',kind,domain,computer,
+                jsonb_build_object('$server_id',server,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing'),
+                '{}','{"LogonType":"3"}'
+            from (values
+                (770001,45,4624,1,'dc01.example.test',900001),
+                (770002,30,4771,1,'dc01.example.test',900001),
+                (770003,15,4771,2,'dc02',900002)
+            ) sample(id,seconds,kind,domain,computer,server);
+            -- Stored cold facts keep the attested origin. Reusing an ID at a
+            -- different time does not make the two retained records copies.
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            values(770001,@end-interval '5 seconds',4624,3,'ws03',
+                '{"$server_id":900003,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$origin":{"plugin_id":"sli.workstations"}}',
+                '{}','{"LogonType":"3"}');
+            """, owner);
+        seed.Parameters.AddWithValue("end", end);
+        await seed.ExecuteNonQueryAsync(ct);
+        var database = new ReportDatabase(new Connections(fixture));
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+        async Task<JsonObject> Read(string code, JournalPart part, string scope = "", string? cursor = null,
+            bool collapse = false, bool hide = false, int limit = 1)
+        {
+            var query = new Dictionary<string, string>
+            {
+                ["time_from"] = end.AddDays(-1).ToString("O", CultureInfo.InvariantCulture),
+                ["time_to"] = end.ToString("O", CultureInfo.InvariantCulture),
+                ["q"] = code,
+            };
+            if (cursor is not null) query["cursor"] = cursor;
+            await using var db = await database.OpenAsync(false, ct);
+            return await JournalPage.ReadAsync(db, new ReportQuery(), scope, new JsonObject(),
+                ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
+                query, Options with { Collapse = collapse, PageOnly = part == JournalPart.Rows, IncludePeriodMetadata = true,
+                    HideOpenEvidenceFor = hide ? access : null, Part = part }, limit, end.AddDays(-2), ct);
+        }
+
+        var first = await Read("4624", JournalPart.Rows);
+        var latest = Assert.Single(first.Array("items"));
+        Assert.Equal(770001, latest.Number("id"));
+        Assert.Equal(end.AddSeconds(-5), DateTimeOffset.Parse(latest!["time_created_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture));
+        var cursor = first.Text("next_cursor");
+        Assert.NotEmpty(cursor);
+        var second = await Read("4624", JournalPart.Rows, cursor: cursor);
+        var earlier = Assert.Single(second.Array("items"));
+        Assert.Equal(770001, earlier.Number("id"));
+        Assert.Equal(end.AddSeconds(-45), DateTimeOffset.Parse(earlier!["time_created_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture));
+        var counts = await Read("4624", JournalPart.Summary);
+        Assert.Equal(2, counts.Number("journal_event_count"));
+        const string allowedOrigin = "where server.id<>900003";
+        Assert.Equal(end.AddSeconds(-45), DateTimeOffset.Parse(
+            Assert.Single((await Read("4624", JournalPart.Rows, allowedOrigin)).Array("items"))!["time_created_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture));
+        Assert.Equal(1, (await Read("4624", JournalPart.Summary, allowedOrigin)).Number("journal_event_count"));
+
+        var kerberos = Assert.Single((await Read("4771", JournalPart.Rows)).Array("items"));
+        Assert.Equal(770002, kerberos.Number("id"));
+        Assert.Equal(1, (await Read("4771", JournalPart.Summary)).Number("journal_event_count"));
+        Assert.Empty((await Read("4771", JournalPart.Rows, "where server.id=900002")).Array("items"));
+        Assert.Equal(0, (await Read("4771", JournalPart.Summary, "where server.id=900002")).Number("journal_event_count"));
+
+        // Only the earlier instance of 770001 has a privilege companion. Hiding
+        // that companion must not hide the archived station's unrelated row.
+        seed.CommandText = """
+            update event_hot set fields=fields||'{"TargetLogonId":"0x7","LogonType":"5"}'::jsonb where event_id=770001;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 770004,time_created_utc+interval '1 second',4672,domain_id,computer,method,'{}','{"SubjectLogonId":"0x7"}'
+            from event_hot where event_id=770001;
+            insert into event_cold_facts select * from event_hot where event_id in (770001,770002,770004);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            values(770009,@end-interval '1 second',4771,3,'ws03',
+                '{"$server_id":900003,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$origin":{"plugin_id":"sli.windows.ad-dc"}}',
+                '{}','{}');
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,source_sha256,evidence_role)
+            select 900001,event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,
+                sha256(event_id::text::bytea),'synthetic_witness'
+            from event_hot where event_id=770004;
+            select public.create_failed_logon_partitions535((@end at time zone 'UTC')::date-1);
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,attempts,first_at,last_at,samples)
+            select @end-interval '2 hours',domain,recorder,computer,4771,'192.0.2.4',attempts,
+                @end-interval '110 minutes',@end-interval '70 minutes','[]'
+            from (values(1,900001,'dc01',17),(2,900002,'dc02',999)) counted(domain,recorder,computer,attempts);
+            """;
+        await seed.ExecuteNonQueryAsync(ct);
+        foreach (bool collapse in new[] { false, true })
+        {
+            var logons = (await Read("4624", JournalPart.Rows, collapse: collapse, limit: 10)).Array("items");
+            Assert.Equal(2, logons.Count);
+            Assert.Null(logons[0]!["journal_action"]);
+            Assert.Equal("privileged_logon", logons[1]!["journal_action"]!.GetValue<string>());
+            var summary = await Read("4624", JournalPart.Summary, collapse: collapse);
+            Assert.Equal(3, summary.Number("journal_event_count"));
+            Assert.Equal(2, summary["journal_counts"]!.Number("service"));
+            Assert.Equal(1, summary["journal_counts"]!.Number("authentication"));
+            Assert.Equal(2, summary.Number("filtered_count"));
+            var visible = Assert.Single((await Read("4624", JournalPart.Rows, collapse: collapse, hide: true, limit: 10)).Array("items"));
+            Assert.Equal(end.AddSeconds(-5), DateTimeOffset.Parse(visible!["time_created_utc"]!.GetValue<string>(), CultureInfo.InvariantCulture));
+            var hidden = await Read("4624", JournalPart.Summary, collapse: collapse, hide: true);
+            Assert.Equal(1, hidden.Number("journal_event_count"));
+            Assert.Equal(1, hidden.Number("filtered_count"));
+            var failures = await Read("4771", JournalPart.Summary, collapse: collapse);
+            Assert.Equal(18, failures.Number("journal_event_count"));
+            Assert.Equal(18, failures["journal_counts"]!.Number("failures"));
+            Assert.Equal(2, failures.Number("filtered_count"));
+            var attempts = await Read("4771", JournalPart.Rows, collapse: collapse, limit: 10);
+            Assert.Equal(2, attempts.Array("items").Count);
+            Assert.Equal(17, attempts.Array("items")[1]!.Number("event_count"));
+            foreach (string code in new[] { "4624", "4771" })
+            {
+                var full = await Read(code, JournalPart.Full, collapse: collapse, limit: 10);
+                var totals = await Read(code, JournalPart.Summary, collapse: collapse);
+                foreach (string key in new[] { "filtered_count", "journal_event_count", "journal_counts" })
+                    Assert.True(JsonNode.DeepEquals(full[key], totals[key]), $"{code} collapse={collapse} {key}");
+            }
+        }
+
+        seed.CommandText = """
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 770005,@end-seconds*interval '1 second',4624,1,'repeat-user','192.0.2.5','dc01.example.test',
+                   '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                   '{}','{"LogonType":"3"}'
+            from (values(1300),(1305)) repeated(seconds)
+            """;
+        await seed.ExecuteNonQueryAsync(ct);
+        foreach (bool collapse in new[] { false, true })
+        {
+            var rows = (await Read("4624", JournalPart.Rows, collapse: collapse, limit: 10)).Array("items");
+            Assert.Equal(collapse ? 3 : 4, rows.Count);
+            var summary = await Read("4624", JournalPart.Summary, collapse: collapse);
+            Assert.Equal(rows.Count, summary.Number("filtered_count"));
+            Assert.Equal(5, summary.Number("journal_event_count"));
+        }
+    }
+
+    [Fact]
     public async Task Overview_fills_the_page_after_a_long_run_of_repeats_in_two_page_reads()
     {
         var ct = TestContext.Current.CancellationToken;
