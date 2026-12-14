@@ -5,7 +5,7 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { t, type MessageKey } from "../../i18n";
 import { formatDateTime, isValidTimeZone } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
-import { agentModuleName, currentDcChannels, dcPolicyChannels } from "./agent-actions";
+import { agentModuleName, currentDcChannels, dcPolicyChannels, extendedDcChannels, optionalDcChannels } from "./agent-actions";
 
 type AgentModule = Exclude<AgentItem["assigned_modules"][number], string>;
 type Config = Record<string, unknown>;
@@ -37,7 +37,7 @@ function moduleDraft(module: AgentModule) {
   if (module.module_id === "sli.windows.ad-dc") {
     const channels = object(config.channels);
     const configured = new Set<string>(dcPolicyChannels(channels));
-    for (const channel of currentDcChannels) draft[channel] = flag(configured.has(channel) && channels[channel] !== false);
+    for (const channel of extendedDcChannels) draft[channel] = flag(configured.has(channel) && channels[channel] !== false);
     draft.all = flag(config.initial_read_hours === "all");
     draft.hours = String(config.initial_read_hours === "all" ? 24 : config.initial_read_hours ?? 24);
     draft.allow = Array.isArray(config.allow_event_ids) && config.allow_event_ids.length === 0 ? "[]" : list(config.allow_event_ids);
@@ -76,7 +76,7 @@ function moduleChanges(module: AgentModule, draft: Draft) {
   }
   if (module.module_id === "sli.windows.ad-dc") {
     const dcChannels = dcPolicyChannels(config.channels);
-    if (currentDcChannels.some(changed)) {
+    if (extendedDcChannels.some(changed)) {
       const configured = new Set<string>(dcChannels);
       const expanded = currentDcChannels.some((channel) => !configured.has(channel) && value(channel) === "true");
       const extended = value("DFS Replication") === "true" ? currentDcChannels : dcPolicyChannels(undefined);
@@ -224,6 +224,8 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
             <small>{t("agents.dcCheckMsi")}</small>
             {currentDcChannels.map((channel) => <div key={channel}>{check(moduleKey(dc, channel), channel,
               channel === "DFS Replication" && !agent.dc_dfs_supported)}</div>)}
+            {optionalDcChannels.filter(channel => object(dc.config.channels)[channel] === true).map(channel =>
+              <div key={channel}>{check(moduleKey(dc, channel), channel)}</div>)}
           </fieldset>
           <div className="sli-ds-field">
             <label htmlFor={allowHelpId + "-field"}>{t("agents.allowIds")}</label>

@@ -33,7 +33,8 @@ public sealed record AdDcConfig(
 
     public static IReadOnlyList<string> PolicyChannels(JsonObject? configured)
     {
-        if (configured?.ContainsKey(DcCursor.DfsReplication) == true) return DcCursor.SupportedChannels;
+        if (configured?.Any(p => DcCursor.Optional(p.Key)) == true) return DcCursor.SupportedChannels;
+        if (configured?.ContainsKey(DcCursor.DfsReplication) == true) return DcCursor.DfsChannels;
         var legacy = DcCursor.Channels.Take(DcCursor.LegacyChannelCount).ToArray();
         return configured?.Count == legacy.Length && legacy.All(configured.ContainsKey) ? legacy : DcCursor.Channels;
     }
@@ -82,7 +83,9 @@ public sealed record AdDcConfig(
         var channelConfig = config["channels"] as JsonObject;
         if (config.ContainsKey("channels") && channelConfig is null) throw Invalid();
         // Preserve the signed shape of legacy policies. The extra channels stay disabled.
-        var channels = PolicyChannels(channelConfig).ToDictionary(name => name, _ => true);
+        var shape = PolicyChannels(channelConfig);
+        if (shape.Count == DcCursor.SupportedChannels.Count && channelConfig?.Count != shape.Count) throw Invalid();
+        var channels = shape.ToDictionary(name => name, name => !DcCursor.Optional(name));
         if (channelConfig is not null)
         {
             foreach (var (channel, enabled) in channelConfig)
@@ -92,7 +95,8 @@ public sealed record AdDcConfig(
                 channels[channel] = flag.GetValue<bool>();
             }
         }
-        if (generations.ContainsKey(DcCursor.DfsReplication) && !channels.ContainsKey(DcCursor.DfsReplication)) throw Invalid();
+        if (generations.Keys.Any(name => (DcCursor.Optional(name) || name == DcCursor.DfsReplication) && !channels.ContainsKey(name)))
+            throw Invalid();
         List<int>? allow = null;
         if (config.ContainsKey("allow_event_ids") && !JsonRead.IsNull(config["allow_event_ids"]))
         {

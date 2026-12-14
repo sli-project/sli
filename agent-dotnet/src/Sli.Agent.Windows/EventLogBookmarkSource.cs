@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Globalization;
+using System.Xml.Linq;
 using System.Diagnostics.Eventing.Reader;
 using System.Runtime.Versioning;
 using Sli.Agent.Core;
@@ -73,15 +75,43 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
         }
         stage = "read";
         var rows = new List<EventRow>();
+        // Never render a full LAPS or DNS Audit record. A DNS value or a
+        // provider message can contain arbitrary confidential text.
+        using var dns = channel == DcCursor.DnsAudit ? new EventLogPropertySelector(
+            ["Event/EventData/Data[@Name='Zone']", "Event/EventData/Data[@Name='Type']"]) : null;
         while (rows.Count < limit)
         {
             using var record = reader.ReadEvent(wait);
             if (record is null) break;
             stage = "render";
-            rows.Add(new EventRow(record.ToXml(), record.Bookmark.BookmarkXml));
+            var xml = DcCursor.Optional(channel) ? OptionalXml(record, dns) : record.ToXml();
+            rows.Add(new EventRow(xml, record.Bookmark.BookmarkXml));
             stage = "read";
         }
         return rows;
+    }
+
+    private static string OptionalXml(EventRecord record, EventLogPropertySelector? selector)
+    {
+        XNamespace ns = EventXml.Namespace;
+        var system = new XElement(ns + "System",
+            new XElement(ns + "Provider", new XAttribute("Name", record.ProviderName ?? "")),
+            new XElement(ns + "EventID", record.Id),
+            new XElement(ns + "EventRecordID", record.RecordId),
+            new XElement(ns + "TimeCreated", new XAttribute("SystemTime",
+                record.TimeCreated?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture) ?? "")),
+            new XElement(ns + "Channel", record.LogName),
+            new XElement(ns + "Computer", record.MachineName));
+        var fields = new XElement(ns + "EventData");
+        if (selector is not null && record is EventLogRecord source)
+        {
+            var data = source.GetPropertyValues(selector);
+            if (data.Count > 0 && data[0] is string zone)
+                fields.Add(new XElement(ns + "Data", new XAttribute("Name", "Zone"), zone));
+            if (data.Count > 1 && data[1] is not null)
+                fields.Add(new XElement(ns + "Data", new XAttribute("Name", "Type"), Convert.ToString(data[1], CultureInfo.InvariantCulture)));
+        }
+        return new XElement(ns + "Event", system, fields).ToString(SaveOptions.DisableFormatting);
     }
 
     private static int? WinError(Exception exception) => exception.HResult >> 16 == unchecked((short)0x8007) ? exception.HResult & 0xFFFF : null;

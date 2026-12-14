@@ -97,7 +97,7 @@ internal static class DirectAdDcPacket
         }
         reportStep?.Invoke(AdDcProjectionStep.PacketValidation);
         JsonArray validated;
-        try { validated = AgentAdDcValidator.Validate(envelope,packet,null,packetSource); }
+        try { validated = AgentAdDcValidator.RevalidateAdmitted(envelope,packet,packetSource); }
         catch (ProtocolException error) when (error.Code == "agent_collection_cursor_invalid")
         { throw new InvalidOperationException("agent_packet_attestation_invalid"); }
         if (!WorkstationJsonEquality.Equals(validated,rows)) throw new InvalidOperationException("agent_packet_attestation_invalid");

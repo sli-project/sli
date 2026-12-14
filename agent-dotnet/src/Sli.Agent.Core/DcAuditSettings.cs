@@ -46,7 +46,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
 
     // A revoked DC role can only restore this agent's saved changes. Do not
     // inspect other channels or directory settings on a non-DC assignment.
-    internal (JsonArray Rows, bool Blocked) Reconcile(CollectionControl? control)
+    internal (JsonArray Rows, bool Blocked) Reconcile(CollectionControl? control, bool optionalLogs = false)
     {
         var rows = new JsonArray();
         var channels = DcAuditPlan.Channels(control?.DcAuditGroups ?? []);
@@ -54,10 +54,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         try { state = Load(); }
         catch (Exception error) when (error is not OperationCanceledException) { state = null; }
         var blocked = state is null;
-        foreach (string name in DcAuditPlan.SettingNames)
+        foreach (string name in DcAuditPlan.ExtendedSettingNames)
         {
-            if (control is null && state?.ContainsKey(name) != true) continue;
-            bool selected = control is { ManageWindowsAudit: true, DcAuditGroups: not null }
+            bool inspect = control is not null && (optionalLogs || !DcCursor.Optional(name));
+            if (!inspect && state?.ContainsKey(name) != true) continue;
+            bool selected = inspect && control is { ManageWindowsAudit: true, DcAuditGroups: not null }
                 && (name switch {
                     DcAuditPlan.ScriptBlock => control.AuditPowershellScriptBlock && control.DcAuditGroups.Contains("powershell"),
                     DcAuditPlan.ModuleLogging => control.AuditPowershellModules && control.DcAuditGroups.Contains("powershell"),
@@ -85,7 +86,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             catch (NotSupportedException) { status = "unavailable"; }
             catch (Exception error) when (error is not OperationCanceledException) { status = "unknown"; }
             if (managed && status is not ("ok" or "restored")) blocked = true;
-            if (control is not null)
+            if (inspect)
                 rows.Add(new JsonObject { ["name"] = name, ["state"] = status, ["enabled"] = enabled });
         }
         return (rows, blocked);

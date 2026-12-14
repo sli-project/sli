@@ -36,16 +36,26 @@ public static class AgentAdDcValidator
             if(config[name] is not null && UnicodeCaseFold.TrimAndFold(Text(config[name])).Length==0) throw new ArgumentException();
         if(config["channel_generations"] is JsonObject gens) foreach(var item in gens) if(UnicodeCaseFold.TrimAndFold(Text(item.Value)).Length==0) throw new ArgumentException();
         var result=AdDcConfig.Parse(config,EventCatalog.Load()).ToJson();
+        if (history && result["channels"]!.AsObject().Any(p => DcCursor.Optional(p.Key))) throw new ArgumentException();
         if(history) { result["history_before_utc"]=before; result["batch_size"]=Math.Min(result["batch_size"]!.GetValue<int>(),4); }
         return result;
     }
     public static JsonArray Validate(Envelope envelope,JsonObject packet,JsonObject? policy,string sourceName,bool transportGap=false)
+        => ValidatePacket(envelope,packet,policy,sourceName,transportGap,admitted:false);
+
+    // Only storage revalidating an already admitted, signed packet can use
+    // its original channel map instead of the current mutable assignment.
+    internal static JsonArray RevalidateAdmitted(Envelope envelope, JsonObject packet, string sourceName)
+        => ValidatePacket(envelope,packet,null,sourceName,transportGap:false,admitted:true);
+
+    private static JsonArray ValidatePacket(Envelope envelope, JsonObject packet, JsonObject? policy,
+        string sourceName, bool transportGap, bool admitted)
     {
-        try { return ValidateCore(envelope,packet,policy,sourceName,transportGap); }
+        try { return ValidateCore(envelope,packet,policy,sourceName,transportGap,admitted); }
         catch(Exception x) when(x is ArgumentException or InvalidOperationException or NullReferenceException or FormatException or OverflowException or JsonException or AgentException or ProtocolException or KeyNotFoundException)
         { throw new ProtocolException("agent_collection_cursor_invalid"); }
     }
-    private static JsonArray ValidateCore(Envelope e,JsonObject packet,JsonObject? policy,string sourceName,bool transportGap)
+    private static JsonArray ValidateCore(Envelope e,JsonObject packet,JsonObject? policy,string sourceName,bool transportGap,bool admitted)
     {
         static void Require(bool v) { if(!v) throw new ArgumentException(); }
         var rows=AgentCollectionRows.ExtractEvents(packet); var before=State(e.CursorBefore); var after=State(e.CursorAfter);
@@ -72,6 +82,8 @@ public static class AgentAdDcValidator
         int repeat=(next+channelOrder.Length-1)%channelOrder.Length;
         if(!history && Text(header["channel"])==channelOrder[repeat] && active.Contains(channelOrder[repeat]) && old.ContainsKey(channelOrder[repeat])) index=repeat;
         string channel=channelOrder[index]; var progress=current[channel]!.AsObject(); var previous=old[channel] as JsonObject;
+        if (DcCursor.Optional(channel))
+            Require(!history && (admitted || policy is not null) && reportedChannels?.Count == SupportedChannels.Length);
         bool reset=previous is not null && Text(previous["generation"])!=Text(header["generation"]); BigInteger? start=previous is not null&&!reset?Id(previous["record_id"]):null; BigInteger? last=Id(progress["record_id"]);
         var others=(JsonObject)current.DeepClone(); others.Remove(channel); var oldOthers=(JsonObject)old.DeepClone(); oldOthers.Remove(channel);
         var bounds=Bounds(progress); var oldBounds=previous is not null&&!reset?Bounds(previous):new JsonObject(); bool failed=context["read_error"] is not null; bool recovered=context["bookmark_recovered"] is not null && Flag(context["bookmark_recovered"]);
@@ -114,6 +126,7 @@ public static class AgentAdDcValidator
             if(policy is not null) { Require(Equal(row["connect_address"],policy["connect_address"])); if(policy["allow_event_ids"] is JsonArray allow) Require(allow.Any(x=>Equal(x,row["event_id"]))); }
             string xml=Text(row["xml"]); var native=EventXml.Parse(xml,sourceName,"",channel);
             native["connect_address"]=row["connect_address"]?.DeepClone();
+            if (DcCursor.Optional(channel)) Require(DcOptionalEvent.Project(xml,channel)==xml);
             Require(Equal(native,row) && EventXml.NativeChannel(EventXml.ParseBounded(xml))==channel
                 && (eventId!=4662 || Catalog.AcceptsPayload(row)));
             var when=AgentAdDcUtc.Parse(Text(row["time_created"]));
@@ -149,7 +162,7 @@ public static class AgentAdDcValidator
         if(cursor.Token=="") return new JsonObject { ["next"]=0,["channels"]=new JsonObject() };
         var obj=JsonNode.Parse(cursor.Token)!.AsObject();
         if(!JsonRead.HasExactly(obj,"next","channels") || !JsonRead.TryInteger(obj["next"],out var n) || n<0 || n>=SupportedChannels.Length || obj["channels"] is not JsonObject channels
-            || n==Channels.Length && !channels.ContainsKey(Channels[^1])) throw new ArgumentException();
+            || n>=Channels.Length && !channels.ContainsKey(SupportedChannels[(int)n-1])) throw new ArgumentException();
         foreach(var (name,value) in channels) {
             if(!SupportedChannels.Contains(name) || value is not JsonObject p || p.Any(x=>x.Key is not ("record_id" or "bookmark" or "generation" or "since_utc" or "before_utc" or "complete")) || !p.ContainsKey("record_id") || !p.ContainsKey("bookmark") || !p.ContainsKey("generation")) throw new ArgumentException();
             var id=Id(p["record_id"]); var bookmark=Text(p["bookmark"]); var generation=Text(p["generation"]);

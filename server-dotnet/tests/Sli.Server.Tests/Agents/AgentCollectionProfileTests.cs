@@ -58,7 +58,7 @@ public sealed class AgentCollectionProfileTests
             ["assigned_modules"] = modules, ["collection_policy"] = new JsonObject(),
         };
         AgentPolicy Receive(bool current) => AgentPolicy.Parse(
-            AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: current), Host.ToString(), catalog);
+            AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: current, optionalLogs: current), Host.ToString(), catalog);
         var original = modules.ToJsonString();
         var initial = Receive(false);
         Assert.NotNull(initial.AdDc);
@@ -68,7 +68,7 @@ public sealed class AgentCollectionProfileTests
         Assert.Contains(4624, legacy.AllowEventIds);
         Assert.Contains(5136, legacy.AllowEventIds);
         Assert.Contains(4794, legacy.AllowEventIds);
-        Assert.Empty(legacy.AllowEventIds.Intersect(new[] { 1058, 1988, 2042, 2087, 2088, 2095, 2213, 4012, 4930, 6144, 6145 }));
+        Assert.Empty(legacy.AllowEventIds.Intersect(new[] { 1058, 1988, 2042, 2087, 2088, 2095, 2213, 4012, 4930, 6144, 6145, 513, 514, 515, 516, 517, 518, 519, 520, 10031, 10043, 10044 }));
         Assert.True(JsonNode.DeepEquals(initial.AdDc, Receive(true).AdDc));
         var plan = AgentDcAuditPlanService.Plan(initial.AdDc, agent["collection_policy"]!.AsObject(),
             System.Text.Json.JsonSerializer.SerializeToElement(new[] { "replication", "group_policy", "dfsr" }),

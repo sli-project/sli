@@ -10,18 +10,22 @@ internal sealed record ClientPolicyReport(JsonObject Output, JsonObject Probe, l
     bool Acknowledged, JsonObject? ProbeResult);
 internal static class AgentClientPolicy
 {
-    internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false)
+    internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool workstationAdmitted = false, bool optionalLogs = false)
     {
-        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1);
+        optionalLogs &= dcAuditClientV1;
+        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1, optionalLogs);
+        AgentWorkstationAuditConsent.Limit(effective, agent, workstationAuditClientV1, workstationAdmitted);
         var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(JsonSerializer.SerializeToElement(effective)).GetRawText())!.AsObject();
         if(!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=agent["assigned_modules"]!.DeepClone(),
             ["policy_revision"]=agent["policy_revision"]!.DeepClone(),["rights_probe_request"]=agent["rights_probe"]?["pending"]?.DeepClone(),
             ["collection_policy"]=control,["eventlog_diagnostics_supported"]=true,["delivery_diagnostics_supported"]=true };
         if (dcAuditClientV1) result["dc_audit_report_v1"] = true;
+        if (optionalLogs) result["dc_optional_logs"] = true;
+        if (workstationAuditClientV1) result["workstation_audit_report_v1"] = true;
         if(agent["source_host_id"] is JsonValue host && JsonRead.TryString(host,out var source) && source.Length>0)
             result["runtime_handoff"]=new JsonObject { ["source_host_id"]=source,["cursors"]=agent["runtime_resume"]?.DeepClone() ?? new JsonObject() };
-        AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1);
+        AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1, optionalLogs);
         if (fileAuditHook && agent["file_audit"] is JsonObject audit && audit["request"] is JsonObject { Count: > 0 } request
             && (request["command"]?["action"]?.ToString() != "check" || request["config"]?["source_kind"]?.ToString() == "workstation"
                 || FileAuditResult.OfferCheck(agent, audit)))
@@ -43,7 +47,7 @@ internal static class AgentClientPolicy
             return new(new JsonObject { ["delivery_diagnostics"]=diagnostics.DeepClone() },probe,null,null,false,null);
         }
         string[] allowed=["applied_policy_revision","rights_probe","collection_state","eventlog_diagnostics","runtime_handoff_supported","agent_version","windows_product_type","windows_product",
-            "supported_modules","module_errors"];
+            "supported_modules","module_errors",AgentNpsAuditPlanService.Observation];
         if(body is not JsonObject report || report.Any(x=>!allowed.Contains(x.Key)) ||
             report.ContainsKey("runtime_handoff_supported") && !IsTrue(report["runtime_handoff_supported"])) throw Error("invalid_agent_policy_report");
         long current=agent["policy_revision"]!.GetValue<long>(),previous=agent["applied_policy_revision"]!.GetValue<long>();
@@ -113,6 +117,8 @@ internal static class AgentClientPolicy
         long applied=Math.Max(revision,previous);string? updatedState=null;
         string appliedState=agent["applied_collection_state"]?.GetValue<string>() ?? "unknown";
         if(revision>=previous && (state is not null || revision>previous)){updatedState=state ?? "unknown";appliedState=updatedState;}
+        if (report.TryGetPropertyValue(AgentNpsAuditPlanService.Observation, out var npsAudit))
+            AgentNpsAuditPlanService.Record(probe, npsAudit, revision, current, now);
         return new(new JsonObject { ["applied_policy_revision"]=applied,["rights_probe"]=probe.DeepClone(),["applied_collection_state"]=appliedState },
             probe,applied,updatedState,applied!=previous,probeResult);
     }

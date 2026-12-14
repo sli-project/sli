@@ -394,7 +394,7 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
         // IDs accepted by the original six-channel profile. A later approved
         // audit plan can opt into newer IDs and logs on a compatible client.
         return DcCursor.Channels.SelectMany(catalog.EventIds)
-            .Except(AgentDcAuditConsent.UnavailableIds(supportsPlan: false))
+            .Except(AgentDcAuditConsent.UnavailableIds(supportsPlan: false, optionalLogs: false))
             .Order().ToArray();
     }
     private async Task AssignDefaultAsync(NpgsqlConnection c,NpgsqlTransaction t,Guid token,Guid agent,Guid host,string? hostName,string role,string control,

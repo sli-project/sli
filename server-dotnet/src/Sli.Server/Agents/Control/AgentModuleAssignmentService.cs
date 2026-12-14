@@ -73,7 +73,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         return JsonSerializer.SerializeToElement(new { agent_id = id, policy_revision = revision });
     }
 
-    internal async Task<JsonElement> AssignAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonElement body,string actor,CancellationToken ct)
+    internal async Task<JsonElement> AssignAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonElement body,string actor,CancellationToken ct, bool optionalPlan = false)
     {
         if (body.ValueKind==JsonValueKind.Object && body.TryGetProperty("password_detection_domain",out _)) return await PasswordDomainAsync(db,tx,body,actor,ct);
         if (body.ValueKind!=JsonValueKind.Object || body.EnumerateObject().Any(p=>p.Name is not ("agent_id" or "module_id" or "enabled" or "config" or "expected_revision"))
@@ -146,8 +146,23 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         }
         catch (Exception ex) when (ex is AgentException or ProtocolException or InvalidOperationException or ArgumentException or FormatException or OverflowException)
         { throw new AgentControlException("invalid_agent_module_config"); }
+        // Only a verified audit-plan preview can activate either optional log.
+        // The ordinary editor may retain or disable an existing subscription.
+        if (module == AdDcModule.ModuleId && flag.GetBoolean() && config["channels"] is JsonObject channels
+            && channels.Any(p => DcCursor.Optional(p.Key)))
+        {
+            var prior = oldModules.OfType<JsonObject>().FirstOrDefault(item => item["module_id"]?.ToString() == module);
+            var old = prior?["config"]?["channels"] as JsonObject;
+            if (!AgentDcAuditPlanService.SupportsOptionalLogs(agent))
+                throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
+            if (!optionalPlan && (old is null || !old.ContainsKey(DcCursor.Laps)
+                || channels.Any(p => DcCursor.Optional(p.Key) && p.Value?.GetValue<bool>() == true
+                    && (prior?["enabled"]?.GetValue<bool>() != true || old[p.Key]?.GetValue<bool>() != true))))
+                throw new AgentControlException("invalid_agent_module_config");
+        }
         if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
-            && AgentDcAuditConsent.NeedsUpgrade(config, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true))
+            && AgentDcAuditConsent.NeedsUpgrade(config, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true,
+                AgentDcAuditPlanService.SupportsOptionalLogs(agent)))
             throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
         if (workstation && flag.GetBoolean() && !WorkstationJournalAdmission.SupportsConfig(config, workstationEvents))
             throw new AgentControlException("workstation_journal_profile_unsupported")
@@ -278,6 +293,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
     internal static JsonObject CheckIn(JsonObject agent,JsonArray modules,long revision)
     {
         var effective = AgentDcAuditConsent.Effective(agent);
+        AgentWorkstationAuditConsent.Limit(effective, agent, capable: true);
         var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(AgentControlJson.Element(effective)).GetRawText())!.AsObject();
         if (!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=modules.DeepClone(),["policy_revision"]=revision,

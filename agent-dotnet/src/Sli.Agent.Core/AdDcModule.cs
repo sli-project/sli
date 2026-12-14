@@ -34,8 +34,10 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
 
         // Keep the policy's wire format unless the saved cursor needs the wider rotation.
         if (state.Next >= order.Count || state.Progress.Keys.Any(channel => !Config.Channels.ContainsKey(channel)))
-            order = state.Next >= DcCursor.Channels.Count || state.Progress.ContainsKey(DcCursor.DfsReplication)
-                ? DcCursor.SupportedChannels : DcCursor.Channels;
+            order = state.Next >= DcCursor.DfsChannels.Count || state.Progress.Keys.Any(DcCursor.Optional)
+                ? DcCursor.SupportedChannels
+                : state.Next >= DcCursor.Channels.Count || state.Progress.ContainsKey(DcCursor.DfsReplication)
+                    ? DcCursor.DfsChannels : DcCursor.Channels;
 
         var count = order.Count;
         var index = Enumerable.Range(0, count).Select(offset => (state.Next + offset) % count)
@@ -90,6 +92,13 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             JsonRead.TryInteger(parsed["event_id"], out var eventId);
             BigInteger? eventIdValue = JsonRead.TryInteger(parsed["event_id"], out _) ? eventId : null;
             var allowed = Config.AllowEventIds is null || eventIdValue is { } id && id >= int.MinValue && id <= int.MaxValue && Config.AllowEventIds.Contains((int)id);
+            if (allowed && DcCursor.Optional(channel) && catalog.AcceptsPayload(parsed))
+            {
+                // Reduce before the first durable queue write and packet signature.
+                var reduced = DcOptionalEvent.Project(xml, channel);
+                if (reduced is null) allowed = false;
+                else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
+            }
             if (allowed && catalog.AcceptsPayload(parsed))
             {
                 var node = new JsonObject

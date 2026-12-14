@@ -69,6 +69,7 @@ public sealed partial class AgentLifecycleService(AgentManagementService managem
             update.Parameters.AddWithValue("probe", probe.ToJsonString()); update.Parameters.AddWithValue("id", id); await update.ExecuteNonQueryAsync(ct);
             await audit.AppendAsync(db, tx, "probe_request", actor, id.ToString(), new { request_id = request }, ct);
         }
+        AgentNpsAuditPlanService.RedactProbe(probe);
         return JsonSerializer.SerializeToElement(new { rights_probe = probe });
     }
 }

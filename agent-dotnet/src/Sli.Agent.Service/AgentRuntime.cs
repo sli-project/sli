@@ -58,6 +58,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private DateTimeOffset? _nextSoftwareRead;
     private string? _softwareHost;
     private IWindowsAudit? _audit = audit;
+    private NpsWindowsAudit? _npsAudit;
     private SnapshotCapture? _snapshots;
     private FileAuditManager? _fileAudit;
     private readonly FileAuditReportDelivery _fileAuditReport = new(clock);
@@ -67,6 +68,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private string? _lastFilePolicy;
     private FileAuditModule? _fileModule;
     private readonly Dictionary<string, (DateTimeOffset At, string Policy)> _lastNpsCapture = new();
+    private (string Policy, DateTimeOffset At, string State)? _accountingRead;
     public int IntervalSeconds { get; private set; } = 60;
     public bool ContinueImmediately { get; private set; }
 
@@ -302,9 +304,11 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 audit.Remove("dc_settings");
             }
             var rights = ProbeRights(policy, source, store.ReadHostId());
+            var npsReport = ReconcileNpsAudit(policy);
             if (state != "drain")
             {
                 var report = policy.Report(state, rights, reportModules);
+                if (npsReport is not null) report["nps_audit"] = npsReport;
                 if (assignment["windows_product_type_required"] is JsonValue typeRequired && typeRequired.TryGetValue<bool>(out bool typeRequested) && typeRequested
                     && enrolled.ReadWindowsProductType() is { } productType)
                     report["windows_product_type"] = productType;
@@ -521,13 +525,23 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                             // The NPS importer requires the payload observation and signed envelope to name the same instant.
                             var observed = clock.GetUtcNow();
                             var sample = npsModule?.Collect(Position(moduleId), observed) ?? accountingModule!.Collect(Position(moduleId), observed);
+                            if (accountingModule is not null) _accountingRead = (signature, observed, "readable");
                             _queue.Capture(_identity.Signer, _identity.AgentId, sample, observed); captured++;
                             if (npsModule is not null && sample.Payload["context"]!["tail_drained"]!.GetValue<bool>() || sample.CursorBefore == sample.CursorAfter) break;
                             if (accountingModule is not null && sample.Payload["records"]!.AsArray().Count == 0 && sample.Payload["context"]!["empty_progress_v1"] is null) break;
                         }
                         _lastNpsCapture[moduleId] = (clock.GetUtcNow(), signature);
                     }
-                    catch (AgentException exception) { error = exception.Code; }
+                    catch (AgentException exception)
+                    {
+                        if (accountingModule is not null) _accountingRead = (signature, clock.GetUtcNow(), exception.Code switch
+                        {
+                            "tail_accounting_file_not_observed" => "no_files",
+                            "tail_inventory_failed" or "tail_reparse_point_forbidden" => "read_failed",
+                            _ => "collection_blocked",
+                        });
+                        error = exception.Code;
+                    }
                 }
                 if (policy.FileAudit is { } filePolicy)
                 {
@@ -954,6 +968,30 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         if (error is not null || failed) ContinueImmediately = false;
         return new(error ?? reportedError, active, captured, pending, failed)
         { ErrorDetail = detail, SnapshotFailures = snapshotFailures, FileAuditCatalog = catalogDiagnostic };
+    }
+
+    private JsonObject? ReconcileNpsAudit(AgentPolicy policy)
+    {
+        if (!Guid.TryParseExact(_identity?.AgentId, "D", out var registration)) return null;
+        var now = clock.GetUtcNow();
+        var active = policy.NpsAuditReportV1 && policy.NpsModules.ContainsKey(NpsPolicy.Nps);
+        if (_npsAudit is null && OperatingSystem.IsWindows())
+            _npsAudit = new NpsWindowsAudit(_options.StateDir, _files, new WindowsAuditApi(), NativeNpsService.ReadState);
+        var observation = _npsAudit?.Reconcile(registration, active, active && policy.NpsAuditManage, now);
+        if (!policy.NpsAuditReportV1) return null;
+        string accounting = "not_assigned";
+        string? checkedAt = null;
+        if (policy.NpsModules.TryGetValue(NpsPolicy.Accounting, out var source))
+        {
+            accounting = "awaiting_read";
+            if (_accountingRead is { } read && read.Policy == CanonicalJson.Serialize(source.Value) && now >= read.At
+                && now - read.At <= TimeSpan.FromSeconds(Math.Clamp(policy.Control.IntervalSeconds * 3L, 900, 3600)))
+            {
+                accounting = read.State;
+                checkedAt = Iso8601.Format(read.At);
+            }
+        }
+        return new JsonObject { ["windows"] = observation, ["accounting_state"] = accounting, ["accounting_checked_at"] = checkedAt };
     }
 
     private FileAuditModule CreateFileAuditModule(string host, FileAuditPolicy policy, bool permissionsOnly, bool activity)

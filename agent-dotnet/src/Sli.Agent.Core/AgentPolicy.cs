@@ -14,12 +14,15 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
     public bool AuditPowershellModules { get; init; }
     public bool AuditGpoChildrenSacl { get; init; }
     public bool AuditReplicationRightsSacl { get; init; }
+    public string[]? WorkstationAuditGroups { get; init; }
+    public bool WorkstationAuditCommandLine { get; init; }
     public static CollectionControl Parse(JsonNode? node)
     {
         static AgentException Invalid() => new("agent_collection_policy_invalid");
         var allowed = new[] { "state", "interval_seconds", "batch_size", "rate_limit_per_minute", "spool_max_bytes", "manage_windows_audit", "audit_process_command_line", "manage_domain_root_sacl",
             "dc_audit_groups", "audit_event_channels", "dc_audit_managed_event_channels", "audit_powershell_script_block",
-            "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl" };
+            "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl",
+            WorkstationAuditPlan.GroupsKey, WorkstationAuditPlan.CommandLineKey };
         if (node is not JsonObject body || body.Any(item => !allowed.Contains(item.Key))) throw Invalid();
         long Number(string name, long minimum, long maximum, long fallback)
         {
@@ -56,6 +59,11 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
             || Flag("audit_replication_rights_sacl") && groups?.Contains("directory_changes") != true
             || Flag("audit_event_channels") != (managed.Length > 0))
             throw Invalid();
+        var workstationGroups = body.ContainsKey(WorkstationAuditPlan.GroupsKey) ? WorkstationAuditPlan.ReadGroups(body[WorkstationAuditPlan.GroupsKey]) : null;
+        bool workstationCommandLine = Flag(WorkstationAuditPlan.CommandLineKey);
+        if (workstationCommandLine && workstationGroups?.Contains("processes") != true
+            || body.ContainsKey(WorkstationAuditPlan.CommandLineKey) && workstationGroups is null)
+            throw Invalid();
         return new(state, (int)Number("interval_seconds", 1, 86400, 60), (int)Number("batch_size", 1, 128, 32),
             (int)Number("rate_limit_per_minute", 1, 10000, 120), Number("spool_max_bytes", 65536, 1073741824, 67108864),
             Flag("manage_windows_audit"), Flag("audit_process_command_line")) {
@@ -64,7 +72,8 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
                 AuditPowershellScriptBlock = Flag("audit_powershell_script_block"),
                 AuditPowershellModules = Flag("audit_powershell_modules"),
                 AuditGpoChildrenSacl = Flag("audit_gpo_children_sacl"),
-                AuditReplicationRightsSacl = Flag("audit_replication_rights_sacl")
+                AuditReplicationRightsSacl = Flag("audit_replication_rights_sacl"), WorkstationAuditGroups = workstationGroups,
+                WorkstationAuditCommandLine = workstationCommandLine,
             };
     }
 }
@@ -89,6 +98,10 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public bool FileAuditRetryPagedApply { get; init; }
     public string? FileAuditRetryVersion { get; init; }
     public bool DcAuditReportV1 { get; init; }
+    public bool WorkstationAuditReportV1 { get; init; }
+    public bool NpsAuditReportV1 { get; init; }
+    public bool NpsAuditManage { get; init; }
+    public bool OptionalDcLogs { get; init; }
     public static string AgentVersion { get; } = typeof(AgentPolicy).Assembly.GetName().Version!.ToString(3);
     public IReadOnlyDictionary<string,int> FileAuditMasks { get; init; } = new Dictionary<string,int>();
     public bool FileAuditManage { get; init; }
@@ -102,7 +115,14 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             throw new AgentException("agent_policy_revision_invalid");
         var control = CollectionControl.Parse(body["collection_policy"]);
         bool supportsDcAudit = body["dc_audit_report_v1"] is JsonValue flag && flag.TryGetValue<bool>(out var supported) && supported;
-        if (control.DcAuditGroups is not null && !supportsDcAudit)
+        bool supportsNpsAudit = body[NpsWindowsAudit.Capability] is JsonValue npsFlag && npsFlag.TryGetValue<bool>(out var npsSupported) && npsSupported;
+        bool manageNpsAudit = body[NpsWindowsAudit.Consent] is JsonValue command && command.TryGetValue<bool>(out var manageNps) && manageNps;
+        bool optionalLogs = supportsDcAudit && body["dc_optional_logs"] is JsonValue extra && extra.TryGetValue<bool>(out var capable) && capable;
+        if (control.DcAuditGroups is not null && (!supportsDcAudit ||
+            !optionalLogs && DcAuditPlan.Channels(control.DcAuditGroups).Any(DcCursor.Optional)))
+            throw new AgentException("agent_collection_policy_invalid");
+        bool supportsWorkstationAudit = body["workstation_audit_report_v1"] is JsonValue wsFlag && wsFlag.TryGetValue<bool>(out var wsSupported) && wsSupported;
+        if (control.WorkstationAuditGroups is not null && !supportsWorkstationAudit)
             throw new AgentException("agent_collection_policy_invalid");
         if (body["assigned_modules"] is not JsonArray modules || modules.Count > 64) throw new AgentException("agent_module_config_invalid");
         JsonObject? dc = null, workstation = null;
@@ -128,6 +148,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             if (moduleId == AdDcModule.ModuleId)
             {
                 var parsed = AdDcConfig.Parse(config, catalog);
+                if (!optionalLogs && parsed.Channels.Keys.Any(DcCursor.Optional)) throw new AgentException("agent_ad_dc_config_invalid");
                 config["batch_size"] = Math.Min(parsed.BatchSize, control.BatchSize);
                 dc = config;
             }
@@ -152,6 +173,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         if (dc is not null && workstation is not null) throw new AgentException("agent_channel_owner_conflict");
         var fileRequest = body["file_audit"] is JsonObject file ? FileAuditPolicy.ParseRequest(file) : null;
         if (body["file_audit"] is not null && fileRequest is null) throw new AgentException("file_audit_request_invalid");
+        if (manageNpsAudit && (!supportsNpsAudit || !nps.ContainsKey(NpsPolicy.Nps))) throw new AgentException("agent_collection_policy_invalid");
         string? request = null;
         if (body["rights_probe_request"] is JsonObject probe)
         {
@@ -159,7 +181,9 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
                 throw new AgentException("agent_rights_probe_invalid");
         }
         return new((long)revision, control, (JsonArray)modules.DeepClone(), dc, workstation, request) {
-            DcAuditReportV1 = supportsDcAudit, Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, UnsupportedModules = unsupported,
+            DcAuditReportV1 = supportsDcAudit, OptionalDcLogs = optionalLogs, WorkstationAuditReportV1 = supportsWorkstationAudit,
+            NpsAuditReportV1 = supportsNpsAudit, NpsAuditManage = manageNpsAudit,
+            Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, UnsupportedModules = unsupported,
             FileAuditActivity = body["file_audit_activity"] is JsonValue activity
                 && activity.TryGetValue<bool>(out var enabledActivity) && enabledActivity,
             FileAuditRetryPagedApply = body["file_audit_retry_paged_apply"] is JsonValue retryApply

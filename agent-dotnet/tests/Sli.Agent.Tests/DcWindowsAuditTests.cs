@@ -46,11 +46,36 @@ public sealed class DcWindowsAuditTests : IDisposable
         }
     }
 
-    private JsonObject Run(CollectionControl control)
+    private JsonObject Run(CollectionControl control, bool extra = false)
     {
         var manager = new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api);
-        var policy = new AgentPolicy(3, control, [], new JsonObject(), null, null);
+        var policy = new AgentPolicy(3, control, [], new JsonObject(), null, null) { OptionalDcLogs = extra };
         return manager.Reconcile(policy, Helpers.Now)["windows_audit"]!.AsObject();
+    }
+
+    [Fact]
+    public void Optional_log_prefilters_bind_the_exact_ids_and_saved_anchor()
+    {
+        var start = ChannelProgress.Start("fixture");
+        var catalog = EventCatalog.Load();
+        Assert.Equal("EventID=10031 or EventID=10043 or EventID=10044", EventQueries.CatalogFilter(DcCursor.Laps, start, catalog));
+        Assert.Equal(string.Join(" or ", Enumerable.Range(513, 8).Select(id => $"EventID={id}")) + " or EventRecordID=19",
+            EventQueries.CatalogFilter(DcCursor.DnsAudit, start with { Bookmark = "fixture", RecordId = 19 }, catalog));
+    }
+
+    [Fact]
+    public void Optional_log_groups_require_both_protocol_flags()
+    {
+        var assignment = PolicyCycleTests.Assignment();
+        assignment["collection_policy"]!["dc_audit_groups"] = new JsonArray("dc_laps");
+        var catalog = EventCatalog.Load();
+        AgentPolicy Parse() => AgentPolicy.Parse(assignment, Helpers.AgentId, catalog);
+        assignment["dc_audit_report_v1"] = true;
+        Assert.Throws<AgentException>(Parse);
+        assignment["dc_optional_logs"] = true;
+        Assert.True(Parse().OptionalDcLogs);
+        assignment.Remove("dc_audit_report_v1");
+        Assert.Throws<AgentException>(Parse);
     }
 
     private static CollectionControl Profile(params string[] groups) => CollectionControl.Parse(new JsonObject {
@@ -59,6 +84,25 @@ public sealed class DcWindowsAuditTests : IDisposable
 
     private static JsonNode Row(JsonObject report, string name) => report["dc_settings"]!.AsArray()
         .Single(item => item!["name"]!.ToString() == name)!;
+
+    [Theory]
+    [InlineData("dc_laps", DcCursor.Laps)]
+    [InlineData("dns_records", DcCursor.DnsAudit)]
+    public void Optional_logs_require_a_new_handshake_group_and_separate_consent(string group, string name)
+    {
+        var profile = Profile(group) with { AuditEventChannels = true, DcAuditManagedEventChannels = [name] };
+        var old = Run(profile);
+        Assert.DoesNotContain(name, _api.Reads);
+        Assert.DoesNotContain(name, old["dc_settings"]!.ToJsonString());
+        Run(Profile(group), true);
+        Assert.Empty(_api.Writes);
+        var applied = Run(profile, true);
+        Assert.Equal([name], _api.Writes);
+        Assert.True(Row(applied, name)["enabled"]!.GetValue<bool>());
+        var restored = Run(profile with { ManageWindowsAudit = false }, true);
+        Assert.Equal("restored", Row(restored, name)["state"]!.ToString());
+        Assert.Equal(0, _api.Settings[name]);
+    }
 
     [Fact]
     public void Legacy_management_keeps_exact_requirements_and_only_observes_new_settings()
@@ -241,7 +285,8 @@ public sealed class DcWindowsAuditTests : IDisposable
     public void Only_approved_disabled_channels_are_enabled_and_restored_across_restarts()
     {
         var control = ChannelProfile();
-        Assert.Equal(DcAuditPlan.MaxManagedChannels, control.DcAuditManagedEventChannels.Length);
+        Assert.Equal(DcCursor.DfsChannels.Count(DcAuditPlan.CanEnableWindowsChannel), control.DcAuditManagedEventChannels.Length);
+        Assert.Equal(DcAuditPlan.MaxManagedChannels, DcCursor.SupportedChannels.Count(DcAuditPlan.CanEnableWindowsChannel));
         _api.Settings[DcAuditPlan.DirectoryService] = 1;
         Run(Profile("replication", "dns", "dfsr"));
         Assert.Empty(_api.Writes);

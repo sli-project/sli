@@ -84,6 +84,8 @@ public sealed class AgentClientPolicyTests
     [InlineData(6, true)]
     [InlineData(7, true)]
     [InlineData(7, false)]
+    [InlineData(9, true)]
+    [InlineData(9, false)]
     public void CheckIn_suspends_only_an_incompatible_DC_shape_and_preserves_handoff(int width, bool enabled)
     {
         var agent = Agent();
@@ -102,13 +104,17 @@ public sealed class AgentClientPolicyTests
         var before = agent.ToJsonString();
         AgentPolicy Receive(bool compatible)
         {
-            var wire = AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: compatible);
+            var wire = AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: compatible, optionalLogs: compatible);
             var policy = AgentPolicy.Parse(wire, agent["id"]!.ToString(), EventCatalog.Load());
             Assert.Contains(policy.Assignments, row => row!["module_id"]!.ToString() == "sli.heartbeat");
             Assert.Equal(before, agent.ToJsonString());
             return policy;
         }
         var original = Receive(true);
+        var sevenOnly = AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true, optionalLogs: false);
+        var prior = AgentPolicy.Parse(sevenOnly, agent["id"]!.ToString(), EventCatalog.Load());
+        Assert.Equal(width > 7, prior.AdDc is null);
+        Assert.Equal(width > 7, prior.Handoff!.Position(AdDcModule.ModuleId) is null);
         var older = Receive(false);
         Assert.Equal(width > 6, older.AdDc is null);
         Assert.Equal(width > 6, older.Handoff!.Position(AdDcModule.ModuleId) is null);
@@ -130,13 +136,19 @@ public sealed class AgentClientPolicyTests
         };
         agent["assigned_modules"] = new JsonArray(new JsonObject {
             ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true, ["config"] = config });
-        bool Offered(bool plan) => AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: plan)
+        bool Offered(bool plan, bool optional = false) => AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: plan, optionalLogs: optional)
             ["assigned_modules"]!.AsArray().Count == 1;
         foreach (var id in new[] { 1058, 1988, 2042, 2087, 2088, 2095, 2213, 4012, 4930, 6144, 6145 })
         {
             config["allow_event_ids"] = new JsonArray(4624, id);
             Assert.False(Offered(false));
             Assert.True(Offered(true));
+        }
+        foreach (var id in new[] { 513, 514, 515, 516, 517, 518, 519, 520, 10031, 10043, 10044 })
+        {
+            config["allow_event_ids"] = new JsonArray(4624, id);
+            Assert.False(Offered(true));
+            Assert.True(Offered(true, true));
         }
         config["allow_event_ids"] = new JsonArray(104, 4624, 4702, 4794, 5136);
         Assert.True(Offered(false));

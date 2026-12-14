@@ -21,28 +21,26 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     public static async Task LockUpdateWavesAsync(NpgsqlConnection db,NpgsqlTransaction tx,CancellationToken ct)
     { await using var command=new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_agent_update_waves'))",db,tx);await command.ExecuteNonQueryAsync(ct); }
     public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
-        DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false)
+        DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
+        bool optionalLogs = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
-        await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
+        bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
         if (WorkstationDefaultAssignment.IsCandidate(agent)
             && await WorkstationDefaultAssignment.ReconcileAsync(db, tx, identity.Id, audit, ct))
+        {
             agent = await ReadAsync(db, tx, identity.Id, ct);
+            workstationAdmitted = await WorkstationJournalAdmission.ReadAsync(db, tx, identity.Id, null, null, ct) is not null;
+        }
         await SnapshotPublication.AdSnapshotSchedule.RefreshAsync(db,tx,agent,ct);
         // Bundled file-audit is present in this native build. An activated Python
         // generation's hook inventory awaits M5; never silently assume its hooks.
         if(agent["file_audit"]?["request"] is JsonObject request && request.Count>0 && new PluginGenerationReader().Read("sli.file-audit").Generation is not null)
             throw new InvalidOperationException("agent_plugin_generation_unavailable");
-        bool previousAuditSupport = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
-        if (previousAuditSupport != dcAuditClientV1)
-        {
-            await using var command = new NpgsqlCommand(dcAuditClientV1
-                ? "update sli_agents set rights_probe=jsonb_set(rights_probe,'{dc_audit_client_v1}','true'::jsonb) where id=@id"
-                : "update sli_agents set rights_probe=rights_probe-'dc_audit_client_v1' where id=@id", db, tx);
-            command.Parameters.AddWithValue("id", identity.Id);
-            await command.ExecuteNonQueryAsync(ct);
-        }
-        var result=AgentClientPolicy.CheckIn(agent,fileHook,dcAuditClientV1);
+        optionalLogs &= dcAuditClientV1 &&
+            (agent["assigned_modules"]!.AsArray().OfType<JsonObject>().Any(item => item["module_id"]?.ToString() == AdDcModule.ModuleId)
+                || agent["collection_policy"]?["dc_audit_groups"] is JsonArray);
+        var result=AgentClientPolicy.CheckIn(agent,fileHook,dcAuditClientV1,workstationAuditClientV1,workstationAdmitted,optionalLogs);
         result[AgentPolicy.ModuleReportingSupported] = true;
         if (agent["rights_probe"]?["windows_product_type"] is null) result["windows_product_type_required"] = true;
         if (agent["rights_probe"]?["windows_product_type"]?.ToString() is null or "WinNT") result["windows_product_requested"] = true;
@@ -69,6 +67,21 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
                 result["file_audit_activity"]=true;
         }
         await AgentPolicyAssignments.FilterAccountingCheckInAsync(db,tx,result,ct);
+        var probe = agent["rights_probe"]!.AsObject();
+        var added = new JsonObject();
+        var removed = new List<string>();
+        TrackAuditSupport("dc_audit_client_v1", dcAuditClientV1);
+        TrackAuditSupport("dc_optional_logs", optionalLogs);
+        TrackAuditSupport(AgentWorkstationAuditConsent.CapabilityKey, workstationAuditClientV1);
+        await AgentNpsAuditPlanService.PrepareCheckInAsync(db, tx, configuration, agent, result, npsAuditClientV1, added, removed, ct);
+        if (added.Count != 0 || removed.Count != 0)
+        {
+            await using var write = new NpgsqlCommand("update sli_agents set rights_probe=(rights_probe - @removed) || @added::jsonb where id=@id", db, tx);
+            write.Parameters.AddWithValue("id", identity.Id);
+            write.Parameters.AddWithValue("added", added.ToJsonString());
+            write.Parameters.AddWithValue("removed", removed.ToArray());
+            await write.ExecuteNonQueryAsync(ct);
+        }
         if (AgentEnrollmentService.CollectionProfile(configuration) == "beta" &&
             await AgentEnrollmentService.NeedsDcIdentityAsync(db, tx, identity.Id, ct))
             result["dc_identity_required"] = true;
@@ -77,6 +90,12 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
             await AgentUpdateService.RecordOfferAsync(db, tx, identity.Id, update["sha256"]!.GetValue<string>(), agentClock, ct);
         result["agent_update"]=update;
         return result;
+
+        void TrackAuditSupport(string key, bool supported)
+        {
+            if (supported && probe[key]?.GetValue<bool>() != true) added[key] = true;
+            if (!supported && probe.ContainsKey(key)) removed.Add(key);
+        }
     }
     public async Task<JsonObject> ReportAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,JsonNode? body,CancellationToken ct)
     {

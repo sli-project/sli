@@ -147,7 +147,7 @@ public sealed class AdDcAuditDeliveryTests
         var ordinary = new JsonObject { ["source_name"] = Source, ["connect_address"] = Source };
         Assert.DoesNotContain(dfs, AdDcConfig.Parse(ordinary, catalog).RotationChannels);
         var settings = ordinary.DeepClone().AsObject();
-        settings["channels"] = new JsonObject(DcCursor.SupportedChannels.Select(name =>
+        settings["channels"] = new JsonObject(DcCursor.DfsChannels.Select(name =>
             KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(name is "DNS Server" or dfs))));
         var source = new FixedSource(name => [name switch {
             dfs => Native(4012, dfs, "DFSR", 1, "Folder", "SYSVOL Share"),
@@ -171,6 +171,71 @@ public sealed class AdDcAuditDeliveryTests
         Assert.Single(AgentAdDcValidator.Validate(Bind(narrowed, 3), narrowed.Payload, six, Source));
         Assert.Equal("Security", narrowed.Payload["header"]!["channel"]!.GetValue<string>());
         Assert.Equal(1L, DcCursor.Parse(narrowed.CursorAfter).Progress[dfs].RecordId);
+    }
+
+    [Theory]
+    [InlineData(10031)] [InlineData(10043)] [InlineData(10044)]
+    [InlineData(513)] [InlineData(514)] [InlineData(515)] [InlineData(516)]
+    [InlineData(517)] [InlineData(518)] [InlineData(519)] [InlineData(520)]
+    public void Optional_logs_only_send_minimal_source_fields(int id)
+    {
+        bool laps = id > 10000;
+        string channel = laps ? DcCursor.Laps : DcCursor.DnsAudit;
+        string provider = laps ? "Microsoft-Windows-LAPS" : "Microsoft-Windows-DNSServer";
+        var native = XElement.Parse(Native(id, channel, provider, 1, laps ? "Password" : "RDATA", "PRIVATE-FIXTURE"));
+        var fields = native.Element(Event + "EventData")!;
+        fields.Add(new XElement(Event+"Data", new XAttribute("Name", "Zone"), "example.test"),
+            new XElement(Event+"Data", new XAttribute("Name","Type"), "1"),
+            new XElement(Event+"Data", new XAttribute("Name","AccountName"), "PRIVATE-FIXTURE"));
+        var row = Assert.Single(Receive(channel, native.ToString(SaveOptions.DisableFormatting),
+            Native(id, channel, "Other", 2, null, null)))!.AsObject();
+        Assert.DoesNotContain("PRIVATE-FIXTURE", row.ToJsonString());
+        var compact = Assert.IsType<ShortEventRow>(ShortEventRow.Create(500, 7, row, Direct4624Projection.Create(row), 17));
+        Assert.Equal(id, compact.Kind);
+        Assert.DoesNotContain("PRIVATE-FIXTURE", compact.Method);
+        Assert.Null(compact.Actor);
+        if (laps) Assert.Empty(compact.Fields);
+        else Assert.Equal("example.test", compact.Fields["Zone"]);
+    }
+
+    [Fact]
+    public void Nine_channel_cursor_survives_narrowing_and_both_queues_reject_unreduced_payloads()
+    {
+        var catalog = EventCatalog.Load();
+        var config = new JsonObject {
+            ["source_name"] = Source, ["connect_address"] = Source,
+            ["channels"] = new JsonObject(DcCursor.SupportedChannels.Select(name =>
+                KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(DcCursor.Optional(name)))))
+        };
+        var source = new FixedSource(name => [name switch {
+            DcCursor.Laps => Native(10044,name,"Microsoft-Windows-LAPS",1,"Password","PRIVATE-FIXTURE"),
+            DcCursor.DnsAudit => Native(519,name,"Microsoft-Windows-DNSServer",1,"RDATA","PRIVATE-FIXTURE"),
+            _ => Native(4930,name,Audit,1,"StatusCode","0")
+        }]);
+        var module = new AdDcModule(Host, AdDcConfig.Parse(config, catalog), source, catalog);
+        var policy = AgentAdDcValidator.NormalizePolicy(config, false);
+        var first = module.Collect(null, Now).Sample!;
+        Assert.DoesNotContain("PRIVATE-FIXTURE",first.Payload.ToJsonString());
+        Assert.Equal(8, DcCursor.Parse(first.CursorAfter).Next);
+        Assert.Single(AgentAdDcValidator.Validate(Bind(first,1), first.Payload, policy, Source));
+        Assert.Single(AgentAdDcValidator.RevalidateAdmitted(Bind(first,1), first.Payload, Source));
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(first,1), first.Payload, null, Source));
+        var next = module.Collect(new CapturedPosition(first.Generation, first.CursorAfter), Now).Sample!;
+        Assert.DoesNotContain("PRIVATE-FIXTURE",next.Payload.ToJsonString());
+        Assert.Single(AgentAdDcValidator.Validate(Bind(next,2), next.Payload, policy, Source));
+        var prior = config.DeepClone().AsObject();
+        prior["channels"] = new JsonObject(DcCursor.DfsChannels.Select(name =>
+            KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(name == "Security"))));
+        var older = AgentAdDcValidator.NormalizePolicy(prior, false);
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(next,2), next.Payload, older, Source));
+        var narrowed = new AdDcModule(Host, AdDcConfig.Parse(prior,catalog), source, catalog)
+            .Collect(new CapturedPosition(next.Generation, next.CursorAfter), Now).Sample!;
+        Assert.Single(AgentAdDcValidator.Validate(Bind(narrowed,3), narrowed.Payload, older, Source));
+        Assert.Equal(1L, DcCursor.Parse(narrowed.CursorAfter).Progress[DcCursor.DnsAudit].RecordId);
+        var raw = Native(10044, DcCursor.Laps, "Microsoft-Windows-LAPS", 1, "Password", "PRIVATE-FIXTURE");
+        first.Payload["records"]![0]!["payload"] = EventXml.Parse(raw, Source, Source, DcCursor.Laps);
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(first,1), first.Payload, policy, Source));
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.RevalidateAdmitted(Bind(first,1), first.Payload, Source));
     }
 
     private static JsonArray Receive(string channel, params string[] native)

@@ -16,6 +16,7 @@ export type AgentAuditPlan = {
   plan_sha256: string;
   can_apply: boolean;
   requires_agent_update: boolean;
+  channel_unavailable?: boolean;
   awaiting_current_report: boolean;
   tasks?: DcAuditTaskObservation[];
   collection: {
@@ -32,4 +33,36 @@ export type AgentAuditPlan = {
     event_channels_after: string[] | null;
     requirements: Array<{ name: string; success: boolean; failure: boolean }>;
   };
+};
+
+export type WorkstationAuditInput = {
+  agent_id: string;
+  expected_revision: number;
+  groups: string[];
+  command_line: boolean | null;
+  restore: boolean;
+};
+
+export type WorkstationAuditPlan = {
+  plan_sha256: string;
+  can_apply: boolean;
+  blocking_reason: string | null;
+  unavailable_groups: string[];
+  groups: Array<{
+    group: string;
+    event_ids: number[];
+    unavailable: string | null;
+    checks: Array<{
+      name: string; success: boolean; failure: boolean; actual_success: boolean | null; actual_failure: boolean | null;
+      state: "ok" | "unknown" | "missing" | "managed_by_gpo"; policy_name: string | null;
+    }>;
+  }>;
+  active_groups: string[];
+  command_line: boolean;
+  resulting_groups: string[];
+  resulting_command_line: boolean;
+  command_line_enabled: boolean | null;
+  powershell: { channel_enabled: boolean | null; script_block_logging_enabled: boolean | null } | null;
+  powershell_unavailable: "not_admitted";
+  observed_at: string | null;
 };
