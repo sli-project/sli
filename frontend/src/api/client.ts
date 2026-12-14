@@ -94,6 +94,7 @@ export type AgentItem = {
   id: string; host_id: string; status: "active" | "disabled" | "replaced"; last_seen: string | null;
   last_packet_at?: string | null;
   machine_role?: AgentMachineRole | null;
+  dc_role_confirmation?: "available" | "pending" | "verify_source" | "check_required" | "review_windows" | "review_firewall" | "review_collection" | "review_spn";
   windows_product_type?: "WinNT" | "ServerNT" | "LanmanNT" | null;
   certificate_reissue_required?: boolean; server_id?: number | null; agent_version?: string | null; replacement_version?: string | null; replaced_by?: string | null;
   update?: { status: "updating" | "updated" | "failed"; version: string; reason: string | null } | null;
@@ -113,6 +114,7 @@ export type AgentItem = {
   dc_optional_logs?: boolean;
   dc_ntlm_v1?: boolean;
   dc_auth_smb_v1?: boolean;
+  dc_dpapi_audit_v1?: boolean;
   dc_firewall_audit_v1?: boolean;
   firewall_audit_plan_v1?: boolean;
   firewall_audit_restore_incompatible?: boolean;

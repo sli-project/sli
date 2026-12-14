@@ -140,6 +140,32 @@ it("opens an authorized agent directly on Windows audit and supplies its server 
   expect(drawer.getByText(t("agents.auditWhy.manageChannels", { channels: "DNS Server" }))).toBeTruthy();
 });
 
+it.each(["ru", "en"] as const)("repairs the legacy controller role only by a deliberate action in Windows audit (%s)", async (locale) => {
+  state.owner = false; state.capabilities = ["access.manage"];
+  setLocale(locale);
+  const dc = { ...agent, machine_role: null, windows_product_type: "LanmanNT", server_id: 23,
+    dc_role_confirmation: "available", audit_plan_ready: true, windows_audit: { dc_audit_support: "v1" },
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
+  state.list.mockResolvedValue({ items: [dc], audit_plan_options: [{ group: "smb_server_audit", managed_event_channels: [] }] });
+  window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
+  mount();
+  const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
+  expect(drawer.getByRole("checkbox", { name: t("agents.auditPlan.smb_server_audit") })).toHaveProperty("disabled", true);
+  expect(state.action).not.toHaveBeenCalled();
+  expect(state.firewallAuditPlan).not.toHaveBeenCalled();
+  state.list.mockResolvedValue({ items: [{ ...dc, machine_role: "domain_controller", dc_role_confirmation: "pending",
+    policy_audit: [{ id: 1, actor: "session:1", action: "module_assign", occurred_at: "2026-12-14T11:00:00Z",
+      details: { kind: "dc_role_confirmation", machine_role: "domain_controller", revision: 2 } }] }] });
+  await userEvent.click(drawer.getByRole("button", { name: t("agents.auditPlan.confirmRole") }));
+  expect(state.action).toHaveBeenCalledExactlyOnceWith("role", {
+    agent_id: agent.id, expected_revision: 2, expected_server_id: 23, confirm_dc_role: true,
+  });
+  await waitFor(() => expect(drawer.queryByRole("button", { name: t("agents.auditPlan.confirmRole") })).toBeNull());
+  expect(state.dcAuditPlan).not.toHaveBeenCalled();
+  await userEvent.click(drawer.getByRole("tab", { name: t("agents.audit") }));
+  expect(drawer.getByText(t("agents.auditPlan.roleHistory"), { exact: false })).toBeTruthy();
+});
+
 it("previews certificate mapping for a DC without requesting Windows changes", async () => {
   const dc = { ...agent, machine_role: "domain_controller", audit_plan_ready: true, windows_audit: { dc_audit_support: "v1" },
     assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };

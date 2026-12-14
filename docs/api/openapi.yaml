@@ -1550,7 +1550,42 @@ paths:
       summary: 'Read: admin agents'
       responses:
         '200':
-          description: TODO schema
+          description: Agent inventory or an earlier page of policy history.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                  required: [items]
+                  properties:
+                    items:
+                      type: array
+                      items:
+                        type: object
+                        required: [id, policy_revision]
+                        properties:
+                          id: {type: string, format: uuid}
+                          policy_revision: {type: integer, minimum: 1}
+                          server_id: {type: integer, minimum: 1}
+                          machine_role: {enum: [domain_controller, workstation, file_server, null]}
+                          windows_product_type: {enum: [LanmanNT, WinNT, ServerNT, null]}
+                          dc_role_confirmation:
+                            type: string
+                            description: >-
+                              Only available permits explicit confirmation of a legacy DC registration.
+                              Pending requires another authenticated check-in, product verification and a new
+                              Windows audit report. Other values identify evidence or permissions to review.
+                            enum: [available, pending, verify_source, check_required, review_windows, review_firewall, review_collection, review_spn]
+                          dc_optional_logs: {type: boolean, const: true}
+                          dc_auth_smb_v1: {type: boolean, const: true}
+                          dc_auth_smb_manage_v1: {type: boolean, const: true}
+                          dc_dpapi_audit_v1: {type: boolean, const: true}
+                          audit_plan_ready: {type: boolean}
+                - type: object
+                  required: [policy_audit]
+                  properties:
+                    policy_audit: {type: array, items: {type: object}}
+                    policy_audit_next_cursor: {type: [string, 'null']}
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1875,6 +1910,63 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
       x-sli-capability: access.manage
+  /api/v1/admin/agents/role:
+    post:
+      operationId: post_api_v1_admin_agents_role
+      tags: [agents-admin]
+      summary: Set an agent role or confirm an existing domain controller
+      description: >-
+        For a legacy DC, send confirm_dc_role only when the inventory reports available.
+        The server checks the current registration, certificate, source, revision and
+        dormant permissions. Confirmation preserves assignments, policy revision and
+        consent. Wait for a new Windows audit report before selecting role-specific tasks.
+      x-sli-capability: access.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - type: object
+                additionalProperties: false
+                required: [agent_id, machine_role]
+                properties:
+                  agent_id: {type: string, format: uuid}
+                  machine_role: {type: string, enum: [domain_controller, workstation, file_server]}
+              - type: object
+                additionalProperties: false
+                required: [agent_id, confirm_dc_role, expected_revision, expected_server_id]
+                properties:
+                  agent_id: {type: string, format: uuid}
+                  confirm_dc_role: {type: boolean, const: true}
+                  expected_revision: {type: integer, minimum: 1}
+                  expected_server_id: {type: integer, minimum: 1}
+      responses:
+        '200':
+          description: Role saved. Legacy confirmation returns pending until the agent verifies its role.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [agent_id, machine_role]
+                properties:
+                  agent_id: {type: string, format: uuid}
+                  machine_role: {type: string, enum: [domain_controller, workstation, file_server]}
+                  status: {type: string, const: pending}
+        '400':
+          description: Invalid role or confirmation request.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: No active registration is eligible for the requested role change.
+        '409':
+          description: The policy revision changed or DC confirmation is unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v1/admin/agents/sequence-recovery:
     get:
       operationId: get_api_v1_admin_agents_sequence_recovery

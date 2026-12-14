@@ -151,6 +151,9 @@ public sealed partial class AgentManagementService
                 await Registry.AgentEnrollmentService.ResolveDcAsync(db,tx,source,ct,id) is {} dc)
             { agent["host_name"]=dc.Name; agent["server_id"]=dc.Server; }
             var probe = agent["rights_probe"]!.AsObject();
+            if (await AgentDcRoleConfirmation.AssessAsync(db, tx, agent, agent["server_id"]?.GetValue<long>(), ct) is { } confirmation)
+                agent["dc_role_confirmation"] = confirmation;
+            probe.Remove(AgentDcRoleConfirmation.Pending);
             var auditReport = agent["windows_audit"] as JsonObject;
             bool ldapSupported = probe["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true;
             if (!ldapSupported) auditReport?.Remove(DcLdapAudit.ReportKey);
@@ -166,6 +169,7 @@ public sealed partial class AgentManagementService
             if (AgentDcAuditPlanService.SupportsNtlm(agent)) agent["dc_ntlm_v1"] = true;
             if (AgentDcAuditPlanService.SupportsAuthSmb(agent)) agent[DcAuditPlan.AuthSmbCapability] = true;
             if (AgentDcAuditPlanService.SupportsAuthSmbManagement(agent)) agent[DcAuthSmbSettings.Capability] = true;
+            if (AgentDcAuditConsent.SupportsDpapi(agent)) agent[DcDpapiAudit.CapabilityKey] = true;
             if (AgentDcAuditPlanService.SupportsOptionalLogs(agent)) agent["dc_optional_logs"] = true;
             if (AgentDcFirewallSupport.Supported(agent)) agent[DcFirewallAudit.Capability] = true;
             if (AgentFirewallAuditConsent.Supported(agent)) agent[FirewallAuditPlan.Capability] = true;
@@ -272,12 +276,19 @@ public sealed partial class AgentManagementService
     public async Task<JsonElement> SetMachineRoleAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonElement input, string actor, CancellationToken ct)
     {
         Guid id = AgentControlJson.Id(AgentControlJson.Get(input, "agent_id"));
+        if (input.TryGetProperty("confirm_dc_role", out _))
+            return await AgentDcRoleConfirmation.ConfirmAsync(db, tx, id, input, audit, actor, ct);
         var role = AgentControlJson.Get(input, "machine_role");
         if (role.ValueKind != JsonValueKind.String || role.GetString() is not ("domain_controller" or "file_server" or "workstation"))
             throw new AgentControlException("invalid_agent_machine_role");
         string machineRole = role.GetString()!;
         await using var update = new NpgsqlCommand("""
-            update sli_agents set machine_role=@role where id=@id and status='active' returning id
+            update sli_agents a set machine_role=@role where id=@id and status='active'
+              and not (a.rights_probe ? 'dc_role_confirmation_pending')
+              and not ((a.machine_role is null or @role='domain_controller') and exists(
+                  select 1 from sli_agent_module_bindings b where b.agent_id=a.id and b.module_id='sli.windows.ad-dc'))
+              and not (@role='domain_controller' and a.rights_probe ? 'windows_product_type')
+            returning id
             """, db, tx);
         update.Parameters.AddWithValue("id", id);
         update.Parameters.AddWithValue("role", machineRole);

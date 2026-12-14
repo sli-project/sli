@@ -61,7 +61,7 @@ internal sealed class AgentFirewallAuditPlanService(IAgentControlAudit audit)
                 && WorkstationJournalAdmission.SupportsConfig(scope.Config, WorkstationJournalAdmission.FirewallEventIds)
             : config is not null && await AgentPolicyAssignments.ModuleEnabledAsync(db, tx, module, ct);
         bool capable = AgentFirewallAuditConsent.Supported(agent) && await WorkstationJournalAdmission.FirewallAsync(db, tx, ct);
-        bool confirmedRole = Enrollment.RoleForProductType(agent["rights_probe"]?["windows_product_type"]?.ToString())
+        bool confirmedRole = !AgentDcRoleConfirmation.Waiting(agent) && Enrollment.RoleForProductType(agent["rights_probe"]?["windows_product_type"]?.ToString())
             == agent["machine_role"]?.ToString();
         var observation = CurrentObservation(agent, expected, capable && confirmedRole);
         var checks = (observation?.Report[FirewallAuditPlan.Observation]?["checks"] as JsonArray)?.OfType<JsonObject>()

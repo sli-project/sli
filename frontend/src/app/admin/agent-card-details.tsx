@@ -44,7 +44,8 @@ export function AgentHistory({ agent, timeZone }: { agent: AgentItem; timeZone: 
   }
   return <section>
       {groups.length ? <ul>{(showAll ? groups : groups.slice(0, 5)).map(({ entry, count }) => <li key={entry.id}>
-        {t(entry.details.kind === "windows_audit_plan" ? "agents.auditPlan.history" : actionNames[entry.action])} · {formatDateTime(entry.occurred_at, timeZone, { withYear: false })}
+        {t(entry.details.kind === "windows_audit_plan" ? "agents.auditPlan.history"
+          : entry.details.kind === "dc_role_confirmation" ? "agents.auditPlan.roleHistory" : actionNames[entry.action])} · {formatDateTime(entry.occurred_at, timeZone, { withYear: false })}
         {entry.action === "policy_ack" && entry.actor.startsWith("agent:") ? null : <> · {historyActor(entry.actor)}</>}
         {entry.details.kind === "windows_audit_plan" ? <> · <AuditPlanGroups value={entry.details.groups}/></> : null}
         {count > 1 ? ` · ×${count}` : null}

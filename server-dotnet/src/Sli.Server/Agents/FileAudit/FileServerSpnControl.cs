@@ -40,6 +40,7 @@ internal static class FileServerSpnControl
 
     internal static bool Server(JsonObject agent) =>
         agent["status"]?.ToString() == "active"
+        && !AgentDcRoleConfirmation.Waiting(agent)
         && agent["machine_role"]?.ToString() is "file_server" or "domain_controller"
         && agent["rights_probe"]?["windows_product_type"]?.ToString() is "ServerNT" or "LanmanNT"
         && agent["assigned_modules"] is JsonArray assignments
@@ -51,6 +52,14 @@ internal static class FileServerSpnControl
     {
         await using var q = new NpgsqlCommand("select to_regclass('public.sli_file_server_spn') is not null", db, tx);
         return await q.ExecuteScalarAsync(ct) is true;
+    }
+
+    internal static async Task<bool> HasEnabledAsync(NpgsqlConnection db, NpgsqlTransaction tx, Guid id, CancellationToken ct)
+    {
+        if (!await Installed(db, tx, ct)) return false;
+        await using var read = new NpgsqlCommand("select enabled from public.sli_file_server_spn where agent_id=@id", db, tx);
+        read.Parameters.AddWithValue("id", id);
+        return await read.ExecuteScalarAsync(ct) is true;
     }
 
     internal static async Task OfferAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonObject agent, JsonObject result, CancellationToken ct)

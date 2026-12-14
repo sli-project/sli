@@ -68,6 +68,7 @@ function computerRole(agent: AgentItem): AgentMachineRole | undefined {
 
 function roleLabel(agent: AgentItem) {
   const role = computerRole(agent);
+  if (agent.machine_role == null && agent.dc_role_confirmation) return t("agents.auditPlan.dcRoleRequired");
   if (role === "file_server" && agent.windows_product_type === "ServerNT") return t("agents.roleServer");
   return role ? t(machineRoles[role]) : EMPTY_VALUE;
 }
@@ -398,7 +399,7 @@ function AgentsContent() {
           ...(showEventAge && !eventAge.isPending ? securityEventAgeFacts(ageSample, timeZone) : []),
           ...selected.assigned_modules.flatMap((module) => typeof module !== "string" && module.enabled && module.error_code === "agent_module_unsupported"
             ? [{ label: agentModuleName(module.module_id), value: t("agents.moduleUnsupported") }] : []),
-          { label: t("agents.computerRole"), value: selected.windows_product_type ? roleLabel(selected) :
+          { label: t("agents.computerRole"), value: selected.windows_product_type || selected.dc_role_confirmation ? roleLabel(selected) :
             <Select id="agent-machine-role" label={t("agents.computerRole")} value={computerRole(selected)}
               options={Object.entries(machineRoles).map(([value, label]) => ({ value, label: t(label) }))}
               disabled={selected.status !== "active" || action.isPending}
@@ -435,7 +436,7 @@ function AgentsContent() {
           ? <WorkstationAuditPlanControls key={`workstation-audit:${selected.id}:${selected.policy_revision}`} agent={selected} timeZone={timeZone}
             onSaved={() => client.invalidateQueries({ queryKey: ["admin-agents"] })}/>
           : null}
-        {(dcAudit || workstationAudit || (auditRole === "workstation" || auditRole === "domain_controller")
+        {!selected.dc_role_confirmation && (dcAudit || workstationAudit || (auditRole === "workstation" || auditRole === "domain_controller")
           && (selected.firewall_audit_plan_v1 || selected.firewall_audit_restore_incompatible
             || selected.workstation_firewall_collection_suspended))
           && (access?.platform_owner || access?.capabilities.includes("access.manage"))

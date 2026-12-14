@@ -94,6 +94,12 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         var probe = agent["rights_probe"]!.AsObject();
         var added = new JsonObject();
         var removed = new List<string>();
+        if (liveDc && agent["machine_role"]?.ToString() == "domain_controller" && AgentDcRoleConfirmation.Waiting(agent))
+        {
+            result["windows_product_type_required"] = true;
+            if (probe[AgentDcRoleConfirmation.Pending]?.ToString() != "product")
+                added[AgentDcRoleConfirmation.Pending] = "product";
+        }
         bool spnCapable = fileSpn && result["file_audit_activity"]?.GetValue<bool>() == true
             && FileServerSpnControl.Server(agent);
         TrackAuditSupport(FileServerSpn.Capability, spnCapable);
@@ -174,6 +180,11 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
             report.Remove("dc_identity");
         }
         var agent=await ReadAsync(db,tx,identity.Id,ct);var change=AgentClientPolicy.Report(agent,body,clock.GetUtcNow());
+        if (change.Probe[AgentDcRoleConfirmation.Pending]?.ToString() == "product"
+            && body?["windows_product_type"]?.ToString() == "LanmanNT"
+            && body?["applied_policy_revision"]?.ToString() == agent["policy_revision"]?.ToString())
+            change.Probe[AgentDcRoleConfirmation.Pending] = "report";
+        (change.Output["rights_probe"] as JsonObject)?.Remove(AgentDcRoleConfirmation.Pending);
         await using(var command=new NpgsqlCommand(change.AppliedRevision is null ? "update sli_agents set rights_probe=@probe where id=@id" :
             "update sli_agents set rights_probe=@probe,applied_policy_revision=@revision where id=@id",db,tx)) {
             command.Parameters.AddWithValue("probe",NpgsqlDbType.Jsonb,change.Probe.ToJsonString());
