@@ -14,8 +14,8 @@ public static class WorkstationAppControl
     public const int Limit = 64;
     public sealed record Log(string Key, string Channel, string Provider, int[] Ids);
     public sealed record Entry(string? Channel, string? Provider, int Id, long? Record, DateTimeOffset? Time, Guid? Activity,
-        string? ProcessMatch = null);
-    public sealed record Check(bool Enabled, string Owner, int[] Supported, bool? EnhancedLogging = null);
+        string? ProcessMatch = null, int? Version = null, int? Level = null);
+    public sealed record Check(bool Enabled, string Owner, int[] Supported, bool? EnhancedLogging = null, int? Version = null);
 
     // 8039/8040 are Config CI decisions. Only use an ID on the channel linked by the local provider manifest.
     private const string AppLocker = "Microsoft-Windows-AppLocker";
@@ -25,12 +25,13 @@ public static class WorkstationAppControl
         new("script", AppLocker + "/MSI and Script", AppLocker, [8029, 8039, 8040]),
         new("integrity", CodeIntegrity + "/Operational", CodeIntegrity, [3076, 3077, 3089]),
         new(WorkstationOutlookNtlm.Key, DcCursor.Ntlm, WorkstationOutlookNtlm.Provider, [4020, 4021]),
+        new(WorkstationSmbClient.Key, WorkstationSmbClient.Channel, WorkstationSmbClient.Provider, [WorkstationSmbClient.Rejected]),
     ];
 
     public interface IJournal
     {
         Check Inspect(Log log);
-        void Change(Log log, bool expected, bool enabled);
+        void Change(Log log, bool expected, bool enabled, int? version);
         IEnumerable<Entry> Read(Log log, int[] ids, DateTimeOffset start, DateTimeOffset end);
     }
 
@@ -39,7 +40,7 @@ public static class WorkstationAppControl
     {
         bool ntlm = log.Key == WorkstationOutlookNtlm.Key;
         if (ntlm && !WorkstationOutlookNtlm.ProcessAllowed(policy)) return false;
-        string familyKey = ntlm ? "logons" : "protection";
+        string familyKey = ntlm || log.Key == WorkstationSmbClient.Key ? "logons" : "protection";
         var family = policy.Value["family_filters"]?[familyKey];
         static bool Contains(JsonNode? node, int id) => node is JsonArray ids && ids.Any(item => JsonRead.TryInteger(item, out var number) && number == id);
         return policy.FamilyEnabled(familyKey) && log.Ids.All(id => !Contains(policy.Value["deny_event_ids"], id)
@@ -49,6 +50,11 @@ public static class WorkstationAppControl
 
     public static string Status(Log log, bool enabled, bool? enhanced, int[] supported, string command, bool matches)
     {
+        if (log.Key == WorkstationSmbClient.Key)
+        {
+            if (!supported.SequenceEqual(log.Ids)) return "unsupported";
+            if (!matches && command is "read" or "enable") return "changed";
+        }
         if (log.Key == WorkstationOutlookNtlm.Key)
         {
             if (!supported.SequenceEqual(log.Ids)) return "unsupported";
@@ -65,12 +71,22 @@ public static class WorkstationAppControl
             && id != Guid.Empty && text == id.ToString("D");
     }
 
+    public static bool RequestShape(JsonObject request, out int? version)
+    {
+        version = null;
+        string[] fields = ["agent_id", "source_id", "revision", "log", "command", "lease",
+            "challenge", "from_utc", "issued_at", "client_at", "event_ids"];
+        if (request["log"]?.ToString() != WorkstationSmbClient.Key) return JsonRead.HasExactly(request, fields);
+        return JsonRead.HasExactly(request, [.. fields, "event_version"])
+            && WorkstationSmbClient.Version(request["event_version"], out version)
+            && (request["command"]?.ToString() is "enable" or "read") == version.HasValue;
+    }
+
     public static JsonObject? Collect(JsonObject request, string agent, string source, long revision, DateTimeOffset identityClock, DateTimeOffset now,
         WorkstationPolicy policy, IPacketSigner signer, IJournal journal, IDurableFiles files, string directory)
     {
         now = Iso8601.Truncate(now);
-        if (!JsonRead.HasExactly(request, "agent_id", "source_id", "revision", "log", "command", "lease",
-                "challenge", "from_utc", "issued_at", "client_at", "event_ids")
+        if (!RequestShape(request, out var expectedVersion)
             || !JsonRead.TryString(request["agent_id"], out var registration) || registration != agent
             || !Uuid(request["agent_id"], out _) || !Uuid(request["source_id"], out _) || request["source_id"]!.ToString() != source
             || !JsonRead.TryInteger(request["revision"], out var expected) || revision != expected || revision < 1
@@ -90,6 +106,7 @@ public static class WorkstationAppControl
         if (from < now.AddHours(-24)) from = now.AddHours(-24);
         var events = new JsonArray();
         bool ntlm = log.Key == WorkstationOutlookNtlm.Key;
+        bool smb = log.Key == WorkstationSmbClient.Key;
         var result = new JsonObject
         {
             ["observed_at"] = Iso8601.Format(now), ["from_utc"] = Iso8601.Format(from),
@@ -98,21 +115,25 @@ public static class WorkstationAppControl
             ["supported"] = new JsonArray(), ["status"] = "unavailable", ["events"] = events,
         };
         if (ntlm) result["enhanced_logging"] = null;
+        if (smb) result["event_version"] = null;
         try
         {
             var check = journal.Inspect(log);
-            bool matches = selected.SequenceEqual(log.Ids.Intersect(check.Supported));
+            bool Matches(Check state) => selected.SequenceEqual(log.Ids.Intersect(state.Supported))
+                && (!smb || expectedVersion == state.Version && state.Version is >= 0 and <= byte.MaxValue);
             var manager = new AppControlLogManager(directory, files, journal);
             string management = manager.Reconcile(log, check, agent, source, request["lease"]?.ToString(),
-                command == "enable" && (!matches || ntlm && check.EnhancedLogging != true) ? "probe" : command);
+                command == "enable" && (!Matches(check) || ntlm && check.EnhancedLogging != true) ? "probe" : command);
             result["management"] = management;
             if (command is "enable" or "restore") check = journal.Inspect(log);
             var supported = log.Ids.Intersect(check.Supported).ToArray();
+            if (smb && check.Version is not (>= 0 and <= byte.MaxValue)) supported = [];
             result["supported"] = new JsonArray(supported.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray());
             result["enabled"] = check.Enabled;
             result["owner"] = check.Owner;
             if (ntlm) result["enhanced_logging"] = check.EnhancedLogging;
-            result["status"] = Status(log, check.Enabled, check.EnhancedLogging, supported, command, matches);
+            if (smb && supported.Length == 1) result["event_version"] = check.Version;
+            result["status"] = Status(log, check.Enabled, check.EnhancedLogging, supported, command, Matches(check));
             if (result["status"]!.ToString() == "read")
             {
                 int inspected = 0;
@@ -122,6 +143,7 @@ public static class WorkstationAppControl
                     if (++inspected > (ntlm ? WorkstationOutlookNtlm.ScanLimit : Limit) || events.Count == Limit)
                     { result["status"] = "partial"; break; }
                     if (row.Provider != log.Provider || row.Channel != log.Channel || !selected.Contains(row.Id)
+                        || smb && (row.Version != expectedVersion || row.Level != WorkstationSmbClient.Error)
                         || row.Record is not { } record || record <= 0 || !seen.Add(record)
                         || row.Time is not { } time || time < from || time > now)
                     { result["status"] = "partial"; continue; }
@@ -135,7 +157,7 @@ public static class WorkstationAppControl
                         if (!WorkstationOutlookNtlm.IsMatch(row.ProcessMatch)) { result["status"] = "partial"; continue; }
                         item["process_match"] = row.ProcessMatch;
                     }
-                    else item["activity"] = name == "integrity" && row.Activity is { } activity && activity != Guid.Empty
+                    else if (!smb) item["activity"] = name == "integrity" && row.Activity is { } activity && activity != Guid.Empty
                         ? activity.ToString("D") : null;
                     events.Add(item);
                 }

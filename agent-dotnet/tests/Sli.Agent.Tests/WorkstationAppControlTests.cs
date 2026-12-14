@@ -25,6 +25,7 @@ public sealed class WorkstationAppControlTests : IDisposable
         public bool Denied;
         public string Owner = "ok";
         public bool? EnhancedLogging = true;
+        public int? Version;
         public int[]? Supported;
         public int Reads, Checks, Writes;
         public IEnumerable<WorkstationAppControl.Entry> Entries = [];
@@ -32,9 +33,9 @@ public sealed class WorkstationAppControlTests : IDisposable
         {
             Checks++;
             if (Denied) throw new UnauthorizedAccessException();
-            return new(Enabled, Owner, Supported ?? log.Ids, EnhancedLogging);
+            return new(Enabled, Owner, Supported ?? log.Ids, EnhancedLogging, Version);
         }
-        public void Change(WorkstationAppControl.Log log, bool expected, bool enabled)
+        public void Change(WorkstationAppControl.Log log, bool expected, bool enabled, int? version)
         {
             Writes++;
             if (expected != Enabled || expected == enabled) throw new InvalidDataException();
@@ -74,6 +75,70 @@ public sealed class WorkstationAppControlTests : IDisposable
     }
 
     private static readonly int Outlook = Array.FindIndex(WorkstationAppControl.Logs, log => log.Key == WorkstationOutlookNtlm.Key);
+
+    private JsonObject Smb(string command, int? version = null)
+    {
+        var request = Request(command, Array.FindIndex(WorkstationAppControl.Logs, log => log.Key == WorkstationSmbClient.Key));
+        request["event_version"] = version;
+        return request;
+    }
+
+    [Fact]
+    public void Smb_requires_one_rejection_definition_and_a_version_bound_to_the_decision()
+    {
+        const string channel = WorkstationSmbClient.Channel;
+        Assert.Equal(0, WorkstationSmbClient.ManifestVersion([(31017, "Microsoft-Windows-SmbClient/Security", 0, 2)]));
+        Assert.Equal(7, WorkstationSmbClient.ManifestVersion([(31017, channel, 7, 2), (31022, channel, 0, 3)]));
+        Assert.Null(WorkstationSmbClient.ManifestVersion([(31017, channel, 0, 2), (31017, channel, 1, 2)]));
+        Assert.Null(WorkstationSmbClient.ManifestVersion([(31017, "Microsoft-Windows-SMBServer/Security", 0, 2)]));
+        Assert.Null(WorkstationSmbClient.ManifestVersion([(31017, channel, 0, 3)]));
+        Assert.Null(WorkstationSmbClient.ManifestVersion([(31017, channel, null, 2)]));
+        Assert.Null(Observe(Smb("read")));
+        Assert.Null(Observe(Smb("enable", 256)));
+        Assert.Null(Observe(Smb("probe", 1)));
+        Assert.Equal(0, journal.Checks);
+        journal.Enabled = false;
+        Assert.Equal("unsupported", Observe(Smb("probe"))!["status"]!.ToString());
+        journal.Version = 1;
+        Assert.Equal("changed", Observe(Smb("enable", 0))!["status"]!.ToString());
+        Assert.Equal(0, journal.Writes);
+        journal.Enabled = true;
+        Assert.Equal("changed", Observe(Smb("read", 0))!["status"]!.ToString());
+        Assert.Equal(0, journal.Reads);
+    }
+
+    [Fact]
+    public void Smb_allows_only_approved_metadata_and_distinguishes_an_empty_read_from_a_partial_one()
+    {
+        journal.Version = 0;
+        Assert.Equal("available", Observe(Smb("probe"))!["status"]!.ToString());
+        Assert.Equal(0, journal.Reads);
+        Assert.Equal("read", Observe(Smb("read", 0))!["status"]!.ToString());
+        var row = new WorkstationAppControl.Entry(WorkstationSmbClient.Channel, WorkstationSmbClient.Provider,
+            31017, 1, Now, Guid.NewGuid(), "never transfer", 0, 2);
+        journal.Entries = [row, row with { Id = 31022, Record = 2 }, row with { Version = 1, Record = 3 },
+            row with { Level = 3, Record = 4 }, row with { Provider = "Microsoft-Windows-SMBServer", Record = 5 }];
+        var result = Observe(Smb("read", 0))!;
+        Assert.Equal("partial", result["status"]!.ToString());
+        Assert.Equal(["at", "id", "record"], Assert.Single(result["events"]!.AsArray())!.AsObject().Select(x => x.Key).Order());
+        Assert.DoesNotContain("never transfer", result.ToJsonString());
+        Assert.Equal(0, journal.Writes);
+    }
+
+    [Theory]
+    [InlineData("""{"families":{"logons":false}}""")]
+    [InlineData("""{"deny_event_ids":[31017]}""")]
+    [InlineData("""{"family_filters":{"logons":{"allow_event_ids":[4624]}}}""")]
+    public void Smb_profile_blocks_read_and_enable_but_not_inspection(string config)
+    {
+        journal.Version = 0;
+        var policy = JsonNode.Parse(config)!.AsObject();
+        Assert.Null(Observe(Smb("read", 0), policy));
+        Assert.Null(Observe(Smb("enable", 0), policy));
+        Assert.Equal(0, journal.Checks);
+        Assert.NotNull(Observe(Smb("probe"), policy));
+        Assert.Equal(0, journal.Reads + journal.Writes);
+    }
 
     [Fact]
     public void Only_a_missing_policy_uses_the_enabled_default()

@@ -105,7 +105,7 @@ export type FirewallAuditPlan = {
   settings_after: string[];
 };
 
-export type AppControlLog = "deployment" | "script" | "integrity" | "outlook_ntlm";
+export type AppControlLog = "deployment" | "script" | "integrity" | "outlook_ntlm" | "smb_client";
 export type OutlookProcessMatch = "classic_name" | "classic_path" | "new_name" | "new_path" | "outlook_stem" | "olk_stem";
 export type AppControlAction = "inspect" | "probe" | "enable" | "subscribe" | "stop" | "restore";
 export type AppControlInput = {
@@ -119,7 +119,7 @@ export type AppControlPlan = {
   observation?: {
     observed_at: string; from_utc: string; status: string; enabled: boolean | null;
     owner: string; management: string; supported: number[]; clock_difference_seconds?: number;
-    provider?: string; channel?: string; enhanced_logging?: boolean | null;
+    provider?: string; channel?: string; enhanced_logging?: boolean | null; event_version?: number | null;
     events: { id: number; record: string; at: string; activity?: string | null; process_match?: OutlookProcessMatch }[];
   } | null;
 };

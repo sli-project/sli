@@ -108,6 +108,42 @@ prevents the agent from disabling a log. Older MSI packages cannot confirm
 restoration. Active subscriptions and unresolved changes block rollback of
 schema 604.
 
+## SMB client and rejected guest logons
+
+On schema 606, open **Agents → [workstation] → Windows audit →
+SMB client · rejected guest logons**. The task requires a confirmed
+workstation, its active module, a compatible MSI and management and read
+access to the device, channel, technical and security fields. Disabling
+the logons family or excluding event 31017 blocks the subscription.
+
+1. Confirm **Check log**. The agent checks the Windows log
+   `Microsoft-Windows-SMBClient/Security`, its provider
+   `Microsoft-Windows-SMBClient`, management authority and the local
+   manifest version of error 31017. This step reads no events. An absent
+   or ambiguous definition blocks subscription.
+2. For a disabled log under local control, confirm **Enable Windows log**.
+   The agent rechecks ownership and state, enables the entire log and
+   verifies the change. Disk usage can increase. SLI leaves guest access,
+   SMB policies, signing, encryption, Group Policy and log permissions unchanged.
+3. Confirm **Subscribe to events** separately and wait for a fresh read
+   report. The sample contains at most 64 headers for 31017 from the last
+   24 hours since subscription. Only the ID, time and record number are
+   sent. Names, addresses, share names and XML stay on the workstation.
+   A partial read cannot give a total. If the event version changes,
+   stop the subscription, check again and confirm a new plan.
+4. **Stop subscription** discards the sample. To undo an agent change,
+   separately confirm **Restore original state**. The agent leaves logs
+   that were already enabled alone. Ask the responsible administrator
+   about conflicts or Group Policy. Stop the subscription and verify
+   restoration before rolling back schema 606. An older MSI cannot resume
+   the subscription or clear an outstanding restoration obligation.
+
+Event [31017](https://learn.microsoft.com/en-us/windows-server/storage/file-server/enable-insecure-guest-logons-smb2-and-smb3#audit-insecure-guest-logons)
+records rejection of an insecure guest logon. An empty sample cannot
+establish guest access policy. Event 31018 indicates that insecure guest
+access was enabled and 31022 indicates a permitted guest logon. Both are
+outside this task.
+
 ## Outgoing NTLM and Outlook processes
 
 With schema 605, open **Agents → [workstation] → Windows audit policy →

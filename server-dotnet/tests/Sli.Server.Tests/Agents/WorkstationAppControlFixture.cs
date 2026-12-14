@@ -21,8 +21,10 @@ internal static class WorkstationAppControlFixture
         internal string Owner = "ok";
         internal int Writes;
         public bool? Enhanced = true;
-        public WorkstationAppControl.Check Inspect(WorkstationAppControl.Log log) => new(Enabled, Owner, log.Ids, Enhanced);
-        public void Change(WorkstationAppControl.Log log, bool expected, bool enabled)
+        public int SmbVersion = 3;
+        public WorkstationAppControl.Check Inspect(WorkstationAppControl.Log log) => new(Enabled, Owner, log.Ids, Enhanced,
+            log.Key == WorkstationSmbClient.Key ? SmbVersion : null);
+        public void Change(WorkstationAppControl.Log log, bool expected, bool enabled, int? version)
         {
             if (Enabled != expected || log.Key != logKey) throw new InvalidDataException();
             Writes++;
@@ -32,15 +34,15 @@ internal static class WorkstationAppControlFixture
         {
             Guid activity = Guid.NewGuid();
             return ids.Select((id, index) => new WorkstationAppControl.Entry(log.Channel, log.Provider, id, index + 1,
-                end, activity, id == 4020 ? "classic_path" : "new_name"));
+                end, activity, id == 4020 ? "classic_path" : "new_name", SmbVersion, 2));
         }
     }
 
     internal static async Task VerifyAsync(NpgsqlConnection db, SqlPostgresFixture fixture, Guid id, Guid host, ECDsa key,
         long revision, Func<bool, int, Task<JsonObject>> checkIn, Func<JsonObject, bool, HttpStatusCode, Task<JsonObject>> send,
-        CancellationToken ct, bool outlook = false)
+        CancellationToken ct, bool outlook = false, bool smb = false)
     {
-        string logKey = outlook ? WorkstationOutlookNtlm.Key : "integrity";
+        string logKey = smb ? WorkstationSmbClient.Key : outlook ? WorkstationOutlookNtlm.Key : "integrity";
         var journal = new Journal(logKey);
         int skew = -60;
         Task<JsonObject> Poll(bool capable) => checkIn(capable, skew);
@@ -114,6 +116,17 @@ internal static class WorkstationAppControlFixture
         var before = await Status();
         Assert.True(before["can_enable"]!.GetValue<bool>(), before.ToJsonString());
         Assert.False(before["can_subscribe"]!.GetValue<bool>());
+        if (smb)
+        {
+            Assert.Equal(3, before["observation"]!["event_version"]!.GetValue<int>());
+            await Apply("enable");
+            journal.SmbVersion = 4;
+            await Receive(await Packet("enable"));
+            Assert.Equal("changed", (await Status())["observation"]!["status"]!.ToString());
+            Assert.Equal(0, journal.Writes);
+            await Apply("probe");
+            await Receive(await Packet("probe"));
+        }
         await Apply("enable");
         journal.Owner = "managed_by_gpo";
         await Receive(await Packet("enable"));
@@ -131,7 +144,7 @@ internal static class WorkstationAppControlFixture
         await Apply("subscribe");
         var batch = await Packet("read");
         foreach (var name in new[] { "source_id", "challenge", "provider", "record", "extra", "id", "activity",
-            "process_match", "ProcessName", "TargetIP", "enhanced_logging" })
+            "process_match", "ProcessName", "TargetIP", "enhanced_logging", "event_version", "ServerName", "UserName" })
         {
             var tampered = batch.DeepClone().AsObject();
             var report = tampered[WorkstationAppControl.Report]!;
@@ -140,6 +153,7 @@ internal static class WorkstationAppControlFixture
             else if (name == "provider") report["observation"]![name] = "foreign";
             else if (name == "id") row[name] = outlook ? 4022 : 8023;
             else if (name == "enhanced_logging") report["observation"]![name] = false;
+            else if (name == "event_version") report["observation"]![name] = 8;
             else row[name] = "forbidden";
             tampered["signature"] = Convert.ToBase64String(new EcdsaPacketSigner(key).Sign(CanonicalJson.ToBytes(report)));
             await Assert.ThrowsAsync<AgentControlException>(() => Receive(tampered));
@@ -153,15 +167,20 @@ internal static class WorkstationAppControlFixture
         var status = await Status();
         Assert.False(status["can_restore"]!.GetValue<bool>());
         Assert.InRange(status["observation"]!["clock_difference_seconds"]!.GetValue<int>(), -90, -59);
-        Assert.Equal(outlook ? new[] { 4020, 4021 } : [3076, 3077, 3089],
+        Assert.Equal(smb ? new[] { 31017 } : outlook ? new[] { 4020, 4021 } : [3076, 3077, 3089],
             status["observation"]!["events"]!.AsArray().Select(item => item!["id"]!.GetValue<int>()));
         Assert.DoesNotContain("challenge", status.ToJsonString());
         Assert.DoesNotContain(host.ToString(), status.ToJsonString());
         Assert.DoesNotContain("lease", status.ToJsonString());
         Assert.Equal(1, journal.Writes);
-        if (outlook)
+        if (smb)
         {
-            Assert.Equal("classic_path", status["observation"]!["events"]![0]!["process_match"]!.ToString());
+            Assert.Equal(4, status["observation"]!["event_version"]!.GetValue<int>());
+            Assert.Equal(["at", "id", "record"], status["observation"]!["events"]![0]!.AsObject().Select(x => x.Key).Order());
+        }
+        if (outlook || smb)
+        {
+            if (outlook) Assert.Equal("classic_path", status["observation"]!["events"]![0]!["process_match"]!.ToString());
             Assert.DoesNotContain("activity", status.ToJsonString());
             Assert.Null((await Poll(false))[WorkstationAppControl.Request]);
             var downgraded = await Status();

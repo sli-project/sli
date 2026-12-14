@@ -41,10 +41,11 @@ internal sealed class AppControlLogManager(string directory, IDurableFiles files
 
         var fresh = journal.Inspect(log);
         if (fresh.Owner != "ok" || check.Enabled != fresh.Enabled
-            || enable && (!fresh.Supported.SequenceEqual(check.Supported) || fresh.EnhancedLogging != check.EnhancedLogging))
+            || enable && (!fresh.Supported.SequenceEqual(check.Supported) || fresh.EnhancedLogging != check.EnhancedLogging
+                || fresh.Version != check.Version))
             return "conflict";
         Store(enable ? "enabling" : "restoring");
-        journal.Change(log, check.Enabled, enable);
+        journal.Change(log, check.Enabled, enable, check.Version);
         string outcome = journal.Inspect(log).Enabled != enable ? "conflict" : enable ? "applied" : "restored";
         Store(outcome);
         return outcome;

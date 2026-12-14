@@ -270,10 +270,12 @@ cannot enable the PowerShell channel or script block logging.
    registration and assigned log profile. Verify the result on the card.
 
 Event 31017 indicates that the local SMB client rejected an insecure guest
-logon. Its channel is `Microsoft-Windows-SMBClient/Security`. Microsoft lists
-Windows 11 24H2 and Windows Server 2025 as prerequisites for enabling SMB
-guest auditing. The DC collection tasks leave this client channel out.
-[Microsoft Learn on SMB guest audit](https://learn.microsoft.com/en-us/windows-server/storage/file-server/enable-insecure-guest-logons-smb2-and-smb3#audit-insecure-guest-logons)
+logon. The [workstation task](agents.md#smb-client-and-rejected-guest-logons)
+checks the local Windows manifest for `Microsoft-Windows-SMBClient/Security`.
+[Client rejections](https://learn.microsoft.com/en-us/troubleshoot/windows-client/networking/access-denied-access-smb-file-share)
+can also occur on earlier clients. The [guest logon auditing policy](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-lanmanworkstation#auditinsecureguestlogon)
+applies when a client logs on as a guest. SLI leaves this policy unchanged.
+The DC collection tasks leave this client channel out.
 
 ## Network Policy Server
 

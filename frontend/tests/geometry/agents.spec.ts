@@ -61,6 +61,17 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     else if (path === '/api/diagnostics/overview') body = { status: 'ok' };
     else if (path === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     else if (path === '/api/v1/overview') body = {};
+    else if (path === '/api/v1/admin/agents/workstation-audit-plan' && route.request().method() === 'POST' && !url.search
+      && route.request().postDataJSON().app_control === 'smb_client') {
+      expect(route.request().postDataJSON()).toEqual({
+        agent_id: items[3].id, expected_revision: 2, app_control: 'smb_client', action: 'inspect',
+      });
+      const provider = 'Microsoft-Windows-SMBClient', channel = provider + '/Security';
+      body = { state: 'observed', revision: 2, channel, provider, subscribed: true, fresh_seconds: 900, observation: {
+        channel, provider, enabled: true, event_version: 0, owner: 'managed_by_gpo', management: 'none', status: 'read',
+        supported: [31017], observed_at: observed, from_utc: observed, events: [{ id: 31017, record: '83', at: observed }],
+      } };
+    }
     else if (path === '/api/v1/admin/agents/workstation-audit-plan' && route.request().method() === 'POST'
       && route.request().postDataJSON().app_control === 'outlook_ntlm') {
       expect(route.request().postDataJSON()).toEqual({
@@ -221,6 +232,7 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     await page.screenshot({ path: testInfo.outputPath(`${fixtureRole}-after.png`) });
     if (fixtureRole === 'dc') await page.screenshot({ path: '.beta1_screens/after-card-audit.png' });
     if (fixtureRole === 'dc') {
+      await expect(card.getByText('Клиент SMB · отказ в гостевом входе', { exact: true })).toHaveCount(0);
       await row.getByRole('button').click();
       await expect(audit.getByRole('list')).toBeVisible();
     }
@@ -250,6 +262,18 @@ test('agents list, computer card and registration panel', async ({ page }, testI
           expect(await ntlm.evaluate(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth)).toBe(true);
           await page.screenshot({ path: testInfo.outputPath('outlook-ntlm-' + width + '.png') });
         }
+      await card.getByText('Исходящий NTLM · процессы Outlook', { exact: true }).click();
+      await card.getByText('Клиент SMB · отказ в гостевом входе', { exact: true }).click();
+      const smb = card.locator('.sli-smb-client');
+      await expect(smb.getByText(/^31017 · Клиент SMB отклонил/)).toBeVisible();
+      await expect(smb).toContainText('Версия события 31017 по данным Windows · 0');
+      await expect(smb.getByRole('button', { name: 'Включить журнал Windows' })).toHaveCount(0);
+      for (const width of [1440, 1024]) {
+        await page.setViewportSize({ width, height: 900 });
+        await smb.scrollIntoViewIfNeeded();
+        expect(await smb.evaluate(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth)).toBe(true);
+        await page.screenshot({ path: testInfo.outputPath('smb-client-' + width + '.png') });
+      }
       await page.setViewportSize({ width: 1920, height: 1080 });
     }
     await card.getByRole('tab', { name: 'История' }).click();

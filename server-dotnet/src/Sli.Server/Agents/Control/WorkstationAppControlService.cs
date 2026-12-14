@@ -31,23 +31,30 @@ internal static partial class WorkstationAppControlService
     }
 
     private static async Task<bool> AvailableAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct,
-        bool outlook = false)
+        string? log = null)
     {
-        await using var check = new NpgsqlCommand(outlook ? """
+        if (log is not (WorkstationOutlookNtlm.Key or WorkstationSmbClient.Key))
+        {
+            await using var table = new NpgsqlCommand("select to_regclass('public.sli_workstation_app_control604') is not null", db, tx);
+            return await table.ExecuteScalarAsync(ct) is true;
+        }
+        await using var check = new NpgsqlCommand("""
             select exists(select 1 from pg_catalog.pg_constraint
                 where conrelid=to_regclass('public.sli_workstation_app_control604')
-                  and conname='sli_workstation_app_control605_log_key_check')
-            """ : "select to_regclass('public.sli_workstation_app_control604') is not null", db, tx);
+                  and convalidated and (conname='sli_workstation_app_control606_log_key_check'
+                      or @outlook and conname='sli_workstation_app_control605_log_key_check'))
+            """, db, tx);
+        check.Parameters.AddWithValue("outlook", log == WorkstationOutlookNtlm.Key);
         return await check.ExecuteScalarAsync(ct) is true;
     }
 
     private static async Task<Target?> ResolveAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonObject agent,
-        CancellationToken ct, bool checkingIn = false, bool outlook = false)
+        CancellationToken ct, bool checkingIn = false, string? log = null)
     {
         if (agent["machine_role"]?.ToString() != "workstation" || agent["status"]?.ToString() != "active"
             || !WorkstationAppControl.Uuid(agent["id"], out var id)
             || !WorkstationAppControl.Uuid(agent["source_host_id"] ?? agent["host_id"], out var host)
-            || !checkingIn && !await AvailableAsync(db, tx, ct, outlook)) return null;
+            || !checkingIn && !await AvailableAsync(db, tx, ct, log)) return null;
         var source = host.ToString("D");
         var scope = await WorkstationJournalAdmission.ReadAsync(db, tx, id, source, null, ct);
         if (scope is null || !WorkstationJournalAdmission.SupportsConfig(scope.Config, WorkstationJournalAdmission.FirewallEventIds)) return null;
@@ -63,7 +70,8 @@ internal static partial class WorkstationAppControlService
         var now = AgentControlJson.Now();
         string? blocker = agent["rights_probe"]?["windows_product_type"]?.ToString() != "WinNT" ? "unconfirmed"
             : !checkingIn && agent["rights_probe"]?[WorkstationAppControl.Capability]?.GetValue<bool>() != true ? "upgrade"
-            : outlook && agent["rights_probe"]?[WorkstationOutlookNtlm.Capability]?.GetValue<bool>() != true ? "upgrade"
+            : log == WorkstationOutlookNtlm.Key && agent["rights_probe"]?[WorkstationOutlookNtlm.Capability]?.GetValue<bool>() != true ? "upgrade"
+            : log == WorkstationSmbClient.Key && agent["rights_probe"]?[WorkstationSmbClient.Capability]?.GetValue<bool>() != true ? "upgrade"
             : controls["state"]?.ToString() != "active" ? "paused"
             : agent["applied_policy_revision"]?.GetValue<long>() != revision || agent["applied_collection_state"]?.ToString() != "active" ? "pending"
             : !DateTimeOffset.TryParse(agent["last_seen"]?.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var seen)
@@ -113,7 +121,7 @@ internal static partial class WorkstationAppControlService
 
         var id = AgentControlJson.Id(body.GetProperty("agent_id"));
         var agent = await LoadAsync(db, tx, id, apply, ct);
-        var target = await ResolveAsync(db, tx, agent, ct, outlook: name == WorkstationOutlookNtlm.Key);
+        var target = await ResolveAsync(db, tx, agent, ct, log: name);
         var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
         if (target is null || !WorkstationDefenderControl.CanRead(access, principal, target.Scope, log.Channel))
         {
@@ -124,11 +132,15 @@ internal static partial class WorkstationAppControlService
         var state = await CurrentAsync(db, tx, target, name, ct);
         var observed = state.Observation;
         var supported = observed?["supported"]?.AsArray().Select(item => item!.GetValue<int>()).ToArray() ?? [];
+        bool smb = name == WorkstationSmbClient.Key;
+        int? version = null;
         bool allowed = WorkstationAppControl.Allowed(target.Profile, log);
+        bool confirmed = !smb || WorkstationSmbClient.Version(observed?["event_version"], out version)
+            && version.HasValue && supported.SequenceEqual(log.Ids);
         string? owner = observed?["owner"]?.ToString(), management = observed?["management"]?.ToString();
         bool canProbe = target.Blocker is null && !state.Subscribed && (!state.Pending || !state.Bound);
-        bool canSubscribe = canProbe && allowed && supported.Length > 0 && observed?["status"]?.ToString() == "available";
-        bool canEnable = canProbe && allowed && supported.Length > 0 && observed?["status"]?.ToString() == "disabled"
+        bool canSubscribe = canProbe && allowed && confirmed && supported.Length > 0 && observed?["status"]?.ToString() == "available";
+        bool canEnable = canProbe && allowed && confirmed && supported.Length > 0 && observed?["status"]?.ToString() == "disabled"
             && owner == "ok" && state.Lease is null && management is "none" or "restored";
         bool canRestore = canProbe && state.Lease is not null && owner == "ok" && management == "applied"
             && observed?["enabled"]?.GetValue<bool>() == true
@@ -161,13 +173,15 @@ internal static partial class WorkstationAppControlService
         bool subscribed = action == "subscribe";
         string? command = action is "probe" or "enable" or "restore" ? action : null;
         Guid? lease = action == "enable" ? Guid.NewGuid() : state.Lease;
-        await using var write = new NpgsqlCommand("""
+        // Older schemas have no version column. A version is pinned only for explicitly approved SMB reads and writes.
+        await using var write = new NpgsqlCommand($"""
             insert into public.sli_workstation_app_control604 as s
-               (agent_id,log_key,binding_sha256,generation,subscribed,command,lease,event_ids,changed_at)
-            values (@id,@log,@binding,@generation+1,@subscribed,@command,@lease,@ids,clock_timestamp())
+               (agent_id,log_key,binding_sha256,generation,subscribed,command,lease,event_ids,changed_at{(smb ? ",smb_version" : "")})
+            values (@id,@log,@binding,@generation+1,@subscribed,@command,@lease,@ids,clock_timestamp(){(smb ? ",@version" : "")})
             on conflict(agent_id,log_key) do update set binding_sha256=excluded.binding_sha256,
                 generation=excluded.generation,subscribed=excluded.subscribed,command=excluded.command,
                 lease=excluded.lease,event_ids=excluded.event_ids,changed_at=excluded.changed_at,
+                {(smb ? "smb_version=excluded.smb_version," : "")}
                 received_at=null,offered=null,observation=null where s.generation=@generation
             """, db, tx);
         write.Parameters.AddWithValue("id", id);
@@ -178,6 +192,8 @@ internal static partial class WorkstationAppControlService
         write.Parameters.AddWithValue("command", NpgsqlDbType.Text, (object?)command ?? DBNull.Value);
         write.Parameters.AddWithValue("lease", NpgsqlDbType.Uuid, (object?)lease ?? DBNull.Value);
         int[] ids = action is "subscribe" or "enable" ? supported : [];
+        if (smb) write.Parameters.AddWithValue("version", NpgsqlDbType.Integer,
+            ids.Length == 1 && version.HasValue ? version.Value : DBNull.Value);
         write.Parameters.AddWithValue("ids", ids);
         if (await write.ExecuteNonQueryAsync(ct) != 1) throw Conflict();
         await audit.AppendAsync(db, tx, "policy_update", actor, id.ToString("D"),
