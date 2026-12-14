@@ -372,6 +372,29 @@ public sealed class SemanticProductionTests
         Assert.Equal(vector.Text("expected_state"), state);
         Assert.True(JsonNode.DeepEquals(vector["expected"], signals), signals.ToJsonString());
     }
+    [Fact]
+    public void Failed_service_ticket_request_raises_account_watch_signal()
+    {
+        var source = JsonNode.Parse((string)NormalizationVectors().Single(v => (int)v[0] == 4769)[1])!["source"]!.AsObject();
+        source["keywords"] = "Audit Failure";
+        source["event_data_json"]!["Status"] = "0x7";
+        var ticket = SemanticNormalization.Normalize(source);
+        Assert.Equal("failure", ticket.Facts.Text("result"));
+
+        var vector = JsonNode.Parse((string)DetectionVectors().Single(v => (bool)v[1] && (string)v[0] == "exact")[2])!;
+        var row = vector["row"]!;
+        row["event_id"] = 4769;
+        row["event_item"]!["event_id"] = 4769;
+        row["event_item"]!["event_data"] = source["event_data_json"]!.DeepClone();
+        row["semantic_type"] = ticket.Type;
+        row["roles_json"] = ticket.Roles.DeepClone();
+        row["quality_json"] = ticket.Quality.DeepClone();
+        var definition = SemanticProduction.Definition("qw.account-watch", vector["scope"]!.AsObject());
+        var (signals, state) = SemanticProduction.EvaluateAccount(definition, row, SigmaProjection.At(vector, "now"), true);
+        Assert.Equal("observed", state);
+        Assert.Equal("qw.account-watch", Assert.Single(signals)!.Text("rule_id"));
+    }
+
     public static IEnumerable<object[]> NormalizationVectors()
     {
         using var stream = typeof(SemanticProductionTests).Assembly.GetManifestResourceStream("Sli.Server.Tests.Semantic.normalization-reference.json")!;

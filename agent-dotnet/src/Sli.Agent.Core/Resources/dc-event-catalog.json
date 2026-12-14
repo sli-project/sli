@@ -247,11 +247,6 @@
   },
   {
    "channel": "Security",
-   "event_id": 4773,
-   "provider": "microsoft-windows-security-auditing"
-  },
-  {
-   "channel": "Security",
    "event_id": 4776,
    "provider": "microsoft-windows-security-auditing"
   },
