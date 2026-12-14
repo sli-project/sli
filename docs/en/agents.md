@@ -108,6 +108,60 @@ prevents the agent from disabling a log. Older MSI packages cannot confirm
 restoration. Active subscriptions and unresolved changes block rollback of
 schema 604.
 
+## Outgoing NTLM and Outlook processes
+
+With schema 605, open **Agents → [workstation] → Windows audit policy →
+Outgoing NTLM · Outlook processes**. Use Windows 11 version 24H2 or later,
+a compatible MSI and a current workstation assignment. Use an owner session
+or an administrator session with management permission, access to the
+workstation and log, and technical and security field access. Restrictions
+on logons, processes or process paths and explicit denials of either ID can
+prevent subscription. Snapshot consent is separate from the event journal
+allowlist, which remains unchanged.
+
+1. Confirm **Check log**. The agent checks the
+   `Microsoft-Windows-NTLM/Operational` log, the `Microsoft-Windows-NTLM`
+   provider manifest and **NTLM Enhanced Logging**. Both client templates
+   must be version 0 with a single string field named `ProcessName`. Check
+   Windows updates and try again if the templates are unavailable.
+2. If policy disables logging, ask its owner to review **System → NTLM**
+   in the computer administrative templates. Enabled and Not Configured
+   allow logging. For unknown policy, verify agent read access and the
+   DWORD type of `LogEnhancedAuditEvents` in the
+   [Microsoft policy reference, row 3031](https://www.microsoft.com/en-us/download/details.aspx?id=108429).
+   SLI leaves audit policies and NTLM restrictions unchanged.
+3. For a disabled log, separately confirm **Enable Windows log**. This
+   affects the entire channel and may increase disk usage. The agent
+   requires LocalSystem and verified local control before making a change.
+   Consult the policy owner if Group Policy controls the channel or the
+   owner is unknown. After acknowledgement, confirm **Subscribe to events**.
+
+[Microsoft documents](https://support.microsoft.com/en-us/servicing/os/windows/2025/07/overview-of-ntlm-auditing-enhancements-in-windows-11-version-24h2-and-windows-server-2025)
+4020 as an outgoing authentication attempt. Event 4021 also carries a
+security downgrade warning. Neither proves success, a leak or NTLMv1 use.
+The card distinguishes a [default application path](https://support.microsoft.com/en-us/office/lifecycle/command-line-switches-for-microsoft-office-products)
+from an exact filename match for `outlook.exe` or `olk.exe`. A process name
+[without an extension](https://support.microsoft.com/en-gb/servicing/os/windows/docs/2026/11/kb5135557-ntlm-signing-security-improvements)
+is shown separately for exact matches of `outlook` or `olk`. The event
+cannot authenticate the application. Nonstandard paths and attempts made
+by other processes may be missed.
+
+The agent checks up to 512 recent client events since subscription over
+at most 24 hours. The sample contains up to 64 matches with only time,
+event ID, record number and match type. Accounts, addresses, paths and
+event text stay on the workstation. Each sample replaces the previous one,
+at most once every five minutes. Empty or partial samples cannot rule out
+other attempts. Samples stay on the agent card, separate from the event
+journal and Sigma.
+
+Before replacing the MSI, disabling the module or rolling back the server,
+confirm **Stop subscription** to clear the sample. If SLI enabled the log,
+check it again and separately confirm **Restore original state**. Wait for
+acknowledgement. Older MSIs stop collection and cannot restore the log.
+Restoration requires a compatible agent with the original local change
+record. Active subscriptions or unresolved changes prevent schema 605
+rollback. Roll back 605 before 604.
+
 ## Generate a command from Debian
 
 On the server, `sudo sli-agent-command` uses the saved address. The example

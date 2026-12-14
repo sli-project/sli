@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Agent.Tests.Support;
+using Sli.Agent.Windows;
 using Xunit;
 
 namespace Sli.Agent.Tests;
@@ -23,6 +24,7 @@ public sealed class WorkstationAppControlTests : IDisposable
         public bool FailWrite;
         public bool Denied;
         public string Owner = "ok";
+        public bool? EnhancedLogging = true;
         public int[]? Supported;
         public int Reads, Checks, Writes;
         public IEnumerable<WorkstationAppControl.Entry> Entries = [];
@@ -30,7 +32,7 @@ public sealed class WorkstationAppControlTests : IDisposable
         {
             Checks++;
             if (Denied) throw new UnauthorizedAccessException();
-            return new(Enabled, Owner, Supported ?? log.Ids);
+            return new(Enabled, Owner, Supported ?? log.Ids, EnhancedLogging);
         }
         public void Change(WorkstationAppControl.Log log, bool expected, bool enabled)
         {
@@ -69,6 +71,118 @@ public sealed class WorkstationAppControlTests : IDisposable
         Assert.True(key.VerifyData(CanonicalJson.ToBytes(report), Convert.FromBase64String(packet["signature"]!.ToString()),
             HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
         return report["observation"]!.AsObject();
+    }
+
+    private static readonly int Outlook = Array.FindIndex(WorkstationAppControl.Logs, log => log.Key == WorkstationOutlookNtlm.Key);
+
+    [Fact]
+    public void Only_a_missing_policy_uses_the_enabled_default()
+    {
+        Assert.True(NtlmLoggingPolicy.Interpret(2, 0, 0));
+        Assert.True(NtlmLoggingPolicy.Interpret(0, 4, 1));
+        Assert.False(NtlmLoggingPolicy.Interpret(0, 4, 0));
+        Assert.Null(NtlmLoggingPolicy.Interpret(5, 4, 0));
+        Assert.Null(NtlmLoggingPolicy.Interpret(0, 4, 2));
+        Assert.Null(NtlmLoggingPolicy.Interpret(0, 1, 1));
+        Assert.Null(NtlmLoggingPolicy.Interpret(1630, 4, 1));
+    }
+
+    [Theory]
+    [InlineData("OUTLOOK.EXE", "classic_name")]
+    [InlineData("oLk.Exe", "new_name")]
+    [InlineData("OUTLOOK", "outlook_stem")]
+    [InlineData("olk", "olk_stem")]
+    [InlineData("olk-server", "other")]
+    [InlineData(@"C:\Program Files (x86)\Microsoft Office\root\Office16\OUTLOOK.EXE", "classic_path")]
+    [InlineData(@"\Device\HarddiskVolume2\Program Files\Microsoft Office\root\Office16\outlook.exe", "classic_path")]
+    [InlineData(@"D:\Program Files\WindowsApps\Microsoft.OutlookForWindows_1.2.3.4_x64__8wekyb3d8bbwe\olk.exe", "new_path")]
+    [InlineData("not-outlook.exe", "other")]
+    [InlineData("outlook.exe.bak", "other")]
+    [InlineData(@"C:\Temp\outlook.exe", null)]
+    [InlineData(@"\\host.invalid\Program Files\Microsoft Office\root\Office16\outlook.exe", null)]
+    [InlineData(@"C:\Program Files\WindowsApps\Microsoft.OutlookForWindows_fake_x64__8wekyb3d8bbwe\olk.exe", null)]
+    [InlineData("OUTLOOK.EXE /profile sample", "other")]
+    [InlineData(null, null)]
+    public void Ntlm_requires_exact_process_evidence_and_a_known_client_template(string? process, string? expected)
+    {
+        Assert.Equal(expected, WorkstationOutlookNtlm.Match(4020, 0, 4, process));
+        Assert.Equal(expected, WorkstationOutlookNtlm.Match(4021, 0, 3, process));
+        Assert.Null(WorkstationOutlookNtlm.Match(4022, 0, 4, process));
+        Assert.Null(WorkstationOutlookNtlm.Match(4021, 1, 3, process));
+        Assert.Null(WorkstationOutlookNtlm.Match(4021, 0, 4, process));
+    }
+
+    [Fact]
+    public void Ntlm_manifest_requires_one_named_string_data_field()
+    {
+        const string field = "<data name='ProcessName' inType='win:UnicodeString'/>";
+        const string start = "<template xmlns='http://schemas.microsoft.com/win/2004/08/events'>";
+        Assert.True(WorkstationOutlookNtlm.HasProcessField(start + field + "</template>"));
+        foreach (var malformed in new[] { "", "<", start+field+field+"</template>", start+"<data name='ProcessPID'/></template>",
+            start+"<data name='ProcessName' inType='win:UInt32'/></template>", start+"<struct>"+field+"</struct></template>" })
+            Assert.False(WorkstationOutlookNtlm.HasProcessField(malformed));
+    }
+
+    [Fact]
+    public void Ntlm_keeps_only_named_matches_for_the_right_channel_and_never_exports_private_fields()
+    {
+        var log = WorkstationAppControl.Logs[Outlook];
+        var one = new WorkstationAppControl.Entry(log.Channel, log.Provider, 4020, 1, Now, Guid.NewGuid(), "classic_path");
+        journal.Entries = [one, one with { Record = 2, Id = 4021, ProcessMatch = "new_name" },
+            one with { Record = 3, Id = 4022 }, one with { Record = 4, Provider = "foreign" },
+            one with { Record = 5, ProcessMatch = "other" }, one with { Record = 6, ProcessMatch = null },
+            one with { Record = 7, ProcessMatch = "private-marker" }, one with { Record = 8, Channel = "Security" }];
+        var result = Observe(Request("read", Outlook))!;
+        Assert.Equal("partial", result["status"]!.ToString());
+        Assert.Equal(new[] { "classic_path", "new_name" }, result["events"]!.AsArray().Select(e => e!["process_match"]!.ToString()));
+        Assert.DoesNotContain("private-marker", result.ToJsonString());
+        Assert.DoesNotContain("activity", result.ToJsonString());
+        journal.Entries = [one with { ProcessMatch = "other" }];
+        Assert.Equal("read", Observe(Request("read", Outlook))!["status"]!.ToString());
+        journal.Entries = Enumerable.Repeat(one with { ProcessMatch = "other" }, WorkstationOutlookNtlm.ScanLimit + 1)
+            .Select((entry, i) => entry with { Record = i + 1 });
+        Assert.Equal("partial", Observe(Request("read", Outlook))!["status"]!.ToString());
+        Assert.Equal(0, journal.Writes);
+    }
+
+    [Theory]
+    [InlineData(false, "policy_disabled")]
+    [InlineData(null, "policy_unknown")]
+    public void Ntlm_policy_and_manifest_are_separate_from_channel_enablement(bool? policy, string status)
+    {
+        journal.EnhancedLogging = policy;
+        Assert.Equal(status, Observe(Request("read", Outlook))!["status"]!.ToString());
+        journal.Enabled = false;
+        Assert.Equal(status, Observe(Request("enable", Outlook))!["status"]!.ToString());
+        journal.EnhancedLogging = true;
+        journal.Supported = [4020];
+        Assert.Equal("unsupported", Observe(Request("enable", Outlook))!["status"]!.ToString());
+        journal.Supported = null;
+        journal.Owner = "managed_by_gpo";
+        Assert.Equal("disabled", Observe(Request("enable", Outlook))!["status"]!.ToString());
+        Assert.Equal(0, journal.Reads + journal.Writes);
+        journal.Owner = "ok";
+        Assert.Equal("applied", Observe(Request("enable", Outlook))!["management"]!.ToString());
+        journal.EnhancedLogging = policy;
+        Assert.Equal("restored", Observe(Request("restore", Outlook))!["management"]!.ToString());
+        Assert.False(journal.Enabled);
+        Assert.Equal(2, journal.Writes);
+    }
+
+    [Fact]
+    public void Ntlm_profile_exclusions_block_subscription_read_and_enable()
+    {
+        foreach (var config in new[] { """{"families":{"logons":false}}""", """{"families":{"processes":false}}""",
+            """{"deny_event_ids":[4021]}""", """{"family_filters":{"logons":{"allow_event_ids":[4624]}}}""",
+            """{"deny_process_paths":["*"]}""", """{"family_filters":{"processes":{"allow_process_paths":["*"]}}}""" })
+            foreach (string command in new[] { "read", "enable" })
+                Assert.Null(Observe(Request(command, Outlook), JsonNode.Parse(config)!.AsObject()));
+        var subset = Request("read", Outlook);
+        subset["event_ids"] = new JsonArray(4020);
+        Assert.Null(Observe(subset));
+        Assert.Equal(0, journal.Checks);
+        var normalized = JsonNode.Parse("""{"allow_event_ids":[4624],"allow_process_paths":[],"deny_process_paths":[]}""")!;
+        Assert.Equal("read", Observe(Request("read", Outlook), normalized.AsObject())!["status"]!.ToString());
     }
 
     [Theory]

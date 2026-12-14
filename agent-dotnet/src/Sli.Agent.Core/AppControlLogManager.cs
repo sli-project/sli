@@ -40,7 +40,8 @@ internal sealed class AppControlLogManager(string directory, IDurableFiles files
         if (enable ? phase != "none" || check.Enabled : phase != "applied" || !check.Enabled) return phase;
 
         var fresh = journal.Inspect(log);
-        if (fresh.Owner != "ok" || check.Enabled != fresh.Enabled || enable && !fresh.Supported.SequenceEqual(check.Supported))
+        if (fresh.Owner != "ok" || check.Enabled != fresh.Enabled
+            || enable && (!fresh.Supported.SequenceEqual(check.Supported) || fresh.EnhancedLogging != check.EnhancedLogging))
             return "conflict";
         Store(enable ? "enabling" : "restoring");
         journal.Change(log, check.Enabled, enable);

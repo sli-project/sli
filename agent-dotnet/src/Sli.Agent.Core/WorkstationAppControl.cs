@@ -13,8 +13,9 @@ public static class WorkstationAppControl
     public const string Report = "app_control_report";
     public const int Limit = 64;
     public sealed record Log(string Key, string Channel, string Provider, int[] Ids);
-    public sealed record Entry(string? Channel, string? Provider, int Id, long? Record, DateTimeOffset? Time, Guid? Activity);
-    public sealed record Check(bool Enabled, string Owner, int[] Supported);
+    public sealed record Entry(string? Channel, string? Provider, int Id, long? Record, DateTimeOffset? Time, Guid? Activity,
+        string? ProcessMatch = null);
+    public sealed record Check(bool Enabled, string Owner, int[] Supported, bool? EnhancedLogging = null);
 
     // 8039/8040 are Config CI decisions. Only use an ID on the channel linked by the local provider manifest.
     private const string AppLocker = "Microsoft-Windows-AppLocker";
@@ -23,6 +24,7 @@ public static class WorkstationAppControl
         new("deployment", AppLocker + "/Packaged app-Deployment", AppLocker, [8023, 8039, 8040]),
         new("script", AppLocker + "/MSI and Script", AppLocker, [8029, 8039, 8040]),
         new("integrity", CodeIntegrity + "/Operational", CodeIntegrity, [3076, 3077, 3089]),
+        new(WorkstationOutlookNtlm.Key, DcCursor.Ntlm, WorkstationOutlookNtlm.Provider, [4020, 4021]),
     ];
 
     public interface IJournal
@@ -35,11 +37,25 @@ public static class WorkstationAppControl
     // The summary has separate consent from the full XML stream. Preserve exclusions on both sides.
     public static bool Allowed(WorkstationPolicy policy, Log log)
     {
-        var family = policy.Value["family_filters"]?["protection"];
+        bool ntlm = log.Key == WorkstationOutlookNtlm.Key;
+        if (ntlm && !WorkstationOutlookNtlm.ProcessAllowed(policy)) return false;
+        string familyKey = ntlm ? "logons" : "protection";
+        var family = policy.Value["family_filters"]?[familyKey];
         static bool Contains(JsonNode? node, int id) => node is JsonArray ids && ids.Any(item => JsonRead.TryInteger(item, out var number) && number == id);
-        return policy.FamilyEnabled("protection") && log.Ids.All(id => !Contains(policy.Value["deny_event_ids"], id)
+        return policy.FamilyEnabled(familyKey) && log.Ids.All(id => !Contains(policy.Value["deny_event_ids"], id)
             && !Contains(family?["deny_event_ids"], id)
             && (family?["allow_event_ids"] is null || Contains(family["allow_event_ids"], id)));
+    }
+
+    public static string Status(Log log, bool enabled, bool? enhanced, int[] supported, string command, bool matches)
+    {
+        if (log.Key == WorkstationOutlookNtlm.Key)
+        {
+            if (!supported.SequenceEqual(log.Ids)) return "unsupported";
+            if (enhanced != true) return enhanced is null ? "policy_unknown" : "policy_disabled";
+        }
+        return !enabled ? "disabled" : supported.Length == 0 ? "unsupported"
+            : command != "read" ? "available" : !matches ? "changed" : "read";
     }
 
     public static bool Uuid(JsonNode? node, out Guid id)
@@ -68,10 +84,12 @@ public static class WorkstationAppControl
             || command is "enable" or "restore" && request["lease"] is null
             || command is "read" or "enable" && !Allowed(policy, log)
             || request["event_ids"] is not JsonArray ids || !ValidateIds(log, ids, out var selected)
+            || log.Key == WorkstationOutlookNtlm.Key && selected.Length == 1
             || (command is "read" or "enable") != (selected.Length > 0)) return null;
 
         if (from < now.AddHours(-24)) from = now.AddHours(-24);
         var events = new JsonArray();
+        bool ntlm = log.Key == WorkstationOutlookNtlm.Key;
         var result = new JsonObject
         {
             ["observed_at"] = Iso8601.Format(now), ["from_utc"] = Iso8601.Format(from),
@@ -79,43 +97,47 @@ public static class WorkstationAppControl
             ["enabled"] = null, ["owner"] = "unknown", ["management"] = "unknown",
             ["supported"] = new JsonArray(), ["status"] = "unavailable", ["events"] = events,
         };
+        if (ntlm) result["enhanced_logging"] = null;
         try
         {
             var check = journal.Inspect(log);
+            bool matches = selected.SequenceEqual(log.Ids.Intersect(check.Supported));
+            var manager = new AppControlLogManager(directory, files, journal);
+            string management = manager.Reconcile(log, check, agent, source, request["lease"]?.ToString(),
+                command == "enable" && (!matches || ntlm && check.EnhancedLogging != true) ? "probe" : command);
+            result["management"] = management;
+            if (command is "enable" or "restore") check = journal.Inspect(log);
             var supported = log.Ids.Intersect(check.Supported).ToArray();
             result["supported"] = new JsonArray(supported.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray());
             result["enabled"] = check.Enabled;
             result["owner"] = check.Owner;
-            bool matches = selected.SequenceEqual(supported);
-            var manager = new AppControlLogManager(directory, files, journal);
-            string management = manager.Reconcile(log, check, agent, source, request["lease"]?.ToString(),
-                command == "enable" && !matches ? "probe" : command);
-            result["management"] = management;
-            if (command is "enable" or "restore")
-            {
-                check = journal.Inspect(log);
-                result["enabled"] = check.Enabled;
-                result["owner"] = check.Owner;
-            }
-            result["status"] = !check.Enabled ? "disabled" : supported.Length == 0 ? "unsupported"
-                : command != "read" ? "available" : !matches ? "changed" : "read";
+            if (ntlm) result["enhanced_logging"] = check.EnhancedLogging;
+            result["status"] = Status(log, check.Enabled, check.EnhancedLogging, supported, command, matches);
             if (result["status"]!.ToString() == "read")
             {
                 int inspected = 0;
                 var seen = new HashSet<long>();
                 foreach (var row in journal.Read(log, selected, from, now))
                 {
-                    if (++inspected > Limit) { result["status"] = "partial"; break; }
+                    if (++inspected > (ntlm ? WorkstationOutlookNtlm.ScanLimit : Limit) || events.Count == Limit)
+                    { result["status"] = "partial"; break; }
                     if (row.Provider != log.Provider || row.Channel != log.Channel || !selected.Contains(row.Id)
                         || row.Record is not { } record || record <= 0 || !seen.Add(record)
                         || row.Time is not { } time || time < from || time > now)
                     { result["status"] = "partial"; continue; }
-                    events.Add(new JsonObject
+                    var item = new JsonObject
                     {
                         ["id"] = row.Id, ["at"] = Iso8601.Format(time), ["record"] = record.ToString(CultureInfo.InvariantCulture),
-                        ["activity"] = name == "integrity" && row.Activity is { } activity && activity != Guid.Empty
-                            ? activity.ToString("D") : null,
-                    });
+                    };
+                    if (ntlm)
+                    {
+                        if (row.ProcessMatch == "other") continue;
+                        if (!WorkstationOutlookNtlm.IsMatch(row.ProcessMatch)) { result["status"] = "partial"; continue; }
+                        item["process_match"] = row.ProcessMatch;
+                    }
+                    else item["activity"] = name == "integrity" && row.Activity is { } activity && activity != Guid.Empty
+                        ? activity.ToString("D") : null;
+                    events.Add(item);
                 }
             }
         }

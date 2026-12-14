@@ -30,19 +30,24 @@ internal static partial class WorkstationAppControlService
         return await select.ExecuteScalarAsync(ct) is string json ? JsonNode.Parse(json)!.AsObject() : throw Conflict();
     }
 
-    private static async Task<bool> AvailableAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct)
+    private static async Task<bool> AvailableAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct,
+        bool outlook = false)
     {
-        await using var check = new NpgsqlCommand("select to_regclass('public.sli_workstation_app_control604') is not null", db, tx);
+        await using var check = new NpgsqlCommand(outlook ? """
+            select exists(select 1 from pg_catalog.pg_constraint
+                where conrelid=to_regclass('public.sli_workstation_app_control604')
+                  and conname='sli_workstation_app_control605_log_key_check')
+            """ : "select to_regclass('public.sli_workstation_app_control604') is not null", db, tx);
         return await check.ExecuteScalarAsync(ct) is true;
     }
 
     private static async Task<Target?> ResolveAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonObject agent,
-        CancellationToken ct, bool checkingIn = false)
+        CancellationToken ct, bool checkingIn = false, bool outlook = false)
     {
         if (agent["machine_role"]?.ToString() != "workstation" || agent["status"]?.ToString() != "active"
             || !WorkstationAppControl.Uuid(agent["id"], out var id)
             || !WorkstationAppControl.Uuid(agent["source_host_id"] ?? agent["host_id"], out var host)
-            || !checkingIn && !await AvailableAsync(db, tx, ct)) return null;
+            || !checkingIn && !await AvailableAsync(db, tx, ct, outlook)) return null;
         var source = host.ToString("D");
         var scope = await WorkstationJournalAdmission.ReadAsync(db, tx, id, source, null, ct);
         if (scope is null || !WorkstationJournalAdmission.SupportsConfig(scope.Config, WorkstationJournalAdmission.FirewallEventIds)) return null;
@@ -58,6 +63,7 @@ internal static partial class WorkstationAppControlService
         var now = AgentControlJson.Now();
         string? blocker = agent["rights_probe"]?["windows_product_type"]?.ToString() != "WinNT" ? "unconfirmed"
             : !checkingIn && agent["rights_probe"]?[WorkstationAppControl.Capability]?.GetValue<bool>() != true ? "upgrade"
+            : outlook && agent["rights_probe"]?[WorkstationOutlookNtlm.Capability]?.GetValue<bool>() != true ? "upgrade"
             : controls["state"]?.ToString() != "active" ? "paused"
             : agent["applied_policy_revision"]?.GetValue<long>() != revision || agent["applied_collection_state"]?.ToString() != "active" ? "pending"
             : !DateTimeOffset.TryParse(agent["last_seen"]?.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var seen)
@@ -107,7 +113,7 @@ internal static partial class WorkstationAppControlService
 
         var id = AgentControlJson.Id(body.GetProperty("agent_id"));
         var agent = await LoadAsync(db, tx, id, apply, ct);
-        var target = await ResolveAsync(db, tx, agent, ct);
+        var target = await ResolveAsync(db, tx, agent, ct, outlook: name == WorkstationOutlookNtlm.Key);
         var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
         if (target is null || !WorkstationDefenderControl.CanRead(access, principal, target.Scope, log.Channel))
         {
@@ -125,7 +131,8 @@ internal static partial class WorkstationAppControlService
         bool canEnable = canProbe && allowed && supported.Length > 0 && observed?["status"]?.ToString() == "disabled"
             && owner == "ok" && state.Lease is null && management is "none" or "restored";
         bool canRestore = canProbe && state.Lease is not null && owner == "ok" && management == "applied"
-            && observed?["enabled"]?.GetValue<bool>() == true && observed["status"]?.ToString() is "available" or "unsupported";
+            && observed?["enabled"]?.GetValue<bool>() == true
+            && observed["status"]?.ToString() is "available" or "unsupported" or "policy_disabled" or "policy_unknown";
         bool permitted = action switch
         {
             "probe" => canProbe, "subscribe" => canSubscribe, "stop" => state.Subscribed,

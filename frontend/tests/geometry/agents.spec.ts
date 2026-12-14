@@ -62,6 +62,20 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     else if (path === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     else if (path === '/api/v1/overview') body = {};
     else if (path === '/api/v1/admin/agents/workstation-audit-plan' && route.request().method() === 'POST'
+      && route.request().postDataJSON().app_control === 'outlook_ntlm') {
+      expect(route.request().postDataJSON()).toEqual({
+        agent_id: items[3].id, expected_revision: 2, app_control: 'outlook_ntlm', action: 'inspect',
+      });
+      const provider = 'Microsoft-Windows-NTLM', channel = provider + '/Operational';
+      body = { state: 'observed', revision: 2, channel, provider, subscribed: true, fresh_seconds: 900, observation: {
+        channel, provider, enabled: true, enhanced_logging: true, owner: 'managed_by_gpo', management: 'none', status: 'partial',
+        supported: [4020, 4021], observed_at: observed, from_utc: observed, events: [
+          { id: 4020, record: '81', at: observed, process_match: 'classic_path' },
+          { id: 4021, record: '82', at: observed, process_match: 'new_name' },
+        ],
+      } };
+    }
+    else if (path === '/api/v1/admin/agents/workstation-audit-plan' && route.request().method() === 'POST'
       && route.request().postDataJSON().app_control === 'integrity') {
       const command = route.request().postDataJSON();
       expect(command.agent_id).toBe(items[3].id);
@@ -224,6 +238,18 @@ test('agents list, computer card and registration panel', async ({ page }, testI
         await page.screenshot({ path: testInfo.outputPath('app-control-' + width + '.png') });
       }
       await section.getByRole('button', { name: 'Отменить' }).click();
+        await card.getByText('AppLocker и App Control', { exact: true }).click();
+        await card.getByText('Исходящий NTLM · процессы Outlook', { exact: true }).click();
+        const ntlm = card.locator('.sli-outlook-ntlm');
+        await expect(ntlm.getByText('Совпало только имя olk.exe', { exact: true })).toBeVisible();
+        await expect(ntlm).toContainText('4021');
+        await expect(ntlm.getByRole('button', { name: 'Включить журнал Windows' })).toHaveCount(0);
+        for (const width of [1440, 1024]) {
+          await page.setViewportSize({ width, height: 900 });
+          await ntlm.scrollIntoViewIfNeeded();
+          expect(await ntlm.evaluate(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth)).toBe(true);
+          await page.screenshot({ path: testInfo.outputPath('outlook-ntlm-' + width + '.png') });
+        }
       await page.setViewportSize({ width: 1920, height: 1080 });
     }
     await card.getByRole('tab', { name: 'История' }).click();
