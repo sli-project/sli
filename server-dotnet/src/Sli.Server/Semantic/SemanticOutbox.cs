@@ -297,12 +297,20 @@ internal sealed partial class SemanticProduction
         while (root is not null && !Directory.Exists(Path.Combine(root.FullName, "config", "plugin_packages", "v3"))) root = root.Parent;
         return root?.FullName ?? throw new InvalidOperationException("source_normalizer_bundle_unsupported");
     }
-    internal static async Task<ArchiveAdmission> AuthorizedArchive(ISemanticSession session, DateTime now, CancellationToken ct)
+    internal static async Task<ArchiveAdmission> AuthorizedArchive(ISemanticSession session, DateTime now, CancellationToken ct) =>
+        await ReadArchiveAdmission(session, now, startup: false, ct) ?? throw new InvalidOperationException("storage_v2_admission_required");
+
+    internal static async Task<ArchiveAdmission?> ReadArchiveAdmission(ISemanticSession session, DateTime now, bool startup, CancellationToken ct)
     {
-        var readiness = await session.QueryAsync("select case when to_regclass('public.storage_v2_runtime_authorizations') is null then false else has_table_privilege(current_user,'public.storage_v2_runtime_authorizations','SELECT') end as available", ct);
+        // Missing table returns NULL. A denied SELECT is still a diagnostic failure.
+        var readiness = await session.QueryAsync("select has_table_privilege(current_user,to_regclass('public.storage_v2_runtime_authorizations'),'SELECT') as available", ct);
+        if (startup && readiness.Count == 1 && readiness[0]?["available"] is null) return null;
         if (readiness.Count != 1 || !readiness[0].Flag("available")) throw new InvalidOperationException("semantic_archive_authorization_schema_not_ready");
         var row = (await session.QueryAsync("select route,authority,preflight_digest,archive_root,evidence,authorized_by,authorized_at,expires_at,revoked_at,authorization_digest from public.storage_v2_runtime_authorizations where singleton=true", ct)).SingleOrDefault();
-        if (row is null) throw new InvalidOperationException("storage_v2_admission_required");
+        if (row is null) return null;
+        // Only an explicit volume opts into the startup probe. A present but
+        // malformed binding (including JSON null) must still be authenticated.
+        if (startup && row["evidence"] is JsonObject evidence && !evidence.ContainsKey("archive_volume")) return null;
         return ArchiveAdmission.Validate(row, now);
     }
 
@@ -314,10 +322,10 @@ internal sealed partial class SemanticProduction
         {
             await using var session = await Transaction(db, ct);
             await session.QueryAsync("set local statement_timeout='2s'", ct);
-            var admission = await AuthorizedArchive(session, DateTime.UtcNow, ct);
+            var admission = await ReadArchiveAdmission(session, DateTime.UtcNow, startup: true, ct);
             await session.CommitAsync(ct);
-            if (admission.Volume is not null)
-                _ = new ArchiveObjectStore(admission.Root, initialize: false, binding: admission.Volume);
+            if (admission is { Volume: not null } bound)
+                _ = new ArchiveObjectStore(bound.Root, initialize: false, binding: bound.Volume);
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {

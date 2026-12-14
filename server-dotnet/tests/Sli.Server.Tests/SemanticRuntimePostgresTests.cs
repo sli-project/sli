@@ -815,6 +815,52 @@ public sealed class SemanticRuntimePostgresTests(ITestOutputHelper output)
         finally { if(!process.HasExited) { process.Kill(true);await process.WaitForExitAsync(CancellationToken.None); } }
     }
 
+    [Fact]
+    public async Task Archive_startup_only_reports_failures_of_explicit_volume_bindings()
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(120));
+        var ct = timeout.Token;
+        await using var fixture = new SqlPostgresFixture(); await fixture.StartAsync(ct);
+        await using var owner = new NpgsqlConnection(fixture.Pg.ConnectionString); await owner.OpenAsync(ct);
+
+        async Task<string> Start()
+        {
+            var info = NativeProcess(fixture, findings: false, bundle: true);
+            info.ArgumentList.Add("--once");
+            using var process = Process.Start(info)!;
+            var stdout = process.StandardOutput.ReadToEndAsync(ct);
+            var stderr = process.StandardError.ReadToEndAsync(ct);
+            try
+            {
+                await process.WaitForExitAsync(ct);
+                Assert.Equal(0, process.ExitCode);
+                Assert.Equal("ok", JsonNode.Parse((await stdout).Trim()).Text("status"));
+                return await stderr;
+            }
+            finally
+            {
+                if (!process.HasExited) { process.Kill(true); await process.WaitForExitAsync(CancellationToken.None); }
+            }
+        }
+
+        string absent = await Start();
+        string root = Path.Combine(fixture.Pg.Root, "legacy-archive");
+        await Semantic.SemanticArchiveFixture.Seed(owner, root, ct);
+        string legacy = await Start();
+        // A present but damaged binding must never be mistaken for a legacy admission.
+        await PostCollectionPostgres.Sql(owner, """
+            update public.storage_v2_runtime_authorizations
+            set evidence=evidence || '{"archive_volume":null}'::jsonb where singleton
+            """, ct);
+        string invalid = await Start();
+        await fixture.AssertNoSqlErrorsAsync(ct);
+        Assert.False(Directory.Exists(root));
+        Assert.Empty(legacy);
+        Assert.Equal("semantic_archive_unavailable", invalid.Trim());
+        Assert.Empty(absent);
+    }
+
     internal static ProcessStartInfo NativeProcess(SqlPostgresFixture fixture,bool findings,bool bundle)
     {
         var info = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet") {
