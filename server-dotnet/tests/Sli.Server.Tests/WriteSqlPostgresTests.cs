@@ -150,6 +150,8 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             }))
             .ConfigureServices(s => {
                 s.RemoveAll<INotificationSetupClient>(); s.AddSingleton<INotificationSetupClient, SetupTransport>(); s.RemoveAll<AgentIssuingCa>(); s.AddSingleton(certificates.Ca);
+                var weeklyProducer = s.Single(descriptor => descriptor.ImplementationType == typeof(WeeklyTelegramProducer));
+                s.Remove(weeklyProducer);
                 s.RemoveAll<BackupSettingsClient>();
                 s.AddSingleton(new BackupSettingsClient(_ => ValueTask.FromResult(backupSockets.Dequeue())));
                 s.AddSingleton(transportTrust);
@@ -574,6 +576,50 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         var schedule = await Check("/api/v1/notification-subscriptions/schedules", scheduleBody);
         scheduleBody["revision"] = 1;
         await Check("/api/v1/notification-subscriptions/schedules/" + (schedule?["item"]?["id"]?.ToString() ?? agent), scheduleBody);
+        {
+            const string weekly = "/api/v1/notification-subscriptions/weekly-telegram";
+            await PostCollectionPostgres.Sql(admin, """
+                update notification_channels set enabled=true,tls_mode='tls' where kind='telegram';
+                """, ct);
+            var weeklySubscription = await Check("/api/v1/notification-subscriptions",
+                new { recipient_user_id = 1, channel = "telegram", enabled = true });
+            var destination = weeklySubscription?["item"]?["id"]?.GetValue<string>();
+            Assert.True(Guid.TryParse(destination, out var subscriptionKey));
+            client.DefaultRequestHeaders.Add("Origin", "https://localhost");
+            await Check(weekly + "/begin", new { domain_id = 1 }, 403, error: "notifications_access_denied");
+            await Check("/api/v1/access/assignments", new
+            {
+                subject_type = "user", subject_id = 1, report_key = "home.weekly-review",
+                business_reason = "Synthetic weekly summary authorization", scope = new { kind = "domain", ids = new[] { 1 } },
+                field_categories = new[] { "security" }, allowed_actions = new[] { "view", "export" },
+            }, 201);
+            var begin = await Check(weekly + "/begin", new { domain_id = 1 });
+            Assert.Equal("challenge_sent", begin?["state"]?.GetValue<string>());
+            var enableBody = new
+            {
+                domain_id = 1, subscription_id = subscriptionKey, timezone = "UTC", local_time = "09:00",
+                weekday = 0, language = "en", enabled = true, revision = 0,
+            };
+            await Check(weekly + "/enable", enableBody, 503, error: "weekly_telegram_binding_unavailable");
+            var confirm = await Check(weekly + "/confirm", new { domain_id = 1, code = SetupTransport.WeeklyCode });
+            Assert.Equal("confirmed", confirm?["state"]?.GetValue<string>());
+            var enabled = await Check(weekly + "/enable", enableBody);
+            Assert.Equal("enabled", enabled?["state"]?.GetValue<string>());
+            var weeklyStatus = await Check(weekly, null, method: "GET");
+            Assert.True(weeklyStatus?["chat_confirmed"]?.GetValue<bool>());
+            Assert.True(weeklyStatus?["scheduled"]?.GetValue<bool>());
+            Assert.Equal(destination, weeklyStatus?["settings"]?["subscription_id"]?.GetValue<string>());
+            Assert.Equal(1, weeklyStatus?["revision"]?.GetValue<long>());
+            var disabled = await Check(weekly + "/disable", new { revision = 1 });
+            Assert.Equal("disabled", disabled?["state"]?.GetValue<string>());
+            var revoked = await Check(weekly + "/revoke", new { });
+            Assert.Equal("revoked", revoked?["state"]?.GetValue<string>());
+            weeklyStatus = await Check(weekly, null, method: "GET");
+            Assert.False(weeklyStatus?["chat_confirmed"]?.GetValue<bool>());
+            Assert.False(weeklyStatus?["scheduled"]?.GetValue<bool>());
+            Assert.Equal(2, weeklyStatus?["revision"]?.GetValue<long>());
+            client.DefaultRequestHeaders.Remove("Origin");
+        }
         Guid replacedId = Guid.Parse("00000000-0000-4000-8000-000000000091");
         Guid currentId = Guid.Parse("00000000-0000-4000-8000-000000000092");
         await using (var registrations = new NpgsqlCommand("""
@@ -785,6 +831,9 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
     private sealed class SetupTransport : INotificationSetupClient
     {
         private static readonly string TelegramGeneration = new('a', 64);
+        internal const string WeeklyCode = "001122334455";
+        private Guid? weeklyBinding;
+        private bool weeklyChallenge;
 
         public Task<JsonObject> RequestAsync(string action, long user, JsonObject values, CancellationToken ct) => Task.FromResult(action switch {
             "status" => new JsonObject { ["secret_set"] = true, ["chat_bound"] = true, ["chat_name"] = "Synthetic", ["proxy_url"] = "" },
@@ -795,8 +844,35 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             "chats" when values["generation"]?.GetValue<string>() == TelegramGeneration && values["observations"] is JsonArray
                 => new JsonObject { ["chats"] = new JsonArray(new JsonObject { ["choice"] = "synthetic", ["name"] = "Synthetic" }) },
             "chats" => throw new InvalidOperationException("Expected a generation and chat observations"),
+            "weekly_begin" when user == 1 && !weeklyChallenge => BeginWeekly(),
+            "weekly_confirm" when user == 1 && weeklyChallenge && values["code"]?.GetValue<string>() == WeeklyCode => ConfirmWeekly(),
+            "weekly_binding" when user == 1 && weeklyBinding is { } revision => new JsonObject { ["binding_revision"] = revision.ToString("D") },
+            "weekly_revoke" when user == 1 && weeklyBinding.HasValue => RevokeWeekly(),
+            _ when action.StartsWith("weekly_", StringComparison.Ordinal) => new JsonObject(),
             _ => new JsonObject { ["status"] = "ok" }
         });
+
+        public Task<WeeklyTelegramBindingLease?> HoldWeeklyAsync(long user, CancellationToken ct) =>
+            Task.FromResult(user == 1 && weeklyBinding is { } revision ? new WeeklyTelegramBindingLease(revision) : null);
+
+        private JsonObject BeginWeekly()
+        {
+            weeklyChallenge = true;
+            return new() { ["status"] = "challenge_sent" };
+        }
+
+        private JsonObject ConfirmWeekly()
+        {
+            weeklyChallenge = false;
+            weeklyBinding = Guid.NewGuid();
+            return new() { ["status"] = "confirmed" };
+        }
+
+        private JsonObject RevokeWeekly()
+        {
+            weeklyBinding = null;
+            return new() { ["status"] = "revoked" };
+        }
     }
 
     internal sealed class Certificates : IDisposable

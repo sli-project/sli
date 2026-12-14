@@ -49,7 +49,7 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
     private List<EventRow>? ReadRows(string channel, ChannelProgress progress, int limit, ref string stage, long? anchor)
     {
         var selector = workstation is not null ? EventQueries.BuildWorkstation(channel, progress, workstation)
-            : filterSecurity ? EventQueries.Build(channel, progress, catalog, firewallSecurity)
+            : filterSecurity ? EventQueries.BuildWindows(channel, progress, catalog, firewallSecurity)
             : progress.RecordId is { } id ? $"*[System[EventRecordID {(progress.Bookmark.Length > 0 ? ">=" : ">")} {id.ToString(System.Globalization.CultureInfo.InvariantCulture)}]]" : "*";
         var query = new EventLogQuery(channel, PathType.LogName, selector) { TolerateQueryErrors = false };
         using var reader = new EventLogReader(query) { BatchSize = Math.Clamp(limit, 1, 1024) };
