@@ -34,7 +34,7 @@ export function AgentHistory({ agent, timeZone }: { agent: AgentItem; timeZone: 
   const groups: Array<{ entry: AgentPolicyAuditEntry; details: string; count: number }> = [];
   for (const entry of entries) {
     const previous = groups.at(-1);
-    const details = JSON.stringify(entry.action === "policy_ack"
+    const details = JSON.stringify(entry.action === "policy_ack" && entry.details.kind !== "certificate_authority"
       ? entry.details.applied_collection_state : entry.details) ?? "";
     if (previous && previous.entry.action === entry.action && previous.entry.actor === entry.actor && previous.details === details) {
       previous.count++;
@@ -44,7 +44,10 @@ export function AgentHistory({ agent, timeZone }: { agent: AgentItem; timeZone: 
   }
   return <section>
       {groups.length ? <ul>{(showAll ? groups : groups.slice(0, 5)).map(({ entry, count }) => <li key={entry.id}>
-        {t(entry.details.kind === "windows_audit_plan" ? "agents.auditPlan.history"
+        {t(entry.details.kind === "certificate_authority"
+          ? entry.action === "policy_ack" ? "agents.ca.historyAck" : entry.details.action === "probe" ? "agents.ca.historyProbe"
+            : entry.details.action === "subscribe" ? "agents.ca.historyStart" : "agents.ca.historyStop"
+          : entry.details.kind === "windows_audit_plan" ? "agents.auditPlan.history"
           : entry.details.kind === "dc_role_confirmation" ? "agents.auditPlan.roleHistory" : actionNames[entry.action])} · {formatDateTime(entry.occurred_at, timeZone, { withYear: false })}
         {entry.action === "policy_ack" && entry.actor.startsWith("agent:") ? null : <> · {historyActor(entry.actor)}</>}
         {entry.details.kind === "windows_audit_plan" ? <> · <AuditPlanGroups value={entry.details.groups}/></> : null}

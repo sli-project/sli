@@ -270,6 +270,13 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         await Check("/api/v1/agent/renew", new { csr_pem = csr }, asClient: agentClient);
         var runtimePolicy = await Check("/api/v1/admin/agents/modules", new { agent_id = registered["agent_id"]!.ToString(), module_id = "sli.workstations", enabled = false, config = new { } });
         long agentRevision = runtimePolicy!["policy_revision"]!.GetValue<long>();
+        var caInput = new { agent_id = registered["agent_id"]!.ToString(), expected_revision = agentRevision, action = "probe" };
+        var hiddenCa = await Check("/api/v1/admin/agents/certificate-authority", caInput);
+        Assert.Equal("hidden", hiddenCa?["state"]?.ToString());
+        await Check("/api/v1/admin/agents/certificate-authority/apply", new
+        {
+            caInput.agent_id, caInput.expected_revision, caInput.action, plan_sha256 = new string('0', 64),
+        }, 409);
         await Check("/api/v1/agent/policy-report", new { applied_policy_revision = agentRevision, collection_state = "active" }, asClient: agentClient);
         await Check("/api/v1/agent/windows-audit-report", new { windows_audit = new { policy_revision = agentRevision, management_state = "disabled", command_line_enabled = false, families = new { } } }, asClient: agentClient);
         await Check("/api/v1/admin/agents/update-policy", new { agent_id = registered["agent_id"]!.ToString(), sha256 = packageHash });

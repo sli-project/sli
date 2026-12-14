@@ -215,6 +215,7 @@ public sealed partial class AgentManagementService
             }
             probe.Remove("module_errors");
             probe.Remove("supported_modules");
+            probe.Remove(CertificateAuthorityAudit.Capability);
             AgentNpsAuditPlanService.RedactProbe(probe);
             agent["windows_product_type"] = probe["windows_product_type"]?.DeepClone();
             probe.Remove("windows_product_type");

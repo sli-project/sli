@@ -23,7 +23,8 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     { await using var command=new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_agent_update_waves'))",db,tx);await command.ExecuteNonQueryAsync(ct); }
     public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
-        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool appControl = false, bool outlookNtlm = false, bool smbClient = false, bool workstationSigma = false)
+        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool appControl = false, bool outlookNtlm = false, bool smbClient = false, bool workstationSigma = false,
+        bool certificateAuthority = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -100,6 +101,10 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
             if (probe[AgentDcRoleConfirmation.Pending]?.ToString() != "product")
                 added[AgentDcRoleConfirmation.Pending] = "product";
         }
+        bool caCapable = certificateAuthority && CertificateAuthorityControl.Server(agent);
+        TrackAuditSupport(CertificateAuthorityAudit.Capability, caCapable);
+        if (caCapable || probe[CertificateAuthorityAudit.Capability]?.GetValue<bool>() == true)
+            await CertificateAuthorityControl.OfferAsync(db, tx, agent, result, caCapable, agentClock, ct);
         bool spnCapable = fileSpn && result["file_audit_activity"]?.GetValue<bool>() == true
             && FileServerSpnControl.Server(agent);
         TrackAuditSupport(FileServerSpn.Capability, spnCapable);

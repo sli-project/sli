@@ -7,11 +7,17 @@ namespace Sli.Agent.Windows;
 [SupportedOSPlatform("windows")]
 public static class NativeNpsService
 {
-    public static string ReadState()
+    public static string ReadState() => NativeServiceState.Query("IAS");
+}
+
+[SupportedOSPlatform("windows")]
+internal static class NativeServiceState
+{
+    internal static string Query(string name)
     {
         using var manager = OpenSCManagerW(null, null, 1); // SC_MANAGER_CONNECT
         if (manager.IsInvalid) return "unknown";
-        using var service = OpenServiceW(manager, "IAS", 4); // SERVICE_QUERY_STATUS
+        using var service = OpenServiceW(manager, name, 4); // SERVICE_QUERY_STATUS
         if (service.IsInvalid) return Marshal.GetLastWin32Error() == 1060 ? "missing" : "unknown";
         if (!QueryServiceStatus(service, out var status)) return "unknown";
         return status.CurrentState == 4 ? "running" : "stopped";

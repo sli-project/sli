@@ -151,6 +151,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
                     request.Headers.Add(HostIntegrityAudit.Header, "1");
                     request.Headers.Add(DcAuditPlan.NtlmHeader, "1");
                     request.Headers.Add(DcAuditPlan.AuthSmbHeader, "1");
+                    if (OperatingSystem.IsWindows()) request.Headers.Add(CertificateAuthorityAudit.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(FileServerSpn.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationDefender.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationSigma.Header, "1");

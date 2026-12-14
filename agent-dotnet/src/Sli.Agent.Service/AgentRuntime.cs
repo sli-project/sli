@@ -394,6 +394,26 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             if (policy.AdDc is null && auditReport is not null) await http.PostAsync("/api/v1/agent/windows-audit-report", auditReport, cancellationToken).ConfigureAwait(false);
             if (fileResult?.Report is { } fileReport)
                 _fileAuditReport.Start(fileReport, http, fileAuditReadDiagnostics, cancellationToken);
+            if (state == "active" && OperatingSystem.IsWindows() && policy.AdDc is null && policy.Workstations is null
+                && assignment[CertificateAuthorityAudit.Request] is JsonObject caRequest)
+            {
+                try
+                {
+                    if (enrolled.ReadWindowsProductType() == "ServerNT" && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2))
+                    {
+                        var sample = CertificateAuthorityAudit.Collect(caRequest, _identity.AgentId, sourceHostId, policy.Revision,
+                            identityClock, clock.GetUtcNow(), _identity.Signer,
+                            new CertificateAuthorityJournal(enrolled.ReadWindowsProductType, sourceHostId));
+                        if (sample is not null && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2))
+                        {
+                            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                            await http.PostAsync("/api/v1/agent/windows-audit-report", sample, timeout.Token).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested) { error ??= "certificate_authority_unavailable"; }
+            }
             var eventActive = state == "active" && source is not null && (policy.AdDc is not null || policy.Workstations is not null);
             var workstationEventsActive = eventActive && policy.Workstations is not null;
             if (workstationEventsActive && OperatingSystem.IsWindows() && policy.AdDc is null

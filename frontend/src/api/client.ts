@@ -8,6 +8,7 @@ import type { PluginSettings } from "./plugin-settings-types";
 import type { DomainScore, DomainScoreHistory, HomePeriod, HomeWeeklyReview, ProblemsTrendData } from "./home-period";
 import type { SoftwareResultDto, SoftwareReviewDto } from "./workstation-software-types";
 import type { AgentAuditPlan, AgentAuditPlanInput, AgentAuditPlanOption, DcAuditSetting, DcAuditTaskObservation, FirewallAuditInput, FirewallAuditPlan, WorkstationAuditInput, WorkstationAuditPlan } from "./agent-audit-types";
+import type { CaRequest, CaResponse } from "./certificate-authority-types";
 import type { NpsAuditPlan, NpsAuditRequest } from "./nps-audit-types";
 
 export type AgentEnrollmentToken = { id: string; token: string; host_id: string; expires_at: string };
@@ -2411,6 +2412,10 @@ export const api = {
   previewWorkstationAuditPlan: (body: WorkstationAuditInput) => requestMutation<WorkstationAuditPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
   applyWorkstationAuditPlan: (body: WorkstationAuditInput & { plan_sha256: string }) =>
     requestMutation<{ policy_revision: number; status: "saved" }>("/api/v1/admin/agents/workstation-audit-plan/apply", "POST", body),
+  previewCertificateAuthority: (body: CaRequest) =>
+    requestMutation<CaResponse>("/api/v1/admin/agents/certificate-authority", "POST", body),
+  applyCertificateAuthority: (body: CaRequest & { plan_sha256: string }) =>
+    requestMutation<{ status: "saved"; subscribed: boolean }>("/api/v1/admin/agents/certificate-authority/apply", "POST", body),
   npsAuditPlan: (body: NpsAuditRequest) => requestMutation<NpsAuditPlan>("/api/v1/admin/agents/nps-audit-plan", "POST", body),
   applyNpsAuditPlan: (body: NpsAuditRequest & { plan_sha256: string }) =>
     requestMutation<{ policy_revision: number }>("/api/v1/admin/agents/nps-audit-plan/apply", "POST", body),

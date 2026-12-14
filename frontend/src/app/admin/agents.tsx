@@ -15,6 +15,7 @@ import { AgentActions, agentHasDcAudit, agentHostName, agentModuleName } from ".
 import { AgentHistory, AgentTechnicalDetails } from "./agent-card-details";
 import { AgentAuditPlanControls } from "./agent-audit-plan";
 import { WorkstationAuditPlanControls } from "./workstation-audit-plan";
+import { CertificateAuthorityStatus } from "./certificate-authority-status";
 import { AgentNpsAudit } from "./agent-nps-audit";
 import { AgentWindowsAuditStatus, auditGroupPolicyStatus } from "./agent-windows-audit";
 import { FirewallAuditPlanControls } from "./firewall-audit-plan";
@@ -455,6 +456,10 @@ function AgentsContent() {
         {auditRole === "file_server" && (fileAudit || !npsAudit)
           ? <p>{t(fileAudit ? "agents.auditWhy.role.fileServer" : "agents.auditWhy.role.fileServerDisabled")}</p> : null}
         {fileAudit ? <a href="/app/report/file-audit.overview?tab=audit-state">{t("pluginPage.auditResources")}</a> : null}
+        {selected.machine_role === "file_server" && selected.windows_product_type === "ServerNT" && selected.status === "active"
+          && (access?.platform_owner || ["access.manage", "events.view", "field.technical", "field.security"].every(capability => access?.capabilities.includes(capability)))
+          ? <CertificateAuthorityStatus key={JSON.stringify([sessionKey, selected.id, selected.policy_revision])}
+            sessionKey={sessionKey} agentId={selected.id} revision={selected.policy_revision} timeZone={timeZone}/> : null}
         {npsAudit ? <AgentNpsAudit key={selected.id} agent={selected} timeZone={timeZone}
           onSaved={async () => { await client.invalidateQueries({ queryKey: ["admin-agents"] }); }}/> : null}
         {!dcAudit && !auditRole && !npsAudit || auditRole === "domain_controller" && !dcAudit

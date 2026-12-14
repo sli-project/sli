@@ -1597,6 +1597,90 @@ paths:
         schema:
           type: string
       x-sli-capability: access.manage
+  /api/v1/admin/agents/certificate-authority:
+    post:
+      operationId: post_api_v1_admin_agents_certificate_authority
+      tags: [agents-admin]
+      summary: Inspect or preview read-only CA diagnostics on a Windows server
+      description: >-
+        Owner session or administrator session with global access.manage, events.view,
+        field.technical and field.security and a single global events.explorer view grant
+        covering both technical and security. Previews never issue agent requests or start collection.
+      security: [{sessionCookie: []}]
+      x-sli-capability: access.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/CertificateAuthorityRequest'
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: Current diagnostics or preview for the requested change.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - $ref: '#/components/schemas/CertificateAuthorityPreview'
+                - type: object
+                  additionalProperties: false
+                  required: [state]
+                  properties:
+                    state: {const: hidden}
+        '400':
+          description: Invalid request shape or action.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Unknown or changed agent, revision, observation or plan.
+  /api/v1/admin/agents/certificate-authority/apply:
+    post:
+      operationId: post_api_v1_admin_agents_certificate_authority_apply
+      tags: [agents-admin]
+      summary: Confirm the reviewed CA diagnostic change
+      description: >-
+        Owner session or administrator session with global access.manage, events.view,
+        field.technical and field.security and a single global events.explorer view grant
+        covering both technical and security. Rechecks the plan against the session, source, revision and observation.
+      security: [{sessionCookie: []}]
+      x-sli-capability: access.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/CertificateAuthorityRequest'
+              - type: object
+                required: [plan_sha256]
+                properties:
+                  action: {type: string, enum: [probe, subscribe, stop]}
+                  plan_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: Saved server-side consent. Agent observations arrive later.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status, subscribed]
+                properties:
+                  status: {const: saved}
+                  subscribed: {type: boolean}
+        '400':
+          description: Invalid request shape or action.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Unknown or changed agent, revision, observation or plan.
   /api/v1/admin/agents/dc-gaps:
     get:
       operationId: get_api_v1_admin_agents_dc_gaps
@@ -2246,6 +2330,16 @@ paths:
       summary: 'Agent check-in: assigned modules, collection policy, update offer, or removal command'
       parameters:
       - in: header
+        name: X-SLI-Agent-Clock
+        required: false
+        description: Agent round-trip timestamp with UTC offset. Required for CA challenges.
+        schema: {type: string, format: date-time}
+      - in: header
+        name: X-SLI-Certificate-Authority
+        required: false
+        description: Advertise optional CA diagnostic support for this check-in.
+        schema: {type: string, const: '1'}
+      - in: header
         name: X-SLI-Firewall-Audit-Plan
         required: false
         description: Advertise Windows firewall audit plan support on this check-in only.
@@ -2556,33 +2650,54 @@ paths:
       operationId: post_api_v1_agent_windows_audit_report
       tags:
       - agent-protocol
-      summary: 'Change: agent windows audit report'
+      summary: Submit a Windows audit report or a signed CA observation
+      description: >-
+        CA observations require an active mutual TLS identity and the exact unexpired
+        one-time check-in challenge. A valid CA report receives an object with accepted true.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              required: [windows_audit]
-              properties:
-                windows_audit:
-                  type: object
-                  required: [policy_revision, management_state, command_line_enabled, families]
-                  properties:
-                    firewall_audit:
-                      type: object
-                      additionalProperties: false
-                      required: [checks]
-                      properties:
-                        checks:
-                          $ref: '#/components/schemas/FirewallAuditChecks'
+              oneOf:
+              - $ref: '#/components/schemas/CertificateAuthorityPacket'
+              - type: object
+                required: [windows_audit]
+                properties:
+                  windows_audit:
+                    type: object
+                    required: [policy_revision, management_state, command_line_enabled, families]
+                    properties:
+                      firewall_audit:
+                        type: object
+                        additionalProperties: false
+                        required: [checks]
+                        properties:
+                          checks:
+                            $ref: '#/components/schemas/FirewallAuditChecks'
       responses:
         '200':
-          description: TODO schema
+          description: Accepted diagnostic observation or effective Windows audit state.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - type: object
+                  required: [accepted]
+                  properties:
+                    accepted: {const: true}
+                - type: object
+                  required: [windows_audit]
+                  properties:
+                    windows_audit: {type: object}
+        '400':
+          description: Invalid packet, signature, event header, time or command.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The agent, revision, source, role or one-time challenge no longer matches.
       security:
       - agentMutualTls: []
   /api/v1/decoys:
@@ -5456,6 +5571,94 @@ components:
       items:
         type: string
         enum: [firewall_policy, firewall_blocks, firewall_operational]
+    CertificateAuthorityRequest:
+      type: object
+      required: [agent_id, expected_revision, action]
+      properties:
+        agent_id: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        action: {type: string, enum: [inspect, probe, subscribe, stop]}
+    CertificateAuthorityEntries:
+      type: array
+      maxItems: 64
+      items:
+        type: object
+        additionalProperties: false
+        required: [id, record, at]
+        properties:
+          id: {type: integer, enum: [4882, 4885]}
+          record: {type: string, pattern: '^[1-9][0-9]{0,18}$'}
+          at: {type: string, format: date-time}
+    CertificateAuthorityPreview:
+      type: object
+      additionalProperties: false
+      required: [state, subscribed, revision, channel, provider, event_ids, window_hours, limit,
+                 can_probe, can_subscribe, can_stop, can_apply, plan_sha256, received_at, age_seconds,
+                 fresh_seconds, from_utc, observed_at, events]
+      properties:
+        state: {type: string, enum: ['off', upgrade, paused, pending, offline, probing, expired, waiting, available,
+                read, partial, changed, stale, denied, unavailable, unconfirmed, missing, stopped]}
+        subscribed: {type: boolean}
+        revision: {type: integer, minimum: 1}
+        channel: {const: Security}
+        provider: {const: Microsoft-Windows-Security-Auditing}
+        event_ids: {const: [4882, 4885]}
+        window_hours: {const: 24}
+        limit: {const: 64}
+        can_probe: {type: boolean}
+        can_subscribe: {type: boolean}
+        can_stop: {type: boolean}
+        can_apply: {type: boolean}
+        plan_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        received_at: {type: [string, 'null'], format: date-time}
+        age_seconds: {type: [integer, 'null']}
+        fresh_seconds: {type: [integer, 'null']}
+        from_utc: {type: [string, 'null'], format: date-time}
+        observed_at: {type: [string, 'null'], format: date-time}
+        events:
+          $ref: '#/components/schemas/CertificateAuthorityEntries'
+    CertificateAuthorityChallenge:
+      type: object
+      additionalProperties: false
+      required: [agent_id, source_id, revision, command, challenge, issued_at, client_at, authority]
+      properties:
+        agent_id: {type: string, format: uuid}
+        source_id: {type: string, format: uuid}
+        revision: {type: integer, minimum: 1}
+        command: {type: string, enum: [probe, read]}
+        challenge: {type: string, format: uuid}
+        issued_at: {type: string, format: date-time}
+        client_at: {type: string, format: date-time}
+        authority: {type: [string, 'null'], pattern: '^[0-9a-f]{64}$'}
+      oneOf:
+      - properties: {command: {const: probe}, authority: {type: 'null'}}
+      - properties: {command: {const: read}, authority: {type: string}}
+    CertificateAuthorityPacket:
+      type: object
+      additionalProperties: false
+      required: [certificate_authority_report, signature]
+      properties:
+        signature: {type: string, maxLength: 128, description: Base64 DER ECDSA P-256 signature over the canonical report using SHA-256.}
+        certificate_authority_report:
+          type: object
+          additionalProperties: false
+          required: [request, observation]
+          properties:
+            request:
+              $ref: '#/components/schemas/CertificateAuthorityChallenge'
+            observation:
+              type: object
+              additionalProperties: false
+              required: [observed_at, from_utc, channel, provider, authority, status, events]
+              properties:
+                observed_at: {type: string, format: date-time}
+                from_utc: {type: string, format: date-time}
+                channel: {const: Security}
+                provider: {const: Microsoft-Windows-Security-Auditing}
+                authority: {type: [string, 'null'], pattern: '^[0-9a-f]{64}$'}
+                status: {type: string, enum: [read, partial, available, changed, denied, unavailable, unconfirmed, stopped, missing]}
+                events:
+                  $ref: '#/components/schemas/CertificateAuthorityEntries'
     FirewallAuditRequest:
       type: object
       required: [agent_id, expected_revision, action, groups]
@@ -5572,6 +5775,8 @@ components:
           - 'null'
         collection_policy:
           $ref: '#/components/schemas/CollectionPolicy'
+        certificate_authority_request:
+          $ref: '#/components/schemas/CertificateAuthorityChallenge'
         firewall_audit_plan_v1:
           type: boolean
           const: true

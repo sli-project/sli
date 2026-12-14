@@ -74,6 +74,7 @@ public static class AgentClientControlEndpoints
                     authSmb: context.Request.Headers[DcAuditPlan.AuthSmbHeader].ToString() == "1",
                     authSmbManagement: context.Request.Headers[DcAuthSmbSettings.Header].ToString() == "1",
                     dpapi: context.Request.Headers[DcDpapiAudit.SupportHeader].ToString() == "1",
+                    certificateAuthority: context.Request.Headers[CertificateAuthorityAudit.Header].ToString() == "1",
                     fileSpn: context.Request.Headers[FileServerSpn.Header].ToString() == "1",
                     hostIntegrity: context.Request.Headers[HostIntegrityAudit.Header].ToString() == "1",
                     appControl: context.Request.Headers[WorkstationAppControl.Header].ToString() == "1",
