@@ -4,6 +4,7 @@ export type SidebarCounts = {
   search?: string;
   access?: object;
   counts?: Partial<Record<"problems" | "security-events" | "ad-report", number>>;
+  adFailuresState?: "partial" | "stale";
   problemSearch?: { queue_view: "current"; domain?: number; scope?: "all"; collapse?: "off" };
   reportDomain?: number;
 };

@@ -365,6 +365,10 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
     ];
   }
   const resultState = current.data?.state;
+  const snapshotStatus = active.key === "controls" && (resultState === "partial" || resultState === "stale")
+    ? { label: copy(`coverage.${resultState}`), description: copy(`coverage.${resultState}.description`) }
+    : undefined;
+  const observedAt = typeof current.data?.coverage.observed_at_utc === "string" ? current.data.coverage.observed_at_utc : undefined;
   const confirmed = resultState === "ok" || resultState === "empty";
   const collectionTab = active.key === "spn_collisions" || active.key === "semantic" || history;
   const hasCollection = confirmed || (resultState === "partial" || resultState === "stale") &&
@@ -386,7 +390,8 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
           else for (const query of queries) if (query.isEnabled) void query.refetch({ cancelRefetch: false });
         } : undefined,
         refreshing: current.isFetching,
-        dataAsOf: !failed && typeof current.data?.coverage.observed_at_utc === "string" ? current.data.coverage.observed_at_utc : undefined,
+        dataAsOf: !failed ? observedAt : undefined,
+        snapshotStatus: failed ? undefined : snapshotStatus,
       }}
       actions={definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`} download><Icon name="download"/>{t("reports.renderer.export_csv")}</a> : null}>
       {active.key === "controls" ? <Parameters key={domain} rows={controls} filters={filters} setFilters={setFilters} selectedId={selectedCheck} setSelectedId={selectCheck}/> : <>

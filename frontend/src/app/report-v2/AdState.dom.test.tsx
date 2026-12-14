@@ -55,6 +55,27 @@ function renderReport() {
   return render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={definition.key}/></QueryClientProvider>);
 }
 
+it.each([
+  ["partial", "Incomplete data", "The report shows available results. Some checks may be missing."],
+  ["stale", "Data is stale", "The results are from the last available snapshot. Recent changes may be missing."],
+] as const)("keeps observed AD deviations visible with a %s snapshot note", async (state, label, description) => {
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "controls"
+    ? { ...result(controls), state, coverage: { observed_at_utc: observed } }
+    : result());
+  renderReport();
+  const check = await screen.findByRole("button", { name: "Lockout threshold" });
+  expect(check.closest("table")).toBe(screen.getByRole("table", { name: "Parameters" }));
+  const time = screen.getByText(/^Data as of /);
+  const note = screen.getByText(label);
+  const details = note.closest("details")!;
+  expect(details.parentElement).toBe(time.parentElement);
+  expect(details.open).toBe(false);
+  expect(note.getAttribute("title")).toBe(description);
+  expect(document.getElementById(note.getAttribute("aria-describedby")!)?.textContent).toBe(description);
+  await userEvent.click(note);
+  expect(details.open).toBe(true);
+});
+
 it("translates LDAP and replication facts and shows observed quota without a requirement", async () => {
   vi.mocked(api.reportV2Data).mockResolvedValue(result([
     { row_id: "7:ldap", control_id: "domain.ldap_signing", label: "LDAP signing", actual_value: "not_required", actual_text: "not_required", qualification: "failed" },

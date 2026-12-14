@@ -530,10 +530,13 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     // All-domain home context can still contain a preview for a single domain.
     const contextCounts = reportDomain && new URLSearchParams(sidebarSearch).get("scope") !== "all" && (!domain || Number(domain) === reportDomain)
       ? contextResult?.sidebar_counts : undefined;
-    setBadges({ search: sidebarSearch, access, problemSearch, reportDomain, counts: {
+    const adFailures = confirmedSidebarCount(contextCounts?.ad_failures);
+    const adState = contextCounts?.ad_failures_state;
+    const adFailuresState = adState === "partial" || adState === "stale" ? adState : undefined;
+    setBadges({ search: sidebarSearch, access, problemSearch, reportDomain, adFailuresState, counts: {
       problems: ready ? confirmedSidebarCount(record(result?.series?.queue_counts).current) : undefined,
       "security-events": confirmedSidebarCount(contextCounts?.domain_changes),
-      "ad-report": confirmedSidebarCount(contextCounts?.ad_failures),
+      "ad-report": adFailuresState && adFailures === 0 ? undefined : adFailures,
     } });
     return () => setBadges({});
   }, [setBadges, startScreen, startEnabled, domain, fold, groupsOnly, base, list.isError, list.isFetching, result,

@@ -233,7 +233,9 @@ function ShellContent() {
                 const sidebarMetric = item.id === "problems" || item.id === "security-events" || item.id === "ad-report" ? item.id : null;
                 const count = sidebarMetric ? homeSidebar?.counts?.[sidebarMetric] : undefined;
                 const metricLabel = sidebarMetric === "problems" && homeSidebar?.problemSearch?.collapse === "off" ? "problemsExpanded" : sidebarMetric;
-                const countHint = metricLabel && count !== undefined ? t(`shell.sidebar.count.${metricLabel}`, { count: formatNumber(count) }) : undefined;
+                const adState = sidebarMetric === "ad-report" ? homeSidebar?.adFailuresState : undefined;
+                const countHint = metricLabel && count !== undefined ? t(adState ? `shell.sidebar.count.ad-report.${adState}`
+                  : `shell.sidebar.count.${metricLabel}`, { count: formatNumber(count) }) : undefined;
                 const query = workspacePeriodSearch(item.path, destinationPeriod, periodZone);
                 const scope = item.id === "problems" ? homeSidebar?.problemSearch
                   : sidebarMetric && count !== undefined && homeSidebar?.reportDomain ? { domain: homeSidebar.reportDomain } : undefined;
