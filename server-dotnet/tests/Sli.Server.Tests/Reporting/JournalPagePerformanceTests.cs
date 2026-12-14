@@ -246,6 +246,9 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             Assert.True(JsonNode.DeepEquals(body[key], plainBody[key]), $"Profiling changed {key}.");
         Assert.Equal(50, body.Array("items").Count);
         Assert.Contains(body.Array("items"), row => row?["journal_problem"] is not null);
+        var problem = Assert.Single(body.Array("items"), row => row?["journal_problem"] is not null)!;
+        Assert.Equal(50001, problem.Number("event_count"));
+        Assert.Equal(2, problem["journal_problem"].Number("address_count"));
         var buckets = body["histogram"].Array("buckets");
         Assert.Equal(24, buckets.Count);
         Assert.Equal(447015, buckets.Sum(bucket => bucket.Number("success")));
@@ -332,11 +335,11 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         return ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
     }
 
-    private static string OverviewPath(DateTimeOffset end)
+    private static string OverviewPath(DateTimeOffset end, string part = "overview", string collapse = "on")
     {
         string from = Uri.EscapeDataString(end.AddDays(-1).ToString("O", CultureInfo.InvariantCulture));
         string to = Uri.EscapeDataString(end.ToString("O", CultureInfo.InvariantCulture));
-        return $"/api/v2/reports/events.journal/data?domain=1&period=custom&from={from}&to={to}&view=all&collapse=on&limit=50&journal_part=overview";
+        return $"/api/v2/reports/events.journal/data?domain=1&period=custom&from={from}&to={to}&view=all&collapse={collapse}&limit=50&journal_part={part}";
     }
 
     [Fact]
@@ -886,6 +889,119 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
     }
 
     [Fact]
+    public async Task Validation_search_matches_the_strict_code_before_grouping_and_paging()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select n,@end-seconds*interval '1 second',4776,1,name,'client01','dc01.example.test',
+                   '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                   '{"Status":"0xc000006a"}','{}'
+            from (values (710001,30,'search-user'),(710002,60,'SEARCH-USER'),(710003,601,'search-user'),
+                         (710004,70,null),(710005,80,null),(710006,90,'machine$'),
+                         (710007,45,'search-user'),(710008,86399,'search-user')) e(n,seconds,name);
+            insert into event_cold_facts select * from event_hot where event_id in (710001,710003);
+            delete from event_hot where event_id=710003;
+            select public.create_failed_logon_partitions535((@end at time zone 'UTC')::date-1);
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,attempts,first_at,last_at,samples)
+            values(@end-interval '1 hour',1,900001,'dc01.example.test',4776,'client02',17,
+                   @end-interval '25 minutes',@end-interval '20 minutes','[]');
+            """, db))
+        {
+            seed.Parameters.AddWithValue("end", end);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        await using var host = await StartOverviewHost(new Connections(fixture));
+        async Task<JsonObject> Read(string filter, string part, string collapse)
+        {
+            string path = OverviewPath(end, part, collapse) + "&" + filter;
+            using var response = await host.Client.GetAsync(path, ct);
+            var body = await ReportFixture.Body(response);
+            Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+            return body;
+        }
+        foreach (string collapse in new[] { "on", "off" })
+        {
+            var strict = await Read("event_code=4776", "rows", collapse);
+            var page = await Read("q=4776", "rows", collapse);
+            Assert.True(JsonNode.DeepEquals(strict["items"], page["items"]));
+            Assert.All(page.Array("items"), item => Assert.Equal(4776, item.Number("event_id")));
+            var summary = await Read("q=4776", "summary", collapse);
+            Assert.Equal(25, summary.Number("journal_event_count"));
+            Assert.Equal(1, summary["journal_counts"].Number("service"));
+            Assert.Equal(collapse == "on" ? 7 : 9, summary.Number("filtered_count"));
+            Assert.Equal(page.Array("items").Count, summary.Number("filtered_count"));
+            Assert.Equal(collapse == "on" ? 3 : 1, page.Array("items")[0].Number("event_count"));
+            Assert.Equal(710001, page.Array("items")[0].Number("id"));
+        }
+        var text = await Read("q=search-user", "summary", "on");
+        Assert.Equal(5, text.Number("journal_event_count"));
+        Assert.Equal(3, text.Number("filtered_count"));
+    }
+
+    [Fact(Explicit = true)]
+    public async Task Million_events_code_search_returns_page_and_exact_summary_under_two_seconds()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await fixture.StartAsync(ct);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 1000000+n,@end-interval '24 hours'+n*interval '86400 microseconds',
+                case when n%25=0 then 4625 else 4776 end,1,'account-'||(n%113),'192.0.2.10','dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                '{"Status":"0xc000006a"}','{"Workstation":"client01","LogonType":"3"}'
+            from generate_series(0,999999) n
+            """, db) { CommandTimeout = 0 })
+        {
+            seed.Parameters.AddWithValue("end", end);
+            await seed.ExecuteNonQueryAsync(ct);
+            seed.CommandText = "vacuum (analyze) event_hot";
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        var connections = SearchConnections(fixture);
+        await using var host = await StartOverviewHost(connections);
+        using var initial = await host.Client.GetAsync(OverviewPath(end, "rows"), ct);
+        Assert.True(initial.IsSuccessStatusCode, (await ReportFixture.Body(initial)).ToJsonString());
+        var timer = Stopwatch.StartNew();
+        using var rows = await host.Client.GetAsync(OverviewPath(end, "rows") + "&q=4776", ct);
+        var page = await ReportFixture.Body(rows);
+        double rowsMs = timer.Elapsed.TotalMilliseconds;
+        using var summary = await host.Client.GetAsync(OverviewPath(end, "summary") + "&q=4776", ct);
+        var totals = await ReportFixture.Body(summary);
+        timer.Stop();
+        output.WriteLine(FormattableString.Invariant($"24 h, 1,000,003 events, 4776: rows {rowsMs:F1} ms, summary {timer.Elapsed.TotalMilliseconds - rowsMs:F1} ms, combined {timer.Elapsed.TotalMilliseconds:F1} ms"));
+        Assert.True(rows.IsSuccessStatusCode, page.ToJsonString());
+        Assert.True(summary.IsSuccessStatusCode, totals.ToJsonString());
+
+        Assert.Equal(50, page.Array("items").Count);
+        Assert.True(page.Flag("has_more"));
+        Assert.All(page.Array("items"), item => Assert.Equal(4776, item.Number("event_id")));
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var count = new NpgsqlCommand("""
+            select count(*),count(distinct (date_bin(interval '10 minutes',time_created_utc,timestamptz 'epoch'),
+                   actor,coalesce(fields->>'Workstation',source)))
+            from event_hot where domain_id=1 and event_kind=4776 and time_created_utc>=@start and time_created_utc<@end
+            """, owner);
+        count.Parameters.AddWithValue("start", end.AddDays(-1));
+        count.Parameters.AddWithValue("end", end);
+        await using var expected = await count.ExecuteReaderAsync(ct);
+        Assert.True(await expected.ReadAsync(ct));
+        Assert.Equal(expected.GetInt64(0), totals.Number("journal_event_count"));
+        Assert.Equal(expected.GetInt64(1), totals.Number("filtered_count"));
+        Assert.True(timer.Elapsed < TimeSpan.FromSeconds(2), $"Page and summary took {timer.Elapsed.TotalMilliseconds:F1} ms");
+    }
+
+    [Fact]
     public async Task Search_returns_exact_codes_accounts_and_recorders_under_two_seconds()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -905,10 +1021,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             await seed.ExecuteNonQueryAsync(ct);
         }
 
-        // The installed application reuses pooled connections across report reads.
-        var settings = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true };
-        var connections = new PostgresConnectionFactory(new ConfigurationBuilder().AddInMemoryCollection(
-            new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = settings.ConnectionString }).Build());
+        var connections = SearchConnections(fixture);
         var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
         var reader = new EventsJournalReader(new ReportRunner(new SearchTimings(new ReportDatabase(connections), output)),
             new ReportFixture.FactsRepo(facts), new SemanticDatabase(connections), null!);
@@ -934,6 +1047,14 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             if (clock.Elapsed >= TimeSpan.FromSeconds(2)) failures.Add($"{term} took {clock.Elapsed.TotalMilliseconds:F1} ms");
         }
         Assert.Empty(failures);
+    }
+
+    private static PostgresConnectionFactory SearchConnections(SqlPostgresFixture fixture)
+    {
+        // The installed application reuses pooled connections across report reads.
+        var settings = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true };
+        return new PostgresConnectionFactory(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = settings.ConnectionString }).Build());
     }
 
     [Fact]
@@ -1176,7 +1297,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         Assert.Equal(1, hidden["filtered_count"]!.GetValue<int>());
         Assert.Equal(1, hidden["journal_event_count"]!.GetValue<int>());
         Assert.Empty((await Read("on", "4776"))["items"]!.AsArray());
-        Assert.Equal(600002L, Assert.Single((await Read("off", "4776"))["items"]!.AsArray())!["id"]!.GetValue<long>());
+        Assert.Equal(600001L, Assert.Single((await Read("off", "4776"))["items"]!.AsArray())!["id"]!.GetValue<long>());
 
         await using var seed = await fixture.Pg.OpenAsync(ct);
         await PostCollectionPostgres.Sql(seed, "update findings set status='closed' where id=900001", ct);

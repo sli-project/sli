@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Sli.Agent.Core;
+using Sli.Server.Agents.ClientControl;
 using Sli.Server.Agents.Control;
 using Sli.Server.Agents.Registry;
 using Xunit;
@@ -112,9 +113,11 @@ public sealed partial class AdDcImportPerformanceTests
         var service = new AgentEnrollmentService(certificates.Ca, new AgentIdentityService(certificates.Ca), config);
         var enrolled = await service.EnrollAsync(db, tx, new JsonObject { ["token"] = raw, ["csr_pem"] = csr.CreateSigningRequestPem(),
             ["machine_role"] = "domain_controller", ["reported_hostname"] = "new-dc.example.test" }, ct);
-        await using var query = new NpgsqlCommand("select collection_policy::text from sli_agents where id=@id", db, tx);
+        await using var query = new NpgsqlCommand("select to_jsonb(a) from sli_agents a where id=@id", db, tx);
         query.Parameters.AddWithValue("id", Guid.Parse(enrolled["agent_id"]!.GetValue<string>()));
-        var policy = CollectionControl.Parse(JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)!);
+        var agent = JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)!.AsObject();
+        Assert.Equal(AdDcConfig.DefaultRateLimitPerMinute, agent["collection_policy"]!["rate_limit_per_minute"]!.GetValue<int>());
+        var policy = CollectionControl.Parse(AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true)["collection_policy"]);
         Assert.Equal(AdDcConfig.DefaultRateLimitPerMinute, policy.RateLimitPerMinute);
         await tx.CommitAsync(ct);
         await fixture.AssertNoSqlErrorsAsync(ct);

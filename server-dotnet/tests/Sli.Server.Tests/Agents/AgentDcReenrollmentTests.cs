@@ -106,16 +106,15 @@ public sealed class AgentDcReenrollmentTests
                 identity=new AgentIdentity(current,r.GetGuid(0),r.GetString(1),"active");
                 registeredHost=identity.HostId;
             }
-            var clone=AgentInboxDeferralTests.Sample(current,identity.HostId,"dc.example.test",3,"other-dc.example.test");
-            clone.Payload["context"]!["ad_dc"]!["policy_revision"]="2";
-            clone.Payload["context"]!["ad_dc"]!["channels"]!["System"]=true;
-            clone.Payload["context"]!["ad_dc"]!["channels"]!["Directory Service"]=true;
+            var clone=AgentInboxDeferralTests.Sample(current,identity.HostId,"dc.example.test",3,"other-dc.example.test",policyRevision:"2");
             clone.Payload["records"]![0]!["payload"]!["connect_address"]="dc.example.test";
-            var envelope=Envelope.Parse(clone.Envelope) with { PolicyRevision="2",PayloadSha256=Packets.Digest(clone.Payload),PayloadBytes=CanonicalJson.Length(clone.Payload) };
+            Envelope envelope;
             await using(var policy=new NpgsqlCommand("select assigned_modules from sli_agents where id=@id",app,tx)) {
                 policy.Parameters.AddWithValue("id",current);
                 var assignments=JsonNode.Parse((string)(await policy.ExecuteScalarAsync(ct))!)!.AsArray();
                 var config=assignments.OfType<JsonObject>().Single(m=>(string?)m["module_id"]==AgentAdDcValidator.Live)["config"]!.AsObject();
+                clone.Payload["context"]!["ad_dc"]!["channels"]=config["channels"]!.DeepClone();
+                envelope=Envelope.Parse(clone.Envelope) with { PayloadSha256=Packets.Digest(clone.Payload),PayloadBytes=CanonicalJson.Length(clone.Payload) };
                 Assert.Single(AgentAdDcValidator.Validate(envelope,clone.Payload,AgentAdDcValidator.NormalizePolicy(config,false),"dc.example.test"));
             }
             using var cloneKey=ECDsa.Create(ECCurve.NamedCurves.nistP256);

@@ -11,7 +11,7 @@ internal static class DcAuditEvents
     private const string Audit = "Microsoft-Windows-Security-Auditing";
     private const string Eventlog = "Microsoft-Windows-Eventlog";
     internal sealed record Rule(string Id, string Title);
-    private static readonly Dictionary<int, Rule> Events = new()
+    internal static readonly IReadOnlyDictionary<int, Rule> Events = new Dictionary<int, Rule>()
     {
         [4794] = new("qw.dc-dsrm-password", "DSRM administrator password reset attempted"),
         [104] = new("qw.dc-log-cleared", "Windows event log cleared"),

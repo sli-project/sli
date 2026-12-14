@@ -1,0 +1,116 @@
+using System.Text.Json.Nodes;
+using Sli.Agent.Core;
+using Sli.Server.Agents.Control;
+using Sli.Server.Agents.Ingress;
+using Sli.Server.Semantic;
+using Sli.Server.Semantic.Detections;
+
+namespace Sli.Server.InstallationSetup;
+
+public static partial class SetupCollectionHealth
+{
+    // Only event inputs. Snapshot, file and NPS rules have other sources.
+    internal static IEnumerable<(string Rule, int[] Events)> DcDetections()
+    {
+        foreach (var (code, rule) in DcAuditEvents.Events) yield return (rule.Id, [code]);
+        yield return ("l1-dc-scheduled-task-created", [4698]);
+        yield return ("l1-dc-service-installed", [4697, 7045]);
+        yield return ("l1-audit-policy-changed", [4719]);
+        yield return ("l1-eventlog-cleared", [1102, 104]);
+        yield return ("l1-privileged-group-member-added", [4728, 4732, 4756]);
+        foreach (var rule in PasswordAttacks.Rules) yield return (rule, [4625, 4771, 4776]);
+        yield return (PasswordAttacks.Success, [4624, 4625, 4771, 4776]);
+        yield return ("qw.disabled-account-logon", [4625, 4776]);
+        yield return ("qw.account-decoy", SemanticProduction.AccountAuthentication);
+        yield return ("qw.account-watch", SemanticProduction.AccountWatch);
+        yield return ("qw.kerberoasting", [4769]);
+        yield return ("qw.asrep-roasting", [4768]);
+        yield return ("qw.logon-fanout", [4624]);
+        yield return ("qw.privileged-group-addition", [4720, 4728, 4732, 4756]);
+        yield return ("qw.security-log-cleared", [1102, 104]);
+        yield return ("qw.audit-disabled", [4719]);
+        yield return ("qw.ransom-precursor", [4688, 4104]);
+        yield return ("qw.agent-tamper", [7036, 7040, 7045, 4688, 4104]);
+        yield return ("qw.agent-silenced", [4688, 4104, 1102, 104, 4719]);
+    }
+
+    private static string? Subcategory(int code) => code switch
+    {
+        4624 or 4625 or 4648 => "logon",
+        4647 => "logoff",
+        4672 => "special_logon",
+        4768 or 4771 => "kerberos_authentication_service",
+        4769 or 4770 => "kerberos_service_ticket_operations",
+        4776 => "credential_validation",
+        4728 or 4729 or 4732 or 4733 or 4756 or 4757 => "security_group_management",
+        4720 or 4722 or 4723 or 4724 or 4725 or 4726 or 4738 or 4740 or 4767 or 4781 => "user_account_management",
+        4794 => "other_account_management",
+        4698 or 4702 => "other_object_access",
+        4697 => "security_system_extension",
+        4612 or 4621 => "system_integrity",
+        4616 => "security_state_change",
+        4704 or 4705 => "authorization_policy_change",
+        4865 or 4866 or 4867 => "authentication_policy_change",
+        4719 or 4906 or 4907 or 4912 => "audit_policy_change",
+        4688 => "process_creation",
+        4104 => DcAuditPlan.ScriptBlock,
+        _ => null
+    };
+
+    internal static JsonArray? DcDetectionGaps(JsonObject agent, JsonArray modules, DateTimeOffset now)
+    {
+        var live = AgentPolicyAssignments.FindCurrent(Array(agent["assigned_modules"]), AdDcModule.ModuleId);
+        if (live?["config"] is not JsonObject config || agent["machine_role"]?.ToString() is not (null or "domain_controller"))
+            return null;
+        var channels = Channels(AdDcModule.ModuleId, config).ToHashSet();
+        var allowed = (config["allow_event_ids"] as JsonArray)?.Select(id => N(id)).ToHashSet();
+        var policy = AgentDcAuditConsent.Effective(agent);
+        var groups = (policy["dc_audit_groups"] as JsonArray)?.Select(g => T(g)).ToHashSet();
+        var refused = modules.OfType<JsonObject>().Where(m => T(m["module_id"]) == AdDcModule.ModuleId)
+            .SelectMany(m => Array(m["channels"])).OfType<JsonObject>()
+            .Where(c => T(c["failure_reason"]) == "read_error").Select(c => T(c["channel"])).ToHashSet();
+        var report = agent["windows_audit"] as JsonObject;
+        var observed = AgentDcAuditPlanService.HasCurrentObservation(report, N(agent["policy_revision"]),
+            N(agent["applied_policy_revision"]), (int)N(policy["interval_seconds"], 60), now);
+        var failed = new HashSet<string>();
+        var missingSuccess = new HashSet<string>();
+        var missingFailure = new HashSet<string>();
+        if (observed)
+        {
+            foreach (var row in Array(report!["dc_settings"]).OfType<JsonObject>())
+                if (row["enabled"]?.GetValue<bool>() == false || !B(row["enabled"]) &&
+                    T(row["state"]) is "access_denied" or "unavailable" or "conflict" or "missing")
+                    failed.Add(T(row["name"]));
+            foreach (var row in Array(report["families"]?["domain_controller"]?["required"]).OfType<JsonObject>())
+            {
+                if (B(row["success"]) && row["actual_success"]?.GetValue<bool>() == false)
+                    missingSuccess.Add(T(row["subcategory"]));
+                if (B(row["failure"]) && row["actual_failure"]?.GetValue<bool>() == false)
+                    missingFailure.Add(T(row["subcategory"]));
+            }
+        }
+
+        bool MissingAudit(string name, int code) => failed.Contains(name)
+            || code is not (4625 or 4771) && missingSuccess.Contains(name)
+            || code is (4625 or 4771 or 4776 or 4794 or 4723 or 4724) && missingFailure.Contains(name);
+
+        var gaps = new JsonArray();
+        foreach (var (rule, events) in DcDetections())
+        {
+            var missing = new JsonArray();
+            foreach (int code in events)
+            {
+                var channel = code switch { 104 or 7036 or 7040 or 7045 => "System", 4104 => DcAuditPlan.PowerShell, _ => "Security" };
+                var group = DcAuditPlan.Groups.FirstOrDefault(pair => pair.Value.EventIds.Contains(code)
+                    && pair.Value.Channels.Contains(channel)).Key;
+                string? reason = group is null ? "unavailable"
+                    : !channels.Contains(channel) || refused.Contains(channel) || failed.Contains(channel) ? channel
+                    : allowed?.Contains(code) == false || groups?.Contains(group) == false ? group
+                    : Subcategory(code) is { } name && MissingAudit(name, code) ? name : null;
+                if (reason is not null) missing.Add(new JsonObject { ["event_id"] = code, ["name"] = reason });
+            }
+            if (missing.Count > 0) gaps.Add(new JsonObject { ["rule"] = rule, ["missing"] = missing });
+        }
+        return gaps;
+    }
+}

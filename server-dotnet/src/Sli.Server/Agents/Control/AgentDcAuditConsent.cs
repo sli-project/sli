@@ -90,12 +90,32 @@ internal static class AgentDcAuditConsent
         module["module_id"]?.ToString() is AgentAdDcValidator.Live or AgentAdDcValidator.History
         && module["config"] is JsonObject config && NeedsUpgrade(config, supportsPlan, optionalLogs, ntlm, authSmb, firewall);
 
-    internal static bool Suspended(JsonObject agent) =>
-        agent["assigned_modules"]!.AsArray().OfType<JsonObject>().Any(module =>
-            module["enabled"]?.GetValue<bool>() == true && module["module_id"]?.ToString() == AgentAdDcValidator.Live
-            && Incompatible(module, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true,
-                AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent),
-                AgentDcFirewallSupport.Supported(agent)));
+    // An older MSI can still receive the original subset of the core plan.
+    // Manual IDs, historical assignments and optional logs keep their gates.
+    internal static void LimitCoreIds(JsonObject agent, JsonObject? live)
+    {
+        if (agent["collection_policy"] is not JsonObject control || !IsBound(control, agent["id"])
+            || control["dc_audit_groups"] is not JsonArray groups || live?["config"]?["allow_event_ids"] is not JsonArray ids) return;
+        var core = DcAuditPlan.CoreGroups.Intersect(groups.Select(group => group!.ToString()));
+        var unavailable = DcAuditPlan.EventIds(core).Intersect(PlanIds).ToHashSet();
+        for (int index = ids.Count - 1; index >= 0; index--)
+            if (ids[index] is JsonValue value && value.TryGetValue<int>(out int id) && unavailable.Contains(id))
+                ids.RemoveAt(index);
+    }
+
+    internal static bool Suspended(JsonObject agent)
+    {
+        var live = AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), AgentAdDcValidator.Live);
+        if (live is null) return false;
+        bool supported = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
+        if (!supported)
+        {
+            live = live.DeepClone().AsObject();
+            LimitCoreIds(agent, live);
+        }
+        return Incompatible(live, supported, AgentDcAuditPlanService.SupportsOptionalLogs(agent),
+            AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent), AgentDcFirewallSupport.Supported(agent));
+    }
 
     // Never rewrite a signed channel map or checkpoint to emulate a narrower
     // cursor. Only the response is filtered, so a compatible client can resume.

@@ -142,9 +142,16 @@ it.each([
   }
 });
 
-it("keeps the period-wide empty message without filters", async () => {
-  openReport(false, undefined, () => "empty");
-  expect(await screen.findByText("No domain changes in the selected period")).toBeTruthy();
+it.each([
+  ["en", "empty", "No domain changes in the selected period"],
+  ["ru", "ok", "За выбранный период изменений в домене нет"],
+  ["ru", "empty", "За выбранный период изменений в домене нет"],
+] as const)("shows an unfiltered domain with no history inside the table (%s, %s)", async (locale, state, phrase) => {
+  setLocale(locale);
+  window.history.replaceState(null, "", "/app/report/security.events.chains?domain=7");
+  openReport(false, undefined, () => state);
+  expect((await screen.findByText(phrase)).closest("tbody")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByText("No changes match the selected filters in this period")).toBeNull();
 });
 
@@ -156,6 +163,14 @@ it.each([
   const status = await screen.findByText(/dc01\.example\.test.*Last Security event/);
   expect(status.textContent).toContain(last_security_event_utc ? formatDateTime(last_security_event_utc, "UTC", { seconds: true }) : "—");
   expect(screen.queryByRole("link", { name: /Install the SLI agent/ })).toBeNull();
+});
+
+it("shows an empty period when the domain has no history and no row filters", async () => {
+  setLocale("ru");
+  window.history.replaceState(null, "", "/app/report/security.events.chains?domain=7");
+  openReport(false, { history_event_present: false, security_collection: [{ agent_present: true, controllers: [] }] });
+  expect((await screen.findByText("За выбранный период изменений в домене нет")).closest("tbody")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("offers to install an agent when the report confirms none is registered", async () => {
