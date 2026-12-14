@@ -73,7 +73,8 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         return JsonSerializer.SerializeToElement(new { agent_id = id, policy_revision = revision });
     }
 
-    internal async Task<JsonElement> AssignAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonElement body,string actor,CancellationToken ct, bool optionalPlan = false, bool dpapiPlan = false, bool hostIntegrityPlan = false)
+    internal async Task<JsonElement> AssignAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonElement body,string actor,CancellationToken ct,
+        bool optionalPlan = false, bool dpapiPlan = false, bool hostIntegrityPlan = false, bool firewallPlan = false)
     {
         if (body.ValueKind==JsonValueKind.Object && body.TryGetProperty("password_detection_domain",out _)) return await PasswordDomainAsync(db,tx,body,actor,ct);
         if (body.ValueKind!=JsonValueKind.Object || body.EnumerateObject().Any(p=>p.Name is not ("agent_id" or "module_id" or "enabled" or "config" or "expected_revision"))
@@ -151,14 +152,15 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
             && config["allow_event_ids"] is JsonArray requestedIds
             && requestedIds.Any(id => id is JsonValue v && v.TryGetValue<int>(out var code)
-                && (!dpapiPlan && DcDpapiAudit.EventIds.Contains(code) || !hostIntegrityPlan && HostIntegrityAudit.EventIds.Contains(code))
+                && (!dpapiPlan && DcDpapiAudit.EventIds.Contains(code) || !hostIntegrityPlan && HostIntegrityAudit.EventIds.Contains(code)
+                    || !firewallPlan && DcFirewallAudit.EventIds.Contains(code))
                 && (priorAssignment?["enabled"]?.GetValue<bool>() != true
                     || (priorAssignment?["config"]?["allow_event_ids"] as JsonArray)?.Any(previous => JsonNode.DeepEquals(previous, id)) != true)))
             throw new AgentControlException("invalid_agent_module_config");
         var old = priorAssignment?["config"]?["channels"] as JsonObject;
         // A disabled key can still own a durable cursor. Keep it in the signed
         // shape to withhold incompatible assignments from earlier clients.
-        if (module == AdDcModule.ModuleId && old is not null && old.Any(p => DcCursor.AuthSmbLog(p.Key)
+        if (module == AdDcModule.ModuleId && old is not null && old.Any(p => DcCursor.FixedPositionLog(p.Key)
             && config["channels"]?[p.Key] is null))
             throw new AgentControlException("invalid_agent_module_config");
         // Only a verified audit-plan preview can activate an optional log.
@@ -175,7 +177,8 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         }
         if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
             && (AgentDcAuditConsent.NeedsUpgrade(config, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true,
-                AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent))
+                AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent),
+                AgentDcFirewallSupport.Supported(agent))
                 || config["allow_event_ids"] is JsonArray allowed
                     && AgentDcAuditConsent.UnavailableExplicitIds(agent) is { Length: > 0 } unavailable
                     && allowed.Any(id => id is JsonValue value && value.TryGetValue<int>(out var code) && unavailable.Contains(code)

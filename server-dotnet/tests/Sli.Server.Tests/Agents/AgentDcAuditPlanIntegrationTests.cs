@@ -171,16 +171,18 @@ public sealed class AgentDcAuditPlanIntegrationTests
         var control = new AgentClientControlService(audit, TimeProvider.System);
         var simulatedWindows = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
-        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false)
+        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool firewall = false)
         {
             await using var tx = await app.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(app, tx, ct);
             var subject = await identities.AuthenticateAsync(app, tx, certificate, false, ct);
             var wire = await control.CheckInAsync(app, tx, subject, ct, dcAuditClientV1: true, optionalLogs: optionalLogs,
-                dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, authSmb: authSmb, authSmbManagement: authSmbManagement, dpapi: dpapi, hostIntegrity: hostIntegrity);
+                dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, authSmb: authSmb, authSmbManagement: authSmbManagement,
+                dpapi: dpapi, hostIntegrity: hostIntegrity, firewall: firewall);
             Assert.Equal(authSmbManagement, wire[DcAuthSmbSettings.Capability]?.GetValue<bool>() == true);
             Assert.Equal(authSmb, wire[DcAuditPlan.AuthSmbCapability]?.GetValue<bool>() == true);
             Assert.Equal(optionalLogs, wire["dc_optional_logs"]?.GetValue<bool>() == true);
+            Assert.Equal(firewall, wire[DcFirewallAudit.Capability]?.GetValue<bool>() == true);
             var policy = AgentPolicy.Parse(wire, agent.ToString("D"), EventCatalog.Load());
             await control.ReportAsync(app, tx, subject, policy.Report("active"), ct);
             await diagnostics.WindowsAuditAsync(app, tx, subject, manager.Reconcile(policy, DateTimeOffset.UtcNow), ct);
@@ -609,7 +611,54 @@ public sealed class AgentDcAuditPlanIntegrationTests
         Assert.Contains(HostIntegrityAudit.Devices, confirmed.Control.DcAuditGroups!);
         Assert.Equal(0, simulatedWindows.Query([HostIntegrityAudit.DeviceRequirement.Guid])[HostIntegrityAudit.DeviceRequirement.Guid]);
         Assert.Empty(AdDcConfig.Parse((await IntegrityCheckIn(false)).AdDc!, EventCatalog.Load()).AllowEventIds!.Intersect(HostIntegrityAudit.EventIds));
-        Assert.True(JsonNode.DeepEquals(confirmed.AdDc, (await IntegrityCheckIn()).AdDc));
+        var afterIntegrity = await IntegrityCheckIn();
+        Assert.True(JsonNode.DeepEquals(confirmed.AdDc, afterIntegrity.AdDc));
+
+        Task<AgentPolicy> FirewallCheckIn(bool support = true) => CheckInAndReport(true, true, true, true,
+            authSmb: true, authSmbManagement: true, dpapi: true, hostIntegrity: true, firewall: support);
+        object FirewallRequest(AgentPolicy saved, string task) => new
+        {
+            agent_id = agent, expected_revision = saved.Revision, groups = new[] { task }, windows = (object?)null,
+        };
+        async Task<JsonNode> SaveFirewall(AgentPolicy saved, string task)
+        {
+            var proposed = await Send("/audit-plan", FirewallRequest(saved, task), HttpStatusCode.OK);
+            Assert.True(proposed["can_apply"]!.GetValue<bool>());
+            await Send("/audit-plan/apply", new { agent_id = agent, expected_revision = saved.Revision, groups = new[] { task },
+                windows = (object?)null, plan_sha256 = proposed["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+            return proposed;
+        }
+
+        Assert.True((await Send("/audit-plan", FirewallRequest(afterIntegrity, DcFirewallAudit.Blocks), HttpStatusCode.OK))
+            ["requires_agent_update"]!.GetValue<bool>());
+        await Send("/audit-plan", FirewallRequest(afterIntegrity, DcFirewallAudit.Blocks), HttpStatusCode.Forbidden, "explicit_deny", deniedToken);
+        simulatedWindows.Gpo = DcFirewallAudit.Channel;
+        simulatedWindows.InheritedAuditGuid = DcFirewallAudit.RejectedConnections.Guid;
+        var modernFirewall = await FirewallCheckIn();
+        var blockedChannel = await Send("/audit-plan", FirewallRequest(modernFirewall, DcFirewallAudit.Operational), HttpStatusCode.OK);
+        Assert.True(blockedChannel["channel_unavailable"]!.GetValue<bool>());
+        Assert.False(blockedChannel["can_apply"]!.GetValue<bool>());
+        await Send("/audit-plan", new { agent_id = agent, expected_revision = modernFirewall.Revision,
+            groups = new[] { DcFirewallAudit.Blocks }, windows = new { } }, HttpStatusCode.BadRequest, "invalid_agent_audit_plan");
+        var oldControl = (await State())["control"];
+        await SaveFirewall(modernFirewall, DcFirewallAudit.Blocks);
+        var blockedFlow = await FirewallCheckIn();
+        Assert.DoesNotContain(DcFirewallAudit.Blocks, blockedFlow.Control.DcAuditGroups ?? []);
+        Assert.Equal(0, simulatedWindows.Query([DcFirewallAudit.RejectedConnections.Guid])[DcFirewallAudit.RejectedConnections.Guid]);
+        var report = (await State())["report"]!["families"]!["domain_controller"]!["required"]!.AsArray();
+        Assert.Equal("managed_by_gpo", Assert.Single(report, row => row?["subcategory"]?.ToString() == DcFirewallAudit.RejectedConnections.Name)!["state"]!.ToString());
+        Assert.DoesNotContain(5157, AdDcConfig.Parse((await FirewallCheckIn(false)).AdDc!, EventCatalog.Load()).AllowEventIds!);
+
+        simulatedWindows.SetExisting(DcFirewallAudit.Channel, 1);
+        manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
+        await FirewallCheckIn();
+        await SaveFirewall(blockedFlow, DcFirewallAudit.Operational);
+        var operationalFirewall = await FirewallCheckIn();
+        Assert.True(AdDcConfig.Parse(operationalFirewall.AdDc!, EventCatalog.Load()).Channels[DcFirewallAudit.Channel]);
+        Assert.True(JsonNode.DeepEquals(oldControl, (await State())["control"]));
+        Assert.DoesNotContain(DcFirewallAudit.Channel, simulatedWindows.Writes);
+        Assert.Null((await FirewallCheckIn(false)).AdDc);
+        Assert.True(JsonNode.DeepEquals(operationalFirewall.AdDc, (await FirewallCheckIn()).AdDc));
     }
 
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));

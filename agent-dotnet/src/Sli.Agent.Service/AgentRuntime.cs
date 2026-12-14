@@ -282,8 +282,11 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             _snapshots ??= new SnapshotCapture(Path.Combine(_options.StateDir, "snapshots"), _files, snapshotReader ?? new DirectorySnapshotReader(), clock);
             if (state != "active") _snapshots.Cancel(clearFailures: true);
             var workstation = policy.Workstations is { } config ? WorkstationPolicy.Parse(config) : null;
+            var firewallSecurity = policy.FirewallAudit && policy.AdDc?["allow_event_ids"] is JsonArray explicitIds
+                ? explicitIds.Select(id => id!.GetValue<int>()).Where(DcFirewallAudit.SecurityIds.Contains).ToHashSet() : null;
             var source = eventSource ?? (OperatingSystem.IsWindows() ? new EventLogBookmarkSource(_catalog,
-                filterSecurity: policy.AdDc is not null, workstation: policy.AdDc is null ? workstation : null) : null);
+                filterSecurity: policy.AdDc is not null, workstation: policy.AdDc is null ? workstation : null,
+                firewallSecurity: firewallSecurity) : null);
             if (OperatingSystem.IsWindows()) _audit ??= new NativeWindowsAudit(Path.Combine(_options.StateDir, "audit"), _files);
             var fileDirectory = Path.Combine(_options.StateDir,"file-audit");
             if (_fileAudit is null && (policy.FileAuditRequest is not null || _files.ReadAll(Path.Combine(fileDirectory,"state.json")) is not null))

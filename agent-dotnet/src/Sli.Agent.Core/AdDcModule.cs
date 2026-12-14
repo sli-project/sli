@@ -36,7 +36,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         if (state.Next >= DcCursor.Rotation(shape).Count || state.Progress.Keys.Any(channel => !Config.Channels.ContainsKey(channel)))
         {
             var knownChannels = state.Progress.Keys.Concat(Config.Channels.Keys).ToHashSet(StringComparer.Ordinal);
-            bool fixedPositions = knownChannels.Any(DcCursor.AuthSmbLog);
+            bool fixedPositions = knownChannels.Any(DcCursor.FixedPositionLog);
             var core = !fixedPositions && state.Next >= DcCursor.DfsChannels.Count || knownChannels.Any(DcCursor.NineChannelLog)
                 ? DcCursor.SupportedChannels
                 : !fixedPositions && state.Next >= DcCursor.Channels.Count || knownChannels.Contains(DcCursor.DfsReplication)
@@ -122,6 +122,13 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 if (reduced is null) allowed = false;
                 else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
             }
+            if (channel == "Security" && code is int firewallId && DcFirewallAudit.Matches(firewallId, channel, provider))
+            {
+                var reduced = allowed && Config.AllowEventIds is not null ? DcFirewallAudit.Minimize(native) : null;
+                if (reduced is null) allowed = false;
+                else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
+            }
+            if (channel == DcFirewallAudit.Channel && Config.AllowEventIds is null) allowed = false;
             bool ldap = code is int ldapId && DcLdapAudit.Matches(ldapId, channel, provider);
             bool certificates = code is int certificateId && DcKerberosCertificateAudit.Matches(certificateId, channel, provider);
             if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed))

@@ -9,7 +9,8 @@ namespace Sli.Agent.Core;
 public static class EventQueries
 {
     /// <summary>Use exact IDs for optional DC logs and a compact prefilter for Security and DFS Replication.</summary>
-    public static string? CatalogFilter(string channel, ChannelProgress progress, EventCatalog catalog)
+    public static string? CatalogFilter(string channel, ChannelProgress progress, EventCatalog catalog,
+        IReadOnlySet<int>? firewallSecurity = null)
     {
         if (DcCursor.Optional(channel))
         {
@@ -19,7 +20,7 @@ public static class EventQueries
         }
         if (channel is not ("Security" or DcCursor.DfsReplication)) return null;
         var groups = new List<List<int>>();
-        foreach (var id in catalog.EventIds(channel))
+        foreach (var id in catalog.EventIds(channel).Where(id => channel != "Security" || !DcFirewallAudit.SecurityIds.Contains(id)))
         {
             // Keep 4662 separate so its neighbouring file-access events never widen the DC query.
             if (groups.Count > 0 && id - groups[^1][^1] <= 16 && id != 4662 && groups[^1][^1] != 4662) groups[^1].Add(id);
@@ -28,13 +29,15 @@ public static class EventQueries
         var terms = groups.Select(group => group.Count == 1
             ? $"EventID={group[0]}"
             : $"(EventID >= {group[0]} and EventID <= {group[^1]})").ToList();
+        if (channel == "Security" && firewallSecurity is not null)
+            terms.AddRange(DcFirewallAudit.SecurityIds.Where(firewallSecurity.Contains).Select(id => $"EventID={id}"));
         // A pre-upgrade bookmark may point at a filtered-out event: keep that anchor queryable.
         if (progress.Bookmark.Length > 0 && progress.RecordId is { } anchor) terms.Add($"EventRecordID={anchor}");
         return string.Join(" or ", terms);
     }
 
-    public static string Build(string channel, ChannelProgress progress, EventCatalog catalog) =>
-        Build(progress, CatalogFilter(channel, progress, catalog));
+    public static string Build(string channel, ChannelProgress progress, EventCatalog catalog, IReadOnlySet<int>? firewallSecurity = null) =>
+        Build(progress, CatalogFilter(channel, progress, catalog, firewallSecurity));
 
     public static string BuildWorkstation(string channel, ChannelProgress progress, WorkstationPolicy policy)
     {

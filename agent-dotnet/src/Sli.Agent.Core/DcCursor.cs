@@ -28,16 +28,18 @@ public sealed class DcCursor
     public const string Ntlm = "Microsoft-Windows-NTLM/Operational";
     public const string AuthenticationPolicy = "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController";
     public const string SmbAudit = "Microsoft-Windows-SMBServer/Audit";
-    public static readonly IReadOnlyList<string> Extensions = [Ntlm, AuthenticationPolicy, SmbAudit];
+    private static readonly IReadOnlyList<string> AuthSmbRotation = [.. SupportedChannels, Ntlm, AuthenticationPolicy, SmbAudit];
+    public static readonly IReadOnlyList<string> Extensions = [Ntlm, AuthenticationPolicy, SmbAudit, DcFirewallAudit.Channel];
     public static bool AuthSmbLog(string? channel) => channel is AuthenticationPolicy or SmbAudit;
+    public static bool FixedPositionLog(string? channel) => AuthSmbLog(channel) || channel == DcFirewallAudit.Channel;
     public static readonly IReadOnlyList<string> AllChannels = [.. SupportedChannels, .. Extensions];
     public static bool NineChannelLog(string? channel) => channel is Laps or DnsAudit;
-    public static bool Optional(string? channel) => NineChannelLog(channel) || channel == Ntlm || AuthSmbLog(channel);
+    public static bool Optional(string? channel) => NineChannelLog(channel) || channel == Ntlm || FixedPositionLog(channel);
 
     // The first extension used a contiguous rotation relative to its signed core.
     // New extension positions are fixed, including gaps for unassigned logs.
     public static IReadOnlyList<string> Rotation(IReadOnlyList<string> signedShape) =>
-        signedShape.Any(AuthSmbLog) ? AllChannels : signedShape;
+        signedShape.Contains(DcFirewallAudit.Channel) ? AllChannels : signedShape.Any(AuthSmbLog) ? AuthSmbRotation : signedShape;
 
     public int Next { get; set; }
 

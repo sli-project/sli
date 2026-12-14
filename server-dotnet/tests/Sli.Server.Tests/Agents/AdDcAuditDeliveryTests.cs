@@ -510,13 +510,15 @@ public sealed class AdDcAuditDeliveryTests
             DcCursor.AuthenticationPolicy => [Native(105, name, "Microsoft-Windows-Kerberos-Key-Distribution-Center", 1, null, null)],
             DcCursor.SmbAudit => [Native(3000, name, "Microsoft-Windows-SMBServer", 1, null, null)],
             DcCursor.Ntlm => [Native(8004, name, "Microsoft-Windows-Security-Netlogon", 1, null, null)],
+            DcFirewallAudit.Channel => [Native(2004, name, DcFirewallAudit.OperationalProvider, 1, "RuleName", "private-rule")],
             _ => throw new InvalidOperationException("Only explicit extension channels may be read")
         });
         JsonObject Config(params string[] extras) => new() {
             ["source_name"] = Source, ["connect_address"] = Source,
             ["channels"] = new JsonObject(DcCursor.SupportedChannels.Take(size).Select(name =>
                 KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(false)))
-                .Concat(extras.Select(name => KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(true)))))
+                .Concat(extras.Select(name => KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(true))))),
+            ["allow_event_ids"] = extras.Contains(DcFirewallAudit.Channel) ? new JsonArray(2004) : null,
         };
         Sample Step(JsonObject config, Sample? previous, string expectedChannel, int expectedNext)
         {
@@ -531,9 +533,45 @@ public sealed class AdDcAuditDeliveryTests
         var ntlm = Step(Config(DcCursor.Ntlm), null, DcCursor.Ntlm, 0);
         var kerb = Step(Config(DcCursor.AuthenticationPolicy), ntlm, DcCursor.AuthenticationPolicy, 11);
         var smb = Step(Config(DcCursor.SmbAudit, DcCursor.AuthenticationPolicy), kerb, DcCursor.SmbAudit, 0);
-        var cursor = DcCursor.Parse(smb.CursorAfter);
+        Assert.Equal(new[] { DcCursor.Ntlm, DcCursor.AuthenticationPolicy, DcCursor.SmbAudit }.Order(), DcCursor.Parse(smb.CursorAfter).Progress.Keys.Order());
+        var firewall = Step(Config(DcFirewallAudit.Channel), smb, DcFirewallAudit.Channel, 0);
+        var cursor = DcCursor.Parse(firewall.CursorAfter);
         Assert.Equal(DcCursor.Extensions.Order(), cursor.Progress.Keys.Order());
         Assert.All(cursor.Progress.Values, progress => Assert.Equal(1, progress.RecordId));
+        Assert.DoesNotContain("private-rule", firewall.Payload.ToJsonString());
+    }
+
+    [Fact]
+    public void Firewall_security_block_is_reduced_before_spool_ingress_and_short_storage()
+    {
+        const string provider = DcFirewallAudit.SecurityProvider;
+        var xml = EventXml.ParseBounded(Native(5157, "Security", provider, 1, "SourceAddress", "198.51.100.87"));
+        XElement Field(string name, string value) => new(Event + "Data", new XAttribute("Name", name), value);
+        xml.Element(Event + "System")!.Add(new XElement(Event + "Version", "1"));
+        xml.Element(Event + "EventData")!.Add(Field("Direction", "%%14592"), Field("Protocol", "6"),
+            Field("Application", @"C:\Synthetic\private.exe"), Field("RemoteUserID", "S-1-5-21-11-22-33-4444"));
+        string native = xml.ToString(SaveOptions.DisableFormatting);
+        var settings = new JsonObject { ["source_name"] = Source, ["connect_address"] = Source, ["allow_event_ids"] = new JsonArray(5157) };
+        var catalog = EventCatalog.Load();
+        var dc = new AdDcModule(Host, AdDcConfig.Parse(settings, catalog), new FixedSource(_ => [native]), catalog);
+        var sample = dc.Collect(null, Now).Sample!;
+        var envelope = Bind(sample, 1);
+        var normalized = AgentAdDcValidator.NormalizePolicy(settings, false);
+        var record = Assert.IsType<JsonObject>(Assert.Single(AgentAdDcValidator.Validate(envelope, sample.Payload, normalized, Source)));
+        Assert.DoesNotContain("198.51.100.87", record.ToJsonString());
+        Assert.DoesNotContain("private.exe", record.ToJsonString());
+        Assert.DoesNotContain("S-1-5-21", record.ToJsonString());
+        var projected = Assert.IsType<ShortEventRow>(ShortEventRow.Create(501, 7, record, Direct4624Projection.Create(record), 44));
+        Assert.Equal("%%14592", projected.Fields["Direction"]);
+        Assert.Equal("6", projected.Fields["Protocol"]);
+        Assert.Null(projected.Actor);
+        Assert.Null(projected.Source);
+        Assert.Single(AgentAdDcValidator.RevalidateAdmitted(envelope, sample.Payload, Source));
+        sample.Payload["records"]![0]!["payload"] = EventXml.Parse(native, Source, Source, "Security");
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.RevalidateAdmitted(envelope, sample.Payload, Source));
+        settings.Remove("allow_event_ids");
+        var legacy = new AdDcModule(Host, AdDcConfig.Parse(settings, catalog), new FixedSource(_ => [native]), catalog);
+        Assert.Empty(legacy.Collect(null, Now).Sample!.Payload["records"]!.AsArray());
     }
 
     private static JsonArray Receive(string channel, params string[] native)

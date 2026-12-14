@@ -425,3 +425,43 @@ levels do not establish Outlook involvement or disclosure of credentials. The cu
 workstation profile omits that log. Domain controller records alone cannot identify
 the client process. Attribution would require a verified Windows event template,
 separate consent and evidence of process identity.
+
+## Firewall observations on a domain controller
+
+Open **Administration → Agents → Windows audit** on a controller with an active
+DC module and a compatible MSI. Select the task, preview the exact channel and
+event IDs, then apply. Wait for the agent to confirm the applied revision. The
+tasks are independent and require an explicit choice. Enrollment leaves them off.
+
+| Task and source | Included events | Required Windows setting |
+| --- | --- | --- |
+| Firewall policy and errors, `Security` | `4954` applied Group Policy, `4957` rejected rule, `4958` rule referring to an unavailable component, `5027` policy read failure, `5028` policy parse failure | MPSSVC Rule-Level Policy Change (success and failure) and Other System Events (failure) |
+| Connections blocked by Windows Filtering Platform, `Security` | `5157` records a blocked connection. Volume depends on traffic and local policy. | Filtering Platform Connection (failure) |
+| Firewall rule and profile changes, `Microsoft-Windows-Windows Firewall With Advanced Security/Firewall` | `2004`/`2097` addition, `2005` edit, `2006` deletion, `2008` applied Group Policy, `2009` failed to load Group Policy, `2010` profile change, `2032` defaults restored, `2033` rules removed from a policy store, `2084` failure applying a rule that uses dynamic addresses | The provider channel must be available and enabled. Event templates and availability vary by Windows version. |
+
+For `Security`, the pane shows the effective audit setting after the assignment
+has been applied. Configure missing audit settings through the policy that owns
+the controller. If the Firewall channel is unavailable, disabled or controlled
+by Group Policy, the pane reports the reason and blocks its collection task.
+SLI records observations. Firewall rules, profiles, the Windows audit policy
+and the Event Log configuration remain under Windows administration in this version.
+[Microsoft Advanced Audit Policy](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/plan/security-best-practices/advanced-audit-policy-configuration)
+
+The inclusive `2004–2097` range crosses provider channels and templates. This
+profile collects the explicit IDs in the table. It excludes FirewallVerbose,
+ConnectionSecurity (IPsec), ConnectionSecurityVerbose, Network Isolation and
+System identities, as well as other events in the Firewall channel. Event `2011`
+concerns a notification and cannot stand in for `5157`. `2042` from the firewall
+provider belongs to System. Older code `2042` from Active Directory Domain Services
+has a separate meaning. Connection successes such as `5156` and packet drops
+such as `5152` remain outside this profile.
+[Microsoft Filtering Platform Connection audit](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/audit-filtering-platform-connection)
+
+The event journal keeps the source, time and event identity. On known templates
+it also keeps the numeric error code, or the direction and protocol for `5157`.
+Accounts, rule text, application paths, endpoint addresses and ports are omitted.
+Observations contribute to firewall review (I33). There is no new installed Sigma
+rule for firewall activity (I44). A quiet journal can reflect scope, Windows audit
+settings, unsupported templates or an absence of matching events. The scope of this
+release is the DC role. Workstation collection and Windows audit management require
+separate support.

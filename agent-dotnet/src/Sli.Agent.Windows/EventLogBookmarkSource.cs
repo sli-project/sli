@@ -15,7 +15,7 @@ namespace Sli.Agent.Windows;
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecurity = true,
-    WorkstationPolicy? workstation = null) : IEventLogSource
+    WorkstationPolicy? workstation = null, IReadOnlySet<int>? firewallSecurity = null) : IEventLogSource
 {
     /// <summary>The Python agent waits 1 s at the tail and 5 s while scanning a time-bounded first read.</summary>
     private static readonly TimeSpan TailWait = TimeSpan.FromSeconds(1);
@@ -49,7 +49,7 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
     private List<EventRow>? ReadRows(string channel, ChannelProgress progress, int limit, ref string stage, long? anchor)
     {
         var selector = workstation is not null ? EventQueries.BuildWorkstation(channel, progress, workstation)
-            : filterSecurity ? EventQueries.Build(channel, progress, catalog)
+            : filterSecurity ? EventQueries.Build(channel, progress, catalog, firewallSecurity)
             : progress.RecordId is { } id ? $"*[System[EventRecordID {(progress.Bookmark.Length > 0 ? ">=" : ">")} {id.ToString(System.Globalization.CultureInfo.InvariantCulture)}]]" : "*";
         var query = new EventLogQuery(channel, PathType.LogName, selector) { TolerateQueryErrors = false };
         using var reader = new EventLogReader(query) { BatchSize = Math.Clamp(limit, 1, 1024) };
@@ -80,6 +80,8 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
         string[] names = channel switch {
             DcCursor.DnsAudit => ["Zone", "Type"],
             DcCursor.Ntlm => ["SChannelName", "WorkstationName", "RemoteClientMachine", "AccountMachine", "ServerName", "NegotiatedFlags"],
+            DcFirewallAudit.Channel => ["ErrorCode"],
+            "Security" when firewallSecurity?.Count > 0 => ["ErrorCode", "Direction", "Protocol"],
             _ => []
         };
         using var fieldsSelector = names.Length == 0 ? null : new EventLogPropertySelector(
@@ -92,7 +94,8 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
             using var record = reader.ReadEvent(wait);
             if (record is null) break;
             stage = "render";
-            var xml = DcCursor.Optional(channel) ? OptionalXml(record, fieldsSelector, names)
+            var xml = DcCursor.Optional(channel) || channel == "Security" && DcFirewallAudit.SecurityIds.Contains(record.Id)
+                ? OptionalXml(record, fieldsSelector, names)
                 : EventRecordProjection.RenderRecord(channel, record.Id, () => (record.LogName, record.ProviderName, record.Version, record.RecordId,
                     record.TimeCreated, record.Keywords), record.ToXml,
                     () => record.MachineName, () => sessionSelector is not null && record is EventLogRecord session
@@ -116,6 +119,8 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
             new XElement(ns + "Computer", record.MachineName));
         if (record.LogName == DcCursor.Ntlm && record.Version == 0)
             system.Add(new XElement(ns + "Version", "0"));
+        if (DcFirewallAudit.Matches(record.Id, record.LogName, record.ProviderName) && record.Version is byte version)
+            system.Add(new XElement(ns + "Version", version));
         var fields = new XElement(ns + "EventData");
         if (selector is not null && record is EventLogRecord source)
         {

@@ -11,6 +11,8 @@ public static class DcOptionalEvent
     {
         XNamespace ns = EventXml.Namespace;
         var root = EventXml.ParseBounded(xml);
+        if (channel == DcFirewallAudit.Channel)
+            return EventXml.NativeChannel(root) == channel ? DcFirewallAudit.Minimize(root) : null;
         if (!DcCursor.Optional(channel) || root.Elements(ns + "System").Take(2).ToArray() is not [var system]) return null;
         XElement? Field(string key) => system.Elements(ns + key).Take(2).ToArray() is [var e] && !e.HasElements ? e : null;
         if (!int.TryParse(Field("EventID")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int id)) return null;

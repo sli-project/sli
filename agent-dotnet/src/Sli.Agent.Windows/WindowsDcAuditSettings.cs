@@ -32,7 +32,7 @@ public sealed partial class WindowsAuditApi
 
     public string DcSettingOwnership(string name)
     {
-        bool channel = DcAuditPlan.CanEnableWindowsChannel(name) || DcCursor.AuthSmbLog(name);
+        bool channel = DcAuditPlan.CanEnableWindowsChannel(name) || DcCursor.AuthSmbLog(name) || name == DcFirewallAudit.Channel;
         string? smb = DcAuthSmbSettings.CanManage(name) ? WindowsSmbAuditSettings.Property(name) : null;
         if (!channel && smb is null && name is not (DcAuditPlan.ScriptBlock
             or DcAuditPlan.ModuleLogging or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights))
