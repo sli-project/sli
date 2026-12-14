@@ -7,7 +7,7 @@ import {
   periodBounds, type FilterValues, type PeriodValue, type TableColumn,
 } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
-import { browserTimeZone, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
+import { browserTimeZone, createDateTimeFormatter, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
 import { preserveNavigationView } from "../navigation";
@@ -471,13 +471,13 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     event.stopPropagation();
     setExpanded(expanded === id ? "" : id);
   };
+  const date = createDateTimeFormatter(timeZone, { withTime: false, withYear: false });
+  const clock = createDateTimeFormatter(timeZone, { timeOnly: true, seconds: true });
   const rangeTime = (row: Change) => {
-    const date = (value: string) => formatDateTime(value, timeZone, { withTime: false, withYear: false });
-    const clock = (value: string) => formatDateTime(value, timeZone, { timeOnly: true, seconds: true });
     const last = date(row.time);
     if (row.count <= 1 || !row.first) return `${last} ${clock(row.time)}`;
-    const first = date(row.first);
     if (Math.floor(Date.parse(row.first) / 60_000) === Math.floor(Date.parse(row.time) / 60_000)) return `${last} ${clock(row.time)}`;
+    const first = date(row.first);
     return `${first} ${clock(row.first)}–${first === last ? "" : `${last} `}${clock(row.time)}`;
   };
   const problemHref = (row: Change) => row.problemId ? `/app/report/security.problems?${new URLSearchParams({

@@ -8,6 +8,7 @@ import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-t
 import { localeRuntime, setLocale } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { TimeZoneContext } from "../../shared/time-zone";
+import { PageHeaderContext } from "../../design-system/PageHeader";
 import { ReportRenderer } from "./ReportRenderer";
 
 const key = "security.events.chains";
@@ -86,6 +87,38 @@ function openReport(noValues = false, collection?: ReportResultDto["coverage"],
   </QueryClientProvider>);
   return requests;
 }
+
+it("waits for the granted definition without mounting the workspace domain picker", async () => {
+  const workspacePicker = vi.fn(() => null);
+  const requests: URL[] = [];
+  let grant!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { grant = resolve; });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), window.location.origin);
+    requests.push(url);
+    if (url.pathname === `/api/v2/reports/${key}`) return pending;
+    return Response.json({
+      contract_id: "sli.report-result.v2", report_key: key, state: "empty", items: [],
+      window: windowBounds, has_more: false, filtered_count: 0, coverage: {}, metrics: [], limitations: [], filter_options: {},
+    });
+  }));
+  render(<QueryClientProvider client={new QueryClient()}>
+    <PageHeaderContext.Provider value={{ domain: workspacePicker }}>
+      <ReportRenderer reportKey={key} initialSearch="?domain=7&period=30d"/>
+    </PageHeaderContext.Provider>
+  </QueryClientProvider>);
+  await waitFor(() => expect(requests.map(({ pathname }) => pathname)).toEqual([`/api/v2/reports/${key}`]));
+  expect(workspacePicker).not.toHaveBeenCalled();
+  grant(Response.json(definition));
+  await screen.findByText("No domain changes in the selected period");
+  expect(screen.getByRole("button", { name: /example\.test/ })).toBeTruthy();
+  expect(requests).toHaveLength(2);
+  const { pathname, searchParams } = requests[1];
+  expect(pathname).toBe(`/api/v2/reports/${key}/data`);
+  expect(searchParams.get("domain")).toBe("7");
+  expect(Date.parse(searchParams.get("to")!) - Date.parse(searchParams.get("from")!)).toBe(30 * 86_400_000);
+  expect(workspacePicker).not.toHaveBeenCalled();
+});
 
 it.each([
   ["event_id", "4728", "empty"],

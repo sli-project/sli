@@ -56,13 +56,25 @@ export function utcToLocalDateTimeInput(value: string | null | undefined, timeZo
 const intlLocale = () => (getLocale() === "en" ? "en-US" : "ru-RU");
 
 export type DateTimeFormatOptions = { withTime?: boolean; seconds?: boolean; withYear?: boolean; timeOnly?: boolean };
+type DateTimeValue = string | Date | null | undefined;
+
+/** Reuse Intl instances within one table render, never the formatted values. */
+export function createDateTimeFormatter(timeZone: DisplayTimeZone, options: DateTimeFormatOptions) {
+  const formats = new Map<string, Intl.DateTimeFormat>();
+  const settings = { ...options };
+  return (value: DateTimeValue) => renderDateTime(value, timeZone, settings, formats);
+}
 
 /**
  * The single date/time formatter for the UI.
  * ru: 21.10.2026, 14:05   en: Oct 21, 2026, 2:05 PM (month name, so 10/11 never reads as day/month).
  * An absent value is the empty-value dash; a bad time zone is reported, never silently ignored.
  */
-export function formatDateTime(value: string | Date | null | undefined, timeZone: DisplayTimeZone | undefined = "browser", options: DateTimeFormatOptions = {}) {
+export function formatDateTime(value: DateTimeValue, timeZone: DisplayTimeZone | undefined = "browser", options: DateTimeFormatOptions = {}) {
+  return renderDateTime(value, timeZone, options);
+}
+
+function renderDateTime(value: DateTimeValue, timeZone: DisplayTimeZone, options: DateTimeFormatOptions, formats?: Map<string, Intl.DateTimeFormat>) {
   const { withTime = true, seconds = false, withYear = true, timeOnly = false } = options;
   if (value === null || value === undefined || value === "") return EMPTY_VALUE;
   const calendarDay = typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
@@ -74,15 +86,19 @@ export function formatDateTime(value: string | Date | null | undefined, timeZone
   if (sourceDay && new Date(`${sourceDay}T00:00:00Z`).toISOString().slice(0, 10) !== sourceDay) return EMPTY_VALUE;
   if (calendarDay && !withTime) timeZone = "UTC";
   if (timeZone.startsWith(UNAVAILABLE_TIME_ZONE_PREFIX)) return t("operations.dateTime.zoneUnavailable", { zone: timeZone.slice(UNAVAILABLE_TIME_ZONE_PREFIX.length) });
-  const en = getLocale() === "en";
+  const locale = intlLocale();
+  const en = locale === "en-US";
   try {
-    return new Intl.DateTimeFormat(intlLocale(), {
+    const key = formats ? `${locale}/${timeZone}` : "";
+    const formatter = formats?.get(key) ?? new Intl.DateTimeFormat(locale, {
       timeZone: timeZone === "browser" ? undefined : timeZone,
       ...(timeOnly ? { hour: "2-digit" as const, minute: "2-digit" as const, ...(seconds ? { second: "2-digit" as const } : {}), hourCycle: "h23" as const } : {
       ...(withYear ? { year: "numeric" as const } : {}), month: en ? "short" : "2-digit", day: en ? "numeric" : "2-digit",
       ...(withTime ? { hour: en ? "numeric" : "2-digit", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}), hourCycle: en ? "h12" : "h23" } : {}),
       }),
-    }).format(instant);
+    });
+    formats?.set(key, formatter);
+    return formatter.format(instant);
   } catch {
     return t("operations.dateTime.zoneUnavailable", { zone: timeZone });
   }
