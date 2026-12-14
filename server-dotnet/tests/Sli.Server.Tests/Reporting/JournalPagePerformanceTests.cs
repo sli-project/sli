@@ -72,6 +72,11 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");
     }
 
+    private sealed class ExistingConnection(NpgsqlConnection connection) : IPostgresConnectionFactory
+    {
+        public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => Task.FromResult(connection);
+    }
+
     private sealed record Measurement(string Statement, long Blocks, double Milliseconds, string[] Indexes);
 
     private sealed class PlannedConnections(SqlPostgresFixture fixture, bool nested = false, bool trace = false) : IPostgresConnectionFactory
@@ -475,20 +480,20 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
         var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
         async Task<JsonObject> Read(string code, JournalPart part, string scope = "", string? cursor = null,
-            bool collapse = false, bool hide = false, int limit = 1)
+            bool collapse = false, bool hide = false, int limit = 1, bool mixed = false, IReportSession? session = null)
         {
             var query = new Dictionary<string, string>
             {
-                ["time_from"] = end.AddDays(-1).ToString("O", CultureInfo.InvariantCulture),
+                ["time_from"] = end.AddDays(mixed ? -2 : -1).ToString("O", CultureInfo.InvariantCulture),
                 ["time_to"] = end.ToString("O", CultureInfo.InvariantCulture),
                 ["q"] = code,
             };
             if (cursor is not null) query["cursor"] = cursor;
-            await using var db = await database.OpenAsync(false, ct);
-            return await JournalPage.ReadAsync(db, new ReportQuery(), scope, new JsonObject(),
+            await using var owned = session is null ? await database.OpenAsync(false, ct) : null;
+            return await JournalPage.ReadAsync(session ?? owned!, new ReportQuery(), scope, new JsonObject(),
                 ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
                 query, Options with { Collapse = collapse, PageOnly = part == JournalPart.Rows, IncludePeriodMetadata = true,
-                    HideOpenEvidenceFor = hide ? access : null, Part = part }, limit, end.AddDays(-2), ct);
+                    HideOpenEvidenceFor = hide ? access : null, Part = part }, limit, end.AddDays(mixed ? -1 : -2), ct);
         }
 
         var first = await Read("4624", JournalPart.Rows);
@@ -585,6 +590,59 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             Assert.Equal(rows.Count, summary.Number("filtered_count"));
             Assert.Equal(5, summary.Number("journal_event_count"));
         }
+
+        seed.CommandText = """
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 770004,@end-interval '10 seconds',4672,domain_id,computer,method,'{}','{"SubjectLogonId":"0x8"}'
+            from event_hot where event_id=770004;
+            select create_event_storage_partitions((@end at time zone 'UTC')::date-2,(@end at time zone 'UTC')::date-2);
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            values((@end at time zone 'UTC')::date-2,sha256('numeric-summary'::bytea),4624,1,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                '{}',7,@end-interval '47 hours',@end-interval '46 hours');
+            """;
+        await seed.ExecuteNonQueryAsync(ct);
+        foreach (bool collapse in new[] { false, true })
+        {
+            var privileges = await Read("4672", JournalPart.Rows, collapse: collapse);
+            var standalone = Assert.Single(privileges.Array("items"));
+            Assert.Equal(770004, standalone.Number("id"));
+            Assert.Null(standalone!["journal_action"]);
+            Assert.NotEmpty(privileges.Text("next_cursor"));
+            var next = await Read("4672", JournalPart.Rows, cursor: privileges.Text("next_cursor"), collapse: collapse);
+            var paired = Assert.Single(next.Array("items"));
+            Assert.Equal(770001, paired.Number("id"));
+            Assert.Equal("privileged_logon", paired!["journal_action"]!.GetValue<string>());
+            Assert.Null(next["next_cursor"]);
+            var totals = await Read("4672", JournalPart.Summary, collapse: collapse);
+            Assert.Equal(3, totals.Number("journal_event_count"));
+            Assert.Equal(2, totals.Number("filtered_count"));
+            Assert.Equal(2, totals["journal_counts"]!.Number("service"));
+            var hidden = await Read("4672", JournalPart.Summary, collapse: collapse, hide: true);
+            Assert.Equal(1, hidden.Number("journal_event_count"));
+            var survivor = Assert.Single((await Read("4672", JournalPart.Rows, collapse: collapse, hide: true)).Array("items"));
+            Assert.Equal(standalone!["time_created_utc"]!.ToString(), survivor!["time_created_utc"]!.ToString());
+            Assert.Equal(0, (await Read("4672", JournalPart.Summary, "where server.id<>900001", collapse: collapse)).Number("journal_event_count"));
+            var mixed = await Read("4624", JournalPart.Summary, collapse: collapse, mixed: true);
+            Assert.Equal(12, mixed.Number("journal_event_count"));
+            Assert.Equal(collapse ? 4 : 5, mixed.Number("filtered_count"));
+            var full = await Read("4624", JournalPart.Full, collapse: collapse, mixed: true, limit: 10);
+            Assert.Equal(full.Array("items").Count, mixed.Number("filtered_count"));
+            Assert.True(JsonNode.DeepEquals(full["journal_counts"], mixed["journal_counts"]));
+        }
+
+        // Use the very same backend after COMMIT, before closing or resetting
+        // its connection. SET LOCAL must not affect the next request.
+        await using var connection = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        await using var setting = new NpgsqlCommand("show enable_nestloop", connection);
+        var original = await setting.ExecuteScalarAsync(ct);
+        await using var session = await new ReportDatabase(new ExistingConnection(connection)).OpenAsync(false, ct);
+        await Read("4771", JournalPart.Summary, session: session);
+        Assert.Equal(original, await setting.ExecuteScalarAsync(ct));
+        await Read("4672", JournalPart.Summary, session: session);
+        Assert.Equal("off", await setting.ExecuteScalarAsync(ct));
+        await session.CommitAsync(ct);
+        Assert.Equal(original, await setting.ExecuteScalarAsync(ct));
     }
 
     [Fact]

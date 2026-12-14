@@ -405,7 +405,7 @@ internal static partial class JournalPage
         // window. Plan that read before joining the journal projections.
         // Fixed service events cannot appear in the overview or pair with its logons.
         string eventWhere = overview is null ? where : where + (where.Length == 0 ? " where " : " and ") + $"not ({fixedService})";
-        string ScopedRows(string name, string rowFilter) => $"""
+        string ScopedRows(string name, string rowFilter, bool resolveLocalAccount = true) => $"""
                 select event.id,event.time_created_utc,event.event_id,event.domain_id,event.server_id,
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
                        event.day,event.event_count,event.first_seen_utc,event.last_seen_utc,event.summary_key,
@@ -445,7 +445,7 @@ internal static partial class JournalPage
                 {ScopedSource(name)}
                 cross join lateral (select coalesce(nullif(event.computer,''),server.hostname) as computer) origin
                 {SubjectJoin(accounts, workstation)}
-                {ConnectionJoin(accounts, stationDetails)}
+                {ConnectionJoin(accounts, stationDetails, resolveLocalAccount)}
                 {rowFilter}
             """;
         // A numeric summary still needs both witnesses, their service classification,
@@ -454,21 +454,22 @@ internal static partial class JournalPage
         bool numericSummary = summaryOnly && pairActions && searchCode is 4624 or 4672 or 4771 &&
             options.View == "all" && options.Finding is null && !stationActivity &&
             options.Expand is null && !options.SourceExport;
-        string projection = numericSummary ? """
-            id,time_created_utc,event_id,domain_id,server_id,channel,provider_name,event_count,
-            journal_category,journal_result,journal_search_match,logon_session,journal_server_role,
-            auth_package,local_account_key,journal_address,journal_workstation
+        // The summaries above never include a 4625/4776 pair. Their only
+        // possible repeating action is a 4624, with or without its 4672.
+        string projection = numericSummary ? $"""
+            id,time_created_utc,event_id,domain_id,server_id,channel,({NativeSecurity}) as native_security,event_count,
+            journal_category,journal_result,journal_search_match,logon_session,journal_address
             """ : "*";
         if (numericSummary && groupRepeats)
             projection += """
                 ,journal_account,journal_account_sid,journal_computer,journal_logon_type,
-                journal_status,journal_substatus,journal_service_name,journal_service_change,
-                journal_process,journal_parent_process,workstation_event,journal_initiator
+                journal_status,journal_substatus
                 """;
         string statement = $"""
             with short_events as {(stationPage ? "materialized " : "")}({source}),
             scoped as (
-                {ScopedRows("short_events", eventWhere)}
+                {ScopedRows("short_events", eventWhere, resolveLocalAccount: !numericSummary || start < boundary)}
+                {(numericSummary ? "offset 0" : "")}
             ),
             candidates as materialized (
                 select {projection},{service} as journal_service from scoped
@@ -632,7 +633,7 @@ internal static partial class JournalPage
         // Exact totals and column variation require a separate full-period read.
         bool metadata = options.Overview is null && !pageOnly && options.Expand is null && options.Before is null;
         bool includeTotals = metadata && security;
-        if (pairActions) statement += searchKinds?.Length == 1 ? NoPairs : PairMatches(servicePage, population);
+        if (pairActions) statement += searchKinds?.Length == 1 ? NoPairs : PairMatches(servicePage, population, numericSummary);
         HashSet<(long Server, string Channel)>? allowedOrigins = null;
         HashSet<string>? originChannels = null;
         Dictionary<long, int>? nonOpenFindings = null;
@@ -712,7 +713,7 @@ internal static partial class JournalPage
                                 """ : "")}
                             ) hidden
                         ),
-                        admitted as {(includeTotals ? "materialized " : "not materialized ")}(
+                        admitted as {(includeTotals && !numericSummary ? "materialized " : "not materialized ")}(
                             select * from candidates event
                             where not exists(select 1 from hidden_events hidden where hidden.id=event.id and hidden.time_created_utc=event.time_created_utc)
                         )
@@ -771,11 +772,19 @@ internal static partial class JournalPage
         }
         else if (pairActions)
         {
-            string pairedSearch = search.Length > 0 ? """
+            // A 4624 can only be the primary witness. For its exact summary the
+            // visible actions are already known after admission. Only the source
+            // totals also need the companion rows and their service classification.
+            bool primarySummary = numericSummary && searchCode == 4624;
+            string pairedSearch = primarySummary ? "where candidate.journal_search_match or pairs.search_match"
+                : search.Length > 0 ? """
                 where candidate.journal_search_match or pairs.search_match
                    or exists(select 1 from pairs primary_pair where primary_pair.primary_id=candidate.id
                              and primary_pair.primary_time=candidate.time_created_utc and primary_pair.search_match)
                 """ : "";
+            string selected = primarySummary
+                ? $"select *,false as is_companion from {population} where journal_search_match"
+                : $"select * from classified {categoryWhere}";
             statement += $"""
                 , classified as not materialized (
                     select candidate.*,coalesce(pairs.primary_service,candidate.journal_service) as action_service,
@@ -784,19 +793,18 @@ internal static partial class JournalPage
                         and pairs.companion_time=candidate.time_created_utc
                     {pairedSearch}
                 ),
-                selected as (select * from classified {categoryWhere})
+                selected as ({selected})
                 """;
             if (!numericSummary || groupRepeats)
                 statement += PairedActions(stationActivity, groupRepeats,
-                    options.View == "service" || options.Finding is not null && options.View == "all");
+                    options.View == "service" || options.Finding is not null && options.View == "all", numericSummary);
             population = "classified";
             if (numericSummary)
                 // A null key is one independent action, not one shared group.
                 statement += groupRepeats ? """
                     , visible as (
-                        select 1 from actions where repeat_key is null
-                        union all
-                        select 1 from actions where repeat_key is not null group by repeat_key
+                        select case when repeat_key is null then count(*) else 1 end as visible_rows
+                        from actions group by repeat_key
                     )
                     """ : ", visible as (select 1 from selected where not is_companion)";
             else if (options.Expand is { } expand)
@@ -916,6 +924,7 @@ internal static partial class JournalPage
             """ : "";
         string shape = overview is not null ? "(select count(*) from journal_overview_window) as fetched"
             : options.Overview is not null || pageOnly && options.Expand is null ? "null::bigint as filtered_count"
+            : numericSummary && groupRepeats ? "coalesce(sum(visible_rows),0)::bigint as filtered_count from visible"
             : "count(*) as filtered_count from visible";
         int limitIndex = sql.Values.Count;
         string? overviewPageLimit = null;
@@ -1503,17 +1512,20 @@ internal static partial class JournalPage
 
     // Logon IDs are local to the recording computer. NTLM validation does not
     // have that ID, so only pair mutually closest witnesses in a short window.
-    private static string PairMatches(bool servicePage, string population) => $"""
+    private static string PairMatches(bool servicePage, string population, bool sessionOnly) => $"""
         , {(servicePage ? "pair_candidates" : "pairable")} as materialized (
-            select id,event_id,domain_id,server_id,time_created_utc,journal_address,journal_workstation,journal_service,journal_search_match,
+            select id,event_id,domain_id,server_id,time_created_utc,journal_address,
+                   {(sessionOnly ? "null::text as journal_workstation" : "journal_workstation")},journal_service,journal_search_match,
+                   {(sessionOnly ? "logon_session" : """
                    case when event_id in (4624,4672) then 'session:'||logon_session
                         when journal_server_role='domain_controller' and journal_result='failure'
                              and (event_id=4776 or auth_package is null or auth_package in ('ntlm','negotiate'))
-                        then 'ntlm:'||local_account_key end as match_key,
+                        then 'ntlm:'||local_account_key end
+                   """)} as match_key,
                    (floor(extract(epoch from time_created_utc)/2))::bigint as bucket
-            from {population} where id is not null and {NativeSecurity}
+            from {population} where id is not null and {(sessionOnly ? "native_security" : NativeSecurity)}
                 and ((event_id in (4624,4672) and logon_session is not null)
-                     or (event_id in (4625,4776) and local_account_key is not null and journal_result='failure'))
+                     {(sessionOnly ? "" : "or (event_id in (4625,4776) and local_account_key is not null and journal_result='failure')")})
         ),
         {(servicePage ? """
         service_keys as (select distinct domain_id,server_id,match_key from pair_candidates where journal_service and match_key is not null),
@@ -1555,8 +1567,34 @@ internal static partial class JournalPage
               and (privileged or same_address or first_address is not distinct from last_address)
         )
         """;
-    private static string PairedActions(bool workstation, bool groupRepeats, bool service)
+    private static string PairedActions(bool workstation, bool groupRepeats, bool service, bool keysOnly)
     {
+        string logonRepeat = $"""
+            when id is not null and {(keysOnly ? "native_security" : NativeSecurity)}
+                 and event_id in (4624,4625)
+                 and coalesce(journal_account_sid,journal_account) is not null
+                 and coalesce(journal_address,pairs.companion_address) is not null
+                 and journal_logon_type is not null
+                 and (event_id<>4625 or journal_status is not null or journal_substatus is not null)
+                 then array[(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,
+                      server_id::text,{Fold("journal_computer")},
+                      case when pairs.privileged then 'privileged' else event_id::text end,
+                      {Fold("coalesce(journal_account_sid,journal_account)")},
+                      coalesce(journal_address,pairs.companion_address),journal_logon_type,journal_result,journal_status,journal_substatus
+                      {(workstation ? """
+                      ,array[lower(station_account),station_address,
+                          case when station_address in ('127.0.0.1','::1') then lower(station_workstation) end,
+                          station_logon_type,lower(station_status),lower(station_substatus)]::text
+                      """ : "")}]
+            """;
+        if (keysOnly)
+            return $"""
+                , actions as (
+                    select case {logonRepeat} end as repeat_key
+                    from selected left join pairs on pairs.primary_id=selected.id and pairs.primary_time=selected.time_created_utc
+                    where not selected.is_companion
+                )
+                """;
         string processRepeat = workstation ? $"""
             when id is not null and {NativeSecurity} and event_id=4688
                 and nullif(workstation_event->>'image_path','') is not null
@@ -1605,22 +1643,7 @@ internal static partial class JournalPage
                         and journal_workstation is not null and journal_result is not null
                    then array[(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,'4776',
                         {Fold("coalesce(journal_account_sid,journal_account)")},{Fold("journal_workstation")},journal_result]
-                   when id is not null and {NativeSecurity}
-                        and event_id in (4624,4625)
-                        and coalesce(journal_account_sid,journal_account) is not null
-                        and coalesce(journal_address,pairs.companion_address) is not null
-                        and journal_logon_type is not null
-                        and (event_id<>4625 or journal_status is not null or journal_substatus is not null)
-                        then array[(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,
-                             server_id::text,{Fold("journal_computer")},
-                             case when pairs.privileged then 'privileged' else event_id::text end,
-                             {Fold("coalesce(journal_account_sid,journal_account)")},
-                             coalesce(journal_address,pairs.companion_address),journal_logon_type,journal_result,journal_status,journal_substatus
-                             {(workstation ? """
-                             ,array[lower(station_account),station_address,
-                                 case when station_address in ('127.0.0.1','::1') then lower(station_workstation) end,
-                                 station_logon_type,lower(station_status),lower(station_substatus)]::text
-                             """ : "")}]
+                   {logonRepeat}
                        when id is not null and nullif(journal_service_name,'') is not null
                         and journal_service_change<>jsonb_build_object()::text
                    then array[(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,
@@ -1656,7 +1679,8 @@ internal static partial class JournalPage
             and pg_input_is_valid({{value}},'inet') then {{value}}::inet end
         """;
 
-    private static string ConnectionJoin(bool accounts, bool stationDetails) => LocalAccountJoin(accounts) + "\n" + (accounts ? $"""
+    private static string ConnectionJoin(bool accounts, bool stationDetails, bool resolveLocalAccount) =>
+        LocalAccountJoin(accounts && resolveLocalAccount) + "\n" + (accounts ? $"""
         {AddressInputs}
         cross join lateral (
             {(stationDetails ? $"""
