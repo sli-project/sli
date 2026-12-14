@@ -13,6 +13,7 @@ import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { confirmedSidebarCount, SidebarCountsContext, type SidebarCounts } from "../sidebar-counts";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { HomeContextTables, SinceLastLogin, useHomeContext } from "../home";
+import { HomeDomainScore } from "./HomeDomainScore";
 import { ProblemsTrend, trendBucket, trendSeverities, useTrendVisibility } from "./ProblemsTrend";
 import { ReportDenied } from "./ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../first-ad-source";
@@ -571,6 +572,10 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   };
   const refresh = () => {
     setChecked([]);
+    if (startEnabled) {
+      void client.invalidateQueries({ queryKey: ["home", "score"] });
+      void client.invalidateQueries({ queryKey: ["home", "score-history"] });
+    }
     if (period.preset !== "custom" && !route.has("trend_anchor")) {
       setRefreshAt(new Date(Math.floor(Date.now() / 1000) * 1000));
       setPage({ key: "", cursors: [] });
@@ -926,6 +931,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
           search={search} onObject={value => changeFilter("q", search === value ? "" : value)}
           onBucket={changeBucket} selected={bucketIndex} severity={severity} onSeverity={counter}
           failed={trend.isError} retry={() => void trend.refetch()}/>
+        {startEnabled && list.isSuccess && <HomeDomainScore key={domain} domain={domain} zone={timeZone}/>}
         {activityBucket && activityFrom &&
           <div><FilterChip onClick={() => changeBucket(-1)}>{formatDateTime(activityFrom, timeZone,
             { withYear: false, withTime: trend.data?.bucket === "hour" })} ×</FilterChip></div>}

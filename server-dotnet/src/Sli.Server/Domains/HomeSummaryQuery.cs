@@ -58,7 +58,7 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
             throw new HomeQueryException("home_parameter_unknown");
         var filter = First("queue", "all");
         var section = First("section");
-        if (section is not ("" or "queue" or "context" or "trend") || filter is not ("all" or "unassigned" or "in_work")
+        if (section is not ("" or "queue" or "context" or "trend" or "score" or "score-history") || filter is not ("all" or "unassigned" or "in_work")
             || query.ContainsKey("fold") && (section != "trend" || First("fold") is not ("true" or "false"))
             || !int.TryParse(First("page", "1"), NumberStyles.None, CultureInfo.InvariantCulture, out int page) || page < 1
             || !int.TryParse(First("limit", "25"), NumberStyles.None, CultureInfo.InvariantCulture, out int limit)

@@ -21,7 +21,7 @@ const markerSymbols = { critical: "rect", high: "diamond", medium: "triangle", l
 export type HeatmapData = { xLabels: string[]; yLabels: string[]; cells: Array<{ x: number; y: number; value: number }> };
 
 export type ChartSpec =
-  | { kind: "timeseries"; series: ChartSeries[]; stacked?: boolean; bars?: boolean; bucket?: "hour" | "day"; markers?: ChartMarker[]; range?: [string, string]; unit?: string; buckets?: ChartBuckets }
+  | { kind: "timeseries"; series: ChartSeries[]; stacked?: boolean; bars?: boolean; bucket?: "hour" | "day"; markers?: ChartMarker[]; range?: [string, string]; valueRange?: [number, number]; showPoints?: boolean; unit?: string; buckets?: ChartBuckets }
   | { kind: "bar"; series: ChartSeries[]; horizontal?: boolean }
   | { kind: "heatmap"; data: HeatmapData };
 
@@ -192,9 +192,9 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
       axisPointer: { label: { formatter: ({ value }: { value: string | number }) => formatDateTime(new Date(value), true, timeZone) } },
       axisLabel: { ...bucketLabel, formatter: (value: number) => spec.bucket === "hour"
         ? formatClockWithOffset(new Date(value), bucketZone).time : formatDateTime(new Date(value), true, timeZone) } },
-    yAxis: { type: "value", ...axisStyle, min: spec.range ? 0 : undefined, minInterval: spec.range ? 1 : undefined, ...bucketAxis },
+    yAxis: { type: "value", ...axisStyle, min: spec.valueRange?.[0] ?? (spec.range ? 0 : undefined), max: spec.valueRange?.[1], minInterval: spec.range ? 1 : undefined, ...bucketAxis },
     series: [...spec.series.map((series) => ({
-      type: series.style === "bar" || (!series.style && spec.bars) ? "bar" : "line", name: series.name, showSymbol: false, stack: spec.stacked ? "total" : undefined,
+      type: series.style === "bar" || (!series.style && spec.bars) ? "bar" : "line", name: series.name, showSymbol: spec.showPoints ?? false, stack: spec.stacked ? "total" : undefined,
       ...(emptyValue === undefined ? {} : {
         encode: { tooltip: [1] },
         tooltip: { valueFormatter: (value: unknown) => typeof value === "number" && Number.isFinite(value) ? formatNumber(value) : emptyValue },

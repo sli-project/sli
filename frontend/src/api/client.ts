@@ -5,7 +5,7 @@ import { localizeReportCatalog, localizeReportDefinition, localizeReportResult, 
 import type { ReportCatalogV2Dto, ReportDefinitionDto, ReportResultDto, ReportStateDetails } from "./report-v2-types";
 import type { SigmaLiveRulesResponse, SigmaValidationRequest, SigmaValidationResponse, SigmaRuleScope, SigmaRuleListResponse } from "./sigma-types";
 import type { PluginSettings } from "./plugin-settings-types";
-import type { HomePeriod, ProblemsTrendData } from "./home-period";
+import type { DomainScore, DomainScoreHistory, HomePeriod, ProblemsTrendData } from "./home-period";
 import type { SoftwareResultDto, SoftwareReviewDto } from "./workstation-software-types";
 import type { AgentAuditPlan, AgentAuditPlanInput, AgentAuditPlanOption, DcAuditSetting, DcAuditTaskObservation, WorkstationAuditInput, WorkstationAuditPlan } from "./agent-audit-types";
 import type { NpsAuditPlan, NpsAuditRequest } from "./nps-audit-types";
@@ -2400,6 +2400,15 @@ export const api = {
     query.set("contract", "v5");
     query.set("section", "trend");
     return request<ProblemsTrendData>(`/api/v1/home/summary?${query}`);
+  },
+  homeDomainScore: (domain: string, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ contract: "v5", section: "score" });
+    if (domain) query.set("domain_id", domain);
+    return request<DomainScore>(`/api/v1/home/summary?${query}`, signal);
+  },
+  homeDomainScoreHistory: (domain: number, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ contract: "v5", section: "score-history", domain_id: String(domain) });
+    return request<DomainScoreHistory>(`/api/v1/home/summary?${query}`, signal);
   },
   homeDecisions: (params = new URLSearchParams()) => {
     const query = new URLSearchParams(params);

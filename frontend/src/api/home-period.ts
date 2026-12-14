@@ -1,5 +1,21 @@
 import type { PasswordAttackFactsDto } from "./report-v2-types";
 
+export type DomainScoreCheck = {
+  key: "domain.ldap_signing" | "domain.ldap_channel_binding" | "dc.advertising" | "dc.connectivity"
+    | "dc.services" | "dc.sysvol" | "dc.netlogon" | "dc.dns";
+  state: "passed" | "failed" | "unknown";
+};
+export type DomainScore = { state: "denied" } | { state: "select_domain" } | {
+  state: "available" | "incomplete"; domain_id: number; domain_name: string;
+  score: number | null; checked_count: number; expected_count: number; observed_at: string | null;
+  ldap_controller: string | null; controller_count: number;
+  sources: { section: "domain_posture" | "domain_health"; state: "missing" | "incomplete" | "stale" | "evidence_missing" | "available" }[];
+  checks: DomainScoreCheck[];
+};
+export type DomainScoreHistory = { state: "available"; domain_id: number; points: {
+  at: string; score: number | null; connected: boolean; changed_checks: DomainScoreCheck[] | null;
+}[] } | { state: "denied" | "select_domain" };
+
 export type HomeSeverity = "critical" | "high" | "medium" | "low" | "unknown";
 export type TrendSeverity = Exclude<HomeSeverity, "unknown">;
 export type TrendCounts = Record<TrendSeverity, number>;
