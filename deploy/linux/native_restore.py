@@ -295,6 +295,8 @@ def restore_credentials(material, config):
     # A channel absent from the selected copy must not inherit later settings.
     notification_paths = {'notifications/' + name for name in NOTIFICATION_FILES}
     notification_paths.update(name for name in NOTIFICATION_FILES if name.startswith('notification_'))
+    # The protected snapshot never revives a confirmed weekly destination.
+    notification_paths.add('weekly-notifications/telegram-weekly-bindings.json')
     for relative in notification_paths - material.keys():
         path = install.SECRETS / relative
         if path.exists() or path.is_symlink():

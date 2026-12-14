@@ -13,4 +13,5 @@ Start with the Debian archive. These guides cover the native Debian beta and its
 - [Troubleshoot installation and operations](troubleshooting.md)
 - [Frequently asked questions](faq.md)
 - [Work screens](user-guide.md)
+- [Weekly domain review and private Telegram digest](weekly-domain-review.md)
 - [Detection catalog](detections.md)

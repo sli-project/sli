@@ -8,6 +8,18 @@ from deploy.linux import native_runtime as runtime
 from deploy.linux import native_host, native_install, native_upgrade
 
 
+def test_only_notification_setup_can_access_weekly_binding_state():
+    config = dict(profiles=['light', 'heavy', 'long'], bind='192.0.2.1', radius_pilot=False,
+                  public_url='https://sli.example.test:8443',
+                  health_url='https://192.0.2.1:8443/api/health/ready')
+    directory = '/etc/sli/secrets/weekly-notifications'
+    setup = runtime.dotnet_unit('candidate', config, 'notification-setup')
+    assert f'Environment="SLI_WEEKLY_TELEGRAM_STATE_DIR={directory}"' in setup
+    assert f'BindPaths=/etc/sli/secrets/notifications {directory}' in setup
+    assert directory not in runtime.dotnet_unit('candidate', config, 'notification-delivery')
+    assert directory not in runtime.dotnet_unit('candidate', config, 'api')
+
+
 @pytest.mark.parametrize("radius_pilot", [False, True])
 def test_beta_units_cannot_configure_retired_event_reads(radius_pilot):
     config = dict(profiles=['light', 'heavy', 'long'], radius_pilot=radius_pilot, bind='192.0.2.1',

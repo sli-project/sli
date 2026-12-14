@@ -6,9 +6,25 @@ using static Sli.Server.Domains.HomeJson;
 
 namespace Sli.Server.Domains;
 
+[Flags]
+internal enum WeeklyReviewSections { None = 0, Score = 1, Decisions = 2, Risks = 4 }
+
 internal sealed class HomeWeeklyReview(IDomainRepository domains, HomeSummaryReaders reads, IProblemRepository? problems)
 {
     internal const string PrintKey = ReportEligibility.WeeklyPrintKey;
+    private static readonly string[] ScoreFields = ["identity_basic", "technical", "security"];
+    private static readonly string[] DecisionFields = ["security", "identity_basic", "raw_evidence"];
+    private static readonly string[] RiskFields = ["security"];
+
+    internal static WeeklyReviewSections PrintedSections(IReadOnlyList<HomeReport> reports, long domain)
+    {
+        if (!CanPrint(reports.FirstOrDefault(r => r.Key == PrintKey), domain)) return WeeklyReviewSections.None;
+        var infrastructure = reports.FirstOrDefault(r => r.Key == "ad.infrastructure" && r.Registered);
+        var queue = reports.FirstOrDefault(r => r.Key == "security.problems" && r.Registered);
+        return (Permitted(infrastructure, domain, ScoreFields) ? WeeklyReviewSections.Score : WeeklyReviewSections.None)
+            | (Permitted(queue, domain, DecisionFields) ? WeeklyReviewSections.Decisions : WeeklyReviewSections.None)
+            | (Permitted(queue, domain, RiskFields) ? WeeklyReviewSections.Risks : WeeklyReviewSections.None);
+    }
 
     internal async Task<JsonObject> BuildAsync(Principal principal, IReadOnlyList<HomeReport> reports, HomeSummaryQuery query, CancellationToken ct)
     {
@@ -30,22 +46,19 @@ internal sealed class HomeWeeklyReview(IDomainRepository domains, HomeSummaryRea
         bool print = query.Section == "weekly-print";
         bool canPrint = CanPrint(reports.FirstOrDefault(r => r.Key == PrintKey), domain.Id);
         if (print && !canPrint) return State("denied");
-        string[] scoreFields = ["identity_basic", "technical", "security"];
-        string[] decisionFields = ["security", "identity_basic", "raw_evidence"];
-        string[] riskFields = ["security"];
         var decision = queue?.Capabilities is { } caps ? new AccessDecision(principal.Role, caps, [queue.Decision]) : null;
-        var score = Read(infrastructure, domain.Id, scoreFields,
+        var score = Read(infrastructure, domain.Id, ScoreFields,
             token => new HomeDomainScore(reads).WeeklyAsync(domain.Id, query.Current, query.TimeZone, token), ct);
-        var decisions = Read(queue, domain.Id, decisionFields,
+        var decisions = Read(queue, domain.Id, DecisionFields,
             token => DecisionsAsync(domain.Id, query.Current, token), ct);
-        var risks = Read(queue, domain.Id, riskFields, token => RisksAsync(domain.Id, queue!, decision, query, print, token), ct);
+        var risks = Read(queue, domain.Id, RiskFields, token => RisksAsync(domain.Id, queue!, decision, query, print, token), ct);
         await Task.WhenAll(score, decisions, risks);
         if (new[] { score.Result, decisions.Result, risks.Result }.All(section => section.Text("state") == "denied"))
             return State("denied");
 
         return Object(new { state = "available", domain_id = domain.Id, domain_name = domain.DisplayName,
             time_zone = query.TimeZone, period = query.Current.Json(), generated_at = query.Now,
-            can_print = canPrint && (Permitted(infrastructure, domain.Id, scoreFields) || Permitted(queue, domain.Id, riskFields)),
+            can_print = canPrint && (Permitted(infrastructure, domain.Id, ScoreFields) || Permitted(queue, domain.Id, RiskFields)),
             score = score.Result, decisions = decisions.Result, risks = risks.Result });
     }
 

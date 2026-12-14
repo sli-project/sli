@@ -59,3 +59,22 @@ export type NotificationScheduleInput = {
 export type NotificationSchedule = NotificationScheduleInput & {
   id: string; owner_user_id: number; revision: number; created_at: string;
 };
+
+export type WeeklyTelegramPreferences = {
+  domain_id: number;
+  subscription_id: string;
+  timezone: string;
+  local_time: string;
+  weekday: number;
+  language: "ru" | "en";
+};
+
+export type WeeklyTelegramStatus = {
+  domains: { id: number; name: string }[];
+  subscriptions: string[];
+  chat_confirmed: boolean;
+  revision: number;
+  scheduled: boolean;
+  state: "disabled" | "enabled" | "denied" | "binding_unavailable";
+  settings: WeeklyTelegramPreferences | null;
+};

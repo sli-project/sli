@@ -485,6 +485,36 @@ def _remove(path):
     _sync_directory(path.parent)
 
 
+def _publish_notification_token(path, body, *, replace):
+    weekly = path.parent.parent / 'weekly-notifications'
+    if os.name == 'nt' or path.parent.name != 'notifications' or not _exists(weekly):
+        _publish(path, body, replace=replace)
+        return
+    import fcntl
+    _check_path(weekly, directory=True)
+    fence = weekly / 'telegram-weekly.lock'
+    # A native upgrade can prepare the state directory before first starting setup.
+    # Establish the same inode that setup will protect for subsequent operations.
+    fd = os.open(fence, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
+    try:
+        state = os.fstat(fd)
+        if not stat.S_ISREG(state.st_mode) or state.st_uid != 0 or state.st_mode & 0o022:
+            raise SecretError('notifications: weekly_binding_fence_invalid')
+        os.fchown(fd, 0, weekly.stat().st_gid)
+        os.fchmod(fd, 0o640)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SecretError('notifications: weekly_binding_busy') from None
+        bindings = weekly / 'telegram-weekly-bindings.json'
+        if _exists(bindings):
+            _check_path(bindings)
+            _remove(bindings)
+        _publish(path, body, replace=replace)
+    finally:
+        os.close(fd)
+
+
 def _publish(path, body, *, offline=False, replace=False):
     # Publish a complete, permissioned file; replacement is explicitly opt-in.
     fd, temporary = tempfile.mkstemp(prefix='.sli-secret-', dir=path.parent)
@@ -822,7 +852,10 @@ def ensure(directory, *, names=None, imports=None, tls_names=None, offline_root_
     for name, body in offline_keys.items():
         _publish(offline / name, body, offline=True)
     for name, body in pending.items():
-        _publish(directory / name, body, offline=name == MASTER_KEY_REF, replace=replace and name in imports)
+        if name == 'notification_telegram_token':
+            _publish_notification_token(directory / name, body, replace=replace and name in imports)
+        else:
+            _publish(directory / name, body, offline=name == MASTER_KEY_REF, replace=replace and name in imports)
     return len(pending)
 
 
