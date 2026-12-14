@@ -11,12 +11,20 @@ const appControlLogs = {
   integrity: "Microsoft-Windows-CodeIntegrity/Operational",
 };
 const ntlmProvider = "Microsoft-Windows-NTLM";
-const logs = { ...appControlLogs, outlook_ntlm: ntlmProvider + "/Operational" };
-const ids = { deployment: [8023, 8039, 8040], script: [8029, 8039, 8040], integrity: [3076, 3077, 3089], outlook_ntlm: [4020, 4021] };
+const smbProvider = "Microsoft-Windows-SMBClient";
+const logs = { ...appControlLogs, outlook_ntlm: ntlmProvider + "/Operational", smb_client: smbProvider + "/Security" };
+const ids = { deployment: [8023, 8039, 8040], script: [8029, 8039, 8040], integrity: [3076, 3077, 3089], outlook_ntlm: [4020, 4021], smb_client: [31017] };
 const matches: OutlookProcessMatch[] = ["classic_path", "new_path", "classic_name", "new_name", "outlook_stem", "olk_stem"];
 const label = (key: string | number) => t(("agents.appControl." + key) as MessageKey);
 type Props = { sessionKey?: string; agentId: string; revision: number; timeZone: string };
 type Observation = NonNullable<AppControlPlan["observation"]>;
+
+function confirmedSmb(observation?: Observation | null) {
+  const version = observation?.event_version;
+  return observation?.provider === smbProvider && observation.channel === logs.smb_client
+    && observation.supported.length === 1 && observation.supported[0] === 31017
+    && typeof version === "number" && Number.isInteger(version) && version >= 0 && version <= 255;
+}
 
 function OutlookSample({ observation, timeZone }: { observation: Observation; timeZone: string }) {
   if (observation.provider !== ntlmProvider || observation.channel !== logs.outlook_ntlm
@@ -55,7 +63,7 @@ function Sample({ observation, log, timeZone }: { observation: Observation; log:
     {events.length ? <ul>{ids[log].map(id => {
       const count = events.filter(item => item.id === id).length;
       return count > 0 ? <li key={id}>{id} · {label(id)} · <strong>{count}</strong></li> : null;
-    })}</ul> : <p>{label("empty")}</p>}
+    })}</ul> : <p>{label(log !== "smb_client" ? "empty" : observation.status === "partial" ? "smb.incomplete" : "smb.empty")}</p>}
     {events.length > 0 && <details>
       <summary>{label("records")}</summary>
       <ul>{events.map(item => {
@@ -71,6 +79,7 @@ function Sample({ observation, log, timeZone }: { observation: Observation; log:
 
 function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log: AppControlLog }) {
   const outlook = log === "outlook_ntlm";
+  const smb = log === "smb_client";
   const [confirm, setConfirm] = useState<{ action: AppControlAction; digest: string; selected: number[] }>();
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -92,15 +101,21 @@ function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log
   if (current.isFetching) return <p role="status">{t("agents.auditPlan.checkPending")}</p>;
   if (plan?.state === "hidden") return <p role="status">{label("hidden")}</p>;
   if (!plan || current.isError || !current.isFetchedAfterMount || plan.revision !== revision || plan.channel !== logs[log]
-    || outlook && plan.provider !== ntlmProvider)
+    || outlook && plan.provider !== ntlmProvider || smb && plan.provider !== smbProvider)
     return <p role="alert">{label("failed")}</p>;
   const observation = plan.state === "observed" && deadline > Math.max(expired, Date.now()) ? plan.observation : null;
   const reported = observation && (observation.status === "read" || observation.status === "partial") && plan.subscribed;
+  if (smb && observation && (observation.channel !== logs.smb_client || observation.provider !== smbProvider
+    || ["available", "disabled", "read", "partial"].includes(observation.status) && !confirmedSmb(observation)
+    || observation.events.some(item => item.id !== 31017 || item.activity != null || item.process_match != null)))
+    return <p role="alert">{label("failed")}</p>;
   const actions: AppControlAction[] = [];
   if (plan.can_probe) actions.push("probe");
   if (plan.subscribed) actions.push("stop");
-  if (observation && plan.can_enable) actions.push("enable");
-  if (observation && plan.can_subscribe) actions.push("subscribe");
+  if (observation && plan.can_enable && (!smb || confirmedSmb(observation) && observation.status === "disabled"
+    && observation.owner === "ok" && !plan.excluded)) actions.push("enable");
+  if (observation && plan.can_subscribe && (!smb || confirmedSmb(observation) && observation.status === "available"
+    && !plan.excluded)) actions.push("subscribe");
   if (observation && plan.can_restore) actions.push("restore");
 
   async function change(action: AppControlAction) {
@@ -116,6 +131,8 @@ function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log
       } else {
         const preview = await api.previewAppControl(input(action));
         if (!preview.can_apply || !preview.plan_sha256 || preview.channel !== logs[log] || preview.revision !== revision
+          || smb && (preview.provider !== smbProvider || (action === "enable" || action === "subscribe")
+            && (!confirmedSmb(preview.observation) || preview.observation?.event_version !== observation?.event_version))
           || outlook && (preview.provider !== ntlmProvider || (action === "enable" || action === "subscribe")
             && (!preview.observation?.enhanced_logging || preview.observation.supported.join() !== ids.outlook_ntlm.join())))
           throw new Error();
@@ -135,7 +152,10 @@ function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log
     {plan.excluded && <p>{outlook ? label("outlook.excluded") : t("agents.workstationAudit.excludedByProfile")}</p>}
     {failed && <p role="alert">{label("failed")}</p>}
     {observation ? <>
-      <p role="status">{label(outlook && observation.status === "unsupported" ? "outlook.unsupported" : observation.status)} · {formatDateTime(observation.observed_at, timeZone)}</p>
+      <p role="status">{label(outlook && observation.status === "unsupported" ? "outlook.unsupported"
+        : smb && (observation.status === "unsupported" || observation.status === "changed")
+          ? "smb." + observation.status : observation.status)} · {formatDateTime(observation.observed_at, timeZone)}</p>
+      {smb && confirmedSmb(observation) && <p>{t("agents.appControl.smb.version", { version: String(observation.event_version) })}</p>}
       {outlook && observation.enhanced_logging === true && ["available", "disabled", "read", "partial"].includes(observation.status)
         && <p>{label("outlook.allowed")}</p>}
       {Math.abs(observation.clock_difference_seconds ?? 0) >= 5 && <p>{t("agents.appControl.clock", {
@@ -150,7 +170,8 @@ function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log
     </> : <p role="status">{label(plan.state === "observed" ? "no_current_report" : plan.state)}</p>}
     {confirm && actions.includes(confirm.action) ? <>
       <p><strong>{label(confirm.action)}</strong> · {logs[log]}</p>
-      <p>{label(outlook && confirm.action === "subscribe" ? "outlook.subscribe" : "explain." + confirm.action)}</p>
+      <p>{label(outlook && confirm.action === "subscribe" ? "outlook.subscribe"
+        : smb && (confirm.action === "subscribe" || confirm.action === "enable") ? "smb." + confirm.action : "explain." + confirm.action)}</p>
       {(confirm.action === "enable" || confirm.action === "subscribe") && <ul>
         {confirm.selected.map(id => <li key={id}>{id} · {label(id)}</li>)}
       </ul>}
@@ -188,6 +209,18 @@ export function OutlookNtlmStatus(props: Props) {
       <p>{label("outlook.scope")}</p>
       <p>{label("outlook.evidence")}</p>
       <Channel {...props} log="outlook_ntlm"/>
+    </div>}
+  </details>;
+}
+
+export function SmbClientStatus(props: Props) {
+  const [open, setOpen] = useState(false);
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{label("smb.title")}</summary>
+    {open && <div className="sli-app-control-channel sli-smb-client">
+      <p>{label("smb.scope")}</p>
+      <p>{label("smb.safety")}</p>
+      <Channel {...props} log="smb_client"/>
     </div>}
   </details>;
 }

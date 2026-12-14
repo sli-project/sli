@@ -35,7 +35,8 @@ public sealed partial class WindowsAuditApi
 
     private string SettingOwnership(string name, bool workstation)
     {
-        bool appControl = (workstation || name != DcCursor.Ntlm) && WorkstationAppControl.Logs.Any(log => log.Channel == name);
+        bool appControl = (workstation || name is not (DcCursor.Ntlm or WorkstationSmbClient.Channel))
+            && WorkstationAppControl.Logs.Any(log => log.Channel == name);
         bool channel = appControl || DcAuditPlan.CanEnableWindowsChannel(name) || DcCursor.AuthSmbLog(name) || name == DcFirewallAudit.Channel;
         string? smb = DcAuthSmbSettings.CanManage(name) ? WindowsSmbAuditSettings.Property(name) : null;
         if (!channel && smb is null && name is not (DcAuditPlan.ScriptBlock

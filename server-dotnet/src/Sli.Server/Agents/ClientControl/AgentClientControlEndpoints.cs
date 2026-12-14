@@ -78,6 +78,7 @@ public static class AgentClientControlEndpoints
                     hostIntegrity: context.Request.Headers[HostIntegrityAudit.Header].ToString() == "1",
                     appControl: context.Request.Headers[WorkstationAppControl.Header].ToString() == "1",
                     outlookNtlm: context.Request.Headers[WorkstationOutlookNtlm.Header].ToString() == "1",
+                    smbClient: context.Request.Headers[WorkstationSmbClient.Header].ToString() == "1",
                     defender: context.Request.Headers[WorkstationDefender.Header].ToString() == "1",
                     sessions: context.Request.Headers[WorkstationSessions.Header].ToString() == "1",
                     firewall: context.Request.Headers[DcFirewallAudit.Header].ToString() == "1",

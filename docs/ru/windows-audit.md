@@ -277,10 +277,13 @@ Windows, установленных обновлений и действующе
    Проверьте результат в карточке.
 
 31017 означает, что локальный клиент SMB отклонил небезопасный гостевой вход.
-Событие пишется в `Microsoft-Windows-SMBClient/Security`. В требованиях к
-включению аудита гостевого SMB Microsoft указывает Windows 11 24H2 и
-Windows Server 2025. Задачи контроллера домена оставляют клиентский журнал
-вне области сбора. [Microsoft Learn об аудите гостевого SMB](https://learn.microsoft.com/en-us/windows-server/storage/file-server/enable-insecure-guest-logons-smb2-and-smb3#audit-insecure-guest-logons)
+Для `Microsoft-Windows-SMBClient/Security` доступна [отдельная задача
+рабочей станции](agents.md#клиент-smb-и-отказ-в-гостевом-входе).
+Её поддержка определяется локальным манифестом событий Windows.
+[Отказ клиента](https://learn.microsoft.com/en-us/troubleshoot/windows-client/networking/access-denied-access-smb-file-share)
+возможен и на более ранних клиентах. [Политика аудита входа гостя](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-lanmanworkstation#auditinsecureguestlogon)
+относится к входу в качестве гостя. SLI её не изменяет. Контроллер
+домена не получает задания на чтение этого клиентского журнала.
 
 ## Сервер политики сети (NPS)
 
