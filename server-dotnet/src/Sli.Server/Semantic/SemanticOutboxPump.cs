@@ -49,7 +49,7 @@ internal sealed class SemanticOutboxPump : IAsyncDisposable
     internal Task Ready => Task.WhenAll(ready.Task, liveReady.Task);
     internal bool Finished => work.IsCompleted || liveWork.IsFaulted || liveWork.IsCanceled;
     internal SemanticOutboxPump(PasswordProducerRuntime runtime, SemanticRuntimeSettings settings, string mode,
-        int limit, string? repair, SemanticQueueRate rate, CancellationToken ct, SemanticWork? operations = null)
+        int limit, string? repair, SemanticQueueRate rate, CancellationToken ct, SemanticWork? operations = null, Action<Guid>? archiveQuarantined = null)
     {
         this.operations = operations;
         if (mode == SemanticRuntimeSettings.FindingsMode && settings.Findings && repair is null) {
@@ -73,7 +73,7 @@ internal sealed class SemanticOutboxPump : IAsyncDisposable
                     return;
                 }
 
-                var production = new SemanticProduction(runtime, settings, mode, SemanticProduction.RiskBatchSize(limit));
+                var production = new SemanticProduction(runtime, settings, mode, SemanticProduction.RiskBatchSize(limit)) { ArchiveQuarantined = archiveQuarantined };
                 do {
                     try {
                         var slice = await production.ProcessLiveDcCatalog(db, ct);
@@ -110,7 +110,7 @@ internal sealed class SemanticOutboxPump : IAsyncDisposable
             try
             {
                 await using var db = await runtime.OpenControlAsync(ct);
-                var production = new SemanticProduction(runtime, settings, mode, limit, repair);
+                var production = new SemanticProduction(runtime, settings, mode, limit, repair) { ArchiveQuarantined = archiveQuarantined };
                 do
                 {
                     var watch = Stopwatch.StartNew();

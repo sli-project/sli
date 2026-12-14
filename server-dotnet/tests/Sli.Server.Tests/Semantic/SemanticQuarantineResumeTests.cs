@@ -86,7 +86,10 @@ public sealed class SemanticQuarantineResumeTests(ITestOutputHelper output)
             // No source row or agent payload exists. Each case starts from a fresh job.
             foreach (string source in new[] { "absent", "missing_file", "missing_directory" })
             foreach (string kind in new[] { "normalize_event", "semantic_repair" })
-                await Run(source, kind, "valid", kind == "normalize_event", kind == "normalize_event" ? null : "source_read");
+            {
+                bool canResume = source == "absent" && kind == "normalize_event";
+                await Run(source, kind, "valid", canResume, canResume ? null : "source_read");
+            }
             foreach (string conflict in new[] { "source_hash", "digest", "facts", "roles", "time", "id", "identity_version" })
                 await Run("absent", "normalize_event", conflict, false, "retained_normalization");
             await Run("absent", "normalize_event", "job_identity", false, "identity");
@@ -159,6 +162,29 @@ public sealed class SemanticQuarantineResumeTests(ITestOutputHelper output)
                     if (failureStep != "retained_normalization") Assert.DoesNotContain(SemanticProcessingStep.RetainedNormalization, steps);
                 }
                 await session.CommitAsync(ct);
+
+                if (source == "missing_file" && kind == "normalize_event")
+                {
+                    // The service already finished its startup scan. A later
+                    // exhausted lease must wake the owner after committing failure.
+                    Assert.Equal(0, (await production.ReplayFixedQuarantineAsync(ct)).Number("selected"));
+                    await PostCollectionPostgres.Sql(owner, """
+                        update semantic_processing_outbox set attempt_count=max_attempts-1, available_at=now()
+                        where status='failed' and job_kind='normalize_event'
+                        """, ct);
+                    Assert.Equal(1, (await production.ProcessOutbox(db, ct)).Number("failed"));
+                    var replay = await production.ReplayFixedQuarantineAsync(ct);
+                    Assert.Equal(1, replay.Number("retryable_failed"));
+                    Assert.Equal(0, replay.Number("closed"));
+                    Assert.Equal(0, replay.Number("actions"));
+                    await using var status = new NpgsqlCommand("""
+                        select status='quarantined' and completed_at is null
+                          and not exists(select 1 from canonical_actions)
+                          and not exists(select 1 from semantic_correlation_dispatch_jobs)
+                        from semantic_processing_outbox where job_kind='normalize_event'
+                        """, owner);
+                    Assert.True((bool)(await status.ExecuteScalarAsync(ct))!);
+                }
 
                 if (source == "absent" && kind == "normalize_event")
                 {

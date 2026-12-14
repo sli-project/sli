@@ -41,13 +41,12 @@ internal sealed partial class SemanticProduction
             try {
                 source = await LoadSource(session, job.Number("source_event_id"), identity, ct);
             }
-            catch (IOException error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            catch (SemanticSourceAbsentException) {
                 if ((await session.QueryAsync("select public.semantic_source_exists374($1) as present", ct, job.Number("source_event_id"))).Single().Flag("present"))
                     throw new InvalidDataException("semantic_source_integrity_conflict");
                 // A retained interpretation is not the original source. Closing leaves
                 // all existing facts intact and must not assemble or dispatch new ones.
-                if (error is SemanticSourceAbsentException) throw new SemanticSourceDeletedException();
-                throw new SemanticSourceUnavailableException();
+                throw new SemanticSourceDeletedException();
             }
             await AdmitBundle(source, ct);
             ev = SemanticNormalization.Normalize(source);
@@ -112,6 +111,7 @@ internal sealed partial class SemanticProduction
             // Ordinary batches isolate each job's writes with a savepoint and
             // commit its facts and lease completion in the same transaction.
             await using var shared = jobs.Count > 1 && !dcCatalogLive ? (SemanticSession)await open(ct) : null;
+            List<Guid>? archiveFailures = null;
             var successful = new List<JsonNode>(jobs.Count);
             if (shared is not null)
             {
@@ -155,6 +155,13 @@ internal sealed partial class SemanticProduction
                         await shared.ExecuteAsync("rollback to savepoint semantic_job", ct);
                         await Fail(shared, "semantic_processing_outbox", "status", job, ct, error, step);
                     }
+                    if (step == SemanticProcessingStep.SourceRead && job.Text("job_kind") == "normalize_event"
+                        && error is (IOException or UnauthorizedAccessException)
+                        && job.Number("attempt_count") >= job.Number("max_attempts"))
+                    {
+                        if (shared is null) (ArchiveQuarantined ?? AutomaticReplay.Notify)(JobId(job));
+                        else (archiveFailures ??= []).Add(JobId(job));
+                    }
                     failed++;
                 }
                 finally { timing?.Invoke(step, System.Diagnostics.Stopwatch.GetElapsedTime(stamp)); }
@@ -168,6 +175,8 @@ internal sealed partial class SemanticProduction
                 timing?.Invoke(SemanticProcessingStep.Complete, System.Diagnostics.Stopwatch.GetElapsedTime(stamp));
                 stamp = System.Diagnostics.Stopwatch.GetTimestamp();
                 await shared.CommitAsync(ct);
+                if (archiveFailures is not null)
+                    foreach (var failedJob in archiveFailures) (ArchiveQuarantined ?? AutomaticReplay.Notify)(failedJob);
                 timing?.Invoke(SemanticProcessingStep.Commit, System.Diagnostics.Stopwatch.GetElapsedTime(stamp));
             }
         }
@@ -217,9 +226,9 @@ internal sealed partial class SemanticProduction
             await AdmitBundle(source, ct);
             Mark(SemanticProcessingStep.Normalize); ev = SemanticNormalization.Normalize(source);
         }
-        // .NET distinguishes an expired directory from an expired file;
-        // both correspond to Python's FileNotFoundError, never integrity errors.
-        catch (IOException error) when ((error is FileNotFoundException or DirectoryNotFoundException) && job.Text("job_kind") == "normalize_event")
+        // A published manifest still promises an original source. A missing
+        // volume or file is not permission to substitute an interpretation.
+        catch (SemanticSourceAbsentException) when (job.Text("job_kind") == "normalize_event")
         {
             Mark(SemanticProcessingStep.RetainedNormalization);
             ev = await ReadRetainedNormalization(session, sourceId, identity, ct);

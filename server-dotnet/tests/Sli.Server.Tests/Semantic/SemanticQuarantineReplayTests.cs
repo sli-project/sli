@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Semantic;
 using Sli.Server.Semantic.Password;
+using Sli.Server.Storage.Archive;
 using Xunit;
 
 namespace Sli.Server.Tests.Semantic;
@@ -63,7 +64,7 @@ public sealed class SemanticQuarantineReplayTests
     [InlineData("missing_directory", false)] [InlineData("missing_directory", true)]
     [InlineData("foreign_root", false)] [InlineData("foreign_root", true)]
     [InlineData("absent", true)]
-    public async Task Unavailable_source_closes_once_even_with_retained_normalization(string failure, bool retained)
+    public async Task Only_proven_absence_closes_even_with_retained_normalization(string failure, bool retained)
     {
         string root = Path.Combine(Path.GetTempPath(), "sli-quarantine-" + Guid.NewGuid().ToString("N"));
         try {
@@ -76,14 +77,67 @@ public sealed class SemanticQuarantineReplayTests
             await using var runtime = new PasswordProducerRuntime(NpgsqlDataSource.Create("Host=192.0.2.1;Database=synthetic;Username=synthetic;Pooling=false"));
             var production = new SemanticProduction(runtime, new(true, true, false, true, false, false), SemanticRuntimeSettings.FactsMode, 1);
             var result = await new SemanticQuarantineReplay(db, production.ReplayQuarantined).ReplayFixedAsync(10, true, Ct);
-            Assert.Equal(1, result.Number("closed")); Assert.Equal(0, result.Number("failed"));
-            Assert.Equal(failure == "absent" ? "source_deleted" : "source_unavailable", Assert.Single(db.Audit).Text("reason"));
-            Assert.Equal("closed", db.Rows[0].Text("status")); Assert.Equal(0, db.Audit[0].Number("actions"));
+            bool absent = failure == "absent";
+            Assert.Equal(absent ? 1 : 0, result.Number("closed"));
+            Assert.Equal(absent ? 0 : 1, result.Number("failed"));
+            Assert.Equal(absent ? 0 : 1, result.Number("retryable_failed"));
+            Assert.Equal(absent ? "source_deleted" : "source_unavailable", Assert.Single(db.Audit).Text("reason"));
+            Assert.Equal(absent, db.Audit[0].Flag("final"));
+            Assert.Equal(absent ? "closed" : "quarantined", db.Rows[0].Text("status"));
+            Assert.Equal(0, db.Audit[0].Number("actions"));
             Assert.DoesNotContain(db.Sql, q => q.Sql.Contains("from normalized_events") || q.Sql.Contains("insert into normalized_events") || q.Sql.Contains("insert into canonical_actions") || q.Sql.Contains("insert into semantic_dispatch"));
             int reads = db.Sql.Count(q => q.Sql.Contains("from public.semantic_event_source355"));
             result = await new SemanticQuarantineReplay(db, production.ReplayQuarantined).ReplayFixedAsync(10, true, Ct);
-            Assert.Equal(1, result.Number("already_resolved")); Assert.Single(db.Audit);
-            Assert.Equal(reads, db.Sql.Count(q => q.Sql.Contains("from public.semantic_event_source355")));
+            Assert.Equal(absent ? 1 : 0, result.Number("already_resolved"));
+            Assert.Equal(absent ? 1 : 2, db.Audit.Count);
+            Assert.Equal(absent ? reads : reads + 1, db.Sql.Count(q => q.Sql.Contains("from public.semantic_event_source355")));
+            Assert.DoesNotContain(root, result.ToJsonString());
+            Assert.All(db.Audit, entry => Assert.DoesNotContain(root, entry!.ToJsonString()));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task Published_block_returns_after_backoff_and_replays_once_from_verified_bytes()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "sli-quarantine-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var job = Job();
+            string path = Path.Combine(root, "published", "synthetic.gz");
+            var block = Block(path);
+            var payload = job["source_identity_json"]!.DeepClone().AsObject();
+            payload["event_data_json"] = new JsonObject { ["TargetLogonId"] = "0x1" };
+            var raw = ArchiveCodec.Encode("event", [payload]);
+            var compressed = ArchiveCodec.Compress(raw.Raw);
+            block["first_event_id"] = 7; block["last_event_id"] = 7;
+            block["raw_bytes"] = raw.Raw.Length;
+            block["compressed_bytes"] = compressed.Length;
+            block["raw_sha256"] = ArchiveCodec.Hash(raw.Raw);
+            block["archive_sha256"] = ArchiveCodec.Hash(compressed);
+            var db = new Database(job) { ArchiveRoot = root, ArchiveBlock = block };
+            await using var runtime = new PasswordProducerRuntime(NpgsqlDataSource.Create("Host=192.0.2.1;Database=synthetic;Username=synthetic;Pooling=false"));
+            var production = new SemanticProduction(runtime, new(true, true, false, true, false, false), SemanticRuntimeSettings.FactsMode, 1);
+            var clock = new ReplayClock();
+            var replay = new SemanticQuarantineReplay(db, async (session, row, _, ct) =>
+            {
+                var source = await production.LoadSource(session, row.Number("source_event_id"), row["source_identity_json"]!.AsObject(), ct);
+                Assert.Equal("0x1", source["event_data_json"].Text("TargetLogonId"));
+                db.Effects.Add(source.Number("id"));
+                return 1;
+            }) { Clock = clock };
+            Assert.Equal(1, (await replay.PollFixedAsync(1, false, Ct)).Number("retryable_failed"));
+            Assert.Empty(db.Effects);
+            Assert.False(Directory.Exists(root));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllBytesAsync(path, compressed, Ct);
+            clock.Time = clock.Time.AddSeconds(29);
+            Assert.Null(await replay.PollFixedAsync(1, false, Ct));
+            clock.Time = clock.Time.AddSeconds(1);
+            Assert.Equal(1, (await replay.PollFixedAsync(1, false, Ct)).Number("replayed"));
+            Assert.Equal(1, (await replay.ReplayFixedAsync(1, false, Ct)).Number("already_resolved"));
+            Assert.Equal(7, Assert.Single(db.Effects));
+            Assert.Equal(new[] { "failed", "replayed" }, db.Audit.Select(r => r.Text("outcome")));
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
@@ -149,6 +203,47 @@ public sealed class SemanticQuarantineReplayTests
     {
         internal DateTimeOffset Time = DateTimeOffset.Parse(Now);
         public override DateTimeOffset GetUtcNow() => Time;
+    }
+
+    [Fact]
+    public async Task Late_quarantine_behind_cursor_is_not_lost_and_parallel_poll_cannot_double_apply()
+    {
+        var db = new Database(Job());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replay = new SemanticQuarantineReplay(db, async (_, row, _, ct) =>
+        {
+            if (row.Number("source_event_id") == 7)
+            {
+                entered.SetResult();
+                await resume.Task.WaitAsync(ct);
+            }
+            db.Effects.Add(row.Number("source_event_id"));
+            return 1;
+        });
+        var first = replay.PollFixedAsync(1, false, Ct);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        var late = Job(id: 6);
+        var key = Guid.Parse(late.Text("job_id")!);
+        db.Rows.Add(late);
+        db.Rows.Add(Job(id: 5)); // unsignalled until restart
+        replay.Notify(key);
+        replay.Notify(key);
+        Assert.Null(await replay.PollFixedAsync(1, false, Ct));
+        resume.SetResult();
+        Assert.Equal(1, (await first).Number("replayed"));
+        Assert.Equal(1, (await replay.PollFixedAsync(1, false, Ct)).Number("selected"));
+        Assert.Equal(new long[] { 7, 6 }, db.Effects);
+        Assert.Null(await replay.PollFixedAsync(1, false, Ct));
+        replay.Notify(key);
+        Assert.Equal(1, (await replay.PollFixedAsync(1, false, Ct)).Number("already_resolved"));
+        Assert.Null(await replay.PollFixedAsync(1, false, Ct));
+        // A new worker always checks committed rows, including a job committed
+        // before its now-dead predecessor could deliver a notification.
+        var restarted = await Replay(db).PollFixedAsync(1, false, Ct);
+        Assert.Equal(2, restarted.Number("already_resolved"));
+        Assert.Equal(1, restarted.Number("replayed"));
+        Assert.Equal(new long[] { 7, 6, 5 }, db.Effects);
     }
 
     [Fact]
@@ -497,6 +592,8 @@ public sealed class SemanticQuarantineReplayTests
                     if (sql.Contains("for update")) { Assert.True(write); result = new JsonArray(db.Rows.Where(r => r.Text("job_id") == values[0]!.ToString()).Select(r => r.Copy()).ToArray()); }
                     else {
                         IEnumerable<JsonNode?> selected = db.Rows.Where(r => ((string[])values[0]!).Contains(r.Text("last_error_code")!));
+                        if (sql.Contains("job_id=any($2)"))
+                            selected = selected.Where(r => ((Guid[])values[1]!).Contains(Guid.Parse(r.Text("job_id")!)));
                         var cursor = System.Text.RegularExpressions.Regex.Match(sql, @"\(source_event_id,job_id\) > \(\$(\d+),\$(\d+)\)");
                         if (cursor.Success) {
                             long source = (long)values[int.Parse(cursor.Groups[1].Value) - 1]!;
