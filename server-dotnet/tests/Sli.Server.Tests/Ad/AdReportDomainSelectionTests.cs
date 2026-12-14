@@ -211,7 +211,7 @@ public sealed class AdReportDomainSelectionTests
         Assert.Empty(result["items"]!.AsArray()); Assert.Empty(result["coverage"]!["domains"]!.AsArray());
     }
 
-    static async Task Seed(NpgsqlConnection db)
+    static async Task Seed(NpgsqlConnection db, bool publishChanges = true, bool incompatible = false)
     {
         await PostCollectionPostgres.Sql(db, """
             create role adlog_user;
@@ -233,10 +233,13 @@ public sealed class AdReportDomainSelectionTests
         const string guid = "00000000-0000-0000-0000-000000000001";
         foreach (long domain in Registered)
         {
+            var registration = Guid.NewGuid();
             await using var alias = new NpgsqlCommand("insert into ad_context_entity_aliases values(@domain,'object_guid',@guid,@domain)", db);
             alias.Parameters.AddWithValue("domain", domain); alias.Parameters.AddWithValue("guid", guid); await alias.ExecuteNonQueryAsync(Ct);
             foreach (int version in new[] { 1, 2 })
             {
+                // Same DC, updated in one domain and re-registered in the other.
+                if (domain == 22 && version == 2) registration = Guid.NewGuid();
                 var manifest = Guid.NewGuid(); var snapshot = Guid.NewGuid();
                 // Another domain's current snapshot falls between this domain's current and previous.
                 var observed = DateTimeOffset.UtcNow.AddDays((domain == 22 ? -2 : 0) - 10 * (2 - version)).AddMinutes(-1);
@@ -251,6 +254,13 @@ public sealed class AdReportDomainSelectionTests
                                 sourceStates = new { directory = new { status = "observed", observed_at = observed.ToString("O") } } } } })
                         : Obj(new { metadata = new { completed_at = observed.ToString("O") }, objects = new[] {
                             new { id = "computer:" + domain, objectGuid = guid, name = "shared", enabled = version == 2 } } });
+                    var metadata = payload["metadata"]!;
+                    metadata["query_dc"] = "dc." + Name(domain);
+                    metadata["agent_id"] = registration.ToString();
+                    metadata["collector_version"] = domain == 11 && version == 2 ? "v2" : "v1";
+                    var schema = family == "users_v2" ? metadata : payload;
+                    schema["schema_version"] = incompatible && version == 2 ? "next" :
+                        family == "users_v2" ? "sli.ad-users.snapshot/1.0" : "2.0";
                     string table = family == "users_v2" ? "users_report_v2_snapshots" : "computers_v6_source_snapshots";
                     string column = family == "users_v2" ? "snapshot_id" : "snapshot_uuid";
                     string scope = family == "users_v2" ? "scope_json" : "source_options_json";
@@ -268,9 +278,71 @@ public sealed class AdReportDomainSelectionTests
                 await using var publish = new NpgsqlCommand("insert into ad_snapshot_manifests values(@id,@domain,@observed,@observed,'complete')", db);
                 publish.Parameters.AddWithValue("id", manifest); publish.Parameters.AddWithValue("domain", domain); publish.Parameters.AddWithValue("observed", observed);
                 await publish.ExecuteNonQueryAsync(Ct);
-                if (version == 2) await PostCollectionPostgres.PublishSnapshotChangesAsync(db, manifest, Ct);
+                if (publishChanges && version == 2) await PostCollectionPostgres.PublishSnapshotChangesAsync(db, manifest, Ct);
             }
         }
+    }
+
+    [Fact]
+    public async Task Changes_compare_after_update_and_reregistration_before_history_publication()
+    {
+        await using var pg = new PostCollectionPostgres(canonicalSchema: true); await pg.StartAsync(Ct);
+        await using var db = await pg.OpenAsync(Ct); await Seed(db, publishChanges: false);
+        await PostCollectionPostgres.Sql(db, """
+            update ad_snapshot_manifest_sources set source_state='partial'
+            where observed_at_utc > now()-interval '1 day';
+            update computers_v6_source_snapshots set source_options_json='{"skip_dns":true}'
+            where snapshot_uuid::text in (select source_id from ad_snapshot_manifest_sources
+                where family='computers_v6' and source_state='partial');
+            """, Ct);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = pg.ConnectionString }).Build();
+        var store = new AdV2Store(new PostgresConnectionFactory(config), config);
+        foreach (string key in new[] { "ad.users.v2", "ad.computers.v6" })
+        {
+            string family = key == "ad.users.v2" ? "users_v2" : "computers_v6";
+            foreach (var source in await AdV2Store.Snapshots(db, family, Registered, Ct))
+                Assert.NotNull(await AdV2Store.PreviousSnapshot(db, source, family, Ct, forChanges: true));
+            var result = await store.ReadAsync(Request(key, Registered, "changes"), _ => true, Ct);
+            AdV2Result.Finish(result);
+            Assert.Equal("partial", result["state"]!.ToString());
+            Assert.Equal("coverage_incomplete", result["state_details"]!["reason"]!.ToString());
+            Assert.Equal(Registered, Ids(result["items"], "domain_id").Order().ToArray());
+            Assert.All(result["items"]!.AsArray(), row => Assert.Equal("enabled_changed", row![key == "ad.users.v2" ? "type" : "change_type"]!.ToString()));
+            Assert.Empty(result["coverage"]!["comparison_missing_domains"]!.AsArray());
+            if (key == "ad.users.v2")
+            {
+                Assert.NotNull(result["window"]!["from_utc"]);
+                Assert.NotNull(result["window"]!["to_utc"]);
+                var restricted = await store.ReadAsync(Request(key, Registered, "changes"), fields => !fields.Contains("security"), Ct);
+                Assert.Empty(restricted["items"]!.AsArray());
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Changes_distinguish_incompatible_schema_first_snapshot_and_no_collection()
+    {
+        await using var pg = new PostCollectionPostgres(canonicalSchema: true); await pg.StartAsync(Ct);
+        await using var db = await pg.OpenAsync(Ct); await Seed(db, incompatible: true);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = pg.ConnectionString }).Build();
+        var store = new AdV2Store(new PostgresConnectionFactory(config), config);
+        async Task Check(string state, string reason)
+        {
+            foreach (string key in new[] { "ad.users.v2", "ad.computers.v6" })
+            {
+                var result = await store.ReadAsync(Request(key, [11], "changes"), _ => true, Ct);
+                AdV2Result.Finish(result);
+                Assert.Equal(state, result["state"]!.ToString());
+                Assert.Equal(reason, result["state_details"]!["reason"]!.ToString());
+                Assert.Empty(result["items"]!.AsArray());
+                Assert.Null(result["filtered_count"]);
+            }
+        }
+        await Check("partial", "history_missing");
+        await PostCollectionPostgres.Sql(db, "delete from ad_snapshot_manifests where domain_id=11 and slot_start_utc < now()-interval '1 day'", Ct);
+        await Check("partial", "history_missing");
+        await PostCollectionPostgres.Sql(db, "delete from ad_snapshot_manifests where domain_id=11", Ct);
+        await Check("not_collected", "snapshot_history_not_collected");
     }
 
     [Fact]
