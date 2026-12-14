@@ -33,7 +33,6 @@ export function JournalValidationEvidence({ domain, from, to }: { domain: string
             one: t("journal.validation.sources.one", { count: formatNumber(data.readable_recorders) }),
             other: t("journal.validation.sources.other", { count: formatNumber(data.readable_recorders) }),
           })} {t("journal.validation.coverage")}</p>}
-          <p>{t("journal.validation.limits")}</p>
           <p>{t(`journal.validation.counted.${data.counted_state}`)}</p>
           {data.buckets.length ? <table className="sli-ds-dc-table">
             <thead><tr>{(["hour", "wrong_password", "exact_unknown", "counted_unknown"] as const)

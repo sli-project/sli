@@ -75,8 +75,9 @@ internal sealed partial class SemanticProduction
         if (p.PasswordThresholdFacts is { } password)
         {
             bool critical = p.Policy.Risk == "critical" || existing.Text("risk_class") == "critical";
-            string riskClass = critical ? "critical" : "high";
-            int points = critical ? 80 : 60;
+            bool medium = p.Policy.Risk == "medium" && existing.Text("risk_class") == "medium";
+            string riskClass = critical ? "critical" : medium ? "medium" : "high";
+            int points = critical ? 80 : medium ? 40 : 60;
             var score = PasswordRiskProposal.Assess(points, points, false, riskClass, p.Factors, "unknown");
             var first = SigmaProjection.At(password, "first");
             var last = SigmaProjection.At(password, "last");
@@ -263,7 +264,9 @@ internal sealed partial class SemanticProduction
         {
             var facts = (await session.QueryAsync("select public.publish_password_threshold_facts418($1,$2) as facts", ct, id, job)).Single()!["facts"]!;
             if (campaign is not null && !facts.Flag("campaign")) throw new InvalidDataException("finding_campaign_conflict");
-            passwordSeverity = facts.Flag("password_success") ? "critical" : "high";
+            passwordSeverity = facts["workstation"] is not null
+                ? facts.Flag("password_success") ? "high" : "medium"
+                : facts.Flag("password_success") ? "critical" : "high";
             target = facts.Text("account"); source = facts.Text("source");
             if (campaign is not null || facts is JsonObject password && Detections.PasswordAttacks.ScenarioPartition(p.Policy.Selector, password) is not null)
             {

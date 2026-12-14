@@ -24,7 +24,7 @@ public sealed record PasswordThresholdPolicy(int SprayAccounts = 10, int BruteAt
     }
 }
 
-internal static class PasswordAttacks
+internal static partial class PasswordAttacks
 {
     internal const string Brute = "qw.password-brute-force", Spray = "qw.password-spray";
     internal const string Success = "qw.password-success", SuccessContext = "password_success_context";
@@ -117,7 +117,7 @@ internal static class PasswordAttacks
     }
 
     internal static string? ScenarioPartition(string rule, JsonObject facts) =>
-        rule == Brute && D.Number(facts["domain_id"]) is > 0 and var domain
+        (rule == Brute || facts["workstation"] is not null) && D.Number(facts["domain_id"]) is > 0 and var domain
             ? "password-domain:" + domain.ToString(CultureInfo.InvariantCulture) : null;
 
     // State belongs to the existing identity-attack episode. Evidence is taken
@@ -137,11 +137,23 @@ internal static class PasswordAttacks
         IReadOnlyList<DetectionRow> rows, long cursor, IReadOnlyDictionary<string, Episode> active, DateTimeOffset now,
         bool prioritizeLive = false, bool excludeUnknown = true,
         IReadOnlyDictionary<string, SprayContinuity>? continuity = null, IReadOnlySet<long>? freshIds = null,
-        Action<JsonObject>? publishSuccess = null)
+        Action<JsonObject>? publishSuccess = null, Action<string, JsonObject>? saveNtlmState = null)
     {
         bool spray = rule == Spray;
-        var events = rows.Select(row => Normalize(row, cursor, freshIds)).OfType<Event>()
+        var events = rows.Where(row => !spray || row.EventId != 4776 || Station(row) is not null)
+            .Select(row => Normalize(row, cursor, freshIds)).OfType<Event>()
             .Where(e => !e.Kerberos || D.Number(e.Row.Fields?["Status"]) == 0x18).ToArray();
+        var signals = EvaluateAddresses(scope, rule, policy, events, active, now, prioritizeLive, excludeUnknown, continuity, publishSuccess);
+        if (!spray || !events.Any(e => e.Row.EventId == 4776))
+            return signals;
+        return EvaluateNtlm(scope, policy, events, active, now, signals.ToList(), saveNtlmState);
+    }
+
+    private static IEnumerable<JsonObject> EvaluateAddresses(PasswordScope scope, string rule, PasswordThresholdPolicy policy,
+        Event[] events, IReadOnlyDictionary<string, Episode> active, DateTimeOffset now, bool prioritizeLive, bool excludeUnknown,
+        IReadOnlyDictionary<string, SprayContinuity>? continuity, Action<JsonObject>? publishSuccess)
+    {
+        bool spray = rule == Spray;
         var successes = events.Where(e => e.DomainId > 0 && e.Success && (e.New || publishSuccess is not null))
             .Select(e => (Event: e, Name: SuccessName(e))).Where(e => e.Name is not null)
             .ToLookup(e => (e.Event.DomainId, e.Name), e => e.Event);
@@ -452,7 +464,8 @@ internal static class PasswordAttacks
         var facts = context["facts"]!.AsObject();
         string rule = D.Text(signal["rule_id"]);
         bool spray = rule == Spray, success = facts["password_success"]!.GetValue<bool>();
-        string severity = !spray && success ? "critical" : "high";
+        bool ntlm = spray && facts["workstation"] is not null;
+        string severity = ntlm ? success ? "high" : "medium" : !spray && success ? "critical" : "high";
         var refs = signal["evidence_refs"]!.AsArray().Select(DetectionRef.Read).ToArray();
         var scope = refs[0].Scope;
         long attempts = facts["attempts"]!.GetValue<long>();
@@ -466,8 +479,12 @@ internal static class PasswordAttacks
         var memberFirstSeen = facts["account_first_seen"] as JsonArray;
         int memberField = members is null ? 0 : 1;
         bool legacy = facts.Count == 9 && reported is null && domain is null;
+        bool validStation = ntlm && facts.ContainsKey("source") && domain > 0 && TargetName(D.Text(facts["workstation"])) is { } station &&
+            station == D.Text(facts["workstation"]) && StationKey(domain.Value, station) == D.Text(signal["entity_key"]) &&
+            (facts["source"] is null || Client(subject) == subject && subject.Length > 0) &&
+            members is not null && memberAttempts is not null && memberFirstSeen is not null && total >= policy.SprayAccounts;
         bool newFacts = reported is { Count: <= 20 } && reported.All(value => D.Text(value) is { Length: > 0 } text && Clean(text) == text) &&
-            (spray ? facts.Count == 10 + memberField + (memberAttempts is null ? 0 : 1) + (memberFirstSeen is null ? 0 : 1) && domain is null :
+            (ntlm ? validStation && facts.Count == 15 : spray ? facts.Count == 10 + memberField + (memberAttempts is null ? 0 : 1) + (memberFirstSeen is null ? 0 : 1) && domain is null :
                 facts.Count == 11 + memberField && domain > 0 &&
                 SemanticProposal.HashText(domain.Value.ToString(CultureInfo.InvariantCulture) + '\0' + UnicodeCaseFold.Fold(subject)) ==
                 D.Text(signal["entity_key"]));
@@ -483,8 +500,8 @@ internal static class PasswordAttacks
             JsonNode.DeepEquals(DetectionSignal.Execution(signal), Execution(scope, rule, policy)) &&
             scope.PluginId == "sli.windows.ad-dc" && scope.CollectionScopeId == "" && refs.Length <= 50 && refs.All(r => r.Kind == "core_event") &&
             attempts >= (spray ? policy.SprayAccounts : policy.BruteAttempts) && names.Count == Math.Min(total, 20) && validMembers && validAttempts &&
-            total >= 0 && total <= attempts && names.All(n => Clean(D.Text(n)) is { Length: > 0 }) && subject.Length > 0 && Clean(subject) == subject &&
-            (!spray || Client(subject, allowLoopback: true) == subject && D.Hash(JsonValue.Create(subject)) == D.Text(signal["entity_key"])) &&
+            total >= 0 && total <= attempts && names.All(n => Clean(D.Text(n)) is { Length: > 0 }) && (validStation || subject.Length > 0 && Clean(subject) == subject) &&
+            (!spray || validStation || Client(subject, allowLoopback: true) == subject && D.Hash(JsonValue.Create(subject)) == D.Text(signal["entity_key"])) &&
             D.Time(facts["first"]) <= D.Time(facts["last_failure"]) && D.Time(facts["last_failure"]) <= D.Time(facts["last"]) &&
             D.Time(facts["last"]) == D.Time(signal["occurred_at_utc"]) && D.Text(signal["base_severity"]) == severity &&
             D.Text(signal["effective_severity"]) == severity && D.Text(signal["quality"]) == "good", "password_threshold_signal_invalid");

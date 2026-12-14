@@ -211,6 +211,7 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                        to_regprocedure('public.password_threshold_pass519(jsonb,text,timestamptz,boolean)') is not null as lanes,
                        to_regprocedure('public.password_threshold_pass539(jsonb,text,timestamptz,boolean)') is not null as windowed,
                        to_regclass('public.failed_logon_cleanup535') is not null as failed_logon_counts,
+                       to_regprocedure('public.ntlm_history617(jsonb,text[],timestamptz,timestamptz,bigint,boolean,text[],bigint)') is not null as ntlm,
                        to_regprocedure('public.verify_password_success574(bigint,jsonb)') is not null as standalone_success
                 """, ct)).Single();
             bool batched = schema.Flag("batched"), lanes = schema.Flag("lanes");
@@ -270,11 +271,6 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                             windows[0] = (opening, windows[0].Through);
                     }
                 }
-                var from = windows.Min(window => window.From);
-                var active = (await sql.Rows("select * from public.read_password_threshold_episodes418(@scope,@rule,@from)", ct,
-                    ("scope", scope.Document), ("rule", rule), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds))))
-                    .ToDictionary(row => D.Text(row["entity_key"]), row => PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject()) with
-                    { ClosedAt = row["closed_at"] is { } closed ? D.Time(closed) : null });
                 var rows = new List<DetectionRow>();
                 int pageSize = batched ? 8192 : 4000;
                 int scanned = 0;
@@ -309,10 +305,22 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                         if (page.Count < pageSize) break;
                     }
                 }
+                var from = windows.Min(window => window.From);
+                bool ntlm = rule == PasswordAttacks.Spray && schema.Flag("ntlm") &&
+                    rows.Any(row => row.EventId == 4776 && PasswordAttacks.Station(row) is not null);
+                if (ntlm) from -= PasswordAttacks.SlowWindow;
+                var active = (await sql.Rows("select * from public.read_password_threshold_episodes418(@scope,@rule,@from)", ct,
+                    ("scope", scope.Document), ("rule", rule), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds))))
+                    .ToDictionary(row => D.Text(row["entity_key"]), row => PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject()) with
+                    { ClosedAt = row["closed_at"] is { } closed ? D.Time(closed) : null });
+                if (ntlm && freshIds is not null)
+                    await PasswordAttacks.WarmNtlm(sql, scope, policy, rows, freshIds, active, Math.Max(end, cursor), live, ct);
                 var successes = new List<JsonObject>();
+                var ntlmStates = new Dictionary<string, JsonObject>();
                 var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now,
                     prioritizeLive: batched, excludeUnknown: schema.Flag("failed_logon_counts"), continuity: continuity, freshIds: freshIds,
-                    publishSuccess: schema.Flag("standalone_success") ? successes.Add : null);
+                    publishSuccess: schema.Flag("standalone_success") ? successes.Add : null,
+                    saveNtlmState: live ? null : ntlmStates.Add);
                 if (live) signals = signals.Where(signal => D.Time(signal["occurred_at_utc"]) >= now - PasswordAttacks.LiveWindow);
                 // The episode locks are shared with the live lane only for its short commit.
                 // Losing a whole history pass to a one-second wait would cost far more.
@@ -337,7 +345,12 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                         }
                     }
                     if (!live)
-                        foreach (var episode in episodes) states.Add(episode.Copy());
+                        foreach (var episode in episodes)
+                        {
+                            var state = episode.Copy();
+                            if (ntlmStates.Remove(D.Text(state!["entity_key"]), out var full)) state["facts"] = full;
+                            states.Add(state);
+                        }
                     if (batched)
                     {
                         await ResolveThresholdBatch(sql, batch, ct);

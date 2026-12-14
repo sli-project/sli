@@ -849,6 +849,8 @@
     "config/postgres_migrations/609_certificate_authority_audit.sql": "d5cff9112a38273b3064d2b0ac938a7730ab0ee8eb18e47747374d7e4a478115",
     "config/postgres_migrations/610_workstation_sysmon.rollback.sql": "9a844155c46a0c2585e9ef228d647977f30fad4e94b13c89e1b842c2337d6b7b",
     "config/postgres_migrations/610_workstation_sysmon.sql": "ec9f2a6a33dd366f86d2b28b1e476adbf69ade9a380efdd04177b543d8681248",
+    "config/postgres_migrations/617_ntlm_spray.rollback.sql": "4746f5e27ddc1b11d2b2f3acbabd1d5a3a3148c86878db42e809b2265ce8aebe",
+    "config/postgres_migrations/617_ntlm_spray.sql": "b20681c2c19b1622b45aa65c561fb2cc3e08cb32de5e83ed665ad5dbea21e105",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

@@ -249,6 +249,8 @@ public static class ProblemPresentation
         parameters["time"] = finding["presentation_facts"]?["time"]?.DeepClone() ?? finding["last_seen_utc"]?.DeepClone();
         if (IsPasswordFinding(ProblemJson.Text(finding["rule_code"])) && finding["presentation_facts"] is { } password && password["version"] is not null)
         {
+            if (identity && technical && password["workstation"] is { } station)
+                parameters["workstation"] = Name(station);
             parameters["attempts"] = password["attempts"]?.DeepClone();
             if (identity) parameters["account_count"] = password["account_count"]?.DeepClone();
             if (technical) parameters["address_count"] = password["address_count"]?.DeepClone();
@@ -344,6 +346,8 @@ public static class ProblemPresentation
                 parameters["source"] is null ? "title_account" : "title_named" : "summary";
             return Message("security.problems.presentation.qw.password-success." + key, language, parameters);
         }
+        if (threshold && parameters["workstation"] is not null && suffix is "title" or "what")
+            return Message("security.problems.presentation.ntlm_spray_" + (suffix == "title" ? "title" : "fact"), language, parameters);
         if (threshold && suffix == "title")
         {
             bool spray = rule == "semantic.qw.password-spray";
@@ -506,6 +510,12 @@ public static class ProblemPresentation
         string? actor = Name(parameters["actor"]) ?? Name(facts?["actor"]) ?? Name(finding["actor"]);
         string? computer = Name(parameters["computer"]);
         string? source = technical ? Name(parameters["source"]) ?? computer : null;
+        if (technical && parameters["workstation"] is not null)
+        {
+            row["queue_fact"] = ProblemJson.Text(Message("security.problems.presentation.ntlm_spray_fact", language, parameters)["text"]);
+            if (source is not null) row["queue_source"] = source;
+            return;
+        }
         string? account = Name(parameters["account"]) ?? Name(facts?["account"]) ?? Name(finding["target"]);
         switch (rule)
         {
@@ -775,6 +785,8 @@ public static class ProblemPresentation
                         && witnesses["password_success"] is JsonValue success && success.TryGetValue<bool>(out bool matched) && !matched
                         ? JsonValue.Create(0) : null
                 };
+                if (sourceAllowed && facts["workstation"] is { } workstation)
+                    queueRow["queue_attack"]!["workstation"] = workstation.DeepClone();
                 if (ProblemJson.Bool(witnesses?["guess_address_group"]))
                     queueRow["queue_attack"]!["guess_address_group"] = true;
             }

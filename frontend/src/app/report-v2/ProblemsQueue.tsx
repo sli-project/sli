@@ -181,7 +181,8 @@ function problemRow(row: RecordRow, isMember = false) {
   const brute = rule === "semantic.qw.password-brute-force";
   const sourceAttack = attack.source_attack === true;
   const guessGroup = attack.guess_address_group === true;
-  const spray = sourceAttack || rule === "semantic.qw.password-spray";
+  const ntlm = rule === "semantic.qw.password-spray" && Boolean(hostText(attack.workstation));
+  const spray = !ntlm && (sourceAttack || rule === "semantic.qw.password-spray");
   const title = guessGroup ? sources[0] && accountCount !== null
     ? t("security.problems.presentation.guess_address_title", { address: sources[0], accounts: formatNumber(accountCount) })
     : rawTitle : spray ? t("problems.queue.sprayTitle")
@@ -215,7 +216,7 @@ function problemRow(row: RecordRow, isMember = false) {
     actors: sources.length ? sources : [sourceAddress].filter(Boolean),
     objectCount: accounts.length ? readableCount : null, addressCount, sourceCounts,
     assignee: asText(row.assigned_to), cohort: Array.isArray(cohort) && cohort.length ? JSON.stringify(cohort) : asText(cohort),
-    isAttack, fileEpisode: rule === "semantic.qw.file-ransom",
+    isAttack, ntlm, fileEpisode: rule === "semantic.qw.file-ransom",
     evidence: asCount(isAttack ? attack.event_count : row.evidence_total), occurrences: asCount(row.occurrence_count) ?? 1,
     first, last, until: asText(row.deferred_until),
     object: objects.join(", "),
@@ -689,7 +690,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     ...(canManage ? [selectColumn] : []),
     { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "calc(var(--sli-space-10) * 2 + var(--sli-space-6))", render: (row) => <SeverityBadge severity={row.severity}/> },
     { key: "title", label: t("problems.queue.title"), render: (row) => {
-      const detail = row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true }) : "";
+      const detail = row.ntlm ? row.mainFact : row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true }) : "";
       const grouped = canExpand(row);
       return <>
         {grouped ? <><Button variant="ghost" aria-expanded={expanded === row.id} aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })} onClick={(event) => { event.stopPropagation(); openRow(row); }}>{expanded === row.id ? "⌄" : "›"}</Button>
@@ -735,7 +736,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         changeFilter("q", search === row.objects[0] ? "" : row.objects[0]);
       }}>{queueValues(row.objects, row.objectCount, 1)}</button> : EMPTY_VALUE },
     { key: "title", label: t("problems.queue.fact"), minWidth: "var(--sli-home-fact-width, clamp(220px, 22cqw, 334px))", render: (row) => {
-      const attack = row.attack && passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true });
+      const attack = !row.ntlm && row.attack && passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true });
       const at = formatDateTime(row.factAt, timeZone, { withYear: false, seconds: true });
       const fact = attack || [row.mainFact, at !== EMPTY_VALUE ? `${t("home.time")}: ${at}` : ""].filter(Boolean).join(" · ")
         || (row.description !== row.title ? row.description : "");
