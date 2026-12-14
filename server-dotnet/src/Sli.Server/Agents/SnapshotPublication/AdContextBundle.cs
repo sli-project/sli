@@ -44,6 +44,34 @@ public static class AdContextBundle
         }
         return result;
     }
+    internal static void ValidateAttributes(JsonObject attrs, string kind, string section)
+    {
+        bool hasPatch = attrs.Remove("dc_patch", out var patch);
+        if (hasPatch)
+        {
+            Require(kind == "ad_computer" && section == "domain_health" && Text(attrs["infrastructure_role"]) == "domain_controller");
+            Require(patch is null or JsonObject);
+            if (patch is JsonObject measured) ValidatePatch(measured);
+        }
+        GpoGovernanceAttributes.Validate(attrs);
+        if (hasPatch) attrs["dc_patch"] = patch;
+    }
+
+    private static void ValidatePatch(JsonObject patch)
+    {
+        Keys(patch, "build ubr product_name edition_id last_install_utc");
+        foreach (var (key, value) in patch)
+        {
+            if (key is "build" or "ubr")
+                Require(value is JsonValue number && number.TryGetValue<int>(out var n) && (key == "build" ? n is > 0 and <= 999999 : n >= 0));
+            else
+            {
+                Require(JsonRead.TryString(value, out var text) && text.Length <= 128 && !text.Any(char.IsControl));
+                if (key == "last_install_utc") Utc(value);
+            }
+        }
+    }
+
     public static JsonObject Normalize(JsonObject raw)
     {
         Keys(raw, "schema_version source_pack_id source_pack_version run_id mode domain scope observed_at_utc sections records bundle_sha256");
@@ -99,7 +127,7 @@ public static class AdContextBundle
                     if (attrs[name] is not null) { Require(kind == "ad_computer" && section == "directory_accounts"); states[name] = States(attrs[name]!, name == "attribute_states" ? ComputerSources : ReferenceSources); }
                     attrs.Remove(name);
                 }
-                Require(attrs["gpo_settings"] is null); attrs.Remove("gpo_settings"); GpoGovernanceAttributes.Validate(attrs);
+                Require(attrs["gpo_settings"] is null); attrs.Remove("gpo_settings"); ValidateAttributes(attrs, kind, section);
                 if (kind == "ad_computer" && section == "directory_accounts" && Version.TryParse(version, out var v) && v >= new Version(0, 9, 0)) Require(states.ContainsKey("computer_reference_attribute_states"));
                 foreach (var pair in states) attrs[pair.Key] = pair.Value;
                 record["attributes"] = attrs;

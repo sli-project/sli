@@ -56,6 +56,25 @@ function renderReport() {
   return render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={definition.key}/></QueryClientProvider>);
 }
 
+it("keeps an unknown DC build neutral and filters patch failures by controller", async () => {
+  const row = { control_id: "dc.security_updates", label: "Domain controller security updates", entity_type: "domain_controller", category: "domain_controllers" };
+  vi.mocked(api.reportV2Data).mockResolvedValue(result([
+    { ...row, row_id: "1:dc.security_updates", entity_name: "dc01.example.test", qualification: "failed",
+      actual_value: "20348.999 · 2026-11-01", actual_text: "20348.999 · 2026-11-01", expected_condition: "≥ 20348.1000 (KB0000001)" },
+    { ...row, row_id: "2:dc.security_updates", entity_name: "dc02.example.test", qualification: "not_evaluated",
+      actual_value: "—", actual_text: "—", expected_condition: "—" },
+  ]));
+  renderReport();
+  const unknown = (await screen.findByText("dc02.example.test")).closest("tr")!;
+  expect(within(unknown).getAllByRole("cell")[2].textContent).toBe("—");
+  const failed = screen.getByText("dc01.example.test").closest("tr")!;
+  expect(within(failed).getByText("20348.999 · 2026-11-01")).toBeTruthy();
+  expect(within(failed).getByText("≥ 20348.1000 (KB0000001)")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: /Deviations|Failed/ }));
+  expect(screen.queryByText("dc02.example.test")).toBeNull();
+  expect(screen.getByText("dc01.example.test")).toBeTruthy();
+});
+
 it.each([
   ["partial", "Incomplete data", "The report shows available results. Some checks may be missing."],
   ["stale", "Data is stale", "The results are from the last available snapshot. Recent changes may be missing."],

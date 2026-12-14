@@ -2036,6 +2036,23 @@ it.each([["ad.users.v2", "all"], ["ad.computers.v6", "checks"]] as const)(
     expect(container.querySelector(".sli-ds-state--banner")).toBeNull();
   });
 
+it.each(["ad.users.v2", "ad.computers.v6"] as const)(
+  "waits for a comparable pair in %s changes without sending the admin to Agents", async (key) => {
+    const raw = { ...adDefinitions[key].declaration, default_domain_state: "available",
+      filter_options: { domain: [{ value: "2", label: "example.test" }] } };
+    const body = page({ report_key: key, state: "partial", items: [], filtered_count: null,
+      state_details: { reason: "history_missing" } });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(
+      String(input).includes("/data?") ? body : raw)));
+    window.history.replaceState(null, "", `/app/report/${key}?tab=changes&domain=2`);
+    renderReport(key);
+
+    const phrase = await screen.findByText(ru["reports.ad.directory.history_missing"]);
+    expect(phrase.closest("tbody")).toBeTruthy();
+    expect(phrase.closest("a")).toBeNull();
+    expect(screen.queryByText(ru["reports.ad.directory.snapshot_missing"])).toBeNull();
+  });
+
 it.each(["ru", "en"] as const)("keeps user and computer inventories free of source warnings and view notes (%s)", async (locale) => {
   setLocale(locale);
   for (const [key, tab] of [["ad.users.v2", "all"], ["ad.computers.v6", "computers"]]) {

@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using Sli.Server.Agents.SnapshotPublication;
 using static Sli.Server.Ad.AdJson;
 
@@ -75,7 +75,8 @@ public static class AdContextBundle
                     }
                     attrs.Remove(key);
                 }
-                Require(!attrs.ContainsKey("gpo_settings")); GpoGovernanceAttributes.Validate(attrs);
+                Require(!attrs.ContainsKey("gpo_settings"));
+                Agents.SnapshotPublication.AdContextBundle.ValidateAttributes(attrs, kind, section);
                 if (Version.TryParse(normalized.Text("source_pack_version"), out var version) && version >= new Version(0, 9, 0) && kind == "ad_computer" && section == "directory_accounts") Require(provenance.ContainsKey("computer_reference_attribute_states"));
                 foreach (var (key, value) in provenance) attrs[key] = value!.DeepClone(); row["attributes"] = attrs;
             }

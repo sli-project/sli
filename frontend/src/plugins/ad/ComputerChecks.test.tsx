@@ -216,7 +216,7 @@ it("shows observed snapshot changes and the empty state without the explanatory 
   expect(requests.map((params) => params.get("tab"))).toEqual(["changes"]);
 
   screenWithChanges.unmount();
-  respond = () => page({ state: "not_collected", items: [] });
+  respond = () => page({ state: "partial", state_details: { reason: "history_missing" }, items: [] });
   show();
   expect((await screen.findByText(t("reports.ad.directory.history_missing"))).closest("tbody")).toBeTruthy();
   expect(screen.queryByText(t("reports.states.empty.text"))).toBeNull();

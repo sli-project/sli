@@ -75,6 +75,7 @@ function quantity(unit: "characters" | "passwords" | "attempts" | "days" | "minu
 
 function valueText(item: Row): string {
   const value = item.actual_value;
+  if (item.control_id === "dc.security_updates" && value === "—") return EMPTY_VALUE;
   if (!observed(item)) return copy("not_collected");
   if (value === "not_required") return copy("not_required");
   if (value === "single_controller") return copy("single_controller");

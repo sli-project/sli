@@ -186,7 +186,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             if (fact.Text("object_guid") is {} guid) byGuid[guid.ToLowerInvariant()] = JsonNode.Parse(fact.Text("facts")!);
         return byGuid;
     }
-    internal static async Task<JsonObject?> PreviousSnapshot(NpgsqlConnection db,JsonObject source,string family,CancellationToken ct,DateTimeOffset? at=null)
+    internal static async Task<JsonObject?> PreviousSnapshot(NpgsqlConnection db,JsonObject source,string family,CancellationToken ct,DateTimeOffset? at=null,bool forChanges=false)
     {
         if(source["manifest_id"] is null)return null;
         bool users=family=="users_v2";string table=users?"users_report_v2_snapshots":"computers_v6_source_snapshots",identifier=users?"snapshot_id":"snapshot_uuid",scope=users?"scope_json":"source_options_json";
@@ -200,8 +200,21 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             left join ad_snapshot_manifest_sources s on s.manifest_id=m.manifest_id and s.family=$2
             left join {table} snap on snap.domain_id=m.domain_id and snap.{identifier}::text=s.source_id and snap.payload_sha256=s.payload_sha256
             """,ct,source.Int("domain_id"),family,source.Text("manifest_id"),at);
-        if(rows.Count==0||rows[0].Text("payload") is not {} payload||rows[0].Text("scope")!=source.Text("scope"))return null;
+        if(rows.Count==0||rows[0].Text("payload") is not {} payload)return null;
+        if(!forChanges && rows[0].Text("scope")!=source.Text("scope"))return null;
         var snapshot=JsonNode.Parse(payload)!.AsObject();if(AdJobPlugin.Digest(snapshot)!=rows[0].Text("hash"))throw new InvalidDataException("ad_snapshot_hash_mismatch");
+        if (forChanges)
+        {
+            // The query binds both snapshots to the same domain and family. Compare
+            // their data contract and directory population, independent of the collector.
+            if (source["snapshot"] is not JsonObject current || snapshot[users ? "users" : "objects"] is not JsonArray
+                || snapshot["metadata"] is not JsonObject prior || current["metadata"] is not JsonObject now
+                || snapshot.Text("schema_version") != current.Text("schema_version")
+                || prior.Text("schema_version") != now.Text("schema_version")
+                || prior.Text("contract_id") != now.Text("contract_id")
+                || !string.Equals(prior.Text("search_base"), now.Text("search_base"), StringComparison.OrdinalIgnoreCase))
+                return null;
+        }
         rows[0]["snapshot"]=snapshot;rows[0]["fqdn"]=source["fqdn"]?.DeepClone();rows[0]["entity_ids"]=source["entity_ids"]?.DeepClone();return rows[0];
     }
     async Task<JsonObject> Inventory(NpgsqlConnection db, AdV2Request request, List<JsonObject> sources, Func<IEnumerable<string>, bool> fields, CancellationToken ct)

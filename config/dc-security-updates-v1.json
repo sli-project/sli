@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "release": "2026-11",
+  "cves": ["CVE-2026-119958", "CVE-2026-118146"],
+  "versions": [
+    { "server": "2016", "build": 14393, "minimum_ubr": null, "kb": null },
+    { "server": "2019", "build": 17763, "minimum_ubr": null, "kb": null },
+    { "server": "2022", "build": 20348, "minimum_ubr": null, "kb": null },
+    { "server": "2025", "build": 26100, "minimum_ubr": null, "kb": null }
+  ]
+}

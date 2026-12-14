@@ -67,6 +67,7 @@ internal static class AdInfrastructure
     static string? FactSource(string kind, string field, JsonObject attrs) => (kind, field) switch
     {
         ("domain", "ldap_signing_requirement" or "ldap_channel_binding_requirement") when attrs.Text("ldap_policy_dc") is not null => "registry",
+        ("domain_controller", "dc_patch") => "registry",
         ("replication_link", _) or ("domain_controller", "replication_state") => "replication_neighbors",
         ("domain_controller", _) when attrs.Text("dc_diagnostic_source") == "windows_dc" => field switch
         {
@@ -204,7 +205,8 @@ internal static class AdInfrastructure
         }
     }
 
-    public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters, int? passwordMaxAgeDays = null)
+    public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters, int? passwordMaxAgeDays = null,
+        IReadOnlyDictionary<int, DcPatchLevel>? patchLevels = null)
     {
         int days = Math.Min(passwordMaxAgeDays ?? 365, 365);
         var rows = new List<JsonObject>();
@@ -238,7 +240,8 @@ internal static class AdInfrastructure
             {
                 if (templateKind != kind || !attrs.ContainsKey(field)) continue;
                 if (canonical?.ContainsKey(field) == true) continue;
-                var actual = attrs.Text(field) == "not_collected" ? null : attrs[field];
+                var patch = field == "dc_patch" ? DcPatchLevel.Evaluate(attrs[field] as JsonObject, patchLevels ?? DcPatchLevel.Shipped) : default;
+                var actual = field == "dc_patch" ? JsonValue.Create(patch.Fact) : attrs.Text(field) == "not_collected" ? null : attrs[field];
                 string? value = actual?.ToString();
                 var domainId = entity.Int("domain_id");
                 int? functionalLevel = field switch
@@ -250,6 +253,7 @@ internal static class AdInfrastructure
                 };
                 string qualification = template.Text("authority") == "not_defined" ? "policy_not_defined" : field switch
                 {
+                    "dc_patch" => patch.Result,
                     "ldap_signing_requirement" => value == "require_signing" ? "passed" : value == "not_required" ? "failed" : "not_evaluated",
                     "ldap_channel_binding_requirement" => value == "always" ? "passed" : value is "when_supported" or "never" ? "failed" : "not_evaluated",
                     "last_replication_result" or "consecutive_failure_count" =>
@@ -266,6 +270,15 @@ internal static class AdInfrastructure
                 };
                 if (qualification == "policy_not_defined" && actual is null) continue;
                 var row = (JsonObject)template.DeepClone();
+                if (field == "dc_patch")
+                {
+                    if (patch.Requirement is not null && patch.Kb is { } kb)
+                    {
+                        row["expected_condition"] = patch.Requirement;
+                        row["basis"] = Obj(new { source = "microsoft", title = $"Microsoft {kb}", excerpt = kb });
+                    }
+                    else row.Remove("basis");
+                }
                 row["row_id"] = entity.Int("entity_id").ToString(CultureInfo.InvariantCulture) + ":" + template.Text("control_id");
                 foreach (string key in new[] { "entity_id", "domain_id", "domain_name", "source_section", "observed_at_utc" }) row[key] = entity[key]?.DeepClone();
                 row["entity_type"] = kind; row["entity_name"] = entity["display_name"]?.DeepClone();
