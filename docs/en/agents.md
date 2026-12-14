@@ -246,6 +246,39 @@ Restoration requires a compatible agent with the original local change
 record. Active subscriptions or unresolved changes prevent schema 605
 rollback. Roll back 605 before 604.
 
+## Certification authority on a separate Windows server
+
+Schema 609 requires a compatible .NET agent on the CA server itself. SLI
+registers a Windows server under the internal `file_server` role. File Audit
+is optional and remains independent. Workstations and domain controllers
+are ineligible. Reading is off by default.
+
+1. Open **Agents → [server] → Windows audit → Certification authority**.
+   Use the owner session or an administrator session with global
+   `access.manage`, `events.view`, `field.security` and `field.technical`.
+   Administrators also need one global `events.explorer` view grant containing
+   both `security` and `technical`.
+2. Select **Check source**, confirm and wait for the agent to verify ServerNT,
+   the running CertSvc service, an active CA configuration and Security access.
+3. Select **Set up reading**, review the scope and choose **Start reading**.
+   The agent returns up to 64 recent event headers from the past 24 hours,
+   including records before consent. Event 4882 covers CA permissions and
+   4885 covers audit filter changes. See [Microsoft's event descriptions](https://learn.microsoft.com/windows/security/threat-protection/auditing/audit-certification-services).
+4. Check the receipt time and sample interval. Only event IDs, record numbers
+   and timestamps are sent. The next poll after five minutes replaces the
+   sample. An insufficient log window or more than 64 records marks the
+   sample incomplete. A changing log boundary during a read discards the
+   sample. Empty results cannot verify audit coverage.
+5. Choose **Stop** and confirm to discard the sample and cancel requests.
+   After a policy change, stop the old subscription and repeat the check.
+   An older MSI invalidates the subscription at check-in.
+
+The agent card displays signed diagnostic responses. These records do not
+feed detection rules. The check leaves Windows auditing, the CA audit filter,
+services, Active Directory and Group Policy unchanged. Schema 609 rollback
+discards subscriptions and samples. The UI hides stale responses. Scheduled
+cleanup removes samples more than a day after receipt.
+
 ## Generate a command from Debian
 
 On the server, `sudo sli-agent-command` uses the saved address. The example

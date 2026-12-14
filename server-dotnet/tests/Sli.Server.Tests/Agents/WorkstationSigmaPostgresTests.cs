@@ -87,7 +87,15 @@ public sealed class WorkstationSigmaPostgresTests
         {
             await using var tx = await app.BeginTransactionAsync(ct);
             var sender = await identity.AuthenticateAsync(app, tx, peer, false, ct);
-            var wire = await control.CheckInAsync(app, tx, sender, ct, workstationAuditClientV1: true, workstationSigma: capable);
+            var wire = await control.CheckInAsync(app, tx, sender, ct, agentClock: DateTimeOffset.UtcNow,
+                workstationAuditClientV1: true, workstationSigma: capable, certificateAuthority: true);
+            Assert.Null(wire[CertificateAuthorityAudit.Request]);
+            await using (var role = new NpgsqlCommand("select rights_probe ? @capability from public.sli_agents where id=@agent", app, tx))
+            {
+                role.Parameters.AddWithValue("capability", CertificateAuthorityAudit.Capability);
+                role.Parameters.AddWithValue("agent", agent);
+                Assert.True(await role.ExecuteScalarAsync(ct) is false);
+            }
             var applied = AgentPolicy.Parse(wire, agent.ToString(), EventCatalog.Load());
             var report = applied.Report("active");
             report["windows_product_type"] = "WinNT";

@@ -315,6 +315,23 @@ async function manual() {
   fireEvent.change(screen.getByLabelText(t("agents.fingerprint")), { target: { value: "a".repeat(64) } });
 }
 
+it.each([
+  ["file_server", "ServerNT", true, true],
+  ["file_server", "ServerNT", false, false],
+  ["file_server", null, true, false],
+  ["domain_controller", "LanmanNT", true, false],
+  ["workstation", "WinNT", true, false],
+] as const)("limits CA checks to confirmed standalone server cards (%s, %s, owner %s)", async (role, product, owner, visible) => {
+  state.owner = owner;
+  state.capabilities = ["access.manage"];
+  state.list.mockResolvedValue({ items: [{ ...agent, machine_role: role, windows_product_type: product, assigned_modules: [] }] });
+  mount();
+  const card = within(await openCard());
+  fireEvent.click(card.getByRole("tab", { name: t("agents.windowsAudit") }));
+  expect(Boolean(card.queryByText(t("agents.ca.title")))).toBe(visible);
+  expect(state.action).not.toHaveBeenCalled();
+});
+
 it("links file-server agents to Resources for audit management", async () => {
   state.list.mockResolvedValue({ items: [{ ...agent, machine_role: "file_server" }] });
   mount();

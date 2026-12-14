@@ -845,6 +845,8 @@
     "config/postgres_migrations/607_agent_dc_gap.sql": "fbd5e9539725e9d8afc81712803a50787be71b52ef52b9973547d0c661e7543d",
     "config/postgres_migrations/608_workstation_sigma.rollback.sql": "27387064faa8e32691d548eb91ca4de3a64b5979666af14c3d91096fa89f6cb7",
     "config/postgres_migrations/608_workstation_sigma.sql": "0e0042e46c9e2a28c528ee44b5a5b6153e17238eec258ba49b36777f44195c56",
+    "config/postgres_migrations/609_certificate_authority_audit.rollback.sql": "ed88669fbb74b0fc4b5abbe3874ab3ad6c153c1f9625bbfe492af831c1736724",
+    "config/postgres_migrations/609_certificate_authority_audit.sql": "d5cff9112a38273b3064d2b0ac938a7730ab0ee8eb18e47747374d7e4a478115",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

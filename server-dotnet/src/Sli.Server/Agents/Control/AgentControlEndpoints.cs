@@ -36,6 +36,8 @@ public static class AgentControlEndpoints
         endpoints.MapGet(AgentInstallPackages.DownloadPath, context => HandleAsync(context, AgentInstallPackages.DownloadPath, noStoreOnly: true));
         endpoints.MapPost("/api/v1/admin/agents/role", context => HandleAsync(context, "/api/v1/admin/agents/role"));
         endpoints.MapGet(AgentDcGapHistory.Path, context => HandleAsync(context, AgentDcGapHistory.Path, noStoreOnly: true));
+        endpoints.MapPost(CertificateAuthorityControl.PreviewPath, context => HandleAsync(context, CertificateAuthorityControl.PreviewPath, maxBodyBytes: 4096, noStoreOnly: true));
+        endpoints.MapPost(CertificateAuthorityControl.ApplyPath, context => HandleAsync(context, CertificateAuthorityControl.ApplyPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapPost(AgentDcAuditPlanService.PreviewPath, context => HandleAsync(context, AgentDcAuditPlanService.PreviewPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapPost(AgentDcAuditPlanService.ApplyPath, context => HandleAsync(context, AgentDcAuditPlanService.ApplyPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapPost(AgentWorkstationAuditPlanService.PreviewPath, context => HandleAsync(context, AgentWorkstationAuditPlanService.PreviewPath, maxBodyBytes: 4096, noStoreOnly: true));
@@ -145,6 +147,10 @@ public static class AgentControlEndpoints
                 ("POST", "/api/v1/admin/agents/policy") => await UpdatePolicyAsync(services, db, tx, body!.RootElement, actor, durable),
                 ("POST", "/api/v1/admin/agents/modules") => await services.GetRequiredService<AgentModuleAssignmentService>().AssignAsync(db, tx, body!.RootElement, actor, durable),
                 ("POST", "/api/v1/admin/agents/role") => await management.SetMachineRoleAsync(db, tx, body!.RootElement, actor, durable),
+                ("POST", CertificateAuthorityControl.PreviewPath or CertificateAuthorityControl.ApplyPath) =>
+                    await CertificateAuthorityControl.ExecuteAsync(db, tx, body!.RootElement, principal,
+                        new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts)), route == CertificateAuthorityControl.ApplyPath,
+                        services.GetRequiredService<IAgentControlAudit>(), durable),
                 ("POST", AgentDcAuditPlanService.PreviewPath or AgentDcAuditPlanService.ApplyPath) =>
                     await services.GetRequiredService<AgentDcAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentDcAuditPlanService.ApplyPath, durable),
                 ("POST", AgentWorkstationAuditPlanService.PreviewPath or AgentWorkstationAuditPlanService.ApplyPath)
