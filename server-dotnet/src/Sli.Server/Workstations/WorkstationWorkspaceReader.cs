@@ -495,15 +495,16 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         profile["state"] = "unsupported";
         try
         {
-            if (!WorkstationJournalAdmission.SupportsConfig(config, WorkstationJournalAdmission.SessionEventIds)) return profile;
+            if (!WorkstationJournalAdmission.SupportsConfig(config, WorkstationJournalAdmission.FirewallEventIds)) return profile;
             var policy = WorkstationPolicy.Parse(config);
             bool Allows(JsonNode? filter, int id) => (filter?["allow_event_ids"] is not JsonArray allow || allow.Any(v => v?.ToString() == id.ToString(CultureInfo.InvariantCulture)))
                 && (filter?["deny_event_ids"] is not JsonArray deny || !deny.Any(v => v?.ToString() == id.ToString(CultureInfo.InvariantCulture)));
-            var ids = WorkstationJournalAdmission.SessionEventIds.Where(id => Allows(config, id) && WorkstationPolicy.FamilyEvents.Any(f => f.Value.Contains(id)
-                && policy.FamilyEnabled(f.Key) && Allows(config["family_filters"]?[f.Key], id))).ToArray();
+            var ids = WorkstationJournalAdmission.FirewallEventIds.Where(id => WorkstationFirewall.IsEvent(id) ? policy.FirewallEventEnabled(id)
+                : Allows(config, id) && WorkstationPolicy.FamilyEvents.Any(f => f.Value.Contains(id)
+                    && policy.FamilyEnabled(f.Key) && Allows(config["family_filters"]?[f.Key], id))).ToArray();
             profile["state"] = "supported";
             profile["event_ids"] = new JsonArray(ids.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray());
-            profile["channels"] = new JsonArray(WorkstationPolicy.Channels.Where((_, index) => WorkstationPolicy.ChannelEvents[index].Intersect(ids).Any())
+            profile["channels"] = new JsonArray(policy.RotationChannels.Where((_, index) => WorkstationPolicy.ChannelEvents[index].Intersect(ids).Any())
                 .Select(channel => (JsonNode?)JsonValue.Create(channel)).ToArray());
         }
         catch (AgentException) { }
@@ -514,7 +515,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
     {
         if (Ws.Number(station, "server_id") <= 0 || Ws.Number(station, "domain_id") <= 0 || !Id(Ws.Text(station, "source_instance_id"))) return false;
         // One source channel can be readable even when another is denied.
-        return new[] { "Security", "System", "Microsoft-Windows-Windows Defender/Operational" }
+        return new[] { "Security", "System", "Microsoft-Windows-Windows Defender/Operational", DcFirewallAudit.Channel }
             .Any(channel => CanReadChannel(access, station, channel));
     }
 
@@ -569,7 +570,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         {
             RequestTime = c.RequestTime, Language = c.Language, WorkstationServerId = Ws.Number(station, "server_id"),
             StationActivity = activity, WorkstationProgram = Ws.Text(c.Params, "program"),
-            WorkstationPageChannels = pageOnly ? new[] { "Security", "System", "Microsoft-Windows-Windows Defender/Operational" }
+            WorkstationPageChannels = pageOnly ? new[] { "Security", "System", "Microsoft-Windows-Windows Defender/Operational", DcFirewallAudit.Channel }
                 .Where(channel => CanReadChannel(c.Access, station, channel)).ToArray() : null,
             WorkstationFailures = Ws.Text(c.Params, "failed_logons") is { } failureKey
                 ? activity?.Failures(failureKey) ?? new([], []) : null,

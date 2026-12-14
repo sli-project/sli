@@ -18,7 +18,7 @@ public static class DetectionHealth
         var modules=new JsonArray();foreach(var assignment in agent["assigned_modules"]!.AsArray()){
             if(assignment?["enabled"]?.GetValue<bool>()!=true)continue;string module=D.Text(assignment["module_id"]);var config=assignment["config"] as JsonObject??new();string[] channels=module switch{
                 "sli.windows.ad-dc"=>new[]{"Security","System","Directory Service"}.Where(c=>config["channels"]?[c]?.GetValue<bool>()??true).ToArray(),
-                "sli.workstations"=>Enumerable.Range(0,WorkstationPolicy.Channels.Length).Where(i=>new WorkstationPolicy(config,1,1).ChannelEnabled(i)).Select(i=>WorkstationPolicy.Channels[i]).ToArray(),
+                "sli.workstations"=>new WorkstationPolicy(config,1,1).EnabledChannels,
                 "sli.file-audit" or "sli.vpn-nps"=>["Security"],"sli.radius-accounting"=>["radius-accounting"],"sli.windows-eventlog" when config["channel"]!=null=>[D.Text(config["channel"])],_=>[]};
             int budget=Math.Max(900,interval*Math.Max(1,channels.Length)*3);var checks=new JsonArray();var graceStart=Time(agent["policy_applied_at"]??agent["created_at"]);var grace=graceStart.HasValue?(now-graceStart.Value).TotalSeconds:(double?)null;
             foreach(string channel in channels){var stream=streams.FirstOrDefault(s=>D.Text(s?["agent_id"])==D.Text(agent["id"])&&D.Text(s?["module_id"])==module&&D.Text(s?["revision"])==(D.Text(config["policy_revision"]) is {Length:>0} revision?revision:"1")&&D.Text(s?["channel"])==channel);string state="waiting",reason="";DateTimeOffset? since=null;

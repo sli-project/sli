@@ -94,12 +94,12 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         var native = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "ws-audit"), new PhysicalDurableFiles(), native);
 
-        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false, bool sessions = false)
+        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false, bool sessions = false, bool firewallPlan = false)
         {
             await using var tx = await db.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(db, tx, ct);
             var identity = await identities.AuthenticateAsync(db, tx, certificate, false, ct);
-            var wire = await control.CheckInAsync(db, tx, identity, ct, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender, sessions: sessions);
+            var wire = await control.CheckInAsync(db, tx, identity, ct, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender, sessions: sessions, firewallPlan: firewallPlan);
             var policy = AgentPolicy.Parse(wire, id.ToString("D"), catalog);
             if (report)
             {
@@ -408,6 +408,28 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         Assert.Equal(6, (await Journal(ownerToken, HttpStatusCode.OK))["items"]!.AsArray().Count);
         Assert.Equal(integrityIds.Order(), (await CheckIn(true, integrity: true)).Policy.Workstations!["allow_event_ids"]!.AsArray()
             .Select(code => code!.GetValue<int>()).Order());
+
+        async Task CommitFirewallPacket(Sample captured, int sequence)
+        {
+            var packet = Packets.Make(new EcdsaPacketSigner(key), id.ToString("D"), sequence, captured, now);
+            await using var tx = await db.BeginTransactionAsync(ct);
+            var identity = await identities.AuthenticateAsync(db, tx, certificate, false, ct);
+            var receipt = await packets.ReceiveAsync(db, tx, identity, certificate, packet.ToJson(), ct);
+            Assert.True(receipt["status"]!.ToString() == "committed", receipt.ToJsonString());
+            await tx.CommitAsync(ct);
+            var result = await importer.RunOnceAsync(10, ct);
+            if (result.Imported != 1 && (captured.Payload["records"]!.AsArray().Count > 0 || result.PendingReasons.Count > 0))
+            {
+                var errors = (await fixture.Pg.DiagnosticsAsync(ct)).Split('\n')
+                    .Where(line => line.Contains("ERROR:", StringComparison.Ordinal)).TakeLast(3);
+                Assert.Fail($"{captured.Payload["header"]!["channel"]}: {string.Join(", ", result.PendingReasons)} {string.Join(", ", errors)}");
+            }
+        }
+        await WorkstationFirewallFixture.VerifyAsync(db, fixture, id, client, ownerToken, deniedToken,
+            compatible => CheckIn(true, integrity: true, sessions: true, firewallPlan: compatible),
+            Assign, CommitFirewallPacket, () => Journal(ownerToken, HttpStatusCode.OK, station: true),
+            unknown => native.UnknownFirewallOwner = unknown,
+            sample, now, machine, ct);
     }
 
     private sealed class IntegrityEvents(EventRow[] rows) : IEventLogSource
@@ -422,6 +444,16 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         public bool IsSystem => true;
         public int? CommandLine { get; set; }
         public string Ownership() => "ok";
+        private int channel;
+        public bool UnknownFirewallOwner { get; set; }
+        public string DcSettingOwnership(string name) => name == DcFirewallAudit.Channel && !UnknownFirewallOwner ? "ok" : "unknown";
+        public int? ReadDcSetting(string name) => name == DcFirewallAudit.Channel ? channel : throw new NotSupportedException();
+        public void SetDcSetting(string name, int? expected, int? value)
+        {
+            Assert.Equal(DcFirewallAudit.Channel, name);
+            Assert.Equal(expected, channel);
+            channel = value!.Value;
+        }
         public string CommandLineOwnership() => "ok";
         public Dictionary<string, int> Query(IReadOnlyCollection<string> guids) => guids.ToDictionary(guid => guid, guid => masks.GetValueOrDefault(guid));
         public void Set(IReadOnlyDictionary<string, int> changes)

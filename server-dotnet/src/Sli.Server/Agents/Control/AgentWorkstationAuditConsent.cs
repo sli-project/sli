@@ -14,7 +14,27 @@ internal static class AgentWorkstationAuditConsent
 
     internal static bool IsPlanKey(string key) => key is WorkstationAuditPlan.GroupsKey or WorkstationAuditPlan.CommandLineKey or RegistrationKey or ProfileKey;
 
-    internal static string ProfileSha256(JsonObject config) => Convert.ToHexStringLower(SHA256.HashData(CanonicalJson.ToBytes(config)));
+    internal static string ProfileSha256(JsonObject config) =>
+        Convert.ToHexStringLower(SHA256.HashData(CanonicalJson.ToBytes(config)));
+
+    internal static void PreserveForFirewall(JsonObject bound, JsonObject previous, JsonObject next)
+    {
+        // Only carry an existing, verified workstation consent across a change
+        // restricted to the firewall subscription. Never revive a stale binding.
+        static JsonObject OtherSettings(JsonObject config)
+        {
+            var normalized = AgentModuleAssignmentRules.NormalizeWorkstation(config);
+            normalized.Remove("policy_revision");
+            normalized.Remove(WorkstationFirewall.Extension);
+            (normalized["rate_limits"] as JsonObject)?.Remove(WorkstationFirewall.BlockEventKey);
+            if (normalized["allow_event_ids"] is JsonArray ids)
+                foreach (var id in ids.Where(item => WorkstationFirewall.IsEvent(item!.GetValue<int>())).ToArray()) ids.Remove(id);
+            return normalized;
+        }
+        if (!JsonNode.DeepEquals(OtherSettings(previous), OtherSettings(next)))
+            throw new AgentControlException("agent_audit_plan_changed", 409);
+        bound[ProfileKey] = ProfileSha256(next);
+    }
 
     internal static bool IsBound(JsonObject control, JsonObject agent)
     {

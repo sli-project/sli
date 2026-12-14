@@ -148,6 +148,29 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         catch (Exception ex) when (ex is AgentException or ProtocolException or InvalidOperationException or ArgumentException or FormatException or OverflowException)
         { throw new AgentControlException("invalid_agent_module_config"); }
         var priorAssignment = AgentPolicyAssignments.FindCurrent(oldModules, module);
+        if (module == WorkstationsModule.ModuleId)
+        {
+            var previous = oldModules.OfType<JsonObject>().FirstOrDefault(item =>
+                item["module_id"]?.ToString() == WorkstationsModule.ModuleId)?["config"] as JsonObject;
+            bool hadBookmark = WorkstationFirewall.HasOperationalBookmark(previous);
+            if (hadBookmark) config[WorkstationFirewall.Extension] = true;
+            bool bookmark = WorkstationFirewall.HasOperationalBookmark(config);
+            int[] requested = WorkstationFirewall.RequestedIds(config);
+            // A retained bookmark may already be in a signed on-disk cursor. Never
+            // drop it, even when all operational events have been deselected.
+            if (!firewallPlan && bookmark && !hadBookmark
+                || !workstation && (requested.Length > 0 || bookmark) && flag.GetBoolean())
+                throw new AgentControlException("invalid_agent_module_config");
+            if (!firewallPlan && requested.Length > 0)
+            {
+                var prior = priorAssignment?["enabled"]?.GetValue<bool>() == true && previous is not null
+                    ? WorkstationPolicy.Parse(previous) : null;
+                var next = WorkstationPolicy.Parse(config);
+                if (requested.Except(WorkstationFirewall.RequestedIds(previous)).Any()
+                    || flag.GetBoolean() && requested.Any(id => next.FirewallEventEnabled(id) && prior?.FirewallEventEnabled(id) != true))
+                    throw new AgentControlException("invalid_agent_module_config");
+            }
+        }
         // A numeric allow-list in the ordinary editor cannot opt a machine into DPAPI collection.
         if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
             && config["allow_event_ids"] is JsonArray requestedIds
@@ -190,6 +213,13 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
             bool sessions = integrity && await WorkstationJournalAdmission.SessionsAsync(db,tx,ct);
             var admitted = sessions ? WorkstationJournalAdmission.SessionEventIds
                 : integrity ? WorkstationJournalAdmission.IntegrityEventIds : workstationEvents;
+            if (WorkstationFirewall.RequestedIds(config).Length > 0 || WorkstationFirewall.HasOperationalBookmark(config))
+            {
+                if (!await WorkstationJournalAdmission.FirewallAsync(db, tx, ct)
+                    || firewallPlan && !AgentFirewallAuditConsent.Supported(agent))
+                    throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
+                admitted = [.. admitted, .. DcFirewallAudit.EventIds];
+            }
             bool supportsIntegrity = integrity && AgentDcAuditConsent.SupportsHostIntegrity(agent);
             bool supportsSessions = sessions && WorkstationSessions.Supported(agent);
             // The schema admits retained assignments, but the editor may only
@@ -227,6 +257,16 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         if (!snapshot) AgentModuleAssignmentRules.ValidateChannelOwnership(modules);
         var control=AgentControlJson.Element(agent["collection_policy"]!);
         await AgentPolicyStore.SnapshotAsync(db,tx,id,current,AgentControlJson.Element(oldModules),control,ct);
+        if (workstation && firewallPlan && AgentWorkstationAuditConsent.IsBound(agent["collection_policy"]!.AsObject(), agent))
+        {
+            var bound = agent["collection_policy"]!.DeepClone().AsObject();
+            AgentWorkstationAuditConsent.PreserveForFirewall(bound, priorAssignment!["config"]!.AsObject(), config);
+            control = AgentControlJson.Element(bound);
+            await using var rebind = new NpgsqlCommand("update sli_agents set collection_policy=@control::jsonb where id=@id", db, tx);
+            rebind.Parameters.AddWithValue("id", id);
+            rebind.Parameters.AddWithValue("control", control.GetRawText());
+            await rebind.ExecuteNonQueryAsync(ct);
+        }
         await AgentPolicyStore.SnapshotAsync(db,tx,id,revision,AgentControlJson.Element(modules),control,ct);
         if (snapshot) await AgentSnapshotAssignment.PublishAsync(db,tx,id,module,config,flag.GetBoolean(),ct);
         await using (var update=new NpgsqlCommand("update sli_agents set assigned_modules=@modules::jsonb,policy_revision=@revision where id=@id",db,tx))
@@ -339,6 +379,8 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         var effective = AgentDcAuditConsent.Effective(agent);
         AgentWorkstationAuditConsent.Limit(effective, agent, capable: true);
         var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(AgentControlJson.Element(effective)).GetRawText())!.AsObject();
+        AgentFirewallAuditConsent.RemovePrivateKeys(control);
+        control.Remove(FirewallAuditPlan.Selection);
         if (!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=modules.DeepClone(),["policy_revision"]=revision,
             ["rights_probe_request"]=agent["rights_probe"]?["pending"]?.DeepClone(),["collection_policy"]=control,

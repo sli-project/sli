@@ -7,7 +7,7 @@ import type { SigmaLiveRulesResponse, SigmaValidationRequest, SigmaValidationRes
 import type { PluginSettings } from "./plugin-settings-types";
 import type { DomainScore, DomainScoreHistory, HomePeriod, HomeWeeklyReview, ProblemsTrendData } from "./home-period";
 import type { SoftwareResultDto, SoftwareReviewDto } from "./workstation-software-types";
-import type { AgentAuditPlan, AgentAuditPlanInput, AgentAuditPlanOption, DcAuditSetting, DcAuditTaskObservation, WorkstationAuditInput, WorkstationAuditPlan } from "./agent-audit-types";
+import type { AgentAuditPlan, AgentAuditPlanInput, AgentAuditPlanOption, DcAuditSetting, DcAuditTaskObservation, FirewallAuditInput, FirewallAuditPlan, WorkstationAuditInput, WorkstationAuditPlan } from "./agent-audit-types";
 import type { NpsAuditPlan, NpsAuditRequest } from "./nps-audit-types";
 
 export type AgentEnrollmentToken = { id: string; token: string; host_id: string; expires_at: string };
@@ -114,6 +114,9 @@ export type AgentItem = {
   dc_ntlm_v1?: boolean;
   dc_auth_smb_v1?: boolean;
   dc_firewall_audit_v1?: boolean;
+  firewall_audit_plan_v1?: boolean;
+  firewall_audit_restore_incompatible?: boolean;
+  workstation_firewall_collection_suspended?: boolean;
   dc_auth_smb_manage_v1?: boolean;
   audit_plan_tasks?: DcAuditTaskObservation[];
   applied_collection_state?: "unknown" | "active" | "paused";
@@ -2354,6 +2357,10 @@ export const api = {
   agentPolicyHistory: (agentId: string, before: string) => request<{ policy_audit: AgentPolicyAuditEntry[]; policy_audit_next_cursor: string | null }>(
     `/api/v1/admin/agents?agent_id=${encodeURIComponent(agentId)}&history_before=${encodeURIComponent(before)}`),
   previewAgentAuditPlan: (body: AgentAuditPlanInput) => requestMutation<AgentAuditPlan>("/api/v1/admin/agents/audit-plan", "POST", body),
+  previewFirewallAuditPlan: (body: FirewallAuditInput) =>
+    requestMutation<FirewallAuditPlan>("/api/v1/admin/agents/firewall-audit-plan", "POST", body),
+  applyFirewallAuditPlan: (body: FirewallAuditInput & { plan_sha256: string }) =>
+    requestMutation<{ policy_revision: number }>("/api/v1/admin/agents/firewall-audit-plan/apply", "POST", body),
   previewDefender: (body: import("./agent-audit-types").DefenderInput) =>
     requestMutation<import("./agent-audit-types").DefenderPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
   applyDefender: (body: import("./agent-audit-types").DefenderInput & { plan_sha256: string }) =>

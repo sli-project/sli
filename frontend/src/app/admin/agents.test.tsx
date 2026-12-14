@@ -13,7 +13,7 @@ import { formatDateTime } from "../../shared/date-time";
 
 const state = vi.hoisted(() => ({ list: vi.fn(), action: vi.fn(), token: vi.fn(), accessRevision: "first", owner: false, capabilities: [] as string[], deploymentDirectory: vi.fn(), deploymentTemplates: vi.fn(), deploymentTokens: vi.fn(), deploymentIssue: vi.fn(), deploymentWaves: vi.fn(),
   configurePackage: vi.fn(), consoleSettings: vi.fn(), consoleTokens: vi.fn(), revokeConsoleToken: vi.fn(), setupStatus: vi.fn(), policyHistory: vi.fn(),
-  dcAuditPlan: vi.fn(), workstationAuditPlan: vi.fn(), npsAuditPlan: vi.fn() }));
+  dcAuditPlan: vi.fn(), workstationAuditPlan: vi.fn(), firewallAuditPlan: vi.fn(), npsAuditPlan: vi.fn() }));
 const AccessRevision = createContext("first");
 vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: useContext(AccessRevision) }), useTimeZone: () => ({ timeZone: "UTC" }) }));
 vi.mock("../../api/client", async (original) => ({ ...await original<typeof import("../../api/client")>(), api: {
@@ -23,6 +23,7 @@ vi.mock("../../api/client", async (original) => ({ ...await original<typeof impo
   agents: (id?: string, after?: string) => state.list(id, after), agentAction: (kind: string, body: unknown) => state.action(kind, body), createAgentToken: (body: unknown) => state.token(body),
   agentPolicyHistory: (id: string, before: string) => state.policyHistory(id, before),
   previewAgentAuditPlan: (body: unknown) => state.dcAuditPlan(body),
+  previewFirewallAuditPlan: (body: unknown) => state.firewallAuditPlan(body),
   previewWorkstationAuditPlan: (body: unknown) => state.workstationAuditPlan(body), npsAuditPlan: (body: unknown) => state.npsAuditPlan(body),
   setupStatus: () => state.setupStatus(),
   agentInstallPackage: () => state.consoleSettings(),
@@ -65,6 +66,9 @@ beforeEach(() => {
   state.list.mockResolvedValue({ items: [agent] }); state.action.mockResolvedValue({});
   state.setupStatus.mockResolvedValue({});
   state.workstationAuditPlan.mockResolvedValue({ blocking_reason: "agent_check_pending", groups: [], active_groups: [] });
+  state.firewallAuditPlan.mockImplementation(async ({ agent_id, expected_revision }) => ({
+    agent_id, expected_revision, blocking_reason: "agent_upgrade", current_groups: [], active_settings: [], checks: [],
+  }));
   state.npsAuditPlan.mockResolvedValue({ availability: "hidden", can_enable: false, can_restore: false });
   state.deploymentDirectory.mockResolvedValue({ domains: [] }); state.deploymentTemplates.mockResolvedValue({ items: [] });
   state.deploymentTokens.mockResolvedValue({ items: [] }); state.deploymentWaves.mockResolvedValue({ items: [] });
@@ -86,6 +90,8 @@ it("opens an authorized agent directly on Windows audit and supplies its server 
   mount();
   const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
   expect(drawer.getByRole("tab", { name: t("agents.windowsAudit"), selected: true })).toBeTruthy();
+  expect(await drawer.findByRole("heading", { name: t("agents.firewallAudit.title") })).toBeTruthy();
+  expect(state.firewallAuditPlan).toHaveBeenCalledWith({ agent_id: agent.id, expected_revision: 2, action: "inspect", groups: [] });
   fireEvent.click(drawer.getByRole("checkbox", { name: t("agents.auditPlan.dns") }));
   fireEvent.click(drawer.getByRole("checkbox", { name: t("agents.auditPlan.manage_windows_audit") }));
   expect(drawer.getByText(t("agents.auditWhy.manageChannels", { channels: "DNS Server" }))).toBeTruthy();
@@ -119,6 +125,7 @@ it("does not load the agent inventory or audit detail for a role without access.
   await screen.findByRole("heading", { name: t("agents.title") });
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByRole("tab", { name: t("agents.windowsAudit") })).toBeNull();
+  expect(state.firewallAuditPlan).not.toHaveBeenCalled();
   expect(state.list).not.toHaveBeenCalled();
 });
 
@@ -147,6 +154,8 @@ it.each(["workstation", "nps"] as const)("routes the %s action to its audit prof
   expect(await drawer.findByRole("heading", { name: t(workstation ? "agents.workstationAudit.title" : "agents.npsAudit.title") })).toBeTruthy();
   expect(drawer.getByRole("tab", { name: t("agents.windowsAudit"), selected: true })).toBeTruthy();
   expect(state.action).not.toHaveBeenCalled();
+  if (workstation) expect(state.firewallAuditPlan).toHaveBeenCalledWith({ agent_id: agent.id, expected_revision: 2, action: "inspect", groups: [] });
+  else expect(state.firewallAuditPlan).not.toHaveBeenCalled();
   expect(workstation ? state.npsAuditPlan : state.workstationAuditPlan).not.toHaveBeenCalled();
 });
 function alternativeRegistration() {

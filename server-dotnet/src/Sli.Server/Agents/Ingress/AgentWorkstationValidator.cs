@@ -19,9 +19,23 @@ public static class AgentWorkstationValidator
     {
         static void Require(bool value) { if (!value) throw new ArgumentException(); }
         var rows=AgentCollectionRows.ExtractEvents(packet); var header=packet["header"]!.AsObject(); string hostId=host.ToString("D");
-        Require(e.SourceInstanceId==hostId && e.Generation==hostId && e.Channel=="workstations" && e.ModuleVersion is "1.0.0" or WorkstationsModule.ModuleVersion
+        bool firewall = e.ModuleVersion == WorkstationFirewall.ModuleVersion;
+        Require(e.SourceInstanceId==hostId && e.Generation==hostId && e.Channel=="workstations"
+            && (e.ModuleVersion is "1.0.0" or WorkstationsModule.ModuleVersion || firewall && p.UsesFirewallWire)
             && e.PayloadContract==CollectionPacket.Contract && e.PolicyRevision==p.Revision && header["source"]!.GetValue<string>()==hostId);
-        var channels=e.ModuleVersion=="1.0.0" ? WorkstationPolicy.Channels[..^1] : WorkstationPolicy.Channels;
+        var channels=e.ModuleVersion=="1.0.0" ? WorkstationPolicy.Channels[..^1] : firewall ? p.RotationChannels : WorkstationPolicy.Channels;
+        Require(firewall || !WorkstationFirewall.HasOperationalBookmark(p.Value));
+        if (!firewall && p.UsesFirewallWire)
+        {
+            // Older clients receive a filtered Security allow-list. Validate
+            // their actual rotation, including profiles with no other Security IDs.
+            var legacy = p.Value.DeepClone().AsObject();
+            var legacyIds = legacy["allow_event_ids"]!.AsArray();
+            foreach (var node in legacyIds.Where(item => WorkstationFirewall.IsEvent(item!.GetValue<int>())).ToArray()) legacyIds.Remove(node);
+            var legacyRates = legacy["rate_limits"]!.AsObject();
+            foreach (int kind in DcFirewallAudit.EventIds) legacyRates.Remove(kind.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            p = WorkstationPolicy.Parse(legacy);
+        }
         var before=State(e.CursorBefore,channels,true); var after=State(e.CursorAfter,channels,false);
         var enabled=Enumerable.Range(0,channels.Length).Where(p.ChannelEnabled).ToHashSet(); Require(enabled.Count>0);
         int next=(int)Integer(before["next"]), index=Enumerable.Range(0,channels.Length).Select(offset=>(next+offset)%channels.Length).First(enabled.Contains);
@@ -59,15 +73,21 @@ public static class AgentWorkstationValidator
         if(oversized) AgentAdDcValidator.ValidateOversized(context["oversized_records"],channel,start,last,ids,filtered,
             readError is not null,WorkstationsModule.MaxRecordBytes,WorkstationsModule.OversizedReason);
         AgentWorkstationEvidence.Validate(rows,context,p,channel,e.ModuleVersion,header["observed_at_utc"]!.GetValue<string>());
-        if (e.ModuleVersion==WorkstationsModule.ModuleVersion)
+        if (e.ModuleVersion==WorkstationsModule.ModuleVersion || firewall)
         {
             var observed=Iso8601.ParseUtc(header["observed_at_utc"]!.GetValue<string>()); long seconds=(long)Math.Truncate((observed-DateTimeOffset.UnixEpoch).TotalSeconds);
             long window=(long)Math.Floor((double)seconds/p.RateWindowSeconds); var oldRate=before["rate"]!.AsObject(); var newRate=after["rate"]!.AsObject();
             BigInteger? oldWindow=oldRate["window"] is null ? null : Integer(oldRate["window"]); BigInteger expectedWindow=oldWindow is not null && oldWindow>window ? oldWindow.Value : window;
-            BigInteger previousCount=oldWindow==expectedWindow && oldRate["counts"]!["4104"] is not null ? Integer(oldRate["counts"]!["4104"]) : 0;
-            int admitted=channel==WorkstationPolicy.Channels[^1] ? rows.Count : 0; BigInteger limit=Integer(rates["4104"]);
-            BigInteger actual=newRate["counts"]!["4104"] is null ? 0 : Integer(newRate["counts"]!["4104"]);
-            Require(admitted<=BigInteger.Max(limit-previousCount,0) && Integer(newRate["window"])==expectedWindow && actual==previousCount+admitted);
+            void ValidateRate(string key, int admitted)
+            {
+                BigInteger previousCount=oldWindow==expectedWindow && oldRate["counts"]![key] is not null ? Integer(oldRate["counts"]![key]) : 0;
+                BigInteger actual=newRate["counts"]![key] is null ? 0 : Integer(newRate["counts"]![key]);
+                Require(admitted<=BigInteger.Max(Integer(rates[key])-previousCount,0) && actual==previousCount+admitted);
+            }
+            Require(Integer(newRate["window"])==expectedWindow);
+            ValidateRate("4104", channel==WorkstationPolicy.Channels[^1] ? rows.Count : 0);
+            if (firewall && p.FirewallEventEnabled(5157))
+                ValidateRate(WorkstationFirewall.BlockEventKey, rows.Count(row => row?["event_id"]?.ToString() == WorkstationFirewall.BlockEventKey));
         }
         return rows;
     }

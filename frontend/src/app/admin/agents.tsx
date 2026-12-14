@@ -17,6 +17,7 @@ import { AgentAuditPlanControls } from "./agent-audit-plan";
 import { WorkstationAuditPlanControls } from "./workstation-audit-plan";
 import { AgentNpsAudit } from "./agent-nps-audit";
 import { AgentWindowsAuditStatus, auditGroupPolicyStatus } from "./agent-windows-audit";
+import { FirewallAuditPlanControls } from "./firewall-audit-plan";
 import { AgentRemovalStatus, OldAgentsTable } from "./agent-removal-status";
 import { AgentDeploymentPanel } from "./agent-deployment";
 import { AgentDeliveryDiagnostics } from "./agent-delivery-diagnostics";
@@ -419,6 +420,16 @@ function AgentsContent() {
         {workstationAudit && selected.status === "active" && (access?.platform_owner || access?.capabilities.includes("access.manage"))
           ? <WorkstationAuditPlanControls key={`workstation-audit:${selected.id}:${selected.policy_revision}`} agent={selected} timeZone={timeZone}
             onSaved={() => client.invalidateQueries({ queryKey: ["admin-agents"] })}/>
+          : null}
+        {(dcAudit || workstationAudit || (auditRole === "workstation" || auditRole === "domain_controller")
+          && (selected.firewall_audit_plan_v1 || selected.firewall_audit_restore_incompatible
+            || selected.workstation_firewall_collection_suspended))
+          && (access?.platform_owner || access?.capabilities.includes("access.manage"))
+          ? <FirewallAuditPlanControls sessionKey={sessionKey} agent={selected} busy={action.isPending} timeZone={timeZone}
+            onSaved={async () => {
+              void client.invalidateQueries({ queryKey: ["setup-status"] });
+              await client.invalidateQueries({ queryKey: ["admin-agents"] });
+            }}/>
           : null}
         {auditRole === "file_server" && (fileAudit || !npsAudit)
           ? <p>{t(fileAudit ? "agents.auditWhy.role.fileServer" : "agents.auditWhy.role.fileServerDisabled")}</p> : null}

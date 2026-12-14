@@ -713,6 +713,45 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             Assert.Equal(1L, await savedWs.ExecuteScalarAsync(ct));
         }
 
+        // The firewall plan has separate consent. Keep the previous workstation
+        // plan and simulate only this agent's current, locally owned audit flags.
+        await using (var observeFirewall = new NpgsqlCommand("""
+            update sli_agents set applied_policy_revision=policy_revision,
+                rights_probe=rights_probe || '{"firewall_audit_plan_v1":true}'::jsonb,
+                windows_audit=windows_audit || jsonb_build_object('policy_revision',policy_revision,
+                    'reported_at',@stamp,'checked_at',@stamp,'firewall_audit',@checks::jsonb)
+            where id=@id and policy_revision=2
+            """, admin))
+        {
+            observeFirewall.Parameters.AddWithValue("id", softwareAgent);
+            observeFirewall.Parameters.AddWithValue("stamp", DateTimeOffset.UtcNow.ToString("O"));
+            observeFirewall.Parameters.AddWithValue("checks", System.Text.Json.JsonSerializer.Serialize(new
+            {
+                checks = FirewallAuditPlan.Requirements.Keys.Select(name => new { name, mask = 0, state = "missing", owned = false })
+            }));
+            Assert.Equal(1, await observeFirewall.ExecuteNonQueryAsync(ct));
+        }
+        var firewallPlan = new { agent_id = softwareAgent, expected_revision = 2, action = "manage",
+            groups = new[] { DcFirewallAudit.Rules.Name } };
+        var firewallPreview = await Check("/api/v1/admin/agents/firewall-audit-plan", firewallPlan);
+        Assert.True(firewallPreview!["can_apply"]!.GetValue<bool>(), firewallPreview["blocking_reason"]?.ToString());
+        var firewallSaved = await Check("/api/v1/admin/agents/firewall-audit-plan/apply", new {
+            firewallPlan.agent_id, firewallPlan.expected_revision, firewallPlan.action, firewallPlan.groups,
+            plan_sha256 = firewallPreview["plan_sha256"]!.GetValue<string>(),
+        });
+        Assert.Equal("saved", firewallSaved!["status"]!.GetValue<string>());
+        Assert.Equal(3, firewallSaved["policy_revision"]!.GetValue<int>());
+        await using (var savedFirewall = new NpgsqlCommand("""
+            select count(*) from sli_agents where id=@id and policy_revision=3
+              and collection_policy->'workstation_audit_groups'='["logons"]'::jsonb
+              and collection_policy->'firewall_audit_groups'='["mpssvc_rule_level_policy_change"]'::jsonb
+              and collection_policy->>'firewall_audit_consent_agent_id'=id::text
+            """, admin))
+        {
+            savedFirewall.Parameters.AddWithValue("id", softwareAgent);
+            Assert.Equal(1L, await savedFirewall.ExecuteScalarAsync(ct));
+        }
+
         // NPS is gated on the canonical schema. A previous registration-bound
         // consent must still be revocable without enabling the module.
         var auditNps = Guid.NewGuid();

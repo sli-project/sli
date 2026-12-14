@@ -48,7 +48,7 @@ public sealed partial class WindowsAuditApi
                 return "managed_by_gpo";
             locator = Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator")!);
             service = ((dynamic)locator!).ConnectServer(".", @"root\RSOP\Computer");
-            if (DcAuthSmbSettings.CanManage(name) && !HasRsopPolicy(service))
+            if ((DcAuthSmbSettings.CanManage(name) || name == DcFirewallAudit.Channel) && !HasRsopPolicy(service))
                 return "unknown";
             if (smb is not null && ReadDword(@"SOFTWARE\Policies\Microsoft\Windows\LanmanServer", smb) is not null)
                 return "managed_by_gpo";
@@ -105,7 +105,7 @@ public sealed partial class WindowsAuditApi
 
     public void SetDcSetting(string name, int? expected, int? value)
     {
-        if (!IsSystem || !DcAuditPlan.CanEnableWindowsChannel(name) && !DcAuthSmbSettings.CanManage(name) && name is not (DcAuditPlan.ScriptBlock
+        if (!IsSystem || !DcAuditPlan.CanEnableWindowsChannel(name) && !DcAuthSmbSettings.CanManage(name) && name is not (DcFirewallAudit.Channel or DcAuditPlan.ScriptBlock
             or DcAuditPlan.ModuleLogging or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
             || value is null && name != DcAuditPlan.ScriptBlock
             || DcSettingOwnership(name) != "ok")

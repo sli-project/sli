@@ -75,8 +75,7 @@ public static class SetupCollectionHealth
         if (module == "sli.file-audit") return ["Security"];
         if (module == "sli.windows-eventlog") return T(config["channel"]) is { Length: > 0 } channel ? [channel] : [];
         if (module != "sli.workstations") return [];
-        var workstation = WorkstationPolicy.Parse(config);
-        return Enumerable.Range(0, WorkstationPolicy.Channels.Length).Where(workstation.ChannelEnabled).Select(i => WorkstationPolicy.Channels[i]).ToArray();
+        return WorkstationPolicy.Parse(config).EnabledChannels;
     }
     private static bool HasFirewallOperationalEvents(JsonObject config)
     {

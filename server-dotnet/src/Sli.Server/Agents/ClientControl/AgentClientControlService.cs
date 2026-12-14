@@ -23,7 +23,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     { await using var command=new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_agent_update_waves'))",db,tx);await command.ExecuteNonQueryAsync(ct); }
     public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
-        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false)
+        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false, bool firewallPlan = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -50,6 +50,13 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         authSmb &= optionalLogs && liveDc && agent["machine_role"]?.ToString() == "domain_controller";
         firewall = firewall && optionalLogs && liveDc && agent["machine_role"]?.ToString() == "domain_controller"
             && await AgentDcFirewallSupport.AvailableAsync(db, tx, ct);
+        firewallPlan = firewallPlan && (AgentFirewallAuditConsent.RoleModule(agent) switch
+            {
+                WorkstationsModule.ModuleId => workstationAuditClientV1,
+                AdDcModule.ModuleId => dcAuditClientV1,
+                _ => false,
+            })
+            && await WorkstationJournalAdmission.FirewallAsync(db, tx, ct);
         hostIntegrity &= liveDc && agent["machine_role"]?.ToString() == "domain_controller"
             || workstationAuditClientV1 && workstationAdmitted && agent["machine_role"]?.ToString() == "workstation"
                  && await WorkstationJournalAdmission.IntegrityAsync(db, tx, ct);
@@ -57,7 +64,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
             && agent["rights_probe"]?["windows_product_type"]?.ToString() == "WinNT"
             && await WorkstationJournalAdmission.SessionsAsync(db,tx,ct);
         var result=AgentClientPolicy.CheckIn(agent,fileHook,dcAuditClientV1,workstationAuditClientV1,workstationAdmitted,optionalLogs,
-            dcLdapAuditClientV1,dcCertificatesClientV1,ntlm,authSmb,authSmbManagement && authSmb,dpapi,hostIntegrity,sessions,firewall);
+            dcLdapAuditClientV1,dcCertificatesClientV1,ntlm,authSmb,authSmbManagement && authSmb,dpapi,hostIntegrity,sessions,firewall,firewallPlan);
         result[AgentPolicy.ModuleReportingSupported] = true;
         if (agent["rights_probe"]?["windows_product_type"] is null) result["windows_product_type_required"] = true;
         if (agent["rights_probe"]?["windows_product_type"]?.ToString() is null or "WinNT") result["windows_product_requested"] = true;
@@ -102,6 +109,26 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         TrackAuditSupport(DcDpapiAudit.CapabilityKey, dpapi);
         TrackAuditSupport(HostIntegrityAudit.CapabilityKey, hostIntegrity);
         TrackAuditSupport(DcFirewallAudit.Capability, firewall);
+        bool workstationFirewallSuspended =
+            WorkstationFirewall.HasOperationalBookmark(AgentFirewallAuditConsent.Config(agent, WorkstationsModule.ModuleId))
+            && AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(), WorkstationsModule.ModuleId) is null;
+        bool firewallRestoreIncompatible = !firewallPlan && (AgentFirewallAuditConsent.HasOutstandingConsent(agent)
+            || probe[AgentFirewallAuditConsent.IncompatibleRestore]?.GetValue<bool>() == true);
+        if ((workstationFirewallSuspended && probe[AgentFirewallAuditConsent.WorkstationSuspended]?.GetValue<bool>() != true)
+            || (firewallRestoreIncompatible && probe[AgentFirewallAuditConsent.IncompatibleRestore]?.GetValue<bool>() != true))
+        {
+            string target = identity.Id.ToString("D");
+            await audit.AppendAsync(db, tx, "policy_ack", "agent:" + target, target, new
+            {
+                kind = "firewall_audit_incompatible_client",
+                revision = agent["policy_revision"]!.GetValue<long>(),
+                collection_suspended = workstationFirewallSuspended,
+                restore_unconfirmed = firewallRestoreIncompatible,
+            }, ct);
+        }
+        TrackAuditSupport(FirewallAuditPlan.Capability, firewallPlan);
+        TrackAuditSupport(AgentFirewallAuditConsent.WorkstationSuspended, workstationFirewallSuspended);
+        TrackAuditSupport(AgentFirewallAuditConsent.IncompatibleRestore, firewallRestoreIncompatible);
         TrackAuditSupport(WorkstationSessions.Capability, sessions);
         TrackAuditSupport(AgentWorkstationAuditConsent.CapabilityKey, workstationAuditClientV1);
         bool defenderCapable = defender && workstationAuditClientV1 && workstationAdmitted

@@ -23,6 +23,7 @@ public static class AgentControlEndpoints
         services.TryAddSingleton<IAgentControlAudit, AgentControlAudit>(); services.AddScoped<AgentManagementService>(); services.AddScoped<IAgentPolicyService, AgentPolicyService>(); services.AddScoped<AgentModuleAssignmentService>();
         services.AddScoped<AgentDcAuditPlanService>();
         services.AddScoped<AgentWorkstationAuditPlanService>();
+        services.AddScoped<AgentFirewallAuditPlanService>();
         services.AddScoped<AgentNpsAuditPlanService>();
         return services;
     }
@@ -37,6 +38,8 @@ public static class AgentControlEndpoints
         endpoints.MapPost(AgentDcAuditPlanService.ApplyPath, context => HandleAsync(context, AgentDcAuditPlanService.ApplyPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapPost(AgentWorkstationAuditPlanService.PreviewPath, context => HandleAsync(context, AgentWorkstationAuditPlanService.PreviewPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapPost(AgentWorkstationAuditPlanService.ApplyPath, context => HandleAsync(context, AgentWorkstationAuditPlanService.ApplyPath, maxBodyBytes: 4096, noStoreOnly: true));
+        endpoints.MapPost(AgentFirewallAuditPlanService.PreviewPath, context => HandleAsync(context, AgentFirewallAuditPlanService.PreviewPath, maxBodyBytes: 4096, noStoreOnly: true));
+        endpoints.MapPost(AgentFirewallAuditPlanService.ApplyPath, context => HandleAsync(context, AgentFirewallAuditPlanService.ApplyPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapPost(AgentNpsAuditPlanService.Path, context => HandleAsync(context, AgentNpsAuditPlanService.Path, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapPost(AgentNpsAuditPlanService.ApplyPath, context => HandleAsync(context, AgentNpsAuditPlanService.ApplyPath, maxBodyBytes: 4096, noStoreOnly: true));
         endpoints.MapGet(ConsoleTokens, context => HandleAsync(context, ConsoleTokens, noStoreOnly: true));
@@ -146,6 +149,8 @@ public static class AgentControlEndpoints
                         route==AgentWorkstationAuditPlanService.ApplyPath,services.GetRequiredService<IAgentControlAudit>(),durable),
                 ("POST", AgentWorkstationAuditPlanService.PreviewPath or AgentWorkstationAuditPlanService.ApplyPath) =>
                     await services.GetRequiredService<AgentWorkstationAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentWorkstationAuditPlanService.ApplyPath, durable),
+                ("POST", AgentFirewallAuditPlanService.PreviewPath or AgentFirewallAuditPlanService.ApplyPath) =>
+                    await services.GetRequiredService<AgentFirewallAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentFirewallAuditPlanService.ApplyPath, durable),
                 ("POST", AgentNpsAuditPlanService.Path or AgentNpsAuditPlanService.ApplyPath) =>
                     await services.GetRequiredService<AgentNpsAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentNpsAuditPlanService.ApplyPath, durable),
                 _ => await management.RevokeAsync(db, tx, body!.RootElement, actor, route.EndsWith("/disable", StringComparison.Ordinal), durable)

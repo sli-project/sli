@@ -74,6 +74,8 @@ public class AgentHttpClientTests
                 && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity", request.Headers.Contains(WorkstationDefender.Header));
             Assert.Equal(OperatingSystem.IsWindows() && request.Method == HttpMethod.Get
                 && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity", request.Headers.Contains(WorkstationSessions.Header));
+            Assert.Equal(OperatingSystem.IsWindows() && request.Method == HttpMethod.Get
+                && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity", request.Headers.Contains(FirewallAuditPlan.Header));
             foreach (string header in headers)
             {
                 if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity")

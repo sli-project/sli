@@ -168,6 +168,11 @@ public sealed partial class AgentManagementService
             if (AgentDcAuditPlanService.SupportsAuthSmbManagement(agent)) agent[DcAuthSmbSettings.Capability] = true;
             if (AgentDcAuditPlanService.SupportsOptionalLogs(agent)) agent["dc_optional_logs"] = true;
             if (AgentDcFirewallSupport.Supported(agent)) agent[DcFirewallAudit.Capability] = true;
+            if (AgentFirewallAuditConsent.Supported(agent)) agent[FirewallAuditPlan.Capability] = true;
+            else auditReport?.Remove(FirewallAuditPlan.Observation);
+            if (AgentFirewallAuditConsent.IsWorkstationSuspended(agent)) agent[AgentFirewallAuditConsent.WorkstationSuspended] = true;
+            if (probe[AgentFirewallAuditConsent.IncompatibleRestore]?.GetValue<bool>() == true)
+                agent[AgentFirewallAuditConsent.IncompatibleRestore] = true;
             if (auditReport is { Count: > 0 })
                 agent["audit_plan_ready"] = agent["dc_collection_suspended"] is null && probe["dc_audit_client_v1"]?.GetValue<bool>() == true
                     && AgentDcAuditPlanService.HasCurrentObservation(auditReport, agent["policy_revision"]!.GetValue<long>(),
@@ -177,6 +182,8 @@ public sealed partial class AgentManagementService
             if (WorkstationSessions.Supported(agent)) agent[WorkstationSessions.Capability] = true;
             var policy = AgentDcAuditConsent.Effective(agent);
             AgentWorkstationAuditConsent.Limit(policy, agent, capable: true);
+            AgentFirewallAuditConsent.RemovePrivateKeys(policy);
+            policy.Remove(FirewallAuditPlan.Selection);
             agent["collection_policy"] = policy;
             var auditGroups = AgentDcAuditPlanService.AssignedTasks(agent, policy).ToList();
             if (assignment?["enabled"]?.GetValue<bool>() == true && DcLdapAudit.EventIds.All(HasEvent))

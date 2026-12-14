@@ -106,6 +106,9 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public bool WorkstationAuditReportV1 { get; init; }
     public bool HostIntegrityReport { get; init; }
     public bool FirewallAudit { get; init; }
+    public bool FirewallAuditPlanSupported { get; init; }
+    public string[]? FirewallAuditSelection { get; init; }
+    public string? FirewallAuditRegistration { get; init; }
     public bool SessionReport { get; init; }
     public bool NpsAuditReportV1 { get; init; }
     public bool NpsAuditManage { get; init; }
@@ -136,6 +139,10 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         bool authSmb = optionalLogs && body[DcAuditPlan.AuthSmbCapability] is JsonValue a && a.TryGetValue<bool>(out var auditLogs) && auditLogs;
         bool firewall = optionalLogs && body[DcFirewallAudit.Capability] is JsonValue firewallFlag
             && firewallFlag.TryGetValue<bool>(out var firewallAudit) && firewallAudit;
+        bool firewallPlan = body[FirewallAuditPlan.Capability] is JsonValue planFlag && planFlag.TryGetValue<bool>(out var planSupported) && planSupported;
+        string[]? firewallSelection = body.ContainsKey(FirewallAuditPlan.Selection)
+            ? firewallPlan ? FirewallAuditPlan.ReadManagementGroups(body[FirewallAuditPlan.Selection]) : throw new AgentException("agent_firewall_audit_invalid")
+            : null;
         bool authSmbManagement = authSmb && body[DcAuthSmbSettings.Capability] is JsonValue mgmt && mgmt.TryGetValue<bool>(out var manages) && manages;
         if (!authSmbManagement && (control.DcAuthSmbSettings.Length > 0 || control.DcAuditGroups?.Any(group => DcAuthSmbSettings.OwnsGroup(group)) == true))
             throw new AgentException("agent_collection_policy_invalid");
@@ -186,6 +193,8 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
                 var parsed = WorkstationPolicy.Parse(config);
                 if (!sessions && WorkstationSessions.EventIds.Any(parsed.SessionEnabled))
                     throw new AgentException("agent_collection_policy_invalid");
+                if (parsed.UsesFirewallWire && (!firewallPlan || !supportsWorkstationAudit))
+                    throw new AgentException("agent_workstations_config_invalid");
                 config["batch_size"] = Math.Min(parsed.BatchSize, control.BatchSize);
                 workstation = config;
             }
@@ -202,6 +211,10 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             else throw new AgentException(UnsupportedModuleCode);
         }
         if (dc is not null && workstation is not null) throw new AgentException("agent_channel_owner_conflict");
+        if (firewallPlan && !(supportsDcAudit || supportsWorkstationAudit)
+            || firewallSelection is not null && (!Guid.TryParseExact(agentId, "D", out var registration) || registration == Guid.Empty)
+            || firewallSelection is { Length: > 0 } && !(dc is not null && firewall || workstation is not null && supportsWorkstationAudit))
+            throw new AgentException("agent_firewall_audit_invalid");
         var fileRequest = body["file_audit"] is JsonObject file ? FileAuditPolicy.ParseRequest(file) : null;
         if (body["file_audit"] is not null && fileRequest is null) throw new AgentException("file_audit_request_invalid");
         if (manageNpsAudit && (!supportsNpsAudit || !nps.ContainsKey(NpsPolicy.Nps))) throw new AgentException("agent_collection_policy_invalid");
@@ -215,6 +228,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             DcAuditReportV1 = supportsDcAudit, OptionalDcLogs = optionalLogs, NtlmDcLog = ntlm, AuthSmbDcLogs = authSmb, AuthSmbManagement = authSmbManagement, WorkstationAuditReportV1 = supportsWorkstationAudit,
             SessionReport = sessions,
             FirewallAudit = firewall,
+            FirewallAuditPlanSupported = firewallPlan, FirewallAuditSelection = firewallSelection, FirewallAuditRegistration = agentId,
             HostIntegrityReport = body[HostIntegrityAudit.CapabilityKey] is JsonValue integrityFlag && integrityFlag.TryGetValue<bool>(out var integrity) && integrity,
             NpsAuditReportV1 = supportsNpsAudit, NpsAuditManage = manageNpsAudit,
             DcLdapAuditReportV1 = supportsLdapAudit,

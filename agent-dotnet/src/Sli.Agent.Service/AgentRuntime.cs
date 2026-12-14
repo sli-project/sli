@@ -283,7 +283,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             if (state != "active") _snapshots.Cancel(clearFailures: true);
             var workstation = policy.Workstations is { } config ? WorkstationPolicy.Parse(config) : null;
             var firewallSecurity = policy.FirewallAudit && policy.AdDc?["allow_event_ids"] is JsonArray explicitIds
-                ? explicitIds.Select(id => id!.GetValue<int>()).Where(DcFirewallAudit.SecurityIds.Contains).ToHashSet() : null;
+                ? explicitIds.Select(id => id!.GetValue<int>()).Where(DcFirewallAudit.SecurityIds.Contains).ToHashSet()
+                : workstation is null ? null : DcFirewallAudit.SecurityIds.Where(workstation.FirewallEventEnabled).ToHashSet();
             var source = eventSource ?? (OperatingSystem.IsWindows() ? new EventLogBookmarkSource(_catalog,
                 filterSecurity: policy.AdDc is not null, workstation: policy.AdDc is null ? workstation : null,
                 firewallSecurity: firewallSecurity) : null);
@@ -790,8 +791,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         if (policy.Snapshots.Count > 0 || policy.FileAudit is not null || policy.NpsModules.Count > 0) return "unavailable";
         try
         {
-            IEnumerable<string> channels = policy.Workstations is not null ? Enumerable.Range(0, WorkstationPolicy.Channels.Length)
-                .Where(WorkstationPolicy.Parse(policy.Workstations).ChannelEnabled).Select(i => WorkstationPolicy.Channels[i])
+            IEnumerable<string> channels = policy.Workstations is not null ? WorkstationPolicy.Parse(policy.Workstations).EnabledChannels
                 : policy.AdDc is not null ? AdDcConfig.Parse(policy.AdDc, _catalog).Channels.Where(pair => pair.Value).Select(pair => pair.Key) : [];
             foreach (var channel in channels) source.Read(channel, ChannelProgress.Start(hostId), 1);
             return "allowed";

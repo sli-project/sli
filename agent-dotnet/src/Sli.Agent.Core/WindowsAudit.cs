@@ -88,7 +88,9 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     }
     private JsonObject? _cached;
     private long _revision;
-    private bool _ldapSupported, _hostIntegrityReport, _sessionReport, _firewallReport;
+    private bool _ldapSupported, _hostIntegrityReport, _sessionReport, _firewallReport, _firewallPlanReport;
+    private string? _firewallRegistration;
+    private string[]? _firewallSelection;
     private DateTimeOffset _checkedAt, _verifyUntil;
     private bool _optionalLogs, _ntlm, _authSmb, _authSmbManagement;
 
@@ -97,10 +99,15 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         // Restart, changed assignment and command always force a fresh native read.
         // Brief readback checks also catch the next group-policy refresh after an apply.
         var cacheable = policy.AdDc is not null && policy.FileAuditMasks.Count == 0;
-        var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1 || policy.AuthSmbDcLogs || policy.HostIntegrityReport || policy.SessionReport || policy.FirewallAudit
+        var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1 || policy.AuthSmbDcLogs || policy.HostIntegrityReport
+            || policy.SessionReport || policy.FirewallAudit || policy.FirewallAuditPlanSupported
             ? TimeSpan.FromMinutes(10) : TimeSpan.FromDays(1);
         if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _authSmb == policy.AuthSmbDcLogs && _authSmbManagement == policy.AuthSmbManagement && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1 && _hostIntegrityReport == policy.HostIntegrityReport && _sessionReport == policy.SessionReport
-            && _firewallReport == policy.FirewallAudit && now >= _checkedAt && now > _verifyUntil && now - _checkedAt < maxAge) return (JsonObject)_cached.DeepClone();
+            && _firewallReport == policy.FirewallAudit && _firewallPlanReport == policy.FirewallAuditPlanSupported
+            && _firewallRegistration == policy.FirewallAuditRegistration
+            && (_firewallSelection is null ? policy.FirewallAuditSelection is null
+                : policy.FirewallAuditSelection is { } selectedFirewall && _firewallSelection.SequenceEqual(selectedFirewall))
+            && now >= _checkedAt && now > _verifyUntil && now - _checkedAt < maxAge) return (JsonObject)_cached.DeepClone();
         if (_cached is null || _revision != policy.Revision) _verifyUntil = now.AddMinutes(2);
         var report = ReconcileNow(policy, now);
         _cached = report["windows_audit"]?["management_state"]?.ToString() == "unknown" ? null : (JsonObject)report.DeepClone();
@@ -109,6 +116,9 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         _hostIntegrityReport = policy.HostIntegrityReport;
         _sessionReport = policy.SessionReport;
         _firewallReport = policy.FirewallAudit;
+        _firewallPlanReport = policy.FirewallAuditPlanSupported;
+        _firewallRegistration = policy.FirewallAuditRegistration;
+        _firewallSelection = policy.FirewallAuditSelection;
         _optionalLogs = policy.OptionalDcLogs; _ntlm = policy.NtlmDcLog; _authSmb = policy.AuthSmbDcLogs; _authSmbManagement = policy.AuthSmbManagement;
         return report;
     }
@@ -353,6 +363,11 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         }
         var report = new JsonObject { ["policy_revision"] = policy.Revision, ["management_state"] = management,
             ["command_line_enabled"] = commandKnown ? command == 1 : null, ["families"] = families };
+        if (policy.FirewallAuditPlanSupported)
+        {
+            report["checked_at"] = Iso8601.Format(now);
+            report[FirewallAuditPlan.Observation] = new FirewallAuditManager(directory, files, api).Reconcile(policy);
+        }
         var settings = new DcAuditSettings(directory, files, api).Reconcile(policy.AdDc is null ? null : policy.Control,
             policy.OptionalDcLogs, policy.NtlmDcLog, policy.AuthSmbDcLogs, policy.AuthSmbManagement, policy.FirewallAudit);
         if (settings.Blocked && management != "unknown") report["management_state"] = "blocked";

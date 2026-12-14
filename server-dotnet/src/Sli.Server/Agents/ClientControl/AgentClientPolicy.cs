@@ -12,7 +12,7 @@ internal sealed record ClientPolicyReport(JsonObject Output, JsonObject Probe, l
 internal static class AgentClientPolicy
 {
     internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false,
-        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false)
+        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false, bool firewallPlan = false)
     {
         dcLdapAuditClientV1 &= dcAuditClientV1;
         dcCertificatesClientV1 &= dcAuditClientV1;
@@ -27,6 +27,8 @@ internal static class AgentClientPolicy
         var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1, optionalLogs, ntlm, authSmb, authSmbManagement, dpapi, hostIntegrity);
         AgentWorkstationAuditConsent.Limit(effective, agent, workstationAuditClientV1, workstationAdmitted, hostIntegrity, sessions);
         var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(JsonSerializer.SerializeToElement(effective)).GetRawText())!.AsObject();
+        AgentFirewallAuditConsent.RemovePrivateKeys(control);
+        control.Remove(FirewallAuditPlan.Selection);
         if(!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=agent["assigned_modules"]!.DeepClone(),
             ["policy_revision"]=agent["policy_revision"]!.DeepClone(),["rights_probe_request"]=agent["rights_probe"]?["pending"]?.DeepClone(),
@@ -39,12 +41,24 @@ internal static class AgentClientPolicy
         if (workstationAuditClientV1) result["workstation_audit_report_v1"] = true;
         if (hostIntegrity) result[HostIntegrityAudit.CapabilityKey] = true;
         if (firewall) result[DcFirewallAudit.Capability] = true;
+        bool workstationFirewall = firewallPlan && workstationAuditClientV1 && workstationAdmitted
+            && agent["machine_role"]?.ToString() == "workstation"
+            && agent["rights_probe"]?["windows_product_type"]?.ToString() == "WinNT";
+        bool firewallRoleConfirmed = Enrollment.RoleForProductType(agent["rights_probe"]?["windows_product_type"]?.ToString())
+            == agent["machine_role"]?.ToString();
+        if (firewallPlan)
+        {
+            result[FirewallAuditPlan.Capability] = true;
+            if (firewallRoleConfirmed && AgentFirewallAuditConsent.AuthorizedSelection(agent, firewall || workstationFirewall) is { } selected)
+                result[FirewallAuditPlan.Selection] = JsonSerializer.SerializeToNode(selected);
+        }
         if (sessions) result[WorkstationSessions.Capability] = true;
-        if ((!hostIntegrity || !sessions) &&
+        if ((!hostIntegrity || !sessions || !workstationFirewall) &&
             AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(),WorkstationsModule.ModuleId)?["config"] is JsonObject config)
         {
             int[] hidden = [.. hostIntegrity ? Array.Empty<int>() : HostIntegrityAudit.EventIds,
-                .. sessions ? Array.Empty<int>() : WorkstationSessions.EventIds];
+                .. sessions ? Array.Empty<int>() : WorkstationSessions.EventIds,
+                .. workstationFirewall ? Array.Empty<int>() : DcFirewallAudit.EventIds];
             RemoveUnavailableIds(config,hidden);
             if (config["family_filters"] is JsonObject filters)
                 foreach (var filter in filters.Select(pair => pair.Value).OfType<JsonObject>()) RemoveUnavailableIds(filter,hidden);
@@ -67,6 +81,16 @@ internal static class AgentClientPolicy
         if(agent["source_host_id"] is JsonValue host && JsonRead.TryString(host,out var source) && source.Length>0)
             result["runtime_handoff"]=new JsonObject { ["source_host_id"]=source,["cursors"]=agent["runtime_resume"]?.DeepClone() ?? new JsonObject() };
         AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1, optionalLogs, ntlm, authSmb, firewall);
+        if (!workstationFirewall && result["assigned_modules"]!.AsArray().OfType<JsonObject>()
+            .FirstOrDefault(item => item["module_id"]?.ToString() == WorkstationsModule.ModuleId
+                && WorkstationFirewall.HasOperationalBookmark(item["config"] as JsonObject)) is { } workstation)
+        {
+            result["assigned_modules"]!.AsArray().Remove(workstation);
+            (result["runtime_handoff"]?["cursors"] as JsonObject)?.Remove(WorkstationsModule.ModuleId);
+        }
+        if (result[FirewallAuditPlan.Selection] is JsonArray { Count: > 0 } && AgentFirewallAuditConsent.RoleModule(agent) is { } roleModule
+            && AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(), roleModule) is null)
+            result.Remove(FirewallAuditPlan.Selection);
         if (fileAuditHook && agent["file_audit"] is JsonObject audit && audit["request"] is JsonObject { Count: > 0 } request
             && (request["command"]?["action"]?.ToString() != "check" || request["config"]?["source_kind"]?.ToString() == "workstation"
                 || FileAuditResult.OfferCheck(agent, audit)))

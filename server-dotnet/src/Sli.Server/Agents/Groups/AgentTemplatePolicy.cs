@@ -13,7 +13,8 @@ internal static class AgentTemplatePolicy
     {
         try
         {
-            if (control is JsonObject input && input.Any(item => AgentDcAuditPlanService.IsPlanKey(item.Key) || AgentWorkstationAuditConsent.IsPlanKey(item.Key)))
+            if (control is JsonObject input && input.Any(item => AgentDcAuditPlanService.IsPlanKey(item.Key)
+                || AgentWorkstationAuditConsent.IsPlanKey(item.Key) || AgentFirewallAuditConsent.IsPlanKey(item.Key)))
                 throw new InvalidOperationException();
             var collection=AgentPolicyStore.NormalizeCollectionPolicy(AgentGroupInput.Element(control));
             if(modules is not JsonArray items || items.Count>1)throw new InvalidOperationException();
@@ -26,6 +27,8 @@ internal static class AgentTemplatePolicy
                     || assignment["config"] is not JsonObject raw)throw new InvalidOperationException();
                 var config=(JsonObject)raw.DeepClone();config["policy_revision"]="1";
                 config=AgentModuleAssignmentRules.NormalizeWorkstation(config);
+                if (WorkstationFirewall.HasOperationalBookmark(config) || WorkstationFirewall.RequestedIds(config).Length > 0)
+                    throw new InvalidOperationException();
                 normalized.Add(new JsonObject{["module_id"]="sli.workstations",["enabled"]=assignment["enabled"]!.DeepClone(),["config"]=config});
             }
             // Source configured_modules(collection_enabled=False) has only the
