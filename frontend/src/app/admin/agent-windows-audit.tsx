@@ -83,13 +83,18 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
   const [auditEnabled, setAuditEnabled] = useState(managed);
   const families = Object.entries(report?.families ?? {})
     .filter(([key]) => key !== "domain_controller" || dc).map(([, family]) => family);
-  const rows = [...new Map(families.flatMap((family) => family?.required ?? []).map((row) => [row.guid, row])).values()];
+  const auditCurrent = !planned || agent.audit_plan_ready === true;
+  const rows = [...new Map(families.flatMap((family) => family?.required ?? []).map((row) => [row.guid, row])).values()]
+    .map((row): AuditRow => auditCurrent ? row : {
+      ...row, state: "unknown", actual_success: null, actual_failure: null, policy_name: null, enabled_at: null,
+    });
   const mismatches = rows.filter((row) => auditMatch(row) === false);
   const unknown = rows.filter((row) => auditMatch(row) === null);
   const matches = rows.filter((row) => auditMatch(row) === true);
   const policyNames = [...new Set(families.flatMap((family) => family?.required ?? [])
     .filter((row) => row.state === "managed_by_gpo" && row.policy_name).map((row) => row.policy_name))];
-  const policyManaged = rows.some((row) => row.state === "managed_by_gpo") || families.some((family) => family?.state === "managed_by_gpo");
+  const policyManaged = auditCurrent && (rows.some((row) => row.state === "managed_by_gpo")
+    || families.some((family) => family?.state === "managed_by_gpo"));
   const hasDomainRoot = rows.some((row) => row.subcategory === "domain_root_sacl");
   const hasDomainConsent = agent.collection_policy?.manage_domain_root_sacl === true;
   const send = (enable: boolean, domainConsent = false) => change?.("policy", { agent_id: agent.id, expected_revision: agent.policy_revision,
@@ -125,7 +130,7 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
       return <>{match !== null ? <><span role="img" aria-label={t(match ? "agents.auditMatch" : "agents.auditMismatch")}>{match ? "✓" : "✕"}</span>{" "}</> : null}
         {current}
         {planned && row.state === "managed_by_gpo" ? <div>{auditPlanLabel(row.state)}{row.policy_name ? ` · ${row.policy_name}` : ""}</div> : null}
-        {row.enabled_at && (!planned || agent.audit_plan_ready === true) ? <> · {t("agents.auditEnabledAt", { time: auditTime(row.enabled_at) })}</> : null}</>;
+        {row.enabled_at ? <> · {t("agents.auditEnabledAt", { time: auditTime(row.enabled_at) })}</> : null}</>;
     } },
     { key: "required", label: t("agents.auditNeeded"), render: (row) => row.subcategory === "domain_root_sacl"
       ? t("agents.auditRoot.ok") : auditMaskLabel(row.success, row.failure) },
@@ -166,7 +171,7 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
     {dc && savedAt && !busy ? <p role="status">{t("agents.auditSavedAt", { time: auditTime(savedAt) })}</p> : null}
     {isApplyingCollectionPolicy(agent) ? <p role="status">{t("agents.collectionApplying")}</p> : null}
     {policyManaged ? <p>{policyNames.length ? t("agents.auditPolicyNamed", { name: policyNames.join(", ") }) : t("agents.auditPolicyOwner")}</p> : null}
-    {rows.length && planned && agent.audit_plan_ready !== true ? <p>{t("agents.auditWhy.staleRows")}</p> : null}
+    {rows.length && !auditCurrent ? <p>{t("agents.auditWhy.staleRows")}</p> : null}
     {rows.length ? <DataTable columns={columns} rows={[...mismatches, ...unknown, ...matches]} rowKey={(row) => row.guid}
       caption={t("agents.windowsAudit")} showFooter={false} stickyHeader={false} showEmptyColumns expandedContent={expandedContent}
       rowGroup={(row) => auditMatch(row) === true ? { key: "matches", collapsed: !showMatches,

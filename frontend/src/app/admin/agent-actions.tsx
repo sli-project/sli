@@ -17,13 +17,16 @@ export const currentDcChannels = [...defaultDcChannels, "DFS Replication"] as co
 export const optionalDcChannels = ["Microsoft-Windows-LAPS/Operational", "Microsoft-Windows-DNSServer/Audit"] as const;
 export const extendedDcChannels = [...currentDcChannels, ...optionalDcChannels] as const;
 export const ntlmChannel = "Microsoft-Windows-NTLM/Operational";
-export const managedDcChannels = [...extendedDcChannels, ntlmChannel] as const;
+export const authenticationPolicyChannel = "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController";
+export const smbAuditChannel = "Microsoft-Windows-SMBServer/Audit";
+const dcChannelExtensions = [ntlmChannel, authenticationPolicyChannel, smbAuditChannel] as const;
+export const liveOnlyDcChannels = [...optionalDcChannels, ...dcChannelExtensions] as const;
+export const managedDcChannels = [...currentDcChannels, ...liveOnlyDcChannels] as const;
 export function dcPolicyChannels(configured: unknown) {
-  if (configured && typeof configured === "object" && Object.hasOwn(configured, ntlmChannel)) {
-    const base = Object.fromEntries(Object.entries(configured).filter(([name]) => name !== ntlmChannel));
-    return [...coreDcChannels(base), ntlmChannel] as const;
-  }
-  return coreDcChannels(configured);
+  if (!configured || typeof configured !== "object") return coreDcChannels(configured);
+  const extensions = dcChannelExtensions.filter(name => Object.hasOwn(configured, name));
+  const base = Object.fromEntries(Object.entries(configured).filter(([name]) => !extensions.some(extension => extension === name)));
+  return [...coreDcChannels(base), ...extensions];
 }
 function coreDcChannels(configured: unknown) {
   if (configured && typeof configured === "object" && optionalDcChannels.some(name => Object.hasOwn(configured, name))) return extendedDcChannels;

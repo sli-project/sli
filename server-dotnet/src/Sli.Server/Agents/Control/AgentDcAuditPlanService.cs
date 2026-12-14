@@ -52,18 +52,32 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         bool current = HasCurrentObservation(report, expected, agent["applied_policy_revision"]?.GetValue<long>(),
             agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60, AgentControlJson.Now())
             && (!ldap || report?[DcLdapAudit.ReportKey] is JsonObject);
+        var windows = body.GetProperty("windows");
+        var authSmbConsents = windows.ValueKind == JsonValueKind.Object
+            ? windows.EnumerateObject().Where(item => DcAuthSmbSettings.Consents.ContainsKey(item.Name)).ToArray() : [];
+        if (authSmbConsents.Length > 0) supported &= SupportsAuthSmbManagement(agent);
         var optional = DcAuditPlan.Channels(requested).Where(DcCursor.Optional).ToArray();
-        var revoking = RevokedOptionalLogs(control, body.GetProperty("windows"));
+        var revoking = RevokedOptionalLogs(control, windows);
         if (optional.Length != 0)
             supported &= SupportsOptionalLogs(agent)
-                && (!optional.Contains(DcCursor.Ntlm) || SupportsNtlm(agent));
+                && (!optional.Contains(DcCursor.Ntlm) || SupportsNtlm(agent))
+                && (!optional.Any(DcCursor.AuthSmbLog) || SupportsAuthSmb(agent));
         current &= supported;
         bool unavailable = false;
         if (current && optional.Length != 0)
         {
             var observations = (report?["dc_settings"] as JsonArray ?? []).OfType<JsonObject>();
-            unavailable = optional.Any(name => !revoking.Contains(name) && !observations.Any(row => row["name"]?.ToString() == name
-                && row["state"]?.ToString() is "ok" or "missing" or "restored" && row["enabled"] is not null));
+            bool Observed(string name, Func<JsonObject, bool> valid) =>
+                observations.Any(row => row["name"]?.ToString() == name && valid(row));
+            bool Manageable(string name) => Observed(name, row => row["enabled"] is not null
+                && row["state"]?.ToString() is ("ok" or "missing" or "restored"));
+            bool RequestedEnable(string name) => authSmbConsents.Any(item => item.Value.ValueKind == JsonValueKind.True
+                && DcAuthSmbSettings.Consents[item.Name].Setting == name);
+            unavailable = optional.Any(name => !revoking.Contains(name) && (DcCursor.AuthSmbLog(name)
+                ? !(Observed(name, row => row["enabled"]?.GetValue<bool>() == true) || RequestedEnable(name) && Manageable(name))
+                : !Manageable(name)));
+            unavailable |= authSmbConsents.Any(item => item.Value.ValueKind == JsonValueKind.True
+                && !Manageable(DcAuthSmbSettings.Consents[item.Name].Setting));
         }
         bool ready = current && !unavailable;
         if (apply && !supported) throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
@@ -132,6 +146,13 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
     internal static bool SupportsNtlm(JsonObject agent) =>
         SupportsOptionalLogs(agent) && agent["rights_probe"]?["dc_ntlm_v1"]?.GetValue<bool>() == true;
 
+    internal static bool SupportsAuthSmb(JsonObject agent) =>
+        SupportsOptionalLogs(agent) && agent["machine_role"]?.ToString() == "domain_controller"
+        && agent["rights_probe"]?[DcAuditPlan.AuthSmbCapability]?.GetValue<bool>() == true;
+
+    internal static bool SupportsAuthSmbManagement(JsonObject agent) =>
+        SupportsAuthSmb(agent) && agent["rights_probe"]?[DcAuthSmbSettings.Capability]?.GetValue<bool>() == true;
+
     internal static bool SupportsOptionalLogs(JsonObject agent) =>
         agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true &&
         agent["rights_probe"]?["dc_optional_logs"]?.GetValue<bool>() == true;
@@ -154,6 +175,17 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             && Iso8601.TryParseUtc(report["checked_at"]?.ToString(), out var checkedAt) && checkedAt <= reported && now - checkedAt <= maxAge;
     }
 
+    internal static IEnumerable<string> AssignedTasks(JsonObject agent, JsonObject policy)
+    {
+        var managed = (policy["dc_audit_groups"] as JsonArray ?? []).Select(node => node?.ToString() ?? "");
+        if (agent["assigned_modules"] is not JsonArray modules
+            || AgentPolicyAssignments.FindCurrent(modules, AdDcModule.ModuleId) is not JsonObject live
+            || live["enabled"]?.GetValue<bool>() != true || live["config"]?["channels"] is not JsonObject channels)
+            return managed;
+        return managed.Concat(DcAuditPlan.Groups.Where(item => item.Value.Channels.Any(DcCursor.AuthSmbLog)
+            && item.Value.Channels.All(name => channels[name]?.GetValue<bool>() == true)).Select(item => item.Key));
+    }
+
     internal static TaskObservation[] ObserveTasks(IEnumerable<string> tasks, JsonObject? report, JsonObject policy)
     {
         var settings = (report?["dc_settings"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
@@ -165,6 +197,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             var group = DcAuditPlan.Groups[task];
             var rows = group.Channels.Select(Setting)
                 .Concat(group.Requirements.Select(Requirement)).ToList();
+            if (task == DcAuthSmbSettings.SmbGroup)
+                rows.AddRange(DcAuthSmbSettings.ReportNames.Where(settings.ContainsKey).Select(Setting));
             if (task == "powershell")
             {
                 if (Flag("audit_powershell_script_block")) rows.Add(Setting(DcAuditPlan.ScriptBlock));
@@ -218,13 +252,22 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
 
     // A log may disappear after a role change. Revoking consent must still be
     // possible without enabling collection again or widening its ID filter.
-    private static HashSet<string> RevokedOptionalLogs(JsonObject policy, JsonElement windows) =>
-        windows.ValueKind == JsonValueKind.Object
-        && windows.TryGetProperty("audit_event_channels", out var flag) && flag.ValueKind == JsonValueKind.False
-        && policy["manage_windows_audit"]?.GetValue<bool>() == true
-        && policy["dc_audit_managed_event_channels"] is JsonArray approved
-            ? approved.Select(value => value!.GetValue<string>()).Where(DcCursor.Optional).ToHashSet(StringComparer.Ordinal)
-            : [];
+    private static HashSet<string> RevokedOptionalLogs(JsonObject policy, JsonElement windows)
+    {
+        if (windows.ValueKind != JsonValueKind.Object || policy["manage_windows_audit"]?.GetValue<bool>() != true)
+            return [];
+        HashSet<string> revoked = [];
+        if (windows.TryGetProperty("audit_event_channels", out var flag) && flag.ValueKind == JsonValueKind.False
+            && policy["dc_audit_managed_event_channels"] is JsonArray approved)
+            revoked.UnionWith(approved.Select(value => value!.GetValue<string>()).Where(DcCursor.Optional));
+        foreach (var (key, option) in DcAuthSmbSettings.Consents)
+            if (policy[key]?.GetValue<bool>() == true
+                && windows.TryGetProperty(key, out var consent) && consent.ValueKind == JsonValueKind.False
+                && !DcAuthSmbSettings.Consents.Any(other => other.Value.Group == option.Group
+                    && windows.TryGetProperty(other.Key, out var requested) && requested.ValueKind == JsonValueKind.True))
+                revoked.UnionWith(DcAuditPlan.Groups[option.Group].Channels);
+        return revoked;
+    }
 
     internal static PlanChange Plan(JsonObject config, JsonObject control, JsonElement groupInput, JsonElement windows)
     {
@@ -238,10 +281,13 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         var oldChannels = effective.Channels.Where(item => item.Value).Select(item => item.Key).ToHashSet(StringComparer.Ordinal);
         var newChannels = proposed.Union(oldChannels).ToHashSet(StringComparer.Ordinal);
         var addedChannels = !newChannels.SetEquals(oldChannels);
-        var groupIds = collect.SelectMany(group => DcAuditPlan.Groups[group].EventIds).ToHashSet();
+        // IDs are channel-local for these tasks. 106 already means task
+        // registration in Task Scheduler. Keep the user's other filters.
+        var groupIds = collect.Select(group => DcAuditPlan.Groups[group])
+            .Where(group => !group.Channels.Any(DcCursor.AuthSmbLog)).SelectMany(group => group.EventIds).ToHashSet();
         var oldIds = effective.AllowEventIds?.ToHashSet();
         HashSet<int>? newIds = oldIds is not null ? oldIds.Union(groupIds).ToHashSet()
-            : addedChannels || groups.Any(DcAuditPlan.IsCollectionOnly)
+            : newChannels.Except(oldChannels).Any(name => !DcCursor.AuthSmbLog(name)) || groups.Any(DcAuditPlan.IsCollectionOnly)
                 ? oldChannels.SelectMany(catalog.EventIds).Except(DcAuditPlan.ExplicitEventIds).Union(groupIds).ToHashSet() : null;
         if (newIds is { Count: > 512 } || groupIds.Any(id => !catalog.KnownEventIds.Contains(id))) throw Invalid();
         bool idsChanged = newIds is not null && (oldIds is null || !newIds.SetEquals(oldIds));
@@ -275,7 +321,9 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             if (idsChanged) assignment["allow_event_ids"] = JsonSerializer.SerializeToNode(newIds!.Order());
             _ = AgentAdDcValidator.NormalizePolicy(assignment, false);
         }
-        var windowsGroups = groups.Where(group => !DcAuditPlan.IsCollectionOnly(group)).ToArray();
+        var windowsGroups = groups.Where(group => !DcAuditPlan.IsCollectionOnly(group)
+            && (!DcAuthSmbSettings.OwnsGroup(group) || windows.ValueKind == JsonValueKind.Object
+                && DcAuthSmbSettings.Consents.Any(item => item.Value.Group == group && windows.TryGetProperty(item.Key, out _)))).ToArray();
         if (windowsGroups.Length == 0 && windows.ValueKind != JsonValueKind.Null) throw Invalid();
         var wanted = WindowsPolicy(windows, windowsGroups, control);
         var policy = new JsonObject();
@@ -305,7 +353,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         return new(groups, assignment, policy, collection, preview);
 
         int[] EventIds(string channel, HashSet<int>? allowed) => catalog.EventIds(channel)
-            .Where(id => allowed?.Contains(id) ?? !DcAuditPlan.ExplicitEventIds.Contains(id)).ToArray();
+            .Where(id => DcCursor.AuthSmbLog(channel) || (allowed?.Contains(id) ?? !DcAuditPlan.ExplicitEventIds.Contains(id))).ToArray();
     }
 
     private static JsonObject WindowsPolicy(JsonElement input, string[] groups, JsonObject current)
@@ -320,6 +368,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             || (Wants("audit_powershell_script_block") || Wants("audit_powershell_modules")) && !groups.Contains("powershell")
             || (Wants("manage_domain_root_sacl") || Wants("audit_gpo_children_sacl")) && !hasDirectoryScope
             || Wants("audit_replication_rights_sacl") && !groups.Contains("directory_changes"))
+            throw Invalid();
+        if (DcAuthSmbSettings.Consents.Any(item => input.TryGetProperty(item.Key, out _) && !groups.Contains(item.Value.Group)))
             throw Invalid();
         bool active = current["manage_windows_audit"]?.GetValue<bool>() == true;
         var oldGroups = active && current["dc_audit_groups"] is JsonArray previous ? ReadGroups(AgentControlJson.Element(previous)) : [];
@@ -347,7 +397,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
     }
 
     internal static readonly string[] OptionalPlanFlags = ["audit_event_channels", "audit_powershell_script_block",
-        "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl"];
+        "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", .. DcAuthSmbSettings.Consents.Keys];
     private static readonly string[] WindowsFlags = ["manage_windows_audit", .. OptionalPlanFlags,
         "audit_process_command_line", "manage_domain_root_sacl"];
 

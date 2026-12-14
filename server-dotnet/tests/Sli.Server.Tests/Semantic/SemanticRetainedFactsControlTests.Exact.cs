@@ -11,12 +11,15 @@ public sealed partial class SemanticRetainedFactsControlTests
 
     // Independent SHA-256 reference over sorted, compact UTF-8 JSON. Hash each LF-normalized
     // source-pack manifest first, then each referenced catalog, both groups in ordinal path order.
-    private const string CurrentRulesFingerprint = "555777d7be0995c41a3b0a172d8a45d73e0e810b41b019e66677d87bb58479b6";
+    private const string CurrentRulesFingerprint = "2231bad000c1b607fd2a5e26dc6239d0712c8a9d2f1b98e8ac1ffb43f8fc1f67";
     private const string PreviousNtlmFingerprint = "8ce16c8c32e9c2b3323197c50dcfd25b055f281ec9db6371012dd87b4e822d67";
     private const string PreviousKerberosFingerprint = "aec21c0ecb138a85c0ddf995e50df81242e2e2e3c6c0d29e65fd4205a07181f1";
     private const string PriorCatalogFingerprint = "703954ca1e005d76776be8c383c9c1fcb538de5ab1556fe3e27fd9236262d6ee";
     private const string PreviousCombinedFingerprint = "73f69d2e1c856ba900495d6ab0701b74946a7dbb2304467ee2fb5aa1ac65b05b";
     private const string StandaloneLdapFingerprint = "c51c40bdda6dd37689d5f277f558febc5ed8bac4c0e4e041cdcc5111be19ca73";
+    private const string BeforeAuthSmbFingerprint = "555777d7be0995c41a3b0a172d8a45d73e0e810b41b019e66677d87bb58479b6";
+    private const string StandaloneAuthSmbFingerprint = "5cca6023958f391c0ae9012a8c85ce67bab6d719cc6cf88f0ee2735916e93891";
+    private const string PreNtLmCatalogFingerprint = "b309906b2674e182ee9f3dd007fe7c78036ccafabd483cfc73978b6e4d4f1f47";
 
     [Fact]
     public void Exact_digest_binds_current_rules_and_selection_fingerprints_match_reference()
@@ -26,10 +29,13 @@ public sealed partial class SemanticRetainedFactsControlTests
         Assert.Equal("842718a615f6ada7acf392be70b181853332414b90cee17749569ac5eede499a", SelectionFingerprint(5000, true));
         using var f = new Fixture();
         Assert.Equal(CurrentRulesFingerprint, fingerprint);
-        Assert.Equal("092ca4e3e1e0320214001870f250c864d35292f74ddf5b3ca0b1e18a12d9b83d", SemanticRetainedControl.ExactDigest([7, 8], fingerprint, f.IdentityValue));
+        Assert.Equal("332003e571b779d45b3558753351be9c79ca00db398142d0b2af7ff6195feb9b", SemanticRetainedControl.ExactDigest([7, 8], fingerprint, f.IdentityValue));
         Assert.Equal("5a0b988035152bde7eeac237329865b63a2b1200452140745004c8f6eef5a625", SemanticRetainedControl.ExactDigest([7, 8], PreviousKerberosFingerprint, f.IdentityValue));
         Assert.Equal("7a5aa96fc16ad4ee2958902d370856022e72c9b23260bac2f4b654425fb21761", SemanticRetainedControl.ExactDigest([7, 8], PreviousNtlmFingerprint, f.IdentityValue));
         Assert.Equal("959e11d925b73dfffed7c871acd66db023d831dacadbc09db812cc0ca8ff0138", SemanticRetainedControl.ExactDigest([7, 8], PriorCatalogFingerprint, f.IdentityValue));
+        Assert.Equal("092ca4e3e1e0320214001870f250c864d35292f74ddf5b3ca0b1e18a12d9b83d", SemanticRetainedControl.ExactDigest([7, 8], BeforeAuthSmbFingerprint, f.IdentityValue));
+        Assert.Equal("5240ce45227546af7a7c551bc8206c222b6cfa3a9a2dafb39d1f7c234ce7906e", SemanticRetainedControl.ExactDigest([7, 8], StandaloneAuthSmbFingerprint, f.IdentityValue));
+        Assert.Equal("b63751b8e6f8e801df40abb961f77ebe9fccefdae292051163605adab25775b9", SemanticRetainedControl.ExactDigest([7, 8], PreNtLmCatalogFingerprint, f.IdentityValue));
     }
 
     [Theory]
@@ -68,6 +74,9 @@ public sealed partial class SemanticRetainedFactsControlTests
     [InlineData(PreviousRulesFingerprint)]
     [InlineData(PreviousNtlmFingerprint)]
     [InlineData(PreviousKerberosFingerprint)]
+    [InlineData(BeforeAuthSmbFingerprint)]
+    [InlineData(StandaloneAuthSmbFingerprint)]
+    [InlineData(PreNtLmCatalogFingerprint)]
     [InlineData(PriorCatalogFingerprint)]
     [InlineData(StandaloneLdapFingerprint)]
     [InlineData(PreviousCombinedFingerprint)]

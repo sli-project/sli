@@ -1,5 +1,6 @@
 import { t, type MessageKey } from "../../i18n";
 import { ru } from "../../i18n/ru";
+import { authenticationPolicyChannel, smbAuditChannel } from "./agent-actions";
 
 const numberedDetections: Record<number, MessageKey> = {
   1: "security.problems.presentation.qw.password-brute-force.title",
@@ -57,6 +58,8 @@ const sourceExplanation: Record<string, string> = {
   "DFS Replication": "dfsr_log",
   "Microsoft-Windows-LAPS/Operational": "laps_log",
   "Microsoft-Windows-NTLM/Operational": "ntlm_log",
+  [authenticationPolicyChannel]: "authentication_policy_log",
+  [smbAuditChannel]: "smb_server_audit_log",
   "Microsoft-Windows-DNSServer/Audit": "dns_audit_log",
 };
 
@@ -75,7 +78,7 @@ export function auditFindingKeys({ name, detections, domain_changes }: AuditFind
   ])];
 }
 
-export function AuditPurpose({ check, group }: { check?: AuditFindingInput; group?: string }) {
+export function AuditPurpose({ check, group, showNoFinding = true }: { check?: AuditFindingInput; group?: string; showNoFinding?: boolean }) {
   const name = check ? sourceExplanation[check.name] ?? check.name : group ?? "";
   const key = `agents.auditWhy.${check ? "check" : "group"}.${name}` as MessageKey;
   const title = t(Object.hasOwn(ru, key) ? key : "agents.auditWhy.observation");
@@ -83,6 +86,6 @@ export function AuditPurpose({ check, group }: { check?: AuditFindingInput; grou
   return <div className="sli-agent-audit-purpose">
     <p>{title}</p>
     {findings.length ? <p>{t("agents.auditWhy.findings", { findings: findings.map(item => t(item)).join(" · ") })}</p>
-      : <p>{t("agents.auditWhy.noStandaloneFinding")}</p>}
+      : showNoFinding ? <p>{t("agents.auditWhy.noStandaloneFinding")}</p> : null}
   </div>;
 }

@@ -147,12 +147,17 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         catch (Exception ex) when (ex is AgentException or ProtocolException or InvalidOperationException or ArgumentException or FormatException or OverflowException)
         { throw new AgentControlException("invalid_agent_module_config"); }
         var priorAssignment = AgentPolicyAssignments.FindCurrent(oldModules, module);
-        // Only a verified audit-plan preview can activate either optional log.
+        var old = priorAssignment?["config"]?["channels"] as JsonObject;
+        // A disabled key can still own a durable cursor. Keep it in the signed
+        // shape to withhold incompatible assignments from earlier clients.
+        if (module == AdDcModule.ModuleId && old is not null && old.Any(p => DcCursor.AuthSmbLog(p.Key)
+            && config["channels"]?[p.Key] is null))
+            throw new AgentControlException("invalid_agent_module_config");
+        // Only a verified audit-plan preview can activate an optional log.
         // The ordinary editor may retain or disable an existing subscription.
         if (module == AdDcModule.ModuleId && flag.GetBoolean() && config["channels"] is JsonObject channels
             && channels.Any(p => DcCursor.Optional(p.Key)))
         {
-            var old = priorAssignment?["config"]?["channels"] as JsonObject;
             if (!AgentDcAuditPlanService.SupportsOptionalLogs(agent))
                 throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
             if (!optionalPlan && (old is null || channels.Any(p => DcCursor.Optional(p.Key) && !old.ContainsKey(p.Key))
@@ -162,7 +167,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         }
         if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
             && (AgentDcAuditConsent.NeedsUpgrade(config, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true,
-                AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent))
+                AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent))
                 || config["allow_event_ids"] is JsonArray allowed
                     && AgentDcAuditConsent.UnavailableExplicitIds(agent) is { Length: > 0 } unavailable
                     && allowed.Any(id => id is JsonValue value && value.TryGetValue<int>(out var code) && unavailable.Contains(code)

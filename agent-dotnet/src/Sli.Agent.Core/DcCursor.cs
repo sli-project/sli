@@ -26,10 +26,18 @@ public sealed class DcCursor
     // A named extension never adds unrelated channels to a signed 3/6/7/9 core.
     // Keep this list append-only. Cursor indices follow this registration order.
     public const string Ntlm = "Microsoft-Windows-NTLM/Operational";
-    public static readonly IReadOnlyList<string> Extensions = [Ntlm];
+    public const string AuthenticationPolicy = "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController";
+    public const string SmbAudit = "Microsoft-Windows-SMBServer/Audit";
+    public static readonly IReadOnlyList<string> Extensions = [Ntlm, AuthenticationPolicy, SmbAudit];
+    public static bool AuthSmbLog(string? channel) => channel is AuthenticationPolicy or SmbAudit;
     public static readonly IReadOnlyList<string> AllChannels = [.. SupportedChannels, .. Extensions];
     public static bool NineChannelLog(string? channel) => channel is Laps or DnsAudit;
-    public static bool Optional(string? channel) => NineChannelLog(channel) || channel == Ntlm;
+    public static bool Optional(string? channel) => NineChannelLog(channel) || channel == Ntlm || AuthSmbLog(channel);
+
+    // The first extension used a contiguous rotation relative to its signed core.
+    // New extension positions are fixed, including gaps for unassigned logs.
+    public static IReadOnlyList<string> Rotation(IReadOnlyList<string> signedShape) =>
+        signedShape.Any(AuthSmbLog) ? AllChannels : signedShape;
 
     public int Next { get; set; }
 

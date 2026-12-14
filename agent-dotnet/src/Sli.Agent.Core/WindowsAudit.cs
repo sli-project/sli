@@ -75,23 +75,23 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     private long _revision;
     private bool _ldapSupported;
     private DateTimeOffset _checkedAt, _verifyUntil;
-    private bool _optionalLogs, _ntlm;
+    private bool _optionalLogs, _ntlm, _authSmb, _authSmbManagement;
 
     public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now)
     {
         // Restart, changed assignment and command always force a fresh native read.
         // Brief readback checks also catch the next group-policy refresh after an apply.
         var cacheable = policy.AdDc is not null && policy.FileAuditMasks.Count == 0;
-        var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1
+        var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1 || policy.AuthSmbDcLogs
             ? TimeSpan.FromMinutes(10) : TimeSpan.FromDays(1);
-        if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1
+        if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _authSmb == policy.AuthSmbDcLogs && _authSmbManagement == policy.AuthSmbManagement && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1
             && now >= _checkedAt && now > _verifyUntil && now - _checkedAt < maxAge) return (JsonObject)_cached.DeepClone();
         if (_cached is null || _revision != policy.Revision) _verifyUntil = now.AddMinutes(2);
         var report = ReconcileNow(policy, now);
         _cached = report["windows_audit"]?["management_state"]?.ToString() == "unknown" ? null : (JsonObject)report.DeepClone();
         _revision = policy.Revision; _checkedAt = now;
         _ldapSupported = policy.DcLdapAuditReportV1;
-        _optionalLogs = policy.OptionalDcLogs; _ntlm = policy.NtlmDcLog;
+        _optionalLogs = policy.OptionalDcLogs; _ntlm = policy.NtlmDcLog; _authSmb = policy.AuthSmbDcLogs; _authSmbManagement = policy.AuthSmbManagement;
         return report;
     }
 
@@ -311,7 +311,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         }
         var report = new JsonObject { ["policy_revision"] = policy.Revision, ["management_state"] = management,
             ["command_line_enabled"] = commandKnown ? command == 1 : null, ["families"] = families };
-        var settings = new DcAuditSettings(directory, files, api).Reconcile(policy.AdDc is null ? null : policy.Control, policy.OptionalDcLogs, policy.NtlmDcLog);
+        var settings = new DcAuditSettings(directory, files, api).Reconcile(policy.AdDc is null ? null : policy.Control, policy.OptionalDcLogs, policy.NtlmDcLog, policy.AuthSmbDcLogs, policy.AuthSmbManagement);
         if (settings.Blocked && management != "unknown") report["management_state"] = "blocked";
         if (policy.AdDc is not null)
         {

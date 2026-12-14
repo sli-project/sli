@@ -65,26 +65,27 @@ public static class AgentAdDcValidator
         var enabled=policy is not null ? policy["channels"]!.AsObject() : context.ContainsKey("channels") ? context["channels"]!.AsObject() : new JsonObject { ["Security"]=true,["System"]=true,["Directory Service"]=true };
         var generations=policy is not null ? policy["channel_generations"]!.AsObject() : context.ContainsKey("channel_generations") ? context["channel_generations"]!.AsObject() : new JsonObject();
         var reportedChannels=context["channels"] as JsonObject;
-        var channelOrder = AdDcConfig.PolicyChannels(reportedChannels ?? enabled).ToArray();
-        bool legacyReport = reportedChannels is not null && channelOrder.Length == DcCursor.LegacyChannelCount;
-        if (reportedChannels is not null && channelOrder.Length > enabled.Count)
+        var shape = AdDcConfig.PolicyChannels(reportedChannels ?? enabled);
+        var channelOrder = DcCursor.Rotation(shape).ToArray();
+        bool legacyReport = reportedChannels is not null && shape.Count == DcCursor.LegacyChannelCount;
+        if (reportedChannels is not null && shape.Count > enabled.Count)
         {
             // A narrowed policy can retain disabled channels from a wider saved cursor.
             // These extra keys never authorize collection or a new generation.
             enabled = enabled.DeepClone().AsObject();
-            foreach (string extra in channelOrder) enabled.TryAdd(extra, false);
+            foreach (string extra in shape) enabled.TryAdd(extra, false);
         }
         Require(Integer(before["next"])<channelOrder.Length && Integer(after["next"])<channelOrder.Length
-            && old.All(p=>channelOrder.Contains(p.Key)) && current.All(p=>channelOrder.Contains(p.Key)));
+            && old.All(p=>shape.Contains(p.Key)) && current.All(p=>shape.Contains(p.Key)));
         var active=channelOrder.Where(ch=>enabled.ContainsKey(ch) && Truthy(enabled[ch]) && !(history && old[ch] is JsonObject p && p["complete"] is JsonValue complete && complete.GetValue<bool>() && Equal(p["generation"],generations.ContainsKey(ch)?generations[ch]:JsonValue.Create(e.SourceInstanceId)))).ToHashSet();
-        Require(channelOrder.All(enabled.ContainsKey));
+        Require(shape.All(enabled.ContainsKey));
         Require(active.Count>0); int next=(int)Integer(before["next"]); int index=Enumerable.Range(0,channelOrder.Length).Select(i=>(next+i)%channelOrder.Length).First(i=>active.Contains(channelOrder[i]));
         int repeat=(next+channelOrder.Length-1)%channelOrder.Length;
         if(!history && Text(header["channel"])==channelOrder[repeat] && active.Contains(channelOrder[repeat]) && old.ContainsKey(channelOrder[repeat])) index=repeat;
         string channel=channelOrder[index]; var progress=current[channel]!.AsObject(); var previous=old[channel] as JsonObject;
         if (DcCursor.Optional(channel))
             Require(!history && (admitted || policy is not null) && reportedChannels is not null
-                && reportedChannels.Count == channelOrder.Length && channelOrder.All(reportedChannels.ContainsKey));
+                && reportedChannels.Count == shape.Count && shape.All(reportedChannels.ContainsKey));
         bool reset=previous is not null && Text(previous["generation"])!=Text(header["generation"]); BigInteger? start=previous is not null&&!reset?Id(previous["record_id"]):null; BigInteger? last=Id(progress["record_id"]);
         var others=(JsonObject)current.DeepClone(); others.Remove(channel); var oldOthers=(JsonObject)old.DeepClone(); oldOthers.Remove(channel);
         var bounds=Bounds(progress); var oldBounds=previous is not null&&!reset?Bounds(previous):new JsonObject(); bool failed=context["read_error"] is not null; bool recovered=context["bookmark_recovered"] is not null && Flag(context["bookmark_recovered"]);
@@ -124,7 +125,7 @@ public static class AgentAdDcValidator
             // Do not strand durable packets captured before the collection table was introduced.
             Require(Catalog.Contains(channel,provider,eventId) || eventId is not null && eventId>=int.MinValue && eventId<=int.MaxValue
                 && LegacyIdentities.Contains((channel,UnicodeCaseFold.Fold(provider),(int)eventId)));
-            if(policy is not null) { Require(Equal(row["connect_address"],policy["connect_address"])); if(policy["allow_event_ids"] is JsonArray allow) Require(allow.Any(x=>Equal(x,row["event_id"]))); }
+            if(policy is not null) { Require(Equal(row["connect_address"],policy["connect_address"])); if(!DcCursor.AuthSmbLog(channel) && policy["allow_event_ids"] is JsonArray allow) Require(allow.Any(x=>Equal(x,row["event_id"]))); }
             string xml=Text(row["xml"]); var native=EventXml.Parse(xml,sourceName,"",channel);
             var root = EventXml.ParseBounded(xml);
             Require(EventXml.NativeChannel(root)==channel);

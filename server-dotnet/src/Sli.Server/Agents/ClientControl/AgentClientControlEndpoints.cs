@@ -70,7 +70,9 @@ public static class AgentClientControlEndpoints
                     optionalLogs: context.Request.Headers[DcAuditPlan.ChannelsHeader].ToString() == "1",
                     dcLdapAuditClientV1: context.Request.Headers[DcLdapAudit.SupportHeader].ToString() == "1",
                     dcCertificatesClientV1: context.Request.Headers[DcKerberosCertificateAudit.SupportHeader].ToString() == "1",
-                    ntlm: context.Request.Headers[DcAuditPlan.NtlmHeader].ToString() == "1");
+                    ntlm: context.Request.Headers[DcAuditPlan.NtlmHeader].ToString() == "1",
+                    authSmb: context.Request.Headers[DcAuditPlan.AuthSmbHeader].ToString() == "1",
+                    authSmbManagement: context.Request.Headers[DcAuthSmbSettings.Header].ToString() == "1");
                 await ReportServerTrustAsync(agent,result);
                 if (result["assigned_modules"] is JsonArray modules && modules.OfType<JsonObject>().Any(module =>
                         module["module_id"]?.ToString() == WorkstationsModule.ModuleId && module["enabled"]?.GetValue<bool>() == true))

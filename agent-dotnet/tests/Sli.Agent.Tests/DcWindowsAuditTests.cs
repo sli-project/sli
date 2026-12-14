@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Sli.Agent.Core;
 using Sli.Agent.Tests.Support;
+using Sli.Agent.Windows;
 using Xunit;
 
 namespace Sli.Agent.Tests;
@@ -51,6 +52,66 @@ public sealed class DcWindowsAuditTests : IDisposable
         var manager = new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api);
         var policy = new AgentPolicy(3, control, [], new JsonObject(), null, null) { OptionalDcLogs = extra };
         return manager.Reconcile(policy, Helpers.Now)["windows_audit"]!.AsObject();
+    }
+
+    [Fact]
+    public void Protocol_settings_require_capability_and_local_ownership_and_detect_drift_after_restart()
+    {
+        var control = Profile(DcAuthSmbSettings.SmbGroup) with {
+            DcAuthSmbSettings = [DcCursor.SmbAudit, DcAuthSmbSettings.Signing],
+        };
+        JsonObject Reconcile(CollectionControl requested, bool compatible = true)
+        {
+            var manager = new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api);
+            return manager.Reconcile(new AgentPolicy(3, requested, [], new JsonObject(), null, null) {
+                OptionalDcLogs = true, AuthSmbDcLogs = true, AuthSmbManagement = compatible,
+            }, Helpers.Now)["windows_audit"]!.AsObject();
+        }
+        string State(JsonObject report, string channel) => report["dc_settings"]!.AsArray().OfType<JsonObject>()
+            .Single(row => row["name"]!.ToString() == channel)["state"]!.ToString();
+
+        Reconcile(control, compatible: false);
+        Assert.Empty(_api.Writes);
+        _api.IsSystem = false;
+        _api.Settings[DcCursor.SmbAudit] = 1;
+        Assert.Equal("access_denied", State(Reconcile(control with { DcAuthSmbSettings = [] }), DcCursor.SmbAudit));
+        Assert.Equal("access_denied", State(Reconcile(control), DcCursor.SmbAudit));
+        Assert.Empty(_api.Writes);
+        _api.IsSystem = true;
+        _api.Settings[DcCursor.SmbAudit] = 0;
+        _api.Owner = "managed_by_gpo";
+        Assert.Equal("managed_by_gpo", State(Reconcile(control), DcCursor.SmbAudit));
+        _api.Owner = "unknown";
+        Assert.Equal("unknown", State(Reconcile(control), DcAuthSmbSettings.Signing));
+        Assert.Empty(_api.Writes);
+
+        _api.Owner = "ok";
+        Assert.Equal("ok", State(Reconcile(control), DcAuthSmbSettings.Signing));
+        Assert.Equal(new[] { DcCursor.SmbAudit, DcAuthSmbSettings.Signing }, _api.Writes);
+        _api.Settings[DcAuthSmbSettings.Signing] = 0; // Another owner changed it.
+        Assert.Equal("conflict", State(Reconcile(control), DcAuthSmbSettings.Signing));
+        Assert.Equal(2, _api.Writes.Count);
+        var revoked = control with { DcAuthSmbSettings = [] };
+        var report = Reconcile(revoked);
+        Assert.Equal("restored", State(report, DcCursor.SmbAudit));
+        Assert.Equal("conflict", State(report, DcAuthSmbSettings.Signing));
+        Assert.Equal(new[] { DcCursor.SmbAudit, DcAuthSmbSettings.Signing, DcCursor.SmbAudit }, _api.Writes);
+    }
+
+    [Theory]
+    [InlineData(DcAuthSmbSettings.Smb1, "AuditSmb1Access")]
+    [InlineData(DcAuthSmbSettings.Signing, "AuditClientDoesNotSupportSigning")]
+    public void Smb_writes_have_one_audit_parameter_and_check_the_previous_value(string name, string property)
+    {
+        var enable = WindowsSmbAuditSettings.Script(name, 0, 1);
+        Assert.Contains("if ($p.Value -ne $false)", enable);
+        Assert.Contains("Set-SmbServerConfiguration -" + property + " $true -Confirm:$false", enable);
+        Assert.DoesNotContain("EnableSMB1Protocol", enable);
+        Assert.DoesNotContain("RequireSecuritySignature", enable);
+        Assert.DoesNotContain("SmbServerNameHardeningLevel", enable);
+        Assert.Throws<NotSupportedException>(() => WindowsSmbAuditSettings.Script("RequireSecuritySignature", 0, 1));
+        Assert.Throws<NotSupportedException>(() => WindowsSmbAuditSettings.Script(DcAuthSmbSettings.Spn, 0, 1));
+        Assert.DoesNotContain("Set-SmbServerConfiguration", WindowsSmbAuditSettings.Script(DcAuthSmbSettings.Spn, null, null));
     }
 
     [Fact]

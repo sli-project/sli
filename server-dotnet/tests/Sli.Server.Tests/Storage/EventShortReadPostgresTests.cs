@@ -20,6 +20,7 @@ using Sli.Server.Semantic;
 using Sli.Server.Storage.Direct;
 using Sli.Server.Storage.EventReports;
 using Sli.Server.Tests.Agents;
+using Sli.Server.Tests.Reporting;
 using Xunit;
 
 namespace Sli.Server.Tests.Storage;
@@ -93,6 +94,81 @@ public sealed class EventShortReadPostgresTests(ITestOutputHelper output)
             Assert.Equal(row.Kind, opened[row.EventId]["event_id"]!.GetValue<int>());
         Assert.Empty(await reader.DetailsAsync(ids, true, (_, _) => Task.FromResult(false), ct));
         Assert.Empty(await reader.DetailsAsync(counted.Select(r => r.EventId).ToArray(), true, (_, _) => Task.FromResult(true), ct));
+    }
+
+    [Fact]
+    public async Task Auth_and_Smb_audit_observations_are_scoped_in_the_hot_and_cold_journal()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var dc = (Guid.NewGuid(), Guid.NewGuid(), 900001L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc.Item1, dc.Item2, dc.Item3, dc.Item4,
+            "dc.example.test", "Security", ct, "System", completePolicy: true);
+        var config = Configuration(fixture.Dsn("adlog_user"));
+        var boundary = EventReadService.ShortBoundary(config);
+        int batch = 0;
+        foreach (var (channel, id) in new (string, int)[] { (DcCursor.AuthenticationPolicy, 306), (DcCursor.SmbAudit, 3025) })
+        foreach (var when in new[] { boundary.AddDays(-1).AddHours(14), boundary.AddHours(14) })
+        {
+            batch++;
+            var records = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: when, eventKinds: [id],
+                registered: dc, eventChannel: channel, firstRecordId: batch, sequence: batch, packetId: Guid.NewGuid(),
+                nativeFields: new Dictionary<string, string> { ["SPN"] = "private-fixture", ["Password"] = "private-fixture" });
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, records, ct);
+        }
+        await using (var expireHot = new NpgsqlCommand("delete from event_hot where time_created_utc<@boundary", owner))
+        {
+            expireHot.Parameters.AddWithValue("boundary", boundary);
+            Assert.Equal(2, await expireHot.ExecuteNonQueryAsync(ct));
+        }
+
+        var connection = new PostgresConnectionFactory(config);
+        var runner = new ReportRunner(new ReportDatabase(connection), config);
+        var definition = new ReportDefinitionRegistry().Get("events.journal")!;
+        JsonElement Grant(string effect, object scope) => JsonSerializer.SerializeToElement(new {
+            report_key = "events.explorer", effect, allowed_actions = new[] { "view" },
+            field_categories = new[] { "identity_basic", "security", "technical" }, scope_json = scope,
+        });
+        async Task<JsonObject> Read(params JsonElement[] grants)
+        {
+            var caller = EventsJournalSemanticsTests.Facts(owner: false, grants: grants);
+            var access = new ReportEligibility().Compose(caller, new CapabilityComposer().Compose(caller));
+            var reader = new EventsJournalReader(runner, new ReportFixture.FactsRepo(caller), new SemanticDatabase(connection), null!);
+            var allowed = access.Reports.Single(report => report.ReportKey == "events.explorer").Grants;
+            return await reader.QueryAsync(new(definition, access, new Principal("session", 7, caller.Role),
+                new() {
+                    ["period"] = new JsonObject { ["from_utc"] = boundary.AddDays(-2).ToString("O"), ["to_utc"] = boundary.AddDays(1).ToString("O") },
+                    ["collapse"] = "off", ["journal_part"] = "rows",
+                },
+                new(null, 50, "UTC", null, "desc", null), ReportScope.All, null, "view", _ => true, allowed), ct);
+        }
+
+        var allow = Grant("allow", new { kind = "server", ids = new[] { dc.Item3 } });
+        var journal = await Read(allow);
+        var rows = Items(journal);
+        Assert.True(rows.Length == 4, journal.ToJsonString());
+        foreach (var (channel, eventId) in new[] { (DcCursor.AuthenticationPolicy, 306), (DcCursor.SmbAudit, 3025) })
+        {
+            var matching = rows.Where(row => row["channel"]?.ToString() == channel).ToArray();
+            Assert.Equal(2, matching.Length);
+            Assert.All(matching, row => Assert.Equal(eventId, row["event_id"]!.GetValue<int>()));
+            Assert.Equal(new[] { boundary.AddDays(-1).AddHours(14), boundary.AddHours(14) },
+                matching.Select(row => DateTimeOffset.Parse(row["time_created_utc"]!.ToString(), CultureInfo.InvariantCulture)).Order());
+        }
+        Assert.DoesNotContain("private-fixture", journal.ToJsonString());
+        Assert.DoesNotContain("synthetic-user", journal.ToJsonString());
+
+        var authScope = Grant("allow", new { kind = "channel", values = new[] { DcCursor.AuthenticationPolicy } });
+        var deniedSmb = Items(await Read(authScope));
+        Assert.Equal(2, deniedSmb.Length);
+        Assert.All(deniedSmb, row => Assert.Equal(DcCursor.AuthenticationPolicy, row["channel"]!.ToString()));
+        var otherDomain = Grant("allow", new { kind = "domain", ids = new[] { dc.Item4 + 1 } });
+        Assert.Empty(Items(await Read(otherDomain)));
+        var deny = Grant("deny", new { kind = "channel", values = new[] { DcCursor.SmbAudit } });
+        var rejected = await Assert.ThrowsAsync<ReportRequestException>(() => Read(allow, deny));
+        Assert.Equal("report_not_found", rejected.Message);
     }
 
     internal static async Task<long> SeedRecorderAsync(NpgsqlConnection db, CancellationToken ct)

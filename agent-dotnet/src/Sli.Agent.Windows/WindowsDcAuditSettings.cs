@@ -20,6 +20,7 @@ public sealed partial class WindowsAuditApi
             if (value is not (null or 0 or 1)) throw new InvalidDataException();
             return value;
         }
+        if (WindowsSmbAuditSettings.Property(name) is not null) return WindowsSmbAuditSettings.Read(name);
         if (!DcCursor.AllChannels.Contains(name)) throw new NotSupportedException();
         try
         {
@@ -31,7 +32,9 @@ public sealed partial class WindowsAuditApi
 
     public string DcSettingOwnership(string name)
     {
-        if (!DcAuditPlan.CanEnableWindowsChannel(name) && name is not (DcAuditPlan.ScriptBlock
+        bool channel = DcAuditPlan.CanEnableWindowsChannel(name) || DcCursor.AuthSmbLog(name);
+        string? smb = DcAuthSmbSettings.CanManage(name) ? WindowsSmbAuditSettings.Property(name) : null;
+        if (!channel && smb is null && name is not (DcAuditPlan.ScriptBlock
             or DcAuditPlan.ModuleLogging or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights))
             return "unknown";
         if (name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights) return "ok";
@@ -40,12 +43,18 @@ public sealed partial class WindowsAuditApi
         {
             // Policy keys can remain visible before RSOP has refreshed. An
             // explicit policy value still takes precedence over local writes.
-            if (DcAuditPlan.CanEnableWindowsChannel(name)
+            if (channel
                 && ReadDword(@"SOFTWARE\Policies\Microsoft\Windows\EventLog\" + name, "Enabled") is not null)
                 return "managed_by_gpo";
             locator = Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator")!);
             service = ((dynamic)locator!).ConnectServer(".", @"root\RSOP\Computer");
-            rows = ((dynamic)service).ExecQuery(name == DcAuditPlan.ModuleLogging
+            if (DcAuthSmbSettings.CanManage(name) && !HasRsopPolicy(service))
+                return "unknown";
+            if (smb is not null && ReadDword(@"SOFTWARE\Policies\Microsoft\Windows\LanmanServer", smb) is not null)
+                return "managed_by_gpo";
+            rows = ((dynamic)service).ExecQuery(smb is not null
+                ? $"SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='{smb}'"
+                : name == DcAuditPlan.ModuleLogging
                 ? "SELECT * FROM RSOP_RegistryPolicySetting WHERE keyName LIKE '%ModuleLogging%'"
                 : name == DcAuditPlan.ScriptBlock
                 ? "SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='EnableScriptBlockLogging'"
@@ -55,7 +64,10 @@ public sealed partial class WindowsAuditApi
                 try
                 {
                     string key = row.keyName;
-                    if (name == DcAuditPlan.ModuleLogging
+                    if (smb is not null
+                        ? key.EndsWith(@"\LanmanServer\Parameters", StringComparison.OrdinalIgnoreCase)
+                          || key.EndsWith(@"\LanmanServer", StringComparison.OrdinalIgnoreCase)
+                        : name == DcAuditPlan.ModuleLogging
                         ? key.EndsWith(ModuleKey, StringComparison.OrdinalIgnoreCase)
                           || key.EndsWith(ModuleNames, StringComparison.OrdinalIgnoreCase)
                         : name == DcAuditPlan.ScriptBlock
@@ -76,13 +88,34 @@ public sealed partial class WindowsAuditApi
         }
     }
 
+    private static bool HasRsopPolicy(object service)
+    {
+        object rows = ((dynamic)service).ExecQuery("SELECT id FROM RSOP_GPO");
+        try
+        {
+            foreach (object row in (System.Collections.IEnumerable)rows)
+            {
+                Marshal.FinalReleaseComObject(row);
+                return true;
+            }
+            return false;
+        }
+        finally { Marshal.FinalReleaseComObject(rows); }
+    }
+
     public void SetDcSetting(string name, int? expected, int? value)
     {
-        if (!IsSystem || !DcAuditPlan.CanEnableWindowsChannel(name) && name is not (DcAuditPlan.ScriptBlock
+        if (!IsSystem || !DcAuditPlan.CanEnableWindowsChannel(name) && !DcAuthSmbSettings.CanManage(name) && name is not (DcAuditPlan.ScriptBlock
             or DcAuditPlan.ModuleLogging or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
             || value is null && name != DcAuditPlan.ScriptBlock
             || DcSettingOwnership(name) != "ok")
             throw new UnauthorizedAccessException();
+        if (WindowsSmbAuditSettings.Property(name) is not null)
+        {
+            if (expected is not (0 or 1) || value is not (0 or 1)) throw new InvalidDataException();
+            WindowsSmbAuditSettings.Write(name, expected.Value, value.Value);
+            return;
+        }
         if (name == DcAuditPlan.ModuleLogging) { SetModuleState(expected, value); return; }
         if (name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
         {

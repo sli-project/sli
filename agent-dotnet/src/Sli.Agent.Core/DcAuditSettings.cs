@@ -10,7 +10,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
     private readonly string _path = Path.Combine(directory, "dc-settings.json");
 
     private static bool Writable(string name) =>
-        DcAuditPlan.CanEnableWindowsChannel(name) || name is DcAuditPlan.ScriptBlock
+        DcAuditPlan.CanEnableWindowsChannel(name) || DcAuthSmbSettings.CanManage(name) || name is DcAuditPlan.ScriptBlock
             or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.ModuleLogging;
 
     // Bits describe individual, exact audit entries. An explicit disabled
@@ -46,7 +46,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
 
     // A revoked DC role can only restore this agent's saved changes. Do not
     // inspect other channels or directory settings on a non-DC assignment.
-    internal (JsonArray Rows, bool Blocked) Reconcile(CollectionControl? control, bool optionalLogs = false, bool ntlm = false)
+    internal (JsonArray Rows, bool Blocked) Reconcile(CollectionControl? control, bool optionalLogs = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false)
     {
         var rows = new JsonArray();
         var channels = DcAuditPlan.Channels(control?.DcAuditGroups ?? []);
@@ -54,12 +54,14 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         try { state = Load(); }
         catch (Exception error) when (error is not OperationCanceledException) { state = null; }
         var blocked = state is null;
-        foreach (string name in DcAuditPlan.NtlmSettingNames)
+        foreach (string name in DcAuditPlan.NtlmSettingNames.Concat(DcAuditPlan.AuthSmbSettingNames).Concat(DcAuthSmbSettings.ReportNames))
         {
-            bool inspect = control is not null && (optionalLogs || !DcCursor.Optional(name)) && (name != DcCursor.Ntlm || ntlm);
+            bool inspect = control is not null && (optionalLogs || !DcCursor.Optional(name)) && (name != DcCursor.Ntlm || ntlm)
+                && (!DcCursor.AuthSmbLog(name) || authSmb) && (authSmbManagement || !DcAuthSmbSettings.ReportNames.Contains(name));
             if (!inspect && state?.ContainsKey(name) != true) continue;
             bool selected = inspect && control is { ManageWindowsAudit: true, DcAuditGroups: not null }
                 && (name switch {
+                    _ when DcAuthSmbSettings.CanManage(name) => authSmbManagement && DcAuthSmbSettings.Selected(control, name),
                     DcAuditPlan.ScriptBlock => control.AuditPowershellScriptBlock && control.DcAuditGroups.Contains("powershell"),
                     DcAuditPlan.ModuleLogging => control.AuditPowershellModules && control.DcAuditGroups.Contains("powershell"),
                     DcAuditPlan.GpoChildren => control.AuditGpoChildrenSacl && control.DcAuditGroups.Any(group => group is "group_policy" or "directory_changes"),
@@ -76,6 +78,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                     throw new InvalidDataException();
                 enabled = value == Target(name);
                 status = enabled == true ? "ok" : "missing";
+                if (authSmbManagement && DcAuthSmbSettings.CanManage(name) && !managed)
+                {
+                    string owner = api.IsSystem ? api.DcSettingOwnership(name) : "access_denied";
+                    if (owner != "ok") status = owner is "managed_by_gpo" or "unavailable" or "access_denied" ? owner : "unknown";
+                }
                 if (Writable(name) && state is null) status = "unknown";
                 else if (Writable(name) && managed)
                 {
@@ -96,10 +103,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
     {
         enabled = current == Target(name);
         var saved = state[name] as JsonObject;
+        if (DcAuthSmbSettings.CanManage(name) && !api.IsSystem) return "access_denied";
         if (saved is null && current == Target(name)) return "ok"; // already enabled by another owner
         if (!api.IsSystem) return "access_denied";
         string ownership = api.DcSettingOwnership(name);
-        if (ownership != "ok") return ownership == "managed_by_gpo" ? ownership : "unknown";
+        if (ownership != "ok") return ownership is "managed_by_gpo" or "unavailable" or "access_denied" ? ownership : "unknown";
         string scope = api.DcSettingIdentity(name);
         if (scope.Length is < 1 or > 128) return "unknown";
         if (saved is null)
@@ -123,7 +131,13 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             saved["phase"] = selected ? "pending" : "restoring";
             Save(state);
             enabled = null;
-            api.SetDcSetting(name, current, target);
+            try { api.SetDcSetting(name, current, target); }
+            catch (InvalidDataException) when (DcAuthSmbSettings.CanManage(name))
+            {
+                saved["phase"] = "conflict";
+                Save(state);
+                return "conflict";
+            }
             int? verified = api.ReadDcSetting(name);
             enabled = verified == Target(name);
             if (verified != target || api.DcSettingIdentity(name) != scope)

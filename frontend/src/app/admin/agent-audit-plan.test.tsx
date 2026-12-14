@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, type AgentItem } from "../../api/client";
+import { api, type AgentItem, type AgentWindowsAudit } from "../../api/client";
 import type { AgentAuditPlan, AgentAuditPlanOption } from "../../api/agent-audit-types";
 import { t, type MessageKey } from "../../i18n";
 import { AgentAuditPlanControls } from "./agent-audit-plan";
 
-const agent: AgentItem = {
+const agent: AgentItem & { windows_audit: AgentWindowsAudit } = {
   id: "00000000-0000-4000-8000-000000000001", host_id: "00000000-0000-4000-8000-000000000002", status: "active",
   last_seen: "2026-12-13T10:00:00Z", policy_revision: 7, applied_policy_revision: 7, rights_probe: {}, certificates: [], assigned_modules: [],
   audit_plan_ready: true,
@@ -207,5 +207,58 @@ it("requires the NTLM-specific check-in and leaves OS consent off on the first p
   fireEvent.click(button("agents.auditPlan.preview"));
   await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
     agent_id: agent.id, expected_revision: 7, groups: ["ntlm_dc"], windows: null,
+  }));
+});
+
+it("offers authenticated read-only DC logs only when their Windows channel is enabled", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const auth = "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController";
+  const smb = "Microsoft-Windows-SMBServer/Audit";
+  const options = [{ group: "authentication_policies", managed_event_channels: [] },
+    { group: "smb_server_audit", managed_event_channels: [] }];
+  const current: AgentItem = { ...agent, dc_optional_logs: true, windows_audit: {
+    policy_revision: 7, reported_at: "2026-12-13T10:00:00Z", management_state: "disabled",
+    command_line_enabled: null, families: {}, dc_audit_support: "v1",
+    dc_settings: [{ name: auth, state: "ok", enabled: true }, { name: smb, state: "missing", enabled: false }],
+  } };
+  const form = (value: AgentItem, canManage = true) => <AgentAuditPlanControls agent={value}
+    options={options} canManage={canManage} timeZone="UTC" onSaved={vi.fn()}/>;
+  const { rerender } = render(form(current));
+  expect(checkbox("agents.auditPlan.authentication_policies")).toHaveProperty("disabled", true);
+  const compatible = { ...current, dc_auth_smb_v1: true };
+  rerender(form(compatible));
+  expect(checkbox("agents.auditPlan.smb_server_audit")).toHaveProperty("disabled", true);
+  expect(screen.getByText(t("agents.auditPlan.readOnlyLogDisabled"))).toBeTruthy();
+  fireEvent.click(checkbox("agents.auditPlan.authentication_policies"));
+  expect(screen.queryByRole("checkbox", { name: t("agents.auditPlan.manage_windows_audit") })).toBeNull();
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, groups: ["authentication_policies"], windows: null,
+  }));
+  rerender(form(compatible, false));
+  expect(screen.queryByRole("checkbox", { name: t("agents.auditPlan.authentication_policies") })).toBeNull();
+});
+
+it("previews each protocol audit consent separately and blocks a Windows-owned signing setting", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const channel = "Microsoft-Windows-SMBServer/Audit";
+  const compatible: AgentItem = { ...agent, dc_optional_logs: true, dc_auth_smb_v1: true, dc_auth_smb_manage_v1: true,
+    windows_audit: { ...agent.windows_audit, dc_settings: [
+      { name: channel, state: "missing", enabled: false },
+      { name: "smb1_access_audit", state: "missing", enabled: false },
+      { name: "smb_signing_audit", state: "managed_by_gpo", enabled: false },
+      { name: "smb_spn_audit", state: "unavailable", enabled: null },
+    ] } };
+  render(<AgentAuditPlanControls agent={compatible} options={[{ group: "smb_server_audit", managed_event_channels: [] }]}
+    canManage timeZone="UTC" onSaved={vi.fn()}/>);
+  fireEvent.click(checkbox("agents.auditPlan.smb_server_audit"));
+  fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+  expect(checkbox("agents.auditPlan.audit_dc_smb_signing")).toHaveProperty("disabled", true);
+  expect(checkbox("agents.auditPlan.audit_dc_smb1_access")).toHaveProperty("checked", false);
+  expect(screen.getByText(t("agents.auditPlan.smbSpnReadOnly"))).toBeTruthy();
+  fireEvent.click(checkbox("agents.auditPlan.audit_dc_smb_channel"));
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, groups: ["smb_server_audit"], windows: { audit_dc_smb_channel: true },
   }));
 });

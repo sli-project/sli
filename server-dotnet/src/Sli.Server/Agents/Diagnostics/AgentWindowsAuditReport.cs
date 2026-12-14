@@ -63,7 +63,8 @@ public static class AgentWindowsAuditReport
              || !OptionalInteger(ldap["interface_events"], 0, 5) || !OptionalInteger(ldap["signing"], 1, 2)
              || !OptionalInteger(ldap["channel_binding"], 0, 2))) throw Invalid();
         bool workstationCapable = agent["rights_probe"]?[AgentWorkstationAuditConsent.CapabilityKey]?.GetValue<bool>() == true;
-        var policy=AgentDcAuditConsent.Effective(agent, dcAuditClientV1, AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent));
+        var policy=AgentDcAuditConsent.Effective(agent, dcAuditClientV1, AgentDcAuditPlanService.SupportsOptionalLogs(agent),
+            AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent), AgentDcAuditPlanService.SupportsAuthSmbManagement(agent));
         AgentWorkstationAuditConsent.Limit(policy, agent, workstationCapable);
         var workstationAssignment = AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), WorkstationsModule.ModuleId);
         var workstationConfig = workstationAssignment?["enabled"]?.GetValue<bool>() == true ? workstationAssignment["config"] as JsonObject : null;
@@ -76,7 +77,7 @@ public static class AgentWindowsAuditReport
                 || AgentDiagnosticRules.Text(item.Value) is not { Length: >= 1 and <= 200 } name || name.Any(char.IsControl))) throw Invalid();
         }
         var groups = ReadDcPlan(value, families.ContainsKey("domain_controller"), revision == current && dcAuditClientV1 ? policy : null,
-            AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent));
+            AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent), AgentDcAuditPlanService.SupportsAuthSmbManagement(agent));
         var normalized=new JsonObject();
         foreach(var family in families)
         {
@@ -165,7 +166,7 @@ public static class AgentWindowsAuditReport
                 && ((item.Mask & 2) == 0 || row["actual_failure"]?.GetValue<bool>() == true)));
     }
 
-    private static string[]? ReadDcPlan(JsonObject value, bool isDc, JsonObject? current, bool optionalLogs, bool ntlm)
+    private static string[]? ReadDcPlan(JsonObject value, bool isDc, JsonObject? current, bool optionalLogs, bool ntlm, bool authSmb, bool authSmbManagement)
     {
         bool reportedGroups = value.TryGetPropertyValue("dc_audit_groups", out var groupJson);
         bool expectedGroups = current?.ContainsKey("dc_audit_groups") == true;
@@ -175,6 +176,8 @@ public static class AgentWindowsAuditReport
             return null;
         }
         var names = ntlm ? DcAuditPlan.NtlmSettingNames : optionalLogs ? DcAuditPlan.ExtendedSettingNames : DcAuditPlan.SettingNames;
+        if (authSmb) names = [.. names, .. DcAuditPlan.AuthSmbSettingNames];
+        if (authSmbManagement) names = [.. names, .. DcAuthSmbSettings.ReportNames];
         if (!isDc || !AgentDcAuditPlanService.HasSupport(value) || value["dc_settings"] is not JsonArray settings
             || settings.Count != names.Length || current is not null && expectedGroups != reportedGroups) throw Invalid();
         for (int index = 0; index < settings.Count; index++)

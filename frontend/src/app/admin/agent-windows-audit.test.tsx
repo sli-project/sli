@@ -114,6 +114,11 @@ it.each(["ru", "en"] as const)("explains a new DC subcategory, shows GPO and dis
   rerender(<AgentWindowsAuditStatus agent={{ ...afterRestart, audit_plan_ready: false }} timeZone="UTC"/>);
   expect(screen.getByText(t("agents.auditWhy.staleRows"))).toBeTruthy();
   expect(table.queryByText(t("agents.auditEnabledAt", { time: "01:18" }), { exact: false })).toBeNull();
+  expect(table.queryByRole("img", { name: t("agents.auditMatch") })).toBeNull();
+  expect(table.queryByRole("button", { name: t("agents.auditMatches", { count: 1 }) })).toBeNull();
+  rerender(<AgentWindowsAuditStatus agent={{ ...planned, audit_plan_ready: false }} timeZone="UTC"/>);
+  expect(screen.queryByText(/Fixture Audit Policy/)).toBeNull();
+  expect(table.queryByRole("img", { name: t("agents.auditMismatch") })).toBeNull();
 });
 it("names the GPO, excludes its row from commands, and copies the local GUID command", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
