@@ -26,6 +26,9 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     private readonly SemanticQueueRate queueRate = new();
     private SemanticOutboxPump? continuousPump;
     private SemanticQuarantineReplay? automaticReplay;
+    private SemanticQuarantineReplay AutomaticReplay => LazyInitializer.EnsureInitialized(ref automaticReplay,
+        () => new SemanticQuarantineReplay(new SemanticDatabase(new ReplayConnections(runtime)), ReplayQuarantined));
+    internal Action<Guid>? ArchiveQuarantined { get; init; }
 
     private sealed class ReplayConnections(PasswordProducerRuntime runtime) : Sli.Server.Infrastructure.IPostgresConnectionFactory
     {
@@ -35,8 +38,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     internal async Task<JsonObject> ReplayFixedQuarantineAsync(CancellationToken ct)
     {
         if (Stopping) return EmptyStage();
-        automaticReplay ??= new SemanticQuarantineReplay(new SemanticDatabase(new ReplayConnections(runtime)), ReplayQuarantined);
-        return await automaticReplay.PollFixedAsync(Math.Clamp(limit, 1, 1000), settings.Correlation, ct,
+        return await AutomaticReplay.PollFixedAsync(Math.Clamp(limit, 1, 1000), settings.Correlation, ct,
             SemanticWork.Progress, () => Stopping) ?? EmptyStage();
     }
 
@@ -53,7 +55,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             catch (Exception error) { Console.Error.WriteLine("semantic_outbox_pump_restarting:" + WorkerFailure.Describe(error, "processing_outbox")); }
             finally { work.Forget("processing_outbox"); }
         }
-        return continuousPump ??= new SemanticOutboxPump(runtime, settings, mode, limit, repairDigest, queueRate, ct, work);
+        return continuousPump ??= new SemanticOutboxPump(runtime, settings, mode, limit, repairDigest, queueRate, ct, work, AutomaticReplay.Notify);
     }
 
     internal static async Task PulseAsync(Func<CancellationToken, Task> heartbeat, CancellationToken ct)
@@ -182,7 +184,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
         var quarantine = await work.Run("quarantine_replay", () => ReplayFixedQuarantineAsync(ct), ct) ?? EmptyStage();
         // Creation remains AFTER production admission. A continuous worker retains
         // this separately connected pump through source waits and polling pauses.
-        await using var ownedPump = keepPump ? null : new SemanticOutboxPump(runtime, settings, mode, limit, repairDigest, queueRate, ct, work);
+        await using var ownedPump = keepPump ? null : new SemanticOutboxPump(runtime, settings, mode, limit, repairDigest, queueRate, ct, work, AutomaticReplay.Notify);
         var pump = ownedPump ?? await ContinuousPumpAsync(ct);
         await pump.Ready;
         Detections.DetectionBatch? liveBatch = null;

@@ -27,7 +27,6 @@ internal sealed record QuarantineSelection(string[] Reasons, long? SourceIdMin =
 internal sealed class SemanticSourceIntegrityException(Exception inner) : Exception("source_integrity_failed", inner);
 internal sealed class SemanticSourceAbsentException() : FileNotFoundException("semantic_source_absent");
 internal sealed class SemanticSourceDeletedException() : Exception("source_deleted");
-internal sealed class SemanticSourceUnavailableException() : Exception("source_unavailable");
 
 // Preserve original job provenance; a closed receipt binds both terminal fingerprints.
 internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
@@ -67,10 +66,15 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
     }
 
     private static async Task<JsonArray> Select(ISemanticSession session, QuarantineSelection selection, CancellationToken ct,
-        (long Source, Guid Job)? cursor = null, bool batch = false)
+        (long Source, Guid Job)? cursor = null, bool batch = false, Guid[]? exactJobs = null)
     {
         var filters = new List<string> { "status in ('quarantined','closed')", "last_error_code=any($1)" };
         var values = new List<object?> { selection.Reasons };
+        if (exactJobs is not null)
+        {
+            values.Add(exactJobs);
+            filters.Add($"job_id=any(${values.Count})");
+        }
         foreach (var (column, op, value) in new (string, string, object?)[] {
             ("source_event_id", ">=", selection.SourceIdMin), ("source_event_id", "<=", selection.SourceIdMax),
             ("updated_at", ">=", selection.Since?.UtcDateTime), ("updated_at", "<", selection.Until?.UtcDateTime) })
@@ -111,7 +115,7 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
 
     internal static string FailureReason(Exception error) => error switch {
         SemanticSourceIntegrityException => "source_integrity_failed",
-        FileNotFoundException or KeyNotFoundException => "source_unavailable",
+        FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException or KeyNotFoundException => "source_unavailable",
         InvalidDataException e when e.Message.StartsWith("canonical_action_", StringComparison.Ordinal) || e.Message.StartsWith("canonical_evidence_", StringComparison.Ordinal) => "canonical_conflict",
         _ => "replay_failed"
     };
@@ -150,26 +154,70 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
     // The production worker polls a single instance. Do not block its other
     // stages during backoff or repeat a completed startup scan on every poll.
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
-    private DateTimeOffset? nextReplay = DateTimeOffset.MinValue;
+    private readonly HashSet<Guid> pending = [];
+    private bool scan = true, polling;
+    private DateTimeOffset nextReplay = DateTimeOffset.MinValue;
     private int retryDelaySeconds = 30;
+
+    // Wake this process only after durable quarantine. The startup scan remains
+    // authoritative across restarts and bounds memory on overflow.
+    internal void Notify(Guid job)
+    {
+        lock (pending)
+        {
+            if (scan) return;
+            if (pending.Count >= 1000 && !pending.Contains(job)) { pending.Clear(); scan = true; }
+            else pending.Add(job);
+        }
+    }
 
     internal async Task<JsonObject?> PollFixedAsync(int batchSize, bool dispatch, CancellationToken ct,
         Action<JsonObject>? progress = null, Func<bool>? stopping = null)
     {
-        if (nextReplay is null || Clock.GetUtcNow() < nextReplay || stopping?.Invoke() == true) return null;
-        var result = await ReplayFixedAsync(batchSize, dispatch, ct, progress, stopping);
-        if (stopping?.Invoke() != true)
+        if (stopping?.Invoke() == true) return null;
+        Guid[]? jobs;
+        lock (pending)
         {
-            nextReplay = result.Number("retryable_failed") == 0 ? null : Clock.GetUtcNow().AddSeconds(retryDelaySeconds);
-            retryDelaySeconds = Math.Min(3600, retryDelaySeconds * 2);
+            if (polling || Clock.GetUtcNow() < nextReplay || !scan && pending.Count == 0) return null;
+            // Consume before selecting. A commit during the scan remains pending
+            // even if this pass also sees it; receipt checks prevent duplicates.
+            jobs = scan ? null : pending.ToArray();
+            pending.Clear();
+            scan = false;
+            polling = true;
         }
-        return result;
+        bool retry = true;
+        try
+        {
+            var result = await ReplayFixedAsync(batchSize, dispatch, ct, progress, stopping, jobs);
+            retry = result.Number("retryable_failed") > 0 || stopping?.Invoke() == true;
+            return result;
+        }
+        finally
+        {
+            lock (pending)
+            {
+                if (retry)
+                {
+                    if (jobs is null) scan = true;
+                    else foreach (var job in jobs) Notify(job);
+                    nextReplay = Clock.GetUtcNow().AddSeconds(retryDelaySeconds);
+                    retryDelaySeconds = Math.Min(3600, retryDelaySeconds * 2);
+                }
+                else
+                {
+                    nextReplay = DateTimeOffset.MinValue;
+                    retryDelaySeconds = 30;
+                }
+                polling = false;
+            }
+        }
     }
 
     // A batch bounds memory, not the amount of work. Failed or unsupported rows never
     // stall the cursor; successful receipts survive restart with their effects.
     internal async Task<JsonObject> ReplayFixedAsync(int batchSize, bool dispatch, CancellationToken ct,
-        Action<JsonObject>? progress = null, Func<bool>? stopping = null)
+        Action<JsonObject>? progress = null, Func<bool>? stopping = null, Guid[]? exactJobs = null)
     {
         var selection = new QuarantineSelection(["semantic_processing_failed", "KeyError", "UniqueViolation"], Limit: batchSize, Dispatch: dispatch);
         selection.Validate();
@@ -179,7 +227,7 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
             ct.ThrowIfCancellationRequested();
             JsonArray rows; HashSet<string> resolved;
             await using (var session = await database.OpenAsync(false, ct)) {
-                rows = await Select(session, selection, ct, cursor, batch: true);
+                rows = await Select(session, selection, ct, cursor, batch: true, exactJobs: exactJobs);
                 resolved = await Resolved(session, rows, dispatch, ct); await session.CommitAsync(ct);
             }
             if (rows.Count == 0) break;
@@ -228,7 +276,7 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
                 catch (Exception error) {
                     await session.QueryAsync("rollback to savepoint quarantine_replay", ct);
                     await session.QueryAsync("release savepoint quarantine_replay", ct);
-                    if (error is SemanticSourceDeletedException or SemanticSourceUnavailableException) {
+                    if (error is SemanticSourceDeletedException) {
                         var closed = (await session.QueryAsync("update semantic_processing_outbox set status='closed',completed_at=now(),updated_at=now() where job_id=$1 and status='quarantined' returning *", ct, Guid.Parse(id))).Single()!;
                         await Record(session, row, "closed", error.Message, digest, selection.Dispatch, 0, ct, closed); Count("closed");
                         await session.CommitAsync(ct); continue;
