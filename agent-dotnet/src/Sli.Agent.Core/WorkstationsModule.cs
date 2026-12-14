@@ -124,7 +124,8 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
 
 /// <summary>Port of sli_agent/workstations.py. Every cursor and rate count is committed inside the signed packet.</summary>
 public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, IEventLogSource source,
-    Func<JsonObject>? protectionReader = null, bool includeProcessCommandLine = false, bool collectExecutableEvidence = false)
+    Func<JsonObject>? protectionReader = null, bool includeProcessCommandLine = false, bool collectExecutableEvidence = false,
+    WorkstationSigma? sigma = null)
 {
     public const string ModuleId = "sli.workstations";
     public const string ModuleVersion = "1.1.0";
@@ -201,6 +202,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         var recordBytes = 0;
         var markerBytes = 0;
         var signatureCandidates = new List<(long Id, string Path, JsonObject Row)>();
+        var processFields = index == 0 && sigma is not null ? new WorkstationSigma.Batch(sigma, now) : null;
         var driveTypes = new JsonObject();
         var driveTypeBytes = 0;
         var dropped = new JsonObject();
@@ -238,6 +240,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             var limited = allowed && rates[eventKey] is not null && (countsNow[eventKey]?.GetValue<long>() ?? 0) >= rates[eventKey]!.GetValue<long>();
             if (allowed && !limited)
             {
+                string? complete = eventKey == "4688" && processFields is not null ? WorkstationSigma.Slot(root)?.Value : null;
                 row = BoundTamper(row, root);
                 var record = new PacketRecord("event_xml", id, row);
                 int size = CanonicalJson.Length(new JsonObject
@@ -270,6 +273,8 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                     break;
                 }
                 records.Add(record);
+                if (eventKey == "4688")
+                    processFields?.Observe((long)id, row["time_created"]?.GetValue<string>(), complete, includeProcessCommandLine);
                 recordBytes += addedRecordBytes;
                 if (drive is not null)
                 {
@@ -324,6 +329,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         }
         var payload = CollectionPacket.Make(hostId, channel, generation, new JsonObject { ["after_record_id"] = afterId, ["last_record_id"] = progress["record_id"]?.DeepClone() },
             records, "not_proven", new JsonObject { ["workstations"] = context }, now);
+        processFields?.Attach(payload, MaxPayloadBytes - CanonicalJson.Length(payload));
         if (CanonicalJson.Length(payload) > MaxPayloadBytes) throw new AgentException(OversizedReason);
         var token = CanonicalJson.Serialize(state);
         if (token.Length > 4096) throw new AgentException("agent_workstations_cursor_size_limit");

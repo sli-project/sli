@@ -76,6 +76,40 @@ In **Windows audit policy**, compare the requirements with the observed local or
 domain policy. Escalate Group Policy-managed settings to the policy owner.
 Check snapshots separately in [AD state](screens/ad-state.md) and [Group policies](screens/gpo.md).
 
+## Workstation process starts and Sigma
+
+On schema 608, open **Agents → [workstation] → Windows audit policy →
+Check process starts against Sigma rules**. Use an owner session or an
+administrator session with management permission and access to the
+workstation, Security log, technical fields and security fields. Check
+agent contact, the confirmed Windows workstation role and the applied
+policy revision. Older MSI clients keep sending their normal journal.
+
+1. Verify that the profile already allows 4688, Sigma is running and at
+   least one of the two process rules is enabled. Windows must already
+   record the required fields. Sharing with Sigma is off by default.
+   Windows settings, GPO and profile filters stay unchanged.
+2. Preview sharing and review the risk of passwords and personal data
+   appearing in command lines before confirming. Consent lasts 24 hours
+   for this registration, source and policy revision. Each new signed
+   packet carries up to 16 complete lines of up to 1024 bytes each, with
+   an 8 KiB extension limit. Longer lines and events before consent are
+   skipped. A complete value already in the journal under an independent
+   legacy policy is referenced once.
+3. Compare counts of events with a program path, evaluated events, skipped
+   events and rule matches. Both rules require CommandLine. The scheduled
+   task rule also needs NewProcessName. Missing or truncated values cannot
+   support evaluation. OriginalFileName and a file hash are unavailable
+   from 4688. Matches contribute to Sigma statistics. Domain controller
+   findings and notifications keep their separate evidence requirements.
+4. Preview and confirm withdrawal. The server stops evaluating pending
+   events and the agent stops adding lines at the next check-in. Previously
+   signed packets follow ordered delivery and stay on the agent until the
+   server responds. After import the next successful cleanup clears the
+   packet payload, normally on a 15-minute cycle. Delayed import or cleanup
+   and quarantine can extend retention. Cleanup before evaluation makes the
+   event unevaluable.
+
 ## AppLocker and App Control on a workstation
 
 With schema 604 and a compatible MSI, open **Agents → [workstation] →

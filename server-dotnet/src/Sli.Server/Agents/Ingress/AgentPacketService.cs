@@ -226,6 +226,10 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                     rows=AgentWorkstationValidator.Validate(envelope,payload,selected,state.SourceHost ?? identity.HostId,markedTransportGap && workstationScope is not null);
                     if(workstationScope is not null && !WorkstationJournalAdmission.MatchesRows(workstationScope,rows))
                         return Reject("agent_workstations_packet_invalid");
+                    if (payload["context"]?["workstations"]?[WorkstationSigma.Key] is JsonObject sigma
+                        && (workstationScope is null || !await Control.WorkstationSigmaControl.WasGrantedAsync(
+                            connection, transaction, envelope, workstationScope, sigma, rows, ct)))
+                        return Reject("agent_workstations_packet_invalid");
                 }
             }
             catch (Exception e) when (e is AgentException or ProtocolException or InvalidOperationException or ArgumentException)

@@ -5,6 +5,7 @@ using System.Text.Json;
 using Npgsql;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Sli.Agent.Core;
 using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
@@ -146,6 +147,10 @@ public static class AgentControlEndpoints
                 ("POST", "/api/v1/admin/agents/role") => await management.SetMachineRoleAsync(db, tx, body!.RootElement, actor, durable),
                 ("POST", AgentDcAuditPlanService.PreviewPath or AgentDcAuditPlanService.ApplyPath) =>
                     await services.GetRequiredService<AgentDcAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentDcAuditPlanService.ApplyPath, durable),
+                ("POST", AgentWorkstationAuditPlanService.PreviewPath or AgentWorkstationAuditPlanService.ApplyPath)
+                    when body!.RootElement.ValueKind == JsonValueKind.Object && body.RootElement.TryGetProperty(WorkstationSigma.Key, out _) =>
+                    await WorkstationSigmaControl.ExecuteAsync(db, tx, body.RootElement, principal, facts,
+                        route == AgentWorkstationAuditPlanService.ApplyPath, services.GetRequiredService<IAgentControlAudit>(), durable),
                 ("POST", AgentWorkstationAuditPlanService.PreviewPath or AgentWorkstationAuditPlanService.ApplyPath)
                     when body!.RootElement.ValueKind == JsonValueKind.Object && body.RootElement.TryGetProperty("app_control", out _) =>
                     await WorkstationAppControlService.ExecuteAsync(db, tx, body.RootElement, principal, facts,

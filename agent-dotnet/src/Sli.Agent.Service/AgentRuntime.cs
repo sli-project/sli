@@ -459,9 +459,12 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 var hostId = sourceHostId;
                 var moduleId = policy.AdDc is not null ? AdDcModule.ModuleId : WorkstationsModule.ModuleId;
                 var dc = policy.AdDc is not null ? new AdDcModule(hostId, AdDcConfig.Parse(policy.AdDc, _catalog), source!, _catalog) : null;
+                var sigma = dc is null && assignment[WorkstationSigma.Key] is JsonObject grant && OperatingSystem.IsWindows()
+                    && enrolled.ReadWindowsProductType() == "WinNT" && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2)
+                    ? WorkstationSigma.Read(grant, _identity.AgentId, sourceHostId, policy.Revision, workstation, clock.GetUtcNow()) : null;
                 var ws = workstation is not null ? new WorkstationsModule(hostId, workstation, source!,
                     protectionReader ?? (OperatingSystem.IsWindows() ? DefenderProtectionReader.Read : null),
-                    policy.Control.AuditProcessCommandLine, collectExecutableEvidence: OperatingSystem.IsWindows()) : null;
+                    policy.Control.AuditProcessCommandLine, collectExecutableEvidence: OperatingSystem.IsWindows(), sigma: sigma) : null;
                 var deadline = Stopwatch.StartNew();
                 var dcStarted = clock.GetTimestamp();
                 string? workstationChannel = null;
