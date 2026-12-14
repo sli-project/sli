@@ -80,7 +80,8 @@ test('active attack quick view keeps the queue position and targets the selected
   await expect(panel.getByText('13.12, 08:48 (4 ч 36 м)')).toBeVisible();
   await expect(panel).toHaveCSS('background-color', 'rgb(18, 26, 40)');
   await expect(panel).toHaveCSS('width', '560px');
-  await expect(panel.getByRole('link', { name: 'Все в Журнале →' })).toHaveAttribute('href', /finding=10482&domain=1&hide_open_problem_evidence=off/);
+  await expect(panel.getByRole('link', { name: 'Все в Журнале →' })).toHaveAttribute('href',
+    '/app/report/events.journal?finding=10482&domain=1&hide_open_problem_evidence=off&view=all');
   await expect(panel.getByRole('button', { name: 'Открыта' })).toHaveAttribute('aria-pressed', 'true');
   await page.mouse.move(0, 0);
   await page.screenshot({ path: fileURLToPath(new URL('./home-redesign-c.png', import.meta.url)), animations: 'disabled' });

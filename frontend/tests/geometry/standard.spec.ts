@@ -601,7 +601,8 @@ for (const width of [1920, 2560]) {
     const eventButtons = main.getByRole('button', { name: 'Неудачный вход · 4625', exact: true });
     await expect(eventButtons).toHaveCount(25);
     const journal = main.getByRole('link', { name: 'Открыть в журнале' });
-    await expect(journal).toHaveAttribute('href', '/app/report/events.journal?finding=1&domain=1&hide_open_problem_evidence=off');
+    // The first problem has no queue_attack. Its evidence happens to contain 4625s.
+    await expect(journal).toHaveAttribute('href', '/app/report/events.journal?finding=1&domain=1&hide_open_problem_evidence=off&view=all');
     const actions = [close, next, journal, defer, state];
     for (const action of actions) await expect(action).toBeInViewport({ ratio: 1 });
     const measurements = {
@@ -635,9 +636,10 @@ for (const width of [1920, 2560]) {
     await journal.focus();
     await expect(journal).toBeInViewport({ ratio: 1 });
     await page.keyboard.press('Enter');
-    await expect(page).toHaveURL(/\/app\/report\/events\.journal\?finding=1&domain=1&hide_open_problem_evidence=off$/);
+    await expect(page).toHaveURL(/\/app\/report\/events\.journal\?finding=1&domain=1&hide_open_problem_evidence=off&view=all$/);
     const eventLinks = page.getByRole('link', { name: '4625', exact: true });
     await expect(eventLinks).toHaveCount(25);
+    await expect(page.getByRole('tab', { name: /^Все(?: \d+)?$/ })).toHaveAttribute('aria-selected', 'true');
     await expect(eventLinks.first()).toHaveAttribute('href', /^\/app\/events\/1\?/);
     await expect(page.getByRole('link', { name: 'Проблема №1' })).toHaveAttribute('href', '/app/report/security.problems?id=1&domain=1');
     await page.screenshot({ path: testInfo.outputPath('synthetic-journal.png') });
@@ -648,6 +650,8 @@ for (const width of [1920, 2560]) {
     await expect(finding(0)).toBeFocused();
     await openProblem(1);
     await expect(eventButtons).toHaveCount(1);
+    // The second problem has queue_attack and keeps the password investigation route.
+    await expect(journal).toHaveAttribute('href', '/app/report/events.journal?finding=2&domain=1&hide_open_problem_evidence=off');
     await expect(journal).toBeInViewport({ ratio: 1 });
     await expect(close).toBeFocused();
     await page.keyboard.press('Enter');

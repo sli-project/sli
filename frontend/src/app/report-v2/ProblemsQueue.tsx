@@ -1159,12 +1159,18 @@ export function ProblemJournal({ definition, finding, domain }: { definition: Re
   </ReportLayout>;
 }
 
+function problemJournalHref(id: number, domain: string, view?: "all") {
+  const params = new URLSearchParams({ finding: String(id), ...(domain ? { domain } : {}), hide_open_problem_evidence: "off" });
+  // A finding without an explicit view opens logon failures for password investigations.
+  if (view) params.set("view", view);
+  return `/app/report/events.journal?${params}`;
+}
+
 function ProblemPreview({ row, domain, domainName, zone, openEntity, canManage, canEvidence, href, onClose, onChange }: {
   row: Problem; domain: string; domainName?: string; zone: string; openEntity: string | null;
   canManage: boolean; canEvidence: boolean; href: string; onClose: () => void; onChange: (state: State) => void;
 }) {
   const evidence = useProblemEvidence(row.id, domain, zone, canEvidence, openEntity);
-  const journal = new URLSearchParams({ finding: String(row.id), ...(domain ? { domain } : {}), hide_open_problem_evidence: "off" });
   const hasEvents = canEvidence && evidence.data?.pages[0]?.items.some((item) => asCount(item.event_db_id));
   const first = row.attack?.first || row.first;
   const last = row.attack?.last || row.last;
@@ -1201,7 +1207,7 @@ function ProblemPreview({ row, domain, domainName, zone, openEntity, canManage, 
       ]}/>
     </section>
     <section><div data-events><h3>{t("problems.drawer.events")}</h3>
-      {hasEvents && <a href={`/app/report/events.journal?${journal}`}>{t("problems.drawer.journal")}</a>}</div>
+      {hasEvents && <a href={problemJournalHref(row.id, domain, "all")}>{t("problems.drawer.journal")}</a>}</div>
       {canEvidence ? <EvidenceTable evidence={evidence} zone={zone} preview/> : EMPTY_VALUE}
     </section>
   </DetailDrawer>;
@@ -1218,7 +1224,6 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
     if (showEvents) eventsHeading.current?.focus();
   }, [showEvents]);
   const evidence = useProblemEvidence(row.id, domain, zone, canEvidence, openEntity);
-  const options = new URLSearchParams({ finding: String(row.id), ...(domain ? { domain } : {}), hide_open_problem_evidence: "off" });
   const eventRows = evidence.data?.pages[0]?.items.filter((item) => item.storage_kind !== "file_audit_snapshot");
   const event = eventRows?.find((item) => asCount(item.event_db_id));
   const firstAt = asText(eventRows?.[0]?.time_created_utc) || row.attack?.first || row.first;
@@ -1245,7 +1250,8 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
       <Button autoFocus={!showEvents} onClick={onClose}>{t("problems.queue.closeDetails")}</Button>
       <Button variant="ghost" aria-label={t("problems.queue.previous")} disabled={!previous} onClick={previous}>↑</Button>
       <Button variant="ghost" aria-label={t("problems.queue.next")} disabled={!next} onClick={next}>↓</Button>
-      {event ? <a className="sli-ds-button" data-variant="primary" href={`/app/report/events.journal?${options}`}>{t("problems.queue.investigate")}</a> : null}
+      {canEvidence && event ? <a className="sli-ds-button" data-variant="primary"
+        href={problemJournalHref(row.id, domain, row.isAttack ? undefined : "all")}>{t("problems.queue.investigate")}</a> : null}
       {canManage ? <Button onClick={() => onChange("defer")}>{t("problems.queue.action.defer")}</Button> : null}
     </>}>
     <div className="sli-ds-header__actions"><SeverityBadge severity={row.severity}/>

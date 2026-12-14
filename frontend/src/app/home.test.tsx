@@ -9,6 +9,9 @@ import { OverlayProvider } from "../design-system";
 import { buildChartOption, type ChartSpec } from "../design-system/Chart";
 import { localeRuntime, setLocale, t } from "../i18n";
 import { ProblemsQueue } from "./report-v2/ProblemsQueue";
+import { ReportRenderer } from "./report-v2/ReportRenderer";
+import { parseShellSearch, stringifyShellSearch } from "./navigation";
+import reports from "../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import { SidebarCountsContext, type SidebarCounts } from "./sidebar-counts";
 import { HomeWeeklyReview as WeeklyReview } from "./report-v2/HomeWeeklyReview";
 import * as shell from "./App";
@@ -91,15 +94,64 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-function show(search = period, onCounts: (value: SidebarCounts) => void = () => {}) {
+function show(search = period, onCounts: (value: SidebarCounts) => void = () => {}, report = definition) {
   window.history.replaceState(null, "", "/app/" + search);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(<QueryClientProvider client={client}><OverlayProvider>
     <SidebarCountsContext.Provider value={onCounts}>
-      <ProblemsQueue definition={definition} initialSearch={search} startScreen/>
+      <ProblemsQueue definition={report} initialSearch={search} startScreen/>
     </SidebarCountsContext.Provider>
   </OverlayProvider></QueryClientProvider>);
 }
+
+it("opens all service events from the home preview in the finding's own journal window", async () => {
+  const problem = { ...queue.items[0], rule_code: "semantic.qw.agent-tamper", title_text: "Agent stopped" };
+  const events = Array.from({ length: 5 }, (_, i) => ({
+    id: 100 + i, event_db_id: 100 + i, event_id: 7036, channel: "System", title_text: "Service stopped",
+    time_created_utc: `2026-11-19T02:00:0${i}Z`,
+  }));
+  vi.mocked(api.reportV2Data).mockResolvedValue({ ...queue, items: [problem] });
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue({ ...queue, items: events, filtered_count: events.length });
+  const home = show(period, undefined, { ...definition,
+    detail: { title: "Evidence", kind: "sub", key: "id", columns: [], row_links: [] } });
+  fireEvent.click(await screen.findByRole("link", { name: problem.title_text }));
+  const drawer = within(await screen.findByRole("dialog"));
+  const link = await drawer.findByRole<HTMLAnchorElement>("link", { name: t("problems.drawer.journal") });
+  const url = new URL(link.href);
+  expect(url.pathname).toBe("/app/report/events.journal");
+  home.unmount();
+
+  window.history.replaceState(null, "", url);
+  const reportKey = "events.journal";
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue({
+    ...reports.find((item) => item.key === reportKey), filter_options: {},
+  } as ReportDefinitionDto);
+  vi.spyOn(api, "tableView").mockResolvedValue({ item: {} });
+  const reads = vi.mocked(api.reportV2Data).mockClear().mockImplementation(async (_, params) => {
+    const items = params.get("view") === "all" ? events : [];
+    return { ...queue, report_key: reportKey, items, filtered_count: items.length, window: {},
+      journal_counts: { all: events.length, failures: 0 } };
+  });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ReportRenderer reportKey={reportKey} initialSearch={stringifyShellSearch(parseShellSearch(url.search))}/>
+  </QueryClientProvider>);
+  await waitFor(() => expect(reads).toHaveBeenCalled());
+  expect(Object.fromEntries(reads.mock.calls[0][1])).toMatchObject({
+    finding: "12", domain: "7", view: "all", hide_open_problem_evidence: "off", journal_part: "rows",
+  });
+  expect((await screen.findByRole("tab", { name: "All 5" })).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getAllByRole("link", { name: "7036" })).toHaveLength(5);
+  expect(new URLSearchParams(window.location.search).has("period")).toBe(false);
+});
+
+it("keeps the home journal link hidden when evidence is unavailable", async () => {
+  const detail = vi.spyOn(api, "reportV2Detail");
+  show();
+  fireEvent.click(await screen.findByRole("link", { name: "Security log cleared" }));
+  const drawer = within(await screen.findByRole("dialog"));
+  expect(drawer.queryByRole("link", { name: t("problems.drawer.journal") })).toBeNull();
+  expect(detail).not.toHaveBeenCalled();
+});
 
 it("loads the sole domain's score after the queue and history only on disclosure", async () => {
   let finish!: (value: ReportResultDto) => void;
