@@ -35,7 +35,7 @@ public sealed class UserAdministrationService(IPostgresConnectionFactory connect
     public async Task<JsonElement> CreateAsync(CreateUserCommand command, UserAdministrationActor actor, CancellationToken ct)
     {
         string username = Strip(command.Username);
-        if (!Regex.IsMatch(username, @"\A[A-Za-z0-9][A-Za-z0-9_.-]{2,63}\z", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking))
+        if (!ValidUsername(username))
             throw new UserAdministrationException("username_must_be_3_to_64_characters");
         string role = Role(command.Role);
         ValidatePassword(command.Password);
@@ -91,16 +91,24 @@ public sealed class UserAdministrationService(IPostgresConnectionFactory connect
         }
         await using var update = new NpgsqlCommand("""
             with updated as (
-                update auth_users set role=@role,is_active=@active,updated_at=now() where id=@id
+                update auth_users set role=@role,is_active=@active,updated_at=now()
+                where id=@id and role=@current_role and is_active=@current_active
                 returning id,username,role,is_active,created_at,updated_at,last_login_at
             ) select to_jsonb(updated) from updated
             """, connection, transaction);
         update.Parameters.AddWithValue("id", userId);
         update.Parameters.AddWithValue("role", nextRole);
         update.Parameters.AddWithValue("active", nextActive);
-        var result = Row((string)(await update.ExecuteScalarAsync(ct))!);
+        update.Parameters.AddWithValue("current_role", currentRole);
+        update.Parameters.AddWithValue("current_active", currentActive);
+        if (await update.ExecuteScalarAsync(ct) is not string updated)
+            throw new UserAdministrationException("user_update_conflict");
+        var result = Row(updated);
         if (!nextActive) await RevokeSessionsAsync(connection, transaction, userId, ct);
-        await AppendAuditAsync(transaction, actor, "user_updated", result, ct);
+        if (currentRole != nextRole)
+            await AppendAuditAsync(transaction, actor, "user_role_changed", result, ct);
+        if (currentActive != nextActive)
+            await AppendAuditAsync(transaction, actor, nextActive ? "user_enabled" : "user_disabled", result, ct);
         await transaction.CommitAsync(ct);
         accessCache?.Invalidate(userId: userId);
         return result;
@@ -136,6 +144,28 @@ public sealed class UserAdministrationService(IPostgresConnectionFactory connect
         return result;
     }
 
+    public async Task<JsonElement> DeleteAsync(long id, UserAdministrationActor actor, CancellationToken ct)
+    {
+        if (actor.Type != "session" || actor.Id is null || actor.Id == id)
+            throw new UserAdministrationException("cannot_delete_user");
+        await using var connection = await connections.OpenAsync(ct);
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        await using var delete = new NpgsqlCommand("""
+            delete from auth_users u where u.id=@id and not u.is_active and not u.is_service
+              and not exists(select 1 from access_platform_owners where user_id=u.id)
+              and not exists(select 1 from auth_api_keys where report_subject_id=u.id)
+            returning username
+            """, connection, transaction);
+        delete.Parameters.AddWithValue("id", id);
+        if (await delete.ExecuteScalarAsync(ct) is not string username)
+            throw new UserAdministrationException("cannot_delete_user");
+        var result = JsonSerializer.SerializeToElement(new { id, username });
+        await AppendAuditAsync(transaction, actor, "user_deleted", result, ct);
+        await transaction.CommitAsync(ct);
+        accessCache?.Invalidate(userId: id);
+        return result;
+    }
+
     private Task AppendAuditAsync(NpgsqlTransaction transaction, UserAdministrationActor actor, string action, JsonElement user, CancellationToken ct) =>
         audit.AppendAsync(transaction, new(actor.Type, actor.Id,
             action + ":" + user.GetProperty("id").GetInt64().ToString(CultureInfo.InvariantCulture) + ":" + user.GetProperty("username").GetString(),
@@ -161,6 +191,9 @@ public sealed class UserAdministrationService(IPostgresConnectionFactory connect
         string clean = Strip(role).ToLowerInvariant();
         return clean is "viewer" or "operator" or "admin" ? clean : throw new UserAdministrationException("invalid_role");
     }
+
+    internal static bool ValidUsername(string username) =>
+        Regex.IsMatch(username, @"\A[A-Za-z0-9][A-Za-z0-9_.-]{2,63}\z", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
     internal static string Strip(string value)
     {

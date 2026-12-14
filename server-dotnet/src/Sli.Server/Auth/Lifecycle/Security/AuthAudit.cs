@@ -24,6 +24,10 @@ public sealed class AuthAudit(IPostgresConnectionFactory connections) : IAuthAud
             ["password_changed"] = ("access_management", "auth.password_changed", null),
             ["user_created"] = ("access_management", "auth.user.created", "user"),
             ["user_updated"] = ("access_management", "auth.user.updated", "user"),
+            ["user_role_changed"] = ("access_management", "auth.user.role_changed", "user"),
+            ["user_disabled"] = ("access_management", "auth.user.disabled", "user"),
+            ["user_enabled"] = ("access_management", "auth.user.enabled", "user"),
+            ["user_deleted"] = ("access_management", "auth.user.deleted", "user"),
             ["user_password_reset"] = ("access_management", "auth.user.password_reset", "user"),
             ["api_key_issued"] = ("access_management", "auth.api_key.issued", "api_key"),
             ["api_key_revoked"] = ("access_management", "auth.api_key.revoked", "api_key")
@@ -117,6 +121,11 @@ public sealed class AuthAudit(IPostgresConnectionFactory connections) : IAuthAud
         {
             if (parts.Length != 1) throw new InvalidOperationException("administrative_activity_auth_target_invalid");
             target = "platform_owner:primary";
+        }
+        else if (parts[0] == "user_created" && outcome == "failed" && parts.Length == 3 && parts[1] == "")
+        {
+            // A rejected creation has no account ID.
+            targetKind = null;
         }
         else if (mapping.Target is not null)
         {

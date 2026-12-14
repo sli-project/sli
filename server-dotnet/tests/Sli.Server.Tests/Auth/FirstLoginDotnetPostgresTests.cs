@@ -462,7 +462,7 @@ public sealed class FirstLoginDotnetPostgresTests
         }
     }
 
-    private sealed class CaptureProvider(ConcurrentQueue<string> logs) : ILoggerProvider
+    internal sealed class CaptureProvider(ConcurrentQueue<string> logs) : ILoggerProvider
     {
         public ILogger CreateLogger(string categoryName) => new CaptureLogger(logs);
         public void Dispose() { }

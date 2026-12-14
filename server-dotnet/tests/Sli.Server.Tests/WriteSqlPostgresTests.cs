@@ -179,10 +179,15 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
                 failures.Add($"{method} {path}: expected {expected} {error}, got {(int)response.StatusCode} {actualError}");
             return json;
         }
-        await Check("/api/auth/users", new { username = "sql-created", password = "synthetic-password-A1!", role = "viewer" }, 201);
+        var createdUser = await Check("/api/auth/users", new { username = "sql-created", password = "synthetic-password-A1!", role = "viewer" }, 201);
         await Check("/api/auth/users/2", new { role = "operator", is_active = true });
         await Check("/api/auth/users/2/password", new { password = "synthetic-password-B2!" });
         await Check("/api/auth/login", new { username = "sql-created", password = "synthetic-password-A1!" });
+        string userPath = "/api/auth/users/" + createdUser!["item"]!["id"]!.GetValue<long>();
+        await Check(userPath, new { is_active = false });
+        await Check(userPath, new { is_active = true });
+        await Check(userPath, new { is_active = false });
+        await Check(userPath, null, method: "DELETE");
         await Check("/api/auth/bootstrap", new { code = "synthetic", password = "synthetic-password-A1!" }, 404, error: "not_found");
         await Check("/api/test/sli-v4/session", new { }, 404, error: "not_found");
         var key = await Check("/api/auth/api-keys", new { label = "sql-fixture", role = "viewer" }, 201);
