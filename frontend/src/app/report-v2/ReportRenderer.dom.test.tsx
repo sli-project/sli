@@ -2110,3 +2110,78 @@ for (const [key, tab, message] of [
       }
     });
 }
+
+it.each(["ru", "en"] as const)("renders AD snapshot changes in %s without raw attributes or timestamps", async locale => {
+  setLocale(locale);
+  vi.spyOn(appContext, "useTimeZone").mockReturnValue({ timeZone: "Asia/Bangkok", setTimeZone: vi.fn() });
+  const userFields = [
+    "enabled", "lockedOut", "ou", "department", "title", "company", "userPrincipalName", "mail", "telephoneNumber",
+    "mobile", "accountExpirationDate", "passwordExpiry", "passwordLastSet", "passwordExpired", "passwordNeverExpires",
+    "passwordNotRequired", "cannotChangePassword", "smartcardLogonRequired", "accountNotDelegated",
+    "allowReversiblePasswordEncryption", "trustedForDelegation", "trustedToAuthForDelegation", "doesNotRequirePreAuth",
+    "useDesKeyOnly", "manager", "primaryGroupID",
+  ] as const;
+  const users = [
+    ...userFields.map(field => ({
+      field, type: field === "lockedOut" ? "locked_changed" : field === "primaryGroupID" ? "primary_group_changed" : field + "_changed",
+      expected: t(`reports.ad.changes.${field}`),
+    })),
+    ...(["new_object", "missing_current", "direct_group_added", "direct_group_removed",
+      "effective_group_added", "effective_group_removed"] as const).map(type => ({
+      type, field: type.includes("_group_") ? "passwordExpiry" : "object", expected: t(`reports.ad.changes.${type}`),
+    })),
+    ...(["directory", "exact_last_logon", "password_last_set", "last_logon_timestamp", "group_graph",
+      "password_expiry", "manager_resolution"] as const).map(field => ({
+      type: "source_status_changed", field, expected: t(`reports.ad.changes.source.${field}`),
+    })),
+  ];
+  const computers = [
+    ["presence", "new_object"], ["presence", "missing_current"], ["enabled", "enabled_changed"],
+    ["ou_path", "ou_changed"], ["operating_system", "os_changed"], ["computer_type", "classification_changed"],
+    ["laps_password_expiration_utc", "laps_changed"], ["unconstrained", "delegation_changed"],
+    ["constrained", "delegation_changed"], ["resource_based", "delegation_changed"],
+  ] as const;
+  const computerRows = computers.map(([field, type]) => ({
+    field, type, expected: field === "unconstrained" || field === "constrained" || field === "resource_based"
+      ? t(`reports.v2.ad.computers.v6.views.changes.columns.field.labels.${field}`)
+      : t(`reports.v2.ad.computers.v6.views.changes.columns.change_type.labels.${type}`),
+  }));
+  const dates = ["2026-12-11T04:25:57.4385462Z", "2026-12-14T04:25:57.7375417"];
+  for (const [key, changes] of [["ad.users.v2", users], ["ad.computers.v6", computerRows]] as const) {
+    const cases = [...changes, { type: "future_changed", field: "internalFutureField", expected: "—" }];
+    const items = cases.map(({ type, field }, id) => {
+      const [before, after] = type.includes("_group_") ? [null, "True"]
+        : type === "source_status_changed" ? ["observed", "failed"]
+        : field === "computer_type" ? ["workstation", "server"]
+        : field === "enabled" ? ["True", "False"]
+        : ["passwordExpiry", "passwordLastSet", "accountExpirationDate", "laps_password_expiration_utc"].includes(field)
+          ? dates : [null, ""];
+      return { id, row_id: String(id), entity_id: id + 1, display_name: "test-" + id, type, change_type: type, field,
+        label: "RawAttribute", before, after, change_group: "Security-related" };
+    });
+    const raw = { ...adDefinitions[key].declaration, default_domain_state: "available",
+      filter_options: { domain: [{ value: "2", label: "example.test" }] } };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(
+      String(input).includes("/data?") ? page({ report_key: key, items }) : raw)));
+    window.history.replaceState(null, "", `/app/report/${key}?tab=changes&domain=2`);
+    const view = renderReport(key);
+    await screen.findByText("test-0");
+    const table = screen.getByRole("table");
+    expect(table.textContent).not.toMatch(/internalFutureField|RawAttribute|Security-related|T04:25|passwordExpiry/);
+    expect(within(table).queryByRole("columnheader", { name: /^(Field|Attribute|Поле|Атрибут)/ })).toBeNull();
+    cases.forEach(({ expected, field, type }, id) => {
+      const row = within(table).getByText("test-" + id).closest("tr")!;
+      const cells = Array.from(row.cells, cell => cell.textContent);
+      expect(cells, field).toContain(expected);
+      if (type === "future_changed") expect(cells.filter(cell => cell === "—").length).toBeGreaterThanOrEqual(3);
+      if (type.includes("_group_")) expect(cells).toContain("True");
+      else if (dates.includes(String(items[id].before))) {
+        expect(cells).toEqual(expect.arrayContaining(locale === "ru"
+          ? ["11.12.2026, 11:25", "14.12.2026, 11:25"] : ["Dec 11, 2026, 11:25 AM", "Dec 14, 2026, 11:25 AM"]));
+      } else if (field === "enabled") expect(cells).toEqual(expect.arrayContaining(locale === "ru" ? ["Да", "Нет"] : ["Yes", "No"]));
+      else if (field === "computer_type") expect(cells).toEqual(expect.arrayContaining(locale === "ru" ? ["Рабочая станция", "Сервер"] : ["Workstation", "Server"]));
+      else if (type === "source_status_changed") expect(cells).toContain(t("reports.renderer.branch_state.error"));
+    });
+    view.unmount();
+  }
+});

@@ -1136,7 +1136,7 @@
   "reports.v2.ad.computers.v6.views.changes.columns.change_type.labels.quality_changed": "Изменилось качество данных",
   "reports.v2.ad.computers.v6.views.changes.columns.change_type.labels.semantic_changed": "Изменились связанные находки",
   "reports.v2.ad.computers.v6.views.changes.columns.change_type.labels.delegation_changed": "Изменено делегирование",
-  "reports.v2.ad.computers.v6.views.changes.columns.change_type.labels.laps_changed": "Изменены метаданные LAPS",
+  "reports.v2.ad.computers.v6.views.changes.columns.change_type.labels.laps_changed": "Срок действия пароля LAPS",
   "reports.v2.ad.computers.v6.views.changes.columns.field.label": "Атрибут",
   "reports.v2.ad.computers.v6.views.changes.columns.field.labels.presence": "Наличие в снимке",
   "reports.v2.ad.computers.v6.views.changes.columns.field.labels.enabled": "Учётная запись включена",

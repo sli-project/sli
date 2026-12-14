@@ -61,7 +61,7 @@ beforeEach(() => {
   setLocale("ru");
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?domain_id=8&tab=checks");
   respond = (params) => params.get("tab") === "checks" ? page() : params.get("tab") === "changes"
-    ? page({ items: [{ ...host, row_id: "new:1", change_type: "Synthetic discovery", before: "Absent", after: "Present" }] })
+    ? page({ items: [{ ...host, row_id: "new:1", change_type: "new_object", field: "presence", before: false, after: true }] })
     : page({ state: "ok", items: [host], metrics: [{ key: "all", label: "All", value: 1 }], coverage: {} });
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
@@ -210,7 +210,7 @@ it("keeps checks selected after URL persistence and restores tabs through browse
 it("shows observed snapshot changes and the empty state without the explanatory paragraph", async () => {
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?tab=changes&domain_id=8");
   const screenWithChanges = show();
-  expect(await screen.findByRole("cell", { name: "Synthetic discovery" })).toBeTruthy();
+  expect(await screen.findByRole("cell", { name: "Впервые обнаружен" })).toBeTruthy();
   expect(screen.getByRole("tab", { name: "Изменения", selected: true })).toBeTruthy();
   expect(screen.queryByText("Synthetic computer changes note")).toBeNull();
   expect(requests.map((params) => params.get("tab"))).toEqual(["changes"]);
