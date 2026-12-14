@@ -48,6 +48,22 @@
   },
   "events": [
     {
+      "event_id": 4692,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Попытка резервного копирования мастер-ключа DPAPI",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 4693,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Попытка восстановления мастер-ключа DPAPI",
+      "layer": "fact",
+      "fields": []
+    },
+    {
       "event_id": 105,
       "channel": "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController",
       "provider": "Microsoft-Windows-Kerberos-Key-Distribution-Center",

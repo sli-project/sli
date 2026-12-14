@@ -36,7 +36,9 @@ public static class AgentAdDcValidator
             if(config[name] is not null && UnicodeCaseFold.TrimAndFold(Text(config[name])).Length==0) throw new ArgumentException();
         if(config["channel_generations"] is JsonObject gens) foreach(var item in gens) if(UnicodeCaseFold.TrimAndFold(Text(item.Value)).Length==0) throw new ArgumentException();
         var result=AdDcConfig.Parse(config,EventCatalog.Load()).ToJson();
-        if (history && result["channels"]!.AsObject().Any(p => DcCursor.Optional(p.Key))) throw new ArgumentException();
+        if (history && (result["channels"]!.AsObject().Any(p => DcCursor.Optional(p.Key))
+            || result["allow_event_ids"] is JsonArray ids && ids.Any(id => DcDpapiAudit.EventIds.Contains(id!.GetValue<int>()))))
+            throw new ArgumentException();
         if(history) { result["history_before_utc"]=before; result["batch_size"]=Math.Min(result["batch_size"]!.GetValue<int>(),4); }
         return result;
     }
@@ -137,6 +139,9 @@ public static class AgentAdDcValidator
                 DcKerberosCertificateAudit.Matches((int)eventId, channel, provider))
                 Require((admitted || policy?["allow_event_ids"] is JsonArray)
                     && string.Equals(xml, DcKerberosCertificateAudit.Minimize(root), StringComparison.Ordinal));
+            if (channel == DcDpapiAudit.Channel && (eventId == 4692 || eventId == 4693))
+                Require(!history && (admitted || policy?["allow_event_ids"] is JsonArray)
+                    && string.Equals(xml, DcDpapiAudit.Minimize(root), StringComparison.Ordinal));
             native["connect_address"]=row["connect_address"]?.DeepClone();
             if (DcCursor.Optional(channel)) Require(DcOptionalEvent.Project(xml,channel)==xml);
             Require(Equal(native,row) && (eventId!=4662 || Catalog.AcceptsPayload(row)));

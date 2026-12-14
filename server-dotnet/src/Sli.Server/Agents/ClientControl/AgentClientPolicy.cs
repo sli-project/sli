@@ -12,15 +12,16 @@ internal sealed record ClientPolicyReport(JsonObject Output, JsonObject Probe, l
 internal static class AgentClientPolicy
 {
     internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false,
-        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false)
+        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false)
     {
         dcLdapAuditClientV1 &= dcAuditClientV1;
         dcCertificatesClientV1 &= dcAuditClientV1;
         optionalLogs &= dcAuditClientV1;
         ntlm &= optionalLogs;
+        dpapi &= dcAuditClientV1;
         authSmb &= optionalLogs;
         authSmbManagement &= authSmb;
-        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1, optionalLogs, ntlm, authSmb, authSmbManagement);
+        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1, optionalLogs, ntlm, authSmb, authSmbManagement, dpapi);
         AgentWorkstationAuditConsent.Limit(effective, agent, workstationAuditClientV1, workstationAdmitted);
         var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(JsonSerializer.SerializeToElement(effective)).GetRawText())!.AsObject();
         if(!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
@@ -34,7 +35,7 @@ internal static class AgentClientPolicy
         if (authSmbManagement) result[DcAuthSmbSettings.Capability] = true;
         if (workstationAuditClientV1) result["workstation_audit_report_v1"] = true;
         if (dcLdapAuditClientV1) result["dc_ldap_audit_report_v1"] = true;
-        var unavailable = AgentDcAuditConsent.UnavailableExplicitIds(dcLdapAuditClientV1, dcCertificatesClientV1);
+        var unavailable = AgentDcAuditConsent.UnavailableExplicitIds(dcLdapAuditClientV1, dcCertificatesClientV1, dpapi);
         if (unavailable.Length > 0)
         {
             // These profiles add IDs within existing channels. Strip IDs only

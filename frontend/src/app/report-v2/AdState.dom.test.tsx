@@ -358,7 +358,7 @@ it("names the missing portion of an empty privileged membership period", async (
   expect(screen.queryByRole("table", { name: "Privileged membership" })).toBeNull();
 });
 
-it.each(["replication_events", "ldap_audit", "ntlm_events"])("reports the access limit when %s has no visible observations", async tab => {
+it.each(["replication_events", "ldap_audit", "ntlm_events", "dpapi_activity"])("reports the access limit when %s has no visible observations", async tab => {
   window.history.replaceState(null, "", `/app/report/ad.infrastructure?domain=2&tab=${tab}`);
   vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === tab
     ? { ...result([], { [tab]: [] }), state: "partial", coverage: { scope_limited: true } }
@@ -472,4 +472,24 @@ it("separates stale NTLM settings from received records and opens only the permi
     .toBe(`/app/agents?agent_id=${id}&configure=audit`);
   await userEvent.click(screen.getByText("Как настроить источник и проверить результат"));
   expect(screen.getByText(/Log Enhanced Domain-wide NTLM Logs/)).toBeTruthy();
+});
+
+it("opens scoped DPAPI counts without export, names, event links or an attribution claim", async () => {
+  setLocale("ru");
+  const records = ["audit_success", "audit_failure", "unknown"].map((outcome, i) => ({
+    row_id: String(i), hour_utc: observed, event_id: i === 0 ? 4692 : 4693, outcome, occurrences: i + 1,
+  }));
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "dpapi_activity"
+    ? result([], { dpapi_activity: records }) : result(controls));
+  renderReport();
+  const tab = await screen.findByRole("tab", { name: "DPAPI" });
+  expect(vi.mocked(api.reportV2Data).mock.calls.some(([, p]) => p.get("tab") === "dpapi_activity")).toBe(false);
+  await userEvent.click(tab);
+  const table = await screen.findByRole("table", { name: "DPAPI" });
+  for (const label of ["4692 · Резервное копирование", "Успех", "Отказ", "Не определена"])
+    expect(within(table).getByText(label)).toBeTruthy();
+  expect(within(table).queryByRole("link")).toBeNull();
+  expect(screen.queryByRole("link", { name: /CSV|Аудит Windows/ })).toBeNull();
+  await userEvent.click(screen.getByText("Что подтверждают эти записи"));
+  expect(screen.getByText(/Текущий фильтр 4662 охватывает только права репликации/)).toBeTruthy();
 });

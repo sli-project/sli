@@ -236,7 +236,7 @@ public static class AdV2Endpoints
         int limit = (int)d["limits"]!.Int("default"); if (First("limit") is {} raw && !int.TryParse(raw, out limit) || limit < 1 || limit > d["limits"]!.Int("max")) throw new AdInputException("report_limit_invalid");
         string direction = First("direction") ?? "asc";
         if (!d["views"]!.AsArray().Any(v => v!.Text("key") == tab)) throw new AdInputException("report_tab_invalid");
-        if (tab == "ldap_audit" && action == "export") throw new AdInputException("active_directory_evidence_not_exportable");
+        if (tab is "ldap_audit" or "dpapi_activity" && action == "export") throw new AdInputException("active_directory_evidence_not_exportable");
         if (entityScoped && First("entity_id") is {} entityId)
         {
             if (q["entity_id"].Count != 1 || !long.TryParse(entityId, NumberStyles.None, CultureInfo.InvariantCulture, out long entity) || entity <= 0)

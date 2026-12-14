@@ -72,7 +72,8 @@ public static class AgentClientControlEndpoints
                     dcCertificatesClientV1: context.Request.Headers[DcKerberosCertificateAudit.SupportHeader].ToString() == "1",
                     ntlm: context.Request.Headers[DcAuditPlan.NtlmHeader].ToString() == "1",
                     authSmb: context.Request.Headers[DcAuditPlan.AuthSmbHeader].ToString() == "1",
-                    authSmbManagement: context.Request.Headers[DcAuthSmbSettings.Header].ToString() == "1");
+                    authSmbManagement: context.Request.Headers[DcAuthSmbSettings.Header].ToString() == "1",
+                    dpapi: context.Request.Headers[DcDpapiAudit.SupportHeader].ToString() == "1");
                 await ReportServerTrustAsync(agent,result);
                 if (result["assigned_modules"] is JsonArray modules && modules.OfType<JsonObject>().Any(module =>
                         module["module_id"]?.ToString() == WorkstationsModule.ModuleId && module["enabled"]?.GetValue<bool>() == true))

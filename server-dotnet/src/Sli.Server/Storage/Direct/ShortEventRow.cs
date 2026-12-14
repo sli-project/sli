@@ -34,7 +34,8 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         var data = new Dictionary<string, string>(projection.Data, StringComparer.Ordinal);
         bool ldap = DcLdapAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
         bool certificates = DcKerberosCertificateAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
-        if (ldap || certificates) data.Clear();
+        bool dpapi = DcDpapiAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
+        if (ldap || certificates || dpapi) data.Clear();
         if (certificates && row["level"] is JsonValue level && level.TryGetValue<int>(out var severity))
         {
             if (severity == 2) data["$kdc_level"] = "2";
@@ -42,7 +43,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         }
         // This identity comes from System/Security, never from host EventData.
         data.Remove("$user_id");
-        if (!ldap && !certificates && row["user_id"] is JsonValue user && user.TryGetValue<string>(out var userId)) data["$user_id"] = userId;
+        if (!ldap && !certificates && !dpapi && row["user_id"] is JsonValue user && user.TryGetValue<string>(out var userId)) data["$user_id"] = userId;
         JsonObject? policy = null;
         string? machine = null;
         data.Remove("$dfsr_sysvol");
@@ -59,7 +60,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
                 if (ip is not null) data["$ldap_client_ip"] = ip;
                 if (type is not null) data["$ldap_bind_type"] = type;
             }
-            else if (!certificates)
+            else if (!certificates && !dpapi)
             {
                 foreach (var leaf in root.Elements(XName.Get("UserData", EventXml.Namespace))
                     .Descendants().Where(e => !e.HasElements))

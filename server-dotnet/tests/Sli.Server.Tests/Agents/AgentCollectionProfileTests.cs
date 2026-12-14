@@ -75,7 +75,7 @@ public sealed class AgentCollectionProfileTests
         Assert.DoesNotContain(ids, DcAuditPlan.ExplicitEventIds.Contains);
         Assert.True(JsonNode.DeepEquals(Receive(false).AdDc, Receive(true).AdDc));
         var plan = AgentDcAuditPlanService.Plan(Receive(true).AdDc!, agent["collection_policy"]!.AsObject(),
-            JsonSerializer.SerializeToElement(new[] { "replication", "group_policy", "dfsr", DcLdapAudit.Group, DcKerberosCertificateAudit.Group }),
+            JsonSerializer.SerializeToElement(new[] { "replication", "group_policy", "dfsr", DcLdapAudit.Group, DcKerberosCertificateAudit.Group, DcDpapiAudit.Group }),
             JsonSerializer.SerializeToElement<object?>(null));
         var expanded = AdDcConfig.Parse(Assert.IsType<JsonObject>(plan.Config), catalog);
         Assert.Equal(DcCursor.DfsChannels, expanded.RotationChannels);
@@ -110,12 +110,12 @@ public sealed class AgentCollectionProfileTests
                 ["rights_probe"] = new JsonObject(), ["collection_policy"] = new JsonObject(),
             };
             var original = agent.ToJsonString();
-            for (int mask = 0; mask < 32; mask++)
+            for (int mask = 0; mask < 64; mask++)
             {
                 bool plan = (mask & 1) != 0, optional = (mask & 2) != 0, ntlm = (mask & 4) != 0;
-                bool ldap = (mask & 8) != 0, certificates = (mask & 16) != 0;
+                bool ldap = (mask & 8) != 0, certificates = (mask & 16) != 0, dpapi = (mask & 32) != 0;
                 var response = AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: plan, optionalLogs: optional,
-                    dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm);
+                    dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, dpapi: dpapi);
                 var policy = AgentPolicy.Parse(response, Host.ToString(), catalog);
                 Assert.Equal(plan && optional && ntlm, policy.NtlmDcLog);
                 Assert.Equal(plan && ldap, policy.DcLdapAuditReportV1);
@@ -131,11 +131,34 @@ public sealed class AgentCollectionProfileTests
                     Assert.Contains(4624, delivered.AllowEventIds!);
                     Assert.All(DcLdapAudit.EventIds, id => Assert.Equal(plan && ldap, delivered.AllowEventIds!.Contains(id)));
                     Assert.All(DcKerberosCertificateAudit.EventIds, id => Assert.Equal(plan && certificates, delivered.AllowEventIds!.Contains(id)));
+                    Assert.All(DcDpapiAudit.EventIds, id => Assert.Equal(plan && dpapi, delivered.AllowEventIds!.Contains(id)));
                     Assert.All(DcAuditPlan.NtlmEvents, id => Assert.Equal(extension, delivered.AllowEventIds!.Contains(id)));
                 }
                 Assert.Equal(original, agent.ToJsonString());
             }
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Dpapi_selection_materializes_the_explicit_filter_even_on_full_profiles(bool protocols)
+    {
+        var catalog = EventCatalog.Load();
+        var channels = new JsonObject { ["Security"] = true, ["System"] = true, ["Directory Service"] = true };
+        if (protocols) { channels[DcCursor.AuthenticationPolicy] = true; channels[DcCursor.SmbAudit] = true; }
+        var original = new JsonObject { ["source_name"] = "fixture", ["connect_address"] = "localhost", ["channels"] = channels };
+        var preview = AgentDcAuditPlanService.Plan(original, new JsonObject(),
+            JsonSerializer.SerializeToElement(new[] { DcDpapiAudit.Group }), JsonSerializer.SerializeToElement<object?>(null));
+        Assert.Empty(preview.Policy);
+        var configured = Assert.IsType<JsonObject>(preview.Config);
+        Assert.True(JsonNode.DeepEquals(original["channels"], configured["channels"]));
+        var ids = AdDcConfig.Parse(configured, catalog).AllowEventIds!;
+        Assert.Equal(DcDpapiAudit.EventIds, ids.Intersect(DcAuditPlan.ExplicitEventIds).Order());
+        Assert.Contains(4624, ids);
+        Assert.DoesNotContain(106, ids);
+        Assert.Empty(ids.Intersect(DcAuditPlan.AuthSmbNewIds));
+        Assert.Null(original["allow_event_ids"]);
     }
 
     [Fact]

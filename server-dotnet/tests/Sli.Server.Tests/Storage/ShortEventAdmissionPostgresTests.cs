@@ -58,7 +58,7 @@ public sealed class ShortEventAdmissionPostgresTests
         IReadOnlyDictionary<string, string>? nativeFields = null, string? eventChannel = null,
         DateTimeOffset[]? allocatedAt = null, string[]? nativeTargetSids = null, bool history = false, string[]? nativeWorkstations = null, int? nativeVersion = null,
         string[]? nativeDomains = null, string nativeFailureSubStatus = "0xc000006a", string nativeCredentialStatus = "0xc000006a",
-        string? nativeKerberosStatus = null, string? ldapEndpoint = null)
+        string? nativeKerberosStatus = null, string? ldapEndpoint = null, ulong dpapiFlags = 0)
     {
         var agent = registered?.Agent ?? Agent; var host = registered?.Host ?? hostId ?? Agent;
         var packet = packetId ?? Packet;
@@ -111,6 +111,8 @@ public sealed class ShortEventAdmissionPostgresTests
             if (kind == 2889 && ldapEndpoint is not null)
                 payload = $"<EventData>{new XElement("Data", ldapEndpoint)}<Data>hidden-ldap-name</Data><Data>1</Data></EventData>";
             string xml = $"<Event xmlns='{EventXml.Namespace}'><System><Provider Name='{provider}'/><EventID>{kind}</EventID>{version}<EventRecordID>{natives.Count+firstRecordId}</EventRecordID><TimeCreated SystemTime='{stamp}'/><Channel>{channel}</Channel><Computer>{hostName}</Computer></System>{payload}</Event>";
+            if (DcDpapiAudit.Matches(kind, channel, provider))
+                xml = DcDpapiAudit.Render(kind, provider, 0, natives.Count + firstRecordId, stamp, dpapiFlags);
             if (DcLdapAudit.Matches(kind, channel, provider)) xml = DcLdapAudit.Minimize(EventXml.ParseBounded(xml));
             if (DcCursor.AuthSmbLog(channel)) xml = DcOptionalEvent.Project(xml, channel)
                 ?? throw new InvalidOperationException("The synthetic optional event has no matching native identity");

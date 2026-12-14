@@ -181,6 +181,9 @@ public sealed partial class AgentManagementService
             if (assignment?["enabled"]?.GetValue<bool>() == true && DcKerberosCertificateAudit.EventIds.All(HasEvent)
                 && probe[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true)
                 auditGroups.Add(DcKerberosCertificateAudit.Group);
+            if (assignment?["enabled"]?.GetValue<bool>() == true && DcDpapiAudit.EventIds.All(HasEvent)
+                && AgentDcAuditConsent.SupportsDpapi(agent))
+                auditGroups.Add(DcDpapiAudit.Group);
             if (auditGroups.Count > 0)
                 agent["audit_plan_tasks"] = JsonSerializer.SerializeToNode(AgentDcAuditPlanService.ObserveTasks(
                     auditGroups, agent["audit_plan_ready"]?.GetValue<bool>() == true ? auditReport : null, policy));

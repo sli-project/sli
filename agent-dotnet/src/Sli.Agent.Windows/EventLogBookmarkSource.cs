@@ -89,7 +89,9 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
             using var record = reader.ReadEvent(wait);
             if (record is null) break;
             stage = "render";
-            var xml = DcCursor.Optional(channel) ? OptionalXml(record, fieldsSelector, names) : record.ToXml();
+            var xml = DcCursor.Optional(channel) ? OptionalXml(record, fieldsSelector, names)
+                : EventRecordProjection.RenderRecord(channel, record.Id, () => (record.LogName, record.ProviderName, record.Version, record.RecordId,
+                    record.TimeCreated, record.Keywords), record.ToXml);
             rows.Add(new EventRow(xml, record.Bookmark.BookmarkXml));
             stage = "read";
         }
@@ -130,5 +132,19 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
         var winError = exception is Win32Exception native ? native.NativeErrorCode : WinError(exception);
         return new EventLogDiagnostic(name.Length <= 64 ? name : "Exception", winError is >= 0 ? winError : null, exception.HResult, channel, progress.RecordId,
             progress.Bookmark.Length > 0, stage);
+    }
+}
+
+internal static class EventRecordProjection
+{
+    internal static string RenderRecord(string channel, int id,
+        Func<(string? Channel, string? Provider, byte? Version, long? RecordId, DateTime? Time, long? Keywords)> readMetadata,
+        Func<string> renderBody)
+    {
+        if (channel != DcDpapiAudit.Channel || id is not (4692 or 4693)) return renderBody();
+        var record = readMetadata();
+        return DcDpapiAudit.Render(id, record.Channel == channel ? record.Provider : null, record.Version, record.RecordId,
+            record.Time?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+            unchecked((ulong)(record.Keywords ?? 0)));
     }
 }
