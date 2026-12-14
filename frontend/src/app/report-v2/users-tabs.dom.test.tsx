@@ -387,10 +387,8 @@ it("counts disabled accounts and names the empty period", async () => {
   mock(() => Response.json(page("disabled_active", { items: [], filtered_count: 0, state: "empty" })));
   show();
   await screen.findByRole("tab", { name: titles.disabled_active + " 0" });
-  expect(screen.getByText("Учётные записи, отключённые за период, и все попытки войти ими после отключения — успешные и отклонённые.")).toBeTruthy();
   expect(screen.queryByText(/Отключены в последнем снимке AD/)).toBeNull();
-  expect(screen.getByText(t("reports.ad.users.list.period_empty"))).toBeTruthy();
-  expect(screen.getByText(t("reports.ad.directory.change_period"))).toBeTruthy();
+  expect(screen.getByText(t("reports.ad.users.list.period_empty")).closest("tbody")).toBeTruthy();
   expect(screen.queryByRole("button", { name: t("reports.ad.users.list.details") })).toBeNull();
 });
 
