@@ -78,7 +78,7 @@ internal sealed class ArchivePublisher
                     objects.QuarantinePartial(oldName);
                     throw;
                 }
-                var oldCompressed = ArchiveObjectStore.ReadBounded(oldPartial, existing.CompressedBytes);
+                var oldCompressed = objects.ReadBounded(oldPartial, existing.CompressedBytes);
                 objects.Publish(oldPartial, existing.ObjectLocation, oldCompressed);
                 var recovered = await manifest.MarkPublishedAsync(existing, ct);
                 _ = reader.ReadBlockRows(recovered);

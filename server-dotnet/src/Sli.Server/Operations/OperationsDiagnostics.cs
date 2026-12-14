@@ -8,7 +8,19 @@ namespace Sli.Server.Operations;
 public sealed partial class OperationsService
 {
     internal const string ArchiveRootAvailabilitySql = "select case when to_regclass('public.storage_v2_runtime_authorizations') is null then false else has_table_privilege(current_user,'public.storage_v2_runtime_authorizations','SELECT') end as available";
-    internal const string ArchiveRootSql = "select archive_root from public.storage_v2_runtime_authorizations where singleton=true";
+    internal const string ArchiveRootSql = """
+        select a.archive_root, a.revoked_at is null and a.expires_at>statement_timestamp()
+                 and a.authorized_at<=statement_timestamp() as valid,
+               sample.object_location, sample.compressed_bytes, encode(sample.archive_sha256,'hex') as archive_sha256
+        from public.storage_v2_runtime_authorizations a
+        left join lateral (
+            select object_location,compressed_bytes,archive_sha256
+            from public.storage_v2_archive_blocks
+            where archive_kind='event' and state='published'
+            order by first_event_id desc,last_event_id desc limit 1
+        ) sample on true
+        where a.singleton=true
+        """;
     async Task<JsonObject?> ArchiveRootStatusAsync(CancellationToken ct)
     {
         try {
@@ -16,7 +28,16 @@ public sealed partial class OperationsService
             if (!B(available.FirstOrDefault()?["available"])) return null;
             var row = (await queries.ReadAsync(ArchiveRootSql, ct)).SingleOrDefault();
             if (row is null) return null;
-            return new() { ["status"] = Storage.Archive.ArchiveObjectStore.SupportsRoot(S(row["archive_root"])) ? "ok" : "invalid_root" };
+            string root = S(row["archive_root"]);
+            if (!Storage.Archive.ArchiveObjectStore.SupportsRoot(root)) return new() { ["status"] = "invalid_root" };
+            if (!B(row["valid"])) return new() { ["status"] = "unavailable" };
+            if (row["object_location"] is null) return new() { ["status"] = "not_initialized" };
+
+            // A directory alone is never a witness for a legacy installation.
+            // Verify a bounded sample against the independent database digest.
+            var archive = new Storage.Archive.ArchiveObjectStore(root, initialize: false);
+            bool verified = archive.VerifySample(S(row["object_location"]), N(row["compressed_bytes"]), S(row["archive_sha256"]));
+            return new() { ["status"] = verified ? "sample_verified" : "unverified", ["volume_bound"] = false };
         }
         catch (Exception) when (!ct.IsCancellationRequested) { return new() { ["status"] = "unavailable" }; }
     }

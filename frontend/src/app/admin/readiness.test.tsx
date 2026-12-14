@@ -33,3 +33,18 @@ it.each(["ru", "en"] as const)("keeps the archive action and omits duplicate age
     if (locale === "en") expect(container.textContent).not.toMatch(/[А-Яа-яЁё]/);
   } finally { cleanup(); setLocale("ru"); vi.restoreAllMocks(); }
 });
+
+it.each([
+  ["not_initialized", "operations.readiness.archive.notInitialized"],
+  ["sample_verified", "operations.readiness.archive.sampleVerified"],
+  ["unverified", "operations.readiness.archive.metadataOnly"],
+] as const)("distinguishes archive evidence for %s", (status, message) => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  client.setQueryData(["v4", "operations", "readiness"], {
+    postgres: { available: true }, storage: {}, archive: { status, volume_bound: false },
+  });
+  render(<QueryClientProvider client={client}><ProjectReadinessPage/></QueryClientProvider>);
+  expect(screen.getByText(t(message))).toBeTruthy();
+  expect(screen.queryByText(t("operations.readiness.archive.unavailable"))).toBeNull();
+  expect(screen.queryByText(t("operations.readiness.archive.correctRoot"))).toBeNull();
+});

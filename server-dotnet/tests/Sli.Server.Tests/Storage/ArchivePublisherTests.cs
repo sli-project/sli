@@ -250,6 +250,44 @@ public sealed class ArchivePublisherTests
         Assert.Throws<InvalidDataException>(() => reader.ReadBlockRows(block with { RawBytes = ArchiveCodec.MaxRawBytes + 1 }));
     }
 
+    [Fact]
+    public async Task Existing_readers_and_writers_refuse_a_replaced_root_until_the_original_returns()
+    {
+        using var parent = new Scope();
+        Directory.CreateDirectory(parent.Root);
+        string root = Path.Combine(parent.Root, "archive");
+        string aside = Path.Combine(parent.Root, "detached");
+        var manifest = new MemoryManifest();
+        var publisher = new ArchivePublisher(root, manifest);
+        await publisher.PublishDirectAsync("first", [new() { ["id"] = 1L }], [], Token);
+        var block = Assert.Single(manifest.Blocks.Values);
+        var reader = new ArchiveReader(root, manifest);
+        Assert.Single(reader.ReadBlockRows(block));
+        Directory.Move(root, aside);
+        Assert.ThrowsAny<IOException>(() => reader.ReadBlockRows(block));
+        await Assert.ThrowsAnyAsync<IOException>(() => publisher.PublishDirectAsync("second", [new() { ["id"] = 2L }], [], Token));
+        Assert.False(Directory.Exists(root));
+        Directory.CreateDirectory(root);
+        Assert.ThrowsAny<IOException>(() => reader.ReadBlockRows(block));
+        await Assert.ThrowsAnyAsync<IOException>(() => publisher.PublishDirectAsync("second", [new() { ["id"] = 2L }], [], Token));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(root));
+        Assert.Single(manifest.Blocks);
+        Directory.Move(root, Path.Combine(parent.Root, "unrelated"));
+        Directory.Move(aside, root);
+        Assert.Single(reader.ReadBlockRows(block));
+        await publisher.PublishDirectAsync("second", [new() { ["id"] = 2L }], [], Token);
+        Assert.Equal(2, manifest.Blocks.Count);
+    }
+
+    [Fact]
+    public void Volume_guard_accepts_local_storage_and_rejects_a_changed_mount_or_device()
+    {
+        var original = new ArchiveDirectory(1, 2, 3);
+        original.RequireSameVolume(new(1, 4, 3));
+        Assert.Throws<IOException>(() => original.RequireSameVolume(new(1, 4, 5)));
+        Assert.Throws<IOException>(() => original.RequireSameVolume(new(8, 4, 3)));
+    }
+
     internal sealed class MemoryManifest : IArchiveManifestStore
     {
         internal readonly Dictionary<(Guid, string, int), ArchiveBlock> Blocks = [];
