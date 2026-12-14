@@ -8,6 +8,9 @@ internal sealed class ArchiveObjectStore
 {
     readonly string root;
     readonly Action<string> syncDirectory;
+    private ArchiveDirectory? opened;
+    readonly Dictionary<string,ArchiveDirectory> writerDirectories = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     internal static bool SupportsRoot(string root) => Path.IsPathFullyQualified(root);
     internal ArchiveObjectStore(string root, Action<string>? syncDirectory = null,bool initialize=true)
     {
@@ -15,11 +18,42 @@ internal sealed class ArchiveObjectStore
         if (!SupportsRoot(root)) throw new InvalidDataException("archive_root_absolute_required");
         this.root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         CheckAncestors(this.root);
-        if(!initialize) return;
-        Directory.CreateDirectory(this.root);
+        if (initialize && !Directory.Exists(this.root))
+        {
+            // An explicit first publication can create its leaf on the
+            // existing local filesystem. Do not reconstruct a missing parent.
+            string parent = Path.GetDirectoryName(this.root) ?? throw new IOException("archive_parent_missing");
+            var volume = ArchiveDirectory.Inspect(parent);
+            Directory.CreateDirectory(this.root);
+            volume.RequireSameVolume(ArchiveDirectory.Inspect(this.root));
+            if (ArchiveDirectory.Inspect(parent) != volume) throw new IOException("archive_medium_changed");
+        }
+        if (initialize || Directory.Exists(this.root)) opened = ArchiveDirectory.Inspect(this.root);
+        if (!initialize) return;
         foreach (var name in new[] { "staging", "published", "quarantine" })
-        { string path = Path.Combine(this.root, name); CheckAncestors(path); Directory.CreateDirectory(path); this.syncDirectory(this.root); }
+        {
+            CheckRoot();
+            string path = Path.Combine(this.root, name);
+            CheckAncestors(path);
+            Directory.CreateDirectory(path);
+            var current = ArchiveDirectory.Inspect(path);
+            CheckRoot().RequireSameVolume(current);
+            writerDirectories.Add(path, current);
+            this.syncDirectory(this.root);
+        }
+        CheckRoot();
     }
+    private ArchiveDirectory CheckRoot()
+    {
+        var current = ArchiveDirectory.Inspect(root);
+        // A reader may be constructed before its first block exists.
+        lock (writerDirectories)
+        {
+            if ((opened ??= current) != current) throw new IOException("archive_medium_changed");
+        }
+        return current;
+    }
+
     internal string Final(string name) => ObjectPath("published", name);
     internal string Partial(string name) => ObjectPath("staging", name + ".partial");
     string ObjectPath(string directory, string name)
@@ -36,29 +70,60 @@ internal sealed class ArchiveObjectStore
         if (relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) || Path.IsPathFullyQualified(relative))
             throw new InvalidDataException("archive_object_outside_root");
         CheckAncestors(absolute);
+        RequireDirectory(relative == "." ? root : Path.GetDirectoryName(absolute)!);
+    }
+
+    private void RequireDirectory(string directory)
+    {
+        var current = ArchiveDirectory.Inspect(directory);
+        CheckRoot().RequireSameVolume(current);
+        if (writerDirectories.TryGetValue(directory, out var pinned) && pinned != current)
+            throw new IOException("archive_directory_changed");
     }
     static void CheckAncestors(string path)
     {
         for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
         {
             // GetAttributes observes dangling symlinks too; File.Exists would silently miss them.
-            try { if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("archive_reparse_path_refused"); }
+            try { if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) throw new IOException("archive_reparse_path_refused"); }
             catch (FileNotFoundException) { }
             catch (DirectoryNotFoundException) { }
         }
     }
-    internal static byte[] ReadBounded(string path, long size)
+    internal bool VerifySample(string path, long size, string sha256)
+    {
+        if (size <= 256 * 1024)
+        {
+            if (!string.Equals(ArchiveCodec.Hash(ReadBounded(path, size)), sha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("archive_compressed_hash_mismatch");
+            return true;
+        }
+        RequirePath(path);
+        ArchiveDirectory.RequireRegularFile(path);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (size > ArchiveCodec.MaxCompressedBytes || file.Length != size
+            || Lifecycle.StorageLifecycleBoundedIo.FileIdentity(file.SafeFileHandle).Device != CheckRoot().Device)
+            throw new IOException("archive_sample_unavailable");
+        RequirePath(path);
+        return false;
+    }
+
+    internal byte[] ReadBounded(string path, long size)
     {
         if (size is < 1 or > ArchiveCodec.MaxCompressedBytes) throw new InvalidDataException("archive_compressed_out_of_bounds");
+        RequirePath(path);
+        ArchiveDirectory.RequireRegularFile(path);
         using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (Lifecycle.StorageLifecycleBoundedIo.FileIdentity(input.SafeFileHandle).Device != CheckRoot().Device)
+            throw new IOException("archive_medium_changed");
         if (input.Length != size) throw new InvalidDataException("archive_compressed_size_mismatch");
         byte[] bytes = new byte[checked((int)size)]; input.ReadExactly(bytes);
         if (input.ReadByte() != -1) throw new InvalidDataException("archive_compressed_size_mismatch");
+        RequirePath(path);
         return bytes;
     }
     internal void Verify(string path, byte[] expected)
     {
-        RequirePath(path);
         var bytes = ReadBounded(path, expected.Length);
         if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), SHA256.HashData(expected))) throw new InvalidDataException("archive_object_hash_mismatch");
     }
@@ -71,7 +136,7 @@ internal sealed class ArchiveObjectStore
     internal void SyncPublicationDirectories(string final)
     {
         RequirePath(final);
-        string staging = Path.Combine(root,"staging"); RequirePath(staging);
+        string staging = Path.Combine(root,"staging"); CheckAncestors(staging); RequireDirectory(staging);
         // A visible final object may be the result of a rename whose directory fsync failed.
         // Recovery must complete BOTH syncs before the database can expose it as published.
         syncDirectory(Path.GetDirectoryName(final)!); syncDirectory(staging);
@@ -93,7 +158,13 @@ internal sealed class ArchiveObjectStore
         else
         {
             using (var file = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            { file.Write(compressed); file.Flush(true); }
+            {
+                RequirePath(partial);
+                if (Lifecycle.StorageLifecycleBoundedIo.FileIdentity(file.SafeFileHandle).Device != CheckRoot().Device)
+                    throw new IOException("archive_medium_changed");
+                file.Write(compressed);
+                file.Flush(true);
+            }
             syncDirectory(Path.GetDirectoryName(partial)!);
             Verify(partial, compressed);
         }

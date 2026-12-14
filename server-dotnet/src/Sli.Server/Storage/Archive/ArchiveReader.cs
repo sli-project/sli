@@ -12,16 +12,16 @@ internal sealed class ArchiveReader(string? root, IArchiveManifestStore manifest
         ArchiveCodec.Kind(block.Kind);
         if ((requirePublished && block.State != "published") || block.State == "quarantined" || block.Version != 1 || block.Index < 0 || block.Rows is < 1 or > ArchiveCodec.MaxRows || block.FirstId <= 0 || block.LastId < block.FirstId)
             throw new InvalidDataException("archive_manifest_invalid");
-        if (objects is not null) objects.RequirePath(block.ObjectLocation);
-        else
+        var store = objects;
+        if (store is null)
         {
             // Link hydration can use the persisted manifest without a configured
             // archive root. Still reject relative paths and every reparse ancestor.
             if (block.Kind != "link_detail") throw new InvalidDataException("event_archive_root_required");
             if (!Path.IsPathFullyQualified(block.ObjectLocation)) throw new InvalidDataException("archive_object_outside_root");
-            new ArchiveObjectStore(Path.GetDirectoryName(block.ObjectLocation)!, initialize:false).RequirePath(block.ObjectLocation);
+            store = new ArchiveObjectStore(Path.GetDirectoryName(block.ObjectLocation)!, initialize:false);
         }
-        var compressed = ArchiveObjectStore.ReadBounded(block.ObjectLocation, block.CompressedBytes);
+        var compressed = store.ReadBounded(block.ObjectLocation, block.CompressedBytes);
         if (!string.Equals(ArchiveCodec.Hash(compressed), block.ArchiveSha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("archive_compressed_hash_mismatch");
         var raw = ArchiveCodec.Decompress(compressed, block.RawBytes);
         if (!string.Equals(ArchiveCodec.Hash(raw), block.RawSha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("archive_raw_hash_mismatch");

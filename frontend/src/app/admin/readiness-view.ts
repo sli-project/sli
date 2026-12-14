@@ -17,7 +17,14 @@ export function operationsReadinessView(data: PlatformReadiness): ReadinessCheck
   const postgresState = postgresOperationalState(data.postgres);
   const count = data.postgres.warnings?.length ?? 0;
   const checks: ReadinessCheckView[] = [];
-  if (data.archive && data.archive.status !== "ok") {
+  if (data.archive?.status === "unverified") {
+    checks.push({
+      key: "archive", name: t("operations.readiness.archive.name"),
+      state: t("operations.readiness.archive.unverified"),
+      meaning: t("operations.readiness.archive.metadataOnly"),
+      nextStep: t("operations.readiness.archive.verifyMedium"),
+    });
+  } else if (data.archive && !["ok", "not_initialized", "sample_verified"].includes(data.archive.status)) {
     const invalidRoot = data.archive.status === "invalid_root";
     checks.push({
       key: "archive", name: t("operations.readiness.archive.name"),

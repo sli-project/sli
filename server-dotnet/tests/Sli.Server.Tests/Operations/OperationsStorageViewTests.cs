@@ -184,12 +184,56 @@ public sealed class OperationsStorageViewTests
         using var app = await OperationsEndpointTests.Start();
         string root = foreign ? (OperatingSystem.IsWindows() ? "/var/lib/sli/synthetic" : @"D:\synthetic\archive") : Path.GetTempPath();
         app.Queries.Results[OperationsService.ArchiveRootAvailabilitySql] = new JsonArray(new JsonObject { ["available"] = true });
-        app.Queries.Results[OperationsService.ArchiveRootSql] = new JsonArray(new JsonObject { ["archive_root"] = root });
+        app.Queries.Results[OperationsService.ArchiveRootSql] = new JsonArray(new JsonObject { ["archive_root"] = root, ["valid"] = true });
         using var response = await app.Client.GetAsync("/api/v1/operations/overview?view=readiness", TestContext.Current.CancellationToken);
         var body = await OperationsEndpointTests.Body(response);
         Assert.True(response.IsSuccessStatusCode);
-        Assert.Equal(foreign ? "invalid_root" : "ok", (string?)body["archive"]?["status"]);
+        Assert.Equal(foreign ? "invalid_root" : "not_initialized", (string?)body["archive"]?["status"]);
         Assert.DoesNotContain(root, body["archive"]!.ToJsonString());
+    }
+
+    [Fact]
+    public async Task Readiness_probes_only_a_bounded_manifest_sample_without_creating_or_disclosing_data()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "sli-medium-" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(root, "published", "fixture.gz");
+        using var app = await OperationsEndpointTests.Start();
+        var ct = TestContext.Current.CancellationToken;
+        try
+        {
+            app.Queries.Results[OperationsService.ArchiveRootAvailabilitySql] = new JsonArray(new JsonObject { ["available"] = true });
+            async Task Status(string status, byte[] bytes)
+            {
+                string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+                app.Queries.Results[OperationsService.ArchiveRootSql] = new JsonArray(new JsonObject {
+                    ["archive_root"] = root, ["valid"] = true, ["object_location"] = path,
+                    ["compressed_bytes"] = bytes.Length, ["archive_sha256"] = digest
+                });
+                using var response = await app.Client.GetAsync("/api/v1/operations/overview?view=readiness", ct);
+                var archive = (await OperationsEndpointTests.Body(response))["archive"]!;
+                Assert.Equal(status, archive["status"]!.ToString());
+                if (status != "unavailable") Assert.False(archive["volume_bound"]!.GetValue<bool>());
+                Assert.DoesNotContain("sli-medium-", archive.ToJsonString());
+                Assert.DoesNotContain("fixture.gz", archive.ToJsonString());
+                Assert.DoesNotContain(digest, archive.ToJsonString());
+            }
+            byte[] data = [1, 2, 3];
+            await Status("unavailable", data);
+            Assert.False(Directory.Exists(root));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await Status("unavailable", data);
+            await File.WriteAllBytesAsync(path, data, ct);
+            await Status("sample_verified", data);
+            await File.WriteAllBytesAsync(path, [3, 2, 1], ct);
+            await Status("unavailable", data);
+            byte[] large = new byte[256 * 1024 + 1];
+            await File.WriteAllBytesAsync(path, large, ct);
+            large[0] = 1; // No claim about a digest outside the readiness budget.
+            await Status("unverified", large);
+            await File.WriteAllBytesAsync(path, data, ct);
+            await Status("sample_verified", data);
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
 
     [Fact]

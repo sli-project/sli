@@ -31,6 +31,10 @@ export function ProjectReadinessPage() {
           : query.isError ? <StateView state="unavailable" detail={query.error.message} onRetry={() => void query.refetch()}/>
             : checks?.length ? <DataTable columns={columns} rows={checks} rowKey={(row) => row.key} caption={t("operations.readiness.tableTitle")}/>
               : checks ? <p>{t("operations.readiness.noIssues")}</p> : null}
+    {allowed && access && !accessRequest?.error && query.isSuccess && query.data.archive?.status === "not_initialized"
+      ? <p>{t("operations.readiness.archive.notInitialized")}</p> : null}
+    {allowed && access && !accessRequest?.error && query.isSuccess && query.data.archive?.status === "sample_verified"
+      ? <p>{t("operations.readiness.archive.sampleVerified")}</p> : null}
   </section>;
 }
 
