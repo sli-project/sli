@@ -53,7 +53,9 @@ def test_notification_units_credentials_users_and_target(config):
     setup = units["sli-dotnet-notification-setup.service"]
     assert "LoadCredential=" not in setup
     assert "TemporaryFileSystem=/etc/sli:ro\n" in setup
-    assert "BindPaths=/etc/sli/secrets/notifications\n" in setup
+    mounts = [path for line in setup.splitlines() if line.startswith("BindPaths=")
+              for path in line.removeprefix("BindPaths=").split()]
+    assert "/etc/sli/secrets/notifications" in mounts
     for service in runtime.SERVICES:
         settings, _ = runtime.environment(service, config)
         assert not any(key in settings for key in ("SLI_NOTIFICATION_TELEGRAM_TOKEN", "SLI_NOTIFICATION_SMTP_PASSWORD"))
@@ -113,9 +115,13 @@ def test_native_backup_captures_notification_config_and_marker(tmp_path, monkeyp
     notifications.mkdir()
     for name in ("telegram.json", "smtp.json", "smtp.ready", "notification_telegram_token", "notification_smtp_password"):
         (notifications / name).write_bytes(b"synthetic")
+    weekly = directory / "weekly-notifications"
+    weekly.mkdir()
+    (weekly / "telegram-weekly-bindings.json").write_bytes(b"synthetic private state")
     sources = native_backup.secret_sources()
     assert {name for name in sources if name.startswith("notifications/")} == {
         "notifications/" + path.name for path in notifications.iterdir()}
+    assert weekly not in {path.parent for path in sources.values()}
     (notifications / "unapproved").write_bytes(b"synthetic")
     with pytest.raises(RuntimeError, match="native_backup_inventory_invalid"):
         native_backup.secret_sources()
