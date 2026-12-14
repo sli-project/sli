@@ -18,7 +18,7 @@ public sealed class DcThroughputTests : IDisposable
 {
     private readonly string _directory = Helpers.TempDirectory();
     private readonly TestAuthority _ca = new();
-    private readonly TestClock _clock = new();
+    private readonly RotationClock _clock = new();
     private readonly AgentOptions _options;
     private readonly List<SignedPacket> _sent = [];
     private readonly ITestOutputHelper _output;
@@ -43,6 +43,8 @@ public sealed class DcThroughputTests : IDisposable
     };
     private bool _loseReceipt;
     private bool _fileAuditSequenceGap;
+    private TimeSpan _checkInTime;
+    private TimeSpan _deliveryTime;
     private AgentRuntime? _runtime;
 
     public DcThroughputTests(ITestOutputHelper output)
@@ -88,9 +90,14 @@ public sealed class DcThroughputTests : IDisposable
             var path = request.RequestUri!.AbsolutePath;
             JsonObject result;
             if (path.EndsWith("/enroll", StringComparison.Ordinal)) result = _ca.Issue(AgentRuntime.CreateIdentityStore(_options));
-            else if (path.EndsWith("/identity", StringComparison.Ordinal)) result = _assignment;
+            else if (path.EndsWith("/identity", StringComparison.Ordinal))
+            {
+                _clock.Advance(_checkInTime);
+                result = _assignment;
+            }
             else if (path.EndsWith("/packets", StringComparison.Ordinal))
             {
+                _clock.Advance(_deliveryTime);
                 var packet = SignedPacket.FromJson(JsonNode.Parse(await request.Content!.ReadAsStringAsync()));
                 Assert.NotNull(identity);
                 using var publicKey = identity.Certificate.GetECDsaPublicKey()!;
@@ -254,6 +261,226 @@ public sealed class DcThroughputTests : IDisposable
                         .Replace("<EventID>4624</EventID>", "<EventID>2887</EventID>");
                 return new EventRow(xml, channel + "-bm-" + id);
             }).ToList());
+        }
+    }
+
+    private const string PowerShell = "Microsoft-Windows-PowerShell/Operational";
+
+    [Theory]
+    [InlineData(1, 64, 48, false)]
+    [InlineData(8, 760, 650, false)]
+    [InlineData(32, 760, 650, false)]
+    [InlineData(32, 760, 35, false)]
+    [InlineData(32, 430, 40, true)]
+    public async Task Full_security_and_powershell_drain_without_skipping_any_signed_position(
+        int packetBudget, int securityEnd, int powershellEnd, bool extended)
+    {
+        IReadOnlyList<string> channels = extended
+            ? [.. DcCursor.SupportedChannels, DcCursor.Ntlm, DcCursor.AuthenticationPolicy, DcCursor.SmbAudit]
+            : DcCursor.DfsChannels;
+        EnableChannels(packetBudget, channels);
+        if (extended)
+        {
+            _assignment["dc_audit_report_v1"] = true;
+            _assignment["dc_optional_logs"] = true;
+            _assignment["dc_ntlm_v1"] = true;
+            _assignment[DcAuditPlan.AuthSmbCapability] = true;
+        }
+        var source = new RotationSource(_clock, securityEnd, powershellEnd, simulateWait: false);
+        var runtime = Runtime(source);
+        for (int cycle = 0; cycle < 500; cycle++)
+        {
+            var status = await runtime.RunCycleAsync(CancellationToken.None);
+            Assert.Null(status.ErrorCode);
+            if (!runtime.ContinueImmediately) break;
+        }
+
+        Assert.False(runtime.ContinueImmediately,
+            $"Security={SentRecords("Security").Count()}, PowerShell={SentRecords(PowerShell).Count()}, reads={source.Reads.Count}.");
+        Assert.Equal(Enumerable.Range(1, securityEnd).Select(id => (long)id), SentRecords("Security"));
+        Assert.Equal(Enumerable.Range(1, powershellEnd).Select(id => (long)id), SentRecords(PowerShell));
+        Assert.All(channels, channel => Assert.Contains(channel, source.Reads));
+        Assert.Equal(Helpers.Now, _clock.Now);
+        Assert.Equal(Enumerable.Range(1, _sent.Count).Select(sequence => (long)sequence), _sent.Select(packet => packet.Envelope.Sequence));
+        Assert.Single(_sent, packet => packet.Payload["context"]?["ad_dc"]?["read_error"] is not null);
+        for (int index = 1; index < _sent.Count; index++)
+        {
+            var current = _sent[index];
+            Assert.Equal(_sent[index - 1].Envelope.CursorAfter, current.Envelope.CursorBefore);
+            var previous = DcCursor.Parse(current.Envelope.CursorBefore);
+            var next = channels[previous.Next];
+            var repeat = channels[(previous.Next + channels.Count - 1) % channels.Count];
+            Assert.Contains(PacketChannel(current), new[] { next, repeat });
+        }
+        int startingSecurityRun = _sent.TakeWhile(packet => PacketChannel(packet) == "Security").Count();
+        Assert.InRange(startingSecurityRun, packetBudget == 1 ? 2 : 10, packetBudget == 1 ? 4 : 48);
+    }
+
+    [Fact]
+    public async Task Stale_security_gets_more_service_than_near_tail_powershell_with_realistic_waits()
+    {
+        EnableChannels(32, DcCursor.DfsChannels);
+        _assignment["collection_policy"]!["rate_limit_per_minute"] = AdDcConfig.DefaultRateLimitPerMinute;
+        _checkInTime = TimeSpan.FromMilliseconds(300);
+        _deliveryTime = TimeSpan.FromMilliseconds(55);
+        var source = new RotationSource(_clock, securityEnd: 100_000, powershellEnd: 100_000, simulateWait: true);
+        var runtime = Runtime(source);
+        int passes = 0;
+        var from = _clock.Now;
+        while (_clock.Now - from < TimeSpan.FromSeconds(75) && passes < 150)
+        {
+            int emptyBefore = source.EmptyOrFailedReads;
+            var status = await runtime.RunCycleAsync(CancellationToken.None);
+            Assert.Null(status.ErrorCode);
+            Assert.False(status.DeliveryFailed);
+            Assert.True(runtime.ContinueImmediately);
+            if (source.EmptyOrFailedReads - emptyBefore > 2) source.PassesWithMoreThanTwoEmptyReads++;
+            passes++;
+        }
+        var seconds = (_clock.Now - from).TotalSeconds;
+        long security = SentRecords("Security").LongCount();
+        long powershell = SentRecords(PowerShell).LongCount();
+        var maxGap = DcCursor.DfsChannels.Max(channel => source.MaximumAbsence(channel, from, _clock.Now));
+        _output.WriteLine("7 channels, {0} actual signed packets, {1:F1} virtual seconds, {2} check-ins; Security {3:F0} events/min, PowerShell {4:F0} events/min; {5} empty/failed polls, longest channel wait {6:F1}s",
+            _sent.Count, seconds, passes, security * 60 / seconds, powershell * 60 / seconds, source.EmptyOrFailedReads, maxGap.TotalSeconds);
+        Assert.All(DcCursor.DfsChannels, channel => Assert.Contains(channel, source.Reads));
+        Assert.True(security > powershell * 3 / 2);
+        Assert.True(security * 60 / seconds >= 600);
+        Assert.True(powershell * 60 / seconds >= 150);
+        Assert.InRange(maxGap, TimeSpan.Zero, TimeSpan.FromSeconds(60));
+        Assert.Equal(0, source.PassesWithMoreThanTwoEmptyReads);
+    }
+
+    [Fact]
+    public async Task Steady_seven_channel_capture_exceeds_the_measured_historical_security_ingress()
+    {
+        EnableChannels(32, DcCursor.DfsChannels);
+        _assignment["collection_policy"]!["rate_limit_per_minute"] = AdDcConfig.DefaultRateLimitPerMinute;
+        _checkInTime = TimeSpan.FromMilliseconds(1800);
+        _deliveryTime = TimeSpan.FromMilliseconds(55);
+        var source = new RotationSource(_clock, securityEnd: 100_000, powershellEnd: 100_000, simulateWait: true)
+        {
+            MixedPowerShellTail = true,
+        };
+        var runtime = Runtime(source);
+        int idlePolls = 0;
+        var measurements = new Dictionary<string, (int Packets, long Records)>();
+        int before = 0;
+        var started = _clock.Now;
+        for (int phase = 0; phase < 2; phase++)
+        {
+            var end = _clock.Now.AddSeconds(phase == 0 ? 45 : 150);
+            while (_clock.Now < end)
+            {
+                var status = await runtime.RunCycleAsync(CancellationToken.None);
+                Assert.Null(status.ErrorCode);
+                Assert.False(status.DeliveryFailed);
+                if (!runtime.ContinueImmediately)
+                {
+                    if (phase != 0) idlePolls++;
+                    _clock.Advance(Backoff.Delay(runtime.IntervalSeconds, 0));
+                }
+            }
+            if (phase != 0) continue;
+            before = _sent.Count;
+            started = _clock.Now;
+        }
+        foreach (var bucket in _sent.Skip(before).GroupBy(PacketChannel))
+            measurements[bucket.Key] = (bucket.Count(), bucket.Sum(packet => packet.Envelope.RecordCount));
+        var elapsed = (_clock.Now - started).TotalMinutes;
+        var (securityPackets, securityRecords) = measurements.GetValueOrDefault("Security");
+        var (psPackets, psRecords) = measurements.GetValueOrDefault(PowerShell);
+        double SecAverage(long count, int packets) => packets == 0 ? 0 : (double)count / packets;
+        var maxGap = DcCursor.DfsChannels.Max(channel => source.MaximumAbsence(channel, started, _clock.Now));
+        _output.WriteLine("7 channels in steady state, {0:F2} virtual min; Security {1:F0} events/min ({2:F1}/packet); PowerShell {3:F0} events/min ({4:F1}/packet); {5} normal-paced idle polls; longest channel wait {6:F1}s",
+            elapsed, securityRecords / elapsed, SecAverage(securityRecords, securityPackets), psRecords / elapsed,
+            SecAverage(psRecords, psPackets), idlePolls, maxGap.TotalSeconds);
+        Assert.InRange(SecAverage(securityRecords, securityPackets), 18, 25);
+        Assert.InRange(SecAverage(psRecords, psPackets), 5, 8);
+        Assert.True(securityRecords / elapsed >= 1225);
+        Assert.True(psRecords / elapsed >= 20);
+        Assert.InRange(maxGap, TimeSpan.Zero, TimeSpan.FromSeconds(60));
+        Assert.Equal(0, idlePolls);
+    }
+
+    private void EnableChannels(int packetBudget, IReadOnlyList<string> channels)
+    {
+        _assignment["assigned_modules"]![0]!["config"]!["channels"] = new JsonObject(channels.Select(channel =>
+            KeyValuePair.Create(channel, (JsonNode?)JsonValue.Create(true))));
+        _assignment["collection_policy"]!["batch_size"] = packetBudget;
+    }
+
+    private static string PacketChannel(SignedPacket packet) => packet.Payload["header"]!["channel"]!.GetValue<string>();
+
+    private IEnumerable<long> SentRecords(string channel) => _sent.Where(packet => PacketChannel(packet) == channel)
+        .SelectMany(packet => packet.Payload["records"]!.AsArray()).Select(row => row!["record_id"]!.GetValue<long>());
+
+    private sealed class RotationClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = Helpers.Now;
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override DateTimeOffset GetUtcNow() => Now;
+        public override long GetTimestamp() => _timestamp;
+
+        public void Advance(TimeSpan duration)
+        {
+            _timestamp += duration.Ticks;
+            Now += duration;
+        }
+    }
+
+    private sealed class RotationSource(RotationClock clock, int securityEnd, int powershellEnd, bool simulateWait) : IEventLogSource
+    {
+        public List<string> Reads { get; } = [];
+        public int EmptyOrFailedReads { get; private set; }
+        public int PassesWithMoreThanTwoEmptyReads { get; set; }
+        public bool MixedPowerShellTail { get; init; }
+        private readonly Dictionary<string, DateTimeOffset> _firstRead = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, DateTimeOffset> _lastRead = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, TimeSpan> _maxGap = new(StringComparer.Ordinal);
+        private bool _failedDirectoryOnce;
+        private int _powerShellReads;
+
+        public TimeSpan MaximumReadGap(string channel) => _maxGap.GetValueOrDefault(channel);
+        public TimeSpan MaximumAbsence(string channel, DateTimeOffset start, DateTimeOffset end) =>
+            _firstRead.TryGetValue(channel, out var first)
+                ? new[] { MaximumReadGap(channel), first - start, end - _lastRead[channel] }.Max()
+                : end - start;
+
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit)
+        {
+            Reads.Add(channel);
+            _firstRead.TryAdd(channel, clock.Now);
+            if (_lastRead.TryGetValue(channel, out var previous))
+            {
+                var gap = clock.Now - previous;
+                if (gap > MaximumReadGap(channel)) _maxGap[channel] = gap;
+            }
+            _lastRead[channel] = clock.Now;
+            var firstRecord = (int)(progress.RecordId ?? 0);
+            int remaining = Math.Max(0, (channel == "Security" ? securityEnd : channel == PowerShell ? powershellEnd : 0) - firstRecord);
+            int count = Math.Min(limit, remaining);
+            if (channel == PowerShell && MixedPowerShellTail && ++_powerShellReads % 5 == 0)
+                count = Math.Min(count, 4);
+            if (count == 0) EmptyOrFailedReads++;
+            if (simulateWait)
+                clock.Advance(count > 0 ? TimeSpan.FromMilliseconds(160) : TimeSpan.FromSeconds(progress.SinceUtc is null ? 1 : 5));
+            if (channel == "Directory Service" && !_failedDirectoryOnce)
+            {
+                _failedDirectoryOnce = true;
+                throw new EventLogReadException(new("Synthetic", null, null, channel, progress.RecordId, false, "read"));
+            }
+            var eventTime = Iso8601.Format(clock.Now - (channel == "Security" ? TimeSpan.FromHours(3) : TimeSpan.FromMinutes(2)));
+            return new SourceBatch(Enumerable.Range(firstRecord + 1, count).Select(id =>
+            {
+                int filler = !MixedPowerShellTail ? 1050 : channel == "Security" ? 430 : 2600;
+                var xml = AdDcModuleTests.Xml(id, channel, new string('x', filler)).Replace("2026-10-07T00:00:00Z", eventTime);
+                if (channel == PowerShell)
+                    xml = xml.Replace("Microsoft-Windows-Security-Auditing", "Microsoft-Windows-PowerShell")
+                        .Replace("<EventID>4624</EventID>", "<EventID>4104</EventID>");
+                return new EventRow(xml, channel + "-bm-" + id);
+            }).ToArray());
         }
     }
 
