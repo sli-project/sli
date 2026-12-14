@@ -30,10 +30,29 @@ afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); });
 describe("Network Policy Server audit", () => {
   it.each(["ru", "en"] as const)("keeps a gated NPS module unavailable in %s", async (locale) => {
     setLocale(locale);
-    vi.spyOn(api, "npsAuditPlan").mockResolvedValue({ ...plan, availability: "hidden", can_enable: false, windows: null });
+    vi.spyOn(api, "npsAuditPlan").mockResolvedValue({ ...plan, availability: "hidden", can_enable: false, windows: null,
+      security_packet: { state: "received" }, accounting_packet: { state: "received" } });
     view();
     expect(await screen.findByText(t("agents.npsAudit.availability.hidden"))).toBeTruthy();
     expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByText(t("agents.npsAudit.packet.note"))).toBeNull();
+    expect(screen.queryByText(t("agents.npsAudit.packet.accountingNote"))).toBeNull();
+  });
+
+  it.each(["ru", "en"] as const)("separates a late Security poll from a recent packet and Accounting in %s", async (locale) => {
+    setLocale(locale);
+    vi.spyOn(api, "npsAuditPlan").mockResolvedValue({
+      ...plan, security_packet: { state: "received", received_at: "2026-12-14T03:05:00Z",
+        observed_at: "2026-12-14T01:00:00Z", observation_stale: true },
+      accounting_packet: { state: "paused" },
+    });
+    view();
+    expect(await screen.findByText(t("agents.npsAudit.packet.note"))).toBeTruthy();
+    expect(screen.getByText(t("agents.npsAudit.packet.active"))).toBeTruthy();
+    expect(screen.getByText(t("agents.npsAudit.packet.lastCheckOld"))).toBeTruthy();
+    expect(screen.getByText(t("agents.npsAudit.packet.paused"))).toBeTruthy();
+    expect(screen.queryByText(t("agents.npsAudit.packet.accountingNote"))).toBeNull();
+    expect(screen.getByText(t("agents.npsAudit.failureMissing"))).toBeTruthy();
   });
 
   it("previews the fixed success and failure setting and leaves the Accounting stream independent", async () => {

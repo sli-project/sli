@@ -78,6 +78,17 @@ internal sealed class AgentNpsAuditPlanService(IAgentControlAudit audit, IConfig
             plan["plan_sha256"] = digest;
             plan["observed_at"] = current?["reported_at"]?.DeepClone();
             plan["accounting_checked_at"] = flags.Accounting ? current?["accounting_checked_at"]?.DeepClone() : null;
+            // These are observations about transport, outside of the signed Windows plan.
+            if (action == "inspect" && active && (flags.Nps || flags.Accounting))
+            {
+                var now = AgentControlJson.Now();
+                if (flags.Nps)
+                    plan["security_packet"] = await NpsPacketStatus.ReadAsync(db, tx, id, agent,
+                        NpsPolicy.Nps, windows is not null, now, ct);
+                if (flags.Accounting)
+                    plan["accounting_packet"] = await NpsPacketStatus.ReadAsync(db, tx, id, agent,
+                        NpsPolicy.Accounting, current is not null, now, ct);
+            }
             return AgentControlJson.Element(plan);
         }
         if (AgentControlJson.String(payload.GetProperty("plan_sha256")) != digest)
@@ -167,8 +178,7 @@ internal sealed class AgentNpsAuditPlanService(IAgentControlAudit audit, IConfig
     {
         var report = probe[Observation] as JsonObject;
         var revision = agent["policy_revision"]?.GetValue<long>();
-        var interval = agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60;
-        var freshness = TimeSpan.FromSeconds(Math.Clamp(interval * 3L, 900, 3600));
+        var freshness = NpsPacketStatus.Freshness(agent);
         return report is not null && agent["applied_policy_revision"]?.GetValue<long>() == revision
             && report["policy_revision"]?.GetValue<long>() == revision
             && Iso8601.TryParseUtc(report["reported_at"]?.ToString(), out var at) && at <= now && now - at <= freshness ? report : null;

@@ -6,6 +6,7 @@ using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents.ClientControl;
 using Sli.Server.Agents.Control;
+using Sli.Server.Agents.Ingress;
 using Xunit;
 using AgentIdentity = Sli.Server.Agents.AgentIdentity;
 
@@ -101,6 +102,7 @@ public sealed class AgentNpsAuditPlanPostgresTests
         var blocked = await Send(Body("enable", 1));
         Assert.Equal("module_disabled", blocked.GetProperty("availability").GetString());
         Assert.False(blocked.GetProperty("can_apply").GetBoolean());
+        Assert.False((await Send(Body("inspect", 1))).TryGetProperty("security_packet",out _));
 
         // Model a future admitted NPS assignment only in this disposable fixture.
         // The standard product's SQL gate is exercised above and remains unchanged.
@@ -130,6 +132,83 @@ public sealed class AgentNpsAuditPlanPostgresTests
         Assert.False((await Send(Body("inspect", 1))).GetProperty("can_enable").GetBoolean());
         await Report(1);
         var first = await Preview("enable", 1, true);
+        async Task<JsonElement> Inspect() => (await Send(Body("inspect", 1))).GetProperty("security_packet");
+        Assert.Equal("unconfirmed",(await Inspect()).GetProperty("state").GetString());
+        async Task Packet(long sequence, string revision = "1", int age = 0, string source = "nps-example",
+            int pollAge = 0, Guid? registration = null, RadiusCursor? accounting = null)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var committed = now.AddMinutes(-age);
+            string id = (registration ?? agent).ToString("D");
+            var cursor = accounting is null ? new Cursor("bookmark", """{"record_id":null,"bookmark":"","generation":"1"}""")
+                : new Cursor("file_offset",accounting.ToJson().ToJsonString());
+            string module = accounting is null ? NpsPolicy.Nps : NpsPolicy.Accounting;
+            var envelope = new Envelope(Guid.NewGuid().ToString("D"), id, source, module, "1.0.0", revision,
+                accounting?.StreamId ?? "Security", id, sequence, Cursor.Start(cursor.Strategy), cursor,
+                CollectionPacket.Contract,new string('c',64),0,40,Iso8601.Format(committed.AddMinutes(-pollAge)), "not_proven",0,0);
+            await using var write = new NpgsqlCommand("""
+                insert into public.sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at)
+                values(@registration,@module,@seq,@id,@digest,@env::jsonb,@receipt::jsonb,@at)
+                """,owner);
+            write.Parameters.AddWithValue("registration",registration ?? agent);
+            write.Parameters.AddWithValue("module",module);
+            write.Parameters.AddWithValue("seq",sequence);
+            write.Parameters.AddWithValue("id",Guid.Parse(envelope.PacketId));
+            write.Parameters.AddWithValue("digest",Packets.Digest(envelope.ToJson()));
+            write.Parameters.AddWithValue("env",envelope.ToJson().ToJsonString());
+            write.Parameters.AddWithValue("receipt",AgentReceipt.Make(envelope,"committed",null,committed).ToJsonString());
+            write.Parameters.AddWithValue("at",committed);
+            await write.ExecuteNonQueryAsync(ct);
+        }
+
+        await Packet(1,registration:replacement);
+        Assert.Equal("unconfirmed",(await Inspect()).GetProperty("state").GetString());
+        await Packet(1,pollAge:70);
+        var empty = await Inspect();
+        Assert.Equal("received",empty.GetProperty("state").GetString());
+        Assert.True(empty.GetProperty("observation_stale").GetBoolean());
+        Assert.Equal(new[]{"observation_stale","observed_at","received_at","state"},
+            empty.EnumerateObject().Select(p=>p.Name).Order(StringComparer.Ordinal));
+        Assert.False((await Send(Body("inspect", 1), selected: new AgentNpsAuditPlanService(audit,betaConfig)))
+            .TryGetProperty("security_packet",out _));
+        await Packet(2,source:"old-assignment");
+        Assert.Equal("unconfirmed",(await Inspect()).GetProperty("state").GetString());
+        await Packet(3,revision:"2");
+        Assert.Equal("unconfirmed",(await Inspect()).GetProperty("state").GetString());
+        await Packet(4,age:70);
+        Assert.Equal("stale",(await Inspect()).GetProperty("state").GetString());
+        // The transport lookup is independent of route admission. An Accounting
+        // receipt must never appear on a Security-only assignment.
+        var initial = new RadiusCursor("radius-one","radius-accounting","binding-one","file-one",0,null);
+        await Packet(1,source:initial.SourceId,accounting:initial);
+        Assert.False((await Send(Body("inspect",1))).TryGetProperty("accounting_packet",out _));
+        var account = new JsonObject
+        {
+            ["status"]="active", ["applied_collection_state"]="active", ["policy_revision"]=1L, ["applied_policy_revision"]=1L,
+            ["host_id"]=agent.ToString("D"), ["assigned_modules"]=new JsonArray(new JsonObject
+            {
+                ["enabled"]=true, ["module_id"]=NpsPolicy.Accounting, ["config"]=new JsonObject
+                {
+                    ["source_instance_id"]=initial.SourceId, ["accounting_directory"]="synthetic",
+                    ["subscription_id"]="synthetic", ["source_timezone_id"]="UTC", ["source_utc_offset_minutes"]=0,
+                    ["initial_cursor"]=initial.ToJson(),
+                }
+            }),
+        };
+        async Task<JsonObject> Accounting()
+        {
+            await using var tx = await app.BeginTransactionAsync(ct);
+            return await NpsPacketStatus.ReadAsync(app, tx, agent, account, NpsPolicy.Accounting, true, DateTimeOffset.UtcNow, ct);
+        }
+        Assert.Equal("received",(await Accounting())["state"]!.ToString());
+        Assert.False((await Accounting()).ContainsKey("observed_at"));
+        await Packet(2,source:initial.SourceId,accounting:initial with { TransportBinding="another" });
+        Assert.Equal("unconfirmed",(await Accounting())["state"]!.ToString());
+        account["applied_collection_state"]="paused";
+        account["collection_policy"]=new JsonObject { ["state"]="paused" };
+        Assert.Equal("paused",(await Accounting())["state"]!.ToString());
+        account["applied_policy_revision"]=0L;
+        Assert.Equal("pending",(await Accounting())["state"]!.ToString());
         await Report(1); // polling time alone leaves the preview applicable
         Assert.True(JsonNode.DeepEquals(first, await Preview("enable", 1, true)));
         await Report(1, "managed_by_gpo");
@@ -165,6 +244,9 @@ public sealed class AgentNpsAuditPlanPostgresTests
         Assert.False(restored.GetProperty("can_restore").GetBoolean());
         Assert.Null((await CheckIn(agent, npsSupport: false))[NpsWindowsAudit.Capability]);
         await AssertMarkers(workstation: true, nps: false);
+        var inactive = await Send(Body("inspect", 3));
+        Assert.Equal("pending",inactive.GetProperty("security_packet").GetProperty("state").GetString());
+        Assert.False(inactive.GetProperty("security_packet").TryGetProperty("received_at",out _));
     }
 
     [Fact]
