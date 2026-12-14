@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { localeRuntime, setLocale } from "../i18n";
-import { dayKey, formatDate, formatDateTime, formatRelative, formatTableTime, localDateTimeToUtc, utcToLocalDateTimeInput } from "./date-time";
+import { createDateTimeFormatter, dayKey, formatDate, formatDateTime, formatRelative, formatTableTime, localDateTimeToUtc, utcToLocalDateTimeInput } from "./date-time";
 
 beforeEach(() => { vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); });
 
@@ -55,6 +55,30 @@ describe("one format per interface language", () => {
   afterEach(() => { setLocale("ru"); vi.restoreAllMocks(); });
   const use = (locale: "ru" | "en") => { vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale(locale); };
   const value = "2026-10-21T14:05:00Z";
+
+  it("reuses formatters for a page without sharing rows, zones or locales", () => {
+    use("ru");
+    const original = Intl.DateTimeFormat;
+    const constructors = vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function (locales, options) {
+      return new original(locales, options);
+    });
+    const date = createDateTimeFormatter("America/Los_Angeles", { withTime: false, withYear: false });
+    const clock = createDateTimeFormatter("America/Los_Angeles", { timeOnly: true, seconds: true });
+    for (let second = 0; second < 50; second++) {
+      const instant = new Date(Date.UTC(2026, 9, 21, 1, 0, second));
+      expect(date(instant)).toBe("20.10");
+      expect(clock(instant)).toBe(`18:00:${String(second).padStart(2, "0")}`);
+    }
+    expect(constructors).toHaveBeenCalledTimes(2);
+    expect(date("2026-10-21")).toBe("21.10");
+    expect(date("2026-02-30")).toBe("—");
+    expect(clock(null)).toBe("—");
+    setLocale("en");
+    expect(date(value)).toBe("Oct 21");
+    const other = createDateTimeFormatter("Asia/Bangkok", { timeOnly: true, seconds: true });
+    expect(other(value)).toBe("21:05:00");
+    expect(clock(value)).toBe("07:05:00");
+  });
 
   it("ru: dd.mm.yyyy, hh:mm", () => {
     use("ru");

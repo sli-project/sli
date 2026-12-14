@@ -129,7 +129,12 @@ export function ReportRenderer({ reportKey, initialSearch, startScreen, ...tabs 
   const firstAdSource = useFirstAdSource(search, Boolean(vpnNeedsFirstDomain)
     || (AD_DOMAIN_REPORTS.has(reportKey) && definition.isSuccess
       && definition.data.default_domain_state !== "available" && !definition.data.filter_options?.domain?.length));
-  if (definition.isLoading || firstAdSource === undefined) return <ReportLayout title={t(startScreen ? "shell.nav.problems" : "reports.renderer.loading_title")} state="loading"/>;
+  const changesRoute = reportKey === "security.events.chains" && search.get("category") !== "authentication"
+    && !["4624", "4625", "4771", "4776"].includes(search.get("event_id") ?? "");
+  // DomainChanges supplies its own permitted domains. Avoid mounting the workspace
+  // picker and fetching /api/v1/domains just for the loading placeholder.
+  if (definition.isLoading || firstAdSource === undefined) return <ReportLayout showDomain={!changesRoute}
+    title={t(startScreen ? "shell.nav.problems" : "reports.renderer.loading_title")} state="loading"/>;
   if (definition.error || !definition.data) {
     const { state, detail } = errorState(definition.error);
     if (state === "denied") return <ReportDenied reportKey={reportKey} title={startScreen ? t("shell.nav.problems") : undefined} reason={detail} page/>;
@@ -146,11 +151,8 @@ export function ReportRenderer({ reportKey, initialSearch, startScreen, ...tabs 
     }/> : <FirstAdSource/>}/>;
   if (reportKey === "events.journal") return <EventJournal definition={definition.data} initialSearch={initialSearch}/>;
   if (reportKey === "workstations.overview") return <WorkstationsReport definition={definition.data} initialSearch={initialSearch}/>;
-  if (reportKey === "security.events.chains" && definition.data.params.some(({ key }) => key === "changes_view")) {
-    const search = new URLSearchParams(initialSearch ?? window.location.search);
-    if (search.get("category") !== "authentication" && !["4624", "4625", "4771", "4776"].includes(search.get("event_id") ?? ""))
-      return <DomainChanges definition={definition.data} initialSearch={initialSearch}/>;
-  }
+  if (changesRoute && definition.data.params.some(({ key }) => key === "changes_view"))
+    return <DomainChanges definition={definition.data} initialSearch={initialSearch}/>;
   if (reportKey === "ad.gpo.v2" && definition.data.views.some((view) => view.component === "gpo.policy-list"))
     return <GpoPolicyReport definition={definition.data} search={initialSearch}/>;
   if (reportKey === "security.problems" && (startScreen || definition.data.params.some(({ key }) => key === "queue_view")))
