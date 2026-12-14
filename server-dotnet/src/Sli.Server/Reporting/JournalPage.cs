@@ -70,6 +70,15 @@ internal static partial class JournalPage
         bool hasDefinitionFilters = sql.Predicates.Count != 0;
         var filters = new Dictionary<string, string>();
         string search = query.GetValueOrDefault("q", "").Trim();
+        // A validation code names the validation itself, even when a failed
+        // logon would otherwise absorb it as a companion.
+        long? searchCode = options.Pivot.Length == 0 && long.TryParse(search, NumberStyles.None,
+            CultureInfo.InvariantCulture, out long code) ? code : null;
+        if (searchCode == 4776 && options.EventCode is null or 4776)
+        {
+            options = options with { EventCode = searchCode };
+            search = "";
+        }
         string server = query.GetValueOrDefault("server", "");
         if (technical && server.Length > 0) filters["server"] = server;
         if (security && query.TryGetValue("view", out var oldView) && oldView is "attention" or "tasks" && options.View == oldView) filters["view"] = oldView;
@@ -123,12 +132,11 @@ internal static partial class JournalPage
                 ? "event.event_id=4625 and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'"
                   + $" and (event.id=any({sql.Parameter(failures.EventIds)}) or event.summary_key=any({sql.Parameter(failures.SummaryKeys)}))"
                 : "false");
-        long? searchCode = options.Pivot.Length == 0 && long.TryParse(search, NumberStyles.None,
-            CultureInfo.InvariantCulture, out long code) ? code : null;
-        long[]? searchKinds = security && searchCode is { } eventId ? eventId switch
+        bool validationCode = options.EventCode == 4776 && search.Length == 0;
+        long[]? searchKinds = security && (validationCode ? options.EventCode : searchCode) is { } eventId ? eventId switch
         {
             4624 or 4672 => [4624, 4672],
-            4625 or 4776 => [4625, 4776],
+            4625 => [4625, 4776],
             _ => [eventId],
         } : null;
         bool indexedSearch = search.Length > 0 && searchCode is null && accounts && technical && !workstation
@@ -287,6 +295,56 @@ internal static partial class JournalPage
                 duplicate, StringComparison.Ordinal)).ToArray();
         }
         string source = string.Join("\nunion all\n", sources.Select(part => $"({part})"));
+        bool validation = pairActions && validationCode &&
+            options.View == "all" && options.Finding is null && !workstation && hideAccess is null &&
+            !hasDefinitionFilters && options.Expand is null && !options.SourceExport &&
+            start >= boundary;
+        bool validationSummary = validation && summaryOnly && end - start <= TimeSpan.FromDays(1);
+        bool validationPage = validation && pageOnly;
+        if (validationPage)
+        {
+            // Resolve identical inputs once in the page window. Expand the exact
+            // identities again before sorting, grouping and linking evidence.
+            source = $"""
+                select array_agg(id order by time_created_utc,id) as ids,
+                       array_agg(time_created_utc order by time_created_utc,id) as stamps,
+                       array_agg(first_seen_utc order by time_created_utc,id) as first_seen,
+                       array_agg(last_seen_utc order by time_created_utc,id) as last_seen,
+                       event_id,domain_id,actor,target,source,computer,method,outcome,fields,server_id,channel,provider_name,
+                       day,event_count,summary_key
+                from ({source}) inputs
+                group by event_id,domain_id,actor,target,source,computer,method,outcome,fields,server_id,channel,provider_name,
+                         day,event_count,summary_key
+                """;
+        }
+        if (validationSummary)
+        {
+            // A rolling day can touch 145 UTC ten-minute buckets. Combine identical
+            // inputs before resolving names and addresses. Keep all origin fields
+            // for the normal server join and grant predicates below. Retained facts
+            // still use the exact hot/cold anti-join, and counted attempts keep
+            // their own row regardless of the number of attempts.
+            string bucket = $"""
+                (date_part('epoch',date_bin(interval '10 minutes',time_created_utc,timestamptz 'epoch')
+                    - date_bin(interval '10 minutes',{from}::timestamptz,timestamptz 'epoch'))/600)::int
+                """;
+            string mask = $"set_bit(0::bit(145),{bucket},1)";
+            source = $"""
+                select min(id) as id,min(time_created_utc) as time_created_utc,event_id,domain_id,
+                       actor,null::text as target,source,computer,method,outcome,
+                       jsonb_build_object('Workstation',fields->>'Workstation') as fields,
+                       (method->>'$server_id')::bigint as server_id,method->>'$channel' as channel,
+                       method->>'$provider' as provider_name,null::date as day,count(*) as event_count,
+                       min(time_created_utc) as first_seen_utc,max(time_created_utc) as last_seen_utc,
+                       ''::text as summary_key,bit_or({mask}) as buckets
+                from ({sources[0]}) hot
+                group by event_id,domain_id,actor,source,computer,method,outcome,fields->>'Workstation'
+                union all
+                select retained.*,{mask} as buckets
+                from ({string.Join("\nunion all\n", sources.Skip(1).Select(part => $"({part})"))}) retained
+                """;
+            await db.QueryAsync("set local max_parallel_workers_per_gather=4", [], ct);
+        }
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
         static string ScopedSource(string name = "short_events") => $"""
@@ -406,9 +464,10 @@ internal static partial class JournalPage
         // Fixed service events cannot appear in the overview or pair with its logons.
         string eventWhere = overview is null ? where : where + (where.Length == 0 ? " where " : " and ") + $"not ({fixedService})";
         string ScopedRows(string name, string rowFilter, bool resolveLocalAccount = true) => $"""
-                select event.id,event.time_created_utc,event.event_id,event.domain_id,event.server_id,
+                select {(validationPage ? "" : "event.id,event.time_created_utc,")}event.event_id,event.domain_id,event.server_id,
+                       {(validationSummary ? "event.buckets," : "")}
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
-                       event.day,event.event_count,event.first_seen_utc,event.last_seen_utc,event.summary_key,
+                       event.day,event.event_count,{(validationPage ? "" : "event.first_seen_utc,event.last_seen_utc,")}event.summary_key,
                        event.fields ? 'failed_logon_samples' as journal_failed_logon_count,
                        event.fields->'failed_logon_samples' as journal_failed_logon_samples,
                        event.fields->'failed_logon_finding_id' as journal_failed_logon_finding,
@@ -451,24 +510,35 @@ internal static partial class JournalPage
         // A numeric summary still needs both witnesses, their service classification,
         // the exact ACL, and (when collapsed) the repeat key. Don't materialize the
         // display payload or evaluate unrelated field projections for a whole day.
-        bool numericSummary = summaryOnly && pairActions && searchCode is 4624 or 4672 or 4771 &&
+        bool numericSummary = validationSummary || summaryOnly && pairActions && searchCode is 4624 or 4672 or 4771 &&
             options.View == "all" && options.Finding is null && !stationActivity &&
             options.Expand is null && !options.SourceExport;
-        // The summaries above never include a 4625/4776 pair. Their only
-        // possible repeating action is a 4624, with or without its 4672.
+        // None of these summaries includes a 4625/4776 pair.
         string projection = numericSummary ? $"""
             id,time_created_utc,event_id,domain_id,server_id,channel,({NativeSecurity}) as native_security,event_count,
             journal_category,journal_result,journal_search_match,logon_session,journal_address
             """ : "*";
-        if (numericSummary && groupRepeats)
+        if (validationSummary)
+            projection += ",journal_account,journal_account_sid,journal_workstation,buckets";
+        else if (numericSummary && groupRepeats)
             projection += """
                 ,journal_account,journal_account_sid,journal_computer,journal_logon_type,
                 journal_status,journal_substatus
                 """;
+        string scopedRows = validationPage ? $"""
+            select member.*,resolved.*
+            from short_events batch
+            cross join lateral (
+                {ScopedRows("(select batch.*)", eventWhere)}
+                offset 0
+            ) resolved
+            cross join lateral unnest(batch.ids,batch.stamps,batch.first_seen,batch.last_seen)
+                member(id,time_created_utc,first_seen_utc,last_seen_utc)
+            """ : ScopedRows("short_events", eventWhere, resolveLocalAccount: validationSummary || !numericSummary || start < boundary);
         string statement = $"""
             with short_events as {(stationPage ? "materialized " : "")}({source}),
             scoped as (
-                {ScopedRows("short_events", eventWhere, resolveLocalAccount: !numericSummary || start < boundary)}
+                {scopedRows}
                 {(numericSummary ? "offset 0" : "")}
             ),
             candidates as materialized (
@@ -728,7 +798,7 @@ internal static partial class JournalPage
                 nonOpenFindings = [];
             }
         }
-        string serviceColumn = pairActions ? "action_service" : "journal_service";
+        string serviceColumn = pairActions && !validationSummary ? "action_service" : "journal_service";
         string categoryWhere = options.View switch
         {
             "all" when options.Before is null && options.Finding is null && search.Length == 0 => $"where not {serviceColumn}",
@@ -738,7 +808,21 @@ internal static partial class JournalPage
             _ when Views.ContainsKey(options.View) => "where journal_category=" + sql.Parameter(options.View),
             _ => "",
         };
-        if (options.Before is { } before)
+        if (validationSummary)
+        {
+            // Different inputs can resolve to the same account and workstation.
+            // Union their buckets only for rows eligible for repeat collapse.
+            string key = groupRepeats ? $"case {ValidationRepeat(summary: true)} end" : "null::text[]";
+            statement += $"""
+                , visible as (
+                    select case when repeat_key is null then sum(case when id is null then 1 else event_count end)
+                                else bit_count(bit_or(buckets)) end as visible_rows
+                    from (select id,event_count,buckets,{key} as repeat_key from candidates {categoryWhere}) keyed
+                    group by repeat_key
+                )
+                """;
+        }
+        else if (options.Before is { } before)
         {
             // Compare stored account identities inside the anchor's domain.
             string accountMatch = accounts ? $"""
@@ -924,7 +1008,7 @@ internal static partial class JournalPage
             """ : "";
         string shape = overview is not null ? "(select count(*) from journal_overview_window) as fetched"
             : options.Overview is not null || pageOnly && options.Expand is null ? "null::bigint as filtered_count"
-            : numericSummary && groupRepeats ? "coalesce(sum(visible_rows),0)::bigint as filtered_count from visible"
+            : validationSummary || numericSummary && groupRepeats ? "coalesce(sum(visible_rows),0)::bigint as filtered_count from visible"
             : "count(*) as filtered_count from visible";
         int limitIndex = sql.Values.Count;
         string? overviewPageLimit = null;
@@ -1567,6 +1651,14 @@ internal static partial class JournalPage
               and (privileged or same_address or first_address is not distinct from last_address)
         )
         """;
+    private static string ValidationRepeat(bool summary) => $"""
+        when id is not null and {(summary ? "native_security" : NativeSecurity)} and event_id=4776
+             and coalesce(journal_account_sid,journal_account) is not null
+             and journal_workstation is not null and journal_result is not null
+        then array[{(summary ? "" : "(floor(extract(epoch from time_created_utc)/600))::text,")}domain_id::text,'4776',
+             {Fold("coalesce(journal_account_sid,journal_account)")},{Fold("journal_workstation")},journal_result]
+        """;
+
     private static string PairedActions(bool workstation, bool groupRepeats, bool service, bool keysOnly)
     {
         string logonRepeat = $"""
@@ -1638,11 +1730,7 @@ internal static partial class JournalPage
                    then array['service',domain_id::text,server_id::text,'4624',
                        {Fold("coalesce(journal_account_sid,journal_account)")},journal_address,journal_logon_type,
                        journal_result,case when pairs.privileged then 'privileged' end]
-                   when id is not null and {NativeSecurity} and event_id=4776
-                        and coalesce(journal_account_sid,journal_account) is not null
-                        and journal_workstation is not null and journal_result is not null
-                   then array[(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,'4776',
-                        {Fold("coalesce(journal_account_sid,journal_account)")},{Fold("journal_workstation")},journal_result]
+                   {ValidationRepeat(summary: false)}
                    {logonRepeat}
                        when id is not null and nullif(journal_service_name,'') is not null
                         and journal_service_change<>jsonb_build_object()::text
