@@ -43,9 +43,15 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private MsiAgentUpdate? _updates;
     private DateTimeOffset? _lastCapture;
     private string? _lastCapturePolicy;
+    private static readonly TimeSpan DcTurnWallBudget = TimeSpan.FromSeconds(18);
     private string? _dcCatchUpChannel;
     private bool _continueDcCatchUp;
     private int _dcRotationRemaining;
+    private int _dcCatchUpPackets;
+    private long _dcCatchUpTurnStarted;
+    private bool _dcStaleBacklog;
+    private long? _dcCaptureRevision;
+    private readonly HashSet<string> _dcSaturatedChannels = new(StringComparer.Ordinal);
     private readonly HashSet<string> _workstationCatchUpChannels = new(StringComparer.Ordinal);
     private bool _yieldWorkstationCaptureForInventory;
     private DateTimeOffset _fileAuditRetryAfter;
@@ -390,7 +396,16 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             _yieldWorkstationCaptureForInventory = false;
             bool workstationNeedsInterval = false;
             Action? captureMoreDc = null;
-            if (eventActive && !yieldWorkstationCapture && (_lastCapture is null || _lastCapturePolicy != capturePolicy || policy.AdDc is not null && DcCatchUpPending
+            if (!eventActive || policy.AdDc is null)
+            {
+                ResetDcCaptureTurn();
+                _dcCaptureRevision = null;
+            }
+            bool dcChanged = eventActive && policy.AdDc is not null
+                && (_dcCaptureRevision != policy.Revision || _lastCapturePolicy != capturePolicy);
+            if (dcChanged) ResetDcCaptureTurn();
+            if (eventActive && !yieldWorkstationCapture && (_lastCapture is null || _lastCapturePolicy != capturePolicy
+                || policy.AdDc is not null && (dcChanged || DcCatchUpPending)
                 || _workstationCatchUpChannels.Count > 0
                 || clock.GetUtcNow() - _lastCapture >= TimeSpan.FromSeconds(IntervalSeconds)))
             {
@@ -401,64 +416,85 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     protectionReader ?? (OperatingSystem.IsWindows() ? DefenderProtectionReader.Read : null),
                     policy.Control.AuditProcessCommandLine, collectExecutableEvidence: OperatingSystem.IsWindows()) : null;
                 var deadline = Stopwatch.StartNew();
-                if (_lastCapturePolicy != capturePolicy)
-                {
-                    _dcCatchUpChannel = null;
-                    _dcRotationRemaining = 0;
-                }
-                // Workstation bursts start at the signed cursor's next channel so other logs get a turn.
-                var channel = dc is not null && _lastCapturePolicy == capturePolicy ? _dcCatchUpChannel : null;
-                var extendDc = dc is not null && channel is not null && _lastCapture is not null && wasContinuingDc && !failed && error is null;
-                var regularLimit = Math.Min(16, policy.Control.BatchSize);
+                var dcStarted = clock.GetTimestamp();
+                string? workstationChannel = null;
+                bool extendDc = dc is not null && !dcChanged && DcCatchUpPending && wasContinuingDc && !failed && error is null;
+                var regularLimit = Math.Min(CaptureRunner.MaxBurst, policy.Control.BatchSize);
                 var pendingPackets = _queue.Pending().Count(packet => packet.Envelope.ModuleId == moduleId);
                 var regularBudget = regularLimit - pendingPackets;
                 var enabledChannels = dc?.Config.Channels.Values.Count(enabled => enabled) ?? 0;
-                if (channel is not null && enabledChannels > 1 && regularBudget > 0)
-                {
-                    // Yield to the next enabled channel using the signed cursor's normal rotation.
-                    // Continue a partial sweep after check-in when the ordinary packet budget is small.
-                    _dcRotationRemaining = enabledChannels;
-                    channel = null;
-                    _dcCatchUpChannel = null;
-                }
+                int coldReads = 0;
+                int regularTurn = Math.Clamp(policy.Control.BatchSize, 3, 12);
+                int staleTurn = Math.Clamp(policy.Control.BatchSize * 3, 4, 48);
                 CapturedPosition? dcPosition = null;
 
                 void CaptureEventPackets(int budget)
                 {
-                    // DC catch-up yields for check-in after a bounded number of packets, never after elapsed time.
-                    for (var step = 0; step < budget && (dc is not null || deadline.Elapsed < CaptureRunner.WallBudget); step++)
+                    for (var step = 0; step < budget; step++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        var result = dc?.Collect(dcPosition ?? Position(moduleId), clock.GetUtcNow(), channel)
-                            ?? ws!.Collect(Position(moduleId), clock.GetUtcNow(), channel);
+                        if (dc is null && deadline.Elapsed >= CaptureRunner.WallBudget) break;
+                        string? repetition = null;
+                        if (dc is not null)
+                        {
+                            if (clock.GetElapsedTime(dcStarted) >= CaptureRunner.WallBudget) break;
+                            int turn = _dcStaleBacklog ? staleTurn : regularTurn;
+                            // A signed cursor permits the normal next channel or a repeat of the last one.
+                            // Persist the in-memory turn through a new check-in without skipping a quiet channel.
+                            if (_dcCatchUpChannel is not null && (enabledChannels <= 1 || _dcCatchUpPackets < turn
+                                && clock.GetElapsedTime(_dcCatchUpTurnStarted) < DcTurnWallBudget)) repetition = _dcCatchUpChannel;
+                            if (repetition is null && coldReads >= 2) break;
+                        }
+                        var observed = clock.GetUtcNow();
+                        var result = dc?.Collect(dcPosition ?? Position(moduleId), observed, repetition)
+                            ?? ws!.Collect(Position(moduleId), observed, workstationChannel);
                         if (result.Sample is null)
                         {
-                            if (dc is not null)
-                            {
-                                _dcCatchUpChannel = null;
-                                _dcRotationRemaining = 0;
-                            }
+                            if (dc is not null) ResetDcCaptureTurn();
                             else _workstationCatchUpChannels.Clear();
-                            channel = null;
                             break;
                         }
                         var packet = _queue.Capture(_identity.Signer, _identity.AgentId, result.Sample, clock.GetUtcNow());
                         captured++;
-                        channel = result.CatchUpChannel;
                         if (dc is not null)
                         {
                             dcPosition = new CapturedPosition(packet.Envelope.Generation, packet.Envelope.CursorAfter);
-                            _dcCatchUpChannel = channel;
-                            _dcRotationRemaining = channel is null ? Math.Max(0, _dcRotationRemaining - 1) : 0;
+                            _dcCatchUpChannel = result.CatchUpChannel;
+                            if (_dcCatchUpChannel is not null)
+                            {
+                                _dcSaturatedChannels.Add(_dcCatchUpChannel);
+                                if (repetition is null)
+                                {
+                                    _dcCatchUpPackets = 1;
+                                    _dcCatchUpTurnStarted = clock.GetTimestamp();
+                                }
+                                else _dcCatchUpPackets++;
+                                _dcStaleBacklog = IsStaleDcPacket(result.Sample, observed);
+                                _dcRotationRemaining = enabledChannels - 1;
+                            }
+                            else
+                            {
+                                if (JsonRead.TryString(result.Sample.Payload["header"]?["channel"], out var drainedChannel))
+                                    _dcSaturatedChannels.Remove(drainedChannel);
+                                _dcCatchUpPackets = 0;
+                                _dcStaleBacklog = false;
+                                coldReads++;
+                                if (repetition is null) _dcRotationRemaining = Math.Max(0, _dcRotationRemaining - 1);
+                            }
+                            if (!DcCatchUpPending) break;
                         }
-                        else if (channel is not null) _workstationCatchUpChannels.Add(channel);
                         else
                         {
-                            workstationNeedsInterval = result.Sample.Payload["context"]?["workstations"]?["read_error"] is not null;
-                            if (JsonRead.TryString(result.Sample.Payload["header"]?["channel"], out var workstationChannel))
-                                _workstationCatchUpChannels.Remove(workstationChannel);
+                            workstationChannel = result.CatchUpChannel;
+                            if (workstationChannel is null)
+                            {
+                                workstationNeedsInterval = result.Sample.Payload["context"]?["workstations"]?["read_error"] is not null;
+                                if (JsonRead.TryString(result.Sample.Payload["header"]?["channel"], out var finishedChannel))
+                                    _workstationCatchUpChannels.Remove(finishedChannel);
+                                break;
+                            }
+                            _workstationCatchUpChannels.Add(workstationChannel);
                         }
-                        if (channel is null && _dcRotationRemaining == 0) break;
                     }
                 }
 
@@ -468,7 +504,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     error = exception.Code;
                     workstationNeedsInterval = workstationEventsActive;
                 }
-                if (extendDc && channel is not null && error is null)
+                if (extendDc && DcCatchUpPending && error is null)
                 {
                     var remainingRate = policy.Control.RateLimitPerMinute - _attempts.Count;
                     var extendedLimit = Math.Min(24, Math.Min(policy.Control.BatchSize, remainingRate));
@@ -477,6 +513,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 }
                 _lastCapture = clock.GetUtcNow();
                 _lastCapturePolicy = capturePolicy;
+                if (dc is not null) _dcCaptureRevision = policy.Revision;
             }
             bool capturedWorkstationEvents = workstationEventsActive && captured > 0;
             bool capturedHardware = false;
@@ -667,7 +704,25 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             snapshotFailure?.Code == error ? snapshotFailure?.Detail : null, fileAuditDeferred, moduleErrors);
     }
 
-    private bool DcCatchUpPending => _dcCatchUpChannel is not null || _dcRotationRemaining > 0;
+    private bool DcCatchUpPending => _dcSaturatedChannels.Count != 0 || _dcRotationRemaining > 0;
+
+    private void ResetDcCaptureTurn()
+    {
+        _dcCatchUpChannel = null;
+        _dcRotationRemaining = 0;
+        _dcCatchUpPackets = 0;
+        _dcCatchUpTurnStarted = 0;
+        _dcStaleBacklog = false;
+        _dcSaturatedChannels.Clear();
+    }
+
+    private static bool IsStaleDcPacket(Sample sample, DateTimeOffset observed)
+    {
+        var rows = sample.Payload["records"] as JsonArray;
+        return rows is { Count: > 0 }
+            && Iso8601.TryParseUtc(rows[^1]?["payload"]?["time_created"]?.ToString(), out var latest)
+            && observed - latest >= TimeSpan.FromMinutes(15);
+    }
 
     private async Task<bool> CaptureHardwareAsync(string host, WorkstationPolicy policy, CapturedPosition? position, CancellationToken ct)
     {
@@ -815,6 +870,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         StopHardwareRead();
         StopSoftwareRead();
         _lastCapture = null;
+        ResetDcCaptureTurn();
+        _dcCaptureRevision = null;
         _lastFileCapture = null;
         _fileModule = null;
         _lastNpsCapture.Clear();
