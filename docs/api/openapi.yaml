@@ -1597,6 +1597,45 @@ paths:
         schema:
           type: string
       x-sli-capability: access.manage
+  /api/v1/admin/agents/dc-gaps:
+    get:
+      operationId: get_api_v1_admin_agents_dc_gaps
+      tags:
+      - agents-admin
+      summary: Read committed AD/DC gap counts for one agent
+      parameters:
+      - name: agent_id
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: minutes
+        in: query
+        schema:
+          type: integer
+          enum: [5, 20]
+          default: 20
+      - name: before
+        in: query
+        description: Exclusive UTC end within the last seven days
+        schema:
+          type: string
+          format: date-time
+      responses:
+        '200':
+          description: Checked packet count and gap reasons by channel across up to 6000 latest receipts. Reasons can overlap. Unknown counts cover packets without a reliable annotation.
+        '400':
+          description: Invalid window or agent ID
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: No matching AD/DC agent
+        '503':
+          description: History unavailable
+      x-sli-capability: access.manage
   /api/v1/admin/agents/disable:
     post:
       operationId: post_api_v1_admin_agents_disable

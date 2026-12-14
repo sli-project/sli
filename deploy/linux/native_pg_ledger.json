@@ -841,6 +841,8 @@
     "config/postgres_migrations/605_workstation_outlook_ntlm.sql": "9ff6c0aa57267ebc6c0110291465dfd98ba8ebf6262f974a85d39f8c749d5289",
     "config/postgres_migrations/606_workstation_smb_client.rollback.sql": "ea11f8881e324074feaeb70c0e61e0aed1a8aefb4230e270c6f19341454940dc",
     "config/postgres_migrations/606_workstation_smb_client.sql": "3d7fe7566f906ac58c9ef9c780f3f2ff63e32236eb3ab12b9ac23435cade0d07",
+    "config/postgres_migrations/607_agent_dc_gap.rollback.sql": "ac24cb3cad00fb8e6165d876b57abe3bc92e4548bc5df06610e367d39e42ff75",
+    "config/postgres_migrations/607_agent_dc_gap.sql": "fbd5e9539725e9d8afc81712803a50787be71b52ef52b9973547d0c661e7543d",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

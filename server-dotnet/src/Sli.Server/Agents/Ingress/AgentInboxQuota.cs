@@ -60,13 +60,24 @@ public sealed record AgentInboxLimits(long AgentCount, long AgentBytes, long Mod
 public static class AgentInboxQuota
 {
     public static async Task<string?> CheckAsync(NpgsqlConnection connection, NpgsqlTransaction tx, Envelope e,
-        JsonObject payload, JsonArray? rows, JsonObject receipt, AgentInboxLimits limits, AgentIngressDiagnostics diagnostics, CancellationToken ct)
+        JsonObject payload, JsonArray? rows, JsonObject receipt, AgentInboxLimits limits, AgentIngressDiagnostics diagnostics, CancellationToken ct) =>
+        (await AssessAsync(connection, tx, e, payload, rows, receipt, limits, diagnostics, null, ct)).Code;
+
+    internal static async Task<(string? Code, short? Marker)> AssessAsync(NpgsqlConnection connection, NpgsqlTransaction tx, Envelope e,
+        JsonObject payload, JsonArray? rows, JsonObject receipt, AgentInboxLimits limits, AgentIngressDiagnostics diagnostics,
+        short? marker, CancellationToken ct)
     {
-        await using (var held = new NpgsqlCommand("select pg_advisory_xact_lock(157,1)", connection, tx)) await held.ExecuteNonQueryAsync(ct);
-        await using var command = new NpgsqlCommand("""
+        // Probe in the existing lock round trip. Old profiles must never parse a reference
+        // to a missing column. The pending and incoming budgets use the same two bytes.
+        bool supported;
+        await using (var held = new NpgsqlCommand($"select {AgentDcGap.Available},pg_advisory_xact_lock(157,1)", connection, tx))
+            supported = await held.ExecuteScalarAsync(ct) is true;
+        if (!supported) marker = null;
+        string extra = supported ? "+ coalesce(pg_column_size(r.dc_gap607),0)" : "";
+        await using var command = new NpgsqlCommand($$"""
             with pending as (
               select r.agent_id,r.module_id,
-                1024 + octet_length(r.envelope::text) + octet_length(r.receipt::text)
+                1024 + octet_length(r.envelope::text) + octet_length(r.receipt::text) {{extra}}
                 + coalesce(i.quota_payload_bytes,1024 + octet_length(i.envelope::text) + octet_length(i.packet::text) + octet_length(i.event_rows::text)) as bytes
               from sli_agent_packet_inbox i join sli_agent_receipts r using(packet_id) where i.imported_at is null and i.module_disabled_at is null
             ) select count(*) filter(where agent_id=@agent),coalesce(sum(bytes) filter(where agent_id=@agent),0),
@@ -84,7 +95,7 @@ public static class AgentInboxQuota
             agents = reader.GetInt64(6);
         }
         var docs = new List<string>{PacketStorageJson.Serialize(e.ToJson()),PacketStorageJson.Serialize(receipt)};
-        long overhead=1024;
+        long overhead=1024 + (marker.HasValue ? sizeof(short) : 0);
         if (rows is not null) { docs.Add(PacketStorageJson.Serialize(e.ToJson())); docs.Add(PacketStorageJson.Serialize(payload)); docs.Add(PacketStorageJson.Serialize(rows)); overhead+=1024; }
         await using var measure = new NpgsqlCommand("""
             select coalesce(sum(octet_length(document::text)),0) from unnest(@docs::jsonb[]) as document
@@ -104,7 +115,7 @@ public static class AgentInboxQuota
             try { diagnostics.QuotaRejected(new AgentQuotaRejection(Guid.Parse(e.AgentId), e.ModuleId, capacityCode,
                 new Dictionary<string,long> { ["agent_bytes"] = usage[1], ["global_bytes"] = usage[5] }, Math.Max(0,free), bytes)); }
             catch (Exception) { }
-            return capacityCode;
+            return (capacityCode, null);
         }
         long[] bounds=[limits.AgentCount,limits.AgentBytes,limits.ModuleCount,limits.ModuleBytes,limits.GlobalCount,limits.GlobalBytes,limits.StorageBytes];
         string[] names=["agent_count","agent_bytes","module_count","module_bytes","global_count","global_bytes","storage_bytes"];
@@ -117,10 +128,10 @@ public static class AgentInboxQuota
                 var metrics=names.Select((name,index)=>(name,value:usage[index])).ToDictionary(x=>x.name,x=>x.value);
                 try { diagnostics.QuotaRejected(new AgentQuotaRejection(Guid.Parse(e.AgentId),e.ModuleId,code,metrics,bounds[i],bytes)); }
                 catch (Exception) { }
-                return code;
+                return (code, null);
             }
         }
-        return null;
+        return (null, marker);
     }
 
     public static string? CheckCapacity(long agentBytes, long pendingBytes, long packetBytes, long agents, long freeBytes, bool pending = true)

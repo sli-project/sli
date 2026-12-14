@@ -360,15 +360,16 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         var receipt=AgentReceipt.Make(envelope,"committed",null,now);
         if ((fileAudit || workstationScope is not null) && markedTransportGap) receipt["transport_gap"]=true;
         if (sequenceGap is not null && fileAudit) receipt["sequence_gap"]=sequenceGap.DeepClone();
-        string? quota=snapshot is null
-            ? await AgentInboxQuota.CheckAsync(connection,transaction,envelope,payload,hardware is null && software is null ? rows : new JsonArray(),receipt,limits,diagnostics,ct)
-            : await SnapshotIngress.CheckQuotaAsync(connection,transaction,snapshot,receipt,limits,ct);
+        (string? quota, short? dcGap) = snapshot is null
+            ? await AgentInboxQuota.AssessAsync(connection,transaction,envelope,payload,hardware is null && software is null ? rows : new JsonArray(),
+                receipt,limits,diagnostics,AgentDcGap.ForValidatedPacket(envelope,payload,markedTransportGap),ct)
+            : (await SnapshotIngress.CheckQuotaAsync(connection,transaction,snapshot,receipt,limits,ct), (short?)null);
         if (quota is not null) return Reject(quota,"retry_later");
         if (software is not null
             && !await WorkstationSoftwareInventory.StoreAsync(connection, transaction, workstationScope!,
                 Guid.Parse(envelope.SourceInstanceId), now, software, ct))
             return Reject("agent_workstations_packet_invalid");
-        await ledger.StoreAsync(envelope,payload,rows,receipt,ct);
+        await ledger.StoreAsync(envelope,payload,rows,receipt,ct,dcGap);
         if (hardware is not null)
             await WorkstationHardwareInventory.StoreAsync(connection, transaction, workstationScope!, Guid.Parse(envelope.SourceInstanceId),
                 Guid.Parse(envelope.PacketId), Iso8601.ParseUtc(envelope.ObservedAtUtc), hardware, ct);

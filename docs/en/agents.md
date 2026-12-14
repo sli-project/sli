@@ -40,6 +40,20 @@ domain controller can reach the server directly over HTTPS.
    (`/app/notifications?tab=channels`), set up a channel and select **Send test**.
    Confirm that the test message arrives.
 
+## AD/DC collection gap history
+
+On the status tab of a domain controller agent, expand **AD/DC collection gap history**.
+Platform owners and administrators with `access.manage` can select a 5 or 20 minute
+interval within the last seven days by server receipt time. The latest gap shortcut
+uses the agent clock. Allow for delivery delays and clock differences.
+A partial result covers only the latest 6,000 agent receipts in the interval.
+
+An empty interval has no committed live AD/DC packets. For packets with gaps,
+the view shows the log, last receipt time and packet count for each flag.
+Flags may overlap. Oversize markers alone cannot establish total event loss.
+Reasons are unknown before schema 607 or after rollback. They expire with the receipts
+during regular cleanup. History excludes event content.
+
 ## Collection policy
 
 With agent management access, open **Agents → [controller] → Event collection**

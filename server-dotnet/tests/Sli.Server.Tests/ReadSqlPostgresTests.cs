@@ -361,7 +361,7 @@ public sealed class ReadSqlPostgresTests(ITestOutputHelper output)
                 if (path == "/api/v1/events/batch") path += "?event_db_id=" + shortEventId;
                 if (path == "/api/events/details") path += "?event_db_id=" + shortEventId;
                 if (path == "/api/v1/admin/agent-onboarding") path += "?token_id=00000000-0000-4000-8000-000000000001";
-                if (path is "/api/v1/admin/agents/file-audit" or "/api/v1/admin/agents/sequence-recovery") path += "?agent_id=00000000-0000-4000-8000-000000000001";
+                if (path is "/api/v1/admin/agents/file-audit" or "/api/v1/admin/agents/sequence-recovery" or "/api/v1/admin/agents/dc-gaps") path += "?agent_id=00000000-0000-4000-8000-000000000001";
                 if (path.EndsWith("/vpn-sessions")) path += "?time_from=2026-11-05T00:00:00Z&time_to=2026-11-06T00:00:00Z";
                 if (Sli.Server.Ad.AdReportEndpoints.Routes.Contains(path) && !path.EndsWith("sources")) path += "?domain_id=" + domainId;
                 paths.Add(path);
