@@ -240,7 +240,7 @@ public sealed class SemanticQuarantineReplayTests
         Assert.Null(await replay.PollFixedAsync(1, false, Ct));
         // A new worker always checks committed rows, including a job committed
         // before its now-dead predecessor could deliver a notification.
-        var restarted = await Replay(db).PollFixedAsync(1, false, Ct);
+        var restarted = await Replay(db).PollFixedAsync(3, false, Ct);
         Assert.Equal(2, restarted.Number("already_resolved"));
         Assert.Equal(1, restarted.Number("replayed"));
         Assert.Equal(new long[] { 7, 6, 5 }, db.Effects);
@@ -261,19 +261,92 @@ public sealed class SemanticQuarantineReplayTests
             return Task.FromResult(1);
         }) { Clock = clock };
         var first = await replay.PollFixedAsync(1, false, Ct);
-        Assert.Equal(2, first.Number("failed"));
+        Assert.Equal(1, first.Number("failed"));
         Assert.Equal(1, first.Number("retryable_failed"));
+        Assert.True(first.Flag("has_more"));
+        var second = await replay.PollFixedAsync(1, false, Ct);
+        Assert.Equal(1, second.Number("failed"));
+        Assert.Equal(0, second.Number("retryable_failed"));
+        var third = await replay.PollFixedAsync(1, false, Ct);
+        Assert.Equal(1, third.Number("replayed"));
+        Assert.False(third.Flag("has_more"));
         clock.Time = clock.Time.AddSeconds(29);
         Assert.Null(await replay.PollFixedAsync(1, false, Ct));
         clock.Time = clock.Time.AddSeconds(1);
-        Assert.Equal(1, (await replay.PollFixedAsync(1, false, Ct)).Number("failed"));
+        Assert.Equal(1, (await replay.PollFixedAsync(3, false, Ct)).Number("failed"));
         clock.Time = clock.Time.AddSeconds(59);
         Assert.Null(await replay.PollFixedAsync(1, false, Ct));
         clock.Time = clock.Time.AddSeconds(1);
-        Assert.Equal(1, (await replay.PollFixedAsync(1, false, Ct)).Number("replayed"));
+        Assert.Equal(1, (await replay.PollFixedAsync(3, false, Ct)).Number("replayed"));
         clock.Time = clock.Time.AddDays(1);
         Assert.Null(await replay.PollFixedAsync(1, false, Ct));
         Assert.Equal(new long[] { 1, 2, 3, 1, 1 }, calls);
+    }
+
+    [Fact]
+    public async Task Startup_handles_one_page_of_a_large_quarantine_and_keeps_a_stable_cursor()
+    {
+        var db = new Database(Enumerable.Range(1, 4096).Select(i => Job(detail: "not-retryable", id: i)).ToArray());
+        var replay = Replay(db);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var first = await replay.PollFixedAsync(1000, false, Ct);
+        watch.Stop();
+        TestContext.Current.TestOutputHelper?.WriteLine($"4096 fixture jobs, first page in {watch.ElapsedMilliseconds} ms");
+        Assert.Equal(32, first.Number("selected"));
+        Assert.Equal(32, first.Number("blocked"));
+        Assert.True(first.Flag("has_more"));
+        var select = Assert.Single(db.Sql.Where(q => q.Sql.Contains("from semantic_processing_outbox")));
+        Assert.Equal(33, select.Values[^1]);
+        Assert.Empty(db.Effects);
+        Assert.Equal(32, (await replay.PollFixedAsync(1000, false, Ct)).Number("blocked"));
+        var continuation = db.Sql.Last(q => q.Sql.Contains("from semantic_processing_outbox"));
+        Assert.Contains("(source_event_id,job_id) >", continuation.Sql);
+        Assert.Equal(32L, continuation.Values[^3]);
+        Assert.Equal(Guid.Parse(db.Rows[31].Text("job_id")!), continuation.Values[^2]);
+    }
+
+    [Fact]
+    public async Task Interrupted_page_keeps_its_cursor_and_durable_receipts()
+    {
+        var db = new Database(Job(id: 1), Job(id: 2), Job(id: 3));
+        var clock = new ReplayClock();
+        bool interrupted = false;
+        var replay = new SemanticQuarantineReplay(db, (_, row, _, _) =>
+        {
+            db.Effects.Add(row.Number("source_event_id"));
+            interrupted = true;
+            return Task.FromResult(1);
+        }) { Clock = clock };
+        var first = await replay.PollFixedAsync(2, false, Ct, stopping: () => interrupted);
+        Assert.Equal(1, first.Number("replayed"));
+        Assert.Null(await replay.PollFixedAsync(2, false, Ct));
+        clock.Time = clock.Time.AddSeconds(30);
+        var resumed = await replay.PollFixedAsync(2, false, Ct);
+        Assert.Equal(1, resumed.Number("already_resolved"));
+        Assert.Equal(1, resumed.Number("replayed"));
+        Assert.Equal(1, (await replay.PollFixedAsync(2, false, Ct)).Number("replayed"));
+        Assert.Equal(new long[] { 1, 2, 3 }, db.Effects);
+        Assert.Null(await replay.PollFixedAsync(2, false, Ct));
+    }
+
+    [Fact]
+    public async Task Notifications_behind_a_page_survive_continuation_and_restart_uses_receipts()
+    {
+        var db = new Database(Job(id: 4), Job(id: 5), Job(id: 6));
+        var replay = Replay(db);
+        Assert.Equal(2, (await replay.PollFixedAsync(2, false, Ct)).Number("replayed"));
+        var late = Job(id: 3);
+        db.Rows.Add(late);
+        replay.Notify(Guid.Parse(late.Text("job_id")!));
+        Assert.Equal(1, (await replay.PollFixedAsync(2, false, Ct)).Number("replayed"));
+        Assert.Equal(1, (await replay.PollFixedAsync(2, false, Ct)).Number("replayed"));
+        Assert.Equal(new long[] { 4, 5, 6, 3 }, db.Effects);
+        Assert.Null(await replay.PollFixedAsync(2, false, Ct));
+        var restart = Replay(db);
+        Assert.Equal(2, (await restart.PollFixedAsync(2, false, Ct)).Number("already_resolved"));
+        Assert.Equal(2, (await restart.PollFixedAsync(2, false, Ct)).Number("already_resolved"));
+        Assert.Null(await restart.PollFixedAsync(2, false, Ct));
+        Assert.Equal(4, db.Effects.Count);
     }
 
     [Fact] public async Task Automatic_replay_advances_past_blocked_and_failed_rows_and_tied_source_ids()
