@@ -109,6 +109,17 @@ public class AdDcModuleTests
     }
 
     [Fact]
+    public void CoreLogonsCollectServiceTicketRequestsAndExcludeReservedFailureCode()
+    {
+        const string provider = "Microsoft-Windows-Security-Auditing";
+        var ids = DcAuditPlan.EventIds(DcAuditPlan.CoreGroups);
+        Assert.Contains(4769, ids);
+        Assert.True(Catalog.Contains("Security", provider, 4769));
+        Assert.DoesNotContain(4773, ids);
+        Assert.False(Catalog.Contains("Security", provider, 4773));
+    }
+
+    [Fact]
     public void RaisedCorePolicyDeliversSecurity4907()
     {
         var ids = DcAuditPlan.EventIds(DcAuditPlan.CoreGroups);

@@ -178,6 +178,10 @@ public sealed class AgentDcPolicyUpgradeTests
         var coreEvents = DcAuditPlan.EventIds(DcAuditPlan.CoreGroups).ToHashSet();
         var delivered = dc.Channels.Where(pair => pair.Value).SelectMany(pair => catalog.EventIds(pair.Key))
             .Intersect(dc.AllowEventIds!).ToHashSet();
+        var watch = inputs["qw.account-watch"];
+        Assert.Contains(4769, watch);
+        Assert.Empty(watch.Except(coreEvents.Intersect(delivered)));
+        Assert.DoesNotContain(gaps, gap => gap!["rule"]!.ToString() == "qw.account-watch");
         foreach (var (rule, events) in inputs)
         {
             var expected = events.Where(code => rule == DcAuditEvents.BackupKey || !coreEvents.Contains(code) || !delivered.Contains(code));
