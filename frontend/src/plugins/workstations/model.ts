@@ -80,6 +80,7 @@ export type StationEvent = {
   key: string; id: string | null; code: string | null; title: string | null; first: string | null; last: string | null;
   count: number | null; group: boolean; expandable: boolean; account: string | null; initiator: string | null;
   computer: string | null; source: string | null; sourceLocal: boolean; result: string | null; channel: string | null;
+  sessionKind?: "rdp_label" | "console" | "unknown";
   logonType: string | null; failureReason: string | null; failureStatus: string | null;
   imagePath: string | null; parentImagePath: string | null; commandLine: string | null;
   deviceName: string | null; deviceClass: string | null;
@@ -120,6 +121,9 @@ export function eventRows(items: Row[]): StationEvent[] {
       initiator: initiator?.trim().toUpperCase() === "S-1-0-0" || (row.station_event != null && initiator === account) ? null : initiator,
       computer: sourceText(row.journal_computer), source: sourceText(stationEvent.source ?? (row.station_event == null ? row.ip_address : null)),
       sourceLocal: stationEvent.source_local === true,
+      sessionKind: !group && (code === "4778" || code === "4779") && row.channel === "Security"
+        && (details.session_kind === "rdp_label" || details.session_kind === "console" || details.session_kind === "unknown")
+        ? details.session_kind : undefined,
       imagePath: process ? sourceText(details.image_path) : null,
       parentImagePath: process ? sourceText(details.parent_image_path) : null,
       commandLine: process ? sourceText(details.command_line) : null,

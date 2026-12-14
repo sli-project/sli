@@ -11,6 +11,7 @@ type AgentModule = Exclude<AgentItem["assigned_modules"][number], string>;
 type Config = Record<string, unknown>;
 type Draft = Record<string, string>;
 const families = ["logons", "processes", "usb", "local_admins", "protection"] as const;
+const sessionEvents = [4778, 4779];
 const integrityGroups = {
   boot_configuration: [4826],
   code_integrity: [5038],
@@ -49,6 +50,8 @@ function moduleDraft(module: AgentModule) {
     draft.allow = Array.isArray(config.allow_event_ids) && config.allow_event_ids.length === 0 ? "[]" : list(config.allow_event_ids);
   } else if (module.module_id === "sli.workstations") {
     const enabled = object(config.families);
+    draft.sessionIds = Array.isArray(config.allow_event_ids)
+      ? list(config.allow_event_ids.filter((id): id is number => typeof id === "number" && sessionEvents.includes(id))) : "";
     draft.integrityIds = Array.isArray(config.allow_event_ids) ? list(config.allow_event_ids.filter(
       (id): id is typeof integrityIds[number] => typeof id === "number" && integrityIds.some(code => code === id))) : "";
     const filters = object(config.family_filters);
@@ -114,6 +117,9 @@ function moduleChanges(module: AgentModule, draft: Draft) {
       }
     }
     if (Object.keys(filters).length) config.family_filters = filters;
+    if (changed("sessionIds") && Array.isArray(config.allow_event_ids)) {
+      config.allow_event_ids = [...config.allow_event_ids.filter(id => !sessionEvents.includes(id)), ...ids(value("sessionIds"))];
+    }
     if (changed("integrityIds") && Array.isArray(config.allow_event_ids)) {
       config.allow_event_ids = [...config.allow_event_ids.filter(id => !integrityIds.some(code => code === id)), ...ids(value("integrityIds"))];
     }
@@ -270,6 +276,20 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
                 ]}/> : null}
               </> : null}
               {module.module_id === "sli.workstations" && enabled ? <>
+                {agent.workstation_sessions_v1 && module.enabled && Array.isArray(module.config.allow_event_ids) ? <fieldset className="sli-ds-form__fields">
+                  <legend>{t("agents.auditPlan.session_connections")}</legend>
+                  <small>{t("agents.auditWhy.group.session_connections")}</small>
+                  {sessionEvents.map(id => {
+                    const current = ids(draft[field("sessionIds")]);
+                    const selected = current.includes(id);
+                    return <div key={id}><Checkbox checked={selected} disabled={!selected && draft[field("logons")] !== "true"}
+                      onChange={event => {
+                        const next = current.filter(code => code !== id);
+                        if (event.target.checked) next.push(id);
+                        set(field("sessionIds"), next.join(", "));
+                      }}>{t(id === 4778 ? "workstations.workspace.event_4778" : "workstations.workspace.event_4779")} · {id}</Checkbox></div>;
+                  })}
+                </fieldset> : null}
                 {agent.host_integrity_audit_v1 && module.enabled && Array.isArray(module.config.allow_event_ids) ? <fieldset className="sli-ds-form__fields">
                   <legend>{t("agents.hostIntegrity.heading")}</legend>
                   <small>{t("agents.hostIntegrity.collection")}</small>

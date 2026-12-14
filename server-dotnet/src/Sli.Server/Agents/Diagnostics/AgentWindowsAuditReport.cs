@@ -67,10 +67,15 @@ public static class AgentWindowsAuditReport
             AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent), AgentDcAuditPlanService.SupportsAuthSmbManagement(agent),
             AgentDcAuditConsent.SupportsDpapi(agent), AgentDcAuditConsent.SupportsHostIntegrity(agent));
         bool hostIntegrity = AgentDcAuditConsent.SupportsHostIntegrity(agent);
-        AgentWorkstationAuditConsent.Limit(policy, agent, workstationCapable, hostIntegrity: hostIntegrity);
+        bool sessions = WorkstationSessions.Supported(agent);
+        AgentWorkstationAuditConsent.Limit(policy, agent, workstationCapable, hostIntegrity: hostIntegrity, sessions: sessions);
         var workstationAssignment = AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), WorkstationsModule.ModuleId);
         var workstationConfig = workstationAssignment?["enabled"]?.GetValue<bool>() == true ? workstationAssignment["config"] as JsonObject : null;
         if (revision == current && workstationReport && (!workstationCapable || workstationConfig is null)) throw Invalid();
+        bool sessionObservation = workstationReport && (revision < current
+            ? (families[WorkstationSessions.Family]?["required"] as JsonArray)?.OfType<JsonObject>()
+                .Any(item => item["guid"]?.ToString()==WorkstationSessions.Requirement.Guid) == true
+            : sessions && workstationConfig is not null && WorkstationAuditPlan.Allows(WorkstationPolicy.Parse(workstationConfig),WorkstationSessions.Group));
         var wsIntegrity = !workstationReport ? [] : revision < current
             ? HostIntegrityAudit.PreviouslyReported((families["protection"] as JsonObject)?["required"] as JsonArray)
             : hostIntegrity && workstationConfig is not null ? WorkstationAuditPlan.IntegrityObservation(WorkstationPolicy.Parse(workstationConfig)) : [];
@@ -78,6 +83,7 @@ public static class AgentWindowsAuditReport
         {
             var known = families.Where(item => item.Key != "domain_controller")
                 .SelectMany(item => WindowsAuditManager.Families[item.Key]).Concat(wsIntegrity).Select(item => item.Guid).ToHashSet();
+            if (sessionObservation) known.Add(WorkstationSessions.Requirement.Guid);
             if (value["workstation_audit_gpos"] is not JsonObject names || names.Any(item => !known.Contains(item.Key)
                 || AgentDiagnosticRules.Text(item.Value) is not { Length: >= 1 and <= 200 } name || name.Any(char.IsControl))) throw Invalid();
         }
@@ -106,6 +112,7 @@ public static class AgentWindowsAuditReport
                 specs = [.. specs, .. additions];
             }
             if(rootReported) specs=specs.Append(WindowsAuditManager.DomainRootRequirement).ToArray();
+            if(family.Key==WorkstationSessions.Family && sessionObservation) specs = [.. specs, WorkstationSessions.Requirement];
             if(family.Key=="protection" && wsIntegrity.Length > 0) specs = [.. specs, .. wsIntegrity];
             if(family.Value is not JsonObject result||!AgentDiagnosticRules.Keys(result,"state","required","non_security_channels")
                 ||AgentDiagnosticRules.Text(result["state"]) is not("ok" or "missing" or "managed_by_gpo" or "unknown")

@@ -49,12 +49,13 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
         bool assigned = assignment?["enabled"]?.GetValue<bool>() == true && assignment["config"] is JsonObject;
         var scope = assigned && await WorkstationJournalAdmission.AvailableAsync(db, tx, ct)
             ? await WorkstationJournalAdmission.ReadAsync(db, tx, id, null, null, ct) : null;
+        bool sessions = scope?.Sessions == true && WorkstationSessions.Supported(agent);
         bool integrity = scope?.HostIntegrity == true && AgentDcAuditConsent.SupportsHostIntegrity(agent);
         int[] admitted = integrity ? WorkstationJournalAdmission.IntegrityEventIds
             : scope is not null && await WorkstationJournalAdmission.ExpandedAsync(db, tx, ct)
                 ? WorkstationJournalAdmission.EventIds : WorkstationJournalAdmission.PreviousEventIds;
         var workstation = scope is not null && WorkstationJournalAdmission.SupportsConfig(scope.Config,
-            WorkstationJournalAdmission.IntegrityEventIds)
+            WorkstationJournalAdmission.SessionEventIds)
             ? WorkstationPolicy.Parse(scope.Config) : null;
         bool supported = agent["rights_probe"]?[AgentWorkstationAuditConsent.CapabilityKey]?.GetValue<bool>() == true;
         bool roleObserved = Enrollment.RoleForProductType(agent["rights_probe"]?["windows_product_type"]?.ToString()) == "workstation";
@@ -67,7 +68,8 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
 
         var options = WorkstationAuditPlan.Groups.Select(entry => new GroupOption(entry.Key, entry.Value.EventIds,
             workstation is null ? "scope_unavailable" : HostIntegrityAudit.Groups.Contains(entry.Key) && !integrity ? "agent_upgrade"
-                : !entry.Value.EventIds.All(admitted.Contains) ? "not_admitted"
+                : entry.Key == WorkstationSessions.Group && !sessions ? "agent_upgrade"
+                : entry.Key != WorkstationSessions.Group && !entry.Value.EventIds.All(admitted.Contains) ? "not_admitted"
                 : !WorkstationAuditPlan.Allows(workstation, entry.Key) ? "excluded_by_profile" : null,
             WorkstationAuditPlan.Requirements(entry.Key).Select(item => Observe(observed ? report : null, entry.Value.Family, item)).ToArray())).ToArray();
         var unavailable = requested.Except(options.Where(option => option.unavailable is null).Select(option => option.group)).ToArray();

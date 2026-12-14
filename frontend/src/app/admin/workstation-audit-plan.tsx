@@ -9,6 +9,7 @@ import { formatDateTime } from "../../shared/date-time";
 
 const groupLabels: Record<string, MessageKey> = {
   logons: "agents.auditPlan.logons",
+  session_connections: "agents.auditPlan.session_connections",
   local_admins: "agents.workstationAudit.localAdmins",
   scheduled_tasks: "agents.auditPlan.scheduled_tasks",
   processes: "agents.auditPlan.processes",

@@ -392,3 +392,36 @@ sample. Log loss, clearing or disabling may affect results. An empty log cannot 
 coverage. Each summary replaces the previous one. Counts from overlapping windows are
 never added together. Confirming Stop summary collection removes the latest observation.
 Rolling back schema 597 removes this feature’s consent and snapshots.
+
+## Disconnecting and reconnecting workstation sessions
+
+In Agents → Event collection → Edit, expand the advanced settings for an assigned
+workstation and select Security events
+[4778](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4778)
+and [4779](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4779).
+Save and wait for a compatible agent to acknowledge its profile. The logon family,
+event filters and rate limits continue to apply. Older agents keep the earlier ID set.
+
+Select both IDs to check event generation in Windows. Under the agent’s audit settings,
+check Existing session connections. Separately confirming this task enables Success
+auditing for Other Logon/Logoff Events on supported machines with sufficient rights.
+Coordinate Group Policy changes with the policy owner. If SLI managed the subcategory,
+restore the audit plan before removing event IDs, accounting for other tasks in the plan.
+Restore the setting before downgrading the MSI. An older agent cannot read the
+saved value for this subcategory. To restore it later, reinstall a compatible agent.
+
+In the workstation journal 4778 means reconnecting to an existing session and 4779
+means disconnecting. Fast user switching, Hyper-V and remote connections can all
+produce these events. Only the label category is retained. An RDP-Tcp label cannot
+independently confirm the protocol or a new sign-in. Unknown stays unknown. Session
+names and numbers, user data, client names and addresses are omitted.
+
+### Limits of outbound NTLM attribution
+
+[Microsoft documents](https://support.microsoft.com/en-us/servicing/os/windows/2025/07/overview-of-ntlm-auditing-enhancements-in-windows-11-version-24h2-and-windows-server-2025)
+client events 4020 and 4021 under Microsoft-Windows-NTLM/Operational on Windows 11
+24H2 and later as outbound NTLM authentication attempts. The information and warning
+levels do not establish Outlook involvement or disclosure of credentials. The current
+workstation profile omits that log. Domain controller records alone cannot identify
+the client process. Attribution would require a verified Windows event template,
+separate consent and evidence of process identity.

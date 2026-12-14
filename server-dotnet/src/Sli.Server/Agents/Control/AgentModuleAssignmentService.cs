@@ -184,9 +184,16 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         if (workstation && flag.GetBoolean())
         {
             bool integrity = await WorkstationJournalAdmission.IntegrityAsync(db, tx, ct);
-            var admitted = integrity ? WorkstationJournalAdmission.IntegrityEventIds : workstationEvents;
+            bool sessions = integrity && await WorkstationJournalAdmission.SessionsAsync(db,tx,ct);
+            var admitted = sessions ? WorkstationJournalAdmission.SessionEventIds
+                : integrity ? WorkstationJournalAdmission.IntegrityEventIds : workstationEvents;
             if (!WorkstationJournalAdmission.SupportsConfig(config, admitted))
                 throw new AgentControlException("workstation_journal_profile_unsupported") { AllowedEventIds = admitted };
+            if (!WorkstationSessions.Supported(agent) && config["allow_event_ids"] is JsonArray sessionIds
+                && sessionIds.Any(node => node is JsonValue value && value.TryGetValue<int>(out int code)
+                    && WorkstationSessions.EventIds.Contains(code)
+                    && (priorAssignment?["config"]?["allow_event_ids"] as JsonArray)?.Any(previous => JsonNode.DeepEquals(previous,node)) != true))
+                throw new AgentControlException("agent_audit_plan_agent_upgrade",409);
             if (!AgentDcAuditConsent.SupportsHostIntegrity(agent) && config["allow_event_ids"] is JsonArray requested
                 && requested.Any(node => node is JsonValue value && value.TryGetValue<int>(out int code) && HostIntegrityAudit.EventIds.Contains(code)
                     && (priorAssignment?["config"]?["allow_event_ids"] as JsonArray)?.Any(previous => JsonNode.DeepEquals(previous, node)) != true))

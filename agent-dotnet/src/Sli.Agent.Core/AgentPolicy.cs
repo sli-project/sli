@@ -105,6 +105,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public bool DcAuditReportV1 { get; init; }
     public bool WorkstationAuditReportV1 { get; init; }
     public bool HostIntegrityReport { get; init; }
+    public bool SessionReport { get; init; }
     public bool NpsAuditReportV1 { get; init; }
     public bool NpsAuditManage { get; init; }
     public bool NtlmDcLog { get; init; }
@@ -140,6 +141,10 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         if (control.DcAuditGroups is not null && (!supportsDcAudit || DcAuditPlan.Channels(control.DcAuditGroups).Any(UnsupportedChannel)))
             throw new AgentException("agent_collection_policy_invalid");
         bool supportsWorkstationAudit = body["workstation_audit_report_v1"] is JsonValue wsFlag && wsFlag.TryGetValue<bool>(out var wsSupported) && wsSupported;
+        bool sessions = supportsWorkstationAudit && body[WorkstationSessions.Capability] is JsonValue sessionFlag
+            && sessionFlag.TryGetValue<bool>(out var enabledSessions) && enabledSessions;
+        if (control.WorkstationAuditGroups?.Contains(WorkstationSessions.Group) == true && !sessions)
+            throw new AgentException("agent_collection_policy_invalid");
         if (control.WorkstationAuditGroups is not null && !supportsWorkstationAudit)
             throw new AgentException("agent_collection_policy_invalid");
         if (body["assigned_modules"] is not JsonArray modules || modules.Count > 64) throw new AgentException("agent_module_config_invalid");
@@ -174,6 +179,8 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             else if (moduleId == WorkstationsModule.ModuleId)
             {
                 var parsed = WorkstationPolicy.Parse(config);
+                if (!sessions && WorkstationSessions.EventIds.Any(parsed.SessionEnabled))
+                    throw new AgentException("agent_collection_policy_invalid");
                 config["batch_size"] = Math.Min(parsed.BatchSize, control.BatchSize);
                 workstation = config;
             }
@@ -201,6 +208,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         }
         return new((long)revision, control, (JsonArray)modules.DeepClone(), dc, workstation, request) {
             DcAuditReportV1 = supportsDcAudit, OptionalDcLogs = optionalLogs, NtlmDcLog = ntlm, AuthSmbDcLogs = authSmb, AuthSmbManagement = authSmbManagement, WorkstationAuditReportV1 = supportsWorkstationAudit,
+            SessionReport = sessions,
             HostIntegrityReport = body[HostIntegrityAudit.CapabilityKey] is JsonValue integrityFlag && integrityFlag.TryGetValue<bool>(out var integrity) && integrity,
             NpsAuditReportV1 = supportsNpsAudit, NpsAuditManage = manageNpsAudit,
             DcLdapAuditReportV1 = supportsLdapAudit,

@@ -13,11 +13,11 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
         "Microsoft-Windows-TaskScheduler/Operational", "Microsoft-Windows-DriverFrameworks-UserMode/Operational", "Microsoft-Windows-Kernel-PnP/Configuration", "Microsoft-Windows-PowerShell/Operational"];
     public static readonly string[] Providers = ["Microsoft-Windows-Security-Auditing", "Service Control Manager", "Microsoft-Windows-Windows Defender",
         "Microsoft-Windows-TaskScheduler", "Microsoft-Windows-DriverFrameworks-UserMode", "Microsoft-Windows-Kernel-PnP", "Microsoft-Windows-PowerShell"];
-    public static readonly int[][] ChannelEvents = [[1102,4624,4625,4634,4647,4688,4697,4698,4699,4700,4701,4702,4732,4733,4719,6416, .. HostIntegrityAudit.EventIds],
+    public static readonly int[][] ChannelEvents = [[1102,4624,4625,4634,4647,4688,4697,4698,4699,4700,4701,4702,4732,4733,4719,6416, .. HostIntegrityAudit.EventIds, .. WorkstationSessions.EventIds],
         [7036,7040,7045], [5001,5010,5012], [106,140,141,142], [2003,2100,2101], [400,410,420], [4104]];
     public static readonly IReadOnlyDictionary<string, int[]> FamilyEvents = new Dictionary<string, int[]>
     {
-        ["logons"] = [4624,4625,4634,4647], ["processes"] = [4688], ["usb"] = [6416,2003,2100,2101,400,410,420],
+        ["logons"] = [4624,4625,4634,4647, .. WorkstationSessions.EventIds], ["processes"] = [4688], ["usb"] = [6416,2003,2100,2101,400,410,420],
         ["local_admins"] = [4732,4733], ["protection"] = [1102,7036,7040,4104,4697,4698,4699,4700,4701,4702,4719,7045,5001,5010,5012,106,140,141,142, .. HostIntegrityAudit.EventIds],
     };
 
@@ -31,7 +31,7 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
     }
 
     internal bool EventEnabled(int id, string family) => FamilyEnabled(family)
-        && (!HostIntegrityAudit.EventIds.Contains(id) || Value["allow_event_ids"] is JsonArray)
+        && (!HostIntegrityAudit.EventIds.Contains(id) && !WorkstationSessions.EventIds.Contains(id) || Value["allow_event_ids"] is JsonArray)
         && MatchesEventFilter(Value, id)
         && MatchesEventFilter(Value["family_filters"]?[family], id);
 
@@ -40,6 +40,7 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
         && (filter?["deny_event_ids"] is not JsonArray deny || !deny.Any(item => item!.GetValue<int>() == id));
 
     public bool EventEnabledForIntegrity(int id) => HostIntegrityAudit.EventIds.Contains(id) && EventEnabled(id, "protection");
+    public bool SessionEnabled(int id) => WorkstationSessions.EventIds.Contains(id) && EventEnabled(id, WorkstationSessions.Family);
 
     public string Revision => Value["policy_revision"]?.GetValue<string>() ?? "1";
 
@@ -201,9 +202,10 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                 if (field.Attribute("Name")?.Value is { Length: > 0 } name && !data.TryAdd(name, field.Value)) throw new AgentException("agent_workstations_duplicate_event_field");
             var allowed = Allowed(row, data, index);
             if (allowed && row["event_id"] is JsonValue code && code.TryGetValue<int>(out int eventId)
-                && HostIntegrityAudit.EventIds.Contains(eventId))
+                && (HostIntegrityAudit.EventIds.Contains(eventId) || WorkstationSessions.EventIds.Contains(eventId)))
             {
-                var minimized = HostIntegrityAudit.Minimize(root);
+                var minimized = WorkstationSessions.EventIds.Contains(eventId)
+                    ? WorkstationSessions.Minimize(root) : HostIntegrityAudit.Minimize(root);
                 if (minimized is null) allowed = false;
                 else row = EventXml.Parse(minimized, hostId, "localhost", channel);
             }

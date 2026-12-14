@@ -239,3 +239,25 @@ it("adds selected workstation integrity IDs without changing Windows audit or ot
     },
   }));
 });
+
+it("keeps workstation session IDs out of legacy profiles and saves the explicit pair without OS changes", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const module = { module_id: "sli.workstations", enabled: true,
+    config: { allow_event_ids: [4624, 4826], family_filters: { logons: { deny_event_ids: [4625] } } } };
+  render(<AgentCollectionControls agent={{ ...agent, assigned_modules: [module], workstation_sessions_v1: true }}
+    busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  fireEvent.click(screen.getByText(t("agents.collectionAdvanced")));
+  const changes = within(screen.getByRole("group", { name: t("agents.auditPlan.session_connections") }));
+  for (const code of [/4778/, /4779/]) {
+    const item = changes.getByRole("checkbox", { name: code });
+    expect(item).toHaveProperty("checked", false);
+    fireEvent.click(item);
+  }
+  fireEvent.click(saveButton());
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, collection_editor: {
+      modules: [{ ...module, config: { ...module.config, allow_event_ids: [4624, 4826, 4778, 4779] } }],
+    },
+  }));
+});

@@ -1947,6 +1947,8 @@
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4672.title": "Наблюдается сессия со специальными привилегиями",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4672.summary": "4672 подтверждает наблюдение сессии со специальными привилегиями, но не доказывает момент или факт повышения прав.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4688.title": "Запущен процесс",
+  "events.semantic.Security:Microsoft-Windows-Security-Auditing:4778.title": "Сеанс переподключён",
+  "events.semantic.Security:Microsoft-Windows-Security-Auditing:4779.title": "Сеанс отключён",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:6416.title": "Подключено внешнее устройство",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4688.summary": "Завершение процесса подтверждает только соответствующее событие 4689 до повторного использования идентификатора процесса.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4689.title": "Процесс завершён",

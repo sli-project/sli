@@ -173,6 +173,7 @@ public sealed partial class AgentManagementService
                         agent["applied_policy_revision"]?.GetValue<long>(), agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60,
                         AgentControlJson.Now());
             if (probe[HostIntegrityAudit.CapabilityKey]?.GetValue<bool>() == true) agent[HostIntegrityAudit.CapabilityKey] = true;
+            if (WorkstationSessions.Supported(agent)) agent[WorkstationSessions.Capability] = true;
             var policy = AgentDcAuditConsent.Effective(agent);
             AgentWorkstationAuditConsent.Limit(policy, agent, capable: true);
             agent["collection_policy"] = policy;

@@ -70,10 +70,25 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         .Concat(new[] {"921d","9224","9244","9223"}.Select(s => $"0cce{s}-69ae-11d9-bed3-505054503030")).Distinct().ToArray();
     private string StatePath => Path.Combine(directory, "state.json");
     private string RootStatePath => Path.Combine(directory, "domain-root-sacl.json");
-    private void Save(JsonObject state) => files.WriteAtomic(StatePath, CanonicalJson.ToBytes(state));
+    // An older MSI rejects unknown subcategories in state.json. Keep the new
+    // rollback record separate so older releases can still reconcile their own masks.
+    private string SessionStatePath => Path.Combine(directory, "workstation-sessions.json");
+    private void Save(JsonObject state)
+    {
+        if (state["subcategories"]?[WorkstationSessions.Requirement.Guid] is JsonObject saved)
+        {
+            var legacy = state.DeepClone().AsObject();
+            legacy["subcategories"]!.AsObject().Remove(WorkstationSessions.Requirement.Guid);
+            files.WriteAtomic(SessionStatePath,CanonicalJson.ToBytes(saved));
+            files.WriteAtomic(StatePath,CanonicalJson.ToBytes(legacy));
+            return;
+        }
+        files.WriteAtomic(StatePath,CanonicalJson.ToBytes(state));
+        if (files.ReadAll(SessionStatePath) is not null) files.Delete(SessionStatePath);
+    }
     private JsonObject? _cached;
     private long _revision;
-    private bool _ldapSupported, _hostIntegrityReport;
+    private bool _ldapSupported, _hostIntegrityReport, _sessionReport;
     private DateTimeOffset _checkedAt, _verifyUntil;
     private bool _optionalLogs, _ntlm, _authSmb, _authSmbManagement;
 
@@ -82,9 +97,9 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         // Restart, changed assignment and command always force a fresh native read.
         // Brief readback checks also catch the next group-policy refresh after an apply.
         var cacheable = policy.AdDc is not null && policy.FileAuditMasks.Count == 0;
-        var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1 || policy.AuthSmbDcLogs || policy.HostIntegrityReport
+        var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1 || policy.AuthSmbDcLogs || policy.HostIntegrityReport || policy.SessionReport
             ? TimeSpan.FromMinutes(10) : TimeSpan.FromDays(1);
-        if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _authSmb == policy.AuthSmbDcLogs && _authSmbManagement == policy.AuthSmbManagement && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1 && _hostIntegrityReport == policy.HostIntegrityReport
+        if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _authSmb == policy.AuthSmbDcLogs && _authSmbManagement == policy.AuthSmbManagement && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1 && _hostIntegrityReport == policy.HostIntegrityReport && _sessionReport == policy.SessionReport
             && now >= _checkedAt && now > _verifyUntil && now - _checkedAt < maxAge) return (JsonObject)_cached.DeepClone();
         if (_cached is null || _revision != policy.Revision) _verifyUntil = now.AddMinutes(2);
         var report = ReconcileNow(policy, now);
@@ -92,6 +107,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         _revision = policy.Revision; _checkedAt = now;
         _ldapSupported = policy.DcLdapAuditReportV1;
         _hostIntegrityReport = policy.HostIntegrityReport;
+        _sessionReport = policy.SessionReport;
         _optionalLogs = policy.OptionalDcLogs; _ntlm = policy.NtlmDcLog; _authSmb = policy.AuthSmbDcLogs; _authSmbManagement = policy.AuthSmbManagement;
         return report;
     }
@@ -105,10 +121,15 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         var profile = policy.AdDc is not null ? policy.Control.DcAuditGroups : null;
         if (profile is not null)
             required["domain_controller"] = DcAuditPlan.Requirements(profile);
-        var workstationTargets = workstationProfile?.Where(group => ws is not null && WorkstationAuditPlan.Allows(ws, group)).ToArray() ?? [];
+        var workstationTargets = workstationProfile?.Where(group => ws is not null && WorkstationAuditPlan.Allows(ws, group)
+            && (group != WorkstationSessions.Group || policy.SessionReport)).ToArray() ?? [];
         var unavailable = workstationProfile?.Except(workstationTargets).SelectMany(WorkstationAuditPlan.Requirements).Select(item => item.Guid).ToHashSet();
         var auditTargets = workstationProfile is null ? required.Values.SelectMany(value => value).ToArray()
             : workstationTargets.SelectMany(WorkstationAuditPlan.Requirements).ToArray();
+        if (policy.WorkstationAuditReportV1 && policy.SessionReport && ws is not null
+            && WorkstationAuditPlan.Allows(ws, WorkstationSessions.Group)
+            && required.TryGetValue(WorkstationSessions.Family, out var logons))
+            required[WorkstationSessions.Family] = [.. logons, WorkstationSessions.Requirement];
         if (policy.WorkstationAuditReportV1 && policy.HostIntegrityReport && ws is not null
             && required.TryGetValue("protection", out var protection))
             required["protection"] = [.. protection, .. WorkstationAuditPlan.IntegrityObservation(ws)];
@@ -133,6 +154,12 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             var state = raw is null ? new JsonObject { ["subcategories"] = new JsonObject(), ["command_line"] = null } : JsonNode.Parse(raw)!.AsObject();
             if (raw?.Length > 16384 || !JsonRead.HasExactly(state, "subcategories", "command_line") || state["subcategories"] is not JsonObject subcategories
                 || subcategories.Any(item => !KnownGuids.Contains(item.Key))) throw new AgentException("agent_audit_state_invalid");
+            if (files.ReadAll(SessionStatePath) is { } session)
+            {
+                if (session.Length > 1024 || JsonNode.Parse(session) is not JsonObject savedSession)
+                    throw new AgentException("agent_audit_state_invalid");
+                subcategories[WorkstationSessions.Requirement.Guid] = savedSession;
+            }
             foreach (var item in subcategories) ValidateSaved(item.Value, command: false);
             if (state["command_line"] is not null) ValidateSaved(state["command_line"], command: true);
             saved = subcategories;

@@ -95,7 +95,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                     string code = $"events.semantic.{entry["channel"]}:{entry["provider_name"]}:{identity.EventId}.title";
                     string english = ReportResult.Message(code, true).Text("text");
                     if (english == code) english = ReportResult.Message("events.unknown_type", true).Text("text");
-                    string russian = identity.EventId is 4688 or 6416 or 7045 ? ReportResult.Message(code, false).Text("text") : code;
+                    string russian = identity.EventId is 4688 or 4778 or 4779 or 6416 or 7045 ? ReportResult.Message(code, false).Text("text") : code;
                     if (russian == code) russian = entry["title"]!.GetValue<string>();
                     title = ReportResult.Message("events.catalog_title");
                     title["params"] = new JsonObject { ["ru"] = russian, ["en"] = english };
@@ -260,6 +260,8 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
             if (row.Text("journal_account") is { Length: > 0 } account) result["account"] = account;
             if (row.Text("journal_initiator") is { Length: > 0 } initiator) result["initiator"] = initiator;
         }
+        if (code is 4778 or 4779 && fields.Text("session_kind") is "console" or "rdp_label" or "unknown")
+            result["session_kind"] = fields.Text("session_kind");
         if (code == 6416)
             foreach (string field in new[] { "device_name", "device_class" })
                 if (fields.Text(field) is { Length: > 0 } value) result[field] = value;

@@ -151,6 +151,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
                     request.Headers.Add(DcAuditPlan.AuthSmbHeader, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(FileServerSpn.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationDefender.Header, "1");
+                    if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationSessions.Header, "1");
                     request.Headers.Add(DcAuthSmbSettings.Header, "1");
                 }
                 if (supportsFileAuditCatalog) request.Headers.Add("X-SLI-File-Audit-Catalog", "1");

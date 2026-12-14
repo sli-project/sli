@@ -108,6 +108,7 @@ export type AgentItem = {
   dc_dfs_supported?: boolean;
   dc_unavailable_event_ids?: number[];
   host_integrity_audit_v1?: boolean;
+  workstation_sessions_v1?: boolean;
   dc_collection_suspended?: boolean;
   dc_optional_logs?: boolean;
   dc_ntlm_v1?: boolean;
