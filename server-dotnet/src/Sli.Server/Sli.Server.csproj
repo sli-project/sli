@@ -49,6 +49,7 @@
     <EmbeddedResource Include="Workspace/*.sql" />
     <EmbeddedResource Include="Problems/*.sql" />
     <EmbeddedResource Include="Ad/*.json" />
+    <EmbeddedResource Include="../../../config/dc-security-updates-v1.json" LogicalName="Sli.Server.Ad.dc-security-updates-v1.json" />
     <EmbeddedResource Include="Compatibility/legacy-declarations.json" />
     <EmbeddedResource Include="Compatibility/ai-preview.json" />
     <EmbeddedResource Include="../../../config/file_audit_event_catalog.json" LogicalName="Sli.Server.Compatibility.file_audit_event_catalog.json" />

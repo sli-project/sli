@@ -104,6 +104,7 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
             foreach (var key in Checks)
                 attrs[key] = windowsDiagnostics ? Copy(item["checks"]?[key]) : JsonValue.Create(Text(item["checks"]?[key], "not_collected"));
             if (windowsDiagnostics) attrs["dc_diagnostic_source"] = "windows_dc";
+            if (item.AsObject().ContainsKey("dc_patch")) attrs["dc_patch"] = Copy(item["dc_patch"]);
             if (item["checks"] is JsonObject checks && checks.ContainsKey("replication_state"))
                 attrs["replication_state"] = Copy(checks["replication_state"]);
             attrs["health_error_codes"] = Array((item["checks"]?.AsObject() ?? []).Where(p => Checks.Contains(p.Key) && Text(p.Value) is "failed" or "timeout" or "unavailable" or "not_collected").Select(p => p.Key + "_" + Text(p.Value)));

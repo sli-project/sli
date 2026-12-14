@@ -66,7 +66,13 @@ public sealed class AdInventoryTests
             }
             var basis = Assert.IsType<JsonObject>(template["basis"]);
             Assert.Contains(basis.Text("source"), new[] { "microsoft", "cis" });
-            Assert.StartsWith("https://", basis.Text("url"));
+            if (template.Text("control_id") == "dc.security_updates")
+            {
+                Assert.Equal("microsoft", basis.Text("source"));
+                Assert.Equal("Microsoft Security Update Guide", basis.Text("title"));
+                Assert.False(basis.ContainsKey("url"));
+            }
+            else Assert.StartsWith("https://", basis.Text("url"));
             Assert.False(string.IsNullOrWhiteSpace(basis.Text("title")));
             Assert.False(string.IsNullOrWhiteSpace(basis.Text("excerpt")));
         }
@@ -146,6 +152,105 @@ public sealed class AdInventoryTests
             Assert.Contains("_ldap._tcp.dc._msdcs.example.test", localized.Text("action")!);
             Assert.Contains("nltest /dsregdns", localized.Text("action")!);
             Assert.Equal(english ? "Not in DNS" : "Нет записи в DNS", localized.Text("actual_text"));
+        }
+    }
+
+    [Theory]
+    [InlineData(0, "failed")]
+    [InlineData(999, "failed")]
+    [InlineData(1000, "passed")]
+    [InlineData(1001, "passed")]
+    public void Dc_security_updates_compare_numeric_revisions_and_cite_the_required_kb(int ubr, string result)
+    {
+        var levels = DcPatchLevel.Load(JsonNode.Parse("""
+            {"version":1,"versions":[{"server":"2022","build":20348,"minimum_ubr":1000,"kb":"KB0000001"}]}
+            """)!.AsObject());
+        var patch = new JsonObject { ["build"] = 20348, ["ubr"] = ubr, ["last_install_utc"] = "2026-11-01T01:02:03Z",
+            ["product_name"] = "Windows Server 2022 Standard", ["edition_id"] = "ServerStandard" };
+        var dc = HealthEntity(1, "ad_computer", "dc01.example.test",
+            new() { ["infrastructure_role"] = "domain_controller", ["dc_patch"] = patch });
+        var row = Assert.Single(AdInfrastructure.Compose([dc], new() { ["view"] = "domain_controllers" }, patchLevels: levels));
+        Assert.Equal(result, row.Text("qualification"));
+        Assert.Equal($"20348.{ubr} · 2026-11-01", row.Text("actual_text"));
+        Assert.Equal("≥ 20348.1000 (KB0000001)", row.Text("expected_condition"));
+        var basis = Assert.IsType<JsonObject>(row["basis"]);
+        Assert.Equal("microsoft", basis.Text("source"));
+        Assert.Equal("Microsoft KB0000001", basis.Text("title"));
+        Assert.Equal("KB0000001", basis.Text("excerpt"));
+        Assert.False(basis.ContainsKey("url"));
+        foreach (bool english in new[] { true, false })
+        {
+            var payload = new JsonObject { ["report_key"] = "ad.infrastructure", ["items"] = new JsonArray(row.DeepClone()) };
+            var localized = Sli.Server.Reporting.V2.ReportPresentation.Apply(payload, english)["items"]![0]!;
+            Assert.Equal(english ? "Domain controller security updates" : "Обновления безопасности контроллера", localized.Text("label"));
+            Assert.Equal(result == "failed", localized.Text("action")?.Contains("dc01.example.test") == true);
+            Assert.Equal(row.Text("expected_condition"), localized.Text("expected_condition"));
+        }
+    }
+
+    [Fact]
+    public void Dc_security_updates_do_not_guess_unmeasured_revisions_or_change_legacy_checks()
+    {
+        JsonObject Controller(int id, JsonObject? patch) => HealthEntity(id, "ad_computer", $"dc{id}.example.test",
+            new() { ["infrastructure_role"] = "domain_controller", ["dc_patch"] = patch });
+        var legacy = HealthEntity(4, "ad_computer", "dc4.example.test",
+            new() { ["infrastructure_role"] = "domain_controller", ["services_state"] = "passed" });
+        var rows = AdInfrastructure.Compose([Controller(1, new() { ["build"] = 99999, ["ubr"] = 1234 }),
+            Controller(2, new() { ["build"] = 20348 }), Controller(3, null), legacy], new());
+        Assert.Equal("—", Assert.Single(rows, r => r.Int("entity_id") == 1).Text("actual_text"));
+        Assert.All(rows.Where(r => r.Int("entity_id") != 4), r => {
+            Assert.Equal("not_evaluated", r.Text("qualification"));
+            Assert.Null(r["finding"]);
+            if (r.Int("entity_id") != 1) Assert.Null(r["actual_value"]);
+        });
+        Assert.Equal("dc.services", Assert.Single(rows, r => r.Int("entity_id") == 4).Text("control_id"));
+    }
+
+    [Fact]
+    public void Dc_patch_observations_survive_both_bundle_validators_without_allowing_arbitrary_attributes()
+    {
+        using var stream = typeof(AdInventoryTests).Assembly.GetManifestResourceStream("Sli.Server.Tests.Ad.snapshot-reference.json")!;
+        var bundle = JsonNode.Parse(stream)!["families"]!["ad_domain_health"]!.AsObject();
+        bundle.Remove("bundle_sha256");
+        bundle["sections"]![0]!["record_count"] = JsonNode.Parse("1");
+        var patch = JsonNode.Parse("""
+            {"build":20348,"ubr":0,"product_name":"Windows Server 2022","edition_id":"ServerStandard","last_install_utc":"2026-11-01T01:02:03.0000000Z"}
+            """)!;
+        bundle["records"] = new JsonArray(new JsonObject
+        {
+            ["section"] = "domain_health", ["record_type"] = "entity", ["record_key"] = "ad-infrastructure:ad_computer:dc.example.test",
+            ["observed_at_utc"] = bundle["observed_at_utc"]!.DeepClone(),
+            ["identity"] = new JsonObject { ["kind"] = "ad_computer", ["domain_sid"] = bundle["domain"]!["sid"]!.DeepClone(),
+                ["object_guid"] = "00000000-0000-4000-8000-000000000065" },
+            ["attributes"] = new JsonObject { ["infrastructure_role"] = "domain_controller", ["dc_patch"] = patch },
+        });
+        var published = Sli.Server.Agents.SnapshotPublication.AdContextBundle.Normalize(bundle);
+        var restored = AdContextBundle.Normalize(published);
+        Assert.True(JsonNode.DeepEquals(patch, restored["records"]![0]!["attributes"]!["dc_patch"]));
+        patch["extra"] = "unexpected";
+        Assert.Throws<Sli.Agent.Protocol.ProtocolException>(() => AdContextBundle.Normalize(bundle));
+        Assert.Throws<Sli.Agent.Protocol.ProtocolException>(() => Sli.Server.Agents.SnapshotPublication.AdContextBundle.Normalize(bundle));
+    }
+
+    [Fact]
+    public void Dc_update_table_requires_unique_versions_and_paired_kb_thresholds()
+    {
+        Assert.NotEmpty(DcPatchLevel.Shipped);
+        var table = JsonNode.Parse("""
+            {"version":1,"versions":[{"server":"2022","build":20348,"minimum_ubr":1000,"kb":"KB0000001"}]}
+            """)!.AsObject();
+        var versions = table["versions"]!.AsArray();
+        versions.Add(versions[0]!.DeepClone());
+        versions[1]!["build"] = 26100;
+        Assert.Throws<InvalidDataException>(() => DcPatchLevel.Load(table));
+        versions[1]!["server"] = "2025";
+        versions[1]!["build"] = 20348;
+        Assert.Throws<InvalidDataException>(() => DcPatchLevel.Load(table));
+        versions.RemoveAt(1);
+        foreach (string? invalid in new[] { "KB123", "KB0000001/extra", "kb0000001", null })
+        {
+            versions[0]!["kb"] = invalid;
+            Assert.Throws<InvalidDataException>(() => DcPatchLevel.Load(table));
         }
     }
 
