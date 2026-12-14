@@ -44,6 +44,34 @@ async function checkBox(locator: Locator, expected: number[]) {
   });
 }
 
+const layout: Record<number, { widgets: number[][]; modes: number[][]; table: number[]; columns: number[];
+  filters: number[]; searchWidth: number }> = {
+  1000: {
+    widgets: [[240, 146, 216, 214], [468, 146, 516, 197], [240, 372, 744, 123]],
+    modes: [[704, 156, 89, 24], [795, 156, 62, 24]],
+    table: [241, 597, 885, 35], columns: [32, 96, 104, 94, 220, 84, 98, 75, 82],
+    filters: [253, 516, 471, 32], searchWidth: 214,
+  },
+  1280: {
+    widgets: [[240, 146, 215, 214], [467, 146, 519, 197], [998, 146, 266, 222]],
+    modes: [[704, 156, 89, 24], [795, 156, 62, 24]],
+    table: [241, 470, 1022, 35], columns: [32, 96, 104, 123, 301, 102, 107, 75, 82],
+    filters: [253, 389, 471, 32], searchWidth: 240,
+  },
+  1366: {
+    widgets: [[240, 146, 233, 214], [485, 146, 564, 197], [1061, 146, 289, 222]],
+    modes: [[722, 156, 89, 24], [813, 156, 62, 24]],
+    table: [241, 430, 1108, 35], columns: [32, 100, 104, 133, 355, 111, 116, 75, 82],
+    filters: [253, 389, 471, 32], searchWidth: 160,
+  },
+  1600: {
+    widgets: [[240, 106, 282, 214], [534, 106, 688, 197], [1235, 106, 349, 222]],
+    modes: [[771, 116, 89, 24], [862, 116, 62, 24]],
+    table: [241, 390, 1342, 35], columns: [32, 121, 121, 161, 443, 134, 141, 90, 99],
+    filters: [253, 349, 519, 32], searchWidth: 231,
+  },
+};
+
 for (const width of [1000, 1280, 1366, 1600]) {
   test('Home at ' + width + 'px', async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 900 });
@@ -59,10 +87,9 @@ for (const width of [1000, 1280, 1366, 1600]) {
       animations: 'disabled' });
 
     const narrow = width === 1000;
-    const twoColumns = width <= 1280;
     const wrappedHeader = width < 1600;
-    const top = wrappedHeader ? 146 : 106;
-    const tableY = (twoColumns ? 674 : 449) + (wrappedHeader ? 40 : 0);
+    const expected = layout[width];
+    const [tableX, tableY, tableWidth] = expected.table;
     const header = page.locator('.sli-ds-header__row').filter({ has: page.locator('.sli-ds-segmented') });
     await checkBox(header.locator('h1'), [240, 63, 104, 28]);
     await checkBox(header.locator('.sli-ds-select__trigger'), [365, 61, 132, 32]);
@@ -78,12 +105,9 @@ for (const width of [1000, 1280, 1366, 1600]) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
 
     const widgets = grid.locator(':scope > .sli-ds-analytics-widget');
-    await checkBox(widgets.nth(0), twoColumns ? [240, top, 260, 213] : [240, top, 286, 241]);
-    await checkBox(widgets.nth(1), twoColumns ? [512, top, width - 528, 213] : [538, top, width - 956, 241]);
-    await checkBox(widgets.nth(2), twoColumns ? [240, top + 225, width - 256, 241] : [width - 406, top, 390, 241]);
+    for (const [index, box] of expected.widgets.entries()) await checkBox(widgets.nth(index), box);
     const modes = grid.locator('[data-trend-heading] button');
-    await checkBox(modes.nth(0), [twoColumns ? 749 : 775, top + 8, 87, 24]);
-    await checkBox(modes.nth(1), [twoColumns ? 838 : 864, top + 8, 60, 24]);
+    for (const [index, box] of expected.modes.entries()) await checkBox(modes.nth(index), box);
     const wrapped = await page.locator('.sli-ds-segmented button, .sli-ds-mini-tabs button, [data-density-switch] button')
       .evaluateAll(buttons => buttons.filter(button => {
         const range = document.createRange();
@@ -108,16 +132,16 @@ for (const width of [1000, 1280, 1366, 1600]) {
       if (index > 0) expect(label.left).toBeGreaterThanOrEqual(hourLabels[index - 1].right - 0.5);
     }
 
-    await expect(page.locator('[data-queue-search]')).toHaveCSS('width', narrow ? '180px' : '240px');
-    await checkBox(page.locator('[data-queue-tools] .sli-ds-filter-chips'), [253, tableY - 81, 518, 32]);
-    await checkBox(list.locator('thead'), [241, tableY, 1342, 35]);
-    await checkBox(list.locator('tbody tr').first(), [241, tableY + 35, 1342, 54]);
+    expect(Math.round((await page.locator('[data-queue-search]').boundingBox())!.width)).toBe(expected.searchWidth);
+    await checkBox(page.locator('[data-queue-tools] .sli-ds-filter-chips'), expected.filters);
+    await checkBox(list.locator('thead'), expected.table);
+    await checkBox(list.locator('tbody tr').first(), [tableX, tableY + 35, tableWidth, 54]);
     await checkBox(list.locator('.sli-ds-table__footer'), [241, tableY + 430, width - 258, 39]);
     const columns = list.getByRole('columnheader');
     await expect(columns).toHaveText(['', /^Важность/, /^Последнее/, 'Объект', 'Проблема и главный факт',
       'Категория', 'Источники', /^Попытки/, 'Состояние']);
     expect(await columns.evaluateAll(nodes => nodes.map(n => Math.round(n.getBoundingClientRect().width))))
-      .toEqual([34, 124, 124, 190, 334, 162, 176, 94, 104]);
+      .toEqual(expected.columns);
     await columns.last().scrollIntoViewIfNeeded();
     await expect(columns.last()).toBeInViewport({ ratio: 0.99 });
   });

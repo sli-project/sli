@@ -8036,6 +8036,7 @@ export const ru = {
   "problems.queue.noHistory": "Решений нет",
   "problems.queue.evidenceSourceMissing": "Исходные основания недоступны",
   "problems.queue.groupUnit": "Группы проблем",
+  "problems.queue.groupUnitShort": "Группы",
   "problems.queue.view.current": "Активные",
   "problems.queue.newTab": "Новые",
   "problems.queue.lookup": "Объект, IP, правило…",

@@ -124,7 +124,7 @@ export function ProblemsTrend({ data, zone, hidden, counts, onView, domain, onOb
           buckets: { labels, totals, critical: data.items.map((item) => item.critical), selected, bySeverity, activityTooltip } }}/>
       </div>
     </div>
-    <div className="sli-ds-analytics-widget">
+    <div className="sli-ds-analytics-widget" data-trend-objects>
       <div className="sli-ds-analytics-widget__head">
         <h2 className="sli-ds-analytics-widget__title">{t(controllers ? "problems.trend.dc" : "problems.trend.objects")}</h2>
         <div className="sli-ds-analytics-widget__actions"><div className="sli-ds-mini-tabs">
@@ -134,15 +134,20 @@ export function ProblemsTrend({ data, zone, hidden, counts, onView, domain, onOb
       </div>
       {controllers ? <Controllers domain={domain} onObject={onObject}/> :
         <div className="sli-ds-top-list">{!data.top_objects ? "—" : !data.top_objects.length ? t("problems.trend.empty") :
-          data.top_objects.map(row => <button key={row.name} className="sli-ds-top-row" aria-pressed={row.name === search} onClick={() => onObject?.(row.name)}>
-            <span className={`sli-ds-shape sli-ds-shape--${row.severity}`}/>
-            <span><span className="sli-ds-top-row__name">{row.name}</span>
-              <span className="sli-ds-top-row__sub">{row.events == null ? "—" : t("problems.trend.events", { count: formatNumber(row.events) })} · {(row.severity === "critical" ? t("problems.trend.critical") : t(`shell.severity.${row.severity}`)).toLowerCase()}</span></span>
-            <span className="sli-ds-top-row__stat">
-              <span className="sli-ds-top-row__num">{t(row.count === 1 ? "problems.trend.one" : "problems.trend.many", { count: formatNumber(row.count) })}</span>
-              <span className="sli-ds-top-row__bar"><span style={{ width: `${row.count / maxObjects * 100}%`, background: `var(--sli-severity-${row.severity})` }}/></span>
-            </span>
-          </button>)}</div>}
+          data.top_objects.map(row => {
+            const events = row.events == null ? "—" : t("problems.trend.events", { count: formatNumber(row.events) });
+            const severity = (row.severity === "critical" ? t("problems.trend.critical") : t(`shell.severity.${row.severity}`)).toLowerCase();
+            const summary = `${events} · ${severity}`;
+            return <button key={row.name} className="sli-ds-top-row" aria-pressed={row.name === search} onClick={() => onObject?.(row.name)}>
+              <span className={`sli-ds-shape sli-ds-shape--${row.severity}`}/>
+              <span><span className="sli-ds-top-row__name" title={row.name}>{row.name}</span>
+                <span className="sli-ds-top-row__sub" title={summary}>{summary}</span></span>
+              <span className="sli-ds-top-row__stat">
+                <span className="sli-ds-top-row__num">{t(row.count === 1 ? "problems.trend.one" : "problems.trend.many", { count: formatNumber(row.count) })}</span>
+                <span className="sli-ds-top-row__bar"><span style={{ width: `${row.count / maxObjects * 100}%`, background: `var(--sli-severity-${row.severity})` }}/></span>
+              </span>
+            </button>;
+          })}</div>}
     </div>
     <div className="sli-ds-sr-only" data-trend-select>
       <Select label={t("problems.trend.bucket")} value={selected < 0 ? "" : String(selected)}

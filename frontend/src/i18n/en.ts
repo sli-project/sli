@@ -8040,6 +8040,7 @@ export const en: Record<MessageKey, string> = {
   "problems.queue.noHistory": "No decisions recorded",
   "problems.queue.evidenceSourceMissing": "Original evidence is unavailable",
   "problems.queue.groupUnit": "Problem groups",
+  "problems.queue.groupUnitShort": "Groups",
   "problems.queue.view.current": "Active",
   "problems.queue.newTab": "New",
   "problems.queue.lookup": "Object, IP, rule…",
