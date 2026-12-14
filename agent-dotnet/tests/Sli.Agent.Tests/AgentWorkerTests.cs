@@ -197,17 +197,33 @@ public sealed class AgentWorkerTests
         {
             using var runtime = new AgentRuntime(Options.Create(new AgentOptions { StateDir = directory }), TimeProvider.System);
             var logger = new RecordingLogger();
-            using var worker = new AgentWorker(runtime, logger);
+            var delays = 0;
+            using var worker = new AgentWorker(runtime, logger)
+            {
+                // Run the first retry immediately, then wait for cancellation after the second cycle.
+                DelayAsync = (_, token) => ++delays == 1 ? Task.CompletedTask : Task.Delay(Timeout.Infinite, token)
+            };
             await worker.StartAsync(CancellationToken.None);
-            var logged = await logger.Entry.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            var repeated = await logger.SecondEntry.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await worker.StopAsync(stop.Token);
-            Assert.Equal(LogLevel.Warning, logged.Level);
-            Assert.Equal(LogLevel.Warning, repeated.Level);
-            Assert.Contains("agent_config_invalid", logged.Message, StringComparison.Ordinal);
-            Assert.Null(logged.Exception);
-            Assert.DoesNotContain(directory, logged.Message, StringComparison.Ordinal);
+            try
+            {
+                var logged = await logger.Entry.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var repeated = await logger.SecondEntry.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                foreach (var entry in new[] { logged, repeated })
+                {
+                    Assert.Equal(LogLevel.Warning, entry.Level);
+                    Assert.Contains("agent_config_invalid", entry.Message, StringComparison.Ordinal);
+                    Assert.Null(entry.Exception);
+                    Assert.DoesNotContain(directory, entry.Message, StringComparison.Ordinal);
+                }
+            }
+            finally
+            {
+                using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await worker.StopAsync(stop.Token);
+                // StopAsync can return on timeout while an atomic status write still owns its file.
+                await worker.ExecuteTask!;
+                stop.Token.ThrowIfCancellationRequested();
+            }
         }
         finally { Directory.Delete(directory, true); }
     }

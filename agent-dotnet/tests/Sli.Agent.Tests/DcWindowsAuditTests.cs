@@ -21,6 +21,8 @@ public sealed class DcWindowsAuditTests : IDisposable
         public Guid[] BackupKeyObjects() => Secrets.Keys.Select(key => Guid.Parse(key.Split('/')[1])).ToArray();
         public List<string> Reads { get; } = [];
         public string Owner { get; set; } = "ok";
+        public string AuditOwner { get; set; } = "ok";
+        public Dictionary<string, string> Policies { get; } = [];
         public string Scope { get; set; } = "fixture";
         public string DcSettingIdentity(string name) => Scope;
         public bool IsSystem { get; set; } = true;
@@ -28,7 +30,8 @@ public sealed class DcWindowsAuditTests : IDisposable
         public string? Absent { get; set; }
         public int? CommandLine { get; set; }
         public string CommandLineOwnership() => Owner;
-        public string Ownership() => "ok";
+        public string Ownership() => AuditOwner;
+        public IReadOnlyDictionary<string, string> PolicyNames(IReadOnlyCollection<string> guids) => Policies;
         public Dictionary<string,int> Query(IReadOnlyCollection<string> guids) =>
             guids.ToDictionary(g => g, g => Masks.GetValueOrDefault(g));
         public void Set(IReadOnlyDictionary<string,int> changes)
@@ -214,6 +217,55 @@ public sealed class DcWindowsAuditTests : IDisposable
 
     private static JsonNode Row(JsonObject report, string name) => report["dc_settings"]!.AsArray()
         .Single(item => item!["name"]!.ToString() == name)!;
+
+    [Fact]
+    public void Missing_rsop_property_prevents_writes_to_unverified_subcategories()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = new WindowsAuditApi();
+        _api.AuditOwner = api.RsopRowOwnership(new object(), false);
+        var report = Run(Profile("policy_changes", "directory_changes"));
+        Assert.Contains("Group Policy", api.ReadbackError);
+        Assert.Empty(_api.Masks);
+        Assert.Equal("unknown", report["families"]!["domain_controller"]!["state"]!.ToString());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("authorization_policy_change")]
+    [InlineData("directory_service_changes")]
+    public void Core_plan_reads_back_every_local_mask_and_leaves_policy_owned_settings_untouched(string? managed)
+    {
+        var required = DcAuditPlan.Requirements(DcAuditPlan.CoreGroups);
+        if (managed is not null)
+        {
+            _api.AuditOwner = "managed_by_gpo";
+            _api.Policies[required.Single(item => item.Name == managed).Guid] = "Example audit";
+        }
+        var report = Run(Profile([.. DcAuditPlan.CoreGroups]));
+        Assert.Equal(managed is null ? "applied" : "blocked", report["management_state"]!.ToString());
+        var rows = report["families"]!["domain_controller"]!["required"]!.AsArray();
+        foreach (var name in new[] { "authorization_policy_change", "directory_service_changes" })
+        {
+            var row = Assert.Single(rows, row => row!["subcategory"]!.ToString() == name)!;
+            Assert.Equal(name != managed, row["actual_success"]!.GetValue<bool>());
+        }
+        foreach (var spec in required)
+        {
+            var row = Assert.Single(rows, row => row!["guid"]!.ToString() == spec.Guid)!;
+            if (spec.Name == managed)
+            {
+                Assert.DoesNotContain(spec.Guid, _api.Masks.Keys);
+                Assert.Equal("managed_by_gpo", row["state"]!.ToString());
+                Assert.Equal("Example audit", row["policy_name"]!.ToString());
+                continue;
+            }
+            Assert.Equal(spec.Mask, _api.Masks[spec.Guid]);
+            Assert.Equal("ok", row["state"]!.ToString());
+            Assert.Equal((spec.Mask & 1) != 0, row["actual_success"]!.GetValue<bool>());
+            Assert.Equal((spec.Mask & 2) != 0, row["actual_failure"]!.GetValue<bool>());
+        }
+    }
 
     [Theory]
     [InlineData("dc_laps", DcCursor.Laps)]
