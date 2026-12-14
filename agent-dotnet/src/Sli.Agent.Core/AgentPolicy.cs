@@ -104,6 +104,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public string? FileAuditRetryVersion { get; init; }
     public bool DcAuditReportV1 { get; init; }
     public bool WorkstationAuditReportV1 { get; init; }
+    public bool HostIntegrityReport { get; init; }
     public bool NpsAuditReportV1 { get; init; }
     public bool NpsAuditManage { get; init; }
     public bool NtlmDcLog { get; init; }
@@ -200,6 +201,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
         }
         return new((long)revision, control, (JsonArray)modules.DeepClone(), dc, workstation, request) {
             DcAuditReportV1 = supportsDcAudit, OptionalDcLogs = optionalLogs, NtlmDcLog = ntlm, AuthSmbDcLogs = authSmb, AuthSmbManagement = authSmbManagement, WorkstationAuditReportV1 = supportsWorkstationAudit,
+            HostIntegrityReport = body[HostIntegrityAudit.CapabilityKey] is JsonValue integrityFlag && integrityFlag.TryGetValue<bool>(out var integrity) && integrity,
             NpsAuditReportV1 = supportsNpsAudit, NpsAuditManage = manageNpsAudit,
             DcLdapAuditReportV1 = supportsLdapAudit,
             Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, UnsupportedModules = unsupported,

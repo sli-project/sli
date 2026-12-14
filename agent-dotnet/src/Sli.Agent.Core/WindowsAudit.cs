@@ -73,7 +73,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     private void Save(JsonObject state) => files.WriteAtomic(StatePath, CanonicalJson.ToBytes(state));
     private JsonObject? _cached;
     private long _revision;
-    private bool _ldapSupported;
+    private bool _ldapSupported, _hostIntegrityReport;
     private DateTimeOffset _checkedAt, _verifyUntil;
     private bool _optionalLogs, _ntlm, _authSmb, _authSmbManagement;
 
@@ -82,15 +82,16 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         // Restart, changed assignment and command always force a fresh native read.
         // Brief readback checks also catch the next group-policy refresh after an apply.
         var cacheable = policy.AdDc is not null && policy.FileAuditMasks.Count == 0;
-        var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1 || policy.AuthSmbDcLogs
+        var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1 || policy.AuthSmbDcLogs || policy.HostIntegrityReport
             ? TimeSpan.FromMinutes(10) : TimeSpan.FromDays(1);
-        if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _authSmb == policy.AuthSmbDcLogs && _authSmbManagement == policy.AuthSmbManagement && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1
+        if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _authSmb == policy.AuthSmbDcLogs && _authSmbManagement == policy.AuthSmbManagement && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1 && _hostIntegrityReport == policy.HostIntegrityReport
             && now >= _checkedAt && now > _verifyUntil && now - _checkedAt < maxAge) return (JsonObject)_cached.DeepClone();
         if (_cached is null || _revision != policy.Revision) _verifyUntil = now.AddMinutes(2);
         var report = ReconcileNow(policy, now);
         _cached = report["windows_audit"]?["management_state"]?.ToString() == "unknown" ? null : (JsonObject)report.DeepClone();
         _revision = policy.Revision; _checkedAt = now;
         _ldapSupported = policy.DcLdapAuditReportV1;
+        _hostIntegrityReport = policy.HostIntegrityReport;
         _optionalLogs = policy.OptionalDcLogs; _ntlm = policy.NtlmDcLog; _authSmb = policy.AuthSmbDcLogs; _authSmbManagement = policy.AuthSmbManagement;
         return report;
     }
@@ -106,8 +107,13 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             required["domain_controller"] = DcAuditPlan.Requirements(profile);
         var workstationTargets = workstationProfile?.Where(group => ws is not null && WorkstationAuditPlan.Allows(ws, group)).ToArray() ?? [];
         var unavailable = workstationProfile?.Except(workstationTargets).SelectMany(WorkstationAuditPlan.Requirements).Select(item => item.Guid).ToHashSet();
-        var auditTargets = workstationProfile is null ? required.Values.SelectMany(value => value)
+        var auditTargets = workstationProfile is null ? required.Values.SelectMany(value => value).ToArray()
             : workstationTargets.SelectMany(WorkstationAuditPlan.Requirements).ToArray();
+        if (policy.WorkstationAuditReportV1 && policy.HostIntegrityReport && ws is not null
+            && required.TryGetValue("protection", out var protection))
+            required["protection"] = [.. protection, .. WorkstationAuditPlan.IntegrityObservation(ws)];
+        if (policy.HostIntegrityReport && policy.AdDc is not null && required.TryGetValue("domain_controller", out var dc))
+            required["domain_controller"] = [.. dc, .. HostIntegrityAudit.ObserveDc(policy.AdDc).Where(row => dc.All(item => item.Guid != row.Guid))];
         var manageAudit = policy.Control.ManageWindowsAudit || workstationTargets.Length > 0;
         var controlled = workstationProfile is not null ? workstationTargets.Length > 0 : manageAudit;
         var needed = auditTargets.GroupBy(value => value.Guid).ToDictionary(group => group.Key, group => group.Aggregate(0, (mask, item) => mask | item.Mask));

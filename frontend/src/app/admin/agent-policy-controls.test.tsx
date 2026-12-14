@@ -219,3 +219,23 @@ it("disables NTLM without widening a three-channel assignment or losing saved ke
     collection_editor: { modules: [{ ...dc, config: { ...dc.config, channels: { ...dc.config.channels, [channel]: false } } }] },
   }));
 });
+
+it("adds selected workstation integrity IDs without changing Windows audit or other event filters", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  const module = { module_id: "sli.workstations", enabled: true,
+    config: { allow_event_ids: [4624, 4826], family_filters: { protection: { deny_event_ids: [4719] } } } };
+  render(<AgentCollectionControls agent={{ ...agent, assigned_modules: [module], host_integrity_audit_v1: true }}
+    busy={false} save={save} timeZone="UTC"/>);
+  edit();
+  fireEvent.click(screen.getByText(t("agents.collectionAdvanced")));
+  const changes = within(screen.getByRole("group", { name: t("agents.hostIntegrity.heading") }));
+  fireEvent.click(changes.getByRole("checkbox", { name: /4826/ }));
+  fireEvent.click(changes.getByRole("checkbox", { name: /6423, 6424/ }));
+  expect(changes.getByRole("checkbox", { name: /5038/ })).toHaveProperty("checked", false);
+  fireEvent.click(saveButton());
+  await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, collection_editor: {
+      modules: [{ ...module, config: { ...module.config, allow_event_ids: [4624, 6423, 6424] } }],
+    },
+  }));
+});

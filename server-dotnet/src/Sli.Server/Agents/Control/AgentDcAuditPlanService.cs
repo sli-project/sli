@@ -50,6 +50,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         supported &= !requested.Contains(DcKerberosCertificateAudit.Group)
             || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcDpapiAudit.Group) || AgentDcAuditConsent.SupportsDpapi(agent);
+        supported &= !requested.Any(HostIntegrityAudit.Groups.Contains)
+            || agent["machine_role"]?.ToString() == "domain_controller" && agent["rights_probe"]?[HostIntegrityAudit.CapabilityKey]?.GetValue<bool>() == true;
         bool current = HasCurrentObservation(report, expected, agent["applied_policy_revision"]?.GetValue<long>(),
             agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60, AgentControlJson.Now())
             && (!ldap || report?[DcLdapAudit.ReportKey] is JsonObject);
@@ -116,7 +118,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             {
                 agent_id = id, expected_revision = revision, module_id = AdDcModule.ModuleId,
                 enabled = true, config = change.Config,
-            }), actor, ct, optionalPlan: optional.Length > 0, dpapiPlan: requested.Contains(DcDpapiAudit.Group));
+            }), actor, ct, optionalPlan: optional.Length > 0, dpapiPlan: requested.Contains(DcDpapiAudit.Group), hostIntegrityPlan: requested.Any(HostIntegrityAudit.Groups.Contains));
             revision = result.GetProperty("policy_revision").GetInt64();
         }
         if (change.Policy.Count != 0)

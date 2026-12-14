@@ -35,6 +35,19 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         bool ldap = DcLdapAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
         bool certificates = DcKerberosCertificateAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
         bool dpapi = DcDpapiAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
+        bool integrity = HostIntegrityAudit.EventIds.Contains(projection.EventKind);
+        if (integrity)
+        {
+            if (row["xml"] is not JsonValue xmlValue || !xmlValue.TryGetValue<string>(out var minimized)
+                || minimized != HostIntegrityAudit.Minimize(EventXml.ParseBounded(minimized))) return null;
+            var permitted = projection.EventKind switch
+            {
+                4826 => HostIntegrityAudit.BootFields,
+                6423 or 6424 => ["ClassId"],
+                _ => [],
+            };
+            data = data.Where(field => permitted.Contains(field.Key)).ToDictionary(StringComparer.Ordinal);
+        }
         if (ldap || certificates || dpapi) data.Clear();
         if (certificates && row["level"] is JsonValue level && level.TryGetValue<int>(out var severity))
         {
@@ -43,7 +56,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         }
         // This identity comes from System/Security, never from host EventData.
         data.Remove("$user_id");
-        if (!ldap && !certificates && !dpapi && row["user_id"] is JsonValue user && user.TryGetValue<string>(out var userId)) data["$user_id"] = userId;
+        if (!ldap && !certificates && !dpapi && !integrity && row["user_id"] is JsonValue user && user.TryGetValue<string>(out var userId)) data["$user_id"] = userId;
         JsonObject? policy = null;
         string? machine = null;
         data.Remove("$dfsr_sysvol");
@@ -60,7 +73,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
                 if (ip is not null) data["$ldap_client_ip"] = ip;
                 if (type is not null) data["$ldap_bind_type"] = type;
             }
-            else if (!certificates && !dpapi)
+            else if (!certificates && !dpapi && !integrity)
             {
                 foreach (var leaf in root.Elements(XName.Get("UserData", EventXml.Namespace))
                     .Descendants().Where(e => !e.HasElements))
@@ -133,7 +146,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         // A destination computer is an entity of 4648/4769 too. Daily groups
         // discard fields, so keep its admitted identity among the dimensions.
         var destination = projection.Entities.FirstOrDefault(e => e.Type=="asset" && e.Role=="target");
-        if(destination is not null && destination.NaturalKey.EnumerateRunes().Count()<=limit)
+        if(!integrity && destination is not null && destination.NaturalKey.EnumerateRunes().Count()<=limit)
             method["$target_server"] = destination.NaturalKey;
         // Principal names must survive even when the display identity is a SID.
         // Keep conflicting client addresses too: choosing one would change a

@@ -27,7 +27,7 @@ internal static class AgentWorkstationAuditConsent
             && control[ProfileKey]?.ToString() == ProfileSha256(config);
     }
 
-    internal static void Limit(JsonObject control, JsonObject agent, bool capable, bool admitted = true)
+    internal static void Limit(JsonObject control, JsonObject agent, bool capable, bool admitted = true, bool hostIntegrity = true)
     {
         if (control.ContainsKey(WorkstationAuditPlan.GroupsKey) && !capable)
         {
@@ -42,6 +42,9 @@ internal static class AgentWorkstationAuditConsent
             control[WorkstationAuditPlan.GroupsKey] = new JsonArray();
             control[WorkstationAuditPlan.CommandLineKey] = false;
         }
+        if (!hostIntegrity && control[WorkstationAuditPlan.GroupsKey] is JsonArray groups)
+            for (int i = groups.Count - 1; i >= 0; i--)
+                if (HostIntegrityAudit.Groups.Contains(groups[i]?.ToString())) groups.RemoveAt(i);
         control.Remove(RegistrationKey);
         control.Remove(ProfileKey);
     }

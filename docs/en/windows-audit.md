@@ -351,3 +351,15 @@ source status and checkpoint belong to the assignment. No users, service names, 
 paths or event bodies appear in the summary. A gap or an unavailable source leaves coverage
 unconfirmed. See [Windows File Share auditing](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/audit-file-share).
 Rolling back schema 594 removes this opt-in and its counters. Folder events are preserved.
+
+## Boot configuration, integrity and device installation
+
+On a supported domain controller, open **Agents → Windows audit** and select **Windows boot configuration**, **Image integrity failures** or **Device installation policy**. The preview adds only the selected Security event IDs. On a workstation with an admitted collection profile, add the same events in **Agents → Event collection → Edit** under **Boot, integrity and device events**. The workstation's Protection and system changes family and its event filters still apply.
+
+- **4826** appears when Windows loads its boot configuration. Changing an audit subcategory does not generate it. SLI retains selected boot flags.
+- **5038** needs failure auditing for **System Integrity**. Windows could not verify the image, which can also happen after a file or storage error. SLI omits the file path.
+- **6423** records that policy denied a device installation. **6424** records that a previously denied device is now allowed. Both need success auditing for **PnP Activity**. SLI omits device instance identifiers and account information.
+
+For 5038 and the device events, inspect the existing Windows audit state before giving separate permission for agent management. The audit screen shows the current readback after the agent checks in. To stop local changes and restore agent-owned settings, use the restore action. Existing GPO settings take precedence. Read collected events in **Journal** for the assigned source and time range. An empty result leaves both collection health and policy compliance undetermined.
+
+These actions require a compatible Windows agent. Workstations also require the PostgreSQL 596 journal proof. Existing default assignments keep their event lists. See [4826](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4826), [5038](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-5038), [6423](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-6423) and [6424](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-6424).

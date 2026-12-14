@@ -26,6 +26,8 @@ internal static class AgentWorkstationEvidence
                 if (!string.IsNullOrEmpty(name)) { Require(!data.ContainsKey(name)); data.Add(name,Text(field)); }
             }
             Require(Allowed(row,data,policy,index));
+            if (row["event_id"] is JsonValue code && code.TryGetValue<int>(out var id) && HostIntegrityAudit.EventIds.Contains(id))
+                Require(string.Equals(row["xml"]!.GetValue<string>(), HostIntegrityAudit.Minimize(root), StringComparison.Ordinal));
             if (new[]{1102,7036,7040,4104}.Any(id=>PythonMetadataEquality.Equal(row["event_id"],JsonValue.Create(id))))
             {
                 Require(version==WorkstationsModule.ModuleVersion);
@@ -57,6 +59,7 @@ internal static class AgentWorkstationEvidence
         if (!WorkstationPolicy.ChannelEvents[index].Contains(id) || !JsonRead.TryString(row["provider_name"],out var actual)
             || UnicodeCaseFold.Fold(actual)!=UnicodeCaseFold.Fold(provider)) return false;
         string family=WorkstationPolicy.FamilyEvents.First(pair=>pair.Value.Contains(id)).Key;
+        if (HostIntegrityAudit.EventIds.Contains(id) && !policy.EventEnabledForIntegrity(id)) return false;
         if (!policy.FamilyEnabled(family) || id is 4732 or 4733 && data.GetValueOrDefault("TargetSid")!="S-1-5-32-544") return false;
         if (id is 7036 or 7040)
         {

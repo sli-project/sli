@@ -274,3 +274,19 @@ it("adds DPAPI collection separately from permission to change system auditing",
     agent_id: agent.id, expected_revision: 7, groups: ["dpapi_activity"], windows: null,
   }));
 });
+
+it("keeps boot collection independent from Windows policy and blocks old agents", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const options = [{ group: "boot_configuration", managed_event_channels: [] }];
+  const renderPlan = (compatible: boolean) => <AgentAuditPlanControls agent={{ ...agent, host_integrity_audit_v1: compatible }}
+    options={options} canManage timeZone="UTC" onSaved={vi.fn()}/>;
+  const view = render(renderPlan(false));
+  expect(checkbox("agents.auditPlan.boot_configuration")).toHaveProperty("disabled", true);
+  view.rerender(renderPlan(true));
+  fireEvent.click(checkbox("agents.auditPlan.boot_configuration"));
+  expect(screen.queryByRole("checkbox", { name: t("agents.auditPlan.manage_windows_audit") })).toBeNull();
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, groups: ["boot_configuration"], windows: null,
+  }));
+});

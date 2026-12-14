@@ -64,7 +64,7 @@ public class AgentHttpClientTests
     {
         var ct = CancellationToken.None;
         string[] headers = [DcAuditPlan.SupportHeader, WorkstationAuditPlan.SupportHeader, NpsWindowsAudit.Header,
-            DcAuditPlan.ChannelsHeader, DcLdapAudit.SupportHeader, DcKerberosCertificateAudit.SupportHeader, DcDpapiAudit.SupportHeader,
+            DcAuditPlan.ChannelsHeader, DcLdapAudit.SupportHeader, DcKerberosCertificateAudit.SupportHeader, DcDpapiAudit.SupportHeader, HostIntegrityAudit.Header,
             DcAuditPlan.NtlmHeader, DcAuditPlan.AuthSmbHeader, DcAuthSmbSettings.Header];
         using var client = Client(new StubHandler((request, _) =>
         {
