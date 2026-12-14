@@ -185,6 +185,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
         await using var ownedPump = keepPump ? null : new SemanticOutboxPump(runtime, settings, mode, limit, repairDigest, queueRate, ct, work, AutomaticReplay.Notify);
         var pump = ownedPump ?? await ContinuousPumpAsync(ct);
         await pump.Ready;
+        await CheckArchiveAtStartup(db, ct);
         // First finish one normal slice, then keep the independently connected
         // pump running while a single bounded quarantine page is processed.
         step = "quarantine_replay";

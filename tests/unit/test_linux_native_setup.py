@@ -264,6 +264,98 @@ def test_setup_repeat_preserves_configuration_and_rejects_requested_changes():
         setup.requested_site(site, server=None, bind=None, port=9443, mode=None)
 
 
+@pytest.mark.parametrize("selected", [False, True])
+def test_event_archive_selection_is_frozen_at_first_setup(setup_host, selected, capsys):
+    setup, args, calls, _, site_path = setup_host
+    choice = ["local", "a2a54eda-9bee-45c3-a499-6e4d9a6eb995", "/", "/"]
+    args.event_archive_volume = choice if selected else None
+    setup.configure(args)
+    saved = site_path.read_bytes()
+    assert ch.parse_site(saved.decode()).get("event_archive_volume") == args.event_archive_volume
+    assert choice[1] not in capsys.readouterr().out
+    args.event_archive_volume = None
+    setup.configure(args)
+    assert site_path.read_bytes() == saved
+    calls.clear()
+    args.event_archive_volume = ["external", choice[1], "/srv/sli-event-archive", "/"]
+    with pytest.raises(RuntimeError, match="native_setup_configuration_conflict"):
+        setup.configure(args)
+    assert not calls and site_path.read_bytes() == saved
+
+
+@pytest.mark.parametrize("source", ["cli", "uuid", "filesystem_uuid"])
+@pytest.mark.parametrize("upper", [False, True])
+def test_archive_rejects_requested_or_retained_database_uuid_before_volume_probe(setup_host, source, upper):
+    setup, args, calls, state, site_path = setup_host
+    archive_uuid = "a2a54eda-9bee-45c3-a499-6e4d9a6eb995"
+    args.event_archive_volume = ["external", archive_uuid, "/srv/sli-event-archive", "/"]
+    database_uuid = archive_uuid.upper() if upper else archive_uuid
+    if source == "cli":
+        args.uuid = database_uuid
+    else:
+        (state / "host-prepared.json").write_text(json.dumps({source: database_uuid}))
+    with pytest.raises(RuntimeError, match="native_event_archive_database_conflict"):
+        setup.configure(args)
+    assert not calls and not site_path.exists()
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("auto_uuid", "native_event_archive_database_conflict"),
+    ("unmounted", "native_database_mount_mismatch"),
+    ("no_parent", "native_database_directory_invalid"),
+    ("shared_uuid", "native_event_archive_database_conflict"),
+    ("shared_device", "native_event_archive_database_conflict"),
+    ("unknown_uuid", "native_database_mount_mismatch"),
+])
+def test_archive_requires_independent_database_volume_before_prepare(setup_host, tmp_path, monkeypatch, case, reason):
+    setup, args, calls, _, site_path = setup_host
+    archive_uuid = "a2a54eda-9bee-45c3-a499-6e4d9a6eb995"
+    db_uuid = "2a19ebb4-435b-48b6-93d0-f982daa2d789"
+    args.event_archive_volume = ["external", archive_uuid, "/srv/sli-event-archive", "/"]
+    machine = setup.host.Host()
+    monkeypatch.setattr(setup, "external_archive_device", lambda machine, site: 2)
+    machine.path = lambda name: tmp_path / "host" / name.lstrip("/")
+    machine.prepare = lambda *a, **kw: pytest.fail("must refuse before database preparation")
+    machine.check_setup_units = lambda *a, **kw: pytest.fail("must refuse before unit preparation")
+    machine.backup_device = lambda path: 2 if case == "shared_device" else 1
+    machine.database_filesystem = lambda path: {
+        "target": "/", "uuid": None if case == "unknown_uuid" else archive_uuid.upper() if case == "shared_uuid" else db_uuid}
+    if case == "auto_uuid":
+        machine.mounted_database_uuid = lambda: archive_uuid.upper()
+    elif case == "unmounted":
+        args.uuid = db_uuid
+        machine.path(setup.host.MOUNT).mkdir(parents=True)
+    else:
+        args.directory = "/mnt/data/sli-db"
+        if case != "no_parent":
+            machine.path(args.directory).parent.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match=reason):
+        setup.configure(args)
+    assert not site_path.exists()
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+def test_external_archive_accepts_confirmed_independent_database_before_first_setup(setup_host, tmp_path, monkeypatch, mounted):
+    setup, args, calls, _, site_path = setup_host
+    db_uuid = "2a19ebb4-435b-48b6-93d0-f982daa2d789"
+    choice = ["external", "a2a54eda-9bee-45c3-a499-6e4d9a6eb995", "/srv/sli-event-archive", "/"]
+    args.event_archive_volume = choice
+    args.uuid = db_uuid if mounted else None
+    args.directory = None if mounted else "/mnt/data/sli-db"
+    machine = setup.host.Host()
+    machine.path = lambda name: tmp_path / "host" / name.lstrip("/")
+    target = setup.host.MOUNT if mounted else "/mnt/data"
+    machine.path(target).mkdir(parents=True)
+    volumes = {machine.path(choice[2]): {"target": choice[2], "uuid": choice[1]},
+               machine.path(target): {"target": target, "uuid": db_uuid}}
+    machine.database_filesystem = volumes.__getitem__
+    machine.backup_device = lambda path: 2 if path == machine.path(choice[2]) else 1
+    machine.check_setup_units = lambda *a, **kw: None
+    setup.configure(args)
+    assert ch.parse_site(site_path.read_text())["event_archive_volume"] == choice
+    assert ("prepare", args.uuid, args.directory or setup.host.DIRECTORY) in calls
+
+
 def test_setup_errors_are_human_readable_and_do_not_echo_private_details(capsys, monkeypatch):
     from deploy.linux import native_diagnostics as diag
     logged = []

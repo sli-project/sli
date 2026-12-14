@@ -9,7 +9,9 @@ public sealed partial class OperationsService
 {
     internal const string ArchiveRootAvailabilitySql = "select case when to_regclass('public.storage_v2_runtime_authorizations') is null then false else has_table_privilege(current_user,'public.storage_v2_runtime_authorizations','SELECT') end as available";
     internal const string ArchiveRootSql = """
-        select a.archive_root, a.revoked_at is null and a.expires_at>statement_timestamp()
+        select a.archive_root, a.route, a.authority, a.preflight_digest, a.evidence, a.authorized_by,
+               a.authorized_at, a.expires_at, a.revoked_at, a.authorization_digest, statement_timestamp() as observed_at,
+               a.revoked_at is null and a.expires_at>statement_timestamp()
                  and a.authorized_at<=statement_timestamp() as valid,
                sample.object_location, sample.compressed_bytes, encode(sample.archive_sha256,'hex') as archive_sha256
         from public.storage_v2_runtime_authorizations a
@@ -23,23 +25,35 @@ public sealed partial class OperationsService
         """;
     async Task<JsonObject?> ArchiveRootStatusAsync(CancellationToken ct)
     {
+        bool checkingBinding = false;
         try {
             var available = await queries.ReadAsync(ArchiveRootAvailabilitySql, ct);
             if (!B(available.FirstOrDefault()?["available"])) return null;
             var row = (await queries.ReadAsync(ArchiveRootSql, ct)).SingleOrDefault();
             if (row is null) return null;
-            string root = S(row["archive_root"]);
-            if (!Storage.Archive.ArchiveObjectStore.SupportsRoot(root)) return new() { ["status"] = "invalid_root" };
             if (!B(row["valid"])) return new() { ["status"] = "unavailable" };
-            if (row["object_location"] is null) return new() { ["status"] = "not_initialized" };
+            checkingBinding = row["evidence"] is JsonObject evidence && evidence.ContainsKey("archive_volume");
+            var admission = Storage.Archive.ArchiveAdmission.Validate(row, Time(row["observed_at"])!.Value.UtcDateTime);
+            if (!Storage.Archive.ArchiveObjectStore.SupportsRoot(admission.Root))
+                return new() { ["status"] = checkingBinding ? "volume_unavailable" : "invalid_root" };
+            if (admission.Volume is null && row["object_location"] is null)
+                return new() { ["status"] = "not_initialized", ["volume_bound"] = false };
+            var archive = new Storage.Archive.ArchiveObjectStore(admission.Root, initialize: false, binding: admission.Volume);
+            checkingBinding = false;
+            JsonObject Status(string status)
+            {
+                var result = new JsonObject { ["status"] = status, ["volume_bound"] = admission.Volume is not null };
+                if (admission.Volume?.ReadOnly == true) result["read_only"] = true;
+                return result;
+            }
+            if (row["object_location"] is null) return Status("not_initialized");
 
             // A directory alone is never a witness for a legacy installation.
             // Verify a bounded sample against the independent database digest.
-            var archive = new Storage.Archive.ArchiveObjectStore(root, initialize: false);
             bool verified = archive.VerifySample(S(row["object_location"]), N(row["compressed_bytes"]), S(row["archive_sha256"]));
-            return new() { ["status"] = verified ? "sample_verified" : "unverified", ["volume_bound"] = false };
+            return Status(verified ? "sample_verified" : "unverified");
         }
-        catch (Exception) when (!ct.IsCancellationRequested) { return new() { ["status"] = "unavailable" }; }
+        catch (Exception) when (!ct.IsCancellationRequested) { return new() { ["status"] = checkingBinding ? "volume_unavailable" : "unavailable" }; }
     }
     static readonly string[] ExpectedTables = ["schema_migrations", "log_sources", "collection_channel_state", "collector_channel_runs", "collector_stage_metrics", "events", "findings", "ai_api_runs"];
     async Task<JsonObject> DbStatusAsync(bool connect, CancellationToken ct)

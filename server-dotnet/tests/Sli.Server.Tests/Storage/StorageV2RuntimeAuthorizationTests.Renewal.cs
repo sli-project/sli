@@ -1,5 +1,8 @@
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Infrastructure;
+using Sli.Server.Operations;
+using Sli.Server.Storage.Archive;
 using Sli.Server.Storage.Direct;
 using Sli.Server.Tests.Agents;
 using Xunit;
@@ -8,6 +11,16 @@ namespace Sli.Server.Tests.Storage;
 
 public sealed partial class StorageV2RuntimeAuthorizationTests
 {
+    sealed class ArchiveConnections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
+    {
+        public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
+        {
+            var connection = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+            await connection.OpenAsync(ct);
+            return connection;
+        }
+    }
+
     [Fact]
     public async Task Installer_admission_renewal_survives_the_old_expiry_and_refuses_revoked_or_invalid_records()
     {
@@ -80,6 +93,20 @@ public sealed partial class StorageV2RuntimeAuthorizationTests
         Assert.True(renewedExpiry > oldExpiry);
         await DirectRuntimeAuthorization.RenewIfDueAsync(runtime, Token);
         Assert.Equal(renewedExpiry, await ExpiresAsync());
+
+        var bound = record with { ArchiveRoot = ArchiveVolume.External,
+            Evidence = ArchiveVolumeTests.Evidence() };
+        await SeedAsync(bound);
+        await DirectRuntimeAuthorization.RenewIfDueAsync(runtime, Token);
+        Assert.True(await ExpiresAsync() > oldExpiry);
+        Assert.Equal(bound.ArchiveRoot, (await LoadAsync(oldExpiry))!.ArchiveRoot);
+        await using (var read = new NpgsqlCommand("select evidence::text from public.storage_v2_runtime_authorizations", runtime))
+            Assert.True(JsonNode.DeepEquals(bound.Evidence, JsonNode.Parse((string)(await read.ExecuteScalarAsync(Token))!)));
+        var observed = Assert.Single(await new OperationsQueries(new ArchiveConnections(fixture))
+            .ReadAsync(OperationsService.ArchiveRootSql, Token))!;
+        var admission = ArchiveAdmission.Validate(observed, OpsJson.Time(observed["observed_at"])!.Value.UtcDateTime);
+        Assert.True(admission.Volume!.ReadOnly);
+        Assert.Equal(bound.ArchiveRoot, admission.Root);
 
         await SeedAsync(record with { RevokedAt = oldExpiry.AddHours(-2) });
         await DirectRuntimeAuthorization.RenewIfDueAsync(runtime, Token);

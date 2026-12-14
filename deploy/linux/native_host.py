@@ -848,7 +848,7 @@ class Host:
             self.require_database_space(parent, value)
         return source
 
-    def database_directories(self, checked, *, backup_device=None, prefer_larger=False):
+    def database_directories(self, checked, *, backup_device=None, archive_device=None, prefer_larger=False):
         mounted = json.loads(run(['findmnt', '--json', '--list', '--real',
                                   '--output', 'TARGET,FSTYPE,OPTIONS']))['filesystems']
         mounts = sorted({row['target'] for row in mounted
@@ -869,7 +869,7 @@ class Host:
                 if re.fullmatch(r'/[A-Za-z0-9_./-]{0,160}', target):
                     checked[target] = available
                 device = self.backup_device(parent)
-                if available < minimum or device == backup_device:
+                if available < minimum or device == backup_device or device == archive_device:
                     continue
                 if source.exists() and any(source.iterdir()):
                     # Keep an occupied data directory intact and try a dedicated sibling.
@@ -883,7 +883,7 @@ class Host:
             except (HostError, OSError):
                 continue
 
-    def select_database_directory(self, *, backup_root=None):
+    def select_database_directory(self, *, backup_root=None, archive_device=None):
         # A retry must continue preparing the same bind mount even if disk usage changed.
         unit = self.path('/etc/systemd/system/' + MOUNT_UNIT)
         if unit.exists():
@@ -899,7 +899,8 @@ class Host:
         backup_device = self.backup_device(backup) if backup is not None and backup.is_dir() else None
         checked = {}
         best = None
-        for directory, _, _ in self.database_directories(checked, backup_device=backup_device, prefer_larger=True):
+        for directory, _, _ in self.database_directories(checked, backup_device=backup_device,
+                                                        archive_device=archive_device, prefer_larger=True):
             best = directory
         if best is None:
             volumes = '; '.join(f'{target} ({free / 1024**3:.1f} GiB free)' for target, free in checked.items())

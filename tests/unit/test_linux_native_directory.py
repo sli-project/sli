@@ -89,6 +89,23 @@ def test_selects_dedicated_sibling_when_database_directory_is_occupied(directory
     assert (occupied / 'keep').exists()
 
 
+def test_explicit_external_event_archive_is_not_selected_for_postgres(directory, monkeypatch):
+    from deploy.linux import native_setup
+
+    target = '/srv/sli-event-archive'
+    machine = mounted_volumes(directory, monkeypatch, 25, [(target, 300, 'xfs', 'rw')])
+    monkeypatch.setattr(machine, 'backup_device', lambda p: 2 if p == machine.path(target) else 1)
+    assert machine.select_database_directory() == target + '/sli-db'
+    choice = {'event_archive_volume': ['external', 'fixture', target, '/']}
+    with monkeypatch.context() as setup:
+        setup.setattr(machine, 'database_filesystem', lambda path: {'uuid': 'fixture', 'target': target})
+        device = native_setup.external_archive_device(machine, choice)
+        with pytest.raises(RuntimeError, match='native_event_archive_unconfirmed'):
+            native_setup.external_archive_device(machine, dict(choice, backup_root=target))
+    assert machine.select_database_directory(archive_device=device) == '/var/lib/sli-db'
+    assert not machine.path(target + '/sli-db').exists()
+
+
 def test_selects_larger_root_volume_when_var_is_separate(directory, monkeypatch):
     machine = mounted_volumes(directory, monkeypatch, 25, [('/', 50, 'ext4', 'rw')])
     assert machine.select_database_directory() == '/sli-db'

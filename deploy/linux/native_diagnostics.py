@@ -19,6 +19,9 @@ COMMAND_FAILURES.update(
 )
 
 MESSAGES = {
+    'native_site_event_archive_invalid': 'Check the event archive mode, UUID, mount and filesystem root. / Проверьте режим, UUID, точку монтирования и корень файловой системы архива событий.',
+    'native_event_archive_unconfirmed': 'Cannot confirm the event archive volume. Preserve any existing marker. / Не удалось подтвердить том архива событий. Сохраните имеющийся маркер.',
+    'native_event_archive_database_conflict': 'Use separate filesystems for PostgreSQL and the external event archive. / Для PostgreSQL и внешнего архива событий нужны разные файловые системы.',
     'native_site_cold_tablespace_root_invalid': 'cold_tablespace_root: задайте отдельный каталог ёмкого диска под /mnt или /srv, без пробелов и ссылок.',
     'native_cold_root_invalid': 'Ёмкий диск отсутствует, доступен только для чтения или не является локальным ext4/XFS с UUID.',
     'native_cold_root_untrusted': 'Каталог ёмкого диска и его родители должны принадлежать root, запрещать запись группе/остальным и разрешать проход PostgreSQL.',

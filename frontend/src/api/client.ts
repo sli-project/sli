@@ -1320,8 +1320,9 @@ export type AgentCollectionHealth = {
 export type PlatformReadiness = Pick<OperationsOverview, "generated_at_utc" | "postgres" | "storage" | "workers"> & {
   agent_collection?: AgentCollectionHealth | null;
   archive?: {
-    status: "ok" | "invalid_root" | "unavailable" | "not_initialized" | "sample_verified" | "unverified";
+    status: "ok" | "invalid_root" | "unavailable" | "volume_unavailable" | "not_initialized" | "sample_verified" | "unverified";
     volume_bound?: boolean;
+    read_only?: boolean;
   } | null;
 };
 

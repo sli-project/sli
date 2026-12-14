@@ -128,6 +128,97 @@ def test_package_requires_dotnet_before_writing(payload, tmp_path):
     assert not output.exists()
 
 
+def test_archive_imports_in_packaged_host_and_immutable_release_without_checkout(payload, dotnet_payload, tmp_path, monkeypatch):
+    """Use the actual trees handed to dpkg-deb. Do not install or launch services."""
+    import importlib.util
+    from deploy.linux import build_beta_kit as kit
+
+    staged = tmp_path / "stage"
+    def capture(argv, **kwargs):
+        assert argv[:3] == ["dpkg-deb", "--root-owner-group", "--build"]
+        tree = Path(argv[3])
+        for directory in ("opt", "usr"):
+            if (tree / directory).is_dir():
+                shutil.copytree(tree / directory, staged / directory, dirs_exist_ok=True)
+
+    with monkeypatch.context() as build:
+        # Use real release inclusion/exclusion rules for deploy/linux. The
+        # unrelated published binaries and release inventory are fixtures.
+        build.setattr(kit, "RELEASE_PATHS", tuple(name for name in kit.RELEASE_PATHS if name == "deploy/linux"))
+        kit.copy_release(kit.ROOT, payload)
+        build.setattr(package.tempfile, "tempdir", str(tmp_path))
+        build.setattr(package.subprocess, "run", capture)
+        package.build(payload, tmp_path / "out", "new", VERSION, VERSION, dotnet_published=dotnet_payload)
+
+    helpers = staged / "usr/lib/sli"
+    release = staged / "opt/sli/releases/new"
+    assert (release / "deploy/linux/native_archive_volume.py").is_file()
+    # After the stdlib-only launch simulate the pinned runtime's third-party
+    # library paths. Never put the test checkout or PYTHONPATH on sys.path.
+    dependencies = set()
+    for module in ("psycopg", "psycopg_binary", "cryptography", "cffi", "_cffi_backend", "typing_extensions"):
+        spec = importlib.util.find_spec(module)
+        if spec and spec.origin:
+            directory = Path(spec.origin).resolve().parent
+            dependencies.add(str(directory.parent if spec.submodule_search_locations else directory))
+    probe = """
+import importlib.util, sys
+from pathlib import Path
+from unittest.mock import patch
+host, release = map(Path, sys.argv[1:3])
+assert importlib.util.find_spec("deploy") is None
+def load(path):
+    spec = importlib.util.spec_from_file_location("fixture_" + path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+for name in ("native_setup", "native_install", "native_runtime", "native_backup", "native_upgrade"):
+    load(host / (name + ".py"))
+assert importlib.util.find_spec("deploy") is None
+sys.path.extend(sys.argv[3:])
+assert importlib.util.find_spec("deploy") is None
+installer = load(release / "deploy/linux/native_install.py")
+installer.inventory = lambda name: (release, {"python": sys.executable}, "fixture")
+installer.trusted = lambda path: path.read_bytes()
+checked = []
+def configure(name):
+    assert Path(sys.path[0]) == release
+    from deploy.linux import native_runtime, native_archive_volume as volume, native_restore
+    assert native_restore.runtime is native_runtime
+    assert Path(volume.__file__) == release / "deploy/linux/native_archive_volume.py"
+    choice = ["external", "a2a54eda-9bee-45c3-a499-6e4d9a6eb995", "/srv/sli-event-archive", "/"]
+    volume.confirm_retained(choice, volume.EXTERNAL, {"archive_root": volume.EXTERNAL,
+                            "archive_volume": volume._binding(choice, "ab" * 32)})
+    checked.append(name)
+installer.configure_guarded = configure
+with patch.object(installer.os, "geteuid", return_value=0, create=True), patch.object(installer.os, "umask"):
+    assert installer.main(["configure", "new"]) == 0
+assert checked == ["new"]
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", probe, str(helpers), str(release), *sorted(dependencies)],
+                   cwd=staged, check=True, timeout=45)
+
+    # Execute the retained coordinator's real isolated import preamble. Stop
+    # before configure() so the test cannot affect accounts or the host.
+    commands = []
+    def staged_bytes(path):
+        assert path.is_relative_to(release)
+        return path.read_bytes()
+    monkeypatch.setattr(install, "trusted", staged_bytes)
+    monkeypatch.setattr(install, "command", lambda argv, **kwargs: commands.append(argv))
+    monkeypatch.setattr(install, "site_configuration", dict)
+    monkeypatch.setattr(install, "environment", dict)
+    monkeypatch.setattr(runtime, "configuration", dict)
+    native_upgrade.configure_candidate(release, json.loads((release / "native-runtime.json").read_bytes()))
+    (argv,) = commands
+    assert argv[1:4] == ["-I", "-B", "-c"] and argv[5] == str(release)
+    imports, _, body = argv[4].partition("try:\n")
+    assert "configure(json.loads(sys.argv[2]))" in body
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c",
+                    imports + "from deploy.linux import native_archive_volume\n", argv[5]],
+                   cwd=staged, check=True, timeout=45)
+
+
 def test_beta_package_does_not_install_clickhouse_or_docker(payload, dotnet_payload, tmp_path, monkeypatch):
     captured = {}
 

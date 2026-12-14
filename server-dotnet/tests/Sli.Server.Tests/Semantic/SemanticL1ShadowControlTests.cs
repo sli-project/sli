@@ -114,7 +114,7 @@ public sealed class SemanticL1ShadowControlTests
         await using var session = new Session();
         session.Ready = state is not ("schema_missing" or "permission_missing");
         session.Authorization = state == "authorization_missing" ? null : Authorization(state);
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => SemanticProduction.AuthorizedArchiveRoot(session, Now, TestContext.Current.CancellationToken));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => SemanticProduction.AuthorizedArchive(session, Now, TestContext.Current.CancellationToken));
         Assert.Equal(code, error.Message);
         if (!session.Ready) Assert.Equal(1, session.Queries);
     }
@@ -123,7 +123,9 @@ public sealed class SemanticL1ShadowControlTests
     public async Task Semantic_archive_root_comes_from_the_verified_persisted_authorization()
     {
         await using var session = new Session { Authorization = Authorization("active") };
-        Assert.Equal("/synthetic/archive", await SemanticProduction.AuthorizedArchiveRoot(session, Now, TestContext.Current.CancellationToken));
+        var admission = await SemanticProduction.AuthorizedArchive(session, Now, TestContext.Current.CancellationToken);
+        Assert.Equal("/synthetic/archive", admission.Root);
+        Assert.Null(admission.Volume);
         Assert.Equal(2, session.Queries);
     }
 

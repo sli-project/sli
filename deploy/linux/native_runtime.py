@@ -551,7 +551,7 @@ def units(config):
     return result
 
 
-def bootstrap_event_storage(connection):
+def bootstrap_event_storage(connection, *, fresh_archive=None, retained_archive=None):
     """Authorize an empty event store or renew its existing native admission."""
     from psycopg import sql
 
@@ -560,34 +560,64 @@ def bootstrap_event_storage(connection):
               "storage_v2_archive_blocks", "storage_v2_archive_sets")
     legacy = ("events", "event_entity_links", "observed_entities", "events_v2_core",
               "event_facts_v2", "event_entity_link_blocks_v2", "raw_log_files")
+
+    def existing_admission():
+        if not connection.execute("select exists(select 1 from public.storage_v2_runtime_authorizations)").fetchone()[0]:
+            return False
+        if fresh_archive is not None or retained_archive is not None:
+            # A fresh installation interrupted after commit may only verify and
+            # reuse the exact marker it issued. Never upgrade an older decision.
+            from deploy.linux import native_archive_volume
+            row = connection.execute("""select archive_root, evidence
+                from public.storage_v2_runtime_authorizations where singleton
+                and route='v2' and authority='storage-v2-fresh-bootstrap/v1'
+                and authorized_by='sli-native-installer' and revoked_at is null
+                and evidence->>'kind'='fresh-event-store' and evidence->'version'='1'::jsonb""").fetchone()
+            require(row is not None, "native_event_archive_unconfirmed")
+            if fresh_archive is not None:
+                native_archive_volume.confirm_existing(fresh_archive, *row)
+            else:
+                native_archive_volume.confirm_retained(retained_archive, *row)
+        return True
+
     with connection.transaction():
         if not connection.execute("""select exists(select 1 from public.schema_migrations
             where version=372 and name='drop_legacy_events')""").fetchone()[0]:
+            require(fresh_archive is None and retained_archive is None, "native_event_archive_unconfirmed")
             return
-        if connection.execute("select exists(select 1 from public.storage_v2_runtime_authorizations)").fetchone()[0]:
+        if existing_admission():
             if connection.execute("select to_regprocedure('public.renew_storage_v2_admission580()') is not null").fetchone()[0]:
                 connection.execute("select public.renew_storage_v2_admission580()")
             return
+        # A retained site may be restored before its files. A lost admission
+        # must never trigger an unbound bootstrap, even if all tables are empty.
+        require(retained_archive is None, "native_event_archive_unconfirmed")
         for lock in ("ad_log_reports_runtime_collection_process", "ad_log_reports_runtime_collection_worker",
                      "ad_log_reports_runtime_post_collection_process"):
             require(connection.execute("select pg_try_advisory_xact_lock(hashtext(%s))", (lock,)).fetchone()[0],
                     "native_event_storage_worker_active")
         connection.execute(sql.SQL("lock table {} in share row exclusive mode").format(sql.SQL(", ").join(
             sql.Identifier("public", table) for table in ("storage_v2_runtime_authorizations", *tables))))
-        if connection.execute("select exists(select 1 from public.storage_v2_runtime_authorizations)").fetchone()[0]:
+        if existing_admission():
             return
         if connection.execute("select exists(select 1 from unnest(%s::text[]) n where to_regclass(n) is not null)",
                               ([f"public.{name}" for name in legacy],)).fetchone()[0]:
+            require(fresh_archive is None, "native_event_archive_unconfirmed")
             return
         for table in tables:
             query = sql.SQL("select exists(select 1 from {})").format(sql.Identifier("public", table))
             if connection.execute(query).fetchone()[0]:
+                require(fresh_archive is None, "native_event_archive_unconfirmed")
                 return
         database, issuer = connection.execute("select current_database(), session_user").fetchone()
         archive_root = "/var/lib/sli/evidence/storage-v2-archive"
         evidence = {"kind": "fresh-event-store", "version": 1, "archive_root": archive_root,
                     "database": database, "issuer": issuer, "empty_event_tables": list(tables),
                     "legacy_relations_absent": True, "historical_cutover_performed": False}
+        if fresh_archive is not None:
+            from deploy.linux import native_archive_volume
+            archive_root, volume = native_archive_volume.initialize(fresh_archive)
+            evidence.update(archive_root=archive_root, archive_volume=volume)
         preflight = hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         issued = datetime.now(UTC)
         expires = issued + timedelta(days=365)
@@ -605,7 +635,7 @@ def bootstrap_event_storage(connection):
             (authority, preflight, digest, archive_root, json.dumps(evidence), authorized_by, issued, expires))
 
 
-def configure_worker_accounts():
+def configure_worker_accounts(*, fresh_archive=None, retained_archive=None):
     """Reconcile candidate credentials and initialize empty native event storage.
 
     Use candidate settings/catalogs: the accepted coordinator may predate a
@@ -621,7 +651,10 @@ def configure_worker_accounts():
                 native_worker_accounts.ensure_passwords(native_install.SECRETS)
                 native_worker_accounts.configure_worker_logins(connection)
                 try:
-                    bootstrap_event_storage(connection)
+                    if fresh_archive is None and retained_archive is None:
+                        bootstrap_event_storage(connection)
+                    else:
+                        bootstrap_event_storage(connection, fresh_archive=fresh_archive, retained_archive=retained_archive)
                 except RuntimeErrorCode:
                     raise
                 except Exception:
@@ -632,14 +665,19 @@ def configure_worker_accounts():
         raise RuntimeErrorCode("native_worker_logins_failed") from None
 
 
-def configure(config):
+def configure(config, *, fresh_archive=None):
     from deploy.linux import native_host as host
     from deploy.linux import native_preinstall
 
     # Candidate code can be invoked by an older retained upgrade coordinator.
     # Preserve a notification proxy explicitly configured on the destination.
+    retained_archive = None
     if Path("/etc/sli/site.toml").exists():
         site = clickhouse.site_configuration()
+        if fresh_archive is None:
+            retained_archive = site.get("event_archive_volume")
+        else:
+            require(fresh_archive == site.get("event_archive_volume"), "native_event_archive_unconfirmed")
         config = dict(config)
         if "notification_proxy" in site:
             config["notification_proxy"] = site["notification_proxy"]
@@ -673,7 +711,10 @@ def configure(config):
                           "/nonexistent", "--shell", "/usr/sbin/nologin", user])
             if user not in {spec[0] for spec in DOTNET_ONLY_SERVICES.values()}:
                 host.run(["usermod", "--append", "--groups", "sli-data", user])
-        configure_worker_accounts()
+        if fresh_archive is None and retained_archive is None:
+            configure_worker_accounts()
+        else:
+            configure_worker_accounts(fresh_archive=fresh_archive, retained_archive=retained_archive)
         for name, (mode, group) in DATA_DIRECTORIES.items():
             machine.directory("/var/lib/sli/" + name, mode, group_name=group)
         machine.directory("/etc/sli/secrets/notifications", 0o750, group_name="sli-secrets")

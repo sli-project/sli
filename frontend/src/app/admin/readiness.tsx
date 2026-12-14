@@ -32,9 +32,11 @@ export function ProjectReadinessPage() {
             : checks?.length ? <DataTable columns={columns} rows={checks} rowKey={(row) => row.key} caption={t("operations.readiness.tableTitle")}/>
               : checks ? <p>{t("operations.readiness.noIssues")}</p> : null}
     {allowed && access && !accessRequest?.error && query.isSuccess && query.data.archive?.status === "not_initialized"
-      ? <p>{t("operations.readiness.archive.notInitialized")}</p> : null}
+      ? <p>{t(query.data.archive.volume_bound ? "operations.readiness.archive.boundEmpty" : "operations.readiness.archive.notInitialized")}</p> : null}
     {allowed && access && !accessRequest?.error && query.isSuccess && query.data.archive?.status === "sample_verified"
-      ? <p>{t("operations.readiness.archive.sampleVerified")}</p> : null}
+      ? <p>{t(query.data.archive.volume_bound ? "operations.readiness.archive.boundSample" : "operations.readiness.archive.sampleVerified")}</p> : null}
+    {allowed && access && !accessRequest?.error && query.isSuccess && query.data.archive?.read_only
+      ? <p>{t("operations.readiness.archive.readOnly")}</p> : null}
   </section>;
 }
 

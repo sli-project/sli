@@ -844,7 +844,10 @@ def configure(release, *, operation_locked=False):
                 # through the explicit reversible maintenance command.
                 with host.administrative_lock():
                     machine.place_cold_tables("apply")
-            runtime.configure(config)
+            if "event_archive_volume" in site:
+                runtime.configure(config, fresh_archive=site["event_archive_volume"])
+            else:
+                runtime.configure(config)
             writers_configured = True
             select(root)
             atomic(installed_path, dict(manifest, release=str(root), manifest_sha256=digest,

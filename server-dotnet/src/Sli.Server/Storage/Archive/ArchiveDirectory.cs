@@ -52,10 +52,26 @@ internal readonly record struct ArchiveDirectory(ulong Device, ulong Inode, ulon
         if (Device != other.Device || Mount != other.Mount) throw new IOException("archive_medium_changed");
     }
 
+    // A pathname check cannot attest an already opened object or distinguish
+    // a nested file bind mount which happens to have the same st_dev.
+    internal static ArchiveDirectory InspectLinux(SafeFileHandle handle, bool directory, string name = "")
+    {
+        const uint typeInodeAndMount = 0x1101, links = 4;
+        // AT_EMPTY_PATH for a pinned descriptor, otherwise inspect the leaf
+        // relative to its parent without following a symlink or automount.
+        if (StatHandle(handle, name, name.Length == 0 ? 0x1000 : 0x900, typeInodeAndMount | links, out var s) != 0 ||
+            (s.Mask & typeInodeAndMount) != typeInodeAndMount || s.Mount == 0 ||
+            (s.Mode & 0xf000) != (directory ? 0x4000 : 0x8000) ||
+            !directory && ((s.Mask & links) == 0 || s.Links != 1))
+            throw new IOException("archive_handle_invalid");
+        return new(((ulong)s.Major << 32) | s.Minor, s.Inode, s.Mount);
+    }
+
     [StructLayout(LayoutKind.Explicit, Size = 256)]
     private struct Statx
     {
         [FieldOffset(0)] public uint Mask;
+        [FieldOffset(16)] public uint Links;
         [FieldOffset(28)] public ushort Mode;
         [FieldOffset(32)] public ulong Inode;
         [FieldOffset(136)] public uint Major;
@@ -64,6 +80,8 @@ internal readonly record struct ArchiveDirectory(ulong Device, ulong Inode, ulon
     }
     [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
     private static extern int Stat(int descriptor, string path, int flags, uint mask, out Statx info);
+    [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
+    private static extern int StatHandle(SafeFileHandle descriptor, string path, int flags, uint mask, out Statx info);
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle OpenDirectory(string path, uint access, uint share, IntPtr security, uint creation,
         uint flags, IntPtr template);

@@ -4,9 +4,11 @@ using System.Text.Json.Nodes;
 
 namespace Sli.Server.Storage.Archive;
 
-internal sealed class ArchiveReader(string? root, IArchiveManifestStore manifest)
+internal sealed class ArchiveReader(string? root, IArchiveManifestStore manifest, IArchiveVolume? volume = null)
 {
-    readonly ArchiveObjectStore? objects = root is null ? null : new(root,initialize:false);
+    readonly ArchiveObjectStore? objects = root is null
+        ? volume is null ? null : throw new IOException("archive_root_required")
+        : new(root, initialize: false, binding: volume);
     internal byte[] VerifyFile(ArchiveBlock block, bool requirePublished = true)
     {
         ArchiveCodec.Kind(block.Kind);
@@ -132,6 +134,7 @@ internal sealed class ArchiveReader(string? root, IArchiveManifestStore manifest
     {
         ct.ThrowIfCancellationRequested();
         if (!cache.TryGetValue(block, out var rows)) cache.Add(block, rows = ReadBlockRowsCancellable(block, ct));
+        else objects?.CheckBinding();
         return rows.SingleOrDefault(x => ArchiveCodec.Id(x, "event") == id)?.DeepClone().AsObject()
             ?? throw new InvalidDataException("archive_event_missing_or_duplicate");
     }
