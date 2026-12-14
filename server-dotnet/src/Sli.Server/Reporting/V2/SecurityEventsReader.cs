@@ -188,6 +188,8 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
         row["outcome_code"] = outcome?["state"]?.ToString() == "observed" && outcome["value"]?.ToString() is "success" or "failure" ? outcome["value"]!.DeepClone() : JsonValue.Create("unknown");
         row["member_text"] = row["member"]?["state"]?.ToString() == "observed" ? (row["member"]?["name"] ?? row["member"]?["sid"])?.DeepClone() : null;
         string code = "reports.v2.security.events.chains.actions." + row["event_id"];
+        if (row["event_id"]?.ToString() == "5136" && row["change"]?["kind"]?.ToString() == "certificate_template")
+            code += ".certificate_template";
         if (row["event_id"]?.ToString() == "4776") code += "." + row["outcome_code"];
         var message = ReportPresentation.Message(code, false);
         row["change_text"] = message?["text"]?.DeepClone();

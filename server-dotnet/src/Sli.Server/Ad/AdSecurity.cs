@@ -226,7 +226,9 @@ public static class AdSecurity
             var fields=JsonNode.Parse(row.Text("compact_fields")!)!.AsObject();
             if(fields["channel"] is {} channel)fields["Channel"]=channel.DeepClone();
             if(AdSecurityHydration.Change(row.Int("event_id"),fields) is {} change)row["source_native_change"]=change;
-            if (query.ChangeCounts && row.Int("event_id") == 5136 && fields.WindowsText("AttributeLDAPDisplayName") is {} attribute)
+            if (query.ChangeCounts && row.Int("event_id") == 5136 && row["template_origin"] is not null)
+                row["source_native_change"] = CertificateTemplateChange.Describe(row, fields);
+            else if (query.ChangeCounts && row.Int("event_id") == 5136 && fields.WindowsText("AttributeLDAPDisplayName") is {} attribute)
             {
                 var directoryChange = new JsonObject { ["state"] = "observed", ["kind"] = "directory_attribute", ["attribute"] = attribute };
                 string? key = DomainChangeNames.AttributeKey(attribute);

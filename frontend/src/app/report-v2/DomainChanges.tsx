@@ -117,7 +117,10 @@ function accountFlags(before: unknown, after: unknown, description: unknown) {
 
 function toChange(row: Row, timeZone: string): Change {
   const event = text(row.event_id);
-  const change = object(row.change);
+  const nativeChange = object(row.change);
+  const template = event === "5136" && nativeChange.kind === "certificate_template";
+  // Template records may only describe a category and the fragment(s) observed.
+  const change: Row = template ? {} : nativeChange;
   const actor = object(row.actor), group = object(row.group), member = object(row.member), target = object(row.affected_account);
   const auditBatch = row.audit_problem_batch === true;
   const host = auditBatch && row.audit_batch_same_host !== true ? "" : displayValue(object(row.source_host).hostname, timeZone);
@@ -145,6 +148,15 @@ function toChange(row: Row, timeZone: string): Change {
       previousAt: before ? text(object(previous[key]).observed_at_utc) : undefined,
     }] : [];
   });
+  if (template) {
+    const field = text(nativeChange.template_attribute);
+    const operation = text(nativeChange.operation);
+    const known = ["subject_name", "enrollment", "usage", "security", "display_name", "description", "revision", "other"];
+    fields.push({
+      label: labels(`template_attribute.${known.includes(field) ? field : "unknown"}`),
+      value: labels(`template_operation.${["pair", "removed", "added"].includes(operation) ? operation : "fragment"}`),
+    });
+  }
   const compare = (before: unknown, after: unknown) => displayValue(after, timeZone)
     ? [displayValue(before, timeZone), displayValue(after, timeZone)].filter(Boolean).join(" → ") : "";
   const transition = object(object(row.account_change).observed_transition);
