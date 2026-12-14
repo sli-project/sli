@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import { Button } from "../../design-system";
-import { t } from "../../i18n";
+import { plural, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { useEffectiveAccess } from "../App";
@@ -29,7 +29,10 @@ export function JournalValidationEvidence({ domain, from, to }: { domain: string
         : data.state !== "available" ? <p>{t(`journal.validation.${data.state}`)}</p>
         : <>
           <p>{t("journal.validation.period", { from: stamp(data.from_utc), to: stamp(data.to_utc), asOf: stamp(data.as_of_utc) })}</p>
-          <p>{t("journal.validation.sources", { count: data.readable_recorders })}</p>
+          {data.readable_recorders === 0 ? <p>{t("journal.validation.sources.none")}</p> : <p>{plural(data.readable_recorders, {
+            one: t("journal.validation.sources.one", { count: formatNumber(data.readable_recorders) }),
+            other: t("journal.validation.sources.other", { count: formatNumber(data.readable_recorders) }),
+          })} {t("journal.validation.coverage")}</p>}
           <p>{t("journal.validation.limits")}</p>
           <p>{t(`journal.validation.counted.${data.counted_state}`)}</p>
           {data.buckets.length ? <table className="sli-ds-dc-table">

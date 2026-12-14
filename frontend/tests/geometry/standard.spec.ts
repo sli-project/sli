@@ -1068,7 +1068,8 @@ test('Journal overview fits at 1456 px with its histogram and collapsed problem'
   const chart = page.getByRole('img', { name: /События по часам/ });
   await expect(chart.locator('svg')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Проблема №42 →' })).toBeVisible();
-  await expect(page.getByRole('link', { name: 'Изменения в домене за период: 2 →' })).toBeVisible();
+  await expect(page.getByText('Исходные события об изменениях в домене за период · 2', { exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Открыть отчёт об изменениях →' })).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Показать попытки проблем' })).toBeVisible();
   const geometry = await page.evaluate(() => ({
     viewport: document.documentElement.clientWidth, document: document.documentElement.scrollWidth,
