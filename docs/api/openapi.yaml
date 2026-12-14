@@ -1615,6 +1615,88 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
       x-sli-capability: access.manage
+  /api/v1/admin/agents/firewall-audit-plan:
+    post:
+      operationId: post_api_v1_admin_agents_firewall_audit_plan
+      tags: [agents-admin]
+      summary: Inspect firewall audit or preview a workstation collection or Windows audit change
+      description: >-
+        Requires platform ownership or access.manage. Inspect is read-only. Collect replaces
+        the workstation firewall groups. A partially subscribed group retains its existing
+        subset unless explicitly included in expand_groups. Manage replaces Windows consent
+        for the current registration. Restore revokes that consent. Collection and Windows
+        audit are independent. The agent reports the effective result after check-in.
+      x-sli-capability: access.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/FirewallAuditRequest'
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: Effective checks and the proposed change without assignment or Windows writes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirewallAuditPreview'
+        '400':
+          description: Invalid action, group names or request shape.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Unknown agent.
+        '409':
+          description: Role or revision conflict. Reload the agent before requesting another preview.
+  /api/v1/admin/agents/firewall-audit-plan/apply:
+    post:
+      operationId: post_api_v1_admin_agents_firewall_audit_plan_apply
+      tags: [agents-admin]
+      summary: Confirm a previously reviewed firewall audit plan
+      description: >-
+        Send the preview request and its plan_sha256 as the same authenticated actor.
+        The server checks the current revision, observations, permission and plan again.
+        A saved revision still requires confirmation from the agent.
+      x-sli-capability: access.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/FirewallAuditRequest'
+              - type: object
+                required: [plan_sha256]
+                properties:
+                  action: {type: string, enum: [collect, manage, restore]}
+                  plan_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: Assignment saved. Wait for the corresponding agent observation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, agent_id, policy_revision]
+                properties:
+                  status: {type: string, const: saved}
+                  agent_id: {type: string, format: uuid}
+                  policy_revision: {type: integer, minimum: 1}
+        '400':
+          description: Invalid request or attempted application of an inspection.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Unknown agent.
+        '409':
+          description: Changed plan or revision, incompatible agent or blocked assignment.
   /api/v1/admin/agents/modules:
     post:
       operationId: post_api_v1_admin_agents_modules
@@ -2031,6 +2113,12 @@ paths:
       tags:
       - agent-protocol
       summary: 'Agent check-in: assigned modules, collection policy, update offer, or removal command'
+      parameters:
+      - in: header
+        name: X-SLI-Firewall-Audit-Plan
+        required: false
+        description: Advertise Windows firewall audit plan support on this check-in only.
+        schema: {type: string, const: '1'}
       responses:
         '200':
           description: Policy for an active agent, or a removal command for a disabled one.
@@ -2339,11 +2427,24 @@ paths:
       - agent-protocol
       summary: 'Change: agent windows audit report'
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
-              description: TODO schema
+              type: object
+              required: [windows_audit]
+              properties:
+                windows_audit:
+                  type: object
+                  required: [policy_revision, management_state, command_line_enabled, families]
+                  properties:
+                    firewall_audit:
+                      type: object
+                      additionalProperties: false
+                      required: [checks]
+                      properties:
+                        checks:
+                          $ref: '#/components/schemas/FirewallAuditChecks'
       responses:
         '200':
           description: TODO schema
@@ -5145,6 +5246,108 @@ components:
         version:
           type: string
           pattern: ^[0-9]+\.[0-9]+\.[0-9]+$
+    FirewallAuditSettings:
+      type: array
+      uniqueItems: true
+      maxItems: 4
+      items:
+        type: string
+        enum: [mpssvc_rule_level_policy_change, other_system_events, filtering_platform_connection, firewall_event_log]
+    FirewallAuditGroups:
+      type: array
+      uniqueItems: true
+      maxItems: 3
+      items:
+        type: string
+        enum: [firewall_policy, firewall_blocks, firewall_operational]
+    FirewallAuditRequest:
+      type: object
+      required: [agent_id, expected_revision, action, groups]
+      properties:
+        agent_id: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1, maximum: 9007199254740991}
+        action: {type: string, enum: [inspect, collect, manage, restore]}
+        groups: {type: array}
+        expand_groups:
+          $ref: '#/components/schemas/FirewallAuditGroups'
+      oneOf:
+      - properties:
+          action: {enum: [inspect, restore]}
+          groups: {maxItems: 0}
+        not: {required: [expand_groups]}
+      - properties:
+          action: {const: collect}
+          groups: {$ref: '#/components/schemas/FirewallAuditGroups'}
+      - properties:
+          action: {const: manage}
+          groups: {$ref: '#/components/schemas/FirewallAuditSettings'}
+        not: {required: [expand_groups]}
+    FirewallAuditState:
+      type: string
+      enum: [ok, missing, managed_by_gpo, unknown, unavailable, access_denied, applied, restored, restore_required, conflict, registration_changed]
+    FirewallAuditChecks:
+      type: array
+      description: One item for each setting in FirewallAuditSettings order. Channel mask is either 0 or 1.
+      minItems: 4
+      maxItems: 4
+      items:
+        type: object
+        additionalProperties: false
+        required: [name, mask, state, owned]
+        properties:
+          name: {type: string}
+          mask: {type: [integer, 'null'], minimum: 0, maximum: 3}
+          state: {$ref: '#/components/schemas/FirewallAuditState'}
+          owned: {type: boolean}
+    FirewallAuditEventIds:
+      type: array
+      uniqueItems: true
+      items: {type: integer}
+    FirewallAuditPreview:
+      type: object
+      required: [agent_id, expected_revision, plan_sha256, can_apply, blocking_reason, workstation, current_groups, active_settings, checks, observed_at, settings_restored, safe_to_downgrade, older_collection_suspended, older_collection_suspended_after, restore_required, can_restore, event_ids_after, added_event_ids, removed_event_ids, settings_after]
+      properties:
+        agent_id: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        plan_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        can_apply: {type: boolean}
+        blocking_reason: {type: [string, 'null']}
+        workstation: {type: boolean}
+        current_groups:
+          type: array
+          items:
+            type: object
+            required: [name, selected, event_ids, selected_ids]
+            properties:
+              name: {type: string}
+              selected: {type: boolean}
+              event_ids: {$ref: '#/components/schemas/FirewallAuditEventIds'}
+              selected_ids: {$ref: '#/components/schemas/FirewallAuditEventIds'}
+        active_settings: {$ref: '#/components/schemas/FirewallAuditSettings'}
+        checks:
+          type: array
+          items:
+            type: object
+            required: [name, target_mask, current_mask, state, owned]
+            properties:
+              name: {type: string}
+              target_mask: {type: integer, minimum: 1, maximum: 3}
+              current_mask: {type: [integer, 'null'], minimum: 0, maximum: 3}
+              state: {$ref: '#/components/schemas/FirewallAuditState'}
+              owned: {type: boolean}
+        observed_at: {type: [string, 'null'], format: date-time}
+        settings_restored: {type: boolean}
+        safe_to_downgrade:
+          type: boolean
+          description: Limited to verified firewall audit restoration and compatibility of the firewall bookmark.
+        older_collection_suspended: {type: boolean}
+        older_collection_suspended_after: {type: boolean}
+        restore_required: {type: boolean}
+        can_restore: {type: boolean}
+        event_ids_after: {$ref: '#/components/schemas/FirewallAuditEventIds'}
+        added_event_ids: {$ref: '#/components/schemas/FirewallAuditEventIds'}
+        removed_event_ids: {$ref: '#/components/schemas/FirewallAuditEventIds'}
+        settings_after: {$ref: '#/components/schemas/FirewallAuditSettings'}
     AgentCheckIn:
       type: object
       required:
@@ -5173,6 +5376,13 @@ components:
           - 'null'
         collection_policy:
           $ref: '#/components/schemas/CollectionPolicy'
+        firewall_audit_plan_v1:
+          type: boolean
+          const: true
+          description: Present only after compatible client and server negotiation.
+        firewall_audit_groups:
+          description: An absent field grants no authority. An empty array requests restoration.
+          $ref: '#/components/schemas/FirewallAuditSettings'
         eventlog_diagnostics_supported:
           type: boolean
         delivery_diagnostics_supported:

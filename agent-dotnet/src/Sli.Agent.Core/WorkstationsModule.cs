@@ -11,14 +11,20 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
     internal const int DefenderChannelIndex = 2;
     public static readonly string[] Channels = ["Security", "System", "Microsoft-Windows-Windows Defender/Operational",
         "Microsoft-Windows-TaskScheduler/Operational", "Microsoft-Windows-DriverFrameworks-UserMode/Operational", "Microsoft-Windows-Kernel-PnP/Configuration", "Microsoft-Windows-PowerShell/Operational"];
+    public static readonly string[] FirewallChannels = [.. Channels, DcFirewallAudit.Channel];
+    public string[] RotationChannels => WorkstationFirewall.HasOperationalBookmark(Value) ? FirewallChannels : Channels;
+    public string[] EnabledChannels => RotationChannels.Where((_, index) => ChannelEnabled(index)).ToArray();
     public static readonly string[] Providers = ["Microsoft-Windows-Security-Auditing", "Service Control Manager", "Microsoft-Windows-Windows Defender",
-        "Microsoft-Windows-TaskScheduler", "Microsoft-Windows-DriverFrameworks-UserMode", "Microsoft-Windows-Kernel-PnP", "Microsoft-Windows-PowerShell"];
-    public static readonly int[][] ChannelEvents = [[1102,4624,4625,4634,4647,4688,4697,4698,4699,4700,4701,4702,4732,4733,4719,6416, .. HostIntegrityAudit.EventIds, .. WorkstationSessions.EventIds],
-        [7036,7040,7045], [5001,5010,5012], [106,140,141,142], [2003,2100,2101], [400,410,420], [4104]];
+        "Microsoft-Windows-TaskScheduler", "Microsoft-Windows-DriverFrameworks-UserMode", "Microsoft-Windows-Kernel-PnP", "Microsoft-Windows-PowerShell",
+        DcFirewallAudit.OperationalProvider];
+    public static readonly int[][] ChannelEvents = [[1102,4624,4625,4634,4647,4688,4697,4698,4699,4700,4701,4702,4732,4733,4719,6416,
+            .. HostIntegrityAudit.EventIds, .. WorkstationSessions.EventIds, .. DcFirewallAudit.SecurityIds],
+        [7036,7040,7045], [5001,5010,5012], [106,140,141,142], [2003,2100,2101], [400,410,420], [4104], DcFirewallAudit.OperationalIds];
     public static readonly IReadOnlyDictionary<string, int[]> FamilyEvents = new Dictionary<string, int[]>
     {
         ["logons"] = [4624,4625,4634,4647, .. WorkstationSessions.EventIds], ["processes"] = [4688], ["usb"] = [6416,2003,2100,2101,400,410,420],
-        ["local_admins"] = [4732,4733], ["protection"] = [1102,7036,7040,4104,4697,4698,4699,4700,4701,4702,4719,7045,5001,5010,5012,106,140,141,142, .. HostIntegrityAudit.EventIds],
+        ["local_admins"] = [4732,4733], ["protection"] = [1102,7036,7040,4104,4697,4698,4699,4700,4701,4702,4719,7045,5001,5010,5012,106,140,141,142,
+            .. HostIntegrityAudit.EventIds, .. DcFirewallAudit.EventIds],
     };
 
     public bool FamilyEnabled(string name) => Value["families"]?[name]?.GetValue<bool>() ?? true;
@@ -31,7 +37,9 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
     }
 
     internal bool EventEnabled(int id, string family) => FamilyEnabled(family)
-        && (!HostIntegrityAudit.EventIds.Contains(id) && !WorkstationSessions.EventIds.Contains(id) || Value["allow_event_ids"] is JsonArray)
+        && (!HostIntegrityAudit.EventIds.Contains(id) && !WorkstationSessions.EventIds.Contains(id) && !WorkstationFirewall.IsEvent(id)
+            || Value["allow_event_ids"] is JsonArray)
+        && (!DcFirewallAudit.OperationalIds.Contains(id) || WorkstationFirewall.HasOperationalBookmark(Value))
         && MatchesEventFilter(Value, id)
         && MatchesEventFilter(Value["family_filters"]?[family], id);
 
@@ -41,6 +49,8 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
 
     public bool EventEnabledForIntegrity(int id) => HostIntegrityAudit.EventIds.Contains(id) && EventEnabled(id, "protection");
     public bool SessionEnabled(int id) => WorkstationSessions.EventIds.Contains(id) && EventEnabled(id, WorkstationSessions.Family);
+    public bool FirewallEventEnabled(int id) => WorkstationFirewall.IsEvent(id) && EventEnabled(id, WorkstationFirewall.Family);
+    public bool UsesFirewallWire => WorkstationFirewall.HasOperationalBookmark(Value) || DcFirewallAudit.SecurityIds.Any(FirewallEventEnabled);
 
     public string Revision => Value["policy_revision"]?.GetValue<string>() ?? "1";
 
@@ -49,9 +59,12 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
         try
         {
             var allowed = new[] { "policy_revision", "allow_event_ids", "deny_event_ids", "allow_process_paths", "deny_process_paths", "rate_limits",
-                "rate_window_seconds", "batch_size", "channel_generations", "families", "family_filters", "protected_services" };
+                "rate_window_seconds", "batch_size", "channel_generations", "families", "family_filters", "protected_services", WorkstationFirewall.Extension };
             if (value.Any(item => !allowed.Contains(item.Key))) throw new InvalidOperationException();
             var config = (JsonObject)value.DeepClone();
+            if (config.ContainsKey(WorkstationFirewall.Extension)
+                && config[WorkstationFirewall.Extension]?.GetValue<bool>() != true) throw new InvalidOperationException();
+            var channels = WorkstationFirewall.HasOperationalBookmark(config) ? FirewallChannels : Channels;
             if (config.ContainsKey("protected_services") && (config["protected_services"] is not JsonArray services || services.Count > 64
                 || services.Any(s => !JsonRead.TryString(s, out var text) || string.IsNullOrWhiteSpace(text) || text.Length > 256))) throw new InvalidOperationException();
             if (config.ContainsKey("policy_revision") && (!JsonRead.TryString(config["policy_revision"], out var revision) || string.IsNullOrWhiteSpace(revision) || revision.Length > 128)) throw new InvalidOperationException();
@@ -75,14 +88,18 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
                 return (int)n;
             }
             var generations = config["channel_generations"] as JsonObject ?? (config.ContainsKey("channel_generations") ? throw new InvalidOperationException() : new JsonObject());
-            if (generations.Any(item => !Channels.Contains(item.Key) || !JsonRead.TryString(item.Value, out var g) || string.IsNullOrWhiteSpace(g) || g.Length > 128)) throw new InvalidOperationException();
+            if (generations.Any(item => !channels.Contains(item.Key) || !JsonRead.TryString(item.Value, out var g) || string.IsNullOrWhiteSpace(g) || g.Length > 128)) throw new InvalidOperationException();
             var rates = config["rate_limits"] as JsonObject ?? (config.ContainsKey("rate_limits") ? throw new InvalidOperationException() : new JsonObject());
             if (rates.Count > 32 || rates.Any(item => !int.TryParse(item.Key, NumberStyles.None, CultureInfo.InvariantCulture, out var id)
                 || id.ToString(CultureInfo.InvariantCulture) != item.Key || !ChannelEvents.Any(ids => ids.Contains(id))
                 || !JsonRead.TryInteger(item.Value, out var limit) || limit < 0 || limit > 1000000)) throw new InvalidOperationException();
             rates["4104"] = Math.Min(long.Parse(rates["4104"]?.ToJsonString() ?? "10", CultureInfo.InvariantCulture), 10L);
             if (!config.ContainsKey("rate_limits")) config["rate_limits"] = rates;
-            return new(config, Number("batch_size", 32, 128), Number("rate_window_seconds", 60, 86400));
+            var policy = new WorkstationPolicy(config, Number("batch_size", 32, 128), Number("rate_window_seconds", 60, 86400));
+            if (policy.FirewallEventEnabled(5157))
+                rates[WorkstationFirewall.BlockEventKey] = Math.Min(long.Parse(rates[WorkstationFirewall.BlockEventKey]?.ToJsonString()
+                    ?? WorkstationFirewall.DefaultBlocksPerWindow.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture), WorkstationFirewall.DefaultBlocksPerWindow);
+            return policy;
         }
         catch (Exception exception) when (exception is InvalidOperationException or FormatException or OverflowException)
         {
@@ -127,6 +144,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
     public CollectResult Collect(CapturedPosition? captured, DateTimeOffset now, string? channelOverride = null)
     {
         now = Iso8601.Truncate(now);
+        var rotation = policy.RotationChannels;
         var before = captured?.CursorAfter ?? Cursor.Start("bookmark");
         var state = new JsonObject { ["next"] = 0, ["channels"] = new JsonObject(), ["rate"] = new JsonObject { ["window"] = null, ["counts"] = new JsonObject() } };
         if (captured is not null)
@@ -135,8 +153,8 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             {
                 if (captured.Generation != hostId || before.Strategy != "bookmark") throw InvalidCursor();
                 state = JsonNode.Parse(before.Token)!.AsObject();
-                if (!JsonRead.HasExactly(state, "next", "channels", "rate") || !JsonRead.TryInteger(state["next"], out var next) || next < 0 || next >= WorkstationPolicy.Channels.Length
-                    || state["channels"] is not JsonObject saved || saved.Any(item => !WorkstationPolicy.Channels.Contains(item.Key))
+                if (!JsonRead.HasExactly(state, "next", "channels", "rate") || !JsonRead.TryInteger(state["next"], out var next) || next < 0 || next >= rotation.Length
+                    || state["channels"] is not JsonObject saved || saved.Any(item => !rotation.Contains(item.Key))
                     || state["rate"] is not JsonObject rateState || !JsonRead.HasExactly(rateState, "window", "counts")
                     || rateState["window"] is not null && !JsonRead.TryInteger(rateState["window"], out _)
                     || rateState["counts"] is not JsonObject counts || counts.Count > 32 || counts.Any(item => !item.Key.All(char.IsAsciiDigit) || !JsonRead.TryInteger(item.Value, out var n) || n < 0)) throw InvalidCursor();
@@ -147,14 +165,14 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             }
             catch (Exception exception) when (exception is System.Text.Json.JsonException or InvalidOperationException or NullReferenceException) { throw InvalidCursor(); }
         }
-        if (!Enumerable.Range(0, WorkstationPolicy.Channels.Length).Any(policy.ChannelEnabled)) return new(null, null);
-        var index = Enumerable.Range(0, WorkstationPolicy.Channels.Length).Select(offset => (state["next"]!.GetValue<int>() + offset) % WorkstationPolicy.Channels.Length).First(policy.ChannelEnabled);
+        if (!Enumerable.Range(0, rotation.Length).Any(policy.ChannelEnabled)) return new(null, null);
+        var index = Enumerable.Range(0, rotation.Length).Select(offset => (state["next"]!.GetValue<int>() + offset) % rotation.Length).First(policy.ChannelEnabled);
         if (channelOverride is not null)
         {
-            index = Array.IndexOf(WorkstationPolicy.Channels, channelOverride);
+            index = Array.IndexOf(rotation, channelOverride);
             if (index < 0 || !policy.ChannelEnabled(index)) throw new AgentException("agent_workstations_channel_invalid");
         }
-        var channel = WorkstationPolicy.Channels[index];
+        var channel = rotation[index];
         var generation = policy.Value["channel_generations"]?[channel]?.GetValue<string>() ?? hostId;
         var channels = state["channels"]!.AsObject();
         var progress = channels[channel]?.AsObject();
@@ -206,6 +224,13 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             {
                 var minimized = WorkstationSessions.EventIds.Contains(eventId)
                     ? WorkstationSessions.Minimize(root) : HostIntegrityAudit.Minimize(root);
+                if (minimized is null) allowed = false;
+                else row = EventXml.Parse(minimized, hostId, "localhost", channel);
+            }
+            if (allowed && row["event_id"] is JsonValue firewallCode && firewallCode.TryGetValue<int>(out int firewallId)
+                && WorkstationFirewall.IsEvent(firewallId))
+            {
+                var minimized = DcFirewallAudit.Minimize(root);
                 if (minimized is null) allowed = false;
                 else row = EventXml.Parse(minimized, hostId, "localhost", channel);
             }
@@ -265,7 +290,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             progress = new JsonObject { ["record_id"] = (long)id, ["bookmark"] = raw.Bookmark, ["generation"] = generation };
         }
         channels[channel] = progress.DeepClone();
-        state["next"] = (index + 1) % WorkstationPolicy.Channels.Length;
+        state["next"] = (index + 1) % rotation.Length;
         var lost = dropped.Sum(item => item.Value!.GetValue<long>());
         var context = new JsonObject
         {
@@ -303,7 +328,8 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         var token = CanonicalJson.Serialize(state);
         if (token.Length > 4096) throw new AgentException("agent_workstations_cursor_size_limit");
         var gap = reset || error is not null || batch.BookmarkRecovered || oversized.Count > 0;
-        return new(new Sample(ModuleId, hostId, "workstations", hostId, before, new Cursor("bookmark", token), payload, ModuleVersion: ModuleVersion, PolicyRevision: policy.Revision,
+        return new(new Sample(ModuleId, hostId, "workstations", hostId, before, new Cursor("bookmark", token), payload,
+            ModuleVersion: policy.UsesFirewallWire ? WorkstationFirewall.ModuleVersion : ModuleVersion, PolicyRevision: policy.Revision,
             ContinuityState: gap || lost > 0 ? "gap" : filtered > 0 ? "filtered" : "not_proven", FilteredCount: filtered, LostCount: gap ? null : lost),
             error is null && (full || batch.Rows.Count == policy.BatchSize) ? channel : null);
     }

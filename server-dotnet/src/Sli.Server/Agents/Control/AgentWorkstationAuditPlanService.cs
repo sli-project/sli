@@ -55,7 +55,7 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
             : scope is not null && await WorkstationJournalAdmission.ExpandedAsync(db, tx, ct)
                 ? WorkstationJournalAdmission.EventIds : WorkstationJournalAdmission.PreviousEventIds;
         var workstation = scope is not null && WorkstationJournalAdmission.SupportsConfig(scope.Config,
-            WorkstationJournalAdmission.SessionEventIds)
+            scope.Firewall ? WorkstationJournalAdmission.FirewallEventIds : WorkstationJournalAdmission.SessionEventIds)
             ? WorkstationPolicy.Parse(scope.Config) : null;
         bool supported = agent["rights_probe"]?[AgentWorkstationAuditConsent.CapabilityKey]?.GetValue<bool>() == true;
         bool roleObserved = Enrollment.RoleForProductType(agent["rights_probe"]?["windows_product_type"]?.ToString()) == "workstation";

@@ -28,6 +28,8 @@ internal static class WorkstationJournalInbox
         var scope = await WorkstationJournalAdmission.ReadAsync(db, tx, agentId, envelope.SourceInstanceId, envelope.PolicyRevision, ct)
             ?? throw new WorkstationPendingException("module_disabled");
 
+        if (envelope.ModuleVersion == WorkstationFirewall.ModuleVersion && !scope.Firewall)
+            throw new WorkstationPendingException("agent_packet_attestation_invalid");
         bool transportGap;
         await using (var receipt = new NpgsqlCommand("""
             select envelope::text,envelope_sha256,(receipt->'transport_gap'='true'::jsonb) is true from sli_agent_receipts

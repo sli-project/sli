@@ -35,13 +35,15 @@ public static class AgentWindowsAuditReport
         if(body is not JsonObject o||!AgentDiagnosticRules.Keys(o,"windows_audit")||o["windows_audit"] is not JsonObject value)throw Invalid();
         if(!JsonRead.TryInteger(value["policy_revision"],out var revision)||revision<1||revision>agent["policy_revision"]!.GetValue<long>())throw Invalid();
         var requiredKeys=value.Select(p=>p.Key).Where(k=>k is not ("powershell_logging" or "checked_at"
-            or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey or "workstation_audit_gpos")).ToHashSet(StringComparer.Ordinal);
+            or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
+            or "workstation_audit_gpos" or FirewallAuditPlan.Observation)).ToHashSet(StringComparer.Ordinal);
         string? management=AgentDiagnosticRules.Text(value["management_state"]);
         if(!requiredKeys.SetEquals(["policy_revision","management_state","command_line_enabled","families"])
             ||management is not("disabled" or "applied" or "restored" or "blocked" or "unknown")||!BooleanOrNull(value["command_line_enabled"])
             ||value["families"] is not JsonObject families||families.Any(p=>!WindowsAuditManager.Families.ContainsKey(p.Key)))throw Invalid();
         bool workstationReport = AgentDiagnosticRules.Text(value[WorkstationAuditPlan.ReportKey]) == "v1";
-        bool needsTimestamp = families.ContainsKey("domain_controller") || workstationReport;
+        bool firewallReport = value.ContainsKey(FirewallAuditPlan.Observation);
+        bool needsTimestamp = families.ContainsKey("domain_controller") || workstationReport || firewallReport;
         if(needsTimestamp&&(!Iso8601.TryParseUtc(AgentDiagnosticRules.Text(value["checked_at"]),out var checkedAt)||checkedAt>now)
             ||value.ContainsKey("checked_at")&&!needsTimestamp
             || value.ContainsKey(WorkstationAuditPlan.ReportKey) != workstationReport
@@ -49,10 +51,14 @@ public static class AgentWindowsAuditReport
         if(value.ContainsKey("powershell_logging")&&(value["powershell_logging"] is not JsonObject ps
             ||!AgentDiagnosticRules.Keys(ps,"channel_enabled","script_block_logging_enabled")||ps.Any(p=>!BooleanOrNull(p.Value))||!families.ContainsKey("protection")))throw Invalid();
         long current=agent["policy_revision"]!.GetValue<long>();
+        if (firewallReport)
+            ValidateFirewallObservation(value[FirewallAuditPlan.Observation], revision != current || AgentFirewallAuditConsent.Supported(agent));
         if (revision == current)
         {
             var expectedFamilies = Required(agent["assigned_modules"]);
             if (AgentDcAuditConsent.Suspended(agent)) expectedFamilies.Remove("domain_controller");
+            if (AgentFirewallAuditConsent.IsWorkstationSuspended(agent))
+                expectedFamilies.RemoveWhere(name => name != "domain_controller");
             if (!expectedFamilies.SetEquals(families.Select(p => p.Key))) throw Invalid();
         }
         bool dcAuditClientV1 = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
@@ -197,6 +203,25 @@ public static class AgentWindowsAuditReport
 
     private static bool OptionalInteger(JsonNode? value, int minimum, int maximum) =>
         value is null || JsonRead.TryInteger(value, out var number) && number >= minimum && number <= maximum;
+
+    private static void ValidateFirewallObservation(JsonNode? value, bool permitted)
+    {
+        if (!permitted || value is not JsonObject observation || !AgentDiagnosticRules.Keys(observation, "checks")
+            || observation["checks"] is not JsonArray rows || rows.Count != FirewallAuditPlan.Requirements.Count) throw Invalid();
+        int index = 0;
+        foreach (var requirement in FirewallAuditPlan.Requirements.Values)
+        {
+            if (rows[index++] is not JsonObject row || !AgentDiagnosticRules.Keys(row, "name", "mask", "state", "owned")
+                || AgentDiagnosticRules.Text(row["name"]) != requirement.Name
+                || !OptionalInteger(row["mask"], 0, requirement.Name == FirewallAuditPlan.ChannelSetting ? 1 : 3)
+                || AgentDiagnosticRules.Text(row["state"]) is not { } state || !FirewallAuditPlan.StateNames.Contains(state)
+                || row["owned"] is not JsonValue ownedNode || !ownedNode.TryGetValue<bool>(out bool owned)) throw Invalid();
+            int? actual = row["mask"]?.GetValue<int>();
+            bool supportedSetting = actual is int mask && (mask & requirement.Mask) == requirement.Mask;
+            if ((state is "applied" or "ok") && !supportedSetting || state == "missing" && (actual is null || supportedSetting)
+                || (state is "applied" or "conflict" or "restore_required") && !owned || state == "restored" && (owned || actual is null)) throw Invalid();
+        }
+    }
 
     private static bool WorkstationAuditChecksAreSatisfied(string group, JsonObject families)
     {

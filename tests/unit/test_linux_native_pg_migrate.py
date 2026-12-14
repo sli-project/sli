@@ -616,6 +616,80 @@ def test_native_404_upgrade_installs_radius_admission_with_unchanged_schema_acl(
     assert json.loads(execute(ledger)) == inventory.expected_ledger(release)
 
 
+def test_native_602_firewall_upgrade_uses_existing_roles_and_retains_source_on_rollback(tmp_path, postgres):
+    from deploy.linux import native_pg_migrate as subject
+    from scripts.maintenance import existing_postgres_bootstrap as bootstrap
+
+    def execute(body, *, database="sli"):
+        result = postgres(body, database=database)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    migrations = bootstrap.forward_migration_inventory(ROOT / "config/postgres_migrations")
+    baseline = bootstrap.load_baseline(ROOT / "config/postgres_baseline", migrations)
+    rendered = bootstrap.render_baseline_schema(baseline, "example.test", tmp_path / "baseline.sql",
+                                                seed_report_domain=False)
+    linux = ROOT / "deploy/linux"
+    grants = (linux / "runtime_grants.sql").read_text(encoding="utf-8")
+    execute("""
+        create role sli_migration login noinherit;
+        create role adlog_user login noinherit;
+        create database sli owner sli_migration;
+    """, database="postgres")
+    execute("revoke create on database sli from public; revoke create on schema public from public;")
+    execute("\n".join(("begin;", baseline.roles_path.read_text(encoding="utf-8"),
+                       rendered.read_text(encoding="utf-8"), grants,
+                       (linux / "default_semantic_policy.sql").read_text(encoding="utf-8"), "commit;")))
+    execute("insert into auth_users(username,password_hash,role) values('platform-owner','synthetic-unusable-hash','admin');")
+    execute("\n".join(item.path.read_text(encoding="utf-8") for item in migrations
+                      if baseline.version < item.version <= 602))
+    execute(grants)
+    assert execute("select max(version) from public.schema_migrations;") == "602"
+
+    # Keep this predecessor test runnable after further migrations ship.
+    release = tmp_path / "release603"
+    scripts = release / "config/postgres_migrations"
+    scripts.mkdir(parents=True)
+    (release / "deploy/linux").mkdir(parents=True)
+    shutil.copyfile(ROOT / "config/postgres_schema_v8.sql", release / "config/postgres_schema_v8.sql")
+    shutil.copytree(ROOT / "config/postgres_baseline", release / "config/postgres_baseline")
+    for path in (ROOT / "config/postgres_migrations").glob("*.sql"):
+        if not path.name[:3].isdigit() or int(path.name[:3]) <= 603:
+            shutil.copyfile(path, scripts / path.name)
+    manifest = json.loads((linux / "native_pg_ledger.json").read_text(encoding="utf-8"))
+    inventory.verify_manifest(ROOT, manifest)
+    manifest["files"] = {path: digest for path, digest in manifest["files"].items() if (release / path).is_file()}
+    (release / "deploy/linux/native_pg_ledger.json").write_text(json.dumps(manifest), encoding="utf-8")
+    upgrade = subject.upgrade_sql(release)
+    ledger = "select json_agg(m order by version) from (select version,name,sha256 from public.schema_migrations) m;"
+    source = ("select id from public.log_sources where name="
+              "'Microsoft-Windows-Windows Firewall With Advanced Security/Firewall';")
+    permissions = """
+        select c.relname,c.relowner::regrole,c.relacl from pg_class c
+        where c.oid in ('public.log_sources'::regclass,'public.schema_migrations'::regclass) order by c.relname;
+        select p.proowner::regrole,p.proacl,p.prosecdef from pg_proc p
+        where p.oid='public.workstation_journal_proof412(uuid,integer,bigint,timestamptz,integer,bigint,text,jsonb)'::regprocedure;
+    """
+    before = execute(permissions)
+    assert execute(source) == ""
+    execute(upgrade)
+    source_id = execute(source)
+    assert source_id.isdigit()
+    assert execute(permissions) == before
+    assert json.loads(execute(ledger)) == inventory.expected_ledger(release)
+    assert execute("select has_function_privilege('adlog_user','public.workstation_firewall603()','EXECUTE');") == "f"
+    execute((scripts / "603_workstation_firewall_audit.rollback.sql").read_text(encoding="utf-8"))
+    assert execute("select max(version) from public.schema_migrations;") == "602"
+    assert execute("select to_regprocedure('public.workstation_firewall603()') is null;") == "t"
+    assert execute(source) == source_id
+    assert execute(permissions) == before
+    execute(upgrade)
+    execute(upgrade)
+    assert execute(source) == source_id
+    assert execute(permissions) == before
+    assert json.loads(execute(ledger)) == inventory.expected_ledger(release)
+
+
 def test_native_535_upgrade_installs_trigrams_and_backfills_a_journal_row(tmp_path, postgres):
     from deploy.linux import native_pg_migrate as subject
     from scripts.maintenance import existing_postgres_bootstrap as bootstrap

@@ -450,12 +450,30 @@ workstation profile omits that log. Domain controller records alone cannot ident
 the client process. Attribution would require a verified Windows event template,
 separate consent and evidence of process identity.
 
-## Firewall observations on a domain controller
+## Firewall auditing on a workstation or domain controller
 
-Open **Administration → Agents → Windows audit** on a controller with an active
-DC module and a compatible MSI. Select the task, preview the exact channel and
-event IDs, then apply. Wait for the agent to confirm the applied revision. The
-tasks are independent and require an explicit choice. Enrollment leaves them off.
+Open **Administration → Agents → Windows audit → Windows Firewall audit**.
+Only the platform owner or an operator with `access.manage` can manage the plan.
+Use a compatible MSI, a confirmed Windows role and an active module. A workstation
+also needs a linked source. Enrollment leaves these tasks off.
+
+1. Under **Windows audit settings**, select the entries required by the table below.
+   Select **Review Windows changes** and compare the current and resulting values.
+   **Allow Windows changes** grants consent for this agent registration. The agent
+   saves prior values, adds only missing audit flags and checks the result.
+2. Wait for a fresh report for the new revision. To collect from the Firewall log,
+   the agent must confirm it is enabled. Ask the policy owner to handle GPO-managed settings.
+3. On a workstation, select tasks in **Event collection in SLI**. On a controller,
+   use the DC audit task list. Review event IDs and confirm the collection plan.
+   Windows settings stay unchanged. Workstations send up to 60 events of type
+   `5157` per rate window, which defaults to 60 seconds. Diagnostics record drops.
+4. To stop collecting events from a workstation, clear the corresponding boxes
+   and confirm the new collection plan. For a partial subscription, use a separate
+   checkbox to add the remaining IDs. To withdraw Windows management consent,
+   select **Review restoration plan**, then **Revoke consent and restore**.
+   Wait for agent confirmation. The agent restores only settings it changed that
+   still match the applied values. It skips external changes and stops if the
+   registration changed or policy ownership is unclear.
 
 | Task and source | Included events | Required Windows setting |
 | --- | --- | --- |
@@ -463,12 +481,8 @@ tasks are independent and require an explicit choice. Enrollment leaves them off
 | Connections blocked by Windows Filtering Platform, `Security` | `5157` records a blocked connection. Volume depends on traffic and local policy. | Filtering Platform Connection (failure) |
 | Firewall rule and profile changes, `Microsoft-Windows-Windows Firewall With Advanced Security/Firewall` | `2004`/`2097` addition, `2005` edit, `2006` deletion, `2008` applied Group Policy, `2009` failed to load Group Policy, `2010` profile change, `2032` defaults restored, `2033` rules removed from a policy store, `2084` failure applying a rule that uses dynamic addresses | The provider channel must be available and enabled. Event templates and availability vary by Windows version. |
 
-For `Security`, the pane shows the effective audit setting after the assignment
-has been applied. Configure missing audit settings through the policy that owns
-the controller. If the Firewall channel is unavailable, disabled or controlled
-by Group Policy, the pane reports the reason and blocks its collection task.
-SLI records observations. Firewall rules, profiles, the Windows audit policy
-and the Event Log configuration remain under Windows administration in this version.
+SLI leaves firewall rules, profiles and Group Policy unchanged. Request a new preview
+if the operator, assignment or observed settings change.
 [Microsoft Advanced Audit Policy](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/plan/security-best-practices/advanced-audit-policy-configuration)
 
 The inclusive `2004–2097` range crosses provider channels and templates. This
@@ -486,6 +500,11 @@ it also keeps the numeric error code, or the direction and protocol for `5157`.
 Accounts, rule text, application paths, endpoint addresses and ports are omitted.
 Observations contribute to firewall review (I33). There is no new installed Sigma
 rule for firewall activity (I44). A quiet journal can reflect scope, Windows audit
-settings, unsupported templates or an absence of matching events. The scope of this
-release is the DC role. Workstation collection and Windows audit management require
-separate support.
+settings, unsupported templates or an absence of matching events.
+
+Before reverting to an older MSI, revoke consent and wait for verified restoration.
+If the workstation only added `Security` events, the older agent receives its profile
+without those IDs. After the Firewall log has been selected, the signed bookmark
+may contain an eighth channel. Even after deselection, the server suspends the
+workstation module for an incompatible MSI, preserves the bookmark and displays a
+warning. Install a compatible agent to resume collection or finish pending restoration.

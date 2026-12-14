@@ -68,6 +68,43 @@ export type WorkstationAuditPlan = {
 };
 
 export type DefenderInput = { agent_id: string; expected_revision: number; defender_observation: boolean | null };
+export type FirewallAuditInput = {
+  agent_id: string;
+  expected_revision: number;
+  action: "inspect" | "collect" | "manage" | "restore";
+  groups: string[];
+  expand_groups?: string[];
+};
+export type FirewallAuditCheck = {
+  name: string;
+  target_mask: number;
+  current_mask: number | null;
+  state: DcAuditSettingState | "applied" | "restore_required" | "registration_changed";
+  owned: boolean;
+};
+export type FirewallAuditPlan = {
+  agent_id: string;
+  expected_revision: number;
+  plan_sha256: string;
+  can_apply: boolean;
+  blocking_reason: string | null;
+  workstation: boolean;
+  current_groups: Array<{ name: string; event_ids: number[]; selected_ids: number[]; selected: boolean }>;
+  active_settings: string[];
+  checks: FirewallAuditCheck[];
+  observed_at: string | null;
+  settings_restored: boolean;
+  safe_to_downgrade: boolean;
+  older_collection_suspended: boolean;
+  older_collection_suspended_after: boolean;
+  added_event_ids: number[];
+  removed_event_ids: number[];
+  restore_required: boolean;
+  can_restore: boolean;
+  event_ids_after: number[];
+  settings_after: string[];
+};
+
 export type DefenderPlan = {
   state: string; can_apply?: boolean; plan_sha256?: string; enabled?: boolean;
   fresh_seconds?: number; event_ids?: number[];

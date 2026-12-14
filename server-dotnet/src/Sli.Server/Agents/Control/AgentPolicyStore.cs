@@ -13,7 +13,8 @@ public static class AgentPolicyStore
             {"state":"active","interval_seconds":60,"batch_size":32,"rate_limit_per_minute":120,"spool_max_bytes":67108864,"manage_windows_audit":false,"audit_process_command_line":false}
             """)!.AsObject();
         if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Any(p => !defaults.ContainsKey(p.Name) && p.Name != "manage_domain_root_sacl"
-                && !AgentDcAuditPlanService.IsPlanKey(p.Name) && !AgentWorkstationAuditConsent.IsPlanKey(p.Name))
+                && !AgentDcAuditPlanService.IsPlanKey(p.Name) && !AgentWorkstationAuditConsent.IsPlanKey(p.Name)
+                && !AgentFirewallAuditConsent.IsPlanKey(p.Name))
             || value.TryGetProperty("manage_domain_root_sacl", out var root) && root.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw new AgentControlException("invalid_agent_collection_policy");
         bool planned = value.TryGetProperty("dc_audit_groups", out var groups);
         if (value.TryGetProperty(AgentDcAuditConsent.RegistrationKey, out var registration)
@@ -21,6 +22,7 @@ public static class AgentPolicyStore
             throw new AgentControlException("invalid_agent_collection_policy");
         bool workstationPlanned = value.TryGetProperty(WorkstationAuditPlan.GroupsKey, out var workstationGroups);
         var wsGroups = workstationPlanned ? ReadWorkstationGroups(workstationGroups) : [];
+        ValidateFirewallPlan(value);
         if (value.TryGetProperty(AgentWorkstationAuditConsent.RegistrationKey, out var workstationRegistration)
                 && (!workstationPlanned || !Guid.TryParse(AgentControlJson.String(workstationRegistration), out var wsId) || wsId == Guid.Empty)
             || value.TryGetProperty(AgentWorkstationAuditConsent.ProfileKey, out var workstationProfile)
@@ -59,6 +61,25 @@ public static class AgentPolicyStore
             if (n.ValueKind != JsonValueKind.Number || !n.TryGetInt64(out long integer) || integer < min || integer > max) throw new AgentControlException("invalid_agent_collection_policy");
         }
         return control;
+    }
+
+    private static void ValidateFirewallPlan(JsonElement value)
+    {
+        bool planned = value.TryGetProperty(FirewallAuditPlan.Selection, out var choices);
+        bool owner = value.TryGetProperty(AgentFirewallAuditConsent.RegistrationKey, out var registration);
+        bool profile = value.TryGetProperty(AgentFirewallAuditConsent.ProfileKey, out var fingerprint);
+        if (planned != owner || !planned && profile
+            || owner && (!Guid.TryParseExact(AgentControlJson.String(registration), "D", out var agent) || agent == Guid.Empty)
+            || profile && (AgentControlJson.String(fingerprint) is not { Length: 64 } digest
+                || digest.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f'))))
+            throw new AgentControlException("invalid_agent_collection_policy");
+        if (!planned) return;
+        try
+        {
+            if (FirewallAuditPlan.ReadManagementGroups(JsonNode.Parse(choices.GetRawText())).Length > 0 && !profile)
+                throw new AgentControlException("invalid_agent_collection_policy");
+        }
+        catch (AgentException) { throw new AgentControlException("invalid_agent_collection_policy"); }
     }
 
     private static string[] ReadWorkstationGroups(JsonElement groups)

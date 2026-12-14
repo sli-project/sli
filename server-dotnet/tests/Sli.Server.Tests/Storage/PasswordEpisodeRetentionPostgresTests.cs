@@ -16,7 +16,7 @@ public sealed class PasswordEpisodeRetentionPostgresTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
+        await fixture.StartAsync(ct, throughVersion: 602);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var agent = ShortEventAdmissionPostgresTests.Agent;
         var migration=Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/602_password_episode_retention.sql");

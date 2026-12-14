@@ -220,6 +220,8 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 }
                 else
                 {
+                    if (envelope.ModuleVersion == WorkstationFirewall.ModuleVersion && workstationScope?.Firewall != true)
+                        return Reject("agent_workstations_packet_invalid");
                     workstationCurrent=current["config"] as JsonObject ?? new JsonObject();
                     rows=AgentWorkstationValidator.Validate(envelope,payload,selected,state.SourceHost ?? identity.HostId,markedTransportGap && workstationScope is not null);
                     if(workstationScope is not null && !WorkstationJournalAdmission.MatchesRows(workstationScope,rows))

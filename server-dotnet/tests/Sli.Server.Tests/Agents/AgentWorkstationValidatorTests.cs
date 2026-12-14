@@ -11,6 +11,30 @@ namespace Sli.Server.Tests.Agents;
 public sealed class AgentWorkstationValidatorTests
 {
     [Fact]
+    public void Previous_client_skips_the_security_slot_when_only_firewall_ids_were_filtered()
+    {
+        var host = Guid.NewGuid();
+        var observed = Iso8601.ParseUtc("2026-12-14T01:02:03Z");
+        var full = WorkstationPolicy.Parse(new JsonObject { ["allow_event_ids"] = new JsonArray(5157, 7036) });
+        var legacy = WorkstationPolicy.Parse(new JsonObject { ["allow_event_ids"] = new JsonArray(7036) });
+        var sample = Assert.IsType<Sample>(new WorkstationsModule(host.ToString("D"), legacy, new EmptyLog())
+            .Collect(null, observed).Sample);
+        Assert.Equal("System", sample.Payload["header"]!["channel"]!.ToString());
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var envelope = Packets.Make(new EcdsaPacketSigner(key), Guid.NewGuid().ToString("D"), 1, sample, observed).Envelope;
+        Assert.Empty(AgentWorkstationValidator.Validate(envelope, sample.Payload, full, host));
+        var withBookmark = full.Value.DeepClone().AsObject();
+        withBookmark[WorkstationFirewall.Extension] = true;
+        Assert.Throws<ProtocolException>(() =>
+            AgentWorkstationValidator.Validate(envelope, sample.Payload, WorkstationPolicy.Parse(withBookmark), host));
+    }
+
+    private sealed class EmptyLog : IEventLogSource
+    {
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit) => new([]);
+    }
+
+    [Fact]
     public void OversizedMarkerIsAcceptedOnlyAsABoundedChannelGap()
     {
         var host = Guid.Parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");

@@ -51,7 +51,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         bool firewall = DcFirewallAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
         if (firewall)
         {
-            if (workstation || row["xml"] is not JsonValue xmlValue || !xmlValue.TryGetValue<string>(out var minimized)
+            if (row["xml"] is not JsonValue xmlValue || !xmlValue.TryGetValue<string>(out var minimized)
                 || minimized != DcFirewallAudit.Minimize(EventXml.ParseBounded(minimized))) return null;
             data = data.Where(field => field.Key is "ErrorCode" or "Protocol" or "Direction").ToDictionary(StringComparer.Ordinal);
         }

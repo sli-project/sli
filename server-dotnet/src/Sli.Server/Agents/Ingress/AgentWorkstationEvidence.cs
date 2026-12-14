@@ -16,7 +16,7 @@ internal static class AgentWorkstationEvidence
     private static void Require(bool value) { if (!value) throw new ArgumentException(); }
     public static void Validate(JsonArray rows,JsonObject context,WorkstationPolicy policy,string channel,string version,string observed)
     {
-        int index=Array.IndexOf(WorkstationPolicy.Channels,channel); Require(index>=0);
+        int index=Array.IndexOf(policy.RotationChannels,channel); Require(index>=0);
         foreach(var node in rows)
         {
             var row=node!.AsObject(); var root=EventXml.ParseBounded(row["xml"]!.GetValue<string>()); var data=new Dictionary<string,string?>();
@@ -31,9 +31,13 @@ internal static class AgentWorkstationEvidence
             if (row["event_id"] is JsonValue sessionCode && sessionCode.TryGetValue<int>(out var sessionId)
                 && WorkstationSessions.EventIds.Contains(sessionId))
                 Require(string.Equals(row["xml"]!.GetValue<string>(),WorkstationSessions.Minimize(root),StringComparison.Ordinal));
+            if (row["event_id"] is JsonValue firewallCode && firewallCode.TryGetValue<int>(out var firewallId)
+                && WorkstationFirewall.IsEvent(firewallId))
+                Require(version == WorkstationFirewall.ModuleVersion && policy.FirewallEventEnabled(firewallId)
+                    && string.Equals(row["xml"]!.GetValue<string>(), DcFirewallAudit.Minimize(root), StringComparison.Ordinal));
             if (new[]{1102,7036,7040,4104}.Any(id=>PythonMetadataEquality.Equal(row["event_id"],JsonValue.Create(id))))
             {
-                Require(version==WorkstationsModule.ModuleVersion);
+                Require(version is WorkstationsModule.ModuleVersion or WorkstationFirewall.ModuleVersion);
                 foreach(var pair in data) Require(Encoding.UTF8.GetByteCount(pair.Value ?? "") <= (pair.Key=="ScriptBlockText" ? 8192 : 512));
             }
         }

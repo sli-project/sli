@@ -51,7 +51,7 @@ public static class EventQueries
 
     public static string BuildWorkstation(string channel, ChannelProgress progress, WorkstationPolicy policy)
     {
-        int index = Array.IndexOf(WorkstationPolicy.Channels, channel);
+        int index = Array.IndexOf(policy.RotationChannels, channel);
         if (index < 0) throw new AgentException("agent_workstations_channel_invalid");
         var terms = WorkstationPolicy.FamilyEvents.SelectMany(family => family.Value
             .Where(id => WorkstationPolicy.ChannelEvents[index].Contains(id) && policy.EventEnabled(id, family.Key)))
