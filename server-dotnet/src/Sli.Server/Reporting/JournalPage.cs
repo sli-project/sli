@@ -347,11 +347,14 @@ internal static partial class JournalPage
         }
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
+        const string RecorderJoin = """
+            join servers server on server.id=event.server_id and server.domain_id=event.domain_id
+            cross join lateral (select event.channel as value) channel
+            """;
         static string ScopedSource(string name = "short_events") => $"""
             from (select e.*,e.actor as subject_user_name,e.target as target_user_name,e.source as ip_address,
                          e.source as workstation_name,e.fields->>'TargetLogonId' as logon_id from {name} e) event
-            join servers server on server.id=event.server_id and server.domain_id=event.domain_id
-            cross join lateral (select event.channel as value) channel
+            {RecorderJoin}
             """;
 
         // Prefer indexed time windows and avoid compiling the per-row expressions.
@@ -616,36 +619,60 @@ internal static partial class JournalPage
                 new[] { Retained("event_hot", $"stored.time_created_utc>={sourceBoundary} and {ColdRange("stored", (from, to))}") }
                     .Concat(coldRanges.Select(range =>
                         $"({ColdRange("h", range)} and {Retained("event_cold_facts", ColdRange("stored", range))})")));
-            string witnessRows = EventReadService.ShortSource(from, daily: false)
-                .Replace("select h.event_id as id,", "select h.finding_id,h.event_id as id,", StringComparison.Ordinal)
-                .Replace("from event_hot h where ", $"""
-                    from journal_exact_copies h
-                    where ({retained}) and
-                    """ + " ", StringComparison.Ordinal);
+            string witnessRows = EventReadService.ShortIndividualSource("journal_exact_copies h", retained,
+                includeRecordId: false, leadingColumns: "h.finding_id,h.priority,");
             if (counted)
                 witnessRows += "\nunion all\n" + sources[^1]
-                    .Replace("select null::bigint as id,", "select c.finding_id,null::bigint as id,", StringComparison.Ordinal)
+                    .Replace("select null::bigint as id,", "select c.finding_id,finding.priority,null::bigint as id,", StringComparison.Ordinal)
                     .Replace("from public.failed_logon_counts c", """
                         from journal_open_findings finding join public.failed_logon_counts c on c.finding_id=finding.id
                         """, StringComparison.Ordinal);
+            bool coverHotLogons = !hasDefinitionFilters && filters.Count == 0 && options.EventCode is null &&
+                options.Computer is null && options.SourceIp is null && options.SourcePlugin is null && options.ServerId is null;
+            bool groupWitnesses = coverHotLogons && !counted && !overview.ShowAttempts && search.Length == 0;
+            if (groupWitnesses)
+            {
+                // Hash the repeated inputs instead of sorting full JSON payloads.
+                await db.QueryAsync("set local enable_sort=off", [], ct);
+                // Resolve repeated recorder, outcome and address inputs once. Both
+                // arrays consume the same rows in the same aggregate, then unnest
+                // together so overlapping findings still compete for each event.
+                witnessRows = $"""
+                    select h.finding_id,h.priority,h.domain_id,h.event_kind as event_id,h.source,h.method,h.outcome,
+                           (h.method->>'$server_id')::bigint as server_id,h.method->>'$channel' as channel,
+                           h.method->>'$provider' as provider_name,jsonb_build_object('Workstation',h.fields->>'Workstation') as fields,
+                           array_agg(h.event_id) as ids,array_agg(h.time_created_utc) as stamps
+                    from journal_exact_copies h where {retained}
+                    group by h.finding_id,h.priority,h.domain_id,h.event_kind,h.source,h.method,h.outcome,h.fields->>'Workstation'
+                    """;
+            }
+            // JournalOutcome only classifies native Security events. The logon
+            // kinds exclude process creation, so no service filter is needed here.
+            string witnessIdentity = groupWitnesses ? "event.ids,event.stamps" :
+                "event.id,event.time_created_utc,event.summary_key,event.event_count,event.first_seen_utc,event.last_seen_utc";
+            string witnessSource = groupWitnesses ? $"from journal_problem_inputs event\n{RecorderJoin}" :
+                ScopedSource("journal_problem_inputs") + "\ncross join lateral (select coalesce(nullif(event.computer,''),server.hostname) as computer) origin";
             string witnessProjection = $"""
-                select event.finding_id,event.id,event.event_id,event.time_created_utc,event.summary_key,event.event_count,
-                    event.first_seen_utc,event.last_seen_utc,event.server_id,event.channel,event.provider_name,
-                    {category} as journal_category,{outcome} as journal_result,
+                select event.finding_id,event.priority,event.event_id,{witnessIdentity},event.server_id,event.channel,event.provider_name,
+                    {outcome} as journal_result,
                     {(accounts ? $"array[inputs.ip,inputs.client,inputs.network,{StoredAddressFallback}]" : "null::text[]")} as address_inputs
                     {(overview.ShowAttempts ? ", coalesce(local_account.display_name,subjects.account) as journal_account, "
                         + "coalesce(nullif(event.computer,''),server.hostname) as journal_computer" : "")}
-                {ScopedSource("journal_problem_inputs")}
-                cross join lateral (select coalesce(nullif(event.computer,''),server.hostname) as computer) origin
+                {witnessSource}
                 {(overview.ShowAttempts ? SubjectJoin(accounts, workstation) + "\n" + LocalAccountJoin(accounts)
                     : "cross join lateral (select event.event_id as native_code) native")}
                 {(accounts ? AddressInputs : "")}
-                {eventWhere}
+                {where}
                 """;
+            if (groupWitnesses)
+                witnessProjection = $"""
+                    select grouped.*,k.id,k.at as time_created_utc,k.at as first_seen_utc,k.at as last_seen_utc,
+                           ''::text as summary_key,1::bigint as event_count
+                    from ({witnessProjection} offset 0) grouped
+                    cross join lateral unnest(grouped.ids,grouped.stamps) k(id,at)
+                    """;
             int problemIdsIndex = sql.Values.Count;
             string problemIds = sql.Parameter(Array.Empty<long>());
-            bool coverHotLogons = !hasDefinitionFilters && filters.Count == 0 && options.EventCode is null &&
-                options.Computer is null && options.SourceIp is null && options.SourcePlugin is null && options.ServerId is null;
             var (overviewSql, visible) = await OverviewSqlAsync(db, sql, overview, identity, start, end, from, to, ct, resultParameter, where,
                 overviewStorage.Flag("changes"), problemIds, witnessRows, witnessProjection, overviewSources, ScopedSource,
                 coverHotLogons, scope, overviewDomain, overviewArchive, sourceBoundary);

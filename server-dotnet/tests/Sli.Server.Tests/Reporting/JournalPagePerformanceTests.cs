@@ -246,6 +246,9 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             Assert.True(JsonNode.DeepEquals(body[key], plainBody[key]), $"Profiling changed {key}.");
         Assert.Equal(50, body.Array("items").Count);
         Assert.Contains(body.Array("items"), row => row?["journal_problem"] is not null);
+        var problem = Assert.Single(body.Array("items"), row => row?["journal_problem"] is not null)!;
+        Assert.Equal(50001, problem.Number("event_count"));
+        Assert.Equal(2, problem["journal_problem"].Number("address_count"));
         var buckets = body["histogram"].Array("buckets");
         Assert.Equal(24, buckets.Count);
         Assert.Equal(447015, buckets.Sum(bucket => bucket.Number("success")));
