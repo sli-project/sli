@@ -21,6 +21,7 @@ public sealed class PolicyCycleTests : IDisposable
     private readonly TestClock _clock = new();
     private readonly List<(string Path, JsonNode? Body)> _requests = [];
     private readonly Source _source = new();
+    private readonly Audit _audit = new();
     private readonly AgentOptions _options;
     private readonly ITestOutputHelper _output;
     private JsonObject _assignment = Assignment();
@@ -73,6 +74,7 @@ public sealed class PolicyCycleTests : IDisposable
     }
     private sealed class Audit : IWindowsAudit
     {
+        public string? ReadbackError { get; set; }
         public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now) => new() {
             ["windows_audit"] = policy.AdDc is null ? new JsonObject()
                 : new JsonObject { ["dc_audit_support"] = "v1", ["dc_settings"] = new JsonArray() }
@@ -134,7 +136,7 @@ public sealed class PolicyCycleTests : IDisposable
             }
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(result.ToJsonString(), Encoding.UTF8, "application/json") };
         })) { BaseAddress = new Uri(_options.ServerUrl) });
-    }, _source, new Audit(), _snapshotReader, _fileSource, _fileApi, (_,_) => { }, _ => true, _npsSource, _radiusSource, _protectionReader, _catalogReader, _hardwareReader, _softwareReader);
+    }, _source, _audit, _snapshotReader, _fileSource, _fileApi, (_,_) => { }, _ => true, _npsSource, _radiusSource, _protectionReader, _catalogReader, _hardwareReader, _softwareReader);
 
     private void UseWorkstationBacklog(int count, int eventDataLength = 0)
     {
@@ -586,6 +588,22 @@ public sealed class PolicyCycleTests : IDisposable
         Assert.Equal(oldHost, File.ReadAllBytes(Path.Combine(archive, "host.json")));
         Assert.Equal("broken", File.ReadAllText(Path.Combine(archive, "identity-key.json")));
         Assert.Single(_requests, r => r.Path == "/api/v1/agent/enroll");
+    }
+
+    [Fact]
+    public async Task WindowsAuditReadbackErrorStaysLocalAndClearsAfterRecovery()
+    {
+        const string error = "Windows audit read-back failed for extensionIds.";
+        _audit.ReadbackError = error;
+        await Runtime().RunCycleAsync(CancellationToken.None);
+        string? ReadError() => JsonNode.Parse(File.ReadAllText(Path.Combine(_options.StateDir, "status.json")))!
+            ["windows_audit_readback_error"]?.GetValue<string>();
+        Assert.Equal(error, ReadError());
+        var report = Assert.Single(_requests, r => r.Path == "/api/v1/agent/windows-audit-report");
+        Assert.DoesNotContain(error, report.Body!.ToJsonString());
+        _audit.ReadbackError = null;
+        await Runtime().RunCycleAsync(CancellationToken.None);
+        Assert.Null(ReadError());
     }
 
     [Theory]
