@@ -497,10 +497,11 @@ for (const screen of screens) {
     if (isProblems) {
       expect(measurements.horizontalOverflow).toBe(false);
       const scroll = page.locator('.sli-ds-table__scroll').filter({ has: list });
-      // The start screen keeps the 1600px layout's fact column on narrower desktops.
+      // The 1440px start screen fits all columns and gives spare width to the primary fact.
       const headers = list.getByRole('columnheader');
-      expect((await headers.nth(4).boundingBox())?.width).toBe(334);
-      expect(await list.evaluate(table => table.clientWidth)).toBe(1342);
+      expect(Math.round((await headers.nth(4).boundingBox())!.width)).toBe(386);
+      expect(await list.evaluate(table => table.clientWidth)).toBe(1182);
+      expect(await scroll.evaluate(box => box.scrollWidth - box.clientWidth)).toBeLessThanOrEqual(1);
       expect(await scroll.evaluate(box => box.scrollWidth - box.querySelector('table')!.clientWidth)).toBeLessThanOrEqual(1);
       await headers.last().scrollIntoViewIfNeeded();
       await expect(headers.last()).toBeInViewport({ ratio: 1 });

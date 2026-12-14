@@ -93,17 +93,26 @@ const sidebarDemoChanges = {
   ],
 };
 
-export async function setupHome(page: Page, changes: typeof context.changes | { total: 0; href: string; items: [] } = context.changes, confirmedSidebar = false) {
+export const longHomeObjects = [
+  String.raw`C:\ProgramData\Synthetic fixtures\Workstation maintenance\Inventory migration\Refresh client caches.exe`,
+  String.raw`\\example.test\SYSVOL\example.test\Policies\Machine\Scripts\Startup\Install engineering workstation profiles.ps1`,
+  'контроллер-северного-офиса-03.subdivision.example.test',
+  'Операторы резервного копирования рабочих станций региона',
+  'svc-scheduled-inventory-export.north.example.test',
+];
+
+export async function setupHome(page: Page, changes: typeof context.changes | { total: 0; href: string; items: [] } = context.changes,
+  confirmedSidebar = false, longContent = false, locale: 'ru' | 'en' = 'ru') {
   const read = (path: string) => JSON.parse(readFileSync(new URL('../../../' + path, import.meta.url), 'utf8'));
   const definition = read('server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json')
     .find((item: { key: string }) => item.key === 'security.problems');
   const navigation = read('config/navigation_v3.json');
   const capabilities = ['operations.view', 'problem.view', 'investigations.manage'];
-  await page.addInitScript(() => {
-    localStorage.setItem('sli.locale', 'ru');
+  await page.addInitScript(value => {
+    localStorage.setItem('sli.locale', value);
     localStorage.setItem('sli.theme', 'dark');
     localStorage.setItem('sli.timeZone', 'Asia/Bangkok');
-  });
+  }, locale);
   await page.route('/api/**', async route => {
     const { pathname, searchParams } = new URL(route.request().url());
     let json: unknown = {};
@@ -114,7 +123,8 @@ export async function setupHome(page: Page, changes: typeof context.changes | { 
         .map(report_key => ({ report_key, allowed: true })) };
     if (pathname === '/api/v2/reports') json = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     if (pathname === '/api/v1/home/summary') json = searchParams.get('section') === 'trend'
-      ? (confirmedSidebar ? { ...trend, open_by_severity: sidebarDemoSeverities } : trend) : {
+      ? { ...trend, ...(confirmedSidebar ? { open_by_severity: sidebarDemoSeverities } : {}),
+        ...(longContent ? { top_objects: longHomeObjects.map((name, i) => ({ ...trend.top_objects[i % trend.top_objects.length], name })) } : {}) } : {
       ...context, changes, ...(confirmedSidebar ? {
         domain_id: 7, weak_spots: { ...context.weak_spots, total: 17 }, changes: sidebarDemoChanges,
         sidebar_counts: { domain_changes: 1, ad_failures: 4 },
@@ -127,10 +137,14 @@ export async function setupHome(page: Page, changes: typeof context.changes | { 
       const group = cohort ? items.find(item => JSON.stringify(item.problem_cohort) === cohort) : undefined;
       const selected = group ? [{ ...group, problem_cohort: null, occurrence_count: 1 },
         { ...group, problem_cohort: null, occurrence_count: 1, id: group.id - 100, queue_participant: 'it.support' }] : cohort ? [] : confirmedSidebar ? sidebarDemoRows : items;
+      const display = longContent ? selected.map(row => row.id === 10477 ? {
+        ...row, entity_text: longHomeObjects[2], actor_text: longHomeObjects[4],
+        queue_fact: `Создана задача планировщика. Путь: ${longHomeObjects[0]}`,
+      } : row) : selected;
       const limit = Number(searchParams.get('limit')) || 50;
       const hasMore = selected.length > limit;
       json = { contract_id: 'sli.report-result.v2', report_key: 'security.problems',
-        items: selected.slice(0, limit), state: 'ok', filtered_count: selected.length, has_more: hasMore, next_cursor: hasMore ? 'fixture-page-2' : null, filter_options: {},
+        items: display.slice(0, limit), state: 'ok', filtered_count: selected.length, has_more: hasMore, next_cursor: hasMore ? 'fixture-page-2' : null, filter_options: {},
         series: { queue_counts: { current: confirmedSidebar ? 55 : 17, open: confirmedSidebar ? 52 : 14, active: 3, deferred: 1, resolved: 4, all: confirmedSidebar ? 60 : 22 } } };
     }
     await route.fulfill({ json });

@@ -1,5 +1,5 @@
 import { DateInput } from "../../design-system/PeriodPicker";
-import { useContext, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { api, ApiResponseError } from "../../api/client";
@@ -712,23 +712,23 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   ];
   const ids = [...new Set(visibleRows.map(({ id }) => id))];
   const homeColumns: TableColumn<Problem>[] = !startScreen ? [] : [
-    ...(canManage ? [{ ...selectColumn, width: "34px", renderHeader: () =>
+    ...(canManage ? [{ ...selectColumn, width: "32px", renderHeader: () =>
       <Checkbox aria-label={t("problems.queue.allVisible")} checked={ids.length > 0 && visibleChecked.length === ids.length}
         disabled={ids.length > 200} indeterminate={visibleChecked.length > 0 && visibleChecked.length < ids.length}
         onChange={(event) => setChecked(event.target.checked ? ids : [])}/> }] : []),
-    { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "124px",
+    { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "clamp(96px, 9cqw, 124px)",
       render: (row) => <SeverityBadge severity={row.severity} label={row.severity === "critical" ? t("problems.queue.critical") : undefined}/> },
-    { key: "last_seen_utc", label: t("problems.queue.latest"), sortable: true, width: "124px", render: (row) =>
+    { key: "last_seen_utc", label: t("problems.queue.latest"), sortable: true, width: "clamp(104px, 9cqw, 124px)", render: (row) =>
       <div data-queue-time title={timeLabel(row.last, timeZone)}>
         <span>{formatDateTime(row.last, timeZone, { withYear: false })}</span>
         {preferences.visible("duration") && <small>{duration(row)}</small>}
       </div> },
-    { key: "entities", label: t("problems.queue.object"), width: "190px", render: (row) => row.objects.length
+    { key: "entities", label: t("problems.queue.object"), width: "clamp(94px, 12cqw, 190px)", render: (row) => row.objects.length
       ? <button className="sli-ds-link" type="button" title={row.objects.join(", ")} onClick={(event) => {
         event.stopPropagation();
         changeFilter("q", search === row.objects[0] ? "" : row.objects[0]);
       }}>{queueValues(row.objects, row.objectCount, 1)}</button> : EMPTY_VALUE },
-    { key: "title", label: t("problems.queue.fact"), render: (row) => {
+    { key: "title", label: t("problems.queue.fact"), minWidth: "clamp(220px, 22cqw, 334px)", render: (row) => {
       const attack = row.attack && passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true });
       const at = formatDateTime(row.factAt, timeZone, { withYear: false, seconds: true });
       const fact = attack || [row.mainFact, at !== EMPTY_VALUE ? `${t("home.time")}: ${at}` : ""].filter(Boolean).join(" · ")
@@ -747,14 +747,20 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         <span title={fact}>{fact || EMPTY_VALUE}</span>
       </div>;
     } },
-    { key: "rule", label: t("problems.queue.category"), width: "162px", render: (row) => <small>{row.category}</small> },
-    { key: "actor", label: t("problems.queue.sources"), width: "176px", render: (row) => queueValues(row.actors, row.addressCount, 1) },
-    { ...evidenceColumn, label: t("problems.queue.attempts"), width: "94px" },
-    { key: "state", label: t("problems.queue.status"), width: "104px", render: (row) => <span data-queue-state={row.state}>{stateName(row.state)}</span> },
+    { key: "rule", label: t("problems.queue.category"), width: "clamp(84px, 10cqw, 162px)", render: (row) => <small title={row.category}>{row.category}</small> },
+    { key: "actor", label: t("problems.queue.sources"), width: "clamp(98px, 10.5cqw, 176px)", render: (row) => queueValues(row.actors, row.addressCount, 1) },
+    { ...evidenceColumn, label: t("problems.queue.attempts"), width: "clamp(75px, 6.7cqw, 94px)", wrap: false },
+    { key: "state", label: t("problems.queue.status"), width: "clamp(82px, 7.4cqw, 104px)", render: (row) => {
+      const label = stateName(row.state);
+      return <span data-queue-state={row.state} title={label}>{label}</span>;
+    } },
   ];
   const offset = (startPage + cursors.length - 1) * size;
   const availableColumns = startScreen ? homeColumns.filter(({ key }) => !optional.some((field) => field === key && !preferences.visible(field))) : columns.filter(({ key }) =>
     (key !== "owner" || showAssignment) && (key !== "evidence" || rows.some((row) => row.evidence !== null)));
+  const homeTableStyle = startScreen ? {
+    "--sli-home-table-min-width": `calc(${availableColumns.map(({ width, minWidth }) => width ?? minWidth ?? "0px").join(" + ")})`,
+  } as CSSProperties : undefined;
   const count = incomplete ? null : result?.filtered_count;
   const totalPages = typeof count === "number" ? Math.max(1, Math.ceil(count / size)) : null;
   const viewFilters = <FilterChips label={t("problems.queue.views")} value={view}
@@ -771,17 +777,23 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
           <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
         </svg>
-        <input aria-label={t("problems.queue.lookup")} type="search" maxLength={256} placeholder={t("problems.queue.lookup")}
+        <input aria-label={t("problems.queue.lookup")} title={t("problems.queue.lookup")}
+          type="search" maxLength={256} placeholder={t("problems.queue.lookup")}
           value={draft} onChange={(event) => { setDraft(event.target.value); if (!event.target.value) changeFilter("q", ""); }}/>
+        <span aria-hidden="true" data-queue-search-short>{t("filters.search")}</span>
       </div>
       <Checkbox checked={fold} onChange={(event) => {
         route.delete("fold"); route.delete("groups");
         changeFilter("collapse", event.target.checked ? "" : "off");
       }}>{t("problems.queue.fold")}</Checkbox>
-      <Button aria-pressed={groupsOnly} onClick={() => {
+      <Button aria-label={t("problems.queue.groupUnit")} title={t("problems.queue.groupUnit")}
+        aria-pressed={groupsOnly} onClick={() => {
         route.delete("fold"); route.delete("collapse");
         changeFilter("groups", groupsOnly ? "" : "1");
-      }}>{t("problems.queue.groupUnit")}</Button>
+      }}>
+        <span aria-hidden="true" data-queue-groups-label="full">{t("problems.queue.groupUnit")}</span>
+        <span aria-hidden="true" data-queue-groups-label="short">{t("problems.queue.groupUnitShort")}</span>
+      </Button>
       <QueueOptions {...preferences}/>
     </form>
   </div>;
@@ -931,7 +943,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
             { withYear: false, withTime: trend.data?.bucket === "hour" })} ×</FilterChip></div>}
       </>}
       tabs={controls}>
-      <div data-home-list={startScreen || undefined} data-comfortable={startScreen && preferences.comfortable || undefined} className={startScreen ? undefined : "sli-ds-report__views"}>
+      <div data-home-list={startScreen || undefined} data-comfortable={startScreen && preferences.comfortable || undefined}
+        className={startScreen ? undefined : "sli-ds-report__views"} style={homeTableStyle}>
       {startScreen && rows.length === 0 ? <>
         <p role="status">{t(noOpen ? "problems.queue.noOpen" : incomplete ? "reports.states.not_collected.title" : "problems.queue.empty")}</p>
         {startPage > 1 ? footer : null}
