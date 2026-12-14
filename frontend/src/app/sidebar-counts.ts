@@ -1,4 +1,13 @@
 import { createContext } from "react";
 
-export type SidebarCounts = Record<string, number | undefined>;
+export type SidebarCounts = {
+  search?: string;
+  access?: object;
+  counts?: Partial<Record<"problems" | "security-events" | "ad-report", number>>;
+  problemSearch?: { queue_view: "current"; domain?: number; scope?: "all"; collapse?: "off" };
+  reportDomain?: number;
+};
 export const SidebarCountsContext = createContext<(counts: SidebarCounts) => void>(() => {});
+
+export const confirmedSidebarCount = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;

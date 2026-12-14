@@ -8,11 +8,20 @@ namespace Sli.Server.Reporting.V2;
 internal sealed partial class SecurityObservationReader
 {
     internal static async Task<JsonArray> ShortEvents(ISemanticSession db, long domain, int[] codes,
-        DateTimeOffset start, DateTimeOffset end, IConfiguration? config, CancellationToken ct, int? limit = null)
+        DateTimeOffset start, DateTimeOffset end, IConfiguration? config, CancellationToken ct, int? limit = null, long[]? security = null, long[]? system = null)
     {
         // Facts have a hot copy too. Read them once, from the durable layer;
         // authentication switches by whole UTC days using the journal's boundary.
         string source = EventReadService.ShortSource("$5");
+        var args = new List<object?> { domain, codes, start, end, EventReadService.ShortBoundary(config), limit };
+        string Filter(string channel, long[]? servers)
+        {
+            if (servers is null) return "";
+            args.Add(servers);
+            return $" and (e.channel<>'{channel}' or e.server_id=any(${args.Count}::bigint[]))";
+        }
+        var securityFilter = Filter("Security", security);
+        var systemFilter = Filter("System", system);
         var rows = await db.QueryAsync($"""
             with short_events as (
                 select f.event_id as id,f.time_created_utc,f.event_kind as event_id,f.domain_id,
@@ -33,8 +42,9 @@ internal sealed partial class SecurityObservationReader
             where s.role='domain_controller'
                 and ((e.event_id=7045 and e.channel='System' and e.provider_name='Service Control Manager')
                     or (e.event_id<>7045 and e.channel='Security' and e.provider_name='Microsoft-Windows-Security-Auditing'))
+                {securityFilter}{systemFilter}
             order by e.time_created_utc desc,e.id desc limit $6
-            """, ct, domain, codes, start, end, EventReadService.ShortBoundary(config), limit);
+            """, ct, args.ToArray());
         var output = new JsonArray();
         foreach (var stored in rows.OfType<JsonObject>())
         {

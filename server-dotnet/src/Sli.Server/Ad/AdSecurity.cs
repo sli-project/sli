@@ -204,6 +204,9 @@ public static class AdSecurity
     }
     internal static async Task<JsonObject> ReadAsync(NpgsqlConnection db, AdReportRequest request, CancellationToken ct,Sli.Server.Storage.EventReports.IEventReadService details,IConfiguration? config=null, ILogger? logger=null)
     {
+        var scope = await SecurityChainScope.ReadAsync(db, request.SecurityAccess, request.Domain, "Security", request.Export, ct);
+        if (scope.Denied) return AdHistory.Base(request.Kind, request.Domain, request.Period!, request.Limit, true);
+        request = request with { SecurityServers = scope.Servers };
         var changeFeatures = request.Filters["changes_view"] is null ? null : (await AdJson.ReadAsync(db, """
             select to_regprocedure('public.sli_audit_apply421(bigint,timestamptz)') is not null as maintenance,
                    to_regclass('public.journal_domain_changes550') is not null as indexed
@@ -217,7 +220,7 @@ public static class AdSecurity
         if (counts is not null) rows = rows.Where(r => r["event_db_id"] is not null).ToList();
         bool more = rows.Count > request.Limit; rows = rows.Take(request.Limit).ToList();
         await AdSecurityQuery.ResolveEntitiesAsync(db, rows.Where(r=>r["day"] is null).ToList(), request.Domain, ct);
-        bool history = rows.Count > 0 || counts?.Int("all") > 0 || await AdReportStore.Presence(db, "security", request.Domain, ct,query.Selected,config:config);
+        bool history = rows.Count > 0 || counts?.Int("all") > 0 || await AdReportStore.Presence(db, "security", request.Domain, ct,query.Selected.Where(code => code != 7045).ToArray(),config:config,securityServers:scope.Servers);
         var categories = counts is null ? await query.CategoriesAsync(db, ct) : new JsonObject();
         foreach(var row in rows.Where(r=>r["day"] is null)) {
             var fields=JsonNode.Parse(row.Text("compact_fields")!)!.AsObject();
@@ -250,10 +253,10 @@ public static class AdSecurity
                 && row.Text("audit_delta_values") is {} deltas)
                 audit["observed_values"] = JsonNode.Parse(deltas);
         }
-        bool delivering = query.ChangeCounts && rows.Count == 0
+        bool delivering = query.ChangeCounts && !scope.Limited && rows.Count == 0
             && await AdReportStore.SecurityStreamDelivering(db, request.Domain, ct);
         var result = Compose(request, rows.Where(r=>r["day"] is null).ToArray(), history, more, categories, delivering);
-        if (query.ChangeCounts && !request.Export && result.Text("state") == "not_collected")
+        if (query.ChangeCounts && !scope.Limited && !request.Export && result.Text("state") == "not_collected")
             result["collection_coverage"]!["security_collection"] = new JsonArray(
                 await AdReportStore.DomainChangesCollectionAsync(db, request.Domain, config, ct));
         if (counts is not null)
@@ -301,6 +304,12 @@ public static class AdSecurity
             source=r.Text("source"),computer=r.Text("computer"),event_count=r.Int("event_count"),
             first_seen_utc=r["first_seen_utc"]?.DeepClone(),last_seen_utc=r["last_seen_utc"]?.DeepClone(),summary_key=r.Text("summary_key") }));
         if(rows.Count>0){result["state"]="available";result["collection_coverage"]!["state"]="available";}
+        if (scope.Limited)
+        {
+            result["state"] = "partial";
+            result["collection_coverage"]!["state"] = "scope_limited";
+            result["collection_coverage"]!["scope_limited"] = true;
+        }
         result["next_cursor"] = more && rows.Count>0 ? EncodeCursor(request.Domain,request.Period!,request.Filters,
             rows[^1].Time("time_created_utc"),rows[^1].Int("event_db_id"),rows[^1].Text("summary_key")??"") : null;
         return result;

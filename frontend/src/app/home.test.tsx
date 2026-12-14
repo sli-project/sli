@@ -9,6 +9,7 @@ import { OverlayProvider } from "../design-system";
 import { buildChartOption, type ChartSpec } from "../design-system/Chart";
 import { localeRuntime, setLocale, t } from "../i18n";
 import { ProblemsQueue } from "./report-v2/ProblemsQueue";
+import { SidebarCountsContext, type SidebarCounts } from "./sidebar-counts";
 import * as shell from "./App";
 
 vi.mock("../design-system/Chart", async (importOriginal) => ({
@@ -86,11 +87,13 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-function show(search = period) {
+function show(search = period, onCounts: (value: SidebarCounts) => void = () => {}) {
   window.history.replaceState(null, "", "/app/" + search);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(<QueryClientProvider client={client}><OverlayProvider>
-    <ProblemsQueue definition={definition} initialSearch={search} startScreen/>
+    <SidebarCountsContext.Provider value={onCounts}>
+      <ProblemsQueue definition={definition} initialSearch={search} startScreen/>
+    </SidebarCountsContext.Provider>
   </OverlayProvider></QueryClientProvider>);
 }
 
@@ -169,14 +172,58 @@ it("shows historical problems and context tables when the open tab is empty", as
   expect(await screen.findByText("No open problems")).toBeTruthy();
   expect(await screen.findByRole("button", { name: "Chart bar" })).toBeTruthy();
   expect(screen.queryByRole("table", { name: "Problems" })).toBeNull();
-  for (const [label, more, firstRow] of [[t("home.weakSpots"), "4 more deviations in AD health →", "Check 1"], [t("home.changes"), "4 more changes in Domain changes →", "Change 1"]]) {
+  for (const [label, firstRow] of [[t("home.weakSpots"), "Check 1"], [t("home.changes"), "Change 1"]]) {
     const table = await screen.findByRole("table", { name: label });
     expect(within(table).queryByText(label === t("home.weakSpots") ? /Check 6/ : /Change 7/)).toBeNull();
     expect(within(table).getByText(firstRow, { exact: false })).toBeTruthy();
-    expect(screen.getByRole("link", { name: more })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: t("home.collapsePanel", { title: label }) }));
     expect(screen.queryByRole("table", { name: label })).toBeNull();
   }
+  expect(screen.getByText("6 of 10 in this selection")).toBeTruthy();
+  expect(screen.queryByRole("link", { name: /more (changes|deviations)/ })).toBeNull();
+});
+
+it("publishes the target report totals and explains the independent 5 of 17 preview", async () => {
+  vi.mocked(api.reportV2Data).mockResolvedValue({ ...queue, series: { queue_counts: { current: 55, open: 50, active: 5 } } });
+  vi.mocked(api.homePeriod).mockResolvedValue({
+    ...example, sidebar_counts: { ad_failures: 4, domain_changes: 1 },
+    weak_spots: { ...example.weak_spots, total: 17, items: Array.from({ length: 5 }, (_, i) => ({
+      ...example.weak_spots.items[0], id: String(i), name: `Check ${i + 1}`,
+      ...(i === 1 ? { report: "ad.users.v2" as const, href: "/app/report/ad.users.v2?domain=7&row_id=12" } : {}),
+    })) },
+    changes: { ...example.changes, total: 0 },
+  });
+  const published = vi.fn<(value: SidebarCounts) => void>();
+  show(period + "&collapse=off", published);
+  await waitFor(() => expect(published.mock.lastCall?.[0]).toMatchObject({
+    counts: { problems: 55, "security-events": 1, "ad-report": 4 },
+    problemSearch: { domain: 7, queue_view: "current", collapse: "off" },
+    reportDomain: 7,
+  }));
+  expect(await screen.findByText("5 of 17 in this selection")).toBeTruthy();
+  expect(screen.getByText(t("home.weakSpots.summaryScope"))).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Users" }).getAttribute("href")).toBe("/app/report/ad.users.v2?domain=7");
+  expect(screen.queryByRole("link", { name: "Computers" })).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: t("problems.trend.hide") }));
+  expect(screen.queryByRole("button", { name: "Chart bar" })).toBeNull();
+  expect(published.mock.lastCall?.[0].counts?.problems).toBe(55);
+});
+
+it.each([
+  [period, undefined, 1, undefined, undefined],
+  [period, { ad_failures: 0, domain_changes: null }, 1, undefined, 0],
+  [period.replace("domain=7", "scope=all"), { ad_failures: 4, domain_changes: 1 }, 1, undefined, undefined],
+  [period + "&q=synthetic", { ad_failures: 4, domain_changes: 1 }, undefined, 1, 4],
+] as const)("suppresses unconfirmed or differently scoped counts for %s", async (search, sidebar_counts, problems, changes, ad) => {
+  vi.mocked(api.homePeriod).mockResolvedValue({
+    ...example, sidebar_counts, weak_spots: { ...example.weak_spots, total: 17 }, changes: { ...example.changes, total: 25 },
+  });
+  const published = vi.fn<(value: SidebarCounts) => void>();
+  show(search, published);
+  await screen.findByText(t("home.weakSpots.summaryScope"));
+  await waitFor(() => expect(published.mock.lastCall?.[0].counts).toEqual({
+    problems, "security-events": changes, "ad-report": ad,
+  }));
 });
 
 it("keeps uncollected problems distinct from a known empty open queue", async () => {

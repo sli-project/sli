@@ -1,10 +1,10 @@
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api/client";
-import type { HomeChange, HomePeriod, HomeWeakSpot } from "../api/home-period";
+import type { HomeChange, HomeCheckReport, HomePeriod, HomeWeakSpot } from "../api/home-period";
 import { Button, DataTable, Panel, type TableColumn } from "../design-system";
 import { en } from "../i18n/en";
-import { getLocale, plural, pluralKey, t, type MessageKey } from "../i18n";
+import { getLocale, plural, t, type MessageKey } from "../i18n";
 import { formatDateTime } from "../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../shared/format";
 import { useEffectiveAccess } from "./App";
@@ -31,11 +31,6 @@ function eventFact(id: number) {
       return Object.hasOwn(en, key) ? t(key) : t("home.event.source", { id });
     }
   }
-}
-
-function MoreRows({ kind, items, total, href }: { kind: "weak" | "changes"; items: number; total?: number | null; href?: string | null }) {
-  const more = (total ?? items) - Math.min(items, kind === "weak" ? 5 : 6);
-  return more > 0 && href ? <div data-context-more>{link(href, pluralKey(`home.more.${kind}`, more))}</div> : null;
 }
 
 function adQuantity(unit: "characters" | "passwords" | "attempts" | "days" | "minutes", count: number) {
@@ -91,6 +86,17 @@ function WeakSpots({ data, zone, fetching, retry }: {
   const [expanded, setExpanded] = useState(true);
   if (!data.items.length && !data.failed.length) return null;
   const title = t("home.weakSpots");
+  const shown = Math.min(5, data.items.length);
+  const total = data.failed.length === 0 && typeof data.total === "number" && Number.isSafeInteger(data.total) && data.total >= data.items.length
+    ? data.total : null;
+  const sources = new Map<HomeCheckReport, string>();
+  for (const { report, href } of data.items) {
+    const path = `/app/report/${report}`;
+    if (report === "ad.infrastructure" || sources.has(report) || !href?.startsWith(`${path}?`)) continue;
+    const params = new URLSearchParams(href.slice(path.length));
+    const domain = params.get("domain_id") ?? params.get("domain");
+    if (domain) sources.set(report, `${path}?${new URLSearchParams({ domain })}`);
+  }
   const columns: TableColumn<HomeWeakSpot>[] = [
     { key: "name", width: "27%", label: t("home.object"), wrap: true, render: ({ name, href }) => name ? link(href, name) : EMPTY_VALUE },
     { key: "label", width: "34%", label: t("home.fact"), wrap: true, render: (item) => {
@@ -104,12 +110,17 @@ function WeakSpots({ data, zone, fetching, retry }: {
   return <div data-home-block="weakSpots"><Panel title={title} action={<>
     <Button variant="ghost" aria-expanded={expanded} aria-label={t(expanded ? "home.collapsePanel" : "home.expandPanel", { title })}
       icon={expanded ? "chevron-down" : "chevron-right"} onClick={() => setExpanded(!expanded)}/>
-    <span data-context-count>{Math.min(5, data.items.length)}</span>
+    <span data-context-count>{total !== null && total > shown
+      ? t("home.context.previewCount", { shown: formatNumber(shown), total: formatNumber(total) }) : formatNumber(shown)}</span>
     {data.href && link(data.href, t("home.adState"))}
   </>}>
+    {expanded && <p className="sli-home-context__description">{t("home.weakSpots.summaryScope")}
+      {[...sources].map(([report, href]) => <span key={report} className="sli-home-context__source">
+        {link(href, t(`home.checkScreen.${report}`))}
+      </span>)}
+    </p>}
     {expanded && data.items.length > 0 && <DataTable caption={title} columns={columns} showEmptyColumns rows={data.items.slice(0, 5)} rowKey={({ id }) => id}
       density="compact" stickyHeader={false} showFooter={false}/>}
-    {expanded && <MoreRows kind="weak" items={data.items.length} total={data.total} href={data.href}/>}
     {data.failed.length > 0 && <LoadError message={t("home.loadFailed.checkScreens", {
       screens: data.failed.map((report) => t(`home.checkScreen.${report}`)).join(", "),
     })} fetching={fetching} retry={retry}/>}
@@ -145,7 +156,11 @@ function Changes({ data, zone, pending, fetching, retry }: {
   const [expanded, setExpanded] = useState(true);
   const title = t("home.changes");
   const items = data?.items ?? [];
-  const count = data?.total ?? (data && (items.length > 0 || !data.state || data.state === "available") ? items.length : null);
+  const shown = Math.min(6, items.length);
+  const total = data?.total ?? (data && (items.length > 0 || !data.state || data.state === "available") ? items.length : null);
+  const count = total !== null && total >= items.length && total > shown
+    ? t("home.context.previewCount", { shown: formatNumber(shown), total: formatNumber(total) })
+    : total === null ? EMPTY_VALUE : formatNumber(shown);
   const empty = pending ? "state.loading" : data?.state === "not_collected" ? "home.state.not_collected"
     : data?.state === "unavailable" ? "home.changes.unavailable" : "home.changes.empty";
   const status = !data && !pending
@@ -155,9 +170,10 @@ function Changes({ data, zone, pending, fetching, retry }: {
     action={<>
       <Button variant="ghost" aria-expanded={expanded} aria-label={t(expanded ? "home.collapsePanel" : "home.expandPanel", { title })}
         icon={expanded ? "chevron-down" : "chevron-right"} onClick={() => setExpanded(!expanded)}/>
-      <span data-context-count>{count ?? EMPTY_VALUE}</span>
+      <span data-context-count>{count}</span>
       {data?.href && link(data.href, t("home.domainChanges"))}
     </>}>
+    {expanded && items.length > 0 && <p className="sli-home-context__description">{t("home.changes.summaryScope")}</p>}
     {expanded && <DataTable caption={title} showEmptyColumns rows={items.slice(0, 6)} rowKey={(row) => String(items.indexOf(row))}
       emptyContent={<div data-context-empty>{status}</div>}
       density="compact" stickyHeader={false} showFooter={false} columns={[
@@ -170,7 +186,6 @@ function Changes({ data, zone, pending, fetching, retry }: {
           ? row.initiator ?? EMPTY_VALUE
           : EMPTY_VALUE },
       ]}/>}
-    {expanded && data && <MoreRows kind="changes" items={items.length} total={data.total} href={data.href}/>}
   </Panel></div>;
 }
 

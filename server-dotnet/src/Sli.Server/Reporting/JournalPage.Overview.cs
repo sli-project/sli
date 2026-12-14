@@ -53,8 +53,10 @@ internal static partial class JournalPage
         var origins = await db.QueryAsync("""
             select id as server_id,domain_id,role from servers
             """, [], ct);
-        var changeDomains = origins.Where(row => row.Text("role") == "domain_controller").Select(row => row.Number("domain_id")).Distinct()
-            .Where(domain => AdReportEndpoints.Allowed(overview.Access, "security", domain)).ToArray();
+        var changeOrigins = origins.Where(row => row.Text("role") == "domain_controller"
+            && AdReportEndpoints.Allowed(overview.Access, "security", row.Number("domain_id"))
+            && SecurityChainScope.CanRead(overview.Access, row.Number("domain_id"), row.Number("server_id"), "Security")).ToArray();
+        var changeDomains = changeOrigins.Select(row => row.Number("domain_id")).Distinct().ToArray();
         var visibleServers = !identity || problemDomains is { Length: 0 } ? [] : origins
             .Where(row => EventsJournalReader.CanReadExact(overview.Access, row.Number("domain_id"), row.Number("server_id"), "Security"))
             .Select(row => row.Number("server_id")).ToArray();
@@ -71,10 +73,11 @@ internal static partial class JournalPage
         string logonKinds = sql.Parameter(Views["authentication"].Where(code => code != 4672).ToArray());
         string changeKinds = sql.Parameter(AdSecurity.ChangeEventIds());
         string changeScope = sql.Parameter(changeDomains);
+        string changeServers = sql.Parameter(changeOrigins.Select(row => row.Number("server_id")).Distinct().ToArray());
         string visibleServerScope = sql.Parameter(visibleServers);
         string outcome = JournalOutcome("event.channel", "event.provider_name", "event.event_id", "event.outcome");
         string changes = $"""
-            event.domain_id=any({changeScope}) and event.event_id=any({changeKinds})
+            event.domain_id=any({changeScope}) and event.server_id=any({changeServers}) and event.event_id=any({changeKinds})
             and server.role='domain_controller'
             and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'
             and (event.event_id<>4719 or public.sli_audit_apply421(event.id,event.time_created_utc) is null)

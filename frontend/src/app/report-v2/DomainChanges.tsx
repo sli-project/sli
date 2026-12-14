@@ -359,7 +359,10 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const workspace = useWorkspacePeriod();
   const router = useRouter({ warn: false });
   const { timeZone: preferredZone } = useTimeZone();
-  const timeZone = preferredZone === "browser" || isValidTimeZone(preferredZone) ? preferredZone : "UTC";
+  const routeParams = new URLSearchParams(initialSearch ?? window.location.search);
+  const linkedZone = routeParams.get("period") === "custom" ? routeParams.get("tz") : null;
+  const timeZone = linkedZone && isValidTimeZone(linkedZone) ? linkedZone
+    : preferredZone === "browser" || isValidTimeZone(preferredZone) ? preferredZone : "UTC";
   const [filters, setFilters] = useState(() => {
     const routeSearch = initialSearch ?? window.location.search;
     const params = new URLSearchParams(routeSearch);
@@ -379,9 +382,11 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const active = views.find((key) => key === filters.changes_view) ?? "all";
   const collapse = filters.repeat_mode !== "individual";
   const period = (filters.period ?? { preset: "7d" }) as PeriodValue;
+  const periodTimeZone = period.preset === "custom" && linkedZone && isValidTimeZone(linkedZone) ? linkedZone : undefined;
   const bounds = period.preset === "custom" ? null : periodBounds(period, anchor);
   const values: FilterValues = { ...filters, changes_view: active, repeat_mode: collapse ? "collapsed" : "individual", batch: undefined };
   const uiQuery = searchFromValues(definition, values);
+  if (periodTimeZone) uiQuery.set("tz", periodTimeZone);
   const params = apiParams(definition, values, { limit, timeZone, view: "events" });
   if (bounds) {
     params.set("period", "custom");
@@ -424,6 +429,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     setFilters(next);
     if (router && next.domain !== filters.domain) {
       const search = searchFromValues(definition, next);
+      if (periodTimeZone) search.set("tz", periodTimeZone);
       preserveNavigationView(search, router.history.location.search);
       router.history.replace(`${router.history.location.pathname}?${search}`);
     }

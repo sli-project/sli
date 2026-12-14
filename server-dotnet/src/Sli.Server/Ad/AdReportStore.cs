@@ -1,6 +1,7 @@
 using System.Data;
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Access;
 using Sli.Server.Entities;
 using Sli.Server.Infrastructure;
 using Sli.Server.Storage.EventReports;
@@ -23,9 +24,10 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
         ? EventIds(kind).Concat(new[] { 4697, 4698, 4699, 4700, 4701, 4702, 7045 }).Distinct().Order().ToArray()
         : EventIds(kind);
     internal static string SecurityPresenceSql => PresenceSql("security",null);
-    private static string PresenceSql(string kind,IConfiguration? config) =>
-        "select exists(select 1 " + AdColdFactsSql.Joins(config,authentication:kind=="security") + "\n" + """
+    private static string PresenceSql(string kind,IConfiguration? config,bool scoped = false) =>
+        "select exists(select 1 " + AdColdFactsSql.Joins(config,authentication:kind=="security") + "\n" + $"""
             where event.domain_id=$1 and server.role='domain_controller' and event.event_id=any($2)
+            {(scoped ? "and event.server_id=any($5)" : "")}
             and ((event.event_id=7045 and channel.value='System' and provider.value='Service Control Manager')
             or (event.event_id<>7045 and channel.value=$3
             and ((event.event_id=1102 and provider.value='Microsoft-Windows-Eventlog')
@@ -41,7 +43,22 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
         await using var db = await connections.OpenAsync(ct);
         return await Presence(db,kind,domain,ct,config:config);
     }
-    internal static async Task<bool> Presence(NpgsqlConnection db, string kind, long domain, CancellationToken ct,int[]? selected=null,IConfiguration? config=null)
+    public async Task<bool> HasScopedSecuritySourceAsync(long domain, AccessDecision access, CancellationToken ct)
+    {
+        await using var db = await connections.OpenAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+        var security = await SecurityChainScope.ReadAsync(db, access, domain, "Security", false, ct);
+        var system = await SecurityChainScope.ReadAsync(db, access, domain, "System", false, ct);
+        bool present = security.Servers is null && system.Servers is null
+            ? await Presence(db, "security", domain, ct, config: config)
+            : !security.Denied && await Presence(db, "security", domain, ct,
+                DiscoveryEventIds("security").Where(code => code != 7045).ToArray(), config, security.Servers)
+              || !system.Denied && await Presence(db, "security", domain, ct, [7045], config, system.Servers);
+        await tx.CommitAsync(ct);
+        return present;
+    }
+
+    internal static async Task<bool> Presence(NpgsqlConnection db, string kind, long domain, CancellationToken ct,int[]? selected=null,IConfiguration? config=null,long[]? securityServers=null)
     {
         if (kind == "powershell") {
             var present = await AdJson.ReadAsync(db,"with short_events as (" + EventReadService.ShortSource("$4") + ") " + """
@@ -51,8 +68,10 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
                 """, ct,domain,PowerChannel,PowerProvider,EventReadService.ShortBoundary(config));
             return present[0]["present"]!.GetValue<bool>();
         }
-        string sql = PresenceSql(kind,config);
-        var rows = await AdJson.ReadAsync(db,sql,ct,domain,selected??DiscoveryEventIds(kind),"Security",SecurityProvider);
+        string sql = PresenceSql(kind, config, securityServers is not null);
+        object?[] args = [domain, selected ?? DiscoveryEventIds(kind), "Security", SecurityProvider];
+        if (securityServers is not null) args = [.. args, securityServers];
+        var rows = await AdJson.ReadAsync(db,sql,ct,args);
         return rows[0]["present"]!.GetValue<bool>();
     }
 

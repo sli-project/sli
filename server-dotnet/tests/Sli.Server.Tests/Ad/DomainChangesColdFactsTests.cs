@@ -382,6 +382,24 @@ public sealed class DomainChangesColdFactsTests
         Assert.Equal(lockoutsTo, guest.Time("time_created_utc"));
         Assert.Equal(1L, AdJson.Int(lab["change_counts"], "accounts"));
         Assert.Equal(1L, AdJson.Int(lab, "filtered_count"));
+        var homeRequest = labRequest with { ChangeProblemDomains = [7], ExcludeAccountLockouts = true, Limit = 10 };
+        watch.Restart();
+        var preview = await current.ReadAsync(homeRequest, false, ct);
+        watch.Stop();
+        TestContext.Current.TestOutputHelper?.WriteLine($"Home preview with full report count: {watch.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.Empty(preview["items"]!.AsArray());
+        Assert.Equal(0L, AdJson.Int(preview, "filtered_count"));
+        Assert.Equal(1L, AdJson.Int(preview["change_counts"], "all"));
+        foreach (var measured in new[] { labRequest with { ChangeProblemDomains = [7] }, homeRequest })
+        {
+            var sql = AdSecurityQuery.Create(measured);
+            await using var explain = new NpgsqlCommand("explain (analyze, buffers, format json) " + sql.SelectSql, db);
+            foreach (var arg in sql.Args) explain.Parameters.Add(new NpgsqlParameter { Value = arg });
+            var plan = JsonNode.Parse((string)(await explain.ExecuteScalarAsync(ct))!)![0]!;
+            var root = plan["Plan"]!;
+            TestContext.Current.TestOutputHelper?.WriteLine($"Changes plan preview={measured.ExcludeAccountLockouts}: " +
+                $"execution={plan["Execution Time"]} ms hits={root["Shared Hit Blocks"]} reads={root["Shared Read Blocks"]}");
+        }
         Assert.Equal("client.example.test", AdJson.Text(guest["caller_computer"], "hostname"));
         Assert.Equal("192.0.2.24", AdJson.Text(guest, "source_ip"));
         Assert.Equal(216011L, AdJson.Int(guest, "event_record_id"));
@@ -413,6 +431,15 @@ public sealed class DomainChangesColdFactsTests
         var auditRequest = Request(filters: auditFilters) with { Period = labWindow, ChangeProblemDomains = [7] };
         var auditPage = await current.ReadAsync(auditRequest, false, ct);
         Assert.Equal(2L, AdJson.Int(auditPage, "filtered_count"));
+        foreach (var domains in new long[][] { [7], [], [8] })
+        {
+            var destination = await current.ReadAsync(labRequest with { ChangeProblemDomains = domains }, false, ct);
+            var summary = await current.ReadAsync(homeRequest with { ChangeProblemDomains = domains }, false, ct);
+            Assert.Equal(domains.Contains(7) ? 3L : 4L, AdJson.Int(destination, "filtered_count"));
+            Assert.Equal(AdJson.Int(destination, "filtered_count"), AdJson.Int(summary["change_counts"], "all"));
+            Assert.Equal(AdJson.Int(destination, "filtered_count") - 1, AdJson.Int(summary, "filtered_count"));
+            Assert.DoesNotContain(summary["items"]!.AsArray(), item => AdJson.Int(item, "event_id") == 4740);
+        }
         var auditBatch = Assert.Single(auditPage["items"]!.AsArray(), item => AdJson.Int(item, "repeat_count") == 2);
         Assert.Equal(1693L, AdJson.Int(auditBatch!["change_problem"], "id"));
         Assert.True(auditBatch["audit_problem_batch"]!.GetValue<bool>());

@@ -633,6 +633,7 @@ body { margin: 0; overflow-x: hidden; background: var(--sli-bg); color: var(--sl
   color: var(--sli-severity-critical-text);
   border: 1px solid var(--sli-severity-critical-border);
 }
+.sli-ds-shell__item .sli-ds-nav-item__badge[data-zero="true"] { background: var(--sli-surface-3); color: var(--sli-text-muted); }
 .sli-ds-sidebar-bottom {
   margin-top: auto;
   padding-top: 10px;

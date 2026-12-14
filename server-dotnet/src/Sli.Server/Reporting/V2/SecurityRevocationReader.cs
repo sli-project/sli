@@ -7,12 +7,12 @@ namespace Sli.Server.Reporting.V2;
 internal sealed partial class SecurityObservationReader
 {
     static bool Usable(JsonObject row) => row["short_event"]?.GetValue<bool>() == true && row["day"] is null || T(row, "processing_status") == "normalized" && T(row, "semantic_type") == (N(row, "event_id") switch { 4725 => "directory.account.disabled", 4726 => "directory.account.deleted", 4722 => "directory.account.enabled", 4624 => "authentication.session.created", 6272 => "remote_access.authentication.allowed", _ => "" });
-    internal async Task<JsonObject> Revocation(ReportQueryContext c, ISemanticSession db, long domain, DateTimeOffset start, DateTimeOffset end, CancellationToken ct)
+    internal async Task<JsonObject> Revocation(ReportQueryContext c, ISemanticSession db, long domain, DateTimeOffset start, DateTimeOffset end, CancellationToken ct, long[]? security = null)
     {
         int follow = checked((int)(c.Params["revocation_window"] is null ? 1440 : N(c.Params, "revocation_window"))), delay = checked((int)N(c.Params, "minimum_delay"));
         if (follow is < 1 or > 1440 || delay < 0) throw new ReportRequestException("security_events_filter_invalid");
         var followEnd = end.AddMinutes(follow);
-        Task<JsonArray> Read(int[] codes, DateTimeOffset to) => ShortEvents(db, domain, codes, start, to, configuration, ct, 10001);
+        Task<JsonArray> Read(int[] codes, DateTimeOffset to) => ShortEvents(db, domain, codes, start, to, configuration, ct, 10001, security: security);
         var anchors = await Read([4725, 4726], end); var enables = await Read([4722], followEnd); var activity = await Read([4624, 6272], followEnd);
         bool cut = anchors.Count > 10000 || enables.Count > 10000 || activity.Count > 10000;
         var events = anchors.Take(10000).Concat(enables.Take(10000)).Concat(activity.Take(10000)).OfType<JsonObject>().ToArray();

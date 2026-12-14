@@ -480,7 +480,8 @@ public sealed class EventsJournalReader(ReportRunner runner, IAccessFactsReposit
         origin.Text("server_role") == "domain_controller" && origin.Text("channel") == "Security" &&
         Integer(origin["event_id"], out long code) && code is > 0 and <= int.MaxValue && DomainChangeCodes.Contains((int)code) &&
         origin.Text("provider_name") == "Microsoft-Windows-Security-Auditing" &&
-        Integer(origin["domain_id"], out long domain) && domain > 0 && AdReportEndpoints.Allowed(access, "security", domain) ? domain : null;
+        Integer(origin["domain_id"], out long domain) && domain > 0 && Integer(origin["server_id"], out long server) && server > 0
+        && AdReportEndpoints.Allowed(access, "security", domain) && SecurityChainScope.CanRead(access, domain, server, "Security") ? domain : null;
     internal static JsonObject Render(ReportQueryContext c, JsonObject raw, JsonObject[] rows)
     {
         string state = ReportResult.SourceState(raw.Text("state")); if (state == "ok" && rows.Length == 0) state = "empty";

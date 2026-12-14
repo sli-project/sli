@@ -45,8 +45,14 @@ internal sealed partial class SecurityObservationReader(ISemanticDatabase databa
                 throw new ReportRequestException("security_events_filter_invalid");
         }
         await using var db = await database.OpenAsync(false, ct);
-        if (c.Paging.Tab == "account-revocation") return await Revocation(c, db, domain, start, end, ct);
-        Task<JsonArray> Read(int[] codes, DateTimeOffset from) => ShortEvents(db, domain, codes, from, end, configuration, ct);
+        var scope = await SecurityChainScope.ReadAsync(db, c.Access, domain, "Security", c.Action == "export", ct);
+        if (scope.Denied) return ReportResult.Create(c.Definition.Key, "denied");
+        if (c.Paging.Tab == "account-revocation")
+        {
+            var revocation = await Revocation(c, db, domain, start, end, ct, scope.Servers);
+            return scope.Limited ? SecurityChainScope.MarkLimited(revocation) : revocation;
+        }
+        Task<JsonArray> Read(int[] codes, DateTimeOffset from) => ShortEvents(db, domain, codes, from, end, configuration, ct, security: scope.Servers);
         var locks = await Read([4740], start); var unlocks = await Read([4767], start); var failures = await Read([4625, 4771, 4776], start.AddMinutes(-window));
         var events = locks.Concat(unlocks).Concat(failures).OfType<JsonObject>().Where(e => e["day"] is null).ToArray();
         bool dailyFailures = failures.Any(e => e?["day"] is not null);
@@ -57,7 +63,8 @@ internal sealed partial class SecurityObservationReader(ISemanticDatabase databa
             collections: new JsonObject { ["lockout_recurring"] = Array(rows.Take(c.Paging.Limit)) }, limitations: new JsonArray(SecurityEventsReader.Note("recurring_correlation", "Точный SID и близость времени связывают наблюдения, но не доказывают причину блокировки. События без SID не объединяются по имени; автоматическое снятие блокировки может не создавать 4767."), SecurityEventsReader.Note("recurring_coverage", "Полнота источника не подтверждена. Используется только текущая версия семантики; недостающие факты не восстанавливаются из старых версий.")));
         long lockCount = rows.Sum(r => N(r, "lockouts"));
         result["metrics"] = Array(new[] { Obj(new { key = "recurring_accounts", label = "Аккаунты с повторными блокировками", value = (double?)rows.Count(r => N(r, "lockouts") >= 2 && r["sid"] is not null) }), Obj(new { key = "recurring_lockouts", label = "Блокировки", value = (double?)lockCount }), Obj(new { key = "recurring_relocked", label = "Аккаунты с повтором после разблокировки", value = (double?)rows.Count(r => N(r, "relocks") > 0) }), Obj(new { key = "recurring_caller", label = "Блокировки с Caller, %", value = lockCount > 0 ? (double?)Math.Round(100.0 * rows.Sum(r => N(r, "caller_lockouts")) / lockCount, 1) : null }), Obj(new { key = "recurring_sources", label = "Наблюдаемые источники", value = (double?)rows.SelectMany(r => new[] { "callers", "ips", "workstations" }.SelectMany(k => r[k]!.AsArray().Select(v => (k, v!.ToString().ToLowerInvariant())))).Distinct().Count() }) });
-        result["filtered_count"] = rows.Length; result["window"] = Obj(new { from_utc = AdJson.Iso(start), to_utc_exclusive = AdJson.Iso(end), failure_window_minutes = window, idea_key = "security.lockout-recurring", source_row_limits = new { lockouts = (int?)null, unlocks = (int?)null, failures = (int?)null } }); return result;
+        result["filtered_count"] = rows.Length; result["window"] = Obj(new { from_utc = AdJson.Iso(start), to_utc_exclusive = AdJson.Iso(end), failure_window_minutes = window, idea_key = "security.lockout-recurring", source_row_limits = new { lockouts = (int?)null, unlocks = (int?)null, failures = (int?)null } });
+        return scope.Limited ? SecurityChainScope.MarkLimited(result) : result;
     }
     internal static JsonObject[] Lockouts(IEnumerable<JsonObject> input, int window, int minimum, string? account = null, string? caller = null, string? code = null, bool truncated = false)
     {

@@ -10,7 +10,7 @@ import { getLocale, t } from "../../i18n";
 import { eventSemanticText } from "../../i18n/event-metadata";
 import { browserTimeZone, formatClockWithOffset, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
-import { SidebarCountsContext } from "../sidebar-counts";
+import { confirmedSidebarCount, SidebarCountsContext, type SidebarCounts } from "../sidebar-counts";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { HomeContextTables, SinceLastLogin, useHomeContext } from "../home";
 import { ProblemsTrend, trendBucket, trendSeverities, useTrendVisibility } from "./ProblemsTrend";
@@ -304,7 +304,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   const linkedZone = route.get("tz");
   const exactReport = !activityBucket && !route.has("queue_view") && !route.has("entity_id")
     && (population !== null || (linkedFrom !== null && linkedTo !== null && (status !== null || linkedZone !== null)));
-  const timeZone = (exactReport || linkedGroup) && linkedZone && isValidTimeZone(linkedZone) ? linkedZone
+  const timeZone = (exactReport || linkedGroup || route.get("period") === "custom") && linkedZone && isValidTimeZone(linkedZone) ? linkedZone
     : preference === "browser" ? browserTimeZone() : preference;
   const openEntity = population === "open" ? route.get("entity_id") : null;
   const tabs = startScreen ? homeViews : views;
@@ -420,9 +420,10 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   }
   if (startPage > 1 && definition.params.some(({ key }) => key === "page")) params.set("page", String(startPage));
   const base = params.toString();
+  const sidebarSearch = route.toString();
   const cursors = page.key === base ? page.cursors : [];
   const cursor = cursors.at(-1);
-  const list = useQuery({ queryKey: ["report-v2", "data", definition.key, base, cursor], retry: false, queryFn: () => {
+  const list = useQuery({ queryKey: ["report-v2", "data", definition.key, base, cursor, access], retry: false, queryFn: () => {
     const params = new URLSearchParams(base);
     if (cursor) params.set("cursor", cursor);
     return api.reportV2Data(definition.key, params);
@@ -517,14 +518,26 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   const bucketIndex = trend.data?.items.findIndex((item, index, items) => Date.parse(item.at) === Date.parse(activityFrom ?? "")
     && Date.parse(items[index + 1]?.at ?? trend.data!.to) === Date.parse(activityTo ?? "")) ?? -1;
   useEffect(() => {
-    if (!startEnabled) return;
-    setBadges({
-      problems: trend.data && trendSeverities.reduce((sum, key) => sum + trend.data.open_by_severity[key], 0),
-      "security-events": home.context.data?.changes?.total ?? undefined,
-      "ad-report": home.context.data?.weak_spots?.total,
-    });
+    if (!startScreen) return;
+    const problemSearch: SidebarCounts["problemSearch"] = { queue_view: "current", ...(domain ? { domain: Number(domain) } : { scope: "all" }),
+      ...(!fold ? { collapse: "off" } : {}) };
+    // Dedicated navigation counts describe the main, unfiltered destination. A narrowed queue has its own tab counts.
+    const queueParams = new URLSearchParams(base);
+    const filtered = [...queueParams.keys()].some(key => !["tz", "limit", "direction", "queue_view", "sort", "domain", "fold", "time_from", "time_to", "page"].includes(key));
+    const ready = startEnabled && !list.isError && !list.isFetching && (result?.state === "ok" || result?.state === "empty") && !filtered && !groupsOnly;
+    const contextResult = startEnabled && !home.context.isError && !home.context.isFetching ? home.context.data : undefined;
+    const reportDomain = contextResult?.domain_id ?? undefined;
+    // All-domain home context can still contain a preview for a single domain.
+    const contextCounts = reportDomain && new URLSearchParams(sidebarSearch).get("scope") !== "all" && (!domain || Number(domain) === reportDomain)
+      ? contextResult?.sidebar_counts : undefined;
+    setBadges({ search: sidebarSearch, access, problemSearch, reportDomain, counts: {
+      problems: ready ? confirmedSidebarCount(record(result?.series?.queue_counts).current) : undefined,
+      "security-events": confirmedSidebarCount(contextCounts?.domain_changes),
+      "ad-report": confirmedSidebarCount(contextCounts?.ad_failures),
+    } });
     return () => setBadges({});
-  }, [setBadges, startEnabled, trend.data, home.context.data]);
+  }, [setBadges, startScreen, startEnabled, domain, fold, groupsOnly, base, list.isError, list.isFetching, result,
+    home.context.data, home.context.isError, home.context.isFetching, sidebarSearch, access]);
   const changeBucket = (index: number) => {
     if (index < 0 || index === bucketIndex) {
       clearBucket();

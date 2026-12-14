@@ -57,7 +57,76 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.DoesNotContain(restricted["items"]!.AsArray(), item => item.Text("report") is "ad.users.v2" or "ad.gpo.v2");
     }
 
-    private sealed class WeakSpotAdStore : IAdV2Store
+    [Theory]
+    [InlineData("available", 24, 23, "ok", 24, 2)]
+    [InlineData("empty", 1, 0, "empty", 1, 0)]
+    [InlineData("not_collected", 1, 0, "stale", 1, null)]
+    [InlineData("empty", 0, 0, "partial", 0, null)]
+    [InlineData("empty_unverified", 0, 0, "not_collected", null, null)]
+    [InlineData("not_collected", 0, 0, "unavailable", null, null)]
+    [InlineData("denied", 8, 8, "ok", null, 2)]
+    public async Task Sidebar_uses_target_counts_independent_of_samples_and_other_sources(string state, int all,
+        int preview, string controlsState, int? expectedChanges, int? expectedAd)
+    {
+        var changes = new SidebarChanges(state, all, preview);
+        var ad = new WeakSpotAdStore(controlsState);
+        var rows = new Rows(false) { IncludePasswordChange = true };
+        var target = Report("security.events.chains", ["security", "identity_basic", "technical", "raw_evidence"]) with {
+            Capabilities = new(false, new HashSet<string> { "events.view" }, new HashSet<string>(), [], new Dictionary<string, JsonElement>())
+        };
+        var context = new DefaultHttpContext();
+        context.Request.QueryString = new QueryString("?contract=v5&section=context&period=24h&domain_id=7");
+        var query = HomeSummaryQuery.Parse(context.Request.Query, Now);
+        async Task<JsonObject> Read(params HomeReport[] allowed) =>
+            await new HomeSummaryService(new Reports(allowed), new Domains(true), new HomeSummaryReaders(rows),
+                new WeakSpotGpoStore(includeChange: true), ad: ad, changes: changes)
+                .BuildAsync(new("session", 1, "viewer"), query, TestContext.Current.CancellationToken);
+
+        var result = await Read(Report("ad.infrastructure"), Report("ad.users.v2"), Report("ad.gpo.v2"), target);
+        var counts = result["sidebar_counts"]!.AsObject();
+        Assert.Equal(expectedAd, (int?)counts["ad_failures"]);
+        Assert.Equal(expectedChanges, (int?)counts["domain_changes"]);
+        Assert.Equal(1, changes.Calls);
+        Assert.Single(ad.Requests, item => item.Tab == "controls");
+        Assert.True(result["weak_spots"].Number("total") > 5);
+        if (state is "available" or "empty")
+            Assert.Equal(preview + 2, result["changes"].Number("total"));
+
+        // A different domain and the absence of events.view must both suppress the whole count.
+        var unavailable = await Read(Report("ad.users.v2"), Report("ad.infrastructure", ids: [8]),
+            Report("security.events.chains", ["security", "identity_basic", "technical", "raw_evidence"]));
+        Assert.Null(unavailable["sidebar_counts"]!["domain_changes"]);
+        Assert.Null(unavailable["sidebar_counts"]!["ad_failures"]);
+        Assert.Equal(1, changes.Calls);
+        Assert.Single(ad.Requests, item => item.Tab == "controls");
+
+        query = query with { Domain = null };
+        var allDomains = await Read(Report("ad.infrastructure"), target);
+        Assert.Null(allDomains["sidebar_counts"]!["domain_changes"]);
+        Assert.Null(allDomains["sidebar_counts"]!["ad_failures"]);
+    }
+
+    private sealed class SidebarChanges(string state, int all, int preview) : Sli.Server.Ad.IAdReportStore
+    {
+        public int Calls { get; private set; }
+        public Task<JsonObject> ReadAsync(Sli.Server.Ad.AdReportRequest request, bool sensitive, CancellationToken ct)
+        {
+            Calls++;
+            Assert.Equal(7, request.Domain);
+            Assert.Equal(TimeSpan.FromDays(1), request.Period!.End - request.Period.Start);
+            Assert.Equal("all", request.Filters.Text("changes_view"));
+            Assert.Equal("collapsed", request.Filters.Text("repeat_mode"));
+            Assert.True(request.ExcludeAccountLockouts);
+            Assert.Empty(request.ChangeProblemDomains!);
+            return Task.FromResult(HomeJson.Object(new {
+                state, filtered_count = preview, change_counts = new { all }, items = System.Array.Empty<object>(),
+            }));
+        }
+        public Task<IReadOnlyList<long>> DomainsAsync(long after, CancellationToken ct) => throw new NotSupportedException();
+        public Task<bool> HasSourceAsync(string kind, long domain, CancellationToken ct) => throw new NotSupportedException();
+    }
+
+    private sealed class WeakSpotAdStore(string controlsState = "ok") : IAdV2Store
     {
         public List<AdV2Request> Requests { get; } = [];
         public Task<IReadOnlyList<JsonObject>> DomainsAsync(DomainGrant grant, CancellationToken ct) => throw new NotSupportedException();
@@ -81,11 +150,16 @@ public sealed partial class HomeSummaryEndpointTests
                 _ => new[] { new { key = "laps", title = "Expired LAPS", objects = new[] { new { entity_id = 30, name = "WS30" } } },
                     new { key = "new_computer", title = "New computers", objects = new[] { new { entity_id = 31, name = "WS31" } } } }
             };
+            if (request.Tab == "controls")
+                return Task.FromResult(HomeJson.Object(new {
+                    state = controlsState, filtered_count = controlsState == "empty" ? 0 : 2,
+                    items = controlsState == "empty" ? System.Array.Empty<object>() : items,
+                }));
             return Task.FromResult(HomeJson.Object(new { state = "ok", items }));
         }
     }
 
-    private sealed class WeakSpotGpoStore : IGpoReadStore
+    private sealed class WeakSpotGpoStore(bool includeChange = false) : IGpoReadStore
     {
         public Task<JsonObject> PairAsync(long[]? domains, CancellationToken ct)
         {
@@ -96,7 +170,8 @@ public sealed partial class HomeSummaryEndpointTests
                 """)!.AsObject());
         }
         public Task<JsonObject> HistoryAsync(long[]? domains, DateTimeOffset from, DateTimeOffset to, string query, CancellationToken ct) =>
-            Task.FromResult(new JsonObject { ["items"] = new JsonArray() });
+            Task.FromResult(new JsonObject { ["items"] = includeChange
+                ? new JsonArray(new JsonObject { ["id"] = "fixture-policy", ["observed_at"] = Stamp(Now) }) : [] });
         public Task<JsonObject> GraphAsync(JsonObject snapshot, long[]? domains, CancellationToken ct) => throw new NotSupportedException();
         public Task<JsonObject> PolicyHistoryAsync(long[] domains, DateTimeOffset from, DateTimeOffset to, string policyId, string guid, CancellationToken ct) =>
             throw new NotSupportedException();
@@ -302,6 +377,7 @@ public sealed partial class HomeSummaryEndpointTests
         public Func<string, bool>? FailPeriodRead { get; set; }
         public bool Active { get; set; } = true;
         public bool HasGroups { get; set; } = true;
+        public bool IncludePasswordChange { get; set; }
         public JsonObject[]? ProblemCounts { get; set; }
         public JsonObject? ProblemRow { get; set; }
         public bool SidGroups { get; set; }
@@ -318,6 +394,8 @@ public sealed partial class HomeSummaryEndpointTests
             if (Fail) throw new InvalidOperationException("private-database-identity");
             JsonObject Row(object value) => JsonSerializer.SerializeToNode(value)!.AsObject();
             IReadOnlyList<JsonObject> result = [];
+            if (IncludePasswordChange && sql == HomePeriodSql.PasswordPolicyChanges)
+                return Task.FromResult<IReadOnlyList<JsonObject>>([Row(new { at = Stamp(Now), field = "password_history_length" })]);
             if (!populated)
             {
                 if (sql.Contains("required_sections")) result = ((string)parameters["sections"]!).Split(',').Select(section => Row(new {

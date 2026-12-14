@@ -27,7 +27,8 @@ public sealed class SecurityChainsShortReadsPostgresTests
         ["Sli:Storage:HistoryClickHousePort"] = "invalid"
     }).Build();
     static AccessDecision Access(long domain = 1, bool fields = true, bool export = true) => new("viewer",
-        new(false,new HashSet<string> { "events.view" },new HashSet<string>(),[],new Dictionary<string,JsonElement>()),
+        new(false,new HashSet<string>(new[] { "events.view", "field.security", "field.technical", "field.raw_evidence", "evidence.exact" }
+            .Concat(export ? ["reports.export"] : [])),new HashSet<string>(),[],new Dictionary<string,JsonElement>()),
         [new("security.events.chains",true,[new(JsonSerializer.SerializeToElement(new { kind="domain",ids=new[] { domain } }),
             new HashSet<string>(fields ? ["security","technical","raw_evidence"] : ["security"]),
             new HashSet<string>(export ? ["view","export"] : ["view"]),1,1)])]);
@@ -71,6 +72,88 @@ public sealed class SecurityChainsShortReadsPostgresTests
         await ShortEventWriter.WriteAsync(db,tx,rows,Ct); await tx.CommitAsync(Ct);
     }
     [Fact]
+    public async Task Source_permissions_apply_before_change_totals_and_csv_serialize_rows()
+    {
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var owner = await fixture.Pg.OpenAsync(Ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into servers(id,domain_id,hostname,role,is_active) values
+                (900001,1,'allowed.example.test','domain_controller',true),
+                (900003,1,'hidden.example.test','domain_controller',true);
+            insert into log_sources(name) values('synthetic');
+            insert into storage_v2_channel(value) values('Security') on conflict do nothing;
+            insert into storage_v2_provider(value) values('Microsoft-Windows-Security-Auditing') on conflict do nothing;
+            insert into storage_v2_computer(value) values('dc.example.test') on conflict do nothing;
+            """, Ct);
+
+        var cold = Start.AddDays(-20);
+        static ShortEventRow Hidden(ShortEventRow row) => row with {
+            Method = row.Method.Replace("900001", "900003", StringComparison.Ordinal)
+        };
+        await Write(fixture, [
+            Row(100, 4725, 1, cold),
+            Row(101, 4740, 1),
+            Hidden(Row(102, 4740, 2, extra: new() { ["TargetUserName"] = "hidden-account" })),
+            Hidden(Row(103, 4720, 2, cold, extra: new() { ["TargetUserName"] = "hidden-account" })),
+        ]);
+        await PostCollectionPostgres.Sql(owner, "delete from event_hot where time_created_utc < current_date-14", Ct);
+        var config = Config(fixture.Dsn("adlog_user"), true);
+        var connections = new PostgresConnectionFactory(config);
+        var db = new SemanticDatabase(connections);
+        var store = new AdReportStore(connections, null!, config);
+        var exports = new BuiltinReportExports(null!, null!, store, db, config);
+        var reader = new SecurityEventsReader(store, db, exports, config);
+        var baseAccess = Access();
+        AccessDecision Deny(string capability, object scope) => baseAccess with { Capabilities = baseAccess.Capabilities with {
+            Policies = [new(capability, "deny", true, false, JsonSerializer.SerializeToElement(scope))]
+        } };
+        var parameters = new JsonObject {
+            ["domain"] = 1, ["changes_view"] = "all", ["repeat_mode"] = "collapsed",
+            ["period"] = new JsonObject { ["from_utc"] = cold.ToString("O"), ["to_utc"] = Start.AddHours(1).ToString("O") },
+        };
+        var request = Context("events", access: baseAccess) with { Params = parameters };
+        var full = await reader.QueryAsync(request, Ct);
+        Assert.Equal(4, full["filtered_count"]!.GetValue<long>());
+
+        foreach (string capability in new[] { "events.view", "field.technical", "field.raw_evidence", "evidence.exact" })
+        {
+            var access = Deny(capability, new { kind = "server", ids = new[] { 900003 } });
+            var response = await reader.QueryAsync(request with { Access = access, Paging = request.Paging with { Limit = 1 } }, Ct);
+            Assert.Equal("partial", response["state"]!.ToString());
+            Assert.True(response["coverage"]!["scope_limited"]!.GetValue<bool>());
+            Assert.Equal(2, response["filtered_count"]!.GetValue<long>());
+            Assert.True(response["has_more"]!.GetValue<bool>());
+            Assert.Single(response["items"]!.AsArray());
+            Assert.DoesNotContain("hidden", response.ToJsonString());
+            var csv = await exports.ExportAsync(request with { Access = access, Action = "export" }, Ct);
+            Assert.Equal(2L, csv.Rows);
+            Assert.Contains("allowed.example.test", csv.Body);
+            Assert.DoesNotContain("hidden", csv.Body);
+        }
+
+        var technicalOnlyOnAllowedDc = baseAccess with { Capabilities = baseAccess.Capabilities with {
+            Capabilities = baseAccess.Capabilities.Capabilities.Where(key => key != "field.technical").ToHashSet(),
+            ResourceCapabilities = new HashSet<string> { "field.technical" },
+            Policies = [new("field.technical", "allow", true, false,
+                JsonSerializer.SerializeToElement(new { kind = "server", ids = new[] { 900001 } }))],
+        } };
+        var permitted = await reader.QueryAsync(request with { Access = technicalOnlyOnAllowedDc }, Ct);
+        Assert.Equal(2, permitted["filtered_count"]!.GetValue<long>());
+        Assert.True(permitted["coverage"]!["scope_limited"]!.GetValue<bool>());
+        Assert.DoesNotContain("hidden", permitted.ToJsonString());
+
+        var noSecurity = Deny("events.view", new { kind = "channel", values = new[] { "Security" } });
+        Assert.Equal("denied", (await reader.QueryAsync(request with { Access = noSecurity }, Ct))["state"]!.ToString());
+        await Assert.ThrowsAsync<ReportRequestException>(() => exports.ExportAsync(
+            request with { Access = noSecurity, Action = "export" }, Ct));
+        var exportRestriction = Deny("reports.export", new { kind = "server", ids = new[] { 900003 } });
+        Assert.Equal(4, (await reader.QueryAsync(request with { Access = exportRestriction }, Ct))["filtered_count"]!.GetValue<long>());
+        Assert.Equal(2L, (await exports.ExportAsync(request with { Access = exportRestriction, Action = "export" }, Ct)).Rows);
+        await fixture.AssertNoSqlErrorsAsync(Ct);
+    }
+
+    [Fact]
     public async Task Three_tabs_read_only_new_rows_under_app_role_even_with_old_switch_and_broken_history()
     {
         await using var fixture = new SqlPostgresFixture(); await fixture.StartAsync(Ct);
@@ -108,6 +191,17 @@ public sealed class SecurityChainsShortReadsPostgresTests
                 await Assert.ThrowsAsync<ReportRequestException>(()=>current.QueryAsync(Context(tab,access:Access(export:false),action:"export"),Ct));
             else Assert.Equal("denied",(await current.QueryAsync(Context(tab,access:Access(export:false),action:"export"),Ct))["state"]!.ToString());
         }
+        var baseAccess = Access();
+        var withoutSystem = baseAccess with { Capabilities = baseAccess.Capabilities with {
+            Policies = [new("events.view", "deny", true, false,
+                JsonSerializer.SerializeToElement(new { kind = "channel", values = new[] { "System" } }))],
+        } };
+        var securityOnly = await current.QueryAsync(Context("persistence-changes", access: withoutSystem), Ct);
+        Assert.Equal("partial", securityOnly["state"]!.ToString());
+        Assert.True(securityOnly["coverage"]!["scope_limited"]!.GetValue<bool>());
+        Assert.NotEmpty(Rows(securityOnly, "persistence-changes"));
+        Assert.DoesNotContain("7045", securityOnly["collections"]!.ToJsonString());
+
         // These tabs are hidden by the beta report definition. Exercise the
         // shared CSV encoder directly without reintroducing screen declarations.
         JsonObject[] columns = [new() { ["key"]="object",["label"]="object" },new() { ["key"]="action",["label"]="action" }];

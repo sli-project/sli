@@ -74,25 +74,34 @@ public sealed partial class BuiltinReportExports(ReportRunner runner, IAccessFac
             }
             if (domains.Count == 0) throw new ReportRequestException("report_export_not_authorized", 403);
         }
-        var rows = new List<JsonObject>(); bool more = false; var coverage = new JsonObject(); bool available = false;
+        var rows = new List<JsonObject>(); bool more = false; var coverage = new JsonObject(); bool available = false, limited = false, authorized = false;
         foreach (long id in domains) {
-            var raw = await security.ReadAsync(new("security", false, true, id, period, 500, filters, null), false, ct);
-            if (raw["state"]?.ToString() == "not_authorized") throw new ReportRequestException("report_export_not_authorized", 403);
+            var raw = await security.ReadAsync(new("security", false, true, id, period, 500, filters, null)
+                { SecurityAccess = c.Access }, false, ct);
+            if (raw["state"]?.ToString() == "not_authorized")
+            {
+                if (selected.HasValue) throw new ReportRequestException("report_export_not_authorized", 403);
+                limited = true;
+                continue;
+            }
+            authorized = true;
             rows.AddRange((raw["items"] as JsonArray ?? []).OfType<JsonObject>().Select(r => r.DeepClone().AsObject()));
             if (rows.Count > 500) {
                 more = true;
                 rows = rows.OrderByDescending(r => r["time_created_utc"]!.ToString(), StringComparer.Ordinal).ThenByDescending(r => long.Parse(r["event_db_id"]!.ToString(), CultureInfo.InvariantCulture)).Take(500).ToList();
             }
             more |= raw["has_more"]?.GetValue<bool>() == true; available |= raw["state"]?.ToString() == "available";
+            limited |= raw["collection_coverage"]?["scope_limited"]?.GetValue<bool>() == true;
             if (raw["category_coverage"] is JsonObject categories) foreach (var (family, state) in categories) {
                 int Rank(JsonNode? value) => value?["state"]?.ToString() switch { "processing_unfinished" => 3, "retained_match_present" => 2, "no_retained_match" => 1, _ => 0 };
                 if (!coverage.ContainsKey(family) || Rank(state) > Rank(coverage[family])) coverage[family] = state?.DeepClone();
             }
         }
+        if (!authorized) throw new ReportRequestException("report_export_not_authorized", 403);
         var page = rows.OrderByDescending(r => r["time_created_utc"]!.ToString(), StringComparer.Ordinal).ThenByDescending(r => long.Parse(r["event_db_id"]!.ToString(), CultureInfo.InvariantCulture)).Take(500).ToArray();
         more |= rows.Count > 500;
         var payload = new JsonObject { ["items"] = new JsonArray(page.Select(r => (JsonNode)r).ToArray()), ["has_more"] = more,
-            ["state"] = available ? "available" : "not_collected", ["category_coverage"] = coverage };
+            ["state"] = limited ? "partial" : available ? "available" : "not_collected", ["category_coverage"] = coverage };
         return new(AdSecurity.Csv(payload), page.Length, more);
     }
 }

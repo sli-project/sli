@@ -22,6 +22,7 @@ import { defaultWorkspacePeriod, readWorkspacePeriod, WorkspacePeriodContext, wo
 
 import { DEFAULT_TIME_ZONE, TimeZoneContext } from "../shared/time-zone";
 import { formatClockWithOffset, isValidTimeZone } from "../shared/date-time";
+import { formatNumber } from "../shared/format";
 export { DEFAULT_TIME_ZONE, useTimeZone } from "../shared/time-zone";
 
 const storedTimeZone = () => localStorage.getItem("sli.timeZone") || "host";
@@ -91,7 +92,10 @@ function ShellContent() {
     setCommittedSearch(location.searchStr);
   }, [history, location.searchStr]);
   const search = new URLSearchParams(committedSearch);
-  const periodZone = timeZone === "browser" || isValidTimeZone(timeZone) ? timeZone : "UTC";
+  const searchParams = new URLSearchParams(location.searchStr);
+  const linkedPeriodZone = searchParams.get("period") === "custom" ? searchParams.get("tz") : null;
+  const periodZone = linkedPeriodZone && isValidTimeZone(linkedPeriodZone) ? linkedPeriodZone
+    : timeZone === "browser" || isValidTimeZone(timeZone) ? timeZone : "UTC";
   const [rememberedPeriod, rememberPeriod] = useState<ReturnType<typeof readWorkspacePeriod>>();
   const eventContext = isActivePath(journalSearchPath, location.pathname)
     && new URLSearchParams(location.searchStr).get("event_context") === "1";
@@ -149,6 +153,8 @@ function ShellContent() {
   const inAdminZone = location.pathname.startsWith("/admin/") || adminItems.some((item) => isActivePath(item.path, navigationPath));
   const sidebarSections = inAdminZone ? adminSections : workSections;
   const isHome = location.pathname === "/";
+  const homeSidebar = isHome && access.data && !access.isError && badges.search === searchParams.toString()
+    && badges.access === access.data ? badges : null;
   const isReport = location.pathname.startsWith("/report/");
   const canViewAgents = Boolean(access.data && (access.data.platform_owner || capabilities.has("access.manage")));
   const agentSetup = useAgentSetup(canViewAgents);
@@ -224,11 +230,23 @@ function ShellContent() {
               {group.items.map((item) => {
                 const active = isActivePath(item.path, navigationPath);
                 const destinationPeriod = eventContext && item.path === journalSearchPath ? defaultWorkspacePeriod : period;
-                return <Link key={item.id} to={item.path} search={workspacePeriodSearch(item.path, destinationPeriod, periodZone)} data-route={item.path.replace(/^\//, "") || "workspace"}
-                  title={collapsed ? item.label : undefined} aria-label={item.label} className="sli-ds-shell__item" data-active={active || undefined} aria-current={active ? "page" : undefined}
+                const sidebarMetric = item.id === "problems" || item.id === "security-events" || item.id === "ad-report" ? item.id : null;
+                const count = sidebarMetric ? homeSidebar?.counts?.[sidebarMetric] : undefined;
+                const metricLabel = sidebarMetric === "problems" && homeSidebar?.problemSearch?.collapse === "off" ? "problemsExpanded" : sidebarMetric;
+                const countHint = metricLabel && count !== undefined ? t(`shell.sidebar.count.${metricLabel}`, { count: formatNumber(count) }) : undefined;
+                const query = workspacePeriodSearch(item.path, destinationPeriod, periodZone);
+                const scope = item.id === "problems" ? homeSidebar?.problemSearch
+                  : sidebarMetric && count !== undefined && homeSidebar?.reportDomain ? { domain: homeSidebar.reportDomain } : undefined;
+                const destination = scope ? { ...query, ...(query?.period === "custom" ? { tz: periodZone } : {}), ...scope } : query;
+                const descriptionId = `sidebar-count-${item.id}`;
+                return <Link key={item.id} to={item.path} search={destination} data-route={item.path.replace(/^\//, "") || "workspace"}
+                  title={collapsed ? item.label : undefined} aria-label={item.label} aria-describedby={countHint ? descriptionId : undefined}
+                  className="sli-ds-shell__item" data-active={active || undefined} aria-current={active ? "page" : undefined}
                   onClick={() => setMobileMenuOpen(false)}>
                   {shellIcons[item.id] ?? <Icon name={item.icon}/>}<span>{item.label}</span>
-                  {isHome && badges[item.id] != null && <span className="sli-ds-nav-item__badge" data-critical={item.id === "ad-report"}>{badges[item.id]}</span>}
+                  {countHint && <><span className="sli-ds-nav-item__badge" aria-hidden="true" title={countHint}
+                    data-critical={item.id === "ad-report" && count !== 0 || undefined} data-zero={count === 0 || undefined}>{formatNumber(count)}</span>
+                    <span id={descriptionId} className="sli-ds-sr-only">{countHint}</span></>}
                 </Link>;
               })}
             </div>)}

@@ -13,6 +13,13 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
 {
     public string OwnerId => "sli.core";
     public bool Handles(string key) => key == "security.events.chains";
+    // Visible problems affect folding of audit-policy changes, including the all-tab count.
+    internal static long[]? ChangeProblemDomains(AccessDecision access)
+    {
+        try { return new ProblemAccess(access).Scope("security.queue").Domains(); }
+        catch (ProblemException) { return []; }
+    }
+
     internal async Task<long[]> Authorized(AccessDecision access, bool export, CancellationToken ct)
     {
         var permitted = new List<long>(); long after = 0;
@@ -71,13 +78,8 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
             try { after = JsonNode.Parse(ReportCursor.Decode(c.Paging.Cursor, binding)!)!.AsObject(); if (after.Int("id") < 0 || after.Int("id") == 0 && after.Text("group")?.Length != 64) throw new FormatException(); }
             catch (Exception e) when (e is FormatException or System.Text.Json.JsonException or InvalidOperationException or NullReferenceException) { throw new ReportRequestException("invalid_cursor"); }
         }
-        long[]? problemDomains = [];
-        if (filters["changes_view"] is not null && c.Action == "view")
-        {
-            try { problemDomains = new ProblemAccess(c.Access).Scope("security.queue").Domains(); }
-            catch (ProblemException) { }
-        }
-        var rows = new List<JsonObject>(); var categories = new JsonObject(); var sources = new List<JsonObject>(); bool more = false, history = false;
+        var problemDomains = filters["changes_view"] is not null && c.Action == "view" ? ChangeProblemDomains(c.Access) : [];
+        var rows = new List<JsonObject>(); var categories = new JsonObject(); var sources = new List<JsonObject>(); bool more = false, history = false, restricted = false;
         foreach (long id in ids)
         {
             string? cursor = after is null ? null : AdSecurity.EncodeCursor(id, period, filters, DateTimeOffset.Parse(after.Text("time"), CultureInfo.InvariantCulture), after.Int("id"), after.Text("group") ?? "");
@@ -88,8 +90,14 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
                 && ResourceAccessDecisions.ReportAction(c.Access, "ad.gpo.v2", "view", [[new("domain", id)]],
                     new HashSet<string> { "identity_basic" }).Allowed;
             var raw = await store.ReadAsync(new("security", false, c.Action == "export", id, period, c.Paging.Limit, filters, cursor)
-                { AuthenticationCutoff = cutoff, IncludeChangeSnapshotValues = snapshotValues, IncludeChangeGpoNames = gpoNames, ChangeProblemDomains = problemDomains }, false, ct);
-            if (ReportResult.SourceState(raw.Text("state")) == "denied") return ReportResult.Create(c.Definition.Key, "denied");
+                { AuthenticationCutoff = cutoff, IncludeChangeSnapshotValues = snapshotValues, IncludeChangeGpoNames = gpoNames,
+                  ChangeProblemDomains = problemDomains, SecurityAccess = c.Access }, false, ct);
+            if (ReportResult.SourceState(raw.Text("state")) == "denied")
+            {
+                if (c.Params["domain"] is not null) return ReportResult.Create(c.Definition.Key, "denied");
+                restricted = true;
+                continue;
+            }
             sources.Add(raw);
             rows.AddRange(raw.Objects("items").Select(r => r.Copy())); more |= raw.Flag("has_more"); history |= raw["collection_coverage"]?["history_event_present"]?.GetValue<bool>() == true;
             foreach (var (family, state) in raw["category_coverage"] as JsonObject ?? new())
@@ -98,6 +106,7 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
                 if (!categories.ContainsKey(family) || Rank(state) > Rank(categories[family])) categories[family] = state?.DeepClone();
             }
         }
+        if (sources.Count == 0) return ReportResult.Create(c.Definition.Key, "denied");
         DateTimeOffset Time(JsonObject row) => DateTimeOffset.Parse(row.Text("time_created_utc"), CultureInfo.InvariantCulture);
         var ordered = filters.Text("changes_order") == "asc"
             ? rows.OrderBy(Time).ThenBy(r => r.Int("event_db_id"))
@@ -108,7 +117,7 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
         var renderedSources = sources.Select(s => Render(c.Definition.Key, s)).ToArray();
         var states = renderedSources.Select(s => s.Text("state")).ToArray();
         string stateCode = states.Contains("error") ? "error" : states.Contains("processing") ? "processing"
-            : states.Contains("partial") || states.Contains("not_collected") && !states.All(s => s == "not_collected") ? "partial"
+            : restricted || states.Contains("partial") || states.Contains("not_collected") && !states.All(s => s == "not_collected") ? "partial"
             : states.Contains("stale") ? "stale" : states.All(s => s == "not_collected") ? "not_collected" : page.Length > 0 ? "ok" : "empty";
         var coverage = renderedSources[0]["coverage"]!.AsObject().Copy();
         foreach (string key in new[] { "missing_sources", "missing_domains", "domains", "source_issues", "security_collection" })
@@ -120,6 +129,8 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
         string coverageState = coverage.Text("state", sources.Count == 1 ? sources[0].Text("state") : stateCode);
         if (states.All(s => s == "ok") && page.Length > 0 && coverageState == "empty_unverified") coverageState = "available";
         coverage["state"] = coverageState; coverage["history_event_present"] = history;
+        if (restricted || renderedSources.Any(source => source["coverage"]?["scope_limited"]?.GetValue<bool>() == true))
+            coverage["scope_limited"] = true;
         if (sources.Any(s => s.Text("state") == "empty_unverified")) coverage["completeness"] ??= "not_proven";
         coverage["categories"] = categories;
         if (renderedSources.Any(s => s["coverage"]?["source_truncated"]?.GetValue<bool>() == true))
@@ -194,7 +205,10 @@ public sealed class SecurityEventsReader(IAdReportStore store, ISemanticDatabase
         foreach (long id in ids)
         {
             var dailyFilters = filters.Copy(); dailyFilters.Remove("event_db_id");
-            var query = AdSecurityQuery.Create(new("security", false, false, id, period, c.Paging.Limit, dailyFilters, null),
+            var scope = await SecurityChainScope.ReadAsync(db, c.Access, id, "Security", export: false, ct);
+            if (scope.Denied) continue;
+            var query = AdSecurityQuery.Create(new("security", false, false, id, period, c.Paging.Limit, dailyFilters, null)
+                { SecurityServers = scope.Servers },
                 cutoff:cutoff,useColdFacts:true,config:configuration,includeCountedFailures:true);
             var rows = await db.QueryAsync(query.DailySql, ct, query.DailyArgs.Concat(new object?[] { c.Paging.Timezone }).ToArray());
             foreach (var row in rows.OfType<JsonObject>())
