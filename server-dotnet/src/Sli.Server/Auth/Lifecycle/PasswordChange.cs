@@ -33,6 +33,7 @@ public sealed class PasswordChange(IPostgresConnectionFactory connections, IPass
         if (current is null || !passwords.Verify(oldHash, current).Valid)
         {
             await attempt.FailAsync(ct);
+            await audit.AppendAsync(transaction, new("session", principal.Id, "password_changed", "failed", address), ct);
             await transaction.CommitAsync(CancellationToken.None);
             throw new AuthInputException("invalid_current_password", 401);
         }
