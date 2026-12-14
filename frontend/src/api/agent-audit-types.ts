@@ -43,6 +43,14 @@ export type WorkstationAuditInput = {
   restore: boolean;
 };
 
+export type WorkstationSigmaInput = { agent_id: string; expected_revision: number; sigma_4688: boolean | null };
+export type WorkstationSigmaPlan = {
+  state: "hidden" | "off" | "active" | "expired" | "changed" | "rules" | "pending" | "offline" | "unconfirmed" | "paused" | "upgrade" | "excluded";
+  enabled?: boolean; can_enable?: boolean; can_stop?: boolean; can_apply?: boolean; plan_sha256?: string;
+  rules?: number; until_utc?: string | null;
+  counters?: { observed: number; image: number; unavailable: number; too_long: number; evaluated: number; matches: number; last_seen: string | null } | null;
+};
+
 export type WorkstationAuditPlan = {
   plan_sha256: string;
   can_apply: boolean;

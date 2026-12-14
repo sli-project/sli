@@ -3,6 +3,7 @@ using Npgsql;
 using NpgsqlTypes;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
+using Sli.Server.Agents.Control;
 using Sli.Server.Agents.Ingress;
 using Sli.Server.Storage.Direct;
 
@@ -96,5 +97,15 @@ internal static class WorkstationJournalInbox
         try { await publish.ExecuteNonQueryAsync(ct); }
         catch (PostgresException error) when (error.MessageText == "module_disabled")
         { throw new WorkstationPendingException("module_disabled"); }
+        if (context[WorkstationSigma.Key] is JsonObject)
+        {
+            await using var installed = new NpgsqlCommand("select to_regprocedure('public.enqueue_workstation_sigma608(uuid,jsonb,text)') is not null", db, tx);
+            if (await installed.ExecuteScalarAsync(ct) is not true) return;
+            await using var enqueue = new NpgsqlCommand("select public.enqueue_workstation_sigma608(@packet,@events,@binding)", db, tx);
+            enqueue.Parameters.AddWithValue("packet", row.PacketId);
+            enqueue.Parameters.AddWithValue("events", NpgsqlDbType.Jsonb, payload.ToJsonString());
+            enqueue.Parameters.AddWithValue("binding", AgentWorkstationAuditConsent.ProfileSha256(scope.Config));
+            await enqueue.ExecuteNonQueryAsync(ct);
+        }
     }
 }

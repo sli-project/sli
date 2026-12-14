@@ -61,6 +61,11 @@ internal sealed partial class SemanticProduction
                         processed=processed+$2,rejected=rejected+$3 where singleton
                     """, ct, page.Max(row => row.Number("source_event_id")), events, rejected);
         }
+        // Keep the DC cursor independent. A station page uses the same pinned
+        // rule revisions but has no right to publish a DC scenario.
+        var workstation = await ProcessWorkstationSigma(session, rules, ct);
+        events += workstation.Events;
+        rejected += workstation.Rejected;
         // Inactive sources and expired evidence must not leave an unbounded queue.
         await session.QueryAsync("""
             delete from public.sigma_live_inbox433 where (event_id,occurred_at) in
@@ -96,6 +101,9 @@ internal sealed partial class SemanticProduction
     };
 
     private static bool SigmaLiveMatch(SigmaRule rule, SigmaEvent observed)
+        => SigmaLiveEvaluation(rule, observed) == "matched";
+
+    private static string SigmaLiveEvaluation(SigmaRule rule, SigmaEvent observed)
     {
         if (rule.Id == SigmaSchtasksRule && observed.Fields.Text("CommandLine") is { } command
             && command.EndsWith(" SYSTEM", StringComparison.OrdinalIgnoreCase))
@@ -104,9 +112,9 @@ internal sealed partial class SemanticProduction
             // command line, the end of input is also an argument boundary.
             var fields = observed.Fields.DeepClone().AsObject();
             fields["CommandLine"] = command + " ";
-            return rule.Match(fields, observed.Unavailable) == "matched";
+            return rule.Match(fields, observed.Unavailable);
         }
-        return rule.Match(observed.Fields, observed.Unavailable) == "matched";
+        return rule.Match(observed.Fields, observed.Unavailable);
     }
 
     private static SigmaEvent? ReadSigmaEvent(JsonObject row)

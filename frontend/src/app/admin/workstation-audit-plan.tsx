@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { AppControlStatus, OutlookNtlmStatus, SmbClientStatus } from "./app-control-status";
 import { DefenderStatus } from "./defender-status";
+import { WorkstationSigmaStatus } from "./workstation-sigma-status";
 import { api, ApiResponseError, type AgentItem } from "../../api/client";
 import { AuditPurpose } from "./agent-audit-explanations";
 import type { WorkstationAuditInput, WorkstationAuditPlan } from "../../api/agent-audit-types";
@@ -134,6 +135,8 @@ export function WorkstationAuditPlanControls({ agent, onSaved, timeZone, session
         <button type="button" className="sli-ds-button" disabled={busy} onClick={() => setPreview(undefined)}>{t("pluginPage.checks.cancel")}</button>{" "}
         <button type="button" className="sli-ds-button" disabled={disabled || !preview.plan.can_apply} onClick={() => void run("apply")}>{t("agents.auditPlan.apply")}</button>
       </div>}
+      {!preview && savedRevision === undefined && <WorkstationSigmaStatus sessionKey={sessionKey}
+        agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>}
       {!preview && savedRevision === undefined && <DefenderStatus agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>}
       {!preview && savedRevision === undefined && <AppControlStatus sessionKey={sessionKey} key={agent.id + agent.policy_revision}
         agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>}

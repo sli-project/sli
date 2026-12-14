@@ -42,6 +42,8 @@ internal static class AgentWorkstationEvidence
             }
         }
         ValidateSignatures(context["process_signatures"],rows,observed);
+        if (context.ContainsKey(WorkstationSigma.Key))
+            ValidateSigma(rows, context[WorkstationSigma.Key], channel, version);
         if (context.ContainsKey("process_drive_types"))
         {
             if (channel != "Security" || context["process_drive_types"] is not JsonObject drives || drives.Count > rows.Count)
@@ -50,6 +52,31 @@ internal static class AgentWorkstationEvidence
                 .Select(row => row["record_id"]!.ToJsonString()).ToHashSet(StringComparer.Ordinal);
             foreach (var (recordId, drive) in drives)
                 Require(processes.Contains(recordId) && JsonRead.TryString(drive, out var value) && value is "removable" or "network");
+        }
+    }
+    // The signature covers both the sanitized event and its optional command.
+    // The ordinary event remains addressable even after the grant has expired.
+    private static void ValidateSigma(JsonArray rows, JsonNode? value, string channel, string version)
+    {
+        if (channel != "Security" || version is not (WorkstationsModule.ModuleVersion or WorkstationFirewall.ModuleVersion)
+            || value is not JsonObject extension || !JsonRead.HasExactly(extension, "challenge", "commands", "too_long")
+            || !JsonRead.TryString(extension["challenge"], out var challenge)
+            || !Guid.TryParseExact(challenge, "D", out var id) || id == Guid.Empty || challenge != id.ToString("D")
+            || extension["commands"] is not JsonObject commands || commands.Count > WorkstationSigma.MaxEntries
+            || !JsonRead.TryInteger(extension["too_long"], out var skipped) || skipped < 0
+            || CanonicalJson.Length(extension) > WorkstationSigma.MaxBytes) throw new ArgumentException();
+        var processes = rows.OfType<JsonObject>().Where(row => row["event_id"]?.ToJsonString() == "4688")
+            .ToDictionary(row => row["record_id"]!.ToJsonString(), StringComparer.Ordinal);
+        Require(processes.Count > 0 && skipped + commands.Count <= processes.Count);
+        foreach (var (record, command) in commands)
+        {
+            if (record == "0" || !processes.TryGetValue(record, out var row)
+                || WorkstationSigma.Slot(EventXml.ParseBounded(row["xml"]!.GetValue<string>())) is not { } slot)
+                throw new ArgumentException();
+            if (JsonRead.TryString(command, out var text))
+                Require(slot.Value.Length == 0 && WorkstationSigma.Complete(text));
+            else
+                Require(command is JsonValue flag && flag.TryGetValue<bool>(out var inline) && inline && WorkstationSigma.Complete(slot.Value));
         }
     }
     private static string? Text(XElement? node)
