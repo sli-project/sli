@@ -43,6 +43,7 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
         {
             if (body["dc_audit_groups"] is not JsonArray entries || entries.Count > DcAuditPlan.Groups.Count) throw Invalid();
             groups = entries.Select(entry => JsonRead.TryString(entry, out var key) ? key : throw Invalid()).ToArray();
+            if (groups.Any(DcAuditPlan.IsCollectionOnly)) throw Invalid();
             _ = DcAuditPlan.Requirements(groups); // exact identifiers, no duplicate or unknown group
         }
         string[] managed = [];
@@ -101,7 +102,9 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public bool WorkstationAuditReportV1 { get; init; }
     public bool NpsAuditReportV1 { get; init; }
     public bool NpsAuditManage { get; init; }
+    public bool NtlmDcLog { get; init; }
     public bool OptionalDcLogs { get; init; }
+    public bool DcLdapAuditReportV1 { get; init; }
     public static string AgentVersion { get; } = typeof(AgentPolicy).Assembly.GetName().Version!.ToString(3);
     public IReadOnlyDictionary<string,int> FileAuditMasks { get; init; } = new Dictionary<string,int>();
     public bool FileAuditManage { get; init; }
@@ -115,10 +118,13 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             throw new AgentException("agent_policy_revision_invalid");
         var control = CollectionControl.Parse(body["collection_policy"]);
         bool supportsDcAudit = body["dc_audit_report_v1"] is JsonValue flag && flag.TryGetValue<bool>(out var supported) && supported;
+        bool supportsLdapAudit = supportsDcAudit && body["dc_ldap_audit_report_v1"] is JsonValue ldap
+            && ldap.TryGetValue<bool>(out var supportsLdap) && supportsLdap;
         bool supportsNpsAudit = body[NpsWindowsAudit.Capability] is JsonValue npsFlag && npsFlag.TryGetValue<bool>(out var npsSupported) && npsSupported;
         bool manageNpsAudit = body[NpsWindowsAudit.Consent] is JsonValue command && command.TryGetValue<bool>(out var manageNps) && manageNps;
         bool optionalLogs = supportsDcAudit && body["dc_optional_logs"] is JsonValue extra && extra.TryGetValue<bool>(out var capable) && capable;
-        if (control.DcAuditGroups is not null && (!supportsDcAudit ||
+        bool ntlm = optionalLogs && body["dc_ntlm_v1"] is JsonValue v && v.TryGetValue<bool>(out var log) && log;
+        if (control.DcAuditGroups is not null && (!supportsDcAudit || !ntlm && control.DcAuditGroups.Contains("ntlm_dc") ||
             !optionalLogs && DcAuditPlan.Channels(control.DcAuditGroups).Any(DcCursor.Optional)))
             throw new AgentException("agent_collection_policy_invalid");
         bool supportsWorkstationAudit = body["workstation_audit_report_v1"] is JsonValue wsFlag && wsFlag.TryGetValue<bool>(out var wsSupported) && wsSupported;
@@ -148,7 +154,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             if (moduleId == AdDcModule.ModuleId)
             {
                 var parsed = AdDcConfig.Parse(config, catalog);
-                if (!optionalLogs && parsed.Channels.Keys.Any(DcCursor.Optional)) throw new AgentException("agent_ad_dc_config_invalid");
+                if (!optionalLogs && parsed.Channels.Keys.Any(DcCursor.Optional) || !ntlm && parsed.Channels.ContainsKey(DcCursor.Ntlm)) throw new AgentException("agent_ad_dc_config_invalid");
                 config["batch_size"] = Math.Min(parsed.BatchSize, control.BatchSize);
                 dc = config;
             }
@@ -181,8 +187,9 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
                 throw new AgentException("agent_rights_probe_invalid");
         }
         return new((long)revision, control, (JsonArray)modules.DeepClone(), dc, workstation, request) {
-            DcAuditReportV1 = supportsDcAudit, OptionalDcLogs = optionalLogs, WorkstationAuditReportV1 = supportsWorkstationAudit,
+            DcAuditReportV1 = supportsDcAudit, OptionalDcLogs = optionalLogs, NtlmDcLog = ntlm, WorkstationAuditReportV1 = supportsWorkstationAudit,
             NpsAuditReportV1 = supportsNpsAudit, NpsAuditManage = manageNpsAudit,
+            DcLdapAuditReportV1 = supportsLdapAudit,
             Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, UnsupportedModules = unsupported,
             FileAuditActivity = body["file_audit_activity"] is JsonValue activity
                 && activity.TryGetValue<bool>(out var enabledActivity) && enabledActivity,

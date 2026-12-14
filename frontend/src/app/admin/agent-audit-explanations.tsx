@@ -56,6 +56,7 @@ const sourceExplanation: Record<string, string> = {
   "DNS Server": "dns_log",
   "DFS Replication": "dfsr_log",
   "Microsoft-Windows-LAPS/Operational": "laps_log",
+  "Microsoft-Windows-NTLM/Operational": "ntlm_log",
   "Microsoft-Windows-DNSServer/Audit": "dns_audit_log",
 };
 

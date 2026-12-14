@@ -9,6 +9,7 @@ public sealed record DcAuditGroup(string[] Channels, int[] EventIds, AuditRequir
 public static class DcAuditPlan
 {
     public const string SupportHeader = "X-SLI-DC-Audit-Plan";
+    public const string NtlmHeader = "X-SLI-DC-NTLM";
     public const string ChannelsHeader = "X-SLI-DC-Optional-Logs";
     public const string PowerShell = "Microsoft-Windows-PowerShell/Operational";
     public const string Scheduler = "Microsoft-Windows-TaskScheduler/Operational";
@@ -16,7 +17,7 @@ public static class DcAuditPlan
     public const string DnsServer = "DNS Server";
     // EvtChannelConfigEnabled excludes Application, System and Security. A role
     // channel may still be absent or refused by the local Windows Event Log API.
-    public const int MaxManagedChannels = 7;
+    public const int MaxManagedChannels = 8;
     public static bool CanEnableWindowsChannel(string? channel) =>
         channel is PowerShell or Scheduler or DirectoryService or DnsServer or DcCursor.DfsReplication || DcCursor.Optional(channel);
     public const string ScriptBlock = "powershell_script_block";
@@ -25,6 +26,9 @@ public static class DcAuditPlan
     public const string ReplicationRights = "replication_rights_sacl";
     public static readonly string[] SettingNames = [.. DcCursor.DfsChannels, ScriptBlock, ModuleLogging, GpoChildren, ReplicationRights];
     public static readonly string[] ExtendedSettingNames = [.. SettingNames, DcCursor.Laps, DcCursor.DnsAudit];
+
+    public static readonly string[] NtlmSettingNames = [.. ExtendedSettingNames, DcCursor.Ntlm];
+    public static readonly int[] NtlmEvents = [4022, 4023, 4030, 4031, 4032, 4033, 8004];
 
     private static AuditRequirement Item(string name, string suffix, int mask, int[]? detections = null, bool changes = false)
         => new(name, $"0cce{suffix}-69ae-11d9-bed3-505054503030", mask, detections, changes);
@@ -58,8 +62,11 @@ public static class DcAuditPlan
         ["powershell"] = new([PowerShell], [4100,4103,4104,40961,40962,53504], []),
         ["dns"] = new([DnsServer], [4016,5504], []),
         ["dfsr"] = new([DcCursor.DfsReplication], [2213,4012], []),
+        ["ntlm_dc"] = new([DcCursor.Ntlm], NtlmEvents, []),
         ["dc_laps"] = new([DcCursor.Laps], [10031,10043,10044], []),
         ["dns_records"] = new([DcCursor.DnsAudit], [513,514,515,516,517,518,519,520], []),
+        [DcLdapAudit.Group] = new([DcLdapAudit.Channel], DcLdapAudit.EventIds, []),
+        [DcKerberosCertificateAudit.Group] = new([DcKerberosCertificateAudit.Channel], DcKerberosCertificateAudit.EventIds, []),
         ["group_policy"] = new(["Security","System"], [5136,5137,5141,6144,6145,1058],
             [DirectoryChanges, Item("other_policy_change","9234",3)])
     };
@@ -80,4 +87,7 @@ public static class DcAuditPlan
 
     public static int[] EventIds(IEnumerable<string> groups) =>
         Selected(groups).SelectMany(group => group.EventIds).Distinct().Order().ToArray();
+
+    public static bool IsCollectionOnly(string group) => group is DcLdapAudit.Group or DcKerberosCertificateAudit.Group;
+    public static readonly int[] ExplicitEventIds = [.. DcLdapAudit.EventIds, .. DcKerberosCertificateAudit.EventIds];
 }

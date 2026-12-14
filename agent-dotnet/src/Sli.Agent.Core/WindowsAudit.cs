@@ -19,6 +19,7 @@ public interface IWindowsAuditApi
     string Ownership(IReadOnlyCollection<string> guids) => Ownership();
     bool IsSystem { get; }
     int? ReadDcSetting(string name) => throw new NotSupportedException();
+    DcLdapAudit.RegistryObservation ReadLdapAudit() => new(null, null, null);
     string DcSettingIdentity(string name) => name;
     string DcSettingOwnership(string name) => "unknown";
     void SetDcSetting(string name, int? expected, int? value) => throw new NotSupportedException();
@@ -72,20 +73,25 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     private void Save(JsonObject state) => files.WriteAtomic(StatePath, CanonicalJson.ToBytes(state));
     private JsonObject? _cached;
     private long _revision;
+    private bool _ldapSupported;
     private DateTimeOffset _checkedAt, _verifyUntil;
-    private bool _optionalLogs;
+    private bool _optionalLogs, _ntlm;
 
     public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now)
     {
         // Restart, changed assignment and command always force a fresh native read.
         // Brief readback checks also catch the next group-policy refresh after an apply.
         var cacheable = policy.AdDc is not null && policy.FileAuditMasks.Count == 0;
-        if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _revision == policy.Revision && now >= _checkedAt
-            && now > _verifyUntil && now - _checkedAt < (policy.Control.DcAuditGroups is null ? TimeSpan.FromDays(1) : TimeSpan.FromMinutes(10))) return (JsonObject)_cached.DeepClone();
+        var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1
+            ? TimeSpan.FromMinutes(10) : TimeSpan.FromDays(1);
+        if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1
+            && now >= _checkedAt && now > _verifyUntil && now - _checkedAt < maxAge) return (JsonObject)_cached.DeepClone();
         if (_cached is null || _revision != policy.Revision) _verifyUntil = now.AddMinutes(2);
         var report = ReconcileNow(policy, now);
         _cached = report["windows_audit"]?["management_state"]?.ToString() == "unknown" ? null : (JsonObject)report.DeepClone();
-        _revision = policy.Revision; _checkedAt = now; _optionalLogs = policy.OptionalDcLogs;
+        _revision = policy.Revision; _checkedAt = now;
+        _ldapSupported = policy.DcLdapAuditReportV1;
+        _optionalLogs = policy.OptionalDcLogs; _ntlm = policy.NtlmDcLog;
         return report;
     }
 
@@ -305,7 +311,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         }
         var report = new JsonObject { ["policy_revision"] = policy.Revision, ["management_state"] = management,
             ["command_line_enabled"] = commandKnown ? command == 1 : null, ["families"] = families };
-        var settings = new DcAuditSettings(directory, files, api).Reconcile(policy.AdDc is null ? null : policy.Control, policy.OptionalDcLogs);
+        var settings = new DcAuditSettings(directory, files, api).Reconcile(policy.AdDc is null ? null : policy.Control, policy.OptionalDcLogs, policy.NtlmDcLog);
         if (settings.Blocked && management != "unknown") report["management_state"] = "blocked";
         if (policy.AdDc is not null)
         {
@@ -314,6 +320,16 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             if (profile is not null)
                 report["dc_audit_groups"] = new JsonArray(profile.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray());
             report["dc_settings"] = settings.Rows;
+            if (policy.DcLdapAuditReportV1)
+            {
+                var ldap = api.ReadLdapAudit();
+                report[DcLdapAudit.ReportKey] = new JsonObject
+                {
+                    ["interface_events"] = ldap.InterfaceEvents,
+                    ["signing"] = ldap.Signing,
+                    ["channel_binding"] = ldap.ChannelBinding,
+                };
+            }
         }
         if (ws is not null && policy.WorkstationAuditReportV1)
         {

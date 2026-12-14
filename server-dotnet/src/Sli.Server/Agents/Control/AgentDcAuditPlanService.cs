@@ -15,7 +15,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
     internal static bool IsPlanKey(string key) => key is "dc_audit_groups" or "dc_audit_managed_event_channels" or AgentDcAuditConsent.RegistrationKey || OptionalPlanFlags.Contains(key);
     internal static readonly object Options = DcAuditPlan.Groups.Select(item => new
     {
-        group = item.Key, managed_event_channels = item.Value.Channels.Where(DcAuditPlan.CanEnableWindowsChannel).ToArray(),
+        group = item.Key, managed_event_channels = DcAuditPlan.IsCollectionOnly(item.Key) ? []
+            : item.Value.Channels.Where(DcAuditPlan.CanEnableWindowsChannel).ToArray(),
     }).ToArray();
 
     internal async Task<JsonElement> ExecuteAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonElement body,
@@ -41,29 +42,37 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             || live["config"] is not JsonObject config)
             throw new AgentControlException("agent_audit_plan_dc_required", 409);
         var report = agent["windows_audit"] as JsonObject;
-        bool supported = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
-        bool ready = supported && HasCurrentObservation(report, expected, agent["applied_policy_revision"]?.GetValue<long>(),
-            agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60, AgentControlJson.Now());
         var control = AgentDcAuditConsent.Effective(agent);
         var requested = ReadGroups(body.GetProperty("groups"));
+        bool ldap = requested.Contains(DcLdapAudit.Group);
+        bool supported = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
+        supported &= !ldap || agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true;
+        supported &= !requested.Contains(DcKerberosCertificateAudit.Group)
+            || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
+        bool current = HasCurrentObservation(report, expected, agent["applied_policy_revision"]?.GetValue<long>(),
+            agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60, AgentControlJson.Now())
+            && (!ldap || report?[DcLdapAudit.ReportKey] is JsonObject);
         var optional = DcAuditPlan.Channels(requested).Where(DcCursor.Optional).ToArray();
         var revoking = RevokedOptionalLogs(control, body.GetProperty("windows"));
-        bool unavailable = false;
         if (optional.Length != 0)
+            supported &= SupportsOptionalLogs(agent)
+                && (!optional.Contains(DcCursor.Ntlm) || SupportsNtlm(agent));
+        current &= supported;
+        bool unavailable = false;
+        if (current && optional.Length != 0)
         {
-            supported &= SupportsOptionalLogs(agent);
             var observations = (report?["dc_settings"] as JsonArray ?? []).OfType<JsonObject>();
             unavailable = optional.Any(name => !revoking.Contains(name) && !observations.Any(row => row["name"]?.ToString() == name
                 && row["state"]?.ToString() is "ok" or "missing" or "restored" && row["enabled"] is not null));
-            ready &= supported && !unavailable;
         }
+        bool ready = current && !unavailable;
         if (apply && !supported) throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
         if (apply && unavailable) throw new AgentControlException("agent_audit_channel_unavailable", 409);
         if (apply && !ready) throw new AgentControlException("agent_audit_plan_agent_check_pending", 409);
         var change = Plan(config, control, body.GetProperty("groups"), body.GetProperty("windows"));
         var plannedPolicy = control.DeepClone().AsObject();
         foreach (var (key, value) in change.Policy) plannedPolicy[key] = value?.DeepClone();
-        var tasks = ObserveTasks(change.Groups, report, plannedPolicy);
+        var tasks = ObserveTasks(change.Groups, current ? report : null, plannedPolicy);
         var definition = new JsonObject
         {
             ["agent_id"] = id.ToString("D"), ["policy_revision"] = expected,
@@ -120,6 +129,9 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         return DcAuditPlan.Groups.Keys.Where(selected.Contains).ToArray();
     }
 
+    internal static bool SupportsNtlm(JsonObject agent) =>
+        SupportsOptionalLogs(agent) && agent["rights_probe"]?["dc_ntlm_v1"]?.GetValue<bool>() == true;
+
     internal static bool SupportsOptionalLogs(JsonObject agent) =>
         agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true &&
         agent["rights_probe"]?["dc_optional_logs"]?.GetValue<bool>() == true;
@@ -131,7 +143,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         {
             definition,
             tasks = tasks.Select(task => new { task.group, checks = task.checks.Select(check => new
-                { check.name, check.state, check.policy_name, check.confirmed }) }),
+                { check.name, check.state, check.policy_name, check.confirmed, check.audit_level }) }),
         })));
 
     internal static bool HasCurrentObservation(JsonObject? report, long revision, long? applied, int intervalSeconds, DateTimeOffset now)
@@ -164,6 +176,17 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 if (Flag("audit_gpo_children_sacl")) rows.Add(Setting("gpo_children_sacl"));
             }
             if (task == "directory_changes" && Flag("audit_replication_rights_sacl")) rows.Add(Setting("replication_rights_sacl"));
+            if (task == DcLdapAudit.Group)
+            {
+                int? level = report?[DcLdapAudit.ReportKey]?["interface_events"]?.GetValue<int>();
+                rows.Add(new("ldap_interface_events", level is null ? "unknown" : level < 2 ? "missing" : "ok",
+                    null, level is null ? null : level >= 2, audit_level: level));
+                int? binding = report?[DcLdapAudit.ReportKey]?["channel_binding"]?.GetValue<int>();
+                rows.Add(new("ldap_cbt_events", binding is 1 or 2 ? "ok" : binding == 0 ? "missing" : "unknown",
+                    null, binding is null ? null : binding is 1 or 2));
+            }
+            // The current agent observes this channel, not the effective NTLM logging policies.
+            if (task == "ntlm_dc") rows.Add(new("ntlm_generation", "unknown", null, null));
             string[] states = ["managed_by_gpo", "conflict", "access_denied", "unavailable", "missing", "unknown", "restored"];
             return new TaskObservation(task, states.FirstOrDefault(state => rows.Any(row => row.state == state && row.confirmed != true)) ?? "ok", rows.ToArray());
         }).ToArray();
@@ -191,7 +214,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
 
     internal sealed record TaskObservation(string group, string state, TaskCheck[] checks);
     internal sealed record TaskCheck(string name, string state, string? policy_name, bool? confirmed = null,
-        string? enabled_at = null, int[]? detections = null, bool domain_changes = false);
+        string? enabled_at = null, int[]? detections = null, bool domain_changes = false, int? audit_level = null);
 
     // A log may disappear after a role change. Revoking consent must still be
     // possible without enabling collection again or widening its ID filter.
@@ -218,14 +241,15 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         var groupIds = collect.SelectMany(group => DcAuditPlan.Groups[group].EventIds).ToHashSet();
         var oldIds = effective.AllowEventIds?.ToHashSet();
         HashSet<int>? newIds = oldIds is not null ? oldIds.Union(groupIds).ToHashSet()
-            : addedChannels ? oldChannels.SelectMany(catalog.EventIds).Union(groupIds).ToHashSet() : null;
+            : addedChannels || groups.Any(DcAuditPlan.IsCollectionOnly)
+                ? oldChannels.SelectMany(catalog.EventIds).Except(DcAuditPlan.ExplicitEventIds).Union(groupIds).ToHashSet() : null;
         if (newIds is { Count: > 512 } || groupIds.Any(id => !catalog.KnownEventIds.Contains(id))) throw Invalid();
         bool idsChanged = newIds is not null && (oldIds is null || !newIds.SetEquals(oldIds));
         var collection = JsonSerializer.SerializeToNode(new
         {
             allow_event_ids_before = oldIds?.Order().ToArray(),
             allow_event_ids_after = newIds?.Order().ToArray(),
-            channels = DcCursor.SupportedChannels.Where(channel => proposed.Contains(channel) || oldChannels.Contains(channel))
+            channels = DcCursor.AllChannels.Where(channel => proposed.Contains(channel) || oldChannels.Contains(channel))
                 .Select(channel => new
                 {
                     name = channel, before = oldChannels.Contains(channel), after = newChannels.Contains(channel),
@@ -240,16 +264,20 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             assignment = config.DeepClone().AsObject();
             if (addedChannels)
             {
-                var shape = newChannels.Any(DcCursor.Optional) || effective.Channels.Keys.Any(DcCursor.Optional)
-                    ? DcCursor.SupportedChannels
-                    : newChannels.Contains(DcCursor.DfsReplication) || effective.Channels.ContainsKey(DcCursor.DfsReplication)
-                        ? DcCursor.DfsChannels : DcCursor.Channels;
+                var retained = newChannels.Union(effective.Channels.Keys).ToHashSet(StringComparer.Ordinal);
+                var core = retained.Any(DcCursor.NineChannelLog) ? DcCursor.SupportedChannels
+                    : retained.Contains(DcCursor.DfsReplication) ? DcCursor.DfsChannels
+                    : DcCursor.Channels.Skip(DcCursor.LegacyChannelCount).Any(retained.Contains)
+                        ? DcCursor.Channels : DcCursor.Channels.Take(DcCursor.LegacyChannelCount);
+                var shape = core.Concat(DcCursor.Extensions.Where(retained.Contains));
                 assignment["channels"] = new JsonObject(shape.Select(channel => KeyValuePair.Create(channel, (JsonNode?)JsonValue.Create(newChannels.Contains(channel)))));
             }
             if (idsChanged) assignment["allow_event_ids"] = JsonSerializer.SerializeToNode(newIds!.Order());
             _ = AgentAdDcValidator.NormalizePolicy(assignment, false);
         }
-        var wanted = WindowsPolicy(windows, groups, control);
+        var windowsGroups = groups.Where(group => !DcAuditPlan.IsCollectionOnly(group)).ToArray();
+        if (windowsGroups.Length == 0 && windows.ValueKind != JsonValueKind.Null) throw Invalid();
+        var wanted = WindowsPolicy(windows, windowsGroups, control);
         var policy = new JsonObject();
         foreach (var (key, value) in wanted)
             if (!JsonNode.DeepEquals(control[key] ?? (key.StartsWith("dc_", StringComparison.Ordinal) ? null : JsonValue.Create(false)), value))
@@ -277,7 +305,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         return new(groups, assignment, policy, collection, preview);
 
         int[] EventIds(string channel, HashSet<int>? allowed) => catalog.EventIds(channel)
-            .Where(id => allowed is null || allowed.Contains(id)).ToArray();
+            .Where(id => allowed?.Contains(id) ?? !DcAuditPlan.ExplicitEventIds.Contains(id)).ToArray();
     }
 
     private static JsonObject WindowsPolicy(JsonElement input, string[] groups, JsonObject current)

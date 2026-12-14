@@ -13,7 +13,7 @@ import { formatDateTime } from "../../shared/date-time";
 
 const state = vi.hoisted(() => ({ list: vi.fn(), action: vi.fn(), token: vi.fn(), accessRevision: "first", owner: false, capabilities: [] as string[], deploymentDirectory: vi.fn(), deploymentTemplates: vi.fn(), deploymentTokens: vi.fn(), deploymentIssue: vi.fn(), deploymentWaves: vi.fn(),
   configurePackage: vi.fn(), consoleSettings: vi.fn(), consoleTokens: vi.fn(), revokeConsoleToken: vi.fn(), setupStatus: vi.fn(), policyHistory: vi.fn(),
-  workstationAuditPlan: vi.fn(), npsAuditPlan: vi.fn() }));
+  dcAuditPlan: vi.fn(), workstationAuditPlan: vi.fn(), npsAuditPlan: vi.fn() }));
 const AccessRevision = createContext("first");
 vi.mock("../App", () => ({ useEffectiveAccess: () => ({ platform_owner: state.owner, capabilities: state.capabilities, subject: { type: "session", id: 1, username: "fixture-owner" }, evaluated_at_utc: useContext(AccessRevision) }), useTimeZone: () => ({ timeZone: "UTC" }) }));
 vi.mock("../../api/client", async (original) => ({ ...await original<typeof import("../../api/client")>(), api: {
@@ -22,6 +22,7 @@ vi.mock("../../api/client", async (original) => ({ ...await original<typeof impo
   createAgentGroupToken: (body: unknown) => state.deploymentIssue(body), agentUpdateWaves: () => state.deploymentWaves(),
   agents: (id?: string, after?: string) => state.list(id, after), agentAction: (kind: string, body: unknown) => state.action(kind, body), createAgentToken: (body: unknown) => state.token(body),
   agentPolicyHistory: (id: string, before: string) => state.policyHistory(id, before),
+  previewAgentAuditPlan: (body: unknown) => state.dcAuditPlan(body),
   previewWorkstationAuditPlan: (body: unknown) => state.workstationAuditPlan(body), npsAuditPlan: (body: unknown) => state.npsAuditPlan(body),
   setupStatus: () => state.setupStatus(),
   agentInstallPackage: () => state.consoleSettings(),
@@ -88,6 +89,27 @@ it("opens an authorized agent directly on Windows audit and supplies its server 
   fireEvent.click(drawer.getByRole("checkbox", { name: t("agents.auditPlan.dns") }));
   fireEvent.click(drawer.getByRole("checkbox", { name: t("agents.auditPlan.manage_windows_audit") }));
   expect(drawer.getByText(t("agents.auditWhy.manageChannels", { channels: "DNS Server" }))).toBeTruthy();
+});
+
+it("previews certificate mapping for a DC without requesting Windows changes", async () => {
+  const dc = { ...agent, machine_role: "domain_controller", audit_plan_ready: true, windows_audit: { dc_audit_support: "v1" },
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
+  state.list.mockResolvedValue({ items: [dc], audit_plan_options: [{ group: "kerberos_certificates", managed_event_channels: [] }] });
+  state.dcAuditPlan.mockResolvedValue({ requires_agent_update: true, can_apply: false, awaiting_current_report: false,
+    plan_sha256: "a".repeat(64), collection: { allow_event_ids_before: [104], allow_event_ids_after: [39, 40, 41, 104],
+      channels: [{ name: "System", before: true, after: true, event_ids_before: [104], event_ids_after: [39, 40, 41, 104] }] },
+    windows: { requested: false } });
+  window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
+  mount();
+  const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
+  await userEvent.click(drawer.getByRole("checkbox", { name: t("agents.auditPlan.kerberos_certificates") }));
+  expect(drawer.queryByRole("checkbox", { name: t("agents.auditPlan.manage_windows_audit") })).toBeNull();
+  await userEvent.click(drawer.getByRole("button", { name: t("agents.auditPlan.preview") }));
+  expect(state.dcAuditPlan).toHaveBeenCalledWith({ agent_id: agent.id, expected_revision: 2, groups: ["kerberos_certificates"], windows: null });
+  expect(await drawer.findByText("39, 40, 41, 104")).toBeTruthy();
+  expect(drawer.getByText(t("agents.auditPlan.collectionOnly"))).toBeTruthy();
+  expect(drawer.getByText(t("agents.auditPlan.upgrade"))).toBeTruthy();
+  expect((drawer.getByRole("button", { name: t("agents.auditPlan.apply") }) as HTMLButtonElement).disabled).toBe(true);
 });
 
 it("does not load the agent inventory or audit detail for a role without access.manage", async () => {

@@ -46,7 +46,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
 
     // A revoked DC role can only restore this agent's saved changes. Do not
     // inspect other channels or directory settings on a non-DC assignment.
-    internal (JsonArray Rows, bool Blocked) Reconcile(CollectionControl? control, bool optionalLogs = false)
+    internal (JsonArray Rows, bool Blocked) Reconcile(CollectionControl? control, bool optionalLogs = false, bool ntlm = false)
     {
         var rows = new JsonArray();
         var channels = DcAuditPlan.Channels(control?.DcAuditGroups ?? []);
@@ -54,9 +54,9 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         try { state = Load(); }
         catch (Exception error) when (error is not OperationCanceledException) { state = null; }
         var blocked = state is null;
-        foreach (string name in DcAuditPlan.ExtendedSettingNames)
+        foreach (string name in DcAuditPlan.NtlmSettingNames)
         {
-            bool inspect = control is not null && (optionalLogs || !DcCursor.Optional(name));
+            bool inspect = control is not null && (optionalLogs || !DcCursor.Optional(name)) && (name != DcCursor.Ntlm || ntlm);
             if (!inspect && state?.ContainsKey(name) != true) continue;
             bool selected = inspect && control is { ManageWindowsAudit: true, DcAuditGroups: not null }
                 && (name switch {

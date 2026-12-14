@@ -20,7 +20,7 @@ public sealed class ShortEventAdmissionPostgresTests
 
     internal static async Task RegisterDcAsync(NpgsqlConnection db, Guid agent, Guid host, long server,
         long domain, string hostName, string channel, CancellationToken ct, string? additionalChannel = null,
-        bool history = false, bool completePolicy = false)
+        bool history = false, bool completePolicy = false, string? thirdChannel = null)
     {
         await using var registry = new NpgsqlCommand("""
             insert into servers(id,domain_id,hostname,role,is_active) values(@server,@domain,@name,'domain_controller',true);
@@ -28,7 +28,8 @@ public sealed class ShortEventAdmissionPostgresTests
                 values(@agent,@host,repeat('c',64),@name,jsonb_build_array(jsonb_build_object('module_id','sli.windows.ad-dc','enabled',true,
                 'config',jsonb_build_object('source_name',@name,'connect_address',@name,'policy_revision','1',
                 'channels',(case when @complete then jsonb_build_object('Directory Service',false) else '{}'::jsonb end)
-                    || jsonb_build_object(@channel,true) || jsonb_build_object(@additional,true),
+                    || jsonb_build_object(@channel,true) || jsonb_build_object(@additional,true)
+                    || case when @third is null then '{}'::jsonb else jsonb_build_object(@third,true) end,
                 'channel_generations',jsonb_build_object(@channel,@host::text) ||
                     jsonb_build_object(@additional,@host::text))
                     || case when @complete then jsonb_build_object('batch_size',128,'initial_read_hours',0,'allow_event_ids',null)
@@ -42,6 +43,7 @@ public sealed class ShortEventAdmissionPostgresTests
         registry.Parameters.AddWithValue("server",server); registry.Parameters.AddWithValue("domain",domain);
         registry.Parameters.AddWithValue("name",hostName); registry.Parameters.AddWithValue("channel",channel);
         registry.Parameters.AddWithValue("additional",additionalChannel ?? channel);
+        registry.Parameters.AddWithValue("third", NpgsqlDbType.Text, (object?)thirdChannel ?? DBNull.Value);
         registry.Parameters.AddWithValue("history",history); registry.Parameters.AddWithValue("complete",completePolicy);
         await registry.ExecuteNonQueryAsync(ct);
     }
@@ -56,7 +58,7 @@ public sealed class ShortEventAdmissionPostgresTests
         IReadOnlyDictionary<string, string>? nativeFields = null, string? eventChannel = null,
         DateTimeOffset[]? allocatedAt = null, string[]? nativeTargetSids = null, bool history = false, string[]? nativeWorkstations = null, int? nativeVersion = null,
         string[]? nativeDomains = null, string nativeFailureSubStatus = "0xc000006a", string nativeCredentialStatus = "0xc000006a",
-        string? nativeKerberosStatus = null)
+        string? nativeKerberosStatus = null, string? ldapEndpoint = null)
     {
         var agent = registered?.Agent ?? Agent; var host = registered?.Host ?? hostId ?? Agent;
         var packet = packetId ?? Packet;
@@ -69,6 +71,7 @@ public sealed class ShortEventAdmissionPostgresTests
         foreach (int kind in kinds) {
             if(nativeTimestamps is not null) stamp=nativeTimestamps[natives.Count];
             string provider = powershell ? "Microsoft-Windows-PowerShell"
+                : channel == DcCursor.Ntlm ? kind is 4022 or 4023 ? "Microsoft-Windows-NTLM" : "Microsoft-Windows-Security-Netlogon"
                 : channel == "DFS Replication" ? "DFSR"
                 : channel == "Directory Service" ? "Microsoft-Windows-ActiveDirectory_DomainService"
                 : kind is 104 or 1102 or 1104 or 1108 ? "Microsoft-Windows-Eventlog"
@@ -103,7 +106,10 @@ public sealed class ShortEventAdmissionPostgresTests
                 : kind == 1104
                 ? "<UserData><FileIsFull xmlns='http://manifests.microsoft.com/win/2004/08/windows/eventlog'/></UserData>"
                 : $"<EventData>{fields}</EventData>";
+            if (kind == 2889 && ldapEndpoint is not null)
+                payload = $"<EventData>{new XElement("Data", ldapEndpoint)}<Data>hidden-ldap-name</Data><Data>1</Data></EventData>";
             string xml = $"<Event xmlns='{EventXml.Namespace}'><System><Provider Name='{provider}'/><EventID>{kind}</EventID>{version}<EventRecordID>{natives.Count+firstRecordId}</EventRecordID><TimeCreated SystemTime='{stamp}'/><Channel>{channel}</Channel><Computer>{hostName}</Computer></System>{payload}</Event>";
+            if (DcLdapAudit.Matches(kind, channel, provider)) xml = DcLdapAudit.Minimize(EventXml.ParseBounded(xml));
             natives.Add(EventXml.Parse(xml,hostName,hostName,channel));
         }
         string module = history ? "sli.windows.ad-dc-history" : "sli.windows.ad-dc";

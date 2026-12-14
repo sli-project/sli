@@ -167,6 +167,23 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
     }
 
     private static RegistryKey Machine() => RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+
+    public DcLdapAudit.RegistryObservation ReadLdapAudit()
+    {
+        const string ntds = @"SYSTEM\CurrentControlSet\Services\NTDS\";
+        return new(Read("Diagnostics", "16 LDAP Interface Events", 0, 5),
+            Read("Parameters", "LDAPServerIntegrity", 1, 2), Read("Parameters", "LdapEnforceChannelBinding", 0, 2));
+
+        static int? Read(string key, string value, int minimum, int maximum)
+        {
+            try { return ReadDword(ntds + key, value) is int observed && observed >= minimum && observed <= maximum ? observed : null; }
+            catch (Exception failure) when (failure is System.Security.SecurityException or UnauthorizedAccessException or IOException or AgentException)
+            {
+                return null;
+            }
+        }
+    }
+
     private static int? ReadDword(string path, string name)
     {
         using var root = Machine();

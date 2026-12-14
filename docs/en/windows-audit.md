@@ -106,6 +106,73 @@ MSI restores the assignment with its saved reading positions. Events may be
 missing if Windows overwrote the logs in the meantime. A new registration
 requires fresh consent for Windows changes.
 
+## Kerberos certificate mapping on a domain controller
+
+Select **Kerberos certificate mapping** in **Windows audit** to preview collection of
+39, 40 and 41 from **System**. Apply after a compatible MSI connects. The agent
+collects the event ID, time, controller and Windows severity. It leaves Windows
+settings under the domain administrator's control and omits certificate
+subjects, issuers, serial numbers, thumbprints and account identities.
+
+Event 39 records a missing strong mapping. Its severity distinguishes a warning
+from an error. Event 40 records a rejection in compatibility mode because the
+certificate predates the account. Event 41 records a rejection after a SID
+mismatch. These meanings apply to the modern provider. Microsoft lists 41,
+48 and 49 for Windows Server 2008 SP2 and 2008 R2 SP1. [Microsoft KB5014754](https://support.microsoft.com/en-us/servicing/os/windows-server/2022/05/kb5014754-certificate-based-authentication-changes-on-windows-domain-controllers)
+
+Authentication Policy events have a separate DC channel,
+`Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController`.
+Windows uses 105 and 106 for enforced denials of a TGT or service ticket, and
+305 and 306 for audit-mode observations. In the Security log, a failed service
+ticket request appears as 4769 with a nonzero failure code. Windows reserves 4773
+and does not generate it. [Microsoft Learn on Authentication Policies](https://learn.microsoft.com/en-us/windows-server/security/credentials-protection-and-management/authentication-policies-and-authentication-policy-silos), [Microsoft Learn on event 4773](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4773)
+
+## NTLM on the domain controller
+
+Open **Administration → Agents → Windows audit** and select **NTLM on the
+domain controller**. The agent must confirm support for the
+`Microsoft-Windows-NTLM/Operational` channel. This adds only the selected
+log and event IDs. Enabling the Windows log requires separate permission.
+SLI leaves authentication policy unchanged. If records are absent, check
+Windows updates, domain NTLM auditing and enhanced logging on the source.
+An enabled log does not establish that Windows generates the relevant events.
+
+In **AD status → NTLM**, select the domain and period. The counts represent
+log records. One request may appear on several systems. The report and CSV
+require the selected domain and basic identity, security and technical access.
+SLI checks event access for each controller and channel. CSV requires export
+permission for both AD status and the events report.
+
+Under **Current collection and diagnostic settings**, check the assignment,
+log state and check time. The agent does not measure effective NTLM logging
+policies, so coverage remains partial even when records arrive. Administrators
+can open **Windows audit** from a controller row. After any change, wait for
+the next agent observation and refresh the report.
+
+- **8004** records NTLM domain validation. The server is the Netlogon
+  secure-channel peer. The client supplies the workstation name. The event
+  alone does not confirm an accepted or rejected sign-in.
+- **4022 and 4023** are inbound requests on the controller as a receiving
+  server. The warning level does not determine signing.
+- **4030 and 4031** cover forwarded requests on the account-domain side,
+  **4032 and 4033** on the server-domain side.
+- **8001** is recorded by the initiating computer. Collecting from a controller
+  alone cannot show outgoing requests from all workstations.
+
+**SIGN negotiated** and **SIGN absent** use bit `0x10` in `NegotiatedFlags`.
+The `ALWAYS_SIGN` flag alone is insufficient. **Flags unreadable** means
+the enhanced event lacks a verified flag value, for example because its
+template version is unknown. **No coverage** applies to 8004, which lacks
+this information. Without records for a period, signing is unknown. This
+compatibility report does not prove that application data was signed.
+The agent excludes messages, usernames, session data and authentication material.
+
+See [Windows NTLM auditing](https://support.microsoft.com/en-us/servicing/os/windows/2025/07/overview-of-ntlm-auditing-enhancements-in-windows-11-version-24h2-and-windows-server-2025),
+[signing flags in KB5135557](https://support.microsoft.com/en-us/servicing/os/windows/docs/2026/11/kb5135557-ntlm-signing-security-improvements)
+and [event 8004](https://learn.microsoft.com/en-us/defender-for-identity/deploy/configure-windows-event-collection).
+The signing article describes the side of 4022 differently from Microsoft's
+enhanced audit table. The report uses the inbound server event template.
+
 ## Workstation
 
 Open **Configure workstation audit** in the **Windows audit policy** tab. The
@@ -133,6 +200,12 @@ cannot enable the PowerShell channel or script block logging.
    settings where it still owns the change. The grant is specific to the
    registration and assigned log profile. Verify the result on the card.
 
+Event 31017 indicates that the local SMB client rejected an insecure guest
+logon. Its channel is `Microsoft-Windows-SMBClient/Security`. Microsoft lists
+Windows 11 24H2 and Windows Server 2025 as prerequisites for enabling SMB
+guest auditing. The DC collection tasks leave this client channel out.
+[Microsoft Learn on SMB guest audit](https://learn.microsoft.com/en-us/windows-server/storage/file-server/enable-insecure-guest-logons-smb2-and-smb3#audit-insecure-guest-logons)
+
 ## Network Policy Server
 
 In the standard beta, the **Remote access** module is outside the visible
@@ -157,6 +230,28 @@ assignment.
 **RADIUS Accounting** shows the last read result for an assigned source that
 the server already admits. Server role installation, Accounting paths,
 and external service configuration remain with the NPS administrator.
+
+## LDAP audit on a domain controller
+
+In **Windows audit policy**, select **LDAP audit**, preview the plan, and check
+that it adds 2889, 3039, 3074 and 3075 from **Directory Service**. A compatible
+MSI must check in before you can apply the plan. The plan preserves collection
+already assigned to the controller. The agent reads the LDAP registry settings
+and leaves Windows settings under the control of the domain administrator.
+
+Check the reported **LDAP interface diagnostics** level. Level 2 or above
+allows Windows to log individual unsigned binds. Review the potential increase
+in event volume with the controller's policy owner. An absent or unreadable
+registry value is shown as unknown. [Microsoft Learn on LDAP signing](https://learn.microsoft.com/en-us/troubleshoot/windows-server/identity/enable-ldap-signing-in-windows-server)
+
+In **AD state → LDAP audit**, select a domain and a period. The report shows
+retained observations and current collection separately. Event 3039 records a
+channel-binding validation failure. Events 3074 and 3075 flag compatibility
+problems under enforcement. Windows version, updates, diagnostic level and
+effective policy affect event availability. An empty report establishes only
+that no observations were received for the selected period and scope. The
+address available for 2889 can belong to a proxy or load balancer.
+[Microsoft Learn on LDAP channel binding](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/ldap-channel-binding)
 
 ## Other Windows roles
 

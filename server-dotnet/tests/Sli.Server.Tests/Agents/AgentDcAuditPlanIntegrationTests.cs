@@ -156,12 +156,13 @@ public sealed class AgentDcAuditPlanIntegrationTests
         var control = new AgentClientControlService(audit, TimeProvider.System);
         var simulatedWindows = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
-        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false)
+        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false)
         {
             await using var tx = await app.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(app, tx, ct);
             var subject = await identities.AuthenticateAsync(app, tx, certificate, false, ct);
-            var wire = await control.CheckInAsync(app, tx, subject, ct, dcAuditClientV1: true, optionalLogs: optionalLogs);
+            var wire = await control.CheckInAsync(app, tx, subject, ct, dcAuditClientV1: true, optionalLogs: optionalLogs,
+                dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm);
             Assert.Equal(optionalLogs, wire["dc_optional_logs"]?.GetValue<bool>() == true);
             var policy = AgentPolicy.Parse(wire, agent.ToString("D"), EventCatalog.Load());
             await control.ReportAsync(app, tx, subject, policy.Report("active"), ct);
@@ -266,7 +267,31 @@ public sealed class AgentDcAuditPlanIntegrationTests
         await Send("/policy", new { agent_id = agent, expected_revision = revision + 4,
             collection_policy = new { manage_windows_audit = true } }, HttpStatusCode.Conflict, "agent_audit_plan_required");
 
-        var newLogs = new { agent_id = agent, expected_revision = revision + 4,
+        var ldapRequest = new { agent_id = agent, expected_revision = revision + 4,
+            groups = new[] { DcLdapAudit.Group }, windows = (object?)null };
+        var ldapPreview = await Send("/audit-plan", ldapRequest, HttpStatusCode.OK);
+        Assert.True(ldapPreview["requires_agent_update"]!.GetValue<bool>());
+        await CheckInAndReport(ldap: true);
+        var beforeLdap = await State();
+        ldapPreview = await Send("/audit-plan", ldapRequest, HttpStatusCode.OK);
+        Assert.True(ldapPreview["can_apply"]!.GetValue<bool>());
+        Assert.False(ldapPreview["windows"]!["requested"]!.GetValue<bool>());
+        Assert.Contains(Assert.Single(ldapPreview["tasks"]!.AsArray())!["checks"]!.AsArray(),
+            check => check!["name"]!.ToString() == "ldap_interface_events" && check["audit_level"]!.GetValue<int>() == 2);
+        int writes = simulatedWindows.Writes.Count;
+        await Send("/audit-plan/apply", new { ldapRequest.agent_id, ldapRequest.expected_revision, ldapRequest.groups,
+            ldapRequest.windows, plan_sha256 = ldapPreview["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        var ldapApplied = await CheckInAndReport(ldap: true);
+        Assert.Equal(revision + 5, ldapApplied.Revision);
+        Assert.All(DcLdapAudit.EventIds, code => Assert.Contains(code, AdDcConfig.Parse(ldapApplied.AdDc!, EventCatalog.Load()).AllowEventIds!));
+        var savedLdap = await State();
+        Assert.Equal(2, savedLdap["report"]![DcLdapAudit.ReportKey]!["interface_events"]!.GetValue<int>());
+        Assert.True(JsonNode.DeepEquals(beforeLdap["control"], savedLdap["control"]));
+        Assert.Equal(writes, simulatedWindows.Writes.Count);
+        var withoutLdap = await CheckInAndReport();
+        Assert.DoesNotContain(AdDcConfig.Parse(withoutLdap.AdDc!, EventCatalog.Load()).AllowEventIds!, DcLdapAudit.EventIds.Contains);
+
+        var newLogs = new { agent_id = agent, expected_revision = ldapApplied.Revision,
             groups = new[] { "dc_laps" }, windows = new { audit_event_channels = true } };
         var unsupported = await Send("/audit-plan", newLogs, HttpStatusCode.OK);
         Assert.True(unsupported["requires_agent_update"]!.GetValue<bool>());
@@ -275,33 +300,60 @@ public sealed class AgentDcAuditPlanIntegrationTests
             plan_sha256 = unsupported["plan_sha256"]!.ToString() }, HttpStatusCode.Conflict, "agent_audit_plan_agent_upgrade");
         simulatedWindows.Absent = DcCursor.DnsAudit;
         await CheckInAndReport(optionalLogs: true);
-        var absent = await Send("/audit-plan", new { newLogs.agent_id, newLogs.expected_revision,
-            groups = new[] { "dns_records" }, newLogs.windows }, HttpStatusCode.OK);
+        var dnsRecords = new { newLogs.agent_id, newLogs.expected_revision, groups = new[] { "dns_records" }, newLogs.windows };
+        var absent = await Send("/audit-plan", dnsRecords, HttpStatusCode.OK);
         Assert.True(absent["channel_unavailable"]!.GetValue<bool>());
         Assert.False(absent["can_apply"]!.GetValue<bool>());
+
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        await using (var ageReadback = new NpgsqlCommand("""
+            update public.sli_agents set windows_audit =
+                windows_audit || '{"checked_at":"2020-01-01T00:00:00Z","reported_at":"2020-01-01T00:00:00Z"}'::jsonb
+            where id=@id
+            """, owner))
+        {
+            ageReadback.Parameters.AddWithValue("id", agent);
+            Assert.Equal(1, await ageReadback.ExecuteNonQueryAsync(ct));
+        }
+        var staleWindows = await Send("/audit-plan", dnsRecords, HttpStatusCode.OK);
+        Assert.False(staleWindows["can_apply"]!.GetValue<bool>());
+        Assert.True(staleWindows["awaiting_current_report"]!.GetValue<bool>());
+        Assert.Null(staleWindows["channel_unavailable"]);
+        Assert.All(Assert.Single(staleWindows["tasks"]!.AsArray())!["checks"]!.AsArray(),
+            check => Assert.Equal("unknown", check!["state"]!.ToString()));
+        await Send("/audit-plan/apply", new { dnsRecords.agent_id, dnsRecords.expected_revision, dnsRecords.groups, dnsRecords.windows,
+            plan_sha256 = staleWindows["plan_sha256"]!.ToString() }, HttpStatusCode.Conflict, "agent_audit_plan_agent_check_pending");
+        await CheckInAndReport(optionalLogs: true);
         var ready = await Send("/audit-plan", newLogs, HttpStatusCode.OK);
         Assert.True(ready["can_apply"]!.GetValue<bool>());
         await Send("/audit-plan/apply", new { newLogs.agent_id, newLogs.expected_revision, newLogs.groups, newLogs.windows,
             plan_sha256 = ready["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
-        var newPolicy = await CheckInAndReport(optionalLogs: true);
+        var newPolicy = await CheckInAndReport(optionalLogs: true, ldap: true);
         Assert.True(newPolicy.AdDc!["channels"]![DcCursor.Laps]!.GetValue<bool>());
         Assert.False(newPolicy.AdDc["channels"]![DcCursor.DnsAudit]!.GetValue<bool>());
+        Assert.All(DcLdapAudit.EventIds, id => Assert.Contains(id, AdDcConfig.Parse(newPolicy.AdDc, EventCatalog.Load()).AllowEventIds!));
+        Assert.Equal(2, (await State())["report"]![DcLdapAudit.ReportKey]!["interface_events"]!.GetValue<int>());
         Assert.Equal([DcCursor.Laps], newPolicy.Control.DcAuditManagedEventChannels);
         Assert.Contains(DcCursor.Laps, simulatedWindows.Writes);
         Assert.DoesNotContain(DcCursor.DnsAudit, simulatedWindows.Writes);
 
         var savedModules = (await State())["modules"]!.DeepClone();
+        var beforeLdapMsi = await CheckInAndReport(optionalLogs: true);
+        Assert.True(JsonNode.DeepEquals(newPolicy.AdDc["channels"], beforeLdapMsi.AdDc!["channels"]));
+        Assert.Contains(10031, AdDcConfig.Parse(beforeLdapMsi.AdDc!, EventCatalog.Load()).AllowEventIds!);
+        Assert.DoesNotContain(AdDcConfig.Parse(beforeLdapMsi.AdDc!, EventCatalog.Load()).AllowEventIds!, DcLdapAudit.EventIds.Contains);
+        Assert.Null((await State())["report"]![DcLdapAudit.ReportKey]);
         var downgraded = await CheckInAndReport(optionalLogs: false);
         Assert.Null(downgraded.AdDc);
         Assert.False(downgraded.Control.ManageWindowsAudit);
         Assert.Null(downgraded.Control.DcAuditGroups);
         Assert.True(JsonNode.DeepEquals(savedModules, (await State())["modules"]));
-        var resumed = await CheckInAndReport(optionalLogs: true);
+        var resumed = await CheckInAndReport(optionalLogs: true, ldap: true);
         Assert.True(JsonNode.DeepEquals(newPolicy.AdDc, resumed.AdDc));
         Assert.Equal([DcCursor.Laps], resumed.Control.DcAuditManagedEventChannels);
         simulatedWindows.Absent = DcCursor.Laps;
         manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
-        await CheckInAndReport(optionalLogs: true);
+        await CheckInAndReport(optionalLogs: true, ldap: true);
         var revokeLog = new { agent_id = agent, expected_revision = newPolicy.Revision,
             newLogs.groups, windows = new { audit_event_channels = false } };
         var revokePreview = await Send("/audit-plan", revokeLog, HttpStatusCode.OK);
@@ -309,10 +361,59 @@ public sealed class AgentDcAuditPlanIntegrationTests
         await Send("/audit-plan/apply", new { revokeLog.agent_id, revokeLog.expected_revision, revokeLog.groups, revokeLog.windows,
             plan_sha256 = revokePreview["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
         simulatedWindows.Absent = null;
-        var revoked = await CheckInAndReport(optionalLogs: true);
+        var revoked = await CheckInAndReport(optionalLogs: true, ldap: true);
         Assert.Empty(revoked.Control.DcAuditManagedEventChannels);
         Assert.True(JsonNode.DeepEquals(newPolicy.AdDc, revoked.AdDc));
         Assert.Equal(0, simulatedWindows.ReadDcSetting(DcCursor.Laps));
+
+        var certificatePlan = new { agent_id = agent, expected_revision = revoked.Revision,
+            groups = new[] { DcKerberosCertificateAudit.Group }, windows = (object?)null };
+        var oldAgent = await Send("/audit-plan", certificatePlan, HttpStatusCode.OK);
+        Assert.True(oldAgent["requires_agent_update"]!.GetValue<bool>());
+        Assert.False(oldAgent["can_apply"]!.GetValue<bool>());
+        await Send("/audit-plan/apply", new { certificatePlan.agent_id, certificatePlan.expected_revision, certificatePlan.groups,
+            certificatePlan.windows, plan_sha256 = oldAgent["plan_sha256"]!.ToString() }, HttpStatusCode.Conflict, "agent_audit_plan_agent_upgrade");
+        await CheckInAndReport(optionalLogs: true, ldap: true, certificates: true);
+        var existing = await State();
+        int existingWrites = simulatedWindows.Writes.Count;
+        var confirm = await Send("/audit-plan", certificatePlan, HttpStatusCode.OK);
+        Assert.True(confirm["can_apply"]!.GetValue<bool>());
+        Assert.False(confirm["windows"]!["requested"]!.GetValue<bool>());
+        await Send("/audit-plan/apply", new { certificatePlan.agent_id, certificatePlan.expected_revision, certificatePlan.groups,
+            certificatePlan.windows, plan_sha256 = confirm["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        var certificatesApplied = await CheckInAndReport(optionalLogs: true, ldap: true, certificates: true);
+        var selectedIds = AdDcConfig.Parse(certificatesApplied.AdDc!, EventCatalog.Load()).AllowEventIds!;
+        Assert.All(DcKerberosCertificateAudit.EventIds, id => Assert.Contains(id, selectedIds));
+        Assert.True(JsonNode.DeepEquals(revoked.AdDc!["channels"], certificatesApplied.AdDc!["channels"]));
+        Assert.True(JsonNode.DeepEquals(existing["control"], (await State())["control"]));
+        Assert.Equal(existingWrites, simulatedWindows.Writes.Count);
+        var older = await CheckInAndReport(optionalLogs: true, ldap: true);
+        Assert.True(JsonNode.DeepEquals(certificatesApplied.AdDc["channels"], older.AdDc!["channels"]));
+        Assert.Equal(selectedIds.Except(DcKerberosCertificateAudit.EventIds).Order(),
+            AdDcConfig.Parse(older.AdDc!, EventCatalog.Load()).AllowEventIds!.Order());
+        Assert.True(JsonNode.DeepEquals(certificatesApplied.AdDc,
+            (await CheckInAndReport(optionalLogs: true, ldap: true, certificates: true)).AdDc));
+
+        var ntlmPlan = new { agent_id = agent, expected_revision = certificatesApplied.Revision,
+            groups = new[] { "ntlm_dc" }, windows = new { audit_event_channels = true } };
+        var oldClient = await Send("/audit-plan", ntlmPlan, HttpStatusCode.OK);
+        Assert.False(oldClient["can_apply"]!.GetValue<bool>());
+        await CheckInAndReport(true, true, true, ntlm: true);
+        var ntlmPreview = await Send("/audit-plan", ntlmPlan, HttpStatusCode.OK);
+        Assert.True(ntlmPreview["can_apply"]!.GetValue<bool>());
+        Assert.Contains(Assert.Single(ntlmPreview["tasks"]!.AsArray())!["checks"]!.AsArray(),
+            check => check!["name"]!.ToString() == "ntlm_generation" && check["state"]!.ToString() == "unknown");
+        await Send("/audit-plan/apply", new { ntlmPlan.agent_id, ntlmPlan.expected_revision, ntlmPlan.groups,
+            ntlmPlan.windows, plan_sha256 = ntlmPreview["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        var activeNtlm = await CheckInAndReport(true, true, true, ntlm: true);
+        Assert.True(activeNtlm.AdDc!["channels"]![DcCursor.Ntlm]!.GetValue<bool>());
+        Assert.Equal([DcCursor.Ntlm], activeNtlm.Control.DcAuditManagedEventChannels);
+        Assert.Equal(1, simulatedWindows.ReadDcSetting(DcCursor.Ntlm));
+        var previousClient = await CheckInAndReport(true, true, true, ntlm: false);
+        Assert.Null(previousClient.AdDc);
+        Assert.Null(previousClient.Control.DcAuditGroups);
+        var restoredNtlm = await CheckInAndReport(true, true, true, ntlm: true);
+        Assert.True(JsonNode.DeepEquals(activeNtlm.AdDc, restoredNtlm.AdDc));
     }
 
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
@@ -335,6 +436,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
         }
         public string? Absent { get; set; }
         public int? ReadDcSetting(string name) => name == Absent ? throw new NotSupportedException() : settings.GetValueOrDefault(name, 0);
+        public DcLdapAudit.RegistryObservation ReadLdapAudit() => new(2, 1, 0);
         public void SetDcSetting(string name, int? expected, int? value)
         {
             Assert.Equal(expected, ReadDcSetting(name));

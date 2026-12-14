@@ -18,7 +18,7 @@ public sealed record AdDcConfig(
     int? InitialReadHours)
 {
     /// <summary>The channels named by the normalized policy in rotation order.</summary>
-    public IReadOnlyList<string> RotationChannels => DcCursor.SupportedChannels.Where(Channels.ContainsKey).ToList();
+    public IReadOnlyList<string> RotationChannels => DcCursor.AllChannels.Where(Channels.ContainsKey).ToList();
 
     public const int MaxPayloadBytes = 44 * 1024;
     /// <summary>The largest single record that fits an otherwise empty packet; a bigger one is reported as a marker.</summary>
@@ -33,10 +33,13 @@ public sealed record AdDcConfig(
 
     public static IReadOnlyList<string> PolicyChannels(JsonObject? configured)
     {
-        if (configured?.Any(p => DcCursor.Optional(p.Key)) == true) return DcCursor.SupportedChannels;
-        if (configured?.ContainsKey(DcCursor.DfsReplication) == true) return DcCursor.DfsChannels;
+        if (configured is null) return DcCursor.Channels;
         var legacy = DcCursor.Channels.Take(DcCursor.LegacyChannelCount).ToArray();
-        return configured?.Count == legacy.Length && legacy.All(configured.ContainsKey) ? legacy : DcCursor.Channels;
+        var extra = DcCursor.Extensions.Where(configured.ContainsKey).ToArray();
+        var core = configured.Any(p => DcCursor.NineChannelLog(p.Key)) ? DcCursor.SupportedChannels
+            : configured.ContainsKey(DcCursor.DfsReplication) ? DcCursor.DfsChannels
+            : configured.Count - extra.Length == legacy.Length && legacy.All(configured.ContainsKey) ? legacy : DcCursor.Channels;
+        return extra.Length == 0 ? core : [.. core, .. extra];
     }
 
     /// <summary><c>null</c> means <c>"all"</c>: no lower time bound on the first read.</summary>
@@ -76,7 +79,7 @@ public sealed record AdDcConfig(
             if (config["channel_generations"] is not JsonObject items) throw Invalid();
             foreach (var (channel, generation) in items)
             {
-                if (!DcCursor.SupportedChannels.Contains(channel) || !JsonRead.TryString(generation, out var text) || string.IsNullOrWhiteSpace(text) || JsonRead.CodePoints(text) > 128) throw Invalid();
+                if (!DcCursor.AllChannels.Contains(channel) || !JsonRead.TryString(generation, out var text) || string.IsNullOrWhiteSpace(text) || JsonRead.CodePoints(text) > 128) throw Invalid();
                 generations[channel] = text;
             }
         }
@@ -84,7 +87,8 @@ public sealed record AdDcConfig(
         if (config.ContainsKey("channels") && channelConfig is null) throw Invalid();
         // Preserve the signed shape of legacy policies. The extra channels stay disabled.
         var shape = PolicyChannels(channelConfig);
-        if (shape.Count == DcCursor.SupportedChannels.Count && channelConfig?.Count != shape.Count) throw Invalid();
+        if ((shape.Any(DcCursor.NineChannelLog) || shape.Any(DcCursor.Extensions.Contains))
+            && channelConfig?.Count != shape.Count) throw Invalid();
         var channels = shape.ToDictionary(name => name, name => !DcCursor.Optional(name));
         if (channelConfig is not null)
         {

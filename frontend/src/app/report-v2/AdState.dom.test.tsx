@@ -8,6 +8,7 @@ import definitions from "../../../../server-dotnet/src/Sli.Server/Ad/report-defi
 import { api } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import { localeRuntime, setLocale } from "../../i18n";
+import * as appContext from "../App";
 import { ReportRenderer } from "./ReportRenderer";
 
 const dnsBasis = {
@@ -357,15 +358,15 @@ it("names the missing portion of an empty privileged membership period", async (
   expect(screen.queryByRole("table", { name: "Privileged membership" })).toBeNull();
 });
 
-it("reports the access limit when there are no visible replication observations", async () => {
-  window.history.replaceState(null, "", "/app/report/ad.infrastructure?domain=2&tab=replication_events");
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "replication_events"
-    ? { ...result([], { replication_events: [] }), state: "partial", coverage: { scope_limited: true } }
+it.each(["replication_events", "ldap_audit", "ntlm_events"])("reports the access limit when %s has no visible observations", async tab => {
+  window.history.replaceState(null, "", `/app/report/ad.infrastructure?domain=2&tab=${tab}`);
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === tab
+    ? { ...result([], { [tab]: [] }), state: "partial", coverage: { scope_limited: true } }
     : result(controls));
   renderReport();
   expect(await screen.findByText("The report covers sources you can access. Coverage for other sources is undetermined.")).toBeTruthy();
-  expect(screen.queryByText(/No replication events were received/)).toBeNull();
-  expect(screen.queryByRole("table", { name: "Replication" })).toBeNull();
+  expect(screen.queryByText(/No replication events were received|No LDAP observations were received|No NTLM observations for this period/)).toBeNull();
+  expect(screen.queryByRole("table")).toBeNull();
 });
 
 it("shows replication observations separately from current checks and only loads them on demand", async () => {
@@ -400,4 +401,75 @@ it("shows replication observations separately from current checks and only loads
   expect(window.location.search).toContain("domain=2");
   await chooseOption(screen.getByLabelText("Период", { selector: "button" }), "30d");
   expect(await screen.findByText(/нет событий репликации/)).toBeTruthy();
+});
+
+it("opens LDAP observations on demand and keeps missing diagnostics separate from historical counts", async () => {
+  setLocale("ru");
+  const insecure = { row_id: "1", client_ip: "192.0.2.14", event_id: 2889, observation: "unsigned_sasl", occurrences: 2, observed_at_utc: observed };
+  const compat = { row_id: "2", event_id: 3075, observation: "cbt_missing_compat", occurrences: 1, observed_at_utc: observed };
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "ldap_audit"
+    ? { ...result([], { ldap_audit: params.get("period") === "30d" ? [] : [insecure, compat] }),
+      state: "partial", coverage: { policy_incomplete: true, ldap_sources: [{ controller: "dc.example.test", state: "logging_low", level: 1 }] } }
+    : result(controls));
+  renderReport();
+  const tab = await screen.findByRole("tab", { name: "Аудит LDAP" });
+  expect(vi.mocked(api.reportV2Data).mock.calls.some(([, p]) => p.get("tab") === "ldap_audit")).toBe(false);
+  await userEvent.click(tab);
+  const table = await screen.findByRole("table", { name: "Аудит LDAP" });
+  expect(within(table).getByText("192.0.2.14")).toBeTruthy();
+  expect(within(table).getByText("SASL-привязка без подписи")).toBeTruthy();
+  expect(within(table).getByText("Совместимость: CBT отсутствует")).toBeTruthy();
+  expect(screen.getByText(/Текущие настройки сбора или диагностики подтверждены не для всех доступных контроллеров/)).toBeTruthy();
+  expect(screen.queryByRole("link", { name: /CSV|Аудит Windows/ })).toBeNull();
+  await userEvent.click(screen.getByText("Текущее состояние сбора и диагностики"));
+  expect(screen.getByText(/dc.example.test · уровень диагностики ниже 2/)).toBeTruthy();
+  expect(screen.getByText("Получено записей за период — 3.")).toBeTruthy();
+  expect(screen.queryByText(/16 LDAP Interface Events/)).toBeNull();
+  await chooseOption(screen.getByLabelText("Период", { selector: "button" }), "30d");
+  expect(await screen.findByText("За выбранный период не получено наблюдений LDAP.")).toBeTruthy();
+});
+
+it("loads NTLM by request and keeps four signing states distinct from event level", async () => {
+  setLocale("ru");
+  const events = ["negotiated", "absent", "unparsed", "not_available"].map((signing, i) => ({
+    row_id: String(i), client: "ws.example.test", target: "server.example.test", controller: "dc.example.test",
+    event_id: [4023, 4022, 4032, 8004][i], observation: ["receiving_server", "receiving_server", "server_dc", "domain"][i],
+    signing, occurrences: 1, observed_at_utc: observed,
+  }));
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "ntlm_events"
+    ? { ...result([], { ntlm_events: events }), state: "partial", coverage: { policy_incomplete: true } } : result(controls));
+  renderReport();
+  const tab = await screen.findByRole("tab", { name: "NTLM" });
+  expect(vi.mocked(api.reportV2Data).mock.calls.some(([, p]) => p.get("tab") === "ntlm_events")).toBe(false);
+  await userEvent.click(tab);
+  expect(await screen.findByText("SIGN согласован")).toBeTruthy();
+  expect(screen.getAllByText("Приём на контроллере")).toHaveLength(2);
+  for (const state of ["SIGN отсутствует", "Флаги не разобраны", "Нет покрытия", "4023", "8004"])
+    expect(screen.getByText(state)).toBeTruthy();
+  expect(screen.getByText(/Покрытие неполное/)).toBeTruthy();
+  expect(screen.getByRole("link", { name: /CSV/ }).getAttribute("href")).toContain("tab=ntlm_events");
+});
+
+it("separates stale NTLM settings from received records and opens only the permitted agent", async () => {
+  setLocale("ru");
+  vi.spyOn(appContext, "useEffectiveAccess").mockReturnValue({ capabilities: ["access.manage"], subject: { coarse_role: "admin" } } as ReturnType<typeof appContext.useEffectiveAccess>);
+  const id = "d12d0459-eed3-471c-92ae-142bf03234c7";
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "ntlm_events"
+    ? { ...result([], { ntlm_events: [{ row_id: "1", client: "pc.example.test", target: "peer.example.test",
+      controller: "dc.example.test", event_id: 8004, observation: "domain", signing: "not_available", occurrences: 8, observed_at_utc: observed }] }),
+      state: "partial", coverage: { policy_incomplete: true, ntlm_sources: [
+        { controller: "dc.example.test", agent_id: id, state: "stale" },
+        { controller: "dc2.example.test", state: "channel_disabled", channel_enabled: false, checked_at: observed },
+      ] } }
+    : result(controls));
+  renderReport();
+  await userEvent.click(await screen.findByRole("tab", { name: "NTLM" }));
+  expect(await screen.findByText("Получено записей за период — 8.")).toBeTruthy();
+  await userEvent.click(screen.getByText("Текущее состояние сбора и диагностики"));
+  expect(screen.getByText(/dc.example.test · нет свежей проверки/)).toBeTruthy();
+  expect(screen.getByText(/dc2.example.test · сбор назначен · журнал выключен/)).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Агенты → Аудит Windows" }).getAttribute("href"))
+    .toBe(`/app/agents?agent_id=${id}&configure=audit`);
+  await userEvent.click(screen.getByText("Как настроить источник и проверить результат"));
+  expect(screen.getByText(/Log Enhanced Domain-wide NTLM Logs/)).toBeTruthy();
 });

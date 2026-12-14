@@ -24,7 +24,7 @@ public sealed class EventCatalog
         _identities = events.Where(item => item!["layer"]!.GetValue<string>() is "fact" or "summary")
             .Select(item => (item!["channel"]!.GetValue<string>(), item["provider"]!.GetValue<string>().ToLowerInvariant(), item["event_id"]!.GetValue<int>()))
             .ToHashSet();
-        Channels = DcCursor.SupportedChannels.Where(channel => _identities.Any(item => item.Channel == channel)).ToArray();
+        Channels = DcCursor.AllChannels.Where(channel => _identities.Any(item => item.Channel == channel)).ToArray();
         // Old signed policies may still list not_collected events. Accept the policy, but never send those events.
         KnownEventIds = events.Select(item => item!["event_id"]!.GetValue<int>()).ToHashSet();
         _replicationRights = events.Where(item => item!["event_id"]!.GetValue<int>() == 4662)

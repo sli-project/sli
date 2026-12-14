@@ -61,7 +61,10 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         {
             "controls" when request.Action == "detail" => await AdParameterHistory.DetailAsync(db, request, ct),
             "parameter_changes"=>await AdParameterHistory.ChangesAsync(db,request,ct),
+            "ntlm_events" when fields(["identity_basic", "technical", "security"]) => await AdNtlmEvents.ReadAsync(db, request, configuration, ct),
+            "ntlm_events" => throw new AdAccessException("report_field_categories_not_allowed"),
             "replication_events" => await AdReplicationEvents.ReadAsync(db, request, configuration, ct),
+            "ldap_audit" => await AdLdapAuditEvents.ReadAsync(db, request, configuration, ct),
             "spn_collisions"=>await AdInfrastructureExtras.SpnAsync(db,request,ct),
             "privileged_changes"=>await AdInfrastructureExtras.PrivilegedAsync(db,request,ct),
             "changes"=>await AdSnapshotHistory.ReadAsync(db,request,configuration,ct),
@@ -91,7 +94,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
     {
         var result = Result(request.Key, "empty", coverage: Coverage([]));
         result["filtered_count"] = 0;
-        if (request.Tab is "changes" or "replication_events") result["collections"]![request.Tab] = new JsonArray();
+        if (request.Tab is "changes" or "replication_events" or "ldap_audit" or "ntlm_events") result["collections"]![request.Tab] = new JsonArray();
         return result;
     }
     internal static async Task<List<JsonObject>> Snapshots(NpgsqlConnection db, string family, long[] domains, CancellationToken ct,

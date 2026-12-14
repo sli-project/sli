@@ -77,6 +77,22 @@ public sealed class LegacyProjectionTests
         Assert.Equal(4624, summary["event_id"]!.GetValue<long>());
     }
 
+    [Fact]
+    public void Reserved_event_uses_only_its_historical_summary_and_never_changes_the_current_catalog()
+    {
+        var row = Round2RawEvent();
+        row["event_id"] = 4773;
+        var current = LegacySemantics.Entry(row)!.DeepClone();
+        var summary = LegacySemantics.Summary(row);
+        AssertRound2SummaryOnly(summary);
+        Assert.Equal("medium", summary["final_risk"]!.ToString());
+        Assert.Equal("important", summary["tier"]!.ToString());
+        Assert.Equal("info", current["severity"]!.ToString());
+        Assert.True(JsonNode.DeepEquals(current, LegacySemantics.Entry(row)));
+        row["channel"] = "System";
+        Assert.NotEqual(summary["label"]!.ToString(), LegacySemantics.Summary(row)["label"]?.ToString());
+    }
+
     [Fact] public void Summary_matches_frozen_Python_vectors_without_releasing_raw_fields()
     {
         using var stream = typeof(LegacyProjectionTests).Assembly.GetManifestResourceStream("Sli.Server.Tests.Compatibility.legacy-source.json")!;

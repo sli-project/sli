@@ -23,6 +23,27 @@ public static class EventXml
 
     private static readonly XNamespace Ns = Namespace;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly string[] ProvenanceFields = ["EventID", "Version", "Level", "Task", "Opcode",
+        "Keywords", "EventRecordID", "Channel", "Computer"];
+
+    // Use the same projection at the capture and admission boundaries for
+    // events that deliberately omit provider data and the System user SID.
+    public static XElement KeepSystemEvidence(XElement root)
+    {
+        var original = root.Element(Ns + "System") ?? throw new EventXmlException("xml_malformed");
+        var system = new XElement(Ns + "System");
+        AddAttributes("Provider", "Name", "Guid");
+        foreach (string name in ProvenanceFields)
+            if (original.Element(Ns + name) is { HasElements: false } value) system.Add(new XElement(value.Name, value.Value));
+        AddAttributes("TimeCreated", "SystemTime");
+        return new XElement(Ns + "Event", system);
+
+        void AddAttributes(string name, params string[] attributes)
+        {
+            var value = original.Element(Ns + name);
+            if (value is not null) system.Add(new XElement(value.Name, attributes.Select(key => value.Attribute(key))));
+        }
+    }
 
     /// <summary>Bounded, DTD-free parse. Comments and processing instructions are dropped, as ElementTree does.</summary>
     public static XElement ParseBounded(string xml)

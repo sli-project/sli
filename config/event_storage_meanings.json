@@ -48,6 +48,290 @@
   },
   "events": [
     {
+      "event_id": 4022,
+      "channel": "Microsoft-Windows-NTLM/Operational",
+      "provider": "Microsoft-Windows-NTLM",
+      "kind": "Входящий запрос NTLM к контроллеру",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "RemoteClientMachine",
+          "sources": [
+            "RemoteClientMachine"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "NegotiatedFlags",
+          "sources": [
+            "NegotiatedFlags"
+          ],
+          "max_length": 10
+        }
+      ]
+    },
+    {
+      "event_id": 4023,
+      "channel": "Microsoft-Windows-NTLM/Operational",
+      "provider": "Microsoft-Windows-NTLM",
+      "kind": "Входящий запрос NTLM к контроллеру с предупреждением",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "RemoteClientMachine",
+          "sources": [
+            "RemoteClientMachine"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "NegotiatedFlags",
+          "sources": [
+            "NegotiatedFlags"
+          ],
+          "max_length": 10
+        }
+      ]
+    },
+    {
+      "event_id": 4030,
+      "channel": "Microsoft-Windows-NTLM/Operational",
+      "provider": "Microsoft-Windows-Security-Netlogon",
+      "kind": "Междоменный запрос NTLM на стороне учётной записи",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AccountMachine",
+          "sources": [
+            "AccountMachine"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "ServerName",
+          "sources": [
+            "ServerName"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "NegotiatedFlags",
+          "sources": [
+            "NegotiatedFlags"
+          ],
+          "max_length": 10
+        }
+      ]
+    },
+    {
+      "event_id": 4031,
+      "channel": "Microsoft-Windows-NTLM/Operational",
+      "provider": "Microsoft-Windows-Security-Netlogon",
+      "kind": "Междоменный запрос NTLM на стороне учётной записи с предупреждением",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AccountMachine",
+          "sources": [
+            "AccountMachine"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "ServerName",
+          "sources": [
+            "ServerName"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "NegotiatedFlags",
+          "sources": [
+            "NegotiatedFlags"
+          ],
+          "max_length": 10
+        }
+      ]
+    },
+    {
+      "event_id": 4032,
+      "channel": "Microsoft-Windows-NTLM/Operational",
+      "provider": "Microsoft-Windows-Security-Netlogon",
+      "kind": "Пересланный запрос NTLM на стороне сервера",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AccountMachine",
+          "sources": [
+            "AccountMachine"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "ServerName",
+          "sources": [
+            "ServerName"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "NegotiatedFlags",
+          "sources": [
+            "NegotiatedFlags"
+          ],
+          "max_length": 10
+        }
+      ]
+    },
+    {
+      "event_id": 4033,
+      "channel": "Microsoft-Windows-NTLM/Operational",
+      "provider": "Microsoft-Windows-Security-Netlogon",
+      "kind": "Пересланный запрос NTLM на стороне сервера с предупреждением",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AccountMachine",
+          "sources": [
+            "AccountMachine"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "ServerName",
+          "sources": [
+            "ServerName"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "NegotiatedFlags",
+          "sources": [
+            "NegotiatedFlags"
+          ],
+          "max_length": 10
+        }
+      ]
+    },
+    {
+      "event_id": 8004,
+      "channel": "Microsoft-Windows-NTLM/Operational",
+      "provider": "Microsoft-Windows-Security-Netlogon",
+      "kind": "Запрос проверки NTLM в домене",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "SChannelName",
+          "sources": [
+            "SChannelName"
+          ],
+          "max_length": 254
+        },
+        {
+          "name": "WorkstationName",
+          "sources": [
+            "WorkstationName"
+          ],
+          "max_length": 254
+        }
+      ]
+    },
+    {
+      "event_id": 39,
+      "channel": "System",
+      "provider": "Microsoft-Windows-Kerberos-Key-Distribution-Center",
+      "kind": "Нет надёжного сопоставления сертификата Kerberos",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "KdcLevel",
+          "sources": [
+            "$kdc_level"
+          ],
+          "max_length": 1
+        }
+      ]
+    },
+    {
+      "event_id": 40,
+      "channel": "System",
+      "provider": "Microsoft-Windows-Kerberos-Key-Distribution-Center",
+      "kind": "Сертификат Kerberos выдан до создания учётной записи",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "KdcLevel",
+          "sources": [
+            "$kdc_level"
+          ],
+          "max_length": 1
+        }
+      ]
+    },
+    {
+      "event_id": 41,
+      "channel": "System",
+      "provider": "Microsoft-Windows-Kerberos-Key-Distribution-Center",
+      "kind": "SID сертификата Kerberos отличается от SID учётной записи",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "KdcLevel",
+          "sources": [
+            "$kdc_level"
+          ],
+          "max_length": 1
+        }
+      ]
+    },
+    {
+      "event_id": 2889,
+      "channel": "Directory Service",
+      "provider": "Microsoft-Windows-ActiveDirectory_DomainService",
+      "kind": "Привязка LDAP без подписи или шифрования",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "LdapClientIp",
+          "sources": [
+            "$ldap_client_ip"
+          ],
+          "max_length": 45
+        },
+        {
+          "name": "LdapBindType",
+          "sources": [
+            "$ldap_bind_type"
+          ],
+          "max_length": 1
+        }
+      ]
+    },
+    {
+      "event_id": 3039,
+      "channel": "Directory Service",
+      "provider": "Microsoft-Windows-ActiveDirectory_DomainService",
+      "kind": "Ошибка проверки привязки канала LDAPS",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 3074,
+      "channel": "Directory Service",
+      "provider": "Microsoft-Windows-ActiveDirectory_DomainService",
+      "kind": "Диагностика совместимости LDAPS: некорректный CBT",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 3075,
+      "channel": "Directory Service",
+      "provider": "Microsoft-Windows-ActiveDirectory_DomainService",
+      "kind": "Диагностика совместимости LDAPS: CBT отсутствует",
+      "layer": "fact",
+      "fields": []
+    },
+    {
       "event_id": 10031,
       "channel": "Microsoft-Windows-LAPS/Operational",
       "provider": "Microsoft-Windows-LAPS",
@@ -4529,45 +4813,9 @@
       "event_id": 4773,
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",
-      "kind": "Ошибка запроса Kerberos service ticket",
-      "layer": "summary",
-      "fields": [
-        {
-          "name": "ServiceName",
-          "sources": [
-            "ServiceName"
-          ],
-          "max_length": 256
-        },
-        {
-          "name": "Status",
-          "sources": [
-            "Status",
-            "FailureCode"
-          ],
-          "max_length": 256
-        },
-        {
-          "name": "TicketOptions",
-          "sources": [
-            "TicketOptions"
-          ],
-          "max_length": 256
-        }
-      ],
-      "actor_fields": [
-        "TargetUserSid",
-        "TargetUserName"
-      ],
-      "actor_domain_fields": [
-        "TargetDomainName"
-      ],
-      "target_fields": [
-        "TargetServerName",
-        "ServiceName",
-        "$computer"
-      ],
-      "target_domain_fields": []
+      "kind": "Зарезервированный код ошибки запроса служебного билета Kerberos",
+      "layer": "not_collected",
+      "fields": []
     },
     {
       "event_id": 4776,

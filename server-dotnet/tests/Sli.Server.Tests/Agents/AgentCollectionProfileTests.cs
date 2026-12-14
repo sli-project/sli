@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
 using Sli.Agent.Core;
@@ -53,31 +54,88 @@ public sealed class AgentCollectionProfileTests
     {
         var catalog = EventCatalog.Load();
         var modules = AgentEnrollmentService.DefaultModules(null, "domain_controller", Host, "fixture", null);
-        var agent = new JsonObject {
+        var agent = new JsonObject
+        {
             ["id"] = Host.ToString(), ["policy_revision"] = 2, ["rights_probe"] = new JsonObject(),
             ["assigned_modules"] = modules, ["collection_policy"] = new JsonObject(),
         };
-        AgentPolicy Receive(bool current) => AgentPolicy.Parse(
-            AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: current, optionalLogs: current), Host.ToString(), catalog);
+        AgentPolicy Receive(bool current) => AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false,
+            dcAuditClientV1: current, optionalLogs: current, dcLdapAuditClientV1: current, dcCertificatesClientV1: current, ntlm: current), Host.ToString(), catalog);
         var original = modules.ToJsonString();
-        var initial = Receive(false);
-        Assert.NotNull(initial.AdDc);
-        var legacy = AdDcConfig.Parse(initial.AdDc, catalog);
+        var legacy = AdDcConfig.Parse(Assert.IsType<JsonObject>(Receive(false).AdDc), catalog);
         Assert.Equal(DcCursor.Channels, legacy.RotationChannels);
-        Assert.NotNull(legacy.AllowEventIds);
-        Assert.Contains(4624, legacy.AllowEventIds);
-        Assert.Contains(5136, legacy.AllowEventIds);
-        Assert.Contains(4794, legacy.AllowEventIds);
-        Assert.Empty(legacy.AllowEventIds.Intersect(new[] { 1058, 1988, 2042, 2087, 2088, 2095, 2213, 4012, 4930, 6144, 6145, 513, 514, 515, 516, 517, 518, 519, 520, 10031, 10043, 10044 }));
-        Assert.True(JsonNode.DeepEquals(initial.AdDc, Receive(true).AdDc));
-        var plan = AgentDcAuditPlanService.Plan(initial.AdDc, agent["collection_policy"]!.AsObject(),
-            System.Text.Json.JsonSerializer.SerializeToElement(new[] { "replication", "group_policy", "dfsr" }),
-            System.Text.Json.JsonSerializer.SerializeToElement<object?>(null));
-        Assert.NotNull(plan.Config);
-        var expanded = AdDcConfig.Parse(plan.Config, catalog);
-        Assert.True(expanded.Channels[DcCursor.DfsReplication]);
-        Assert.Empty(new[] { 1058, 2087, 2213, 4012, 4930, 6144, 6145 }.Except(expanded.AllowEventIds!));
+        var ids = Assert.IsAssignableFrom<IReadOnlyCollection<int>>(legacy.AllowEventIds);
+        Assert.Contains(4624, ids);
+        Assert.Contains(5136, ids);
+        Assert.Contains(4794, ids);
+        Assert.Empty(ids.Intersect(new[] { 1058, 1988, 2042, 2087, 2088, 2095, 2213, 4012, 4930, 6144, 6145,
+            513, 514, 515, 516, 517, 518, 519, 520, 10031, 10043, 10044 }));
+        Assert.Empty(ids.Intersect(DcAuditPlan.NtlmEvents));
+        Assert.DoesNotContain(4773, ids);
+        Assert.DoesNotContain(ids, DcAuditPlan.ExplicitEventIds.Contains);
+        Assert.True(JsonNode.DeepEquals(Receive(false).AdDc, Receive(true).AdDc));
+        var plan = AgentDcAuditPlanService.Plan(Receive(true).AdDc!, agent["collection_policy"]!.AsObject(),
+            JsonSerializer.SerializeToElement(new[] { "replication", "group_policy", "dfsr", DcLdapAudit.Group, DcKerberosCertificateAudit.Group }),
+            JsonSerializer.SerializeToElement<object?>(null));
+        var expanded = AdDcConfig.Parse(Assert.IsType<JsonObject>(plan.Config), catalog);
+        Assert.Equal(DcCursor.DfsChannels, expanded.RotationChannels);
+        Assert.Empty(new[] { 1058, 2087, 2213, 4012, 4930, 6144, 6145 }.Concat(DcAuditPlan.ExplicitEventIds).Except(expanded.AllowEventIds!));
         Assert.Equal(original, modules.ToJsonString());
+    }
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(6)]
+    [InlineData(7)]
+    [InlineData(9)]
+    public void Independent_dc_capabilities_filter_only_the_response_and_restore_the_original_checkpoint(int core)
+    {
+        var catalog = EventCatalog.Load();
+        foreach (bool extension in new[] { false, true })
+        {
+            var channels = DcCursor.SupportedChannels.Take(core).ToDictionary(name => name, _ => true);
+            if (extension) channels.Add(DcCursor.Ntlm, true);
+            int[] ids = [4624, .. DcAuditPlan.ExplicitEventIds, .. (extension ? DcAuditPlan.NtlmEvents : Array.Empty<int>())];
+            var config = JsonSerializer.SerializeToNode(new { source_name = "fixture", connect_address = "localhost",
+                channels, allow_event_ids = ids });
+            var checkpoint = new DcCursor();
+            checkpoint.Progress.Add(channels.Keys.Last(), new ChannelProgress(42, "saved", "fixture"));
+            var agent = new JsonObject
+            {
+                ["id"] = Host.ToString(), ["policy_revision"] = 7, ["source_host_id"] = Host.ToString(),
+                ["assigned_modules"] = new JsonArray(new JsonObject
+                    { ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true, ["config"] = config }),
+                ["runtime_resume"] = new JsonObject { [AdDcModule.ModuleId] =
+                    new JsonObject { ["generation"] = "fixture", ["cursor_after"] = checkpoint.ToCursor().ToJson() } },
+                ["rights_probe"] = new JsonObject(), ["collection_policy"] = new JsonObject(),
+            };
+            var original = agent.ToJsonString();
+            for (int mask = 0; mask < 32; mask++)
+            {
+                bool plan = (mask & 1) != 0, optional = (mask & 2) != 0, ntlm = (mask & 4) != 0;
+                bool ldap = (mask & 8) != 0, certificates = (mask & 16) != 0;
+                var response = AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: plan, optionalLogs: optional,
+                    dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm);
+                var policy = AgentPolicy.Parse(response, Host.ToString(), catalog);
+                Assert.Equal(plan && optional && ntlm, policy.NtlmDcLog);
+                Assert.Equal(plan && ldap, policy.DcLdapAuditReportV1);
+                var cursors = response["runtime_handoff"]!["cursors"]!.AsObject();
+                bool compatible = (core < 7 || plan) && (core < 9 || plan && optional) && (!extension || plan && optional && ntlm);
+                Assert.Equal(compatible, policy.AdDc is not null);
+                Assert.Equal(compatible, cursors.ContainsKey(AdDcModule.ModuleId));
+                if (compatible)
+                {
+                    Assert.True(JsonNode.DeepEquals(agent["runtime_resume"], cursors));
+                    var delivered = AdDcConfig.Parse(policy.AdDc, catalog);
+                    Assert.Equal(channels.Keys, delivered.RotationChannels);
+                    Assert.Contains(4624, delivered.AllowEventIds!);
+                    Assert.All(DcLdapAudit.EventIds, id => Assert.Equal(plan && ldap, delivered.AllowEventIds!.Contains(id)));
+                    Assert.All(DcKerberosCertificateAudit.EventIds, id => Assert.Equal(plan && certificates, delivered.AllowEventIds!.Contains(id)));
+                    Assert.All(DcAuditPlan.NtlmEvents, id => Assert.Equal(extension, delivered.AllowEventIds!.Contains(id)));
+                }
+                Assert.Equal(original, agent.ToJsonString());
+            }
+        }
     }
 
     [Fact]

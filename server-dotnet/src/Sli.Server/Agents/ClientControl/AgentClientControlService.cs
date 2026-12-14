@@ -22,7 +22,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     { await using var command=new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_agent_update_waves'))",db,tx);await command.ExecuteNonQueryAsync(ct); }
     public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
-        bool optionalLogs = false)
+        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -40,7 +40,13 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         optionalLogs &= dcAuditClientV1 &&
             (agent["assigned_modules"]!.AsArray().OfType<JsonObject>().Any(item => item["module_id"]?.ToString() == AdDcModule.ModuleId)
                 || agent["collection_policy"]?["dc_audit_groups"] is JsonArray);
-        var result=AgentClientPolicy.CheckIn(agent,fileHook,dcAuditClientV1,workstationAuditClientV1,workstationAdmitted,optionalLogs);
+        bool liveDc = dcAuditClientV1 && agent["machine_role"]?.ToString() is (null or "domain_controller")
+            && AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), AdDcModule.ModuleId)?["enabled"]?.GetValue<bool>() == true;
+        dcLdapAuditClientV1 &= liveDc;
+        dcCertificatesClientV1 &= liveDc;
+        ntlm &= optionalLogs && liveDc;
+        var result=AgentClientPolicy.CheckIn(agent,fileHook,dcAuditClientV1,workstationAuditClientV1,workstationAdmitted,optionalLogs,
+            dcLdapAuditClientV1,dcCertificatesClientV1,ntlm);
         result[AgentPolicy.ModuleReportingSupported] = true;
         if (agent["rights_probe"]?["windows_product_type"] is null) result["windows_product_type_required"] = true;
         if (agent["rights_probe"]?["windows_product_type"]?.ToString() is null or "WinNT") result["windows_product_requested"] = true;
@@ -72,6 +78,9 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         var removed = new List<string>();
         TrackAuditSupport("dc_audit_client_v1", dcAuditClientV1);
         TrackAuditSupport("dc_optional_logs", optionalLogs);
+        TrackAuditSupport("dc_ldap_audit_client_v1", dcLdapAuditClientV1);
+        TrackAuditSupport(DcKerberosCertificateAudit.CapabilityKey, dcCertificatesClientV1);
+        TrackAuditSupport("dc_ntlm_v1", ntlm);
         TrackAuditSupport(AgentWorkstationAuditConsent.CapabilityKey, workstationAuditClientV1);
         await AgentNpsAuditPlanService.PrepareCheckInAsync(db, tx, configuration, agent, result, npsAuditClientV1, added, removed, ct);
         if (added.Count != 0 || removed.Count != 0)

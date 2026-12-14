@@ -5,15 +5,20 @@ using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents.Control;
 using Sli.Server.Agents.FileAudit;
+using Sli.Server.Agents.Ingress;
 namespace Sli.Server.Agents.ClientControl;
 internal sealed record ClientPolicyReport(JsonObject Output, JsonObject Probe, long? AppliedRevision, string? AppliedState,
     bool Acknowledged, JsonObject? ProbeResult);
 internal static class AgentClientPolicy
 {
-    internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool workstationAdmitted = false, bool optionalLogs = false)
+    internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false,
+        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false)
     {
+        dcLdapAuditClientV1 &= dcAuditClientV1;
+        dcCertificatesClientV1 &= dcAuditClientV1;
         optionalLogs &= dcAuditClientV1;
-        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1, optionalLogs);
+        ntlm &= optionalLogs;
+        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1, optionalLogs, ntlm);
         AgentWorkstationAuditConsent.Limit(effective, agent, workstationAuditClientV1, workstationAdmitted);
         var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(JsonSerializer.SerializeToElement(effective)).GetRawText())!.AsObject();
         if(!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
@@ -22,10 +27,24 @@ internal static class AgentClientPolicy
             ["collection_policy"]=control,["eventlog_diagnostics_supported"]=true,["delivery_diagnostics_supported"]=true };
         if (dcAuditClientV1) result["dc_audit_report_v1"] = true;
         if (optionalLogs) result["dc_optional_logs"] = true;
+        if (ntlm) result["dc_ntlm_v1"] = true;
         if (workstationAuditClientV1) result["workstation_audit_report_v1"] = true;
+        if (dcLdapAuditClientV1) result["dc_ldap_audit_report_v1"] = true;
+        var unavailable = AgentDcAuditConsent.UnavailableExplicitIds(dcLdapAuditClientV1, dcCertificatesClientV1);
+        if (unavailable.Length > 0)
+        {
+            // These profiles add IDs within existing channels. Strip IDs only
+            // from the wire copy and preserve the signed shape and checkpoint.
+            foreach (var module in result["assigned_modules"]!.AsArray().OfType<JsonObject>())
+                if (module["module_id"]?.ToString() is AgentAdDcValidator.Live or AgentAdDcValidator.History
+                    && module["config"]?["allow_event_ids"] is JsonArray ids)
+                    for (int i = ids.Count - 1; i >= 0; i--)
+                        if (ids[i] is JsonValue id && id.TryGetValue<int>(out int code) && unavailable.Contains(code))
+                            ids.RemoveAt(i);
+        }
         if(agent["source_host_id"] is JsonValue host && JsonRead.TryString(host,out var source) && source.Length>0)
             result["runtime_handoff"]=new JsonObject { ["source_host_id"]=source,["cursors"]=agent["runtime_resume"]?.DeepClone() ?? new JsonObject() };
-        AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1, optionalLogs);
+        AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1, optionalLogs, ntlm);
         if (fileAuditHook && agent["file_audit"] is JsonObject audit && audit["request"] is JsonObject { Count: > 0 } request
             && (request["command"]?["action"]?.ToString() != "check" || request["config"]?["source_kind"]?.ToString() == "workstation"
                 || FileAuditResult.OfferCheck(agent, audit)))

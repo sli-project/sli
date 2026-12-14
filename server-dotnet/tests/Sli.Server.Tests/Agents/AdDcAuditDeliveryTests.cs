@@ -75,6 +75,60 @@ public sealed class AdDcAuditDeliveryTests
     }
 
     [Fact]
+    public void Kerberos_certificate_events_require_opt_in_and_admission_rejects_the_unreduced_body()
+    {
+        const string channel = DcKerberosCertificateAudit.Channel;
+        const string provider = DcKerberosCertificateAudit.Provider;
+        const string privateMarker = "private-certificate-fixture";
+        var ids = DcKerberosCertificateAudit.EventIds;
+        var raw = ids.Select((id, offset) =>
+        {
+            var xml = EventXml.ParseBounded(Native(id, channel, provider, offset + 1, "CertificateThumbprint", privateMarker));
+            xml.Element(Event + "System")!.Add(new XElement(Event + "Level", id == 39 ? 3 : 2),
+                new XElement(Event + "Security", new XAttribute("UserID", Sid)));
+            xml.Element(Event + "EventData")!.Add(new XElement(Event + "Data", new XAttribute("Name", "CertificateSubject"), privateMarker));
+            return xml.ToString(SaveOptions.DisableFormatting);
+        }).ToArray();
+        var ordinary = new JsonObject
+        {
+            ["source_name"] = Source, ["connect_address"] = Source,
+            ["channels"] = new JsonObject { ["Security"] = false, [channel] = true, ["Directory Service"] = false },
+        };
+        var selected = ordinary.DeepClone().AsObject();
+        selected["allow_event_ids"] = new JsonArray(ids.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray());
+        var source = new FixedSource(_ => [.. raw, Native(41, channel, "Microsoft-Windows-Kernel-Power", 4, null, null),
+            Native(41, channel, "Kdcsvc", 5, null, null)]);
+        var catalog = EventCatalog.Load();
+        Sample Capture(JsonObject policy) => new AdDcModule(Host, AdDcConfig.Parse(policy, catalog), source, catalog)
+            .Collect(null, Now, channel).Sample!;
+        var omitted = Capture(ordinary);
+        Assert.Empty(omitted.Payload["records"]!.AsArray());
+        Assert.Equal(5, omitted.FilteredCount);
+        var sample = Capture(selected);
+        Assert.DoesNotContain(privateMarker, sample.Payload.ToJsonString());
+        Assert.DoesNotContain(Sid, sample.Payload.ToJsonString());
+        Assert.Equal(2, sample.FilteredCount);
+        var signedPolicy = AgentAdDcValidator.NormalizePolicy(selected, false);
+        var rows = AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, signedPolicy, Source);
+        Assert.Equal(ids, rows.Select(row => row!["event_id"]!.GetValue<int>()));
+        Assert.Equal(ids.Length, AgentAdDcValidator.RevalidateAdmitted(Bind(sample, 1), sample.Payload, Source).Count);
+        foreach (var row in rows.OfType<JsonObject>())
+        {
+            var projection = Direct4624Projection.Create(row);
+            var compact = Assert.IsType<ShortEventRow>(ShortEventRow.Create(500, 7, row, projection, 17));
+            Assert.Empty(projection.Data);
+            Assert.Null(compact.Actor);
+            Assert.Equal(projection.EventKind == 39 ? "3" : "2", Assert.Single(compact.Fields).Value);
+        }
+        var unrestrictedPolicy = AgentAdDcValidator.NormalizePolicy(ordinary, false);
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, unrestrictedPolicy, Source));
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, null, Source));
+        sample.Payload["records"]![0]!["payload"] = EventXml.Parse(raw[0], Source, Source, channel);
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, signedPolicy, Source));
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.RevalidateAdmitted(Bind(sample, 1), sample.Payload, Source));
+    }
+
+    [Fact]
     public void DefaultDcPolicyRotatesThroughAllSixChannelsAndTheServerAcceptsTheirRecords()
     {
         var events = new (string Channel, int Id, string Provider)[] {
@@ -238,6 +292,62 @@ public sealed class AdDcAuditDeliveryTests
         Assert.Throws<ProtocolException>(() => AgentAdDcValidator.RevalidateAdmitted(Bind(first,1), first.Payload, Source));
     }
 
+    [Theory]
+    [InlineData(3)]
+    [InlineData(6)]
+    [InlineData(7)]
+    [InlineData(9)]
+    public void Ntlm_is_a_named_extension_and_only_v0_typed_metadata_is_signed(int size)
+    {
+        var settings = new JsonObject {
+            ["source_name"] = Source, ["connect_address"] = Source,
+            ["channels"] = new JsonObject(DcCursor.SupportedChannels.Take(size).Select(name =>
+                KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(false)))) { [DcCursor.Ntlm] = true }
+        };
+        var events = new List<string>();
+        string Raw(int id, string provider, int version, params (string Name, string Value)[] fields)
+        {
+            var root = XElement.Parse(Native(id, DcCursor.Ntlm, provider, events.Count + 1, "UserName", "private-fixture"));
+            root.Element(Event + "System")!.Add(new XElement(Event + "Version", version));
+            foreach (var item in fields) root.Element(Event + "EventData")!.Add(
+                new XElement(Event + "Data", new XAttribute("Name", item.Name), item.Value));
+            return root.ToString(SaveOptions.DisableFormatting);
+        }
+        const string ntlm = "Microsoft-Windows-NTLM", netlogon = "Microsoft-Windows-Security-Netlogon";
+        events.Add(Raw(8004, netlogon, 0, ("SChannelName","peer"), ("WorkstationName","claimed"), ("NegotiatedFlags","0")));
+        events.Add(Raw(4023, ntlm, 0, ("RemoteClientMachine","reported"), ("NegotiatedFlags","0xe2888215")));
+        events.Add(Raw(4022, ntlm, 0, ("NegotiatedFlags","32768")));
+        events.Add(Raw(4030, netlogon, 0, ("AccountMachine","client"), ("ServerName","target")));
+        events.Add(Raw(4031, netlogon, 0, ("NegotiatedFlags","0xXYZ")));
+        events.Add(Raw(4032, netlogon, 0, ("NegotiatedFlags","0"), ("NegotiatedFlags","16")));
+        events.Add(Raw(4033, netlogon, 1, ("NegotiatedFlags","0"), ("AccountMachine","private-fixture")));
+        events.Add(Raw(8001, ntlm, 0));
+        events.Add(Raw(8004, ntlm, 0));
+        events.Add(Raw(4022, netlogon, 0));
+
+        var catalog = EventCatalog.Load();
+        var module = new AdDcModule(Host, AdDcConfig.Parse(settings, catalog), new FixedSource(_ => events.ToArray()), catalog);
+        var sample = module.Collect(null, Now).Sample!;
+        var bound = Bind(sample, 1) with { RecordCount = 7 };
+        var policy = AgentAdDcValidator.NormalizePolicy(settings, false);
+        var rows = AgentAdDcValidator.Validate(bound, sample.Payload, policy, Source);
+        Assert.Equal(7, rows.Count);
+        Assert.Equal(3, (int)sample.FilteredCount);
+        Assert.DoesNotContain("private-fixture", sample.Payload.ToJsonString());
+        Assert.Contains("peer", rows[0]!.ToJsonString());
+        Assert.Contains("claimed", rows[0]!.ToJsonString());
+        Assert.Contains("0xE2888215", rows[1]!.ToJsonString());
+        Assert.Contains("0x00008000", rows[2]!.ToJsonString());
+        Assert.Contains("target", rows[3]!.ToJsonString());
+        foreach (int index in new[] { 0, 3, 4, 5, 6 }) Assert.DoesNotContain("NegotiatedFlags", rows[index]!.ToJsonString());
+        Assert.Equal(size + 1, sample.Payload["context"]!["ad_dc"]!["channels"]!.AsObject().Count);
+        Assert.Equal(10, DcCursor.Parse(sample.CursorAfter).Progress[DcCursor.Ntlm].RecordId);
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(bound, sample.Payload, null, Source));
+        Assert.Equal(7, AgentAdDcValidator.RevalidateAdmitted(bound, sample.Payload, Source).Count);
+        sample.Payload["records"]![0]!["payload"] = EventXml.Parse(events[0], Source, Source, DcCursor.Ntlm);
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.RevalidateAdmitted(bound, sample.Payload, Source));
+    }
+
     private static JsonArray Receive(string channel, params string[] native)
     {
         var settings = new JsonObject {
@@ -255,7 +365,8 @@ public sealed class AdDcAuditDeliveryTests
         var packet = sample.Payload;
         return new Envelope("00000000-0000-4000-8000-000000000001", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Host,
             sample.ModuleId, sample.ModuleVersion, sample.PolicyRevision, sample.Channel, sample.Generation, sequence,
-            sample.CursorBefore, sample.CursorAfter, CollectionPacket.Contract, Packets.Digest(packet), 1, CanonicalJson.Length(packet),
+            sample.CursorBefore, sample.CursorAfter, CollectionPacket.Contract, Packets.Digest(packet), packet["records"]!.AsArray().Count,
+            CanonicalJson.Length(packet),
             packet["header"]!["observed_at_utc"]!.GetValue<string>(), sample.ContinuityState, sample.FilteredCount, sample.LostCount);
     }
 

@@ -63,7 +63,8 @@ public class AgentHttpClientTests
     public async Task AdvertisesAllAuditProfilesOnlyOnCheckIn()
     {
         var ct = CancellationToken.None;
-        string[] headers = [DcAuditPlan.SupportHeader, WorkstationAuditPlan.SupportHeader, NpsWindowsAudit.Header];
+        string[] headers = [DcAuditPlan.SupportHeader, WorkstationAuditPlan.SupportHeader, NpsWindowsAudit.Header,
+            DcAuditPlan.ChannelsHeader, DcLdapAudit.SupportHeader, DcKerberosCertificateAudit.SupportHeader];
         using var client = Client(new StubHandler((request, _) =>
         {
             foreach (string header in headers)

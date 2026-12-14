@@ -164,7 +164,7 @@ public static class AdV2Endpoints
                     : exportView?["columns"] as JsonArray ?? declaration["columns"]!.AsArray();
                 var exportRows=exportView.Text("source") is {} collection&&result["collections"]?[collection] is JsonArray collectionRows?collectionRows:result["items"]!.AsArray();
                 if(key=="ad.computers.v6"&&request.Tab=="checks")exportRows=Array(exportRows.OfType<JsonObject>().Select(r=>{var row=(JsonObject)r.DeepClone();row["objects"]=Array((r["objects"] as JsonArray??[]).Select(o=>o!.Text("name")));return row;}));
-                string csv = key=="ad.computers.v6"&&request.Tab=="computers"?AdInventoryRows.ComputerCsv(exportRows):key=="ad.infrastructure"&&request.Tab is not ("semantic" or "changes" or "spn_collisions" or "privileged_changes" or "replication_events")?AdInfrastructure.CsvControls(exportRows):Csv(exportColumns,exportRows);
+                string csv = key=="ad.computers.v6"&&request.Tab=="computers"?AdInventoryRows.ComputerCsv(exportRows):key=="ad.infrastructure"&&request.Tab is not ("semantic" or "changes" or "spn_collisions" or "privileged_changes" or "replication_events" or "ntlm_events")?AdInfrastructure.CsvControls(exportRows):Csv(exportColumns,exportRows);
                 byte[] body = [0xef, 0xbb, 0xbf, .. Encoding.UTF8.GetBytes(csv)]; c.Response.ContentType = "text/csv; charset=utf-8"; c.Response.ContentLength = body.Length;
                 c.Response.Headers.ContentDisposition = $"attachment; filename=\"sli-{key}.csv\""; c.Response.Headers["X-Sli-Export-Truncated"] = result["has_more"]!.GetValue<bool>() ? "true" : "false";
                 c.Response.Headers["X-Sli-Export-Rows"] = exportRows.Count.ToString(CultureInfo.InvariantCulture); await c.Response.Body.WriteAsync(body, ct); return;
@@ -236,6 +236,7 @@ public static class AdV2Endpoints
         int limit = (int)d["limits"]!.Int("default"); if (First("limit") is {} raw && !int.TryParse(raw, out limit) || limit < 1 || limit > d["limits"]!.Int("max")) throw new AdInputException("report_limit_invalid");
         string direction = First("direction") ?? "asc";
         if (!d["views"]!.AsArray().Any(v => v!.Text("key") == tab)) throw new AdInputException("report_tab_invalid");
+        if (tab == "ldap_audit" && action == "export") throw new AdInputException("active_directory_evidence_not_exportable");
         if (entityScoped && First("entity_id") is {} entityId)
         {
             if (q["entity_id"].Count != 1 || !long.TryParse(entityId, NumberStyles.None, CultureInfo.InvariantCulture, out long entity) || entity <= 0)

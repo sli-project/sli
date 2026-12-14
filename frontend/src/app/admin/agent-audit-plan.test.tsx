@@ -60,6 +60,22 @@ describe("DC audit plans", () => {
     expect(onSaved).toHaveBeenCalledOnce();
   });
 
+  it("masks a previous GPO status in the preview when the check-in expires", async () => {
+    vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+    const form = (reportCurrent: boolean) => <AgentAuditPlanControls agent={{ ...agent, audit_plan_ready: reportCurrent }}
+      canManage timeZone="UTC" onSaved={vi.fn()}/>;
+    const { rerender } = render(form(true));
+    fireEvent.click(checkbox("agents.auditPlan.powershell"));
+    fireEvent.click(button("agents.auditPlan.preview"));
+    await screen.findByRole("button", { name: t("agents.auditPlan.apply") });
+    expect(screen.getAllByText(t("agents.auditPlan.managed_by_gpo")).length).toBeGreaterThan(0);
+    rerender(form(false));
+    expect(button("agents.auditPlan.apply")).toHaveProperty("disabled", true);
+    expect(screen.getByText(t("agents.auditPlan.stale"))).toBeTruthy();
+    expect(screen.queryByText(t("agents.auditPlan.managed_by_gpo"))).toBeNull();
+    expect(screen.getAllByText(t("agents.auditPlan.unknown")).length).toBeGreaterThan(0);
+  });
+
   it("keeps operating-system changes, script text and event log consent separate and invalidates an old preview", async () => {
     const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
     render(<AgentAuditPlanControls agent={agent} options={managedOptions} canManage timeZone="UTC" onSaved={vi.fn()}/>);
@@ -170,5 +186,26 @@ it("can revoke an approved log even after the Windows role disappears", async ()
   fireEvent.click(button("agents.auditPlan.preview"));
   await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
     agent_id: agent.id, expected_revision: 7, groups: ["dns_records"], windows: { audit_event_channels: false },
+  }));
+});
+
+it("requires the NTLM-specific check-in and leaves OS consent off on the first preview", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const log = "Microsoft-Windows-NTLM/Operational";
+  const options = [{ group: "ntlm_dc", managed_event_channels: [log] }];
+  const previous: AgentItem = { ...agent, dc_optional_logs: true, windows_audit: {
+    policy_revision: 7, reported_at: "2026-12-13T10:00:00Z", management_state: "disabled",
+    command_line_enabled: null, families: {}, dc_audit_support: "v1",
+    dc_settings: [{ name: log, state: "ok", enabled: true }],
+  } };
+  const form = (value: AgentItem) => <AgentAuditPlanControls agent={value} options={options} canManage timeZone="UTC" onSaved={vi.fn()}/>;
+  const { rerender } = render(form(previous));
+  expect(checkbox("agents.auditPlan.ntlm_dc")).toHaveProperty("disabled", true);
+  rerender(form({ ...previous, dc_ntlm_v1: true }));
+  fireEvent.click(checkbox("agents.auditPlan.ntlm_dc"));
+  expect(checkbox("agents.auditPlan.manage_windows_audit")).toHaveProperty("checked", false);
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, groups: ["ntlm_dc"], windows: null,
   }));
 });
