@@ -24,7 +24,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
         bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool appControl = false, bool outlookNtlm = false, bool smbClient = false, bool workstationSigma = false,
-        bool certificateAuthority = false)
+        bool certificateAuthority = false, bool workstationSysmon = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -155,6 +155,10 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         TrackAuditSupport(WorkstationSigma.Capability, sigmaCapable);
         if (sigmaCapable)
             await WorkstationSigmaControl.OfferAsync(db, tx, agent, result, ct);
+        bool sysmonCapable = workstationReady && workstationSysmon && !liveDc;
+        TrackAuditSupport(WorkstationSysmon.Capability, sysmonCapable);
+        if (sysmonCapable || probe[WorkstationSysmon.Capability]?.GetValue<bool>() == true)
+            await WorkstationSysmonControl.OfferAsync(db, tx, agent, result, sysmonCapable, agentClock, ct);
         bool outlookCapable = appControlCapable && outlookNtlm;
         TrackAuditSupport(WorkstationOutlookNtlm.Capability, outlookCapable);
         bool smbCapable = appControlCapable && smbClient;

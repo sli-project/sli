@@ -2405,6 +2405,10 @@ export const api = {
     requestMutation<import("./agent-audit-types").DefenderPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
   applyDefender: (body: import("./agent-audit-types").DefenderInput & { plan_sha256: string }) =>
     requestMutation<{ status: "saved"; enabled: boolean }>("/api/v1/admin/agents/workstation-audit-plan/apply", "POST", body),
+  previewWorkstationSysmon: (body: import("./agent-audit-types").WorkstationSysmonInput) =>
+    requestMutation<import("./agent-audit-types").WorkstationSysmonPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
+  applyWorkstationSysmon: (body: import("./agent-audit-types").WorkstationSysmonInput & { plan_sha256: string }) =>
+    requestMutation<{ status: "saved"; enabled: boolean }>("/api/v1/admin/agents/workstation-audit-plan/apply", "POST", body),
   previewWorkstationSigma: (body: import("./agent-audit-types").WorkstationSigmaInput) =>
     requestMutation<import("./agent-audit-types").WorkstationSigmaPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
   applyWorkstationSigma: (body: import("./agent-audit-types").WorkstationSigmaInput & { plan_sha256: string }) =>

@@ -353,15 +353,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         }
         var family = WorkstationPolicy.FamilyEvents.First(item => item.Value.Contains((int)id)).Key;
         if (!policy.EventEnabled((int)id, family)) return false;
-        if (id == 4688)
-        {
-            var path = (data.GetValueOrDefault("NewProcessName") ?? "").Replace('\\', '/').ToLowerInvariant();
-            foreach (var filters in new[] { policy.Value, policy.Value["family_filters"]?[family] })
-            {
-                if (filters?["allow_process_paths"] is JsonArray paths && paths.Count > 0 && !paths.Any(p => Glob(path, p!.GetValue<string>()))
-                    || filters?["deny_process_paths"] is JsonArray excluded && excluded.Any(p => Glob(path, p!.GetValue<string>()))) return false;
-            }
-        }
+        if (id == 4688 && !ProcessAllowed(policy, data.GetValueOrDefault("NewProcessName") ?? "")) return false;
         return id != 4732 && id != 4733 || data.GetValueOrDefault("TargetSid") == "S-1-5-32-544";
     }
 
@@ -448,6 +440,17 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             script.Value = BoundedUtf8(script.Value, System.Text.Encoding.UTF8.GetByteCount(script.Value) / 2);
             Mark();
         }
+    }
+
+    internal static bool ProcessAllowed(WorkstationPolicy policy, string image)
+    {
+        var path = image.Replace('\\', '/').ToLowerInvariant();
+        foreach (var filters in new[] { policy.Value, policy.Value["family_filters"]?["processes"] })
+        {
+            if (filters?["allow_process_paths"] is JsonArray paths && paths.Count > 0 && !paths.Any(p => Glob(path, p!.GetValue<string>()))
+                || filters?["deny_process_paths"] is JsonArray excluded && excluded.Any(p => Glob(path, p!.GetValue<string>()))) return false;
+        }
+        return true;
     }
 
     private static bool Glob(string path, string pattern)

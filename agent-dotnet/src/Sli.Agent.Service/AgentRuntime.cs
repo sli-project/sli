@@ -416,6 +416,25 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             }
             var eventActive = state == "active" && source is not null && (policy.AdDc is not null || policy.Workstations is not null);
             var workstationEventsActive = eventActive && policy.Workstations is not null;
+            if (workstationEventsActive && workstation is not null && policy.AdDc is null && OperatingSystem.IsWindows()
+                && assignment[WorkstationSysmon.Request] is JsonObject sysmonRequest)
+            {
+                try
+                {
+                    if (enrolled.ReadWindowsProductType() == "WinNT" && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2))
+                    {
+                        var sample = WorkstationSysmon.Collect(sysmonRequest, _identity.AgentId, sourceHostId, policy.Revision,
+                            identityClock, clock.GetUtcNow(), workstation, _identity.Signer, new WorkstationSysmonJournal());
+                        if (sample is not null && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2))
+                        {
+                            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                            await http.PostAsync("/api/v1/agent/windows-audit-report", sample, timeout.Token).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested) { error ??= "workstation_sysmon_unavailable"; }
+            }
             if (workstationEventsActive && OperatingSystem.IsWindows() && policy.AdDc is null
                 && assignment[WorkstationDefender.Request] is JsonObject defender
                 && WorkstationDefender.ProfileAllows(WorkstationPolicy.Parse(policy.Workstations!)))

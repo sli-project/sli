@@ -29,6 +29,7 @@ internal sealed class InboxRetention(NpgsqlDataSource maintenance, LifecycleFile
                 select to_regprocedure('public.expire_file_server_spn594()') is not null as spn_available,
                   to_regprocedure('public.expire_weekly_telegram595()') is not null as weekly_telegram_available,
                   to_regprocedure('public.expire_certificate_authority609()') is not null as ca_available,
+                  to_regprocedure('public.expire_workstation_sysmon610()') is not null as sysmon_available,
                   to_regprocedure('public.expire_workstation_app_control604()') is not null as app_control_available,
                   to_regprocedure('public.expire_workstation_defender597()') is not null as defender_available,
                   has_table_privilege(current_user,'public.storage_v2_event_identity_allocations','SELECT')
@@ -50,6 +51,8 @@ internal sealed class InboxRetention(NpgsqlDataSource maintenance, LifecycleFile
             }
             if (ready[0]["ca_available"]?.GetValue<bool>() == true)
                 await Execute(db, tx, "select public.expire_certificate_authority609()", ct);
+            if (ready[0]["sysmon_available"]?.GetValue<bool>() == true)
+                await Execute(db, tx, "select public.expire_workstation_sysmon610()", ct);
             if (ready[0]["app_control_available"]?.GetValue<bool>() == true)
                 await Execute(db, tx, "select public.expire_workstation_app_control604()", ct);
             if (ready[0]["defender_available"]?.GetValue<bool>() == true)

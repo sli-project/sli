@@ -110,6 +110,38 @@ policy revision. Older MSI clients keep sending their normal journal.
    and quarantine can extend retention. Cleanup before evaluation makes the
    event unevaluable.
 
+## File hash at launch on a workstation
+
+Open **File hash at launch · Sysmon 1** on the agent card. This source
+is off by default. Use an owner session or an administrator session with
+management permission and access to the workstation, Sysmon channel,
+technical, security and basic identity fields. A program path can contain
+a user name.
+
+1. Check the workstation registration, applied revision and MSI support.
+   The profile must explicitly allow process creation and Security 4688.
+   Denying event 1 or setting a zero process rate blocks this extra source.
+2. Choose **Check channel** and confirm the one-time check. The agent
+   verifies read access to the existing Microsoft-Windows-Sysmon/Operational
+   channel, its provider and event 1 version 5 format. No process information
+   is sent during this check. SLI does not install Sysmon or change Windows
+   settings or GPOs.
+3. After a successful check, choose **Review Sysmon collection**, read the
+   warning and confirm. Only new events are eligible. The profile's path
+   filters and rate limits apply separately to this source. A report holds
+   up to 32 launches and 60 KiB. Log rollover can cause gaps. If a log clear
+   prevents the agent from confirming the previous record, check again.
+4. Open **View recent Sysmon launches**. Up to 32 recent observations show
+   the time, record number, image path and SHA-256 from Hashes, or the reason
+   it is unavailable. Matching paths and times do not tie an observation to
+   a particular 4688 event. Later file measurements and signature information
+   remain separate.
+5. To stop collection, confirm withdrawal. The server rejects outstanding
+   reports. A new revision requires fresh consent. Launch history, including
+   the ProcessGuid, follows event retention. The diagnostic summary is visible
+   for up to 24 hours and removed by the next scheduled cleanup. This source
+   sends no command lines and does not feed exports, 4688 totals or Sigma.
+
 ## AppLocker and App Control on a workstation
 
 With schema 604 and a compatible MSI, open **Agents → [workstation] →

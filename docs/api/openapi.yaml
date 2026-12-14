@@ -2168,6 +2168,71 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+  /api/v1/admin/agents/workstation-audit-plan:
+    post:
+      operationId: post_api_v1_admin_agents_workstation_audit_plan
+      tags: [agents-admin]
+      summary: Inspect a workstation audit source or preview a policy change
+      description: >-
+        Sysmon 1 is off by default. Its separate one-workstation grant requires an owner or an
+        interactive administrator with access.manage, workstation, channel and field permissions.
+        Inspect returns status only. Recent returns up to 32 authorized launches with a program
+        path and the SHA-256 supplied at launch, when present. Nothing is exported.
+        Probe, subscribe and stop only preview their respective changes here.
+      x-sli-capability: access.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - allOf:
+                - $ref: '#/components/schemas/WorkstationSysmonPlan'
+                unevaluatedProperties: false
+              - type: object
+                not: {required: [sysmon_1]}
+                description: Existing workstation audit actions, including Security 4688.
+      responses:
+        '200':
+          description: Status, limited recent observations or a preview with plan_sha256 and can_apply.
+        '400': {description: Invalid audit plan request.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: Registration or policy revision changed.}
+  /api/v1/admin/agents/workstation-audit-plan/apply:
+    post:
+      operationId: post_api_v1_admin_agents_workstation_audit_plan_apply
+      tags: [agents-admin]
+      summary: Confirm a previewed workstation audit change
+      description: >-
+        A Sysmon probe checks the existing channel without reading events. A subscription
+        requires a recent successful probe and covers new, filtered launches only. Stop
+        invalidates pending requests. Events already accepted follow normal event retention.
+        These actions never install or configure Sysmon or change Windows audit policy.
+      x-sli-capability: access.manage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - allOf:
+                - $ref: '#/components/schemas/WorkstationSysmonPlan'
+                - type: object
+                  required: [plan_sha256]
+                  properties:
+                    plan_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+                    sysmon_1: {type: string, enum: [probe, subscribe, stop]}
+                unevaluatedProperties: false
+              - type: object
+                not: {required: [sysmon_1]}
+                description: Existing workstation audit actions, including Security 4688.
+      responses:
+        '200': {description: The scoped change was saved and audited.}
+        '400': {description: Invalid confirmation.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: Preview expired or the registration, grant or policy changed.}
   /api/v1/agent-deployment/gpo/confirm:
     post:
       operationId: post_api_v1_agent_deployment_gpo_confirm
@@ -2338,6 +2403,11 @@ paths:
         name: X-SLI-Certificate-Authority
         required: false
         description: Advertise optional CA diagnostic support for this check-in.
+        schema: {type: string, const: '1'}
+      - in: header
+        name: X-SLI-Workstation-Sysmon
+        required: false
+        description: Support for a separate, read-only Sysmon 1 grant on this workstation check-in.
         schema: {type: string, const: '1'}
       - in: header
         name: X-SLI-Firewall-Audit-Plan
@@ -2650,10 +2720,11 @@ paths:
       operationId: post_api_v1_agent_windows_audit_report
       tags:
       - agent-protocol
-      summary: Submit a Windows audit report or a signed CA observation
+      summary: Submit a Windows audit report or a signed CA or Sysmon observation
       description: >-
-        CA observations require an active mutual TLS identity and the exact unexpired
-        one-time check-in challenge. A valid CA report receives an object with accepted true.
+        CA and Sysmon observations require an active mutual TLS identity and the exact unexpired
+        one-time check-in challenge. An accepted observation receives an object with accepted true.
+        A Sysmon request is only issued after a separate administrator confirmation.
       requestBody:
         required: true
         content:
@@ -2661,6 +2732,7 @@ paths:
             schema:
               oneOf:
               - $ref: '#/components/schemas/CertificateAuthorityPacket'
+              - $ref: '#/components/schemas/WorkstationSysmonReport'
               - type: object
                 required: [windows_audit]
                 properties:
@@ -5659,6 +5731,82 @@ components:
                 status: {type: string, enum: [read, partial, available, changed, denied, unavailable, unconfirmed, stopped, missing]}
                 events:
                   $ref: '#/components/schemas/CertificateAuthorityEntries'
+    WorkstationSysmonPlan:
+      type: object
+      required: [agent_id, expected_revision, sysmon_1]
+      properties:
+        agent_id: {type: string, format: uuid}
+        expected_revision: {type: integer, minimum: 1}
+        sysmon_1: {type: string, enum: [inspect, recent, probe, subscribe, stop]}
+    WorkstationSysmonRequest:
+      type: object
+      additionalProperties: false
+      required: [agent_id, source_id, revision, challenge, command, issued_at, client_at, from_utc, after, anchor, limit]
+      properties:
+        agent_id: {type: string, format: uuid}
+        source_id: {type: string, format: uuid}
+        revision: {type: integer, minimum: 1}
+        challenge: {type: string, format: uuid}
+        command: {type: string, enum: [probe, read]}
+        issued_at: {type: string, format: date-time}
+        client_at: {type: string, format: date-time}
+        from_utc: {type: string, format: date-time}
+        after: {type: string, pattern: '^(0|[1-9][0-9]{0,18})$'}
+        anchor: {type: [string, 'null'], format: date-time}
+        limit: {type: integer, minimum: 1, maximum: 32}
+    WorkstationSysmonReport:
+      type: object
+      description: >-
+        A one-use, canonical ECDSA P-256/SHA-256 report over mTLS, at most 60 KiB,
+        bound to the current policy, source and request. No command lines or event XML.
+      additionalProperties: false
+      required: [workstation_sysmon_report, signature]
+      properties:
+        signature: {type: string, maxLength: 128}
+        workstation_sysmon_report:
+          type: object
+          additionalProperties: false
+          required: [request, observation]
+          properties:
+            request: {$ref: '#/components/schemas/WorkstationSysmonRequest'}
+            observation:
+              type: object
+              additionalProperties: false
+              required: [observed_at, channel, provider, id, version, events, status, cursor, anchor, omitted, more]
+              properties:
+                observed_at: {type: string, format: date-time}
+                channel: {type: string, const: Microsoft-Windows-Sysmon/Operational}
+                provider: {type: string, const: Microsoft-Windows-Sysmon}
+                id: {type: integer, const: 1}
+                version: {type: integer, const: 5}
+                status: {type: string, enum: [read, gap, changed, available, denied, unavailable, unsupported, disabled, missing, clock]}
+                cursor: {type: [string, 'null'], pattern: '^(0|[1-9][0-9]{0,18})$'}
+                anchor: {type: [string, 'null'], format: date-time}
+                omitted: {type: integer, minimum: 0, maximum: 128}
+                more: {type: boolean}
+                events:
+                  type: array
+                  maxItems: 32
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [record, at, process_guid, image, sha256, hash_status]
+                    properties:
+                      record: {type: string, pattern: '^[1-9][0-9]{0,18}$'}
+                      at: {type: string, format: date-time}
+                      process_guid: {type: string, format: uuid}
+                      image: {type: string, minLength: 4, maxLength: 512}
+                      sha256: {type: [string, 'null'], pattern: '^[0-9a-f]{64}$'}
+                      hash_status: {type: string, enum: [present, missing, invalid, other]}
+                    if:
+                      properties:
+                        hash_status: {const: present}
+                    then:
+                      properties:
+                        sha256: {type: string}
+                    else:
+                      properties:
+                        sha256: {type: 'null'}
     FirewallAuditRequest:
       type: object
       required: [agent_id, expected_revision, action, groups]
@@ -5777,6 +5925,8 @@ components:
           $ref: '#/components/schemas/CollectionPolicy'
         certificate_authority_request:
           $ref: '#/components/schemas/CertificateAuthorityChallenge'
+        workstation_sysmon_request:
+          $ref: '#/components/schemas/WorkstationSysmonRequest'
         firewall_audit_plan_v1:
           type: boolean
           const: true
