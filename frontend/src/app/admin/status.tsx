@@ -173,11 +173,15 @@ export function SystemStatusPage() {
     const row: StatusRow = { ...service, checked: service.checked === EMPTY_VALUE ? undefined : service.checked,
       facts: service.started === EMPTY_VALUE ? [] : [{ label: t("systemStatus.started"), value: service.started }] };
     if (service.id !== "semantic") return row;
-    const [first, ...others] = stoppedRules;
-    if (first) {
-      row.state = `${first.name} · ${first.state}`;
+    // A per-rule warning may replace "Running", never a service issue.
+    if (stoppedRules.length) {
+      const first = service.healthy ? stoppedRules[0] : undefined;
+      const others = first ? stoppedRules.slice(1) : stoppedRules;
+      if (first) row.state = `${first.name} · ${first.state}`;
+      else for (const rule of others) row.facts?.push({ label: rule.name,
+        value: rule.observed === EMPTY_VALUE ? rule.state : rule.state + " · " + rule.observed });
       row.stateDetails = <>
-        {first.observed === EMPTY_VALUE ? null : <> · <span>{first.observed}</span></>}
+        {!first || first.observed === EMPTY_VALUE ? null : <> · <span>{first.observed}</span></>}
         {others.map((rule) => <div key={rule.id}>
           <span>{rule.name} · {rule.state}</span>{rule.observed === EMPTY_VALUE ? null : <> · <span>{rule.observed}</span></>}
         </div>)}
