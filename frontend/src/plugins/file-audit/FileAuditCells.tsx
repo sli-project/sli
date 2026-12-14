@@ -71,13 +71,17 @@ export function fileServerColumns(view: Extract<FileServerView, "overview" | "pe
     { key: "source_name", label: t("systemStatus.computer"), value: row => hostText(row.source_name, 256) },
     { key: "resource", label: t("file-audit.workspace.resource_path"), width: "18%", wrap: true, render: resourceName },
     { key: "audit_state", label: t("file-audit.screen.audit"), wrap: true, render: auditStatus },
-    { key: "audit_reason", label: t("file-audit.audit.observed"), wrap: true, render: row => <FileAuditReceipt row={row}/> },
+    { key: "audit_reason", label: t("file-audit.audit.observed"), wrap: true, render: row => <>
+      <FileAuditReceipt row={row}/>
+      {row.audit_management_disabled === true && row.audit_reason !== "management_disabled"
+        ? <div><small>{t("file-audit.audit.managementHint")}</small></div> : null}
+    </> },
     { ...when("audit_received_at"), label: t("file-audit.audit.last_batch") },
     { ...when("audit_checked_at"), label: t("file-audit.audit.checked"),
       value: row => readPath(row, "check_receipt.observed_at") ?? row.audit_checked_at ?? readPath(row, "audit_receipt.observed_at") },
     { key: "check", label: t("file-audit.screen.check"), render: row =>
       Number.isSafeInteger(row.check_revision) && fileAuditShare(row) ? <FileAuditCheck row={row} refresh={refresh}/>
-        : Number.isSafeInteger(row.audit_revision) ? <Button disabled>{t("file-audit.screen.check")}</Button> : null },
+        : null },
   ];
   const count = (row: FileAuditRow) => row.permission_changes != null ? String(row.permission_changes)
     : row.permission_change_count_min != null && row.permission_change_count_max != null
@@ -230,7 +234,7 @@ function FileAuditReceipt({ row }: { row: FileAuditRow }) {
   if (row.audit_reason === "agent_unavailable") return <>{t("file-audit.audit.agent_unavailable")}</>;
   if (row.audit_state === "error") {
     const code = typeof row.audit_reason === "string" ? row.audit_reason.split(":")[0] : "";
-    return Object.hasOwn(resourceAuditReasons, code) ? <small>{t(resourceAuditReasons[code])}</small> : null;
+    return <small>{t(Object.hasOwn(resourceAuditReasons, code) ? resourceAuditReasons[code] : "file-audit.screen.check_partial")}</small>;
   }
   const checkResult = row.check_receipt != null || receipt?.action === "check";
   const failure = receipt?.state === "failed" || receipt?.state === "blocked" || receipt?.state === "partial";
@@ -249,7 +253,8 @@ function FileAuditReceipt({ row }: { row: FileAuditRow }) {
   const reason = typeof row.audit_reason === "string" ? row.audit_reason.split(":")[0] : "";
   if (reason === "policy_not_assigned") return null;
   if (Object.hasOwn(resourceAuditReasons, reason)) return <>{t(resourceAuditReasons[reason])}</>;
-  if (row.audit_state === "enabled" && row.audit_checked_at) return <>{t("file-audit.audit.check_confirmed")}</>;
+  if (row.audit_state === "enabled" && row.audit_checked_at)
+    return <>{t(row.audit_received_at ? "file-audit.audit.check_confirmed" : "file-audit.audit.noReceipt")}</>;
   return row.audit_state === "disabled" ? <>{t("file-audit.audit.not_checked")}</> : null;
 }
 

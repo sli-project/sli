@@ -48,6 +48,81 @@ public sealed class FileAuditReportTests
     }
 
     [Fact]
+    public async Task Resource_commands_require_bound_consent_and_management_of_every_retained_scope()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        const string source = "22222222-2222-4222-8222-222222222222";
+        await PostCollectionPostgres.Sql(owner, """
+            insert into public.sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,policy_revision,collection_policy)
+            values('11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222',
+                repeat('a',64),'fs.example.test','domain_controller',1,'{"manage_windows_audit":true}');
+            insert into public.sli_file_audit_smb_catalog(agent_id,source_id,supported_until,request_id,expires_at,cached_at,cached_shares)
+            select id,host_id::text,now()+interval '15 minutes',id,now()-interval '1 minute',now(),
+                '[{"Name":"Projects","Path":"C:\\Projects"}]'::jsonb from public.sli_agents
+            where id='11111111-1111-4111-8111-111111111111';
+            """, ct);
+        var report = new FileAuditReportReader(new SemanticDatabase(new PostgresConnections(fixture)));
+        var definition = new ReportDefinitionRegistry().Get("file-audit.audit-state");
+        string scope = FileAuditCatalog.ScopeId(source, "Projects", @"C:\Projects");
+        var facts = Facts("audit-state", scope: JsonSerializer.Serialize(new
+        {
+            mode = "restricted", clauses = new[] { new { collection_scope_ids = new[] { scope } } },
+        })) with { Role = "admin" };
+        var admin = facts with { DirectCapabilities = [
+            ..facts.DirectCapabilities,
+            ReportFixture.J("""{"capability_key":"access.manage","effect":"allow","scope_json":{"kind":"all"}}"""),
+            ReportFixture.J("""{"capability_key":"file-audit.audit.manage","effect":"allow","scope_json":{"kind":"all"}}"""),
+        ] };
+        await using var app = await ReportFixture.Start(admin, definition, nativeReader: report);
+        async Task<JsonObject> Resource()
+        {
+            using var response = await app.Client.GetAsync("/api/v2/reports/file-audit.audit-state/data?source_kind=server", ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var body = await ReportFixture.Body(response);
+            Assert.DoesNotContain("dc_audit_consent_agent_id", body.ToJsonString());
+            Assert.DoesNotContain("other-scope", body.ToJsonString());
+            return Assert.Single(body["items"]!.AsArray())!.AsObject();
+        }
+
+        var legacy = await Resource();
+        Assert.Equal("1", legacy["audit_revision"]?.ToString());
+        Assert.Equal("1", legacy["check_revision"]?.ToString());
+        await PostCollectionPostgres.Sql(owner, """
+            update public.sli_agents set collection_policy='{"manage_windows_audit":true,"dc_audit_groups":["logons"],
+                "dc_audit_consent_agent_id":"33333333-3333-4333-8333-333333333333"}'
+            where id='11111111-1111-4111-8111-111111111111';
+            """, ct);
+        var foreign = await Resource();
+        Assert.Null(foreign["audit_revision"]);
+        Assert.True(foreign.Flag("audit_management_disabled"));
+        Assert.Equal("1", foreign["check_revision"]?.ToString());
+        app.Facts.Value = facts;
+        var viewer = await Resource();
+        Assert.Null(viewer["audit_management_disabled"]);
+        Assert.Null(viewer["audit_revision"]);
+        Assert.Null(viewer["check_revision"]);
+
+        app.Facts.Value = admin;
+        await PostCollectionPostgres.Sql(owner, """
+            update public.sli_agents set collection_policy=collection_policy || jsonb_build_object('dc_audit_consent_agent_id',id::text)
+            where id='11111111-1111-4111-8111-111111111111';
+            """, ct);
+        Assert.Equal("1", (await Resource())["audit_revision"]?.ToString());
+        await PostCollectionPostgres.Sql(owner, """
+            update public.sli_agents set assigned_modules='[{"module_id":"sli.file-audit","enabled":true,"config":{
+                "source_kind":"server","roots":[{"collection_scope_id":"other-scope"}]}}]'
+            where id='11111111-1111-4111-8111-111111111111';
+            """, ct);
+        var restricted = await Resource();
+        Assert.Null(restricted["audit_revision"]);
+        Assert.Null(restricted["check_revision"]);
+        Assert.Null(restricted["audit_management_disabled"]);
+    }
+
+    [Fact]
     public async Task Audit_lists_cached_unaudited_shares_and_a_second_apply_keeps_the_first()
     {
         var ct = TestContext.Current.CancellationToken;

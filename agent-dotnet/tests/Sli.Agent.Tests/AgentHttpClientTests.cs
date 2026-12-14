@@ -68,6 +68,8 @@ public class AgentHttpClientTests
             DcAuditPlan.NtlmHeader, DcAuditPlan.AuthSmbHeader, DcAuthSmbSettings.Header];
         using var client = Client(new StubHandler((request, _) =>
         {
+            Assert.Equal(OperatingSystem.IsWindows() && request.Method == HttpMethod.Get
+                && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity", request.Headers.Contains(FileServerSpn.Header));
             foreach (string header in headers)
             {
                 if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity")

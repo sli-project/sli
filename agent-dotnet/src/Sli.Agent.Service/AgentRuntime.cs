@@ -325,6 +325,23 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     report["dc_identity"] = enrolled.ReadDcIdentity();
                 await http.PostAsync("/api/v1/agent/policy-report", report, cancellationToken).ConfigureAwait(false);
             }
+            if (state == "active" && policy is { FileAuditActivity: true, FileAudit.Workstation: false }
+                && assignment[FileServerSpn.Request] is JsonObject spn && OperatingSystem.IsWindows())
+            {
+                // Optional diagnostics must not make a transient report error block packet delivery.
+                try
+                {
+                    var summary = FileServerSpn.Collect(spn, _identity.AgentId, sourceHostId, policy.Revision,
+                        clock.GetUtcNow(), _identity.Signer, FileServerSpnJournal.FailureMask, FileServerSpnJournal.Read);
+                    if (summary is not null)
+                    {
+                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                        await http.PostAsync(FileAuditReportDelivery.Route, summary, timeout.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested) { error ??= "file_spn_report_unavailable"; }
+            }
             // A DC audit command result must not wait for the event backlog.
             if (policy.AdDc is not null && auditReport is not null)
                 await http.PostAsync("/api/v1/agent/windows-audit-report", auditReport, cancellationToken).ConfigureAwait(false);

@@ -328,3 +328,26 @@ requires Directory Service Access auditing and a matching object SACL.
 The current 4662 filter covers only replication rights. This view cannot
 establish access to a domain backup key. This task does not read directory
 objects or keys and makes no changes to permissions.
+
+## SMB service name check failures on a file server
+
+When the role is available, open File Servers → Resources and select one server.
+Event 5168 concerns the entire server. Access to a single folder is insufficient.
+The option requires an administrator with file audit management and Security event access,
+a verified file audit assignment and a compatible agent. If the agent is too old, update it
+and wait for the next check-in.
+
+Expand “SMB service name check failure (5168)”, select collection and confirm.
+At the next check-in the agent checks Windows File Share failure auditing and reads event headers.
+Consult the policy owner if an external policy blocks auditing. This switch leaves Windows
+settings, SPN checks and folder access unchanged. Clear the checkbox and confirm to stop.
+After a file audit assignment changes, stop the previous collection and confirm a new selection.
+A saved selection alone cannot confirm delivery.
+
+[Event 5168](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-5168)
+records a failed SMB service name check. It identifies no folder and cannot establish an attack.
+SLI keeps event counts for today and the previous six UTC dates. The latest receipt time,
+source status and checkpoint belong to the assignment. No users, service names, addresses,
+paths or event bodies appear in the summary. A gap or an unavailable source leaves coverage
+unconfirmed. See [Windows File Share auditing](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/audit-file-share).
+Rolling back schema 594 removes this opt-in and its counters. Folder events are preserved.

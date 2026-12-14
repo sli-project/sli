@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Sli.Server.Access;
 using Sli.Server.Agents.Control;
 
 namespace Sli.Server.Agents.FileAudit;
@@ -20,6 +21,13 @@ public static class FileAuditControlEndpoints
             var body=Sli.Server.Compatibility.PythonJson.FromElement(payload) as JsonObject;
             using var guard=admission.Enter(body?.ContainsKey("agents")==true ? "enqueue_audit_batch" : "enqueue_audit");
             if(body is null) throw new AgentControlException("file_audit_request_invalid");
+            if (body["action"]?.ToString() == "file_server_spn")
+            {
+                var facts = await context.RequestServices.GetRequiredService<IAccessFactsRepository>().LoadAsync(principal,ct);
+                var permissions = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+                return await FileServerSpnControl.ChangeAsync(db, tx, body, principal, permissions,
+                    context.RequestServices.GetRequiredService<IAgentControlAudit>(), ct);
+            }
             if (body.ContainsKey("agents")) return await service.Batch(db,tx,body,principal,access,ct);
             if (body.ContainsKey("collection_scope_ids")) return await service.ChangeResources(db,tx,body,principal,access,ct);
             if (body.ContainsKey("collection_scope_id")) return await service.CheckResource(db,tx,body,principal,access,ct);
