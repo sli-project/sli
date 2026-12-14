@@ -1,3 +1,4 @@
+import { adChangeColumns } from "./ad-change-columns";
 import { EventJournal } from "./journal";
 import { DomainChanges } from "./DomainChanges";
 import { ProblemsQueue } from "./ProblemsQueue";
@@ -754,7 +755,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       : t("reports.computers.item_range", { from: listPage * computerPageSize + 1, to: listPage * computerPageSize + rows.length }) };
   const canOpenComputer = access?.capabilities.includes("objects.computers");
   const computerTable = computerReport ? view.key === "changes"
-    ? tableColumns(view.columns ?? [], timeZone).map((column, index) => ({ ...column, hiddenByDefault: index ? column.hiddenByDefault ?? false : undefined }))
+    ? adChangeColumns(view.columns ?? [], timeZone).map((column, index) => ({ ...column, hiddenByDefault: index ? column.hiddenByDefault ?? false : undefined }))
     : computerInventoryColumns(definition.columns, timeZone, chooseComputer, String(values.q ?? ""), canOpenComputer, computerReturn)
     : columns.filter((column) => column.key !== "observation_state").map((column) => column.key === "name"
       ? { ...column, hiddenByDefault: undefined, minWidth: "calc(var(--sli-field-min-width) * .6)",
@@ -977,7 +978,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         detail={branchDetail} subject={view.title || definition.title} canDiagnose={access?.capabilities.includes("operations.view") ?? false} onRetry={() => void data.refetch()}/>
       : independentUsers
       ? <DataTable key={view.key} caption={view.title ?? definition.title} columns={disabledActivity ? disabledAccountColumns(view.columns ?? [], timeZone)
-        : userHistory ? tableColumns((view.columns ?? []).filter((column) =>
+        : userHistory ? adChangeColumns((view.columns ?? []).filter((column) =>
           !["quality", "note", "evidence", "source_id"].includes(column.key)), timeZone).map((column) => column.key === "name"
             ? { ...column, render: (row: Row) => userAccountLink(row, String(column.value?.(row) ?? t("table.noValue"))) } : column)
           : userTableColumns(definition.columns, selectUser, timeZone, userReview, userReview ? String(values.check ?? "") : undefined,
