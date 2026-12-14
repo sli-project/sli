@@ -13,4 +13,5 @@
 - [Устранение неполадок установки и работы](troubleshooting.md)
 - [Частые вопросы](faq.md)
 - [Рабочие экраны](user-guide.md)
+- [Недельный обзор домена и личная сводка в Telegram](weekly-domain-review.md)
 - [Каталог обнаружений](detections.md)

@@ -817,6 +817,8 @@
     "config/postgres_migrations/593_weekly_domain_print.sql": "9c484e7ec9819d181506975ffbe133659d1918e89dc585893a7a66dd02398876",
     "config/postgres_migrations/594_file_server_spn_audit.rollback.sql": "76d781c2d1d4ac735c144a8c90740cb73d2b73ca0cd722e67c34cecdf9ed1d94",
     "config/postgres_migrations/594_file_server_spn_audit.sql": "068f2c11d070f3931f15a92785587f8f70583a64616141b2cfe41a03de512e18",
+    "config/postgres_migrations/595_weekly_telegram.rollback.sql": "cb58bd5e3a9bd337aedf6c0be0994da65bec9d1044b4d4d0c6e93e22751c7772",
+    "config/postgres_migrations/595_weekly_telegram.sql": "6bfb40102d5a9b639d3aacd750c14179f2e027240dc56171d6f73fa31aa0954f",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

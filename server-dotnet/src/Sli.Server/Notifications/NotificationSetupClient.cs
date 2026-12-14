@@ -7,10 +7,62 @@ namespace Sli.Server.Notifications;
 public interface INotificationSetupClient
 {
     Task<JsonObject> RequestAsync(string action, long user, JsonObject values, CancellationToken ct);
+    Task<WeeklyTelegramBindingLease?> HoldWeeklyAsync(long user, CancellationToken ct) => Task.FromResult<WeeklyTelegramBindingLease?>(null);
+}
+
+public sealed class WeeklyTelegramBindingLease(Guid revision, Stream? stream = null,
+    Func<string, CancellationToken, Task<string>>? send = null) : IAsyncDisposable
+{
+    public Guid Revision { get; } = revision;
+    internal Task<string> SendAsync(string payload, CancellationToken ct) =>
+        send?.Invoke(payload, ct) ?? (stream is null ? Task.FromResult("unavailable") : SendOnStream(stream, payload, ct));
+
+    private static async Task<string> SendOnStream(Stream connection, string payload, CancellationToken ct)
+    {
+        try
+        {
+            await connection.WriteAsync(System.Text.Encoding.UTF8.GetBytes(payload + "\n"), ct);
+            var reply = NotificationSetupClient.ParseResponse("weekly_delivery", await NotificationSetupClient.ReadLineAsync(connection, ct));
+            var status = reply["status"]?.ToString();
+            return reply.Count == 1 && status is ("accepted" or "denied" or "unavailable" or "delivery_unknown") ? status : "delivery_unknown";
+        }
+        catch (Exception error) when (error is IOException or SocketException or NotificationException or OperationCanceledException)
+        { return "delivery_unknown"; }
+    }
+
+    public ValueTask DisposeAsync() => stream?.DisposeAsync() ?? ValueTask.CompletedTask;
 }
 
 public sealed class NotificationSetupClient : INotificationSetupClient
 {
+    public async Task<WeeklyTelegramBindingLease?> HoldWeeklyAsync(long user, CancellationToken ct)
+    {
+        if (user <= 0) return null;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        Socket? socket = null;
+        NetworkStream? stream = null;
+        try
+        {
+            socket = new(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            await socket.ConnectAsync(new UnixDomainSocketEndPoint(Environment.GetEnvironmentVariable("SLI_TELEGRAM_SETUP_SOCKET")
+                ?? "/run/notification-setup/control.sock"), deadline.Token);
+            stream = new NetworkStream(socket, ownsSocket: true);
+            var raw = JsonSerializer.SerializeToUtf8Bytes(new { action = "weekly_binding_hold", user_id = user });
+            await stream.WriteAsync(raw, deadline.Token);
+            await stream.WriteAsync(new byte[] { 10 }, deadline.Token);
+            var response = ParseResponse("weekly_binding", await ReadLineAsync(stream, deadline.Token));
+            if (response.Count != 1 || !Guid.TryParseExact(response["binding_revision"]?.ToString(), "D", out var revision) || revision == Guid.Empty)
+                return null;
+            var lease = new WeeklyTelegramBindingLease(revision, stream);
+            stream = null;
+            socket = null;
+            return lease;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+        finally { stream?.Dispose(); socket?.Dispose(); }
+    }
+
     public static readonly IReadOnlySet<string> TelegramCodes = new HashSet<string>(StringComparer.Ordinal)
     {
         "telegram_setup_invalid_token", "telegram_setup_invalid_proxy", "telegram_setup_network", "telegram_setup_tls",

@@ -32,17 +32,39 @@ public static class NotificationSetupCommand
             using var client = await listener.AcceptAsync(ct); using var stream = new NetworkStream(client, false);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(30));
             JsonObject response;
+            IDisposable? weeklyLease = null;
+            long weeklyUser = 0;
             try
             {
                 var raw = await NotificationSetupClient.ReadLineAsync(stream, deadline.Token); if (raw.Length == 0) continue;
-                var body = JsonNode.Parse(raw)!.AsObject(); response = await service.HandleAsync(body, deadline.Token);
+                var body = JsonNode.Parse(raw)!.AsObject();
+                if (body["action"]?.ToString() == "weekly_binding_hold")
+                {
+                    weeklyUser = NotificationInput.Positive(body, "user_id", long.MaxValue);
+                    weeklyLease = service.HoldWeeklyBinding();
+                    body["action"] = "weekly_binding";
+                }
+                response = await service.HandleAsync(body, deadline.Token);
                 await RefreshDeliveryAsync(body["action"]?.ToString() ?? "", native, ct);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { weeklyLease?.Dispose(); return; }
             catch (NotificationException ex) { response = new JsonObject { ["error"] = ex.Code }; }
             catch { response = new JsonObject { ["error"] = "telegram_setup_unavailable" }; }
-            try { await stream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(response), deadline.Token); await stream.WriteAsync(new byte[] { 10 }, deadline.Token); }
+            try
+            {
+                await stream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(response), deadline.Token);
+                await stream.WriteAsync(new byte[] { 10 }, deadline.Token);
+                if (weeklyLease is not null && Guid.TryParseExact(response["binding_revision"]?.ToString(), "D", out var binding))
+                {
+                    var payload = await NotificationSetupClient.ReadLineAsync(stream, deadline.Token);
+                    if (payload.Length == 0) continue;
+                    var status = await service.DeliverWeeklyAsync(weeklyUser, binding, payload, deadline.Token);
+                    await stream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(new { status }), deadline.Token);
+                    await stream.WriteAsync(new byte[] { 10 }, deadline.Token);
+                }
+            }
             catch (Exception) when (!ct.IsCancellationRequested) { /* Closed/timed-out clients cannot stop the writer. */ }
+            finally { weeklyLease?.Dispose(); }
         }
     }
     public static async Task<int> RunAsync(string[] args)
@@ -57,7 +79,8 @@ public static class NotificationSetupCommand
         string step = "SLI_TELEGRAM_SECRET_DIR";
         try
         {
-            var files = new NotificationSetupFiles(Environment.GetEnvironmentVariable("SLI_TELEGRAM_SECRET_DIR") ?? "/var/lib/notification-secrets");
+            var files = new NotificationSetupFiles(Environment.GetEnvironmentVariable("SLI_TELEGRAM_SECRET_DIR") ?? "/var/lib/notification-secrets",
+                native ? Environment.GetEnvironmentVariable("SLI_WEEKLY_TELEGRAM_STATE_DIR") : null);
             var setup = new NotificationSetupService(files, new NotificationSetupBot(), Environment.GetEnvironmentVariable("SLI_PUBLIC_URL") ?? "", native,
                 Environment.GetEnvironmentVariable("SLI_NOTIFICATION_PROXY") ?? "");
             if (repair)

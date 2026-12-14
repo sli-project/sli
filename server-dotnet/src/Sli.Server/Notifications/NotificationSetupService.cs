@@ -13,6 +13,7 @@ public interface INotificationSetupFiles
     byte[] Read(string name);
     void Publish(string name, byte[] content);
     void Remove(string name);
+    IDisposable? LockWeeklyBinding(bool exclusive) => null;
 }
 public interface INotificationSetupBot
 {
@@ -23,8 +24,12 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
     bool native = false, string nativeProxy = "", TimeProvider? clock = null)
 {
     private sealed record Candidate(DateTimeOffset Expires, string Generation, Dictionary<string, (string Chat, string Name)> Choices);
+    private sealed record WeeklyChallenge(string Chat, string Generation, byte[] Digest, DateTimeOffset Expires, int Remaining);
     private readonly Dictionary<long, Candidate> candidates = new();
+    private readonly Dictionary<long, WeeklyChallenge> weeklyChallenges = new();
     private readonly TimeProvider time = clock ?? TimeProvider.System;
+    internal IDisposable HoldWeeklyBinding() => (native ? files.LockWeeklyBinding(exclusive: false) : null)
+        ?? throw NotificationException.Setup("telegram_setup_unavailable");
     private static byte[] Bytes(JsonNode node) => JsonSerializer.SerializeToUtf8Bytes(node);
     private string BaseUrl()
     {
@@ -105,6 +110,43 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
     private void WriteTelegram(JsonObject config)
     { var bytes = Bytes(config); if (bytes.Length > 65536) throw NotificationException.Setup("telegram_setup_failed"); files.Publish("telegram.json", bytes); }
     private static string Name(JsonObject value) => string.Concat((value["first_name"]?.ToString() is { Length: > 0 } first ? first : value["username"]?.ToString() is { Length: > 0 } username ? username : "Telegram").EnumerateRunes().Take(128).Select(r => r.ToString()));
+    private string SavedToken() => Token(new JsonObject
+        { ["token"] = new UTF8Encoding(false, true).GetString(files.Read("notification_telegram_token")).TrimEnd('\r', '\n') });
+
+    private static string? PersonalChat(JsonObject config, long user)
+    {
+        var key = user.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var recipients = config["recipients"]!.AsObject();
+        if (recipients[key] is not JsonValue target || !target.TryGetValue<string>(out var chat) ||
+            !Regex.IsMatch(chat, @"\A[1-9][0-9]{0,15}\z") || recipients.Any(p => p.Key != key && p.Value?.ToString() == chat))
+            return null;
+        return chat;
+    }
+
+    private JsonObject WeeklyBindings() => files.Exists(TelegramWeeklyBinding.FileName)
+        ? JsonNode.Parse(files.Read(TelegramWeeklyBinding.FileName))!.AsObject() : new();
+
+    internal async Task<string> DeliverWeeklyAsync(long user, Guid revision, byte[] payload, CancellationToken ct)
+    {
+        bool attempted = false;
+        try
+        {
+            if (!native || Environment.GetEnvironmentVariable("SLI_NATIVE_UPGRADE_TESTING") == "1") return "unavailable";
+            var config = TelegramConfig();
+            var token = SavedToken();
+            var chat = PersonalChat(config, user);
+            if (chat is null || TelegramWeeklyBinding.Match(WeeklyBindings(), user, chat, TelegramSettingsReader.BotGeneration(token)) != revision)
+                return "denied";
+            string text = WeeklyTelegramWire.Render(payload, time.GetUtcNow());
+            attempted = true;
+            var result = await bot.RequestAsync(token, "sendMessage",
+                new() { ["chat_id"] = long.Parse(chat, System.Globalization.CultureInfo.InvariantCulture), ["text"] = text }, EffectiveProxy(config), ct);
+            return result is JsonObject message && NotificationInput.Positive(message, "message_id", long.MaxValue) > 0
+                ? "accepted" : "delivery_unknown";
+        }
+        catch (Exception) { return attempted ? "delivery_unknown" : "denied"; }
+    }
+
     public static string Token(JsonObject body)
     {
         try
@@ -123,6 +165,9 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
         long user;
         try { user = NotificationInput.Positive(body, "user_id", long.MaxValue); }
         catch { throw NotificationException.Setup("telegram_setup_failed"); }
+        using var weeklyFence = native &&
+            action is ("token" or "bind" or "proxy" or "weekly_binding" or "weekly_begin" or "weekly_confirm" or "weekly_revoke")
+            ? files.LockWeeklyBinding(exclusive: action != "weekly_binding") : null;
         var config = TelegramConfig(); string key = user.ToString(System.Globalization.CultureInfo.InvariantCulture);
         try
         {
@@ -145,6 +190,7 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
                 string name = Name(info);
                 if (action == "verify") return new JsonObject { ["bot_name"] = name };
                 var previousChat = config["names"]![key]?.DeepClone();
+                if (weeklyFence is not null) { files.Remove(TelegramWeeklyBinding.FileName); weeklyChallenges.Clear(); }
                 if (proxy != currentProxy) config["proxy_url"] = ProxySetting(proxy);
                 config["recipients"] = new JsonObject();
                 config["names"] = new JsonObject();
@@ -153,9 +199,21 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
                 return new JsonObject { ["secret_set"] = true, ["bot_name"] = name,
                     ["previous_proxy_url"] = currentProxy, ["proxy_url"] = proxy, ["previous_chat_name"] = previousChat };
             }
-            string saved = new UTF8Encoding(false, true).GetString(files.Read("notification_telegram_token")).TrimEnd('\r', '\n');
-            Token(new JsonObject { ["token"] = saved });
+            string saved = SavedToken();
             string generation = TelegramSettingsReader.BotGeneration(saved);
+            if (action == "weekly_binding")
+            {
+                NotificationInput.Keys(body, "action", "user_id");
+                var binding = weeklyFence is not null && PersonalChat(config, user) is { } chat
+                    ? TelegramWeeklyBinding.Match(WeeklyBindings(), user, chat, generation) : null;
+                return new JsonObject { ["binding_revision"] = binding?.ToString("D") };
+            }
+            if (action is "weekly_begin" or "weekly_confirm" or "weekly_revoke")
+            {
+                if (weeklyFence is null || Environment.GetEnvironmentVariable("SLI_NATIVE_UPGRADE_TESTING") == "1")
+                    throw NotificationException.Setup("telegram_setup_unavailable");
+                return await ConfirmWeeklyAsync(action, body, user, key, config, saved, generation, ct);
+            }
             if (action == "proxy")
             {
                 NotificationInput.Keys(body, "action", "user_id", "proxy_url");
@@ -198,6 +256,16 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
                 string choice = NotificationInput.Text(body, "choice");
                 if (!candidates.TryGetValue(user, out var pending) || pending.Generation != generation || time.GetUtcNow() >= pending.Expires || !pending.Choices.TryGetValue(choice, out var selected)) throw NotificationException.Setup("telegram_setup_failed");
                 var previousChat = config["names"]![key]?.DeepClone();
+                JsonObject? weeklyBindings = null;
+                if (weeklyFence is not null)
+                {
+                    weeklyChallenges.Remove(user);
+                    weeklyBindings = WeeklyBindings();
+                    weeklyBindings.Remove(key);
+                    foreach (var other in weeklyBindings.Where(p => p.Value?["chat"]?.ToString() == selected.Chat).Select(p => p.Key).ToArray())
+                        weeklyBindings.Remove(other);
+                    files.Publish(TelegramWeeklyBinding.FileName, Bytes(weeklyBindings));
+                }
                 config["recipients"]![key] = selected.Chat; config["names"]![key] = selected.Name;
                 WriteTelegram(config); candidates.Remove(user);
                 return new JsonObject { ["chat_name"] = selected.Name, ["secret_set"] = true, ["previous_chat_name"] = previousChat };
@@ -205,6 +273,51 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
             throw NotificationException.Setup("telegram_setup_failed");
         }
         catch (NotificationException error) when (error.Code == "invalid_notification_request") { throw NotificationException.Setup("telegram_setup_failed"); }
+    }
+
+    private async Task<JsonObject> ConfirmWeeklyAsync(string action, JsonObject body, long user, string key,
+        JsonObject config, string token, string generation, CancellationToken ct)
+    {
+        NotificationInput.Keys(body, action == "weekly_confirm" ? ["action", "user_id", "code"] : ["action", "user_id"]);
+        if (action == "weekly_revoke")
+        {
+            weeklyChallenges.Remove(user);
+            var bindings = WeeklyBindings();
+            if (bindings.Remove(key)) files.Publish(TelegramWeeklyBinding.FileName, Bytes(bindings));
+            return new() { ["status"] = "revoked" };
+        }
+        string chat = PersonalChat(config, user) ?? throw NotificationException.Setup("telegram_setup_failed");
+        var now = time.GetUtcNow();
+        if (action == "weekly_begin")
+        {
+            foreach (var expired in weeklyChallenges.Where(p => p.Value.Expires <= now).Select(p => p.Key).ToArray())
+                weeklyChallenges.Remove(expired);
+            if (weeklyChallenges.Count >= 256 || weeklyChallenges.ContainsKey(user))
+                throw NotificationException.Setup("telegram_setup_rate_limited");
+            var code = Convert.ToHexString(RandomNumberGenerator.GetBytes(6));
+            var reply = await bot.RequestAsync(token, "sendMessage", new()
+            {
+                ["chat_id"] = long.Parse(chat, System.Globalization.CultureInfo.InvariantCulture),
+                ["text"] = "SLI · Telegram confirmation / Подтверждение Telegram\n" + code,
+            }, EffectiveProxy(config), ct);
+            if (reply is not JsonObject message || NotificationInput.Positive(message, "message_id", long.MaxValue) <= 0)
+                throw NotificationException.Setup("telegram_setup_protocol");
+            weeklyChallenges[user] = new(chat, generation, SHA256.HashData(Encoding.UTF8.GetBytes(code)), now.AddMinutes(5), 4);
+            return new() { ["status"] = "challenge_sent" };
+        }
+        if (!weeklyChallenges.TryGetValue(user, out var challenge) || challenge.Expires <= now || challenge.Remaining <= 0 ||
+            challenge.Chat != chat || challenge.Generation != generation) throw NotificationException.Setup("telegram_setup_failed");
+        weeklyChallenges.Remove(user);
+        var submitted = NotificationInput.Text(body, "code").ToUpperInvariant();
+        if (submitted.Length != 12 || !CryptographicOperations.FixedTimeEquals(challenge.Digest, SHA256.HashData(Encoding.UTF8.GetBytes(submitted))))
+        {
+            weeklyChallenges[user] = challenge with { Remaining = challenge.Remaining - 1 };
+            throw NotificationException.Setup("telegram_setup_failed");
+        }
+        var confirmed = WeeklyBindings();
+        TelegramWeeklyBinding.Confirm(confirmed, user, chat, generation);
+        files.Publish(TelegramWeeklyBinding.FileName, Bytes(confirmed));
+        return new() { ["status"] = "confirmed" };
     }
 
     private JsonObject Smtp(JsonObject body)

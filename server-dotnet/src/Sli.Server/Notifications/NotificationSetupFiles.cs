@@ -22,8 +22,9 @@ public sealed class NotificationSetupFiles : INotificationSetupFiles
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)] private static extern int Sync(int fd);
     [DllImport("libc", EntryPoint = "close")] private static extern int Close(int fd);
     private readonly string directory;
-    private static readonly HashSet<string> Names = ["smtp.json", "smtp.ready", "notification_smtp_password", "telegram.json", "notification_telegram_token"];
-    public NotificationSetupFiles(string path)
+    private readonly string? weeklyDirectory;
+    private static readonly HashSet<string> Names = ["smtp.json", "smtp.ready", "notification_smtp_password", "telegram.json", "notification_telegram_token", TelegramWeeklyBinding.FileName];
+    public NotificationSetupFiles(string path, string? weeklyPath = null)
     {
         if (!OperatingSystem.IsLinux() || User() != 0 || !Path.IsPathFullyQualified(path)) throw new InvalidOperationException("notification_setup_root_required");
         directory = Path.GetFullPath(path);
@@ -33,6 +34,20 @@ public sealed class NotificationSetupFiles : INotificationSetupFiles
             Directory.CreateDirectory(directory, (UnixFileMode)0x1c0); Protect(directory, 10001, (UnixFileMode)0x1e8);
         }
         Check(directory, true);
+        if (weeklyPath is null) return;
+        if (!Path.IsPathFullyQualified(weeklyPath)) throw new IOException("weekly_binding_fence_unavailable");
+        weeklyDirectory = Path.GetFullPath(weeklyPath);
+        TrustedParents(Path.GetDirectoryName(weeklyDirectory)!);
+        Check(weeklyDirectory, true);
+        string fence = Path.Combine(weeklyDirectory, TelegramWeeklyBinding.FenceName);
+        if (!ExistsPath(fence))
+        {
+            using (new FileStream(fence, new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite })) { }
+            Protect(fence, 10001, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead);
+            SyncDirectory(weeklyDirectory);
+        }
+        Check(fence, false);
     }
     private static bool ExistsPath(string path)
     {
@@ -72,7 +87,13 @@ public sealed class NotificationSetupFiles : INotificationSetupFiles
         try { if (Sync(fd) != 0) throw new IOException("notification_setup_sync_failed"); } finally { Close(fd); }
     }
     private string PathFor(string name)
-    { if (!Names.Contains(name)) throw new IOException("notification_setup_path_invalid"); Check(directory, true); return Path.Combine(directory, name); }
+    {
+        if (!Names.Contains(name)) throw new IOException("notification_setup_path_invalid");
+        var target = name == TelegramWeeklyBinding.FileName ? weeklyDirectory ?? throw new IOException("weekly_binding_fence_unavailable") : directory;
+        Check(target, true);
+        return Path.Combine(target, name);
+    }
+    public IDisposable? LockWeeklyBinding(bool exclusive) => weeklyDirectory is null ? null : TelegramWeeklyBinding.Lock(weeklyDirectory, exclusive);
     public bool Exists(string name) { string path = PathFor(name); if (!ExistsPath(path)) return false; Check(path, false); return true; }
     public byte[] Read(string name)
     {
@@ -82,18 +103,19 @@ public sealed class NotificationSetupFiles : INotificationSetupFiles
         if (n > 65536) throw new IOException("notification_setup_size_invalid"); return bytes[..n];
     }
     public void Remove(string name)
-    { string path = PathFor(name); if (ExistsPath(path)) { Check(path, false); File.Delete(path); } SyncDirectory(directory); }
+    { string path = PathFor(name); if (ExistsPath(path)) { Check(path, false); File.Delete(path); } SyncDirectory(Path.GetDirectoryName(path)!); }
     public void Publish(string name, byte[] content)
     {
         if (content.Length > 65536) throw new IOException("notification_setup_size_invalid");
         string path = PathFor(name); if (ExistsPath(path)) Check(path, false);
-        string temporary = Path.Combine(directory, ".sli-secret-" + Guid.NewGuid().ToString("N"));
+        string target = Path.GetDirectoryName(path)!;
+        string temporary = Path.Combine(target, ".sli-secret-" + Guid.NewGuid().ToString("N"));
         try
         {
             if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
             using (var stream = new FileStream(temporary, new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, UnixCreateMode = (UnixFileMode)0x180 }))
             { stream.Write(content); stream.Flush(true); }
-            Protect(temporary, 10001, (UnixFileMode)0x1a0); File.Move(temporary, path, true); SyncDirectory(directory);
+            Protect(temporary, 10001, (UnixFileMode)0x1a0); File.Move(temporary, path, true); SyncDirectory(target);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
