@@ -1,5 +1,6 @@
 import type { AgentCollectionHealth, PasswordDetectionStatus, RuntimeWorker, SetupDomain, SystemStatusProblem } from "../../api/client";
 import { t, type MessageKey } from "../../i18n";
+import { ru } from "../../i18n/ru";
 import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
 import { auditDetectionName } from "./agent-audit-explanations";
@@ -139,6 +140,26 @@ function missingAudit(agent: AgentCollectionHealth["items"][number]) {
   return (audit.families.domain_controller?.required ?? []).filter(missingAuditSetting);
 }
 
+const detectionNames: Record<string, MessageKey> = {
+  "l1-dc-scheduled-task-created": "security.problems.presentation.dc_scheduled_task_title",
+  "l1-dc-service-installed": "security.problems.presentation.dc_service_installed_title",
+  "l1-audit-policy-changed": "security.problems.presentation.audit_title",
+  "l1-eventlog-cleared": "security.problems.presentation.eventlog_cleared_title",
+  "l1-privileged-group-member-added": "security.problems.presentation.privileged_group_title",
+  "qw.account-watch": "security.problems.presentation.watch_title",
+  "qw.account-decoy": "security.problems.presentation.decoy_title",
+  "qw.disabled-account-logon": "reports.ad.checks.users.disabled_logon.title",
+  "qw.logon-fanout": "security.problems.presentation.fanout_title",
+  "qw.kerberoasting": "security.problems.presentation.kerberoasting_title",
+  "qw.asrep-roasting": "security.problems.presentation.asrep_title",
+  "qw.privileged-group-addition": "security.problems.presentation.privilege_title",
+};
+
+function detectionName(rule: string) {
+  const key = detectionNames[rule] ?? `security.problems.presentation.${rule.replace(/^qw\.(?!password-)/, "t109.")}.title` as MessageKey;
+  return Object.hasOwn(ru, key) ? t(key) : t("systemStatus.auditChecks");
+}
+
 export function statusAuditChecks(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[]) {
   const archived = new Set(domains.filter((domain) => domain.is_archived).map((domain) => domain.fqdn.toLowerCase()));
   return (health?.items ?? []).filter((agent) => !agent.domains.length || !agent.domains.every((domain) => archived.has(domain.toLowerCase())))
@@ -147,11 +168,27 @@ export function statusAuditChecks(health: AgentCollectionHealth | null | undefin
       const checks = new Set(missing.flatMap((row) => [...(row.detections ?? []).map(String), ...(row.domain_changes ? ["domain"] : [])]));
       const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
       const href = `/app/agents?agent_id=${encodeURIComponent(agent.id)}&configure=audit`;
-      const legacy = [...checks].map((check) => ({ id: `${agent.id}:${check}`, name,
+      const legacy = [...checks].filter(check => !agent.dc_detection_gaps || check === "domain").map((check) => ({ id: `${agent.id}:${check}`, name,
         check: check === "domain" ? t("agents.auditDomainChanges") : auditDetectionName(Number(check)),
         action: t("systemStatus.auditEnable", { name }), href }));
       if (["disabled", "paused"].includes(agent.state)) return legacy;
-      return [...legacy, ...(agent.audit_plan_issues ?? []).map((issue) => ({
+      const covered = new Set<string>();
+      const gaps = (agent.dc_detection_gaps ?? []).map(gap => {
+        const bySetting = new Map<string, number[]>();
+        for (const input of gap.missing) {
+          covered.add(input.name);
+          const ids = bySetting.get(input.name) ?? [];
+          ids.push(input.event_id);
+          bySetting.set(input.name, ids);
+        }
+        const events = [...bySetting].map(([setting, ids]) => {
+          const label = setting === "unavailable" ? t("systemStatus.auditUnavailable") : auditPlanLabel(setting);
+          return `${ids.join(", ")} (${label})`;
+        }).join(" · ");
+        return { id: `${agent.id}:${gap.rule}`, name, href, action: t("systemStatus.auditOpen", { name }),
+          check: t("systemStatus.auditMissingEvents", { rule: detectionName(gap.rule), events }) };
+      });
+      return [...legacy, ...gaps, ...(agent.audit_plan_issues ?? []).filter(issue => !covered.has(issue.name)).map((issue) => ({
         id: `${agent.id}:${issue.group}:${issue.name}`, name, href, action: t("systemStatus.auditOpen", { name }),
         check: [issue.group, issue.name, issue.state].map(auditPlanLabel).join(" · "),
       }))];

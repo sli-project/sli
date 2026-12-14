@@ -1,0 +1,123 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Npgsql;
+using Sli.Agent.Core;
+using Sli.Agent.Protocol;
+using Sli.Server.Agents.Control;
+using Sli.Server.Agents.Ingress;
+
+namespace Sli.Server.Agents.Registry;
+
+public sealed partial class AgentEnrollmentService
+{
+    private static void SelectCoreGroups(JsonObject control, Guid id, IEnumerable<string> groups)
+    {
+        control["dc_audit_groups"] = JsonSerializer.SerializeToNode(groups);
+        control[AgentDcAuditConsent.RegistrationKey] = id.ToString("D");
+    }
+
+    // The old plan editor was additive. A group never offered/selected is
+    // different from one present in an earlier revision and then removed.
+    internal static JsonObject? UpgradeDcPolicy(JsonObject agent, IEnumerable<string> previouslySelected)
+    {
+        var modules = agent["assigned_modules"]!.DeepClone().AsArray();
+        var live = AgentPolicyAssignments.FindCurrent(modules, AdDcModule.ModuleId);
+        if (live?["enabled"]?.GetValue<bool>() != true || live["config"] is not JsonObject config) return null;
+        // The binding issuer validates the old assignment too. Never invent
+        // missing settings or publish a revision for an incomplete legacy row.
+        try
+        {
+            if (!JsonNode.DeepEquals(config, AgentModuleAssignmentRules.NormalizeAd(config, false))) return null;
+        }
+        catch (AgentException error) when (error.Code == "agent_ad_dc_config_invalid")
+        {
+            return null;
+        }
+        var control = agent["collection_policy"]!.DeepClone().AsObject();
+        bool planned = control["dc_audit_groups"] is JsonArray;
+        // A replacement registration never inherits Windows management consent.
+        if (planned && AgentDcAuditConsent.Effective(agent)["dc_audit_groups"] is null) return null;
+        var selected = planned ? AgentDcAuditPlanService.ReadGroups(AgentControlJson.Element(control["dc_audit_groups"]!)) : [];
+        var removed = planned ? previouslySelected.Except(selected) : [];
+        var core = DcAuditPlan.CoreGroups.Except(removed).ToArray();
+        var added = core.Except(selected).ToArray();
+        if (core.Length == 0) return null;
+        // Reuse the additive channel/ID merge, including the unrestricted
+        // profile and the exclusions for opt-in IDs on shared channels.
+        var change = AgentDcAuditPlanService.Plan(config, control, JsonSerializer.SerializeToElement(core),
+            JsonSerializer.SerializeToElement<object?>(null));
+        if (added.Length == 0 && change.Config is null) return null;
+        var id = Guid.Parse(agent["id"]!.ToString());
+        if (added.Length > 0) SelectCoreGroups(control, id, selected.Concat(added));
+        long current = agent["policy_revision"]!.GetValue<long>();
+        long revision = AgentModuleAssignmentRules.NextRevision(current, current);
+        if (change.Config is { } updated)
+        {
+            updated["policy_revision"] = revision.ToString(CultureInfo.InvariantCulture);
+            live["config"] = AgentAdDcValidator.NormalizePolicy(updated, false);
+        }
+        AgentModuleAssignmentRules.ValidateChannelOwnership(modules);
+        var result = agent.DeepClone().AsObject();
+        result["collection_policy"] = control;
+        result["assigned_modules"] = modules;
+        result["policy_revision"] = revision;
+        if (CanonicalJson.Length(AgentModuleAssignmentService.CheckIn(result, modules, revision)) > 60 * 1024 - 1024)
+            throw new AgentControlException("agent_policy_size_limit");
+        return result;
+    }
+
+    // Startup holds the registration row and the import lock. Keep the
+    // old signed assignment for in-flight packets and publish one revision.
+    internal static async Task<bool> ReconcileDcPolicyAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+        Guid id, CancellationToken ct)
+    {
+        await using var read = new NpgsqlCommand("""
+            select to_jsonb(a), array(
+                select distinct g from sli_agent_policy_history h,
+                    lateral jsonb_array_elements_text(h.collection_policy->'dc_audit_groups') g
+                where h.agent_id=a.id and h.revision<a.policy_revision
+                    and h.collection_policy->>'dc_audit_consent_agent_id'=a.id::text)
+            from sli_agents a where a.id=@id and a.status='active'
+                and (a.machine_role='domain_controller' or a.machine_role is null)
+                and not a.rights_probe ? 'identity_conflict'
+                and a.assigned_modules @> '[{"module_id":"sli.windows.ad-dc","enabled":true}]'::jsonb
+                and exists(select 1 from sli_agent_module_bindings b
+                    where b.agent_id=a.id and b.module_id='sli.windows.ad-dc')
+            """, db, tx);
+        read.Parameters.AddWithValue("id", id);
+        JsonObject agent;
+        string[] previous;
+        await using (var row = await read.ExecuteReaderAsync(ct))
+        {
+            if (!await row.ReadAsync(ct)) return false;
+            agent = JsonNode.Parse(row.GetString(0))!.AsObject();
+            previous = row.GetFieldValue<string[]>(1);
+        }
+        var updated = UpgradeDcPolicy(agent, previous);
+        if (updated is null) return false;
+        long current = agent["policy_revision"]!.GetValue<long>();
+        long revision = updated["policy_revision"]!.GetValue<long>();
+        var modules = AgentControlJson.Element(updated["assigned_modules"]!);
+        var control = AgentControlJson.Element(updated["collection_policy"]!);
+        await AgentPolicyStore.SnapshotAsync(db, tx, id, current, AgentControlJson.Element(agent["assigned_modules"]!),
+            AgentControlJson.Element(agent["collection_policy"]!), ct);
+        await AgentPolicyStore.SnapshotAsync(db, tx, id, revision, modules, control, ct);
+        await using var update = new NpgsqlCommand("""
+            update sli_agents set assigned_modules=@modules::jsonb, collection_policy=@control::jsonb,
+                policy_revision=@revision where id=@id and policy_revision=@current
+            """, db, tx);
+        update.Parameters.AddWithValue("id", id);
+        update.Parameters.AddWithValue("current", current);
+        update.Parameters.AddWithValue("revision", revision);
+        update.Parameters.AddWithValue("modules", modules.GetRawText());
+        update.Parameters.AddWithValue("control", control.GetRawText());
+        if (await update.ExecuteNonQueryAsync(ct) != 1) throw new AgentControlException("agent_policy_revision_conflict", 409);
+        await AuditAsync(db, tx, "policy_update", "system:dc-core-upgrade", id.ToString("D"), new JsonObject
+        {
+            ["kind"] = "dc_core_upgrade", ["base_revision"] = current, ["revision"] = revision,
+            ["groups"] = updated["collection_policy"]!["dc_audit_groups"]!.DeepClone(),
+        }, ct);
+        return true;
+    }
+}

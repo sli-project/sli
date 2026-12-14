@@ -422,7 +422,7 @@ public class AgentEnrollmentTests
         {
             await using var query = new NpgsqlCommand("select to_jsonb(a) from sli_agents a where id=@id", db);
             query.Parameters.AddWithValue("id", Guid.Parse((string)enrolled["agent_id"]!));
-            return AgentClientPolicy.CheckIn(JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)!.AsObject(), false);
+            return AgentClientPolicy.CheckIn(JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)!.AsObject(), false, dcAuditClientV1: true);
         }
 
         using var key1 = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -446,6 +446,7 @@ public class AgentEnrollmentTests
         Assert.NotNull(first["certificate_pem"]);
         var automatic = (await CheckIn(first))["collection_policy"]!.AsObject();
         Assert.True((bool)automatic["manage_windows_audit"]!);
+        Assert.True(Sli.Agent.Core.DcAuditPlan.CoreGroups.ToHashSet().SetEquals(automatic["dc_audit_groups"]!.AsArray().Select(g => g!.ToString())));
         Assert.False((bool)automatic["audit_process_command_line"]!);
         Assert.Null(automatic["manage_domain_root_sacl"]);
         // The response may have been lost: the same token with the same key yields a fresh certificate for the same agent.
@@ -476,15 +477,17 @@ public class AgentEnrollmentTests
         var newId = Guid.Parse((string)second["agent_id"]!);
         await using (var tx = await db.BeginTransactionAsync(ct))
         {
-            await new AgentPolicyService(new AgentControlAudit()).UpdateControlAsync(db, tx, JsonSerializer.SerializeToElement(new
+            var blocked = await Assert.ThrowsAsync<AgentControlException>(() =>
+                new AgentPolicyService(new AgentControlAudit()).UpdateControlAsync(db, tx, JsonSerializer.SerializeToElement(new
             {
                 agent_id = newId,
                 expected_revision = optedOut["policy_revision"]!.GetValue<long>(),
                 collection_policy = new { manage_windows_audit = true },
-            }), "synthetic", ct);
+            }), "synthetic", ct));
+            Assert.Equal("agent_audit_plan_required", blocked.Message);
             await tx.CommitAsync(ct);
         }
-        Assert.True((bool)(await CheckIn(second))["collection_policy"]!["manage_windows_audit"]!);
+        Assert.Null((await CheckIn(second))["collection_policy"]!["manage_windows_audit"]);
         await using (var tx = await db.BeginTransactionAsync(ct))
         {
             var inventory = await management.ListAgentsAsync(db, tx, null, "synthetic", ct);

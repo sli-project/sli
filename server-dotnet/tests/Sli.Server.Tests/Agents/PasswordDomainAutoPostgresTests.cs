@@ -99,14 +99,18 @@ public sealed class PasswordDomainAutoPostgresTests
             select (select value from platform_settings where key='reports.domain_fqdn'),
                 (select count(*) from domains where fqdn='example.invalid'),
                 (select count(*) from domains where fqdn='example.invalid' and not is_archived),
-                (select d.fqdn from sli_agent_module_bindings b join domains d on d.id=b.password_detection_domain_id)
+                (select d.fqdn from sli_agent_module_bindings b join domains d on d.id=b.password_detection_domain_id),
+                (select policy_revision from sli_agents where id=@agent)
             """, app);
+        state.Parameters.AddWithValue("agent", agent);
         await using var row = await state.ExecuteReaderAsync(ct);
         Assert.True(await row.ReadAsync(ct));
         Assert.Equal("example.test", row.GetString(0));
         Assert.Equal(ownsData ? 1L : 0L, row.GetInt64(1));
         Assert.Equal(0L, row.GetInt64(2));
         Assert.Equal("example.test", row.GetString(3));
+        // Domain repair must not issue a new policy from the incomplete binding.
+        Assert.Equal(2L, row.GetInt64(4));
     }
 
     [Theory]
@@ -753,8 +757,18 @@ public sealed class PasswordDomainAutoPostgresTests
                 seed.Parameters.AddWithValue("id",id); seed.Parameters.AddWithValue("host",host); await seed.ExecuteNonQueryAsync(ct);
             }
             var config=AgentEnrollmentService.DefaultModules(null,"domain_controller",host,"dc.example.test",null)[0]!["config"]!.DeepClone();
-            await new AgentModuleAssignmentService(new AgentControlAudit()).AssignAsync(app,tx,
-                JsonSerializer.SerializeToElement(new { agent_id=id,module_id="sli.windows.ad-dc",enabled=true,expected_revision=1,config }),"session:1",ct);
+            var assignments = new AgentModuleAssignmentService(new AgentControlAudit());
+            var request = JsonSerializer.SerializeToElement(new { agent_id=id,module_id="sli.windows.ad-dc",enabled=true,expected_revision=1,config });
+            var denied = await Assert.ThrowsAsync<AgentControlException>(() => assignments.AssignAsync(app, tx, request, "session:1", ct));
+            Assert.Equal("agent_audit_plan_agent_upgrade", denied.Message);
+            await using (var probe = new NpgsqlCommand("""
+                update sli_agents set rights_probe=rights_probe || '{"dc_audit_client_v1":true}'::jsonb where id=@id
+                """, app, tx))
+            {
+                probe.Parameters.AddWithValue("id", id);
+                Assert.Equal(1, await probe.ExecuteNonQueryAsync(ct));
+            }
+            await assignments.AssignAsync(app, tx, request, "session:1", ct);
             await using var binding=new NpgsqlCommand("select password_detection_domain_id from sli_agent_module_bindings where agent_id=@id",app,tx);
             binding.Parameters.AddWithValue("id",id); Assert.Equal(1L,await binding.ExecuteScalarAsync(ct));
             await tx.RollbackAsync(ct);

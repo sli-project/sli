@@ -1,0 +1,201 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Npgsql;
+using Sli.Agent.Core;
+using Sli.Server.Agents.ClientControl;
+using Sli.Server.Agents.Control;
+using Sli.Server.Agents.Registry;
+using Sli.Server.InstallationSetup;
+using Sli.Server.Semantic.Detections;
+using Xunit;
+
+namespace Sli.Server.Tests.Agents;
+
+public sealed class AgentDcPolicyUpgradeTests
+{
+    private static JsonObject Legacy() => JsonSerializer.SerializeToNode(new
+    {
+        id = Guid.NewGuid().ToString(), policy_revision = 6L, machine_role = "domain_controller",
+        collection_policy = new { manage_windows_audit = true, interval_seconds = 17 },
+        assigned_modules = new[] { new { module_id = AdDcModule.ModuleId, enabled = true, config = new
+        {
+            source_name = "dc.example.test", connect_address = "dc.example.test", policy_revision = "6", batch_size = 32,
+            channels = DcCursor.Channels.Take(3).ToDictionary(c => c, _ => true), allow_event_ids = new[] { 4624, 1102 },
+            channel_generations = new { Security = "saved" }, initial_read_hours = 17
+        } } }
+    })!.AsObject();
+
+    private static AgentPolicy Deliver(JsonObject agent) => AgentPolicy.Parse(
+        AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true), agent["id"]!.ToString(), EventCatalog.Load());
+
+    [Fact]
+    public async Task Startup_upgrades_revision_six_once_and_retains_signed_history()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var agent = Legacy();
+        var id = Guid.Parse(agent["id"]!.ToString());
+        await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await db.OpenAsync(ct);
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into sli_agents(id,host_id,key_fingerprint,machine_role,registration_host_name,collection_policy,policy_revision)
+            values(@id,@id,@key,'domain_controller','dc.example.test',@control::jsonb,5);
+            insert into sli_agent_policy_history(agent_id,revision,assigned_modules,collection_policy)
+            values(@id,6,@modules::jsonb,@control::jsonb);
+            update sli_agents set assigned_modules=@modules::jsonb,policy_revision=6 where id=@id
+            """, db, tx))
+        {
+            seed.Parameters.AddWithValue("id", id);
+            seed.Parameters.AddWithValue("key", id.ToString("N") + id.ToString("N"));
+            seed.Parameters.AddWithValue("modules", agent["assigned_modules"]!.ToJsonString());
+            seed.Parameters.AddWithValue("control", agent["collection_policy"]!.ToJsonString());
+            await seed.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        for (int start = 0; start < 2; start++)
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            await AgentEnrollmentService.ReconcileRegistrationsAsync(db, tx, ct);
+            await tx.CommitAsync(ct);
+        }
+        await using var read = new NpgsqlCommand("""
+            select to_jsonb(a),
+              (select count(*) from sli_agent_audit where target=a.id::text and action='policy_update'),
+              (select assigned_modules from sli_agent_policy_history where agent_id=a.id and revision=6),
+              (select assigned_modules from sli_agent_policy_history where agent_id=a.id and revision=7)
+            from sli_agents a where a.id=@id
+            """, db);
+        read.Parameters.AddWithValue("id", id);
+        await using var row = await read.ExecuteReaderAsync(ct);
+        Assert.True(await row.ReadAsync(ct));
+        var updated = JsonNode.Parse(row.GetString(0))!.AsObject();
+        Assert.Equal(1L, row.GetInt64(1));
+        Assert.True(JsonNode.DeepEquals(agent["assigned_modules"], JsonNode.Parse(row.GetString(2))));
+        Assert.True(JsonNode.DeepEquals(updated["assigned_modules"], JsonNode.Parse(row.GetString(3))));
+        var policy = Deliver(updated);
+        Assert.Equal(7, policy.Revision);
+        Assert.True(policy.Control.ManageWindowsAudit);
+        Assert.Equal(17, policy.Control.IntervalSeconds);
+        Assert.True(DcAuditPlan.CoreGroups.ToHashSet().SetEquals(policy.Control.DcAuditGroups!));
+        Assert.Contains(DcAuditPlan.Requirements(policy.Control.DcAuditGroups!), r => r.Name == "directory_service_changes");
+        var dc = AdDcConfig.Parse(policy.AdDc, EventCatalog.Load());
+        Assert.Equal("7", dc.PolicyRevision);
+        Assert.Equal("saved", dc.ChannelGenerations["Security"]);
+        Assert.Equal(17, dc.InitialReadHours);
+        Assert.True(dc.Channels[DcAuditPlan.Scheduler]);
+        Assert.False(dc.Channels[DcAuditPlan.PowerShell]);
+        Assert.False(dc.Channels[DcAuditPlan.DnsServer]);
+        Assert.Empty(dc.AllowEventIds!.Intersect(DcAuditPlan.ExplicitEventIds));
+        Assert.Empty(new[] { 4907, 4616, 4906, 4704, 4705, 4912, 4794, 104, 5136, 5137, 5141, 1104 }.Except(dc.AllowEventIds!));
+    }
+
+    [Fact]
+    public void A_removed_group_stays_off_while_missing_groups_and_new_codes_are_added()
+    {
+        var agent = Legacy();
+        var control = agent["collection_policy"]!.AsObject();
+        control["dc_audit_groups"] = new JsonArray("accounts", "powershell");
+        control[AgentDcAuditConsent.RegistrationKey] = agent["id"]!.DeepClone();
+        control["manage_windows_audit"] = false;
+        string[] previous = ["accounts", "policy_changes", "powershell"];
+        var updated = AgentEnrollmentService.UpgradeDcPolicy(agent, previous)!;
+        var policy = Deliver(updated);
+        Assert.False(policy.Control.ManageWindowsAudit);
+        Assert.DoesNotContain("policy_changes", policy.Control.DcAuditGroups!);
+        Assert.Contains("powershell", policy.Control.DcAuditGroups!);
+        Assert.Contains("directory_changes", policy.Control.DcAuditGroups!);
+        var ids = AdDcConfig.Parse(policy.AdDc, EventCatalog.Load()).AllowEventIds!;
+        Assert.DoesNotContain(4907, ids);
+        Assert.Contains(4794, ids);
+        Assert.Null(AgentEnrollmentService.UpgradeDcPolicy(updated, previous));
+        agent["id"] = Guid.NewGuid().ToString();
+        Assert.Null(AgentEnrollmentService.UpgradeDcPolicy(agent, previous));
+    }
+
+    [Fact]
+    public void A_new_event_in_an_existing_group_repairs_the_filter_without_changing_optional_consent()
+    {
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        var control = agent["collection_policy"]!.AsObject();
+        control["dc_audit_groups"]!.AsArray().Add("powershell");
+        control["audit_powershell_script_block"] = true;
+        var config = agent["assigned_modules"]![0]!["config"]!;
+        config["channels"]![DcAuditPlan.PowerShell] = true;
+        var ids = config["allow_event_ids"]!.AsArray();
+        ids.Add(4104);
+        ids.Remove(ids.Single(id => id!.GetValue<int>() == 4907));
+        var before = SetupCollectionHealth.DcDetectionGaps(agent, [], DateTimeOffset.UtcNow)!;
+        Assert.Contains(before, gap => gap!["rule"]!.ToString() == "qw.dc-sacl-changed");
+        var updated = AgentEnrollmentService.UpgradeDcPolicy(agent, DcAuditPlan.CoreGroups)!;
+        Assert.True(JsonNode.DeepEquals(control, updated["collection_policy"]));
+        var delivered = Deliver(updated);
+        Assert.Equal(8, delivered.Revision);
+        var dc = AdDcConfig.Parse(delivered.AdDc, EventCatalog.Load());
+        Assert.True(dc.Channels[DcAuditPlan.PowerShell]);
+        Assert.Contains(4907, dc.AllowEventIds!);
+        Assert.Contains(4104, dc.AllowEventIds!);
+        Assert.DoesNotContain(4103, dc.AllowEventIds!);
+        Assert.DoesNotContain(SetupCollectionHealth.DcDetectionGaps(updated, [], DateTimeOffset.UtcNow)!,
+            gap => gap!["rule"]!.ToString() is "qw.dc-sacl-changed" or "qw.ransom-precursor");
+    }
+
+    [Fact]
+    public void Every_dc_detection_input_is_collected_or_identified_on_system_status()
+    {
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        var dc = AdDcConfig.Parse(Deliver(agent).AdDc, EventCatalog.Load());
+        var gaps = SetupCollectionHealth.DcDetectionGaps(agent, [], DateTimeOffset.UtcNow)!;
+        var inputs = SetupCollectionHealth.DcDetections().ToDictionary(pair => pair.Rule, pair => pair.Events);
+        foreach (var rule in IdentityAttacks.Rules.Keys.Where(r => r != "qw.ad-preauth-disabled")
+            .Concat(AttackPrecursors.Rules.Except(["qw.file-ransom-fast", "qw.mass-file-read"]))
+            .Concat(PasswordAttacks.Rules).Concat(DcAuditEvents.Rules.Keys))
+            Assert.True(inputs.ContainsKey(rule), rule);
+        var catalog = EventCatalog.Load();
+        var coreEvents = DcAuditPlan.EventIds(DcAuditPlan.CoreGroups).ToHashSet();
+        var delivered = dc.Channels.Where(pair => pair.Value).SelectMany(pair => catalog.EventIds(pair.Key))
+            .Intersect(dc.AllowEventIds!).ToHashSet();
+        foreach (var (rule, events) in inputs)
+        {
+            var expected = events.Where(code => !coreEvents.Contains(code) || !delivered.Contains(code));
+            var actual = gaps.SingleOrDefault(g => g!["rule"]!.ToString() == rule)?["missing"]?.AsArray();
+            Assert.Equal(expected.Order(), (actual ?? []).Select(item => item!["event_id"]!.GetValue<int>()).Order());
+        }
+        foreach (var (code, rule) in DcAuditEvents.Events)
+        {
+            Assert.Contains(code, dc.AllowEventIds!);
+            Assert.DoesNotContain(gaps, g => g!["rule"]!.ToString() == rule.Id);
+        }
+    }
+
+    [Fact]
+    public void Status_uses_current_audit_readback_and_reports_refused_channels_and_missing_groups()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        agent["applied_policy_revision"] = 7L;
+        agent["windows_audit"] = JsonSerializer.SerializeToNode(new
+        {
+            policy_revision = 7L, reported_at = now.UtcDateTime, checked_at = now.UtcDateTime, dc_audit_support = "v1",
+            dc_settings = new[] { new { name = "System", state = "access_denied", enabled = (bool?)null } },
+            families = new { domain_controller = new { required = new[] {
+                new { subcategory = "audit_policy_change", success = true, actual_success = false } } } }
+        });
+        var groups = agent["collection_policy"]!["dc_audit_groups"]!.AsArray();
+        groups.Remove(groups.Single(g => g!.ToString() == "accounts"));
+        var gaps = SetupCollectionHealth.DcDetectionGaps(agent, [], now)!;
+        string Reason(string rule) => Assert.Single(gaps, gap => gap!["rule"]!.ToString() == rule)!["missing"]![0]!["name"]!.ToString();
+        Assert.Equal("System", Reason("qw.dc-log-cleared"));
+        Assert.Equal("audit_policy_change", Reason("qw.dc-sacl-changed"));
+        Assert.Equal("accounts", Reason("qw.dc-dsrm-password"));
+        var streams = JsonSerializer.SerializeToNode(new[] { new { module_id = AdDcModule.ModuleId,
+            channels = new[] { new { channel = "Security", failure_reason = "read_error" } } } })!.AsArray();
+        gaps = SetupCollectionHealth.DcDetectionGaps(agent, streams, now)!;
+        Assert.Equal("Security", Reason("l1-dc-scheduled-task-created"));
+        Assert.Equal("Security", Reason("qw.dc-sacl-changed"));
+        agent["applied_policy_revision"] = 6L;
+        Assert.DoesNotContain(SetupCollectionHealth.DcDetectionGaps(agent, [], now)!,
+            gap => gap!["rule"]!.ToString() is "qw.dc-log-cleared" or "qw.dc-sacl-changed");
+    }
+}
