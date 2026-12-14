@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Unicode;
 using System.Text.RegularExpressions;
@@ -169,7 +170,10 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
             ["spool_max_bytes"] = 67108864,
             ["manage_windows_audit"] = role != "domain_controller" || consoleGrant?.ManageWindowsAudit != false,
             ["audit_process_command_line"] = false,
-        }.ToJsonString();
+        };
+        if (role == "domain_controller" && replacement is null && CollectionProfile(configuration) == "beta")
+            SelectCoreGroups(control, agentId, DcAuditPlan.CoreGroups);
+        string initialControl = control.ToJsonString();
         await using (var q = new NpgsqlCommand("""
             insert into sli_agents(id,host_id,key_fingerprint,instance_name,registration_host_name,machine_role,collection_policy,last_seen,rights_probe)
             values(@id,@host,@key,@instance,@name,@role,@control::jsonb,clock_timestamp(),
@@ -181,13 +185,13 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
             q.Parameters.Add("name", NpgsqlDbType.Text).Value = (object?)hostName ?? DBNull.Value;
             q.Parameters.AddWithValue("role", role);
             q.Parameters.Add("product_type", NpgsqlDbType.Text).Value = (object?)productType ?? DBNull.Value;
-            q.Parameters.AddWithValue("control", control); await q.ExecuteNonQueryAsync(ct);
+            q.Parameters.AddWithValue("control", initialControl); await q.ExecuteNonQueryAsync(ct);
         }
         Guid? newer=null;
         if ((approved is not null || consoleToken is not null) && replacement is null)
             newer=await ReplaceRegistrationAsync(connection,transaction,agentId,hostName!,instance,tokenId,ct,dc?.Server,agentVersion,consoleToken is not null);
         if (replacement is null && !await CopyTemplateAsync(connection, transaction, tokenId, agentId, ct) && productType != "WinNT")
-            await AssignDefaultAsync(connection, transaction, tokenId, agentId, hostId,dc?.Name ?? hostName, role!, control, ct,
+            await AssignDefaultAsync(connection, transaction, tokenId, agentId, hostId,dc?.Name ?? hostName, role!, initialControl, ct,
                 approved is not null ? dc?.Server : null, bootstrapDomain, consoleGrant?.Packaged == true);
         var serial = await StoreCertificateAsync(connection, transaction, agentId, cert, ct);
         if(newer is not null)await RetireRegistrationAsync(connection,transaction,agentId,newer.Value,"enrollment:"+tokenId,true,ct);
@@ -363,7 +367,12 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
             config=AgentAdDcValidator.NormalizePolicy(new JsonObject {
                 ["policy_revision"]="2", ["batch_size"]=32, ["source_name"]=name, ["connect_address"]=name
             }, false);
-            if(beta) config["allow_event_ids"]=new JsonArray(BetaEventIds().Select(id=>(JsonNode?)JsonValue.Create(id)).ToArray());
+            if (beta)
+            {
+                var channels = DcAuditPlan.Channels(DcAuditPlan.CoreGroups);
+                config["channels"] = JsonSerializer.SerializeToNode(DcCursor.Channels.ToDictionary(name => name, channels.Contains));
+                config["allow_event_ids"] = JsonSerializer.SerializeToNode(BetaEventIds());
+            }
         }
         var modules=new JsonArray(new JsonObject { ["module_id"]=module,["enabled"]=true,["config"]=config.DeepClone() });
         if(beta && role=="domain_controller" && domain is not null)
@@ -387,15 +396,7 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
                 .Select(f => (JsonNode?)JsonValue.Create(f)).ToArray());
         return new JsonObject { ["module_id"] = module, ["enabled"] = true, ["config"] = SnapshotIngressPolicy.Parse(module, input).Config };
     }
-    internal static int[] BetaEventIds()
-    {
-        var catalog=EventCatalog.Load();
-        // Enrollment precedes the authenticated capability check. Start with
-        // the original six-channel catalog. An approved plan can expand it.
-        return DcCursor.Channels.SelectMany(catalog.EventIds)
-            .Except(AgentDcAuditConsent.UnavailableIds(supportsPlan: false, optionalLogs: false))
-            .Except(DcAuditPlan.ExplicitEventIds).Order().ToArray();
-    }
+    internal static int[] BetaEventIds() => DcAuditPlan.EventIds(DcAuditPlan.CoreGroups);
     private async Task AssignDefaultAsync(NpgsqlConnection c,NpgsqlTransaction t,Guid token,Guid agent,Guid host,string? hostName,string role,string control,
         CancellationToken ct,long? approvedServer,long? bootstrapDomain,bool packaged)
     {

@@ -57,7 +57,9 @@ public sealed class AgentCollectionProfileTests
         var agent = new JsonObject
         {
             ["id"] = Host.ToString(), ["policy_revision"] = 2, ["rights_probe"] = new JsonObject(),
-            ["assigned_modules"] = modules, ["collection_policy"] = new JsonObject(),
+            ["assigned_modules"] = modules, ["collection_policy"] = new JsonObject {
+                [AgentDcAuditConsent.RegistrationKey] = Host.ToString(),
+                ["dc_audit_groups"] = JsonSerializer.SerializeToNode(DcAuditPlan.CoreGroups) },
         };
         AgentPolicy Receive(bool current) => AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false,
             dcAuditClientV1: current, optionalLogs: current, dcLdapAuditClientV1: current, dcCertificatesClientV1: current, ntlm: current), Host.ToString(), catalog);
@@ -73,7 +75,10 @@ public sealed class AgentCollectionProfileTests
         Assert.Empty(ids.Intersect(DcAuditPlan.NtlmEvents));
         Assert.DoesNotContain(4773, ids);
         Assert.DoesNotContain(ids, DcAuditPlan.ExplicitEventIds.Contains);
-        Assert.True(JsonNode.DeepEquals(Receive(false).AdDc, Receive(true).AdDc));
+        var currentConfig = AdDcConfig.Parse(Receive(true).AdDc, catalog);
+        Assert.Empty(DcAuditPlan.EventIds(DcAuditPlan.CoreGroups).Except(currentConfig.AllowEventIds!));
+        Assert.False(currentConfig.Channels[DcAuditPlan.PowerShell]);
+        Assert.False(currentConfig.Channels[DcAuditPlan.DnsServer]);
         var plan = AgentDcAuditPlanService.Plan(Receive(true).AdDc!, agent["collection_policy"]!.AsObject(),
             JsonSerializer.SerializeToElement(new[] { "replication", "group_policy", "dfsr", DcLdapAudit.Group, DcKerberosCertificateAudit.Group, DcDpapiAudit.Group,
                 HostIntegrityAudit.Boot, HostIntegrityAudit.Integrity, HostIntegrityAudit.Devices }),
@@ -303,8 +308,12 @@ public sealed class AgentCollectionProfileTests
         const string channel = "Microsoft-Windows-PowerShell/Operational";
         var catalog = EventCatalog.Load();
         var assignment = AgentEnrollmentService.DefaultModules(new ConfigurationBuilder().Build(),"domain_controller",Host,"fixture",null)[0]!;
-        var input = assignment["config"]!.DeepClone().AsObject();
-        input["channels"] = new JsonObject(DcCursor.Channels.Select(c => KeyValuePair.Create<string,JsonNode?>(c,JsonValue.Create(c==channel))));
+        var initial = assignment["config"]!.AsObject();
+        Assert.DoesNotContain(id, AdDcConfig.Parse(initial, catalog).AllowEventIds!);
+        var input = AgentDcAuditPlanService.Plan(initial, new JsonObject(), JsonSerializer.SerializeToElement(new[] { "powershell" }),
+            JsonSerializer.SerializeToElement<object?>(null)).Config!;
+        // Make PowerShell the first enabled stream so the real cursor starts there.
+        input["channels"] = JsonSerializer.SerializeToNode(DcCursor.Channels.ToDictionary(c => c, c => c == channel));
         var config = AdDcConfig.Parse(input,catalog);
         var sample = new AdDcModule(Host.ToString(),config,new EventSource(id),catalog)
             .Collect(null,new DateTimeOffset(2026,11,13,1,0,0,TimeSpan.Zero)).Sample!;

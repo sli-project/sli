@@ -9138,6 +9138,8 @@ export const ru = {
   "agents.auditWhy.check.dns_log": "Поставляет диагностику, когда роль DNS Server установлена и её журнал доступен.",
   "agents.auditWhy.check.dfsr_log": "Поставляет диагностику службы DFS Replication, когда её журнал доступен.",
   "systemStatus.auditOpen": "Открыть аудит Windows на {name}",
+  "systemStatus.auditMissingEvents": "{rule} · Не собираются события {events}",
+  "systemStatus.auditUnavailable": "Вне каталога агента",
   "agents.auditPlan.previousConsent": "Прежние разрешения сохраняются. Выберите параметр, чтобы разрешить его для выбранных задач.",
   "agents.auditPlan.audit_powershell_modules": "Разрешить журналирование модулей PowerShell ActiveDirectory и GroupPolicy",
   "agents.auditPlan.audit_gpo_children_sacl": "Разрешить аудит создания и удаления объектов GPO в контейнере Policies домена",

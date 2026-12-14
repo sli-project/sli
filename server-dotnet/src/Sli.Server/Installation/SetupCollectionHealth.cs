@@ -10,7 +10,7 @@ namespace Sli.Server.InstallationSetup;
 
 // Source collection_health: registry contact, current policy streams and retained
 // completeness evidence are independent. Never infer delivery from last_seen.
-public static class SetupCollectionHealth
+public static partial class SetupCollectionHealth
 {
     private static readonly Lazy<EventCatalog> DcCatalog = new(EventCatalog.Load);
     static string T(JsonNode? n) => InstallationPackages.Text(n);
@@ -244,6 +244,7 @@ public static class SetupCollectionHealth
                 ["collection_interval_seconds"] = interval,
                 ["windows_audit"] = PublicAudit(agent["windows_audit"] as JsonObject),
                 ["audit_plan_issues"] = AuditPlanIssues(agent, interval, now),
+                ["dc_detection_gaps"] = DcDetectionGaps(agent, modules, now),
                 ["eventlog_diagnostics"] = agent["eventlog_diagnostics"]?.DeepClone(),
                 ["href"] = "/app/agents?agent_id=" + T(agent["id"]) + "#agent-" + T(agent["id"]) });
             if (B(agent["password_domain_required"])) items[^1]!["password_domain_required"] = true;

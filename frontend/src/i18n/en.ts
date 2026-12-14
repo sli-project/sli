@@ -9142,6 +9142,8 @@ export const en: Record<MessageKey, string> = {
   "agents.auditWhy.check.dns_log": "Provides diagnostics if the Windows DNS Server role is installed and its log is available.",
   "agents.auditWhy.check.dfsr_log": "Provides DFS Replication service diagnostics if its log is available.",
   "systemStatus.auditOpen": "Open Windows audit on {name}",
+  "systemStatus.auditMissingEvents": "{rule} · Events not collected {events}",
+  "systemStatus.auditUnavailable": "Outside the agent catalog",
   "agents.auditPlan.previousConsent": "Existing consent remains in effect; check an option to authorize it for the selected tasks.",
   "agents.auditPlan.audit_powershell_modules": "Allow PowerShell module logging for ActiveDirectory and GroupPolicy",
   "agents.auditPlan.audit_gpo_children_sacl": "Audit creation and deletion of Group Policy objects in the domain Policies container",
