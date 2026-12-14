@@ -29,7 +29,16 @@ public sealed partial class BuiltinReportExports
             return ReportResult.Create(c.Definition.Key, "denied");
         }
         await using var db = await database.OpenAsync(false, ct);
-        var events = await SecurityObservationReader.ShortEvents(db, id, [4697,4698,4699,4700,4701,4702,7045], period.Start, period.End, configuration, ct, 10001);
+        bool export = c.Action == "export";
+        var securityScope = await SecurityChainScope.ReadAsync(db, c.Access, id, "Security", export, ct);
+        var systemScope = await SecurityChainScope.ReadAsync(db, c.Access, id, "System", export, ct);
+        if (securityScope.Denied && systemScope.Denied)
+        {
+            if (export) throw new ReportRequestException("report_export_not_authorized", 403);
+            return ReportResult.Create(c.Definition.Key, "denied");
+        }
+        var events = await SecurityObservationReader.ShortEvents(db, id, [4697,4698,4699,4700,4701,4702,7045], period.Start,
+            period.End, configuration, ct, 10001, securityScope.Servers, systemScope.Servers);
         bool cut = events.Count > 10000;
         var retained = events.OfType<JsonObject>().Take(10000).ToArray();
         var rows = PersistenceRows(retained, cut);
@@ -55,7 +64,7 @@ public sealed partial class BuiltinReportExports
         Metric("persistence_unknown", "Исходные события без SID инициатора", selected.SelectMany(r => r["observations"]!.AsArray()).Count(o => o?["initiator_sid"] is null));
         result["metrics"] = metrics; result["filtered_count"] = selected.Length;
         result["window"] = new JsonObject { ["from_utc"] = AdJson.Iso(period.Start), ["to_utc_exclusive"] = AdJson.Iso(period.End), ["idea_key"] = "security.persistence-changes", ["source_row_limit"] = 10000 };
-        return result;
+        return securityScope.Limited || systemScope.Limited ? SecurityChainScope.MarkLimited(result) : result;
     }
     static string? T(JsonNode? row, string key) => row?[key]?.ToString().Trim() is { Length: > 0 } text && text != "-" ? text : null;
     static long N(JsonNode? row, string key) => long.TryParse(row?[key]?.ToString(), out long n) ? n : 0;

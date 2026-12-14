@@ -46,6 +46,7 @@ internal sealed class AdSecurityQuery
         string lowerBound = changes ? $"event.time_created_utc>={start}"
             : $"(case when {day} is null then event.time_created_utc>={start} else {day}>=({start} at time zone 'UTC')::date end)";
         string scope = $" where event.domain_id={domain} and server.role='domain_controller' and {securityChannel} and {lowerBound} and event.time_created_utc<{end}";
+        if (r.SecurityServers is { } servers) scope += $" and event.server_id=any({q.Param(servers)})";
         string selection = $"event.event_id=any({codes})";
         void Identity(string name, string sid, string value)
         {

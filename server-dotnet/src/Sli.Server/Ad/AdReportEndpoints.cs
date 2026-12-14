@@ -18,11 +18,17 @@ public sealed record AdReportRequest(string Kind, bool Sources, bool Export, lon
     internal bool ExcludeAccountLockouts { get; init; }
     // Empty disables problem links. Null represents an unrestricted problem scope.
     internal long[]? ChangeProblemDomains { get; init; } = [];
+    internal AccessDecision? SecurityAccess { get; init; }
+    internal long[]? SecurityServers { get; init; }
 }
 public interface IAdReportStore
 {
     Task<IReadOnlyList<long>> DomainsAsync(long after, CancellationToken ct);
     Task<bool> HasSourceAsync(string kind, long domain, CancellationToken ct);
+    Task<bool> HasScopedSecuritySourceAsync(long domain, AccessDecision access, CancellationToken ct) =>
+        SecurityChainScope.Uniform(access, domain, "Security", false) is { Servers: null }
+        && SecurityChainScope.Uniform(access, domain, "System", false) is { Servers: null }
+            ? HasSourceAsync("security", domain, ct) : Task.FromResult(false);
     Task<JsonObject> ReadAsync(AdReportRequest request, bool sensitive, CancellationToken ct);
 }
 
@@ -102,7 +108,7 @@ public static class AdReportEndpoints
             else
             {
                 bool sensitive = ResourceAccessDecisions.Capability(caps, "field.sensitive", [[new AccessResource("domain", request.Domain)]]).Allowed;
-                result = await store.ReadAsync(request, sensitive, ct);
+                result = await store.ReadAsync(request with { SecurityAccess = request.Kind == "security" ? access : null }, sensitive, ct);
             }
             if (request.Export)
             {
@@ -130,7 +136,9 @@ public static class AdReportEndpoints
             {
                 if (!Allowed(access, kind, domain)) continue;
                 authorized++;
-                if (await store.HasSourceAsync(kind, domain, ct)) items.Add(new { source_domain_id = domain });
+                bool present = kind == "security" ? await store.HasScopedSecuritySourceAsync(domain, access, ct)
+                    : await store.HasSourceAsync(kind, domain, ct);
+                if (present) items.Add(new { source_domain_id = domain });
             }
             after = domains[^1]; if (domains.Count < 256) break;
         }

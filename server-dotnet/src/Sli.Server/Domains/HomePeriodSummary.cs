@@ -406,12 +406,13 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             {
                 AuthenticationCutoff = EventReadService.ShortBoundary(configuration),
                 ExcludeAccountLockouts = true,
+                SecurityAccess = changesAccess,
                 ChangeProblemDomains = SecurityEventsReader.ChangeProblemDomains(changesAccess!),
                 IncludeChangeSnapshotValues = ResourceAccessDecisions.ReportAction(changesAccess!, "ad.users.v2", "view",
                     [[new("domain", id)]], new HashSet<string> { "identity_basic", "technical" }).Allowed
             }, false, ct);
             string? state = raw.Text("state");
-            if (state is "error" or "unavailable" or "denied") throw new GpoSourceException();
+            if (state is "error" or "unavailable" or "denied" or "not_authorized") throw new GpoSourceException();
             // Only the grouped all-tab total corresponds to the destination. When the only
             // groups were lockouts the preview itself may have no remaining observations.
             if (long.TryParse(raw["change_counts"]?["all"]?.ToString(), out long all) &&

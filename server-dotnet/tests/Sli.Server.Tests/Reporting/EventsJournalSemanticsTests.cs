@@ -196,9 +196,18 @@ public sealed class EventsJournalSemanticsTests
             ReportFixture.J("""{"report_key":"security.events.chains","version":1,"dataset_version":1,"definition_json":{"actions":["view"]},"actions_json":["view"],"fields_json":[{"category":"security"},{"category":"technical"},{"category":"raw_evidence"}]}""")] };
         var viewer = owner with { IsOwner = false };
         static AccessDecision Access(AccessFacts facts) => new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
-        var source = O("""{"event_id":4728,"channel":"Security","provider_name":"Microsoft-Windows-Security-Auditing","server_role":"domain_controller","domain_id":2}""");
+        var source = O("""{"event_id":4728,"channel":"Security","provider_name":"Microsoft-Windows-Security-Auditing","server_role":"domain_controller","domain_id":2,"server_id":17}""");
         Assert.Equal(2L, EventsJournalReader.DomainChangeDomain(Access(owner), source));
         Assert.Null(EventsJournalReader.DomainChangeDomain(Access(viewer), source));
+        var viewerAccess = Access(owner);
+        viewerAccess = viewerAccess with { Capabilities = viewerAccess.Capabilities with {
+            IsOwner = false,
+            Capabilities = new HashSet<string> { "events.view" },
+            Policies = [new("events.view", "deny", true, false, JsonSerializer.SerializeToElement(new { kind = "server", ids = new[] { 17 } }))],
+        } };
+        Assert.Null(EventsJournalReader.DomainChangeDomain(viewerAccess, source));
+        source["server_id"] = 18;
+        Assert.Equal(2L, EventsJournalReader.DomainChangeDomain(viewerAccess, source));
         source["server_role"] = "workstation";
         Assert.Null(EventsJournalReader.DomainChangeDomain(Access(owner), source));
         source["server_role"] = "domain_controller";
