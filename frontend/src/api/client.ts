@@ -37,7 +37,7 @@ export type AgentDeploymentRequest = AgentDeploymentBinding & { id: string };
 export type AgentUpdateWave = { id: string; version: string; status: "running" | "stopped" | "completed"; confirmed: number; errors: number };
 export type AgentCollectionPolicy = { state: "active" | "paused" | "drain"; interval_seconds: number; batch_size: number; rate_limit_per_minute: number; spool_max_bytes: number; manage_windows_audit?: boolean; audit_process_command_line?: boolean; manage_domain_root_sacl?: boolean;
   dc_audit_groups?: string[]; dc_audit_managed_event_channels?: string[]; audit_event_channels?: boolean; audit_powershell_script_block?: boolean;
-  audit_powershell_modules?: boolean; audit_gpo_children_sacl?: boolean; audit_replication_rights_sacl?: boolean;
+  audit_powershell_modules?: boolean; audit_gpo_children_sacl?: boolean; audit_replication_rights_sacl?: boolean; audit_dpapi_backup_key_sacl?: boolean;
   audit_dc_auth_policy_channel?: boolean; audit_dc_smb_channel?: boolean;
   audit_dc_smb1_access?: boolean; audit_dc_smb_signing?: boolean;
   workstation_audit_groups?: string[] };
@@ -126,6 +126,7 @@ export type AgentItem = {
   dc_ntlm_v1?: boolean;
   dc_auth_smb_v1?: boolean;
   dc_dpapi_audit_v1?: boolean;
+  dc_dpapi_backup_key_v1?: boolean;
   dc_firewall_audit_v1?: boolean;
   firewall_audit_plan_v1?: boolean;
   firewall_audit_restore_incompatible?: boolean;

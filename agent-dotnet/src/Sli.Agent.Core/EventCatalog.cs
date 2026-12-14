@@ -53,7 +53,12 @@ public sealed class EventCatalog
         if (id != 4662) return true;
         if (!JsonRead.TryString(payload["xml"], out var xml)) return false;
         XNamespace ns = EventXml.Namespace;
-        return EventXml.ParseBounded(xml).Elements(ns + "EventData").Elements(ns + "Data")
+        var root = EventXml.ParseBounded(xml);
+        var fields = root.Elements(ns + "EventData").Elements(ns + "Data");
+        string? Value(string key) => fields.FirstOrDefault(data => data.Attribute("Name")?.Value == key)?.Value;
+        if (DcBackupKeyAudit.ReadObject(Value("ObjectName"), Value("ObjectType"), Value("AccessMask"),
+            root.Element(ns + "System")?.Element(ns + "Keywords")?.Value) is not null) return true;
+        return fields
             .Where(data => data.Attribute("Name")?.Value == "Properties")
             .SelectMany(data => GuidToken.Matches(data.Value).Cast<Match>())
             .Any(match => _replicationRights.Contains(Guid.Parse(match.Value)));

@@ -142,6 +142,28 @@ public sealed class AgentDcPolicyUpgradeTests
     }
 
     [Fact]
+    public void Backup_key_auditing_is_explicit_and_survives_an_older_agent_check_in()
+    {
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        var control = agent["collection_policy"]!.AsObject();
+        var config = agent["assigned_modules"]![0]!["config"]!.AsObject();
+        var group = JsonSerializer.SerializeToElement(new[] { DcAuditPlan.DpapiBackupKey });
+        var consent = JsonSerializer.SerializeToElement(new { audit_dpapi_backup_key_sacl = true });
+        Assert.Throws<AgentControlException>(() => AgentDcAuditPlanService.Plan(config, control,
+            JsonSerializer.SerializeToElement(new[] { "directory_changes" }), consent));
+        var plan = AgentDcAuditPlanService.Plan(config, control, group, consent);
+        foreach (var pair in plan.Policy) control[pair.Key] = pair.Value?.DeepClone();
+        Assert.False(Deliver(agent).Control.AuditDpapiBackupKeySacl);
+        var current = AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true, backupKey: true),
+            agent["id"]!.ToString(), EventCatalog.Load());
+        Assert.True(current.Control.AuditDpapiBackupKeySacl);
+        Assert.Contains(DcAuditPlan.DpapiBackupKey, current.Control.DcAuditGroups!);
+        var revoke = AgentDcAuditPlanService.Plan(config, control, group,
+            JsonSerializer.SerializeToElement(new { audit_dpapi_backup_key_sacl = false }));
+        Assert.False(revoke.Policy[DcAuditPlan.BackupKeyConsent]!.GetValue<bool>());
+    }
+
+    [Fact]
     public void Every_dc_detection_input_is_collected_or_identified_on_system_status()
     {
         var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
@@ -158,14 +180,17 @@ public sealed class AgentDcPolicyUpgradeTests
             .Intersect(dc.AllowEventIds!).ToHashSet();
         foreach (var (rule, events) in inputs)
         {
-            var expected = events.Where(code => !coreEvents.Contains(code) || !delivered.Contains(code));
+            var expected = events.Where(code => rule == DcAuditEvents.BackupKey || !coreEvents.Contains(code) || !delivered.Contains(code));
             var actual = gaps.SingleOrDefault(g => g!["rule"]!.ToString() == rule)?["missing"]?.AsArray();
             Assert.Equal(expected.Order(), (actual ?? []).Select(item => item!["event_id"]!.GetValue<int>()).Order());
         }
         foreach (var (code, rule) in DcAuditEvents.Events)
         {
             Assert.Contains(code, dc.AllowEventIds!);
-            Assert.DoesNotContain(gaps, g => g!["rule"]!.ToString() == rule.Id);
+            if (rule.Id == DcAuditEvents.BackupKey)
+                Assert.Contains(gaps, g => g!["rule"]!.ToString() == rule.Id
+                    && g["missing"]![0]!["name"]!.ToString() == DcAuditPlan.DpapiBackupKey);
+            else Assert.DoesNotContain(gaps, g => g!["rule"]!.ToString() == rule.Id);
         }
     }
 
@@ -186,6 +211,13 @@ public sealed class AgentDcPolicyUpgradeTests
         groups.Remove(groups.Single(g => g!.ToString() == "accounts"));
         var gaps = SetupCollectionHealth.DcDetectionGaps(agent, [], now)!;
         string Reason(string rule) => Assert.Single(gaps, gap => gap!["rule"]!.ToString() == rule)!["missing"]![0]!["name"]!.ToString();
+        Assert.Equal(DcAuditPlan.DpapiBackupKey, Reason("qw.dc-dpapi-backup-key"));
+        groups.Add(DcAuditPlan.DpapiBackupKey);
+        agent["collection_policy"]![DcAuditPlan.BackupKeyConsent] = true;
+        agent["windows_audit"]!["dc_settings"]!.AsArray().Add(new JsonObject {
+            ["name"] = DcAuditPlan.DpapiBackupKey, ["state"] = "ok", ["enabled"] = true });
+        gaps = SetupCollectionHealth.DcDetectionGaps(agent, [], now)!;
+        Assert.DoesNotContain(gaps, gap => gap!["rule"]!.ToString() == "qw.dc-dpapi-backup-key");
         Assert.Equal("System", Reason("qw.dc-log-cleared"));
         Assert.Equal("audit_policy_change", Reason("qw.dc-sacl-changed"));
         Assert.Equal("accounts", Reason("qw.dc-dsrm-password"));

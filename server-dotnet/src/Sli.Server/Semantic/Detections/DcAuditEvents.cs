@@ -1,4 +1,5 @@
 using System.Globalization;
+using Sli.Agent.Core;
 using System.Text.Json.Nodes;
 
 namespace Sli.Server.Semantic.Detections;
@@ -8,11 +9,13 @@ namespace Sli.Server.Semantic.Detections;
 // channel in its payload. Security clears already have their own QW rule.
 internal static class DcAuditEvents
 {
+    internal const string BackupKey = "qw.dc-dpapi-backup-key";
     private const string Audit = "Microsoft-Windows-Security-Auditing";
     private const string Eventlog = "Microsoft-Windows-Eventlog";
     internal sealed record Rule(string Id, string Title);
     internal static readonly IReadOnlyDictionary<int, Rule> Events = new Dictionary<int, Rule>()
     {
+        [4662] = new(BackupKey, "Domain DPAPI backup key was read"),
         [4794] = new("qw.dc-dsrm-password", "DSRM administrator password reset attempted"),
         [104] = new("qw.dc-log-cleared", "Windows event log cleared"),
         [4702] = new("qw.dc-task-updated", "Scheduled task updated"),
@@ -41,6 +44,7 @@ internal static class DcAuditEvents
             row.Provider != (row.EventId is 104 or 1104 or 1108 ? Eventlog : Audit))
             return null;
 
+        if (row.EventId == 4662 && (Target(row) is null || Label(row.Get("SubjectUserName")) is null)) return null;
         if (row.EventId == 104 && (Target(row) is not { } log || log.Equals("Security", StringComparison.OrdinalIgnoreCase)))
             return null;
         if (row.EventId == 4906 && D.Number(row.Fields?["CrashOnAuditFailValue"]) != 0) return null;
@@ -65,6 +69,7 @@ internal static class DcAuditEvents
 
     private static string? Target(DetectionRow row) => row.EventId switch
     {
+        4662 => DcBackupKeyAudit.ReadObject(row.Get("ObjectName"), row.Get("ObjectType"), row.Get("AccessMask"), row.Get("keywords")),
         104 => Label(row.Get("Channel")),
         4702 => Label(row.Get("TaskName")),
         4704 or 4705 or 4912 => Label(row.Get("TargetUserName")) ?? Label(row.Get("TargetSid")),

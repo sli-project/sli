@@ -87,6 +87,26 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 $domain = [string]$dse.Properties['defaultNamingContext'][0]
                 if ([string]::IsNullOrWhiteSpace($domain)) { throw 'domain' }
                 $dn = if ($request.policyContainer -eq $true) { 'CN=Policies,CN=System,' + $domain } else { $domain }
+                if ($request.listBackupKeys -or $null -ne $request.backupKey) {
+                    $container = [DirectoryServices.DirectoryEntry]::new(('LDAP://localhost/CN=System,' + $domain), $null, $null, $auth)
+                    $search = [DirectoryServices.DirectorySearcher]::new($container)
+                    $search.SearchScope = [DirectoryServices.SearchScope]::OneLevel
+                    $search.ReferralChasing = [DirectoryServices.ReferralChasingOption]::None
+                    $search.Filter = '(&(objectClass=secret)(cn=BCKUPKEY_*))'
+                    [void]$search.PropertiesToLoad.Add('objectGUID')
+                    $search.PageSize = 100
+                    $results = $search.FindAll()
+                    $ids = @(foreach ($result in $results) {
+                        ([Guid]::new([byte[]]$result.Properties['objectguid'][0])).ToString('D')
+                    })
+                    if ($request.listBackupKeys) {
+                        @{ objects = $ids } | ConvertTo-Json -Compress
+                        return
+                    }
+                    $id = ([Guid]::ParseExact($request.backupKey, 'D')).ToString('D')
+                    if ($ids -cnotcontains $id) { throw 'conflict' }
+                    $dn = '<GUID=' + $id + '>'
+                }
                 $root = [DirectoryServices.DirectoryEntry]::new(('LDAP://localhost/' + $dn), $null, $null, $auth)
                 $root.Options.SecurityMasks = [DirectoryServices.SecurityMasks]::Sacl
                 $root.RefreshCache(@('ntSecurityDescriptor'))
@@ -106,7 +126,11 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 if ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.HResult -eq -2147024891) { exit 5 }
                 exit 1
             }
-            finally { if ($null -ne $root) { $root.Dispose() }; if ($null -ne $dse) { $dse.Dispose() } }
+            finally {
+                if ($null -ne $results) { $results.Dispose() }
+                if ($null -ne $search) { $search.Dispose() }
+                if ($null -ne $container) { $container.Dispose() }
+                if ($null -ne $root) { $root.Dispose() }; if ($null -ne $dse) { $dse.Dispose() } }
             """;
         using var privilege = new SecurityPrivilege();
         using var process = new Process { StartInfo = new ProcessStartInfo {

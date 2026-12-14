@@ -10,9 +10,12 @@ public sealed partial class WindowsAuditApi
     private sealed record DirectoryMask(string Domain, string Identity, string Sddl, int Mask);
     private readonly Dictionary<string, DirectoryMask> _observed = [];
 
-    private static ObjectAce[] Rules(string name)
+    private static GenericAce[] Rules(string name)
     {
         const AceFlags success = AceFlags.SuccessfulAccess;
+        if (DcAuditPlan.IsBackupKeyObject(name))
+            return [new CommonAce(success, AceQualifier.SystemAudit, 0x110,
+                new SecurityIdentifier(WellKnownSidType.WorldSid, null), false, null)];
         var principal = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
         // groupPolicyContainer schemaIDGUID, never the policy object's GUID.
         var gpc = new Guid("f30e3bc2-9ff0-11d1-b603-0000f80367c1");
@@ -78,10 +81,18 @@ public sealed partial class WindowsAuditApi
         return descriptor.GetSddlForm(AccessControlSections.Audit);
     }
 
+    public Guid[] BackupKeyObjects() =>
+        DomainRootRequest(new JsonObject { ["listBackupKeys"] = true })["objects"]!.AsArray()
+            .Select(id => Guid.ParseExact(id!.ToString(), "D")).ToArray();
+
+    private static string? BackupKeyId(string name) =>
+        DcAuditPlan.IsBackupKeyObject(name) ? name[(DcAuditPlan.DpapiBackupKey.Length + 1)..] : null;
+
     private int ReadDirectorySetting(string name)
     {
-        var data = DomainRootRequest(new JsonObject { ["policyContainer"] = name == DcAuditPlan.GpoChildren });
+        var data = DomainRootRequest(new JsonObject { ["backupKey"] = BackupKeyId(name), ["policyContainer"] = name == DcAuditPlan.GpoChildren });
         string identity = Guid.Parse(data["identity"]!.ToString()).ToString("D");
+        if (BackupKeyId(name) is { } key && key != identity) throw new InvalidDataException();
         string sddl = data["sddl"]!.ToString();
         int mask = DirectoryAuditMask(name, sddl);
         _observed[name] = new DirectoryMask(data["domain"]!.ToString(), identity, sddl, mask);
@@ -89,7 +100,7 @@ public sealed partial class WindowsAuditApi
     }
 
     public string DcSettingIdentity(string name) =>
-        name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights ? _observed[name].Identity : name;
+        DcAuditPlan.IsBackupKeyObject(name) || name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights ? _observed[name].Identity : name;
 
     private void WriteDirectorySetting(string name, int? expected, int? value)
     {
@@ -97,7 +108,7 @@ public sealed partial class WindowsAuditApi
         if (snapshot.Mask != expected || value is null) throw new InvalidDataException();
         var next = WithDirectoryMask(name, snapshot.Sddl, value.Value);
         DomainRootRequest(new JsonObject {
-            ["policyContainer"] = name == DcAuditPlan.GpoChildren, ["domain"] = snapshot.Domain,
+            ["backupKey"] = BackupKeyId(name), ["policyContainer"] = name == DcAuditPlan.GpoChildren, ["domain"] = snapshot.Domain,
             ["identity"] = snapshot.Identity, ["expected"] = snapshot.Sddl, ["sddl"] = next
         });
     }

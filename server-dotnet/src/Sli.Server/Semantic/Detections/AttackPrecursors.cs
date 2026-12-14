@@ -71,7 +71,23 @@ public static class AttackPrecursors
     public static IReadOnlyList<JsonObject> DetectEvents(IReadOnlyList<DetectionRow> rows,DateTimeOffset now,PrecursorPolicy? policy=null,IEnumerable<string>? agentServices=null)
     {
         policy??=new();policy.Validate();D.Require(rows.Count<=10000,"t109_source_window_truncated");var result=new SortedDictionary<string,JsonObject>(StringComparer.Ordinal);
-        foreach(var row in rows.Where(r=>r.At<=now))if(EventReason(row,policy,agentServices) is {} match){var item=Signal(match.Rule,[row],policy,now,match.Reason);result[DetectionSignal.Id(item)]=item;}return result.Values.ToArray();
+        var windows = new HashSet<string>();
+        foreach (var row in rows.Where(r => r.At <= now))
+        {
+            if (EventReason(row, policy, agentServices) is not { } match) continue;
+            string? entity = null, episode = null;
+            if (match.Rule == DcAuditEvents.BackupKey)
+            {
+                entity = D.Hash(new JsonArray(row.Ref.Scope.Document, row.Get("SubjectDomainName").ToUpperInvariant(),
+                    row.Get("SubjectUserName").ToUpperInvariant()));
+                episode = D.Hash(new JsonArray(match.Rule, entity, row.At.ToUnixTimeSeconds() / 300));
+                if (!windows.Add(episode)) continue;
+            }
+            var item = Signal(match.Rule, [row], policy, now, match.Reason, entity);
+            if (episode is not null) item["episode_key"] = episode;
+            result[DetectionSignal.Id(item)] = item;
+        }
+        return result.Values.ToArray();
     }
     public static IReadOnlyList<JsonObject> DetectFiles(IReadOnlyList<DetectionRow> rows,DateTimeOffset now,PrecursorPolicy? policy=null)
     {

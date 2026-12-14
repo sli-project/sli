@@ -8,6 +8,7 @@ namespace Sli.Agent.Service;
 public sealed class AgentWorker(AgentRuntime runtime, ILogger<AgentWorker> logger) : BackgroundService
 {
     public const string ServiceName = "SLIAgentNet";
+    internal Func<TimeSpan, CancellationToken, Task> DelayAsync { get; init; } = Task.Delay;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -62,7 +63,7 @@ public sealed class AgentWorker(AgentRuntime runtime, ILogger<AgentWorker> logge
             if (runtime.ContinueImmediately) continue;
             try
             {
-                await Task.Delay(Backoff.Delay(runtime.IntervalSeconds, failures, errorCode: status.ErrorCode), stoppingToken).ConfigureAwait(false);
+                await DelayAsync(Backoff.Delay(runtime.IntervalSeconds, failures, errorCode: status.ErrorCode), stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
