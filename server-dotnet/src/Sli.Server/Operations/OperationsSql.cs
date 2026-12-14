@@ -154,6 +154,111 @@ where wanted.snapshot
 group by wanted.agent_id,wanted.module_id,wanted.revision
 """;
 
+    // Inspect three consecutive imported Security packets plus at most eight
+    // newer pending receipts. A hole between imports invalidates the sample.
+    // Cross-check the bounded range against the permanent receipt ledger.
+    internal const string AgentEventAge = """
+with active as materialized (
+    select a.id,a.policy_revision,b.source_instance_id,
+           m#>>'{config,source_name}' as source_name,coalesce(m#>>'{config,policy_revision}','1') as stream_revision,
+           coalesce(m#>>'{config,channel_generations,Security}',b.source_instance_id) as channel_generation
+    from public.sli_agents a
+    cross join lateral jsonb_array_elements(a.assigned_modules) m
+    left join public.sli_agent_module_bindings b on b.agent_id=a.id and b.module_id='sli.windows.ad-dc'
+      and b.source_instance_id=coalesce(a.source_host_id,a.host_id)::text
+      and b.channel='ad-dc' and b.source_name=m#>>'{config,source_name}'
+      and b.policy_revision=coalesce(m#>>'{config,policy_revision}','1')
+    where (@agent_id::uuid is null or a.id=@agent_id::uuid)
+      and a.status='active' and a.applied_collection_state='active' and a.policy_revision=a.applied_policy_revision
+      and not (a.rights_probe ? 'identity_conflict')
+      and coalesce(a.collection_policy->>'state','active')='active'
+      and m->>'module_id'='sli.windows.ad-dc' and m->>'enabled'='true'
+      and coalesce(m#>>'{config,paused}','false')='false'
+      and coalesce(m#>>'{config,channels,Security}','true')='true'
+    order by a.id limit 101
+)
+select a.id::text as agent_id,a.policy_revision,
+       case when proof.valid is not true or sample.imports<>3 then 'not_assessed'
+            when sample.all_old then 'delayed' else 'observed' end as state,
+       (proof.valid is true and sample.pending>8) as pending_limit_reached,
+       case when proof.valid and sample.imports=3 then sample.pending end as newer_pending_packets,
+       case when proof.valid and sample.imports=3 then sample.last_received end as last_received_at_utc,
+       case when proof.valid and sample.imports=3 then sample.last_event end as last_event_at_utc
+from active a
+left join lateral (
+    select r.sequence from public.sli_agent_receipts r
+    where r.agent_id=a.id and r.module_id='sli.windows.ad-dc'
+    order by r.sequence desc limit 1
+) tail on true
+cross join lateral (
+    select count(i.imported_at) as imports,count(*)=count(i.packet_id)
+                and bool_and(s.collection_read_error is false and s.received_at<=@now::timestamptz
+                    and case when i.imported_at is null then s.newer_imports=0
+                              and i.envelope->'record_count' between '1'::jsonb and '128'::jsonb
+                             else t.complete end is true) as complete,
+           count(*) filter(where i.imported_at is null) as pending,
+           min(s.sequence) as first_sequence,max(s.received_at) filter(where i.imported_at is not null) as last_received,
+           max(t.last_event) as last_event,
+           bool_and(t.last_event<s.received_at-interval '15 minutes') filter(where i.imported_at is not null) as all_old
+    from (
+        select r.*,count(inbox.imported_at) over (
+            order by r.received_at desc,r.sequence desc rows between unbounded preceding and 1 preceding
+        ) as newer_imports
+        from (
+            select r.packet_id,r.sequence,r.received_at,r.collection_read_error
+            from public.sli_agent_stream_receipts r
+            where r.agent_id=a.id and r.module_id='sli.windows.ad-dc' and r.collection_revision=a.stream_revision
+              and (r.collection_channel is null)=false and coalesce(r.collection_channel,'')='Security'
+              and r.received_at>=@now::timestamptz-interval '15 minutes'
+            order by r.received_at desc,r.sequence desc limit 11
+        ) r
+        left join lateral (
+            select imported_at from public.sli_agent_packet_inbox where packet_id=r.packet_id offset 0
+        ) inbox on true
+    ) s
+    left join public.sli_agent_receipts signed on signed.packet_id=s.packet_id
+      and signed.agent_id=a.id and signed.module_id='sli.windows.ad-dc' and signed.sequence=s.sequence
+    left join public.sli_agent_packet_inbox i on i.packet_id=s.packet_id
+      and i.module_disabled_at is null and i.envelope=signed.envelope
+      and i.envelope->>'source_instance_id'=a.source_instance_id
+      and i.envelope->>'generation'=a.source_instance_id
+      and i.envelope->>'continuity_state' in ('complete','not_proven','filtered')
+      and i.packet#>>'{header,source}'=a.source_name
+      and i.packet#>>'{header,generation}'=a.channel_generation
+      and not exists(select 1 from public.sli_agent_packet_quarantine q where q.packet_id=s.packet_id)
+    cross join lateral (
+        select max(rows.native_time) as last_event,
+               count(*) between 1 and 128
+                   and count(*)::text=i.envelope->>'record_count'
+                   and count(*)=count(rows.native_time)
+                   and max(rows.native_time)<=s.received_at+interval '5 minutes' as complete
+        from (
+            select case when event->>'time_created' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+]00:00)$'
+                          and pg_input_is_valid(event->>'time_created','timestamptz')
+                        then (event->>'time_created')::timestamptz end as native_time
+            from jsonb_array_elements(case when i.imported_at is not null and jsonb_typeof(i.event_rows)='array' then
+                case when jsonb_array_length(i.event_rows) between 1 and 128 then i.event_rows end end) event
+        ) rows
+    ) t
+    where s.newer_imports<3
+) sample
+cross join lateral (
+    select coalesce(sample.complete,false) and tail.sequence-sample.first_sequence between 0 and 63
+       and (
+         select count(*) from (
+           select packet_id from public.sli_agent_receipts r
+           where r.agent_id=a.id and r.module_id='sli.windows.ad-dc'
+             and r.sequence between greatest(sample.first_sequence,tail.sequence-63) and tail.sequence
+           limit 64
+         ) r
+         cross join lateral (
+           select 1 from public.sli_agent_stream_receipts s where s.packet_id=r.packet_id offset 0
+         ) retained
+       )=tail.sequence-sample.first_sequence+1 as valid
+    offset 0
+) proof
+""";
+
     internal const string Queues = """
 select 'processing' as queue_name,status as queue_status,
                        count(*) as depth,

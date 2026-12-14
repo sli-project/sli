@@ -1259,6 +1259,20 @@ export type AgentCollectionCompleteness = {
 
 export type SystemStatusProblem = { row_key: string; title: "agent_offline" | "collection_failed" | "worker_failed" | "disk_full" | "disk_forecast"; subject: string };
 
+export type AgentEventAge = {
+  state: "ok" | "partial" | "unavailable";
+  checked_at_utc: string;
+  items: Array<{
+    agent_id: string;
+    policy_revision: number;
+    state: "delayed" | "observed" | "not_assessed";
+    pending_limit_reached: boolean;
+    newer_pending_packets: number | null;
+    last_received_at_utc: string | null;
+    last_event_at_utc: string | null;
+  }>;
+};
+
 export type AgentCollectionHealth = {
   restore_gaps?: Array<{ agent_id: string; name: string; captured_at: string; restored_at: string }>;
   status_problems?: SystemStatusProblem[] | null;
@@ -2580,6 +2594,8 @@ export const api = {
   savePluginSetting: (id: string, key: string, value: unknown) => requestMutation<{ plugin_id: string; key: string; value: unknown }>(`/api/plugins/${encodeURIComponent(id)}/settings`, "PUT", { key, value }),
   setPluginEnabled: (item: PluginState, enabled: boolean) => requestMutation<{ item: PluginState }>(`/api/v1/plugins/${encodeURIComponent(item.plugin_id)}`, "POST", { enabled, expected_revision: item.revision }),
   setupStatus: () => request<SetupStatus>("/api/v1/setup/status"),
+  agentEventAge: (agentId?: string, signal?: AbortSignal) => request<AgentEventAge>(
+    "/api/v1/setup/event-age" + (agentId ? `?agent_id=${encodeURIComponent(agentId)}` : ""), signal),
   setSetupDomainArchived: (fqdn: string, is_archived: boolean) => requestMutation<{ item: SetupDomain }>(`/api/v1/setup/domains/${encodeURIComponent(fqdn)}`, "POST", { is_archived }),
   setupDomains: () => request<{ items: SetupDomain[] }>("/api/v1/setup/domains"),
   addSetupDomain: (domain: { fqdn: string; netbios_name?: string; forest?: string }) => requestMutation<{ item: SetupDomain }>("/api/v1/setup/domains", "POST", domain),

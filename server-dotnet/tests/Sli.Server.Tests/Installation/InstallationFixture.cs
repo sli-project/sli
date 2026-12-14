@@ -14,6 +14,7 @@ using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.InstallationSetup;
+using Sli.Server.Operations;
 using Xunit;
 
 namespace Sli.Server.Tests.InstallationSetup;
@@ -24,6 +25,9 @@ internal sealed class InstallationFixture : IAsyncDisposable
     public readonly ScriptDatabase Database = new();
     public Principal Principal = new("session", 1, "admin", "alice");
     public bool Owner = true, Deny, Authenticated = true;
+    public int EventAgeReads;
+    public Guid? EventAgeAgent;
+    public bool EventAgeUnavailable;
     public readonly Dictionary<string, string?> Configuration = new() { ["Sli:AuthRequired"] = "true" };
     public IHost Host = null!;
     public HttpClient Client = null!;
@@ -57,6 +61,17 @@ internal sealed class InstallationFixture : IAsyncDisposable
             return Task.FromResult(new AccessFacts(f.Owner && !f.Deny, p.Role, [], [], policies, [], [], [], []));
         }
     }
+    sealed class OptionalEventAgeQuery(InstallationFixture fixture) : IOperationsQueries
+    {
+        public Task<JsonArray> ReadAsync(string sql, CancellationToken ct, params (string Name, object? Value)[] parameters)
+        {
+            Assert.Equal(OperationsSql.AgentEventAge, sql);
+            fixture.EventAgeReads++;
+            fixture.EventAgeAgent = (Guid?)parameters.Single(p => p.Name == "agent_id").Value;
+            if (fixture.EventAgeUnavailable) throw new TimeoutException("private fixture");
+            return Task.FromResult(new JsonArray());
+        }
+    }
     public async Task StartAsync()
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection(Configuration).Build();
@@ -65,6 +80,7 @@ internal sealed class InstallationFixture : IAsyncDisposable
             services.AddSingleton(new TransportGate(config)); services.AddSingleton(new AuthRequestPolicy(config));
             services.AddSingleton<IPrincipalAuthenticator>(new Authentication(this)); services.AddSingleton<IAccessFactsRepository>(new Facts(this));
             services.AddSingleton<IInstallationDatabase>(Database); services.AddInstallation();
+            services.AddSingleton<IOperationsQueries>(new OptionalEventAgeQuery(this)); services.AddOperations();
         }).Configure(app => { app.UseRouting(); app.UseEndpoints(e => { e.MapInstallation(); e.MapFallback(c => { c.Response.StatusCode = 501; return Task.CompletedTask; }); }); }))
             .StartAsync(TestContext.Current.CancellationToken);
         Client = Host.GetTestClient(); Client.BaseAddress = new Uri("https://localhost");

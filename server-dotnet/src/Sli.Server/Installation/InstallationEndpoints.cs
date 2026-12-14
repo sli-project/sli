@@ -8,6 +8,7 @@ using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Domains;
+using Sli.Server.Operations;
 
 namespace Sli.Server.InstallationSetup;
 
@@ -25,7 +26,7 @@ public static class InstallationEndpoints
 
     public static IEndpointRouteBuilder MapInstallation(this IEndpointRouteBuilder routes)
     {
-        foreach (string path in new[] { "/api/v1/setup/status", "/api/v1/setup/domains", "/api/v1/setup/domain-controllers",
+        foreach (string path in new[] { "/api/v1/setup/status", "/api/v1/setup/event-age", "/api/v1/setup/domains", "/api/v1/setup/domain-controllers",
             "/api/v1/platform-settings", "/api/v1/plugins", "/api/v1/operations/storage-retention", "/api/v1/operations/plugins", "/api/v1/operations/plugins/{**id}",
             "/api/plugins/{**tail:regex((^|.*/)settings$)}", "/api/v1/ui/plugins/{id}/descriptor", "/api/v1/ui/plugins/{id}/assets/{hash}/{**asset}", "/api/v1/ui/plugins/{**tail}" })
             routes.MapGet(path, HandleAsync);
@@ -84,6 +85,20 @@ public static class InstallationEndpoints
                 return false;
             }
             if (!await Require(capability)) return;
+            if (path == "/api/v1/setup/event-age" && !mutation)
+            {
+                context.Response.Headers.CacheControl = "private, no-store";
+                Guid? agentId = null;
+                if (context.Request.Query.TryGetValue("agent_id", out var filter))
+                {
+                    if (filter.Count != 1 || !Guid.TryParse(filter[0], out var parsed))
+                        throw new InstallationException("invalid_agent_id");
+                    agentId = parsed;
+                }
+                var eventAge = await services.GetRequiredService<OperationsService>().AgentEventAgeAsync(agentId, ct);
+                await DomainHttp.WriteAsync(context, eventAge, 200, ct);
+                return;
+            }
             bool canManage = CanManage(principal, access);
             if (toggle && !canManage) throw new InstallationException("plugin_management_owner_or_admin_required", 403);
             var service = services.GetRequiredService<InstallationService>();

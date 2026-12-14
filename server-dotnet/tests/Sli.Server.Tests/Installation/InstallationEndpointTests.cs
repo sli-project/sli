@@ -9,8 +9,28 @@ namespace Sli.Server.Tests.InstallationSetup;
 
 public sealed class InstallationEndpointTests
 {
+    [Fact]
+    public async Task EventAgeIsPrivateAndOptional()
+    {
+        await using var f = new InstallationFixture { EventAgeUnavailable = true };
+        await f.StartAsync();
+        var agent = Guid.NewGuid();
+        using var response = await f.Client.GetAsync($"/api/v1/setup/event-age?agent_id={agent}", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        Assert.Equal(agent, f.EventAgeAgent);
+        var body = JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!.AsObject();
+        Assert.Equal("unavailable", body["state"]!.GetValue<string>());
+        Assert.Empty(body["items"]!.AsArray());
+        Assert.DoesNotContain("private fixture", body.ToJsonString());
+        var duplicate = await f.SendAsync("GET", $"/api/v1/setup/event-age?agent_id={agent}&agent_id={agent}");
+        Assert.Equal(400, duplicate.Status);
+        Assert.Equal(1, f.EventAgeReads);
+    }
+
     public static TheoryData<string, string, string?, int, string> Routes => new() {
         { "GET", "/api/v1/setup/status", null, 200, "steps" },
+        { "GET", "/api/v1/setup/event-age", null, 200, "items" },
         { "GET", "/api/v1/setup/domains", null, 200, "items" },
         { "POST", "/api/v1/setup/domains", "{\"fqdn\":\" NEW.test \",\"netbios_name\":\"new\"}", 201, "item" },
         { "POST", "/api/v1/setup/domains/example.test", "{\"netbios_name\":\"example\"}", 200, "item" },
@@ -37,6 +57,7 @@ public sealed class InstallationEndpointTests
         Assert.Equal(expected, result.Status);
         if (field == "asset") Assert.Equal(Encoding.UTF8.GetString(f.Asset), result.Body.GetValue<string>());
         else Assert.True(result.Body.AsObject().ContainsKey(field), result.Body.ToJsonString());
+        Assert.Equal(path == "/api/v1/setup/event-age" ? 1 : 0, f.EventAgeReads);
         if (method is "POST" or "PUT")
         {
             Assert.True(f.Database.Commits > 0);
@@ -60,6 +81,7 @@ public sealed class InstallationEndpointTests
         await using var f = new InstallationFixture { Deny = true }; await f.StartAsync();
         var result = await f.SendAsync(method, path, method == "GET" ? body : "not JSON");
         Assert.Equal(403, result.Status); Assert.Empty(f.Database.Calls); Assert.NotNull(result.Body["required_capability"]);
+        Assert.Equal(0, f.EventAgeReads);
     }
     [Theory, MemberData(nameof(Routes))]
     public async Task EveryRouteRequiresAuthentication(string method, string path, string? body, int _, string __)
@@ -68,10 +90,12 @@ public sealed class InstallationEndpointTests
         await using var f = new InstallationFixture { Authenticated = false }; await f.StartAsync();
         var result = await f.SendAsync(method, path, body);
         Assert.Equal(401, result.Status); Assert.Empty(f.Database.Calls);
+        Assert.Equal(0, f.EventAgeReads);
     }
 
     public static TheoryData<string, string, string?, int, string?> Inputs => new() {
         { "GET", "/api/v1/setup/status?unexpected=%ff&unexpected=x", null, 200, null },
+        { "GET", "/api/v1/setup/event-age?agent_id=bad", null, 400, "invalid_agent_id" },
         { "GET", "/api/v1/setup/domains?fqdn=bad!", null, 200, null },
         { "POST", "/api/v1/setup/domains", "{\"fqdn\":\"bad!\"}", 400, "value_must_be_dns_name" },
         { "POST", "/api/v1/setup/domains/bad!", "{}", 400, "value_must_be_dns_name" },

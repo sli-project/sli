@@ -10,6 +10,7 @@ import { downloadOperationsExport } from "../operations-actions";
 import { statusAdDcImportIssue, statusAdPublicationIssues, statusAuditChecks, statusPasswordRules, statusServices, statusSourceHosts, statusSources } from "./status-view";
 import { RestoreAgentAction } from "./agent-restore-action";
 import { useAgentSetup } from "./agent-state";
+import { securityEventAgeFacts, validSecurityEventAge } from "./agent-event-age-view";
 import { daysLabel } from "./disk-forecast";
 import { formatByteSize } from "../../shared/byte-size";
 import { diagnosticsQuery, installedReleaseVersion } from "../installed-release";
@@ -124,6 +125,14 @@ export function SystemStatusPage() {
   const lastCheckFull = checkedAt(health?.checked_at_utc, timeZone, { withYear: true });
   const sources = statusSources(health, domains, timeZone);
   const hosts = statusSourceHosts(health, domains, sources, timeZone);
+  const showEventAge = canViewAgents && !setup.isError && health?.state !== "unavailable" && hosts.some((host) => host.eventAgeAgent);
+  const eventAge = useQuery({
+    queryKey: ["agent-event-age", access?.subject?.type, access?.subject?.id, access?.evaluated_at_utc],
+    queryFn: ({ signal }) => api.agentEventAge(undefined, signal), enabled: showEventAge,
+    ...options, gcTime: 0,
+  });
+  const snapshot = showEventAge && !eventAge.isError && eventAge.data?.state !== "unavailable" ? eventAge.data : undefined;
+  const ageSamples = new Map(snapshot?.items.map((sample) => [sample.agent_id, sample]));
   const hostNameCounts = new Map<string, number>();
   for (const host of hosts) hostNameCounts.set(host.name.toLowerCase(), (hostNameCounts.get(host.name.toLowerCase()) ?? 0) + 1);
   const auditChecks = statusAuditChecks(health, domains);
@@ -281,41 +290,49 @@ export function SystemStatusPage() {
       ]}/> : null}
     <StatusArea id="status-sources" title={t("systemStatus.sources")} nameLabel={t("systemStatus.computer")} timeLabel={t("systemStatus.lastData")} showDetails
       pending={setup.isPending} retry={sourcesReady ? undefined : setup.refetch} empty={t("systemStatus.noSources")}
-      rows={hosts.map((host) => ({
-        ...host, checked: host.deliveryShort ?? t("systemStatus.notCollected"),
-        nameDetails: host.domains.length && (hostNameCounts.get(host.name.toLowerCase()) ?? 0) > 1 ? <div>{host.domains.join(", ")}</div> : null,
-        stateDetails: host.gpo
-          ? <> · <span className="sli-ds-text-muted">{host.gpo.shortTime}</span></>
-          : host.issues.find((issue) => issue.state !== host.state)?.state,
-        facts: [
-          ...(lastCheckFull ? [{ label: t("systemStatus.lastCheck"), value: lastCheckFull }] : []),
-          { label: t("systemStatus.collection"), value: host.collections.join(", ") || t("systemStatus.notCollected") },
-          ...(host.gpo ? host.currentModules.map((module) => ({
-            label: module.label, value: <div>{t("systemStatus.source.receiving")} · <span>{module.time}</span></div>,
-          })) : []),
-          ...host.issues.flatMap((issue) => [
-            ...(issue.state === host.state ? [] : [{ label: t("systemStatus.state"), value: issue.state }]),
-            ...(issue.action === EMPTY_VALUE ? [] : [{ label: t("systemStatus.action"), value: issue.action }]),
-          ]),
-          ...(host.gpo ? [{ label: t("systemStatus.gpoChecks"), value: <div>
-            <div>{host.gpo.time}</div><div>{t("systemStatus.gpoAction")}</div>
-          </div> }] : []),
-          ...(host.history.length ? [{ label: t("systemStatus.gap.title"), value: <ul>
-            {host.history.map((gap) => <li key={gap.id}>
-              {gap.channel !== null ? <div>{gap.type} · <span>{gap.channel}</span> · <span>{gap.time}</span></div> : <>
-                <strong>{gap.recovered}</strong>
-                <div>{t("systemStatus.gap.summary", { type: gap.type, duration: gap.duration })}</div>
-                <div>{t("systemStatus.gap.start")} <span>{gap.from}</span></div>
-                <div>{t("systemStatus.gap.end")} <span>{gap.to}</span></div>
-              </>}
-            </li>)}
-          </ul> }] : []),
-        ],
-        action: host.primary?.fallback && access?.platform_owner ? <RestoreAgentAction agentId={host.primary.fallback.agent_id}
-          currentAgentId={host.primary.currentAgent} name={host.name} canRestore={host.primary.fallback.can_restore}/>
-          : canViewAgents ? agentLink(host.gpo ? `/app/agents?agent_id=${encodeURIComponent(host.gpo.agentId)}`
-            : host.primary?.href ?? `/app/agents?agent_id=${encodeURIComponent(host.agentId)}`) : null,
-      }))}/>
+      rows={hosts.map((host) => {
+        const agent = host.eventAgeAgent;
+        const sample = agent && ageSamples.get(agent.id);
+        const age = sample?.policy_revision === agent?.policy_revision ? validSecurityEventAge(sample, snapshot?.checked_at_utc) : undefined;
+        const existingDetail = host.gpo ? <> · <span className="sli-ds-text-muted">{host.gpo.shortTime}</span></>
+          : host.issues.find((issue) => issue.state !== host.state)?.state;
+        return {
+          ...host, checked: host.deliveryShort ?? t("systemStatus.notCollected"),
+          nameDetails: host.domains.length && (hostNameCounts.get(host.name.toLowerCase()) ?? 0) > 1 ? <div>{host.domains.join(", ")}</div> : null,
+          stateDetails: age?.state === "delayed" ? <>{existingDetail}<div>
+            {t(age.newer_pending_packets ? "systemStatus.eventAge.delayedPending" : "systemStatus.eventAge.delayed")}
+          </div></> : age?.pending_limit_reached ? <>{existingDetail}<div>{t("systemStatus.eventAge.pendingLimit")}</div></> : existingDetail,
+          facts: [
+            ...(lastCheckFull ? [{ label: t("systemStatus.lastCheck"), value: lastCheckFull }] : []),
+            { label: t("systemStatus.collection"), value: host.collections.join(", ") || t("systemStatus.notCollected") },
+            ...(agent && showEventAge && !eventAge.isPending ? securityEventAgeFacts(age, timeZone) : []),
+            ...(host.gpo ? host.currentModules.map((module) => ({
+              label: module.label, value: <div>{t("systemStatus.source.receiving")} · <span>{module.time}</span></div>,
+            })) : []),
+            ...host.issues.flatMap((issue) => [
+              ...(issue.state === host.state ? [] : [{ label: t("systemStatus.state"), value: issue.state }]),
+              ...(issue.action === EMPTY_VALUE ? [] : [{ label: t("systemStatus.action"), value: issue.action }]),
+            ]),
+            ...(host.gpo ? [{ label: t("systemStatus.gpoChecks"), value: <div>
+              <div>{host.gpo.time}</div><div>{t("systemStatus.gpoAction")}</div>
+            </div> }] : []),
+            ...(host.history.length ? [{ label: t("systemStatus.gap.title"), value: <ul>
+              {host.history.map((gap) => <li key={gap.id}>
+                {gap.channel !== null ? <div>{gap.type} · <span>{gap.channel}</span> · <span>{gap.time}</span></div> : <>
+                  <strong>{gap.recovered}</strong>
+                  <div>{t("systemStatus.gap.summary", { type: gap.type, duration: gap.duration })}</div>
+                  <div>{t("systemStatus.gap.start")} <span>{gap.from}</span></div>
+                  <div>{t("systemStatus.gap.end")} <span>{gap.to}</span></div>
+                </>}
+              </li>)}
+            </ul> }] : []),
+          ],
+          action: host.primary?.fallback && access?.platform_owner ? <RestoreAgentAction agentId={host.primary.fallback.agent_id}
+            currentAgentId={host.primary.currentAgent} name={host.name} canRestore={host.primary.fallback.can_restore}/>
+            : canViewAgents ? agentLink(host.gpo ? `/app/agents?agent_id=${encodeURIComponent(host.gpo.agentId)}`
+              : host.primary?.href ?? `/app/agents?agent_id=${encodeURIComponent(host.agentId)}`) : null,
+        };
+      })}/>
     {canViewOperations && (securityLogFull.isError || !!securityLogFull.data?.items.length) ? <StatusArea id="status-security-log"
       title={t("systemStatus.securityLogEvents")} nameLabel={t("systemStatus.computer")} retry={securityLogFull.isError ? securityLogFull.refetch : undefined}
       rows={(securityLogFull.data?.items ?? []).map((event) => ({
