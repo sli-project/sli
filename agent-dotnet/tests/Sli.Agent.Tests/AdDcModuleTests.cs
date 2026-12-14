@@ -109,6 +109,31 @@ public class AdDcModuleTests
     }
 
     [Fact]
+    public void RaisedCorePolicyDeliversSecurity4907()
+    {
+        var ids = DcAuditPlan.EventIds(DcAuditPlan.CoreGroups);
+        Assert.InRange(ids.Length, 1, 512);
+        var settings = new JsonObject
+        {
+            ["policy_revision"] = "7",
+            ["channels"] = System.Text.Json.JsonSerializer.SerializeToNode(DcCursor.Channels.ToDictionary(
+                channel => channel, DcAuditPlan.Channels(DcAuditPlan.CoreGroups).Contains)),
+            ["allow_event_ids"] = System.Text.Json.JsonSerializer.SerializeToNode(ids),
+        };
+        string xml = $"""
+            <Event xmlns="{EventXml.Namespace}"><System><Provider Name="Microsoft-Windows-Security-Auditing"/>
+            <EventID>4907</EventID><EventRecordID>27</EventRecordID>
+            <TimeCreated SystemTime="{Iso8601.Format(Helpers.Now.AddMinutes(-1))}"/><Channel>Security</Channel>
+            <Computer>dc.example.test</Computer></System></Event>
+            """;
+        var source = new ScriptedSource { Script = new JsonObject { ["mode"] = "ok",
+            ["rows"] = new JsonArray(new JsonObject { ["xml"] = xml, ["bookmark"] = "bookmark-27" }) } };
+        var sample = Module(source, settings).Collect(null, Helpers.Now, "Security").Sample!;
+        Assert.Equal(0, sample.FilteredCount);
+        Assert.Equal(4907, Assert.Single(sample.Payload["records"]!.AsArray())!["payload"]!["event_id"]!.GetValue<int>());
+    }
+
+    [Fact]
     public void LdapCollectionRequiresAnExplicitFilterAndMinimizesTheSignedRecords()
     {
         var at = Helpers.Now.AddMinutes(-1);

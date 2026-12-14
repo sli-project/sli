@@ -1089,6 +1089,22 @@ it("shows unified compact dates and visible actions in first-run, agents and aud
   expect(checksTable.getByText(expectedDate)).toBeTruthy();
 });
 
+it("shows one row per affected DC detection and opens the matching agent audit settings", async () => {
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent,
+    dc_detection_gaps: [{ rule: "qw.dc-sacl-changed", missing: [{ event_id: 4907, name: "policy_changes" }] },
+      { rule: "qw.agent-tamper", missing: [{ event_id: 7040, name: "System" }, { event_id: 7045, name: "System" }] }],
+  }]));
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
+  const gap = table.getByText(t("systemStatus.auditMissingEvents", {
+    rule: t("security.problems.presentation.t109.dc-sacl-changed.title"),
+    events: `4907 (${t("agents.auditPlan.policy_changes")})`,
+  }));
+  expect(openRow(gap).getByRole("link", { name: t("systemStatus.auditOpen", { name: agent.name }) }).getAttribute("href"))
+    .toBe(`/app/agents?agent_id=${agent.id}&configure=audit`);
+  expect(table.getAllByText(/7040, 7045 \(System\)/u)).toHaveLength(1);
+});
+
 it("links current plan shortfalls and legacy detector checks to the audit tab without exposing policy names", async () => {
   const legacy = { guid: "synthetic-private-id", policy_name: "Private domain GPO", subcategory: "logon", state: "managed_by_gpo" as const,
     success: false, failure: true, actual_success: false, actual_failure: false, detections: [1] };

@@ -81,6 +81,66 @@ public sealed class SourcePacksContractTests
         Assert.Equal(expected, card["source_pack"]?["pack_id"]?.ToString());
     }
 
+    [Theory]
+    [InlineData("sli.windows.ad-dc", "Windows Active Directory Domain Controller", "event_catalog.json")]
+    [InlineData("sli.file-audit", "Microsoft file-server audit", "file_audit_event_catalog.json")]
+    public async Task Security4907OpensWithAdmittedSource(string plugin, string displayName, string catalog)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var normalizer = Normalizer();
+        var stored = Row("Security", "Microsoft-Windows-Security-Auditing", 4907);
+        stored["time_created_utc"] = "2026-12-14T01:00:00Z";
+        var method = new JsonObject { ["$origin"] = new JsonObject { ["plugin_id"] = plugin } };
+        stored["method"] = method.ToJsonString();
+        stored["fields"] = new JsonObject { ["ObjectName"] = @"\REGISTRY\MACHINE\Example" };
+        var row = EventReadService.ShortRow(stored);
+        var details = await normalizer.ProjectAsync(row, ct);
+        Assert.Equal(displayName, details["semantics"]!["source_pack"]!["display_name"]!.ToString());
+        Assert.Equal(catalog, normalizer.Catalogs(row, ct)[0]);
+        Assert.Equal(details["semantics"]!["source_pack"]!["pack_id"]!.ToString(),
+            EventListProjection.ExactTitleEntry(row)!["source"]!.ToString());
+        Assert.Equal(details["semantics"]!["final_security_severity"]!.ToString(),
+            EventListProjection.Project(row)["final_security_severity"]!.ToString());
+        row["method"] = method;
+        Assert.True(JsonNode.DeepEquals(details["semantics"], await normalizer.CardAsync(row, ct)));
+    }
+
+    [Fact]
+    public async Task EverySharedCatalogIdentityResolvesForEachOwnerAndLegacyRows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var normalizer = Normalizer();
+        string config = Path.Combine(EventCardSemanticsTests.Repository(), "config");
+        var declarations = new List<(string Channel, string Provider, string Id, string Pack)>();
+        foreach (string path in Directory.EnumerateFiles(Path.Combine(config, "source_packs"), "*.json"))
+        {
+            var pack = JsonNode.Parse(File.ReadAllText(path))!;
+            if (pack["event_catalog"] is not { } catalog) continue;
+            var entries = JsonNode.Parse(File.ReadAllText(Path.Combine(config, catalog.ToString())))!["entries"]!;
+            foreach (var entry in entries.AsArray().OfType<JsonObject>())
+                declarations.Add(((entry["stream"] ?? entry["channel"])!.ToString().Trim().ToLowerInvariant(),
+                    entry["provider_name"]!.ToString().Trim().ToLowerInvariant(),
+                    (entry["event_key"] ?? entry["event_id"])!.ToString(), pack["pack_id"]!.ToString()));
+        }
+        foreach (var group in declarations.Distinct().GroupBy(d => (d.Channel, d.Provider, d.Id)).Where(g => g.Count() > 1))
+        {
+            var owners = group.Select(d => d.Pack).ToArray();
+            TestContext.Current.TestOutputHelper!.WriteLine($"{group.Key}: {string.Join(", ", owners)}");
+            var row = new JsonObject { ["channel"] = group.Key.Channel, ["provider_name"] = group.Key.Provider, ["event_id"] = group.Key.Id };
+            var legacy = await normalizer.CardAsync(row, ct);
+            Assert.Contains(legacy["source_pack"]!["pack_id"]!.ToString(), owners);
+            Assert.Equal(legacy["source_pack"]!["pack_id"]!.ToString(),
+                EventListProjection.ExactTitleEntry(row)!["source"]!.ToString());
+            foreach (string owner in owners)
+            {
+                row["module_id"] = owner == "sli.windows.file-audit" ? "sli.file-audit" : owner;
+                var card = await normalizer.CardAsync(row, ct);
+                Assert.Equal(owner, card["source_pack"]!["pack_id"]!.ToString());
+                Assert.Equal(owner, EventListProjection.ExactTitleEntry(row)!["source"]!.ToString());
+            }
+        }
+    }
+
     [Fact]
     public void CollectionMetadataIsDeduplicatedSortedAndExcludesPacketOnlyPack()
     {

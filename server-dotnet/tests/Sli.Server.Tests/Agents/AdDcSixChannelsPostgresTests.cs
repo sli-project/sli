@@ -56,11 +56,15 @@ public sealed class AdDcSixChannelsPostgresTests
 
         var (newId, host) = await EnrollNewDcAsync(owner, app, source, ct);
         var newPolicy = await History(newId, 2);
-        var newChannels = newPolicy["channels"]!.AsObject();
-        Assert.Equal(6, newChannels.Count);
-        Assert.All(newChannels, channel => Assert.True(channel.Value!.GetValue<bool>(), channel.Key));
+        AssertJson(new JsonObject
+        {
+            ["Security"] = true, ["System"] = true, [DcAuditPlan.DirectoryService] = true,
+            [DcAuditPlan.Scheduler] = true, [DcAuditPlan.PowerShell] = false, [DcAuditPlan.DnsServer] = false,
+        }, newPolicy["channels"]);
         var defaultIds = newPolicy["allow_event_ids"]!.AsArray().Select(value => value!.GetValue<int>());
-        foreach (int eventId in new[] { 4104, 140, 4016 }) Assert.Contains(eventId, defaultIds);
+        Assert.Contains(140, defaultIds);
+        Assert.DoesNotContain(4104, defaultIds);
+        Assert.DoesNotContain(4016, defaultIds);
 
         await AssertUnprivilegedMigration(Path.ChangeExtension(migration, ".rollback.sql"), "agent_ad_six_channels586_rollback_preflight");
         await fixture.RollbackAfterAsync(585, ct);

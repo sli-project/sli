@@ -63,7 +63,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
         // Dependencies belong to one projected row, never a union of grant branches.
         var identities = rows.Select(Identity).Where(i => i.HasValue).Select(i => i!.Value).ToHashSet();
         var titles = new Dictionary<(string Key, long EventId, string Channel), JsonObject>();
-        var localizedTitles = new Dictionary<(long EventId, string Channel, string Provider), JsonObject?>();
+        var localizedTitles = new Dictionary<(long EventId, string Channel, string Provider, string Module), JsonObject?>();
         var exactAccess = new HashSet<long>();
         var evidence = new Dictionary<JsonObject, HashSet<long>>(ReferenceEqualityComparer.Instance);
         var exactScopes = new Dictionary<(long Domain, long Server, string Channel), bool>();
@@ -84,7 +84,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
             if (Integer(source["id"], out long eventId)) exactAccess.Add(eventId);
             string provider = source["provider_name"]?.ToString().Trim() ?? "";
             if (provider.Length == 0) return;
-            var catalogKey = (identity.EventId, Channel: identity.Channel.Trim(), Provider: provider);
+            var catalogKey = (identity.EventId, Channel: identity.Channel.Trim(), Provider: provider, Module: source.Text("module_id"));
             if (!localizedTitles.TryGetValue(catalogKey, out var title))
             {
                 var lookup = source.Copy();
@@ -203,7 +203,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
             try
             {
                 await using var db = await database.OpenAsync(false, ct);
-                var sources = await db.QueryAsync("with short_events as ("+EntityShortSql.Source("$3")+") select e.id,e.event_id,e.server_id,e.domain_id,e.channel,e.provider_name,e.day,e.summary_key "+EventReadService.ShortJoins+" where s.id is not null and (e.id=any($1) or (e.day::text || ':' || e.summary_key)=any($4)) limit $2", ct, ids, identities.Count, runner.ShortRetentionBoundary, groups);
+                var sources = await db.QueryAsync("with short_events as ("+EntityShortSql.Source("$3")+") select e.id,e.event_id,e.server_id,e.domain_id,e.channel,e.provider_name,e.method->'$origin'->>'plugin_id' as module_id,e.day,e.summary_key "+EventReadService.ShortJoins+" where s.id is not null and (e.id=any($1) or (e.day::text || ':' || e.summary_key)=any($4)) limit $2", ct, ids, identities.Count, runner.ShortRetentionBoundary, groups);
                 foreach (var source in sources.OfType<JsonObject>()) AdmitTitle(source);
             }
             catch (Npgsql.PostgresException e) when (e.SqlState == "57014") { }

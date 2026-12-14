@@ -218,7 +218,7 @@ it("shows observed snapshot changes and the empty state without the explanatory 
   screenWithChanges.unmount();
   respond = () => page({ state: "not_collected", items: [] });
   show();
-  expect(await screen.findByText(t("reports.ad.directory.history_missing"))).toBeTruthy();
+  expect((await screen.findByText(t("reports.ad.directory.history_missing"))).closest("tbody")).toBeTruthy();
   expect(screen.queryByText(t("reports.states.empty.text"))).toBeNull();
   expect(screen.queryByText("Synthetic computer changes note")).toBeNull();
 });
@@ -264,7 +264,7 @@ it.each(["ok", "partial"] as const)("hides checks without an assessment and keep
 it("does not infer a complete review from zeros in a partial computer result", () => {
   const result = page({ coverage: { affected_objects: 0, not_evaluated_count: 0 },
     items: [{ ...check, status: "no_comparison", status_text: null, total: 0, objects: [] }] });
-  render(<QueryClientProvider client={new QueryClient()}><ComputerChecks result={result} onSelect={vi.fn()} params="domain=8" onShowInventory={vi.fn()}/></QueryClientProvider>);
+  render(<QueryClientProvider client={new QueryClient()}><ComputerChecks result={result} onSelect={vi.fn()} params="domain=8"/></QueryClientProvider>);
   expect(screen.getByRole("status").textContent).toBe(t("reports.ad.directory.incomplete"));
   expect(screen.queryByText(t("reports.ad.computers.no_checks"))).toBeNull();
   expect(screen.queryByRole("button", { name: t("reports.v2.ad.computers.v6.views.computers.title") })).toBeNull();
@@ -460,7 +460,7 @@ it("pins the first logon window and restores the station after a source event", 
   expect(station.textContent).toContain("LAB-WS01");
 });
 
-it("shows the logons empty state without a placeholder table or detail request", async () => {
+it("shows the logons empty state in the table without a detail request", async () => {
   const details = vi.fn();
   respondTo = (url) => {
     if (url.pathname.endsWith(logons.key)) return logons;
@@ -472,7 +472,7 @@ it("shows the logons empty state without a placeholder table or detail request",
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?nav_view=logons&domain_id=8&with_logons=yes");
   show({ reportKey: logons.key });
   expect(await screen.findByText(t("reports.computers.logons_empty"))).toBeTruthy();
-  expect(screen.queryByRole("table", { name: "Входы на компьютеры" })).toBeNull();
+  expect(screen.getByText(t("reports.computers.logons_empty")).closest("tbody")).toBeTruthy();
   expect(screen.getByRole<HTMLInputElement>("checkbox", { name: t("reports.v2.ad.computer-logons.params.with_logons.label") }).checked).toBe(true);
   expect(details).not.toHaveBeenCalled();
 });
