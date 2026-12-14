@@ -8,6 +8,47 @@ namespace Sli.Agent.Tests;
 [SupportedOSPlatform("windows")]
 public sealed class WindowsAuditSecurityTests
 {
+    public sealed record Gpo(object? extensionIds, object fileSystemPath, bool enabled = true,
+        bool accessDenied = false, bool filterAllowed = true);
+    public sealed record RegistryPolicy(object keyName);
+
+    [Fact]
+    public void Reads_scalar_and_array_rsop_properties_for_applicable_domain_policies()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string audit = "{F3CCC681-B74C-4060-9F26-CD84525DCA2A}";
+        const string other = "{00000000-0000-0000-0000-000000000001}";
+        const string domain = @"\\example.test\SYSVOL";
+        var api = new WindowsAuditApi();
+        var policy = new Gpo(audit, domain);
+        foreach (var ids in new object[] { audit[1..^1], $"[{other}{audit}]", new[] { other, audit }, new object[] { other, audit } })
+            Assert.Equal("managed_by_gpo", api.RsopRowOwnership(policy with { extensionIds = ids }, false));
+        foreach (var ids in new object[] { other, new[] { other }, new object[] { other }, Array.Empty<string>() })
+            Assert.Equal("ok", api.RsopRowOwnership(policy with { extensionIds = ids }, false));
+        Assert.Equal("managed_by_gpo", api.RsopRowOwnership(policy with { fileSystemPath = new object[] { "local", domain } }, false));
+        Assert.Equal("ok", api.RsopRowOwnership(policy with { fileSystemPath = "local" }, false));
+        Assert.Equal("ok", api.RsopRowOwnership(policy with { enabled = false }, false));
+        Assert.Equal("ok", api.RsopRowOwnership(policy with { accessDenied = true }, false));
+        Assert.Equal("ok", api.RsopRowOwnership(policy with { filterAllowed = false }, false));
+        var registry = new RegistryPolicy(new[] { "other", @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit" });
+        Assert.Equal("managed_by_gpo", api.RsopRowOwnership(registry, true));
+        Assert.Null(api.ReadbackError);
+    }
+
+    [Fact]
+    public void Invalid_rsop_values_report_unknown_without_exposing_policy_data()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        foreach (var ids in new object?[] { null, 42, new object[] { "private-value", 42 }, new object?[] { null } })
+        {
+            var api = new WindowsAuditApi();
+            var owner = api.RsopRowOwnership(new Gpo(ids, @"\\example.test\SYSVOL"), false);
+            Assert.Equal("unknown", owner);
+            Assert.Contains("extensionIds", api.ReadbackError);
+            Assert.DoesNotContain("private-value", api.ReadbackError);
+        }
+    }
+
     [Theory]
     [InlineData("S:(AU;CISA;WP;;;WD)", true)]
     [InlineData("S:(AU;CISAFA;WP;;;AU)", true)]

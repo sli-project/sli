@@ -110,6 +110,8 @@ public sealed partial class AgentEnrollmentService
         {
             if (await ReconcileDcSourceAsync(db, tx, id, configuration, ct) is { } reason)
                 onUnbound?.Invoke(id, reason);
+            if (CollectionProfile(configuration) == "beta" && !conflicts.Contains(id))
+                await ReconcileDcPolicyAsync(db, tx, id, ct);
             await AgentModuleAssignmentService.ReconcilePasswordDomainAsync(db,tx,id,ct);
         }
         await RetireBootstrapDomainAsync(db, tx, ct);

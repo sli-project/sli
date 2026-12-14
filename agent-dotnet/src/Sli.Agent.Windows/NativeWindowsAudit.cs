@@ -12,9 +12,12 @@ using Sli.Agent.Core;
 namespace Sli.Agent.Windows;
 
 [SupportedOSPlatform("windows")]
-public sealed class NativeWindowsAudit(string directory, IDurableFiles files) : IWindowsAudit
+public sealed class NativeWindowsAudit : IWindowsAudit
 {
-    private readonly WindowsAuditManager _manager = new(directory, files, new WindowsAuditApi());
+    private readonly WindowsAuditApi _api = new();
+    private readonly WindowsAuditManager _manager;
+    public NativeWindowsAudit(string directory, IDurableFiles files) => _manager = new(directory, files, _api);
+    public string? ReadbackError => _api.ReadbackError;
     public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now) => _manager.Reconcile(policy, now);
 }
 
@@ -130,6 +133,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); process.WaitForExit(); } }
     }
     private Dictionary<string, string>? _scopedPolicies;
+    internal string? ReadbackError { get; private set; }
     private const string CommandKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit";
     private const string CommandValue = "ProcessCreationIncludeCmdLine_Enabled";
     private const string AuditCse = "{f3ccc681-b74c-4060-9f26-cd84525dca2a}";
@@ -214,6 +218,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
 
     public string Ownership()
     {
+        ReadbackError = null;
         try
         {
             using var root = Machine();
@@ -235,6 +240,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
 
     public string Ownership(IReadOnlyCollection<string> guids)
     {
+        ReadbackError = null;
         _scopedPolicies = null;
         // Legacy category policy cannot safely be resolved per subcategory.
         if (ReadDword(@"SYSTEM\CurrentControlSet\Control\Lsa", "SCENoApplyLegacyAuditPolicy") != 1) return Ownership();
@@ -289,7 +295,60 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         return new JsonObject { ["channel_enabled"] = channel.IsEnabled, ["script_block_logging_enabled"] = flag == 1 };
     }
 
-    private static string ReadRsop(int? force, bool commandOnly)
+    // A COM array may arrive as either string[] or object[]. Never infer local
+    // ownership from a value that could not be read.
+    private static bool? MatchesRsopText(object? value, Func<string, bool> matches, bool allowEmpty = false)
+    {
+        if (value is string text) return matches(text);
+        if (value is not object[] values || (!allowEmpty && values.Length == 0)) return null;
+        bool found = false;
+        foreach (var item in values)
+        {
+            if (item is not string part) return null;
+            found |= matches(part);
+        }
+        return found;
+    }
+
+    internal string RsopRowOwnership(object record, bool commandOnly)
+    {
+        try
+        {
+            dynamic row = record;
+            if (commandOnly)
+                return MatchesRsopText((object?)row.keyName, key => key.EndsWith(CommandKey, StringComparison.OrdinalIgnoreCase)) switch
+                {
+                    true => "managed_by_gpo", false => "ok", null => Invalid("keyName")
+                };
+            if (row.enabled is not bool enabled) return Invalid("enabled");
+            if (!enabled) return "ok";
+            if (row.accessDenied is not bool denied) return Invalid("accessDenied");
+            if (denied) return "ok";
+            if (row.filterAllowed is not bool allowed) return Invalid("filterAllowed");
+            if (!allowed) return "ok";
+            var domain = MatchesRsopText((object?)row.fileSystemPath, path => path.StartsWith(@"\\", StringComparison.Ordinal));
+            if (domain is null) return Invalid("fileSystemPath");
+            if (!domain.Value) return "ok";
+            return MatchesRsopText((object?)row.extensionIds, id => id.Contains(AuditCse, StringComparison.OrdinalIgnoreCase)
+                || id.Equals(AuditCse[1..^1], StringComparison.OrdinalIgnoreCase), allowEmpty: true) switch
+            {
+                true => "managed_by_gpo", false => "ok", null => Invalid("extensionIds")
+            };
+        }
+        catch (Exception error) when (error is Microsoft.CSharp.RuntimeBinder.RuntimeBinderException or COMException)
+        {
+            ReadbackError = "Windows audit read-back failed. A Group Policy property could not be read.";
+            return "unknown";
+        }
+
+        string Invalid(string property)
+        {
+            ReadbackError = $"Windows audit read-back failed. Group Policy returned an unexpected format for {property}.";
+            return "unknown";
+        }
+    }
+
+    private string ReadRsop(int? force, bool commandOnly)
     {
         object? locator = null, service = null, rows = null, legacy = null;
         try
@@ -299,14 +358,12 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
             rows = ((dynamic)service).ExecQuery(commandOnly
                 ? "SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='ProcessCreationIncludeCmdLine_Enabled'"
                 : "SELECT * FROM RSOP_GPO");
-            foreach (dynamic row in (System.Collections.IEnumerable)rows)
+            foreach (object row in (System.Collections.IEnumerable)rows)
             {
                 try
                 {
-                    if (commandOnly ? ((string)row.keyName).EndsWith(CommandKey, StringComparison.OrdinalIgnoreCase)
-                        : (bool)row.enabled && !(bool)row.accessDenied && (bool)row.filterAllowed
-                          && ((string)row.fileSystemPath).StartsWith(@"\\", StringComparison.Ordinal)
-                          && ((string)row.extensionIds).Contains(AuditCse, StringComparison.OrdinalIgnoreCase)) return "managed_by_gpo";
+                    var owner = RsopRowOwnership(row, commandOnly);
+                    if (owner != "ok") return owner;
                 }
                 finally { Marshal.FinalReleaseComObject(row); }
             }

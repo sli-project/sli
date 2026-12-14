@@ -80,6 +80,8 @@ internal static class AgentClientPolicy
         }
         if(agent["source_host_id"] is JsonValue host && JsonRead.TryString(host,out var source) && source.Length>0)
             result["runtime_handoff"]=new JsonObject { ["source_host_id"]=source,["cursors"]=agent["runtime_resume"]?.DeepClone() ?? new JsonObject() };
+        if (!dcAuditClientV1)
+            AgentDcAuditConsent.LimitCoreIds(agent, AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(), AdDcModule.ModuleId));
         AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1, optionalLogs, ntlm, authSmb, firewall);
         if (!workstationFirewall && result["assigned_modules"]!.AsArray().OfType<JsonObject>()
             .FirstOrDefault(item => item["module_id"]?.ToString() == WorkstationsModule.ModuleId

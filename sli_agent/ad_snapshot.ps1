@@ -355,6 +355,32 @@ function Read-DcSrvTargets {
     }
 }
 
+function Read-LocalPatchLevel {
+    $patch = @{}
+    try {
+        $version = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuild,UBR,ProductName,EditionID -ErrorAction SilentlyContinue
+        foreach ($name in 'CurrentBuild','UBR','ProductName','EditionID') {
+            $property = $version.PSObject.Properties[$name]
+            if ($null -eq $property) { continue }
+            $value = $property.Value
+            if ($name -eq 'CurrentBuild') {
+                if ($value -is [string] -and $value -match '^[1-9][0-9]{0,5}$') { $patch.build = [int]$value }
+            } elseif ($name -eq 'UBR') {
+                if ($value -is [int] -and $value -ge 0) { $patch.ubr = $value }
+            } elseif ($value -is [string] -and $value.Length -le 128 -and $value -notmatch '[\x00-\x1f]') {
+                if ($name -eq 'ProductName') { $patch.product_name = $value }
+                else { $patch.edition_id = $value }
+            }
+        }
+    } catch { }
+    try {
+        # Windows Update Client event 19 records successful installations, newest first.
+        $event = Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-WindowsUpdateClient'; Id=19 } -MaxEvents 1
+        if ($null -ne $event.TimeCreated) { $patch.last_install_utc = $event.TimeCreated.ToUniversalTime().ToString('o') }
+    } catch { }
+    return $patch
+}
+
 function Read-LocalHealth($Checks) {
     $services = @{}
     try {
@@ -434,7 +460,8 @@ foreach ($controller in $controllers) {
     $metadata = $dcMetadata[([string]$controller['distinguishedname']).ToLowerInvariant()]
     if ($null -eq $metadata) { $states['domain_health'] = 'partial'; $metadata = @{} }
     $metadata['operation_master_roles'] = @($fsmo.Keys | Where-Object { $fsmo[$_] -eq $dc } | Sort-Object)
-    $health.Add(@{ properties = $controller; checks = $checks; metadata = $metadata })
+    $patch = if ($isLocal) { Read-LocalPatchLevel }
+    $health.Add(@{ properties = $controller; checks = $checks; metadata = $metadata; dc_patch = $patch })
 }
 if ($collectPosture -and ($null -eq $ldapPosture['ldap_signing_requirement'] -or $null -eq $ldapPosture['ldap_channel_binding_requirement'])) {
     $states['domain_posture'] = 'partial'

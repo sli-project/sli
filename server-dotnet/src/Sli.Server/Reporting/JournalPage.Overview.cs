@@ -35,10 +35,6 @@ internal static partial class JournalPage
             yield return (last < start ? start : last, nextDay > end ? end : nextDay);
     }
 
-    private static string LogonAttempt(string row) => $"""
-        {row}.journal_category='authentication' and {row}.event_id<>4672 and {row}.journal_result in ('success','failure')
-        """;
-
     private static async Task<(string Sql, string Visible)> OverviewSqlAsync(IReportSession db, ReportQuery sql, JournalOverview overview,
         bool identity, DateTimeOffset start, DateTimeOffset end, string from, string to, CancellationToken ct, string? result,
         string where, bool indexedChanges,
@@ -155,7 +151,7 @@ internal static partial class JournalPage
                 union all
                 select event.time_created_utc,'success'::text,event.event_count
                 from (
-                    select date_trunc('{interval}',h.time_created_utc,'UTC') as time_created_utc,
+                    select date_bin(interval '1 {interval}',h.time_created_utc,timestamptz 'epoch') as time_created_utc,
                            h.domain_id,h.ad_user_logon_recorder435 as server_id,count(*) as event_count
                     from event_hot h where h.ad_user_logon_recorder435 is not null
                       and h.domain_id{domainScope}
@@ -177,8 +173,9 @@ internal static partial class JournalPage
             where ({ProblemRepository.EffectiveStatus}) in ('new','confirmed','repeated','active','review')
               and {EventsJournalReader.ProblemLinkVisibility(problemScope)}
             """;
+        // Use the histogram's native logon set for both exact and counted witnesses.
         string linked = visibleServers.Length == 0 ? "false" : $"""
-            {LogonAttempt("candidate")}
+            candidate.event_id=any({logonKinds}) and candidate.journal_result in ('success','failure')
               and candidate.channel='Security' and candidate.provider_name='Microsoft-Windows-Security-Auditing'
               and candidate.first_seen_utc>={from} and candidate.server_id=any({visibleServerScope})
             """;
@@ -199,7 +196,7 @@ internal static partial class JournalPage
                 and {(visibleServers.Length == 0 ? "false" : "true")}
             ),
             journal_exact_copies as not materialized (
-                select copy.*
+                select copy.*,finding.priority
                 from journal_open_findings finding
                 join finding_event_copies337 copy on copy.finding_id=finding.id
                 where copy.time_created_utc>={from} and copy.time_created_utc<{to}
@@ -212,11 +209,11 @@ internal static partial class JournalPage
             journal_problem_attempts as {(overview.ShowAttempts ? "materialized " : "")}(
                 select distinct on (candidate.time_created_utc,coalesce(candidate.id,0),candidate.summary_key)
                     coalesce(candidate.id,0) as row_id,candidate.time_created_utc,candidate.summary_key,
-                    finding.id as finding_id,candidate.event_count,candidate.first_seen_utc,candidate.last_seen_utc,
+                    candidate.finding_id,candidate.event_count,candidate.first_seen_utc,candidate.last_seen_utc,
                     candidate.address_inputs
                     {(overview.ShowAttempts ? ",candidate.event_id,candidate.journal_result,candidate.journal_account,candidate.journal_computer" : "")}
-                from journal_problem_candidates candidate join journal_open_findings finding on finding.id=candidate.finding_id
-                order by candidate.time_created_utc,coalesce(candidate.id,0),candidate.summary_key,finding.priority,finding.id desc
+                from journal_problem_candidates candidate
+                order by candidate.time_created_utc,coalesce(candidate.id,0),candidate.summary_key,candidate.priority,candidate.finding_id desc
             ),
             journal_problem_addresses as (
                 select finding_id,address_inputs,sum(event_count) as attempts,

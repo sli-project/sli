@@ -210,8 +210,10 @@ public sealed class AgentDcAuditPlanIntegrationTests
                 channels = new Dictionary<string, bool> { ["Directory Service"] = true, ["Security"] = true, ["System"] = true },
                 allow_event_ids = new[] { 4624, 1102 } },
         }, HttpStatusCode.OK);
+        await Send("/policy", new { agent_id = agent, expected_revision = assignment["policy_revision"]!.GetValue<long>(),
+            collection_policy = new { audit_process_command_line = true } }, HttpStatusCode.Conflict, "agent_audit_plan_required");
         var legacy = await Send("/policy", new { agent_id = agent, expected_revision = assignment["policy_revision"]!.GetValue<long>(),
-            collection_policy = new { interval_seconds = 13, audit_process_command_line = true } }, HttpStatusCode.OK);
+            collection_policy = new { interval_seconds = 13 } }, HttpStatusCode.OK);
         long revision = legacy["policy_revision"]!.GetValue<long>();
         var request = new { agent_id = agent, expected_revision = revision, groups = new[] { "powershell" }, windows = (object?)null };
         before = await State();

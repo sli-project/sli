@@ -20,6 +20,14 @@ internal static class SnapshotChangeStore
         _ => value?.DeepClone()
     };
 
+    internal static JsonObject DisplayItem(JsonObject row)
+    {
+        var item = Bounded(row)!.AsObject();
+        foreach (string key in new[] { "before", "after" })
+            if (item[key] is JsonArray or JsonObject && item[key]!.ToJsonString().EnumerateRunes().Count() > 2048) item[key] = Value(item[key]);
+        return item;
+    }
+
     internal static async Task<List<JsonObject>> ReadAsync(NpgsqlConnection db, string batch, long domain, string family, DateTimeOffset observed, CancellationToken ct, bool includeValues = false)
         => await Rows(db, null, """
             select record_id,payload_json,
@@ -40,9 +48,7 @@ internal static class SnapshotChangeStore
             ["payload_json"] = history[i]["payload_json"]!.DeepClone(), ["before_value"] = values[i].Before, ["after_value"] = values[i].After });
         var pairs = new JsonArray();
         for (int i = 0; i < display.Count; i++) {
-            var item = Bounded(display[i])!.AsObject();
-            foreach (string key in new[] { "before", "after" })
-                if (item[key] is JsonArray or JsonObject && item[key]!.ToJsonString().EnumerateRunes().Count() > 2048) item[key] = Value(item[key]);
+            var item = DisplayItem(display[i]);
             string payload = LifecycleJson.Canonical(item), id = LifecycleJson.Hash(new JsonArray(batch, "changes", item)).ToLowerInvariant();
             rows.Add(new JsonObject { ["record_id"] = id, ["record_kind"] = "changes", ["ordinal"] = i, ["payload_json"] = payload,
                 ["before_value"] = Value(item["before"]), ["after_value"] = Value(item["after"]) });

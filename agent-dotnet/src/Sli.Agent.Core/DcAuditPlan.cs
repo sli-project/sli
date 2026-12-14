@@ -8,6 +8,11 @@ public sealed record DcAuditGroup(string[] Channels, int[] EventIds, AuditRequir
 // separate from the legacy profile so updating an MSI never expands consent.
 public static class DcAuditPlan
 {
+    // The server selects these at enrollment and reconciliation. The MSI never
+    // appends them to a received plan, including a deliberately reduced one.
+    public static readonly IReadOnlyList<string> CoreGroups = Array.AsReadOnly<string>(
+        ["logons", "accounts", "directory_changes", "group_policy", "replication", "policy_changes", "scheduled_tasks", "processes"]);
+
     public const string SupportHeader = "X-SLI-DC-Audit-Plan";
     public const string AuthSmbHeader = "X-SLI-DC-Auth-Smb-Audit";
     public const string AuthSmbCapability = "dc_auth_smb_v1";

@@ -263,6 +263,8 @@ public sealed class WorkstationSysmonPostgresTests
         Assert.Null((await Poll())[Request]);
         Assert.False((await Plan()).Flag("can_subscribe"));
 
+        // Make 610 the latest migration so its rollback reaches the retained-events guard.
+        await fixture.RollbackAfterAsync(610, ct);
         await using (var rollback = new NpgsqlCommand(await File.ReadAllTextAsync(Path.Combine(PostCollectionPostgres.Repository(),
             "config/postgres_migrations/610_workstation_sysmon.rollback.sql"), ct), owner))
         {

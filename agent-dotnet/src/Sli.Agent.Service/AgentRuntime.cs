@@ -1109,6 +1109,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 { ["observed_at_utc"] = observed, ["collection_active"] = active, ["error_code"] = error ?? reportedError, ["pending_packets"] = pending };
                 if (name == "status.json" && detail is not null) status["error_detail"] = detail;
                 if (name == "status.json" && moduleErrors is { Count: > 0 }) status["module_errors"] = moduleErrors;
+                if (name == "status.json" && _audit?.ReadbackError is { } auditError) status["windows_audit_readback_error"] = auditError;
                 if (_fileAuditReport.Error is { } fileReportError) status["file_audit_report_error"] = fileReportError;
                 if (quarantine is { Count: > 0 } rejected)
                     status["file_audit_quarantine"] = new JsonObject
