@@ -1996,6 +1996,46 @@ it.each([[403, "link", "My access"], [500, "button", "Retry"]] as const)(
     expect(screen.queryByRole("status")).toBeNull();
   });
 
+it.each([["ad.users.v2", "all"], ["ad.computers.v6", "computers"]] as const)(
+  "explains a filtered %s inventory and clears only row filters", async (key, tab) => {
+    setLocale("en");
+    const raw = { ...adDefinitions[key].declaration, default_domain_state: "available",
+      filter_options: { domain: [{ value: "2", label: "example.test" }] } };
+    const body = page({ report_key: key, state: "empty", items: [] });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requested.push(url);
+      return Response.json(url.includes("/data?") ? body : raw);
+    }));
+    window.history.replaceState(null, "", `/app/report/${key}?tab=${tab}&domain=2&q=synthetic-missing`);
+    renderReport(key);
+
+    expect(await screen.findByText(en["reports.ad.directory.filters_empty"])).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: en["reports.ad.directory.clear_filters"] }));
+    await waitFor(() => {
+      const last = requested.filter((url) => url.includes("/data?")).at(-1)!;
+      const params = new URL(last, window.location.origin).searchParams;
+      expect(params.has("q")).toBe(false);
+      expect(params.get("domain")).toBe("2");
+    });
+    expect(await screen.findByText(en["reports.ad.directory.inventory_empty"])).toBeTruthy();
+  });
+
+it.each([["ad.users.v2", "all"], ["ad.computers.v6", "checks"]] as const)(
+  "explains an uncollected %s snapshot without presenting an empty inventory", async (key, tab) => {
+    const raw = { ...adDefinitions[key].declaration, default_domain_state: "available",
+      filter_options: { domain: [{ value: "2", label: "example.test" }] } };
+    const body = page({ report_key: key, state: "not_collected", items: [] });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(
+      String(input).includes("/data?") ? body : raw)));
+    window.history.replaceState(null, "", `/app/report/${key}?tab=${tab}&domain=2`);
+    const { container } = renderReport(key);
+
+    expect(await screen.findByText(ru["reports.ad.directory.snapshot_missing"])).toBeTruthy();
+    expect(screen.queryByText(ru["reports.ad.directory.inventory_empty"])).toBeNull();
+    expect(container.querySelector(".sli-ds-state--banner")).toBeNull();
+  });
+
 it.each(["ru", "en"] as const)("keeps user and computer inventories free of source warnings and view notes (%s)", async (locale) => {
   setLocale(locale);
   for (const [key, tab] of [["ad.users.v2", "all"], ["ad.computers.v6", "computers"]]) {

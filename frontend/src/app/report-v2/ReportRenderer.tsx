@@ -269,7 +269,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const userReview = independentUsers && view.key === "checks";
   const userHistory = independentUsers && ["changes", "disabled_active"].includes(view.key);
   const disabledActivity = independentUsers && view.key === "disabled_active";
-  const usersEmpty = userReview ? "reports.ad.users.no_checks" : userHistory ? "reports.ad.users.list.period_empty" : "reports.ad.users.list.empty";
+  const usersEmpty = userReview ? "reports.ad.users.no_checks" : userHistory
+    ? "reports.ad.users.list.period_empty" : "reports.ad.directory.inventory_empty";
   const canLinkReport = (key: string) => !access || access.reports.some((report) => report.allowed
     && (report.report_key === key || report.target_path === `/app/report/${key}`));
   const selectUser = (row: Row, tab = "important") => {
@@ -763,11 +764,46 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         : { ...column, hiddenByDefault: false });
   const logonsEmpty = computerLogons && ready && first && rows.length === 0
     && ["ok", "empty", "partial", "stale"].includes(first.state) ? <ComputerLogonsEmpty state="empty"/> : null;
-  const computerEmptyView = logonsEmpty ?? (computerReport && ready && (first?.state === "empty" || view.key === "changes"
-    && ["not_collected", "partial", "stale"].includes(first?.state ?? "") && !rows.length) ?
+  const directoryFilters = (independentUsers || computerReport ? [...bodyFields.map(({ key }) => key), ...(userReview ? ["check"] : [])] : [])
+    .filter((key) => {
+      const value = values[key];
+      return !["domain", "domain_id", "scope", "period", "as_of"].includes(key)
+        && value != null && value !== resetValues[key] && (typeof value !== "string" || value.trim().length > 0);
+    });
+  const clearDirectoryFilters = () => {
+    setSelected(null);
+    setValues((current) => ({ ...current, ...Object.fromEntries(directoryFilters.map((key) => [key, resetValues[key]])) }));
+  };
+  const directoryEmpty = (message: Parameters<typeof t>[0], history: boolean, showUsers?: () => void) => {
+    if (!ready) return <p role="status">{stateDetail}</p>;
+    if (state === "not_collected") return <p role="status">{t(history
+      ? "reports.ad.directory.history_missing" : "reports.ad.directory.snapshot_missing")}</p>;
+    if (state === "partial" || state === "stale") return <p role="status">{t(state === "partial"
+      ? "reports.ad.directory.incomplete" : "reports.ad.directory.stale")}</p>;
+    if (state === "processing") return <p role="status">{t("reports.ad.directory.processing")}</p>;
+    if (directoryFilters.length) return <div>
+      <p role="status">{t("reports.ad.directory.filters_empty")}</p>
+      <button type="button" className="sli-ds-button" onClick={clearDirectoryFilters}>{t("reports.ad.directory.clear_filters")}</button>
+    </div>;
+    return <div>
+      <p role="status"><span>{t(message)}</span>{history ? <> <span>{t("reports.ad.directory.change_period")}</span></> : null}</p>
+      {showUsers ? <button type="button" className="sli-ds-button" onClick={showUsers}>
+        {t("reports.v2.ad.users.v2.views.all.title")}</button> : null}
+    </div>;
+  };
+  const showUsers = userReview && views.some((item) => item.key === "all" && item.access?.allowed !== false)
+    ? () => selectView("all") : undefined;
+  const userEmptyView = independentUsers && !rows.length ? directoryEmpty(usersEmpty, userHistory, showUsers) : null;
+  const computerChecks = computerReport && view.key === "checks" ? <ComputerChecks result={first}
+    onSelect={chooseComputer} params={baseParams}
+    onShowInventory={views.some((item) => item.key === "computers" && item.access?.allowed !== false) ? () => selectView("computers") : undefined}
+    entityHref={canOpenComputer ? (row) => computerEntityHref(row.entity_id, computerReturn) : undefined}/> : null;
+  const computerEmptyView = logonsEmpty ?? (computerReport && ready && !rows.length && first ?
+    computerChecks ??
     <DataTable caption={definition.title} columns={computerTable} rows={[]} rowKey={rowKey} compact
       preferenceKey={definition.key} densityOptions={["compact", "comfortable"]} inlineDensity columnsControlTarget={columnsTarget}
-      emptyContent={t("reports.states.empty.text")} showFooter={false}/> : null);
+      emptyContent={directoryEmpty(view.key === "changes" ? "reports.states.empty.text" : "reports.ad.directory.inventory_empty",
+        view.key === "changes")} showFooter={false}/> : null);
   const detailParams = new URLSearchParams(baseParams);
   for (const key of ["limit", "sort", "direction"]) detailParams.delete(key);
   if (first?.window.from_utc && first.window.to_utc_exclusive) {
@@ -904,7 +940,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     stateActions={state === "empty" ? emptyActions : vpnTimeoutRetry}
     stateView={independentUsers && (state === "error" || state === "unavailable") ? <div role="alert">{userHistory ? t("reports.ad.users.list.history_error", { subject: view.title ?? definition.title })
       : t("reports.ad.users.list.load_error")} <button type="button" className="sli-ds-button" onClick={() => void data.refetch()}>{t("state.retry")}</button></div>
-      : independentUsers && state === "empty" ? <p>{t(usersEmpty)}</p>
+      : independentUsers && state === "empty" ? userEmptyView
       : eventListFailure ? <EventListError reportKey={definition.key} onRetry={() => void data.refetch()}/>
       : domainEvents && state === "empty" ? domainEventsEmpty
       : domainEvents && state === "not_collected" ? <p role="status"><a href="/app/agents">{t("plugins.next.connect_domain_controller")}</a></p>
@@ -962,10 +998,9 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="words"
         showEmptyColumns={disabledActivity} {...userTablePaging}
         preferenceKey={definition.key} density="compact" densityOptions={["compact", "comfortable"]} inlineDensity/>
-        : <p>{t(state === "not_collected" ? "reports.state.not_collected" : usersEmpty)}</p>
+        : userEmptyView
       : computerReport && view.key === "checks"
-      ? <ComputerChecks result={first} onSelect={chooseComputer} params={baseParams}
-        entityHref={canOpenComputer ? (row) => computerEntityHref(row.entity_id, computerReturn) : undefined}/>
+      ? computerChecks
       : fullWidthComputerDetail && computerPanel ? computerPanel
       : computersScreen
       ? rows.length ? <DataTable key={view.key} caption={view.title ?? definition.title}

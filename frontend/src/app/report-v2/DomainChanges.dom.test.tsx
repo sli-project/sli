@@ -49,7 +49,8 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-function openReport(noValues = false, collection?: ReportResultDto["coverage"]) {
+function openReport(noValues = false, collection?: ReportResultDto["coverage"],
+  emptyFor?: (params: URLSearchParams) => "ok" | "empty" | undefined) {
   const requests: URL[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), window.location.origin);
@@ -72,6 +73,9 @@ function openReport(noValues = false, collection?: ReportResultDto["coverage"]) 
         filter_options: definition.filter_options, coverage: {}, limitations: [], window: windowBounds,
       };
       if (collection) body = { ...body, state: "not_collected", items: [], filtered_count: 0, coverage: collection };
+      const empty = emptyFor?.(params);
+      if (empty) body = { ...body, state: empty, items: [], filtered_count: 0,
+        change_counts: { all: 0, accounts: 0, groups: 0, passwords: 0, audit: 0 } };
     }
     return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
   }));
@@ -82,6 +86,34 @@ function openReport(noValues = false, collection?: ReportResultDto["coverage"]) 
   </QueryClientProvider>);
   return requests;
 }
+
+it.each([
+  ["event_id", "4728", "empty"],
+  ["q", "synthetic-missing", "ok"],
+  ["changes_view", "audit", "empty"],
+  ["category", "audit", "empty"],
+] as const)("keeps an empty %s result scoped to its filter", async (filter, value, state) => {
+  const search = new URLSearchParams(window.location.search);
+  search.set(filter, value);
+  window.history.replaceState(null, "", `/app/report/${key}?${search}`);
+  const requests = openReport(false, undefined, (params) => params.get(filter) === value ? state : undefined);
+
+  expect(await screen.findByText("No changes match the selected filters in this period")).toBeTruthy();
+  expect(screen.queryByText("No domain changes in the selected period")).toBeNull();
+  expect(requests.at(-1)?.searchParams.get(filter)).toBe(value);
+  if (filter === "changes_view") {
+    expect(screen.getByRole("tab", { name: /Audit/, selected: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    await waitFor(() => expect(requests.at(-1)?.searchParams.get("changes_view")).toBe("all"));
+    await waitFor(() => expect(screen.queryByText("No changes match the selected filters in this period")).toBeNull());
+  }
+});
+
+it("keeps the period-wide empty message without filters", async () => {
+  openReport(false, undefined, () => "empty");
+  expect(await screen.findByText("No domain changes in the selected period")).toBeTruthy();
+  expect(screen.queryByText("No changes match the selected filters in this period")).toBeNull();
+});
 
 it.each([
   ["System-only delivery", null],
