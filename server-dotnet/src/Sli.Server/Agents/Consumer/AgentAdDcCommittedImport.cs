@@ -1,3 +1,4 @@
+using System.Data;
 using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Npgsql;
@@ -19,6 +20,7 @@ public sealed partial class AgentWorkstationInboxConsumer
         bool locked=false,lockAttempted=false,pluginLockAttempted=false,success=false,quarantined=false;
         string? reason=null;
         JsonObject? diagnostic=null;
+        bool SessionLost() => db.FullState is ConnectionState.Closed or ConnectionState.Broken;
         var clock=Stopwatch.StartNew(); var timings=new JsonObject(); double last=0;
         var step=AdDcProjectionStep.ImportQueueWait;
         void Report(AdDcProjectionStep next) {
@@ -85,6 +87,8 @@ public sealed partial class AgentWorkstationInboxConsumer
         catch(OperationCanceledException) when(ct.IsCancellationRequested) { throw; }
         catch(DirectSourceConflict error) {
             reason=error.Reason;diagnostic=AdDcProjectionFailure.Describe(error,step);
+            if(!IsConfigurationPending(reason))WriteDiagnostic(failures,diagnostic,ct);
+            if(SessionLost())throw;
             await using var tx=await db.BeginTransactionAsync(ct);
             await using var quarantine=new NpgsqlCommand("insert into sli_agent_packet_quarantine(packet_id,reason_code,event_ordinal) values(@packet,@reason,@ordinal) on conflict(packet_id) do nothing",db,tx);
             quarantine.Parameters.AddWithValue("packet",row.PacketId);quarantine.Parameters.AddWithValue("reason",error.Reason);quarantine.Parameters.AddWithValue("ordinal",error.Ordinal);
@@ -95,8 +99,11 @@ public sealed partial class AgentWorkstationInboxConsumer
                 ? error.Message : "agent_ad_dc_projection_failed";
             reason = AdDcProjectionFailure.StorageIssue(error, step) ?? reason;
             diagnostic=AdDcProjectionFailure.Describe(error,step);
-            if(AdDcProjectionFailure.PermanentReason(error) is { } permanent) {
-                reason=permanent;
+            var permanent=AdDcProjectionFailure.PermanentReason(error);
+            reason=permanent ?? reason;
+            if(!IsConfigurationPending(reason))WriteDiagnostic(failures,diagnostic,ct);
+            if(SessionLost())throw;
+            if(permanent is not null) {
                 await using var tx=await db.BeginTransactionAsync(ct);
                 await using var quarantine=new NpgsqlCommand("insert into sli_agent_packet_quarantine(packet_id,reason_code,event_ordinal) values(@packet,@reason,0) on conflict(packet_id) do nothing",db,tx);
                 quarantine.Parameters.AddWithValue("packet",row.PacketId);quarantine.Parameters.AddWithValue("reason",reason);
@@ -105,20 +112,20 @@ public sealed partial class AgentWorkstationInboxConsumer
         }
         finally {
             // Cancellation can arrive after PostgreSQL grants a session lock.
-            // Try the unlock even if its acquisition did not return successfully.
+            // Try the unlock if the session still exists, even if acquisition did not return successfully.
+            // PostgreSQL releases both session locks when the connection is lost.
             try {
-                if(pluginLockAttempted) {
+                if(pluginLockAttempted && !SessionLost()) {
                     await using var pluginLock=new NpgsqlCommand("select pg_advisory_unlock(hashtext('ad_log_reports_plugin_runtime_v76'))",db) { CommandTimeout=0 };
                     await pluginLock.ExecuteScalarAsync(CancellationToken.None);
                 }
             } finally {
-                if(lockAttempted)await AgentManagementService.UnlockImportAsync(db,agent,locked);
+                if(lockAttempted && !SessionLost())await AgentManagementService.UnlockImportAsync(db,agent,locked);
             }
             Report(step);
             if (success) Console.WriteLine(new JsonObject { ["component"]="agent_ad_dc_import",["imported"]=true,
                 ["elapsed_ms"]=clock.Elapsed.TotalMilliseconds,["steps_ms"]=timings }.ToJsonString());
         }
-        if(diagnostic is not null && !IsConfigurationPending(reason))WriteDiagnostic(failures,diagnostic,ct);
         return new(true,success,reason,row.Received,row.PacketId,quarantined) {
             AgentId=agent.ToString("D"),ModuleId=Text(row.Envelope["module_id"]),Diagnostic=diagnostic,TransactionCompleted=true
         };
