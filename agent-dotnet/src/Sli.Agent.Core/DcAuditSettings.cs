@@ -46,7 +46,8 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
 
     // A revoked DC role can only restore this agent's saved changes. Do not
     // inspect other channels or directory settings on a non-DC assignment.
-    internal (JsonArray Rows, bool Blocked) Reconcile(CollectionControl? control, bool optionalLogs = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false)
+    internal (JsonArray Rows, bool Blocked) Reconcile(CollectionControl? control, bool optionalLogs = false, bool ntlm = false,
+        bool authSmb = false, bool authSmbManagement = false, bool firewall = false)
     {
         var rows = new JsonArray();
         var channels = DcAuditPlan.Channels(control?.DcAuditGroups ?? []);
@@ -54,10 +55,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         try { state = Load(); }
         catch (Exception error) when (error is not OperationCanceledException) { state = null; }
         var blocked = state is null;
-        foreach (string name in DcAuditPlan.NtlmSettingNames.Concat(DcAuditPlan.AuthSmbSettingNames).Concat(DcAuthSmbSettings.ReportNames))
+        foreach (string name in DcAuditPlan.NtlmSettingNames.Concat(DcAuditPlan.AuthSmbSettingNames).Concat(DcAuthSmbSettings.ReportNames).Append(DcFirewallAudit.Channel))
         {
             bool inspect = control is not null && (optionalLogs || !DcCursor.Optional(name)) && (name != DcCursor.Ntlm || ntlm)
-                && (!DcCursor.AuthSmbLog(name) || authSmb) && (authSmbManagement || !DcAuthSmbSettings.ReportNames.Contains(name));
+                && (!DcCursor.AuthSmbLog(name) || authSmb) && (authSmbManagement || !DcAuthSmbSettings.ReportNames.Contains(name))
+                && (name != DcFirewallAudit.Channel || firewall);
             if (!inspect && state?.ContainsKey(name) != true) continue;
             bool selected = inspect && control is { ManageWindowsAudit: true, DcAuditGroups: not null }
                 && (name switch {
@@ -83,6 +85,8 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                     string owner = api.IsSystem ? api.DcSettingOwnership(name) : "access_denied";
                     if (owner != "ok") status = owner is "managed_by_gpo" or "unavailable" or "access_denied" ? owner : "unknown";
                 }
+                if (name == DcFirewallAudit.Channel && !enabled.GetValueOrDefault() && api.IsSystem
+                    && api.DcSettingOwnership(name) == "managed_by_gpo") status = "managed_by_gpo";
                 if (Writable(name) && state is null) status = "unknown";
                 else if (Writable(name) && managed)
                 {

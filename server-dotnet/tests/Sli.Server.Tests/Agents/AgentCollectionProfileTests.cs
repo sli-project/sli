@@ -80,7 +80,9 @@ public sealed class AgentCollectionProfileTests
             JsonSerializer.SerializeToElement<object?>(null));
         var expanded = AdDcConfig.Parse(Assert.IsType<JsonObject>(plan.Config), catalog);
         Assert.Equal(DcCursor.DfsChannels, expanded.RotationChannels);
-        Assert.Empty(new[] { 1058, 2087, 2213, 4012, 4930, 6144, 6145 }.Concat(DcAuditPlan.ExplicitEventIds).Except(expanded.AllowEventIds!));
+        var requestedExplicit = DcAuditPlan.ExplicitEventIds.Except(DcFirewallAudit.EventIds);
+        Assert.Empty(new[] { 1058, 2087, 2213, 4012, 4930, 6144, 6145 }.Concat(requestedExplicit).Except(expanded.AllowEventIds!));
+        Assert.Empty(expanded.AllowEventIds!.Intersect(DcFirewallAudit.EventIds));
         Assert.Equal(original, modules.ToJsonString());
     }
 
@@ -161,7 +163,32 @@ public sealed class AgentCollectionProfileTests
         Assert.Contains(4624, ids);
         Assert.DoesNotContain(106, ids);
         Assert.Empty(ids.Intersect(DcAuditPlan.AuthSmbNewIds));
+        Assert.Empty(ids.Intersect(DcFirewallAudit.EventIds));
         Assert.Null(original["allow_event_ids"]);
+    }
+
+    [Fact]
+    public void Firewall_tasks_are_separate_collection_only_choices()
+    {
+        var config = new JsonObject { ["source_name"] = "fixture", ["connect_address"] = "localhost" };
+        var windows = JsonSerializer.SerializeToElement<object?>(null);
+        var catalog = EventCatalog.Load();
+        var selected = new (string Group, int[] Added, bool Operational)[]
+        {
+            (DcFirewallAudit.Policy, DcFirewallAudit.PolicyIds, false),
+            (DcFirewallAudit.Blocks, DcFirewallAudit.BlockIds, false),
+            (DcFirewallAudit.Operational, DcFirewallAudit.OperationalIds, true)
+        };
+        foreach (var (group, expected, operational) in selected)
+        {
+            var preview = AgentDcAuditPlanService.Plan(config, [], JsonSerializer.SerializeToElement(new[] { group }), windows);
+            Assert.Empty(preview.Policy);
+            var result = AdDcConfig.Parse(preview.Config, catalog);
+            Assert.Equal(expected, result.AllowEventIds!.Intersect(DcFirewallAudit.EventIds).Order());
+            Assert.Equal(operational, result.Channels.GetValueOrDefault(DcFirewallAudit.Channel));
+            Assert.Contains(4624, result.AllowEventIds!);
+        }
+        Assert.Empty(AgentEnrollmentService.BetaEventIds().Intersect(DcFirewallAudit.EventIds));
     }
 
     [Fact]

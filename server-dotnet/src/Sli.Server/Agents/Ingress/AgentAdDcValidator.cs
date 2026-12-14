@@ -37,7 +37,8 @@ public static class AgentAdDcValidator
         if(config["channel_generations"] is JsonObject gens) foreach(var item in gens) if(UnicodeCaseFold.TrimAndFold(Text(item.Value)).Length==0) throw new ArgumentException();
         var result=AdDcConfig.Parse(config,EventCatalog.Load()).ToJson();
         if (history && (result["channels"]!.AsObject().Any(p => DcCursor.Optional(p.Key))
-            || result["allow_event_ids"] is JsonArray ids && ids.Any(id => DcDpapiAudit.EventIds.Contains(id!.GetValue<int>()) || HostIntegrityAudit.EventIds.Contains(id!.GetValue<int>()))))
+            || result["allow_event_ids"] is JsonArray ids && ids.Any(id => DcDpapiAudit.EventIds.Contains(id!.GetValue<int>())
+                || HostIntegrityAudit.EventIds.Contains(id!.GetValue<int>()) || DcFirewallAudit.EventIds.Contains(id!.GetValue<int>()))))
             throw new ArgumentException();
         if(history) { result["history_before_utc"]=before; result["batch_size"]=Math.Min(result["batch_size"]!.GetValue<int>(),4); }
         return result;
@@ -146,6 +147,10 @@ public static class AgentAdDcValidator
                 && HostIntegrityAudit.Matches((int)eventId, channel, provider))
                 Require(!history && (admitted || policy?["allow_event_ids"] is JsonArray)
                     && string.Equals(xml, HostIntegrityAudit.Minimize(root), StringComparison.Ordinal));
+            if (eventId is not null && eventId >= int.MinValue && eventId <= int.MaxValue
+                && DcFirewallAudit.Matches((int)eventId, channel, provider))
+                Require(!history && (admitted || policy?["allow_event_ids"] is JsonArray)
+                    && string.Equals(xml, DcFirewallAudit.Minimize(root), StringComparison.Ordinal));
             native["connect_address"]=row["connect_address"]?.DeepClone();
             if (DcCursor.Optional(channel)) Require(DcOptionalEvent.Project(xml,channel)==xml);
             Require(Equal(native,row) && (eventId!=4662 || Catalog.AcceptsPayload(row)));

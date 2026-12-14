@@ -113,6 +113,7 @@ export type AgentItem = {
   dc_optional_logs?: boolean;
   dc_ntlm_v1?: boolean;
   dc_auth_smb_v1?: boolean;
+  dc_firewall_audit_v1?: boolean;
   dc_auth_smb_manage_v1?: boolean;
   audit_plan_tasks?: DcAuditTaskObservation[];
   applied_collection_state?: "unknown" | "active" | "paused";

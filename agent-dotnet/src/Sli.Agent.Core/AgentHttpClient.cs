@@ -145,6 +145,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
                     request.Headers.Add(DcAuditPlan.ChannelsHeader, "1");
                     request.Headers.Add(DcLdapAudit.SupportHeader, "1");
                     request.Headers.Add(DcKerberosCertificateAudit.SupportHeader, "1");
+                    request.Headers.Add(DcFirewallAudit.Header, "1");
                     request.Headers.Add(DcDpapiAudit.SupportHeader, "1");
                     request.Headers.Add(HostIntegrityAudit.Header, "1");
                     request.Headers.Add(DcAuditPlan.NtlmHeader, "1");

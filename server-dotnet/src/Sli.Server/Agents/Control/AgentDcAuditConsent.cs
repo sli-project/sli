@@ -63,42 +63,46 @@ internal static class AgentDcAuditConsent
     internal static int[] UnavailableExplicitIds(JsonObject agent) => UnavailableExplicitIds(
         agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true,
         agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true,
-        SupportsDpapi(agent), agent["rights_probe"]?[HostIntegrityAudit.CapabilityKey]?.GetValue<bool>() == true);
+        SupportsDpapi(agent), SupportsHostIntegrity(agent), AgentDcFirewallSupport.Supported(agent));
 
     internal static bool SupportsDpapi(JsonObject agent) => agent["rights_probe"]?[DcDpapiAudit.CapabilityKey]?.GetValue<bool>() == true;
 
     internal static bool SupportsHostIntegrity(JsonObject agent) =>
         agent["rights_probe"]?[HostIntegrityAudit.CapabilityKey]?.GetValue<bool>() == true;
 
-    internal static int[] UnavailableExplicitIds(bool ldap, bool certificates, bool dpapi, bool hostIntegrity = false) =>
+    internal static int[] UnavailableExplicitIds(bool ldap, bool certificates, bool dpapi, bool hostIntegrity = false, bool firewall = false) =>
         [.. (ldap ? [] : DcLdapAudit.EventIds), .. (certificates ? [] : DcKerberosCertificateAudit.EventIds),
-            .. (dpapi ? [] : DcDpapiAudit.EventIds), .. (hostIntegrity ? [] : HostIntegrityAudit.EventIds)];
+            .. (dpapi ? [] : DcDpapiAudit.EventIds), .. (hostIntegrity ? [] : HostIntegrityAudit.EventIds),
+            .. (firewall ? [] : DcFirewallAudit.EventIds)];
 
-    internal static bool NeedsUpgrade(JsonObject config, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb = false)
+    internal static bool NeedsUpgrade(JsonObject config, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb = false, bool firewall = false)
     {
         if (config["channels"] is JsonObject channels &&
-            (!authSmb && channels.Any(p => DcCursor.AuthSmbLog(p.Key)) || !ntlm && channels.ContainsKey(DcCursor.Ntlm) || !optionalLogs && channels.Any(row => DcCursor.Optional(row.Key)) || !supportsPlan && channels.ContainsKey(DcCursor.DfsReplication))) return true;
+            (!authSmb && channels.Any(p => DcCursor.AuthSmbLog(p.Key)) || !firewall && channels.ContainsKey(DcFirewallAudit.Channel)
+             || !ntlm && channels.ContainsKey(DcCursor.Ntlm) || !optionalLogs && channels.Any(row => DcCursor.Optional(row.Key))
+             || !supportsPlan && channels.ContainsKey(DcCursor.DfsReplication))) return true;
         var unavailable = UnavailableIds(supportsPlan, optionalLogs, ntlm, authSmb);
         return unavailable.Length > 0 && config["allow_event_ids"] is JsonArray ids
             && ids.Any(value => value is not null && unavailable.Contains(value.GetValue<int>()));
     }
 
-    private static bool Incompatible(JsonObject module, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb) =>
+    private static bool Incompatible(JsonObject module, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb, bool firewall) =>
         module["module_id"]?.ToString() is AgentAdDcValidator.Live or AgentAdDcValidator.History
-        && module["config"] is JsonObject config && NeedsUpgrade(config, supportsPlan, optionalLogs, ntlm, authSmb);
+        && module["config"] is JsonObject config && NeedsUpgrade(config, supportsPlan, optionalLogs, ntlm, authSmb, firewall);
 
     internal static bool Suspended(JsonObject agent) =>
         agent["assigned_modules"]!.AsArray().OfType<JsonObject>().Any(module =>
             module["enabled"]?.GetValue<bool>() == true && module["module_id"]?.ToString() == AgentAdDcValidator.Live
             && Incompatible(module, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true,
-                AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent)));
+                AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent),
+                AgentDcFirewallSupport.Supported(agent)));
 
     // Never rewrite a signed channel map or checkpoint to emulate a narrower
     // cursor. Only the response is filtered, so a compatible client can resume.
-    internal static void LimitChannels(JsonObject response, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb = false)
+    internal static void LimitChannels(JsonObject response, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb = false, bool firewall = false)
     {
         var modules = response["assigned_modules"]!.AsArray();
-        foreach (var module in modules.OfType<JsonObject>().Where(m => Incompatible(m, supportsPlan, optionalLogs, ntlm, authSmb)).ToArray())
+        foreach (var module in modules.OfType<JsonObject>().Where(m => Incompatible(m, supportsPlan, optionalLogs, ntlm, authSmb, firewall)).ToArray())
         {
             if (response["runtime_handoff"]?["cursors"] is JsonObject cursors)
                 cursors.Remove(module["module_id"]!.GetValue<string>());

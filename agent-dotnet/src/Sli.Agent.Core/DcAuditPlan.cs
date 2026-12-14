@@ -80,6 +80,9 @@ public static class DcAuditPlan
         [DcDpapiAudit.Group] = new([DcDpapiAudit.Channel], DcDpapiAudit.EventIds, [Item("dpapi_activity", "922d", 3)]),
         [DcLdapAudit.Group] = new([DcLdapAudit.Channel], DcLdapAudit.EventIds, []),
         [DcKerberosCertificateAudit.Group] = new([DcKerberosCertificateAudit.Channel], DcKerberosCertificateAudit.EventIds, []),
+        [DcFirewallAudit.Policy] = new(["Security"], DcFirewallAudit.PolicyIds, [DcFirewallAudit.Rules, DcFirewallAudit.PolicyErrors]),
+        [DcFirewallAudit.Blocks] = new(["Security"], DcFirewallAudit.BlockIds, [DcFirewallAudit.RejectedConnections]),
+        [DcFirewallAudit.Operational] = new([DcFirewallAudit.Channel], DcFirewallAudit.OperationalIds, []),
         ["group_policy"] = new(["Security","System"], [5136,5137,5141,6144,6145,1058],
             [DirectoryChanges, Item("other_policy_change","9234",3)])
     };
@@ -101,6 +104,8 @@ public static class DcAuditPlan
     public static int[] EventIds(IEnumerable<string> groups) =>
         Selected(groups).SelectMany(group => group.EventIds).Distinct().Order().ToArray();
 
-    public static bool IsCollectionOnly(string group) => group is DcLdapAudit.Group or DcKerberosCertificateAudit.Group or HostIntegrityAudit.Boot;
-    public static readonly int[] ExplicitEventIds = [.. DcLdapAudit.EventIds, .. DcKerberosCertificateAudit.EventIds, .. DcDpapiAudit.EventIds, .. HostIntegrityAudit.EventIds];
+    public static bool IsCollectionOnly(string group) => group is DcLdapAudit.Group or DcKerberosCertificateAudit.Group or HostIntegrityAudit.Boot
+        || DcFirewallAudit.Group(group);
+    public static readonly int[] ExplicitEventIds = [.. DcLdapAudit.EventIds, .. DcKerberosCertificateAudit.EventIds,
+        .. DcDpapiAudit.EventIds, .. HostIntegrityAudit.EventIds, .. DcFirewallAudit.EventIds];
 }

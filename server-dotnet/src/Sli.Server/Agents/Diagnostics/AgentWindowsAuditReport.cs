@@ -87,8 +87,11 @@ public static class AgentWindowsAuditReport
             if (value["workstation_audit_gpos"] is not JsonObject names || names.Any(item => !known.Contains(item.Key)
                 || AgentDiagnosticRules.Text(item.Value) is not { Length: >= 1 and <= 200 } name || name.Any(char.IsControl))) throw Invalid();
         }
+        bool firewall = revision == current ? AgentDcFirewallSupport.Supported(agent)
+            : (value["dc_settings"] as JsonArray)?.OfType<JsonObject>().Any(row => row["name"]?.ToString() == DcFirewallAudit.Channel) == true;
         var groups = ReadDcPlan(value, families.ContainsKey("domain_controller"), revision == current && dcAuditClientV1 ? policy : null,
-            AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent), AgentDcAuditPlanService.SupportsAuthSmbManagement(agent));
+            AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent),
+            AgentDcAuditPlanService.SupportsAuthSmbManagement(agent), firewall);
         var normalized=new JsonObject();
         string[] extraDcGuids = [];
         var dcIntegrity = revision < current
@@ -96,6 +99,11 @@ public static class AgentWindowsAuditReport
             : hostIntegrity && families.ContainsKey("domain_controller")
                 ? HostIntegrityAudit.ObserveDc(AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), AdDcModule.ModuleId)?["config"] as JsonObject)
                 : [];
+        AuditRequirement[] dcFirewall = !firewall || !families.ContainsKey("domain_controller") ? [] : revision == current
+            ? DcFirewallAudit.Observe(AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), AdDcModule.ModuleId)?["config"] as JsonObject)
+            : new[] { DcFirewallAudit.Rules, DcFirewallAudit.PolicyErrors, DcFirewallAudit.RejectedConnections }
+                .Where(spec => (families["domain_controller"]?["required"] as JsonArray)?.OfType<JsonObject>()
+                    .Any(row => row["subcategory"]?.ToString() == spec.Name) == true).ToArray();
         foreach(var family in families)
         {
             // Keep accepting reports from the previous agent while packages are updated.
@@ -105,9 +113,9 @@ public static class AgentWindowsAuditReport
             if(groups is null && family.Key=="domain_controller" && family.Value is JsonObject dcResult && dcResult["required"] is JsonArray dcRows
                 && !dcRows.Any(r=>WindowsAuditManager.AdditionalDcRequirements.Any(s=>AgentDiagnosticRules.Text(r?["subcategory"])==s.Name)))
                 specs=specs.Except(WindowsAuditManager.AdditionalDcRequirements).ToArray();
-            if (family.Key == "domain_controller" && dcIntegrity.Length > 0)
+            if (family.Key == "domain_controller" && (dcIntegrity.Length > 0 || dcFirewall.Length > 0))
             {
-                var additions = dcIntegrity.Where(row => specs.All(item => item.Guid != row.Guid)).ToArray();
+                var additions = dcIntegrity.Concat(dcFirewall).Where(row => specs.All(item => item.Guid != row.Guid)).ToArray();
                 extraDcGuids = additions.Select(row => row.Guid).ToArray();
                 specs = [.. specs, .. additions];
             }
@@ -199,7 +207,8 @@ public static class AgentWindowsAuditReport
                 && ((item.Mask & 2) == 0 || row["actual_failure"]?.GetValue<bool>() == true)));
     }
 
-    private static string[]? ReadDcPlan(JsonObject value, bool isDc, JsonObject? current, bool optionalLogs, bool ntlm, bool authSmb, bool authSmbManagement)
+    private static string[]? ReadDcPlan(JsonObject value, bool isDc, JsonObject? current, bool optionalLogs, bool ntlm, bool authSmb,
+        bool authSmbManagement, bool firewall)
     {
         bool reportedGroups = value.TryGetPropertyValue("dc_audit_groups", out var groupJson);
         bool expectedGroups = current?.ContainsKey("dc_audit_groups") == true;
@@ -211,6 +220,7 @@ public static class AgentWindowsAuditReport
         var names = ntlm ? DcAuditPlan.NtlmSettingNames : optionalLogs ? DcAuditPlan.ExtendedSettingNames : DcAuditPlan.SettingNames;
         if (authSmb) names = [.. names, .. DcAuditPlan.AuthSmbSettingNames];
         if (authSmbManagement) names = [.. names, .. DcAuthSmbSettings.ReportNames];
+        if (firewall) names = [.. names, DcFirewallAudit.Channel];
         if (!isDc || !AgentDcAuditPlanService.HasSupport(value) || value["dc_settings"] is not JsonArray settings
             || settings.Count != names.Length || current is not null && expectedGroups != reportedGroups) throw Invalid();
         for (int index = 0; index < settings.Count; index++)

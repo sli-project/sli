@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type AgentItem, type AgentWindowsAudit } from "../../api/client";
 import type { AgentAuditPlan, AgentAuditPlanOption } from "../../api/agent-audit-types";
 import { t, type MessageKey } from "../../i18n";
 import { AgentAuditPlanControls } from "./agent-audit-plan";
+import { dcFirewallChannel } from "./agent-actions";
 
 const agent: AgentItem & { windows_audit: AgentWindowsAudit } = {
   id: "00000000-0000-4000-8000-000000000001", host_id: "00000000-0000-4000-8000-000000000002", status: "active",
@@ -37,6 +38,35 @@ function checkbox(name: MessageKey) { return screen.getByRole("checkbox", { name
 function button(name: MessageKey) { return screen.getByRole("button", { name: t(name) }); }
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+it("keeps each firewall stream explicit, blocks a disabled GPO-owned channel and offers no OS write", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue({ ...plan,
+    collection: { allow_event_ids_before: [4624], allow_event_ids_after: [4624, 5157],
+      channels: [{ name: "Security", before: true, after: true, event_ids_before: [4624], event_ids_after: [4624, 5157] }] },
+  });
+  const options = ["firewall_policy", "firewall_blocks", "firewall_operational"].map(group => ({ group, managed_event_channels: [] }));
+  const compatible: AgentItem = { ...agent, dc_optional_logs: true, dc_firewall_audit_v1: true,
+    windows_audit: { ...agent.windows_audit, dc_settings: [{ name: dcFirewallChannel, state: "managed_by_gpo", enabled: false }] } };
+  function form(value: AgentItem, canManage: boolean) {
+    return <AgentAuditPlanControls agent={value} options={options} canManage={canManage} timeZone="UTC" onSaved={vi.fn()}/>;
+  }
+  const { rerender } = render(form(agent, true));
+  expect(checkbox("agents.auditPlan.firewall_blocks")).toHaveProperty("disabled", true);
+  rerender(form(compatible, true));
+  const operational = checkbox("agents.auditPlan.firewall_operational");
+  expect(operational).toHaveProperty("disabled", true);
+  expect(within(operational.closest<HTMLElement>(".sli-agent-audit-task-option")!).getByText(t("agents.auditPlan.managed_by_gpo"))).toBeTruthy();
+  fireEvent.click(checkbox("agents.auditPlan.firewall_blocks"));
+  expect(checkbox("agents.auditPlan.firewall_policy")).toHaveProperty("checked", false);
+  expect(screen.queryByRole("checkbox", { name: t("agents.auditPlan.manage_windows_audit") })).toBeNull();
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, groups: ["firewall_blocks"], windows: null,
+  }));
+  expect(await screen.findByText("4624, 5157")).toBeTruthy();
+  rerender(form(compatible, false));
+  expect(screen.queryByRole("button", { name: t("agents.auditPlan.apply") })).toBeNull();
+});
 
 describe("DC audit plans", () => {
   it("previews exact code and channel changes and sends the approved plan without an OS write", async () => {
