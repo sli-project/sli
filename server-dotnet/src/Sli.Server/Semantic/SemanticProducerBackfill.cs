@@ -27,6 +27,7 @@ internal static class SemanticProducerBackfill
         ct.ThrowIfCancellationRequested();
         await using var tx=await db.BeginTransactionAsync(ct);
         var session=new SemanticSession(db,tx);
+        int page=Math.Min(batch,SemanticProducer.EnqueueBatchSize);
         async Task<(int Scanned,int Queued)> Produce(string sql,int take,bool live)
         {
             if(take==0) return (0,0);
@@ -35,10 +36,13 @@ internal static class SemanticProducerBackfill
             if(ids.Length==0) return (0,0);
             var selection=await SemanticProducer.ReadSelection(session,ids,mode,ct);
             int queued=await SemanticProducer.Enqueue(session,selection.Jobs,ct,live);
+            // Retention locks outbox before coverage. Enqueue skips INSERT for
+            // an empty job set, but history may still insert in this transaction.
+            if(live && selection.Jobs.Length==0 && ids.Length<page)
+                await session.ExecuteAsync("lock table public.semantic_processing_outbox in row exclusive mode",ct);
             await SemanticProducer.RecordDecisions(session,ids,mode,ct);
             return (ids.Length,queued);
         }
-        int page=Math.Min(batch,SemanticProducer.EnqueueBatchSize);
         var live=await Produce(LiveSelectionSql,Math.Max(1,page-1),live:true);
         var history=await Produce(SelectionSql,page-live.Scanned,live:false);
         // A maximum is progress telemetry only. Discovery retains all
