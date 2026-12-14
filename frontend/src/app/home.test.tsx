@@ -2,7 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { HomePeriod, ProblemsTrendData } from "../api/home-period";
+import type { HomePeriod, HomeWeeklyReview, ProblemsTrendData } from "../api/home-period";
 import { api } from "../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../api/report-v2-types";
 import { OverlayProvider } from "../design-system";
@@ -10,6 +10,7 @@ import { buildChartOption, type ChartSpec } from "../design-system/Chart";
 import { localeRuntime, setLocale, t } from "../i18n";
 import { ProblemsQueue } from "./report-v2/ProblemsQueue";
 import { SidebarCountsContext, type SidebarCounts } from "./sidebar-counts";
+import { HomeWeeklyReview as WeeklyReview } from "./report-v2/HomeWeeklyReview";
 import * as shell from "./App";
 
 vi.mock("../design-system/Chart", async (importOriginal) => ({
@@ -85,6 +86,7 @@ beforeEach(() => {
   vi.spyOn(api, "problemsTrend").mockResolvedValue(trend);
   vi.spyOn(api, "homeDomainScore").mockResolvedValue({ state: "denied" });
   vi.spyOn(api, "homeDomainScoreHistory").mockResolvedValue({ state: "denied" });
+  vi.spyOn(api, "homeWeeklyReview").mockResolvedValue({ state: "denied" });
   vi.spyOn(api, "reportV2Data").mockResolvedValue(queue);
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -113,12 +115,68 @@ it("loads the sole domain's score after the queue and history only on disclosure
   expect(await screen.findByText("88 / 100")).toBeTruthy();
   expect(api.homeDomainScore).toHaveBeenCalledWith("", expect.any(AbortSignal));
   expect(api.homeDomainScoreHistory).not.toHaveBeenCalled();
+  expect(api.homeWeeklyReview).not.toHaveBeenCalled();
   const disclosure = screen.getByText(t("home.score.title")).closest("details")!;
   disclosure.open = true;
   fireEvent(disclosure, new Event("toggle"));
   expect(await screen.findByText(t("home.score.noHistory"))).toBeTruthy();
   expect(api.homeDomainScoreHistory).toHaveBeenCalledWith(7, expect.any(AbortSignal));
   expect(screen.getByText(t("home.score.ldap", { controller: "dc.example.test" }))).toBeTruthy();
+});
+
+const weekly = {
+  state: "available", domain_id: 7, domain_name: "example.test", time_zone: "UTC",
+  period: { from_utc: "2026-11-14T00:00:00Z", to_utc: "2026-11-21T00:00:00Z" }, generated_at: example.updated_at, can_print: true,
+  score: { state: "partial", expected_count: 8, first: { at: "2026-11-14T01:00:00Z", score: 88 },
+    last: { at: "2026-11-20T01:00:00Z", score: 100 }, delta: null, changes: [], issues: ["observation_gap"] },
+  decisions: { state: "available", marked_fixed: 3, expected: 1, false_positive: 2 },
+  risks: { state: "partial", observed_at: example.updated_at, items: [] },
+} satisfies HomeWeeklyReview;
+
+it("loads the weekly review on request and prints only the independently authorized payload", async () => {
+  vi.mocked(api.homeWeeklyReview).mockImplementation(async (_domain, _zone, _signal, print) => print
+    ? { ...weekly, decisions: { state: "denied" }, risks: { state: "denied" } } : weekly);
+  let printed = "";
+  const print = vi.spyOn(window, "print").mockImplementation(() => {
+    printed = document.querySelector("body > .sli-weekly-review__print")?.textContent ?? "";
+  });
+  show();
+  const button = await screen.findByRole("button", { name: t("home.weekly.title") });
+  expect(api.homeWeeklyReview).not.toHaveBeenCalled();
+  fireEvent.click(button);
+  const dialog = await screen.findByRole("dialog", { name: t("home.weekly.title") });
+  expect(await within(dialog).findByText("3 marked as fixed")).toBeTruthy();
+  expect(within(dialog).getByText(t("home.weekly.score.partial"))).toBeTruthy();
+  expect(within(dialog).getByText(t("home.weekly.riskPartial"))).toBeTruthy();
+  expect(within(dialog).queryByText(t("home.weekly.noRisks"))).toBeNull();
+  expect(document.querySelector(".sli-weekly-review__print")).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: t("home.weekly.print") }));
+  await waitFor(() => expect(print).toHaveBeenCalledOnce());
+  expect(printed).toContain("First observation 88 / 100");
+  expect(printed).not.toContain("3 marked as fixed");
+  expect(api.homeWeeklyReview).toHaveBeenNthCalledWith(2, "7", "UTC", expect.any(AbortSignal), true);
+  await waitFor(() => expect(document.querySelector(".sli-weekly-review__print")).toBeNull());
+});
+
+it("clears the weekly report on access or domain change and honors a newly denied print", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const page = (domain: string) => <QueryClientProvider client={client}><WeeklyReview domain={domain} zone="UTC"/></QueryClientProvider>;
+  vi.mocked(api.homeWeeklyReview).mockResolvedValueOnce(weekly).mockResolvedValue({ state: "denied" });
+  const print = vi.spyOn(window, "print").mockImplementation(() => undefined);
+  const view = render(page("7"));
+  fireEvent.click(screen.getByRole("button", { name: t("home.weekly.title") }));
+  expect(await screen.findByText("3 marked as fixed")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: t("home.weekly.print") }));
+  expect(await screen.findByText(t("home.weekly.printUnavailable"))).toBeTruthy();
+  expect(print).not.toHaveBeenCalled();
+
+  vi.mocked(shell.useEffectiveAccess).mockReturnValue({ reports: [], subject: { id: 18 } } as unknown as ReturnType<typeof shell.useEffectiveAccess>);
+  view.rerender(page("7"));
+  await waitFor(() => expect(screen.queryByText("3 marked as fixed")).toBeNull());
+  expect(screen.queryByRole("button", { name: t("home.weekly.print") })).toBeNull();
+  view.rerender(page("8"));
+  await waitFor(() => expect(api.homeWeeklyReview).toHaveBeenLastCalledWith("8", "UTC", expect.any(AbortSignal)));
+  expect(screen.queryByText("example.test")).toBeNull();
 });
 
 it("filters the queue from the bar and removes the filter with the chip", async () => {

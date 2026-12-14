@@ -14,6 +14,7 @@ import { confirmedSidebarCount, SidebarCountsContext, type SidebarCounts } from 
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { HomeContextTables, SinceLastLogin, useHomeContext } from "../home";
 import { HomeDomainScore } from "./HomeDomainScore";
+import { HomeWeeklyReview } from "./HomeWeeklyReview";
 import { ProblemsTrend, trendBucket, trendSeverities, useTrendVisibility } from "./ProblemsTrend";
 import { ReportDenied } from "./ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../first-ad-source";
@@ -944,6 +945,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
           onBucket={changeBucket} selected={bucketIndex} severity={severity} onSeverity={counter}
           failed={trend.isError} retry={() => void trend.refetch()}/>
         {startEnabled && list.isSuccess && <HomeDomainScore key={domain} domain={domain} zone={timeZone}/>}
+        {startEnabled && list.isSuccess && <HomeWeeklyReview key={`${domain}/${timeZone}`} domain={domain} zone={timeZone}/>}
         {activityBucket && activityFrom &&
           <div><FilterChip onClick={() => changeBucket(-1)}>{formatDateTime(activityFrom, timeZone,
             { withYear: false, withTime: trend.data?.bucket === "hour" })} ×</FilterChip></div>}

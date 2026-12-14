@@ -123,6 +123,7 @@ public sealed class AccessReadService(IPostgresConnectionFactory connections)
             var actions = row.Get("actions_json").Strings(); actions.IntersectWith(definition.Get("actions").Strings());
             string dataset = row.Text("dataset_key");
             var scopes = new List<string> { "all" };
+            if (dataset == "home.weekly-review") scopes = ["domain"];
             if (dataset is "entities.v2" or "ad.audit.snapshot" or "ad.accounts.privileged" or "ad.accounts.vpn" or "ad.gpo.governance" or "events.v2") scopes.AddRange(["server", "domain"]);
             if (dataset == "events.v2") scopes.Add("channel");
             if (dataset is "ad.gpo.reference.v2" or "security.problems" or "security.events.atomic" or "ad.accounts.users.reference.v2" or "ad.assets.computers.v6") scopes.Add("domain");

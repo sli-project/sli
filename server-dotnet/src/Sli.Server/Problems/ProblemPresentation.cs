@@ -92,7 +92,7 @@ public static class ProblemPresentation
     internal static string RuleQualityNameCode(string rule, string fallback) =>
         "reports.v2.security.rule-quality.names." + RuleNames.GetValueOrDefault(rule, fallback);
 
-    private static JsonObject? KnownRuleName(string rule, string language)
+    internal static JsonObject? KnownRuleName(string rule, string language)
     {
         if (RuleNames.ContainsKey(rule)) return Message(RuleQualityNameCode(rule, "unknown"), language);
         string code = RuleMessageCode(rule, "rule");
