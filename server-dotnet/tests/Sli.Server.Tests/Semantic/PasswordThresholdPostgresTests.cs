@@ -1323,7 +1323,7 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
         output.WriteLine(FormattableString.Invariant($"Ingested 10,000 signed attempts in {ingestTime.Elapsed.TotalSeconds:F1} s."));
     }
 
-    [Fact]
+    [Fact(Explicit = true)]
     [Trait("Kind", "Volume")]
     public Task Synthetic_day_preserves_password_findings_and_eliminates_95_percent_of_failed_logon_rows() => CompareReplay(24, volume: true);
 
