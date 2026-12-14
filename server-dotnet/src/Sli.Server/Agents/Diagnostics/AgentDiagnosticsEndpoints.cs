@@ -67,7 +67,13 @@ public static class AgentDiagnosticsEndpoints
                     catch(AgentCertificateException){agent=await identity.AuthenticateRemovalAsync(db,tx,peer!,ct);}
                 }
                 else agent=await identity.AuthenticateAsync(db,tx,peer!,false,ct);
-                if (route=="/api/v1/agent/windows-audit-report" && body is JsonObject observation && observation.ContainsKey(WorkstationDefender.Report))
+                if (route=="/api/v1/agent/windows-audit-report" && body is JsonObject appControl && appControl.ContainsKey(WorkstationAppControl.Report))
+                {
+                    using var key = peer!.GetECDsaPublicKey();
+                    output = await WorkstationAppControlService.ReceiveAsync(db, tx, agent.Id, appControl, key,
+                        services.GetRequiredService<IAgentControlAudit>(), ct);
+                }
+                else if (route=="/api/v1/agent/windows-audit-report" && body is JsonObject observation && observation.ContainsKey(WorkstationDefender.Report))
                 {
                     using var key = peer!.GetECDsaPublicKey();
                     output = await WorkstationDefenderControl.ReceiveAsync(db,tx,agent.Id,observation,key,ct);

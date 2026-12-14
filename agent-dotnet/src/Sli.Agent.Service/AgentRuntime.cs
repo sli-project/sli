@@ -193,6 +193,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 return issued;
             }
 
+            DateTimeOffset identityClock = default;
+            long identityStarted = 0;
             async Task<JsonObject> CheckInAsync(AgentIdentity candidate)
             {
                 Use(candidate);
@@ -213,8 +215,10 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     ? _nextServerCa is { } next && !next.Fingerprint.Equals(current, StringComparison.OrdinalIgnoreCase)
                         ? current!.ToLowerInvariant() + "," + next.Fingerprint : current!.ToLowerInvariant()
                     : null;
+                identityStarted = clock.GetTimestamp();
+                identityClock = clock.GetUtcNow();
                 return await _http!.GetIdentityAsync(_fileAuditCatalog is not null, cancellationToken, trustReport,
-                    clock.GetUtcNow()).ConfigureAwait(false);
+                    identityClock).ConfigureAwait(false);
             }
 
             JsonObject assignment;
@@ -408,6 +412,28 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     }
                 }
                 catch (Exception) when (!cancellationToken.IsCancellationRequested) { error ??= "workstation_defender_unavailable"; }
+            }
+            if (workstationEventsActive && OperatingSystem.IsWindows() && policy.AdDc is null
+                && assignment[WorkstationAppControl.Request] is JsonObject appControl && workstation is not null)
+            {
+                try
+                {
+                    if (enrolled.ReadWindowsProductType() == "WinNT" && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2))
+                    {
+                        var observation = WorkstationAppControl.Collect(appControl, _identity.AgentId, sourceHostId, policy.Revision,
+                            identityClock, clock.GetUtcNow(), workstation, _identity.Signer,
+                            new WorkstationAppControlJournal(() => enrolled.ReadWindowsProductType() == "WinNT"
+                                && !cancellationToken.IsCancellationRequested && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2)),
+                            _files, Path.Combine(_options.StateDir, "audit"));
+                        if (observation is not null)
+                        {
+                            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                            await http.PostAsync("/api/v1/agent/windows-audit-report", observation, timeout.Token).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested) { error ??= "workstation_app_control_unavailable"; }
             }
             active = eventActive || state == "active" && (policy.Snapshots.Count > 0 || policy.FileAudit is not null || policy.NpsModules.Count > 0);
             var capturePolicy = CanonicalJson.Serialize(new JsonObject { ["dc"] = policy.AdDc?.DeepClone(), ["ws"] = policy.Workstations?.DeepClone() });

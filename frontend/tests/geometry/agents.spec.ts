@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import type { FirewallAuditPlan, WorkstationAuditPlan } from '../../src/api/agent-audit-types';
 import type { AgentInstallPackage, AgentItem } from '../../src/api/client';
 import { readFileSync } from 'node:fs';
 import { createTableViewFixture } from '../table-view-fixture';
@@ -60,10 +61,45 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     else if (path === '/api/diagnostics/overview') body = { status: 'ok' };
     else if (path === '/api/v2/reports') body = { contract_id: 'sli.report-catalog.v2', navigation, items: [] };
     else if (path === '/api/v1/overview') body = {};
+    else if (path === '/api/v1/admin/agents/workstation-audit-plan' && route.request().method() === 'POST'
+      && route.request().postDataJSON().app_control === 'integrity') {
+      const command = route.request().postDataJSON();
+      expect(command.agent_id).toBe(items[3].id);
+      expect(command.expected_revision).toBe(2);
+      expect(['inspect', 'subscribe']).toContain(command.action);
+      body = { state: 'observed', revision: 2, channel: 'Microsoft-Windows-CodeIntegrity/Operational',
+        subscribed: false, can_probe: true, can_subscribe: true, can_apply: command.action === 'subscribe',
+        plan_sha256: 'a'.repeat(64), fresh_seconds: 900, observation: {
+          enabled: true, owner: 'managed_by_gpo', management: 'none', status: 'available',
+          supported: [3076, 3077, 3089], observed_at: observed, from_utc: observed, events: [],
+        } };
+    }
     else if (path === '/api/v1/setup/status') body = { domains: [] };
     else if (path === '/api/v1/setup/event-age' && route.request().method() === 'GET'
       && url.searchParams.size === 1 && url.searchParams.get('agent_id') === items[0].id)
       body = observedEventAge(items[0].id, items[0].policy_revision, observed);
+    else if (path === '/api/v1/admin/agents/firewall-audit-plan' && route.request().method() === 'POST' && !url.search) {
+      const request = route.request().postDataJSON();
+      const agent = request.agent_id === items[3].id ? items[3] : items[0];
+      const identity = { agent_id: agent.id, expected_revision: agent.policy_revision };
+      expect(request).toEqual({ ...identity, action: 'inspect', groups: [] });
+      body = {
+        ...identity, plan_sha256: 'b'.repeat(64), can_apply: false, blocking_reason: 'agent_upgrade',
+        workstation: agent.machine_role === 'workstation', current_groups: [], active_settings: [], checks: [], observed_at: null,
+        settings_restored: true, safe_to_downgrade: true, older_collection_suspended: false, older_collection_suspended_after: false,
+        added_event_ids: [], removed_event_ids: [], restore_required: false, can_restore: false, event_ids_after: [], settings_after: [],
+      } satisfies FirewallAuditPlan;
+    }
+    else if (path === '/api/v1/admin/agents/workstation-audit-plan' && route.request().method() === 'POST' && !url.search) {
+      expect(route.request().postDataJSON()).toEqual({
+        agent_id: items[3].id, expected_revision: items[3].policy_revision, groups: [], command_line: null, restore: false,
+      });
+      body = {
+        plan_sha256: 'c'.repeat(64), can_apply: false, blocking_reason: 'agent_upgrade', unavailable_groups: [], groups: [],
+        active_groups: [], command_line: false, resulting_groups: [], resulting_command_line: false, command_line_enabled: null,
+        powershell: null, powershell_unavailable: 'not_admitted', observed_at: null,
+      } satisfies WorkstationAuditPlan;
+    }
     else if (path === '/api/v1/admin/agents') body = { items: url.searchParams.has('agent_id')
       ? items.filter(item => item.id === url.searchParams.get('agent_id')) : items };
     else if (path === '/api/v1/admin/agent-install-package') {
@@ -113,7 +149,12 @@ test('agents list, computer card and registration panel', async ({ page }, testI
     };
   });
   console.log('Agents 1440x900:', measurements);
-  expect(measurements.columns).toBeLessThanOrEqual(8);
+  // This group includes both update progress and corrective actions.
+  await expect(table.getByRole('columnheader')).toHaveText([
+    'Компьютер', 'Версия', 'Состояние обновления', 'Роль', 'Состояние', 'Что сделать',
+    'Последняя связь', 'Последние данные', 'Аудит Windows',
+  ]);
+  expect(measurements.columns).toBe(9);
   expect(measurements.wordsAboveTable).toBeLessThanOrEqual(30);
   expect(measurements.firstRowTop).toBeLessThanOrEqual(300);
   // Status and corrective-action cells wrap in standard density.
@@ -169,6 +210,22 @@ test('agents list, computer card and registration panel', async ({ page }, testI
       await row.getByRole('button').click();
       await expect(audit.getByRole('list')).toBeVisible();
     }
+    if (fixtureRole === 'workstation') {
+      await card.getByText('AppLocker и App Control', { exact: true }).click();
+      const section = card.locator('.sli-app-control-channel');
+      await section.getByRole('button', { name: 'Подписаться на события' }).click();
+      await expect(section.getByRole('button', { name: 'Подтвердить действие' })).toBeVisible();
+      await expect(section.getByRole('button', { name: 'Включить журнал Windows' })).toHaveCount(0);
+      await expect(section).toContainText('3089');
+      for (const width of [1440, 1024]) {
+        await page.setViewportSize({ width, height: 900 });
+        await section.scrollIntoViewIfNeeded();
+        expect(await section.evaluate(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth)).toBe(true);
+        await page.screenshot({ path: testInfo.outputPath('app-control-' + width + '.png') });
+      }
+      await section.getByRole('button', { name: 'Отменить' }).click();
+      await page.setViewportSize({ width: 1920, height: 1080 });
+    }
     await card.getByRole('tab', { name: 'История' }).click();
     await expect(card.getByText(/Агент применил настройки.*×5/)).toBeVisible();
     await expect(card).not.toContainText('agent:');
@@ -178,6 +235,9 @@ test('agents list, computer card and registration panel', async ({ page }, testI
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.getByRole('button', { name: 'Отключённые 1', exact: true }).click();
   await expect(table.getByText('dc20.example.test')).toBeVisible();
+  await expect(table.getByRole('columnheader')).toHaveText([
+    'Компьютер', 'Версия', 'Роль', 'Состояние', 'Последняя связь', 'Последние данные', 'Аудит Windows',
+  ]);
   await table.getByText('dc20.example.test').click();
   await expect(page).toHaveURL(new RegExp(items[19].id + '\\?filter=disabled$'));
   await page.goBack();

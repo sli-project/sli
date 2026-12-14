@@ -2380,6 +2380,10 @@ export const api = {
     requestMutation<FirewallAuditPlan>("/api/v1/admin/agents/firewall-audit-plan", "POST", body),
   applyFirewallAuditPlan: (body: FirewallAuditInput & { plan_sha256: string }) =>
     requestMutation<{ policy_revision: number }>("/api/v1/admin/agents/firewall-audit-plan/apply", "POST", body),
+  previewAppControl: (body: import("./agent-audit-types").AppControlInput) =>
+    requestMutation<import("./agent-audit-types").AppControlPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
+  applyAppControl: (body: import("./agent-audit-types").AppControlInput & { plan_sha256: string }) =>
+    requestMutation<{ status: "saved"; subscribed: boolean }>("/api/v1/admin/agents/workstation-audit-plan/apply", "POST", body),
   previewDefender: (body: import("./agent-audit-types").DefenderInput) =>
     requestMutation<import("./agent-audit-types").DefenderPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
   applyDefender: (body: import("./agent-audit-types").DefenderInput & { plan_sha256: string }) =>

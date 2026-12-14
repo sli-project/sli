@@ -15,6 +15,23 @@
   margin: 0;
 }
 
+.sli-app-control-channel {
+  display: grid;
+  gap: var(--sli-space-2);
+  margin-block-start: var(--sli-space-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sli-app-control-channel select {
+  max-inline-size: 100%;
+}
+
+.sli-app-control-channel details ul {
+  max-block-size: 16rem;
+  overflow-y: auto;
+}
+
 .sli-agent-audit-tasks,
 .sli-agent-audit-consents {
   display: grid;

@@ -26,7 +26,7 @@ internal static class WorkstationDefenderControl
         return await cmd.ExecuteScalarAsync(ct) is string json ? JsonNode.Parse(json)!.AsObject() : throw Conflict();
     }
 
-    internal static bool CanRead(AccessDecision access, Principal principal, WorkstationJournalScope scope)
+    internal static bool CanRead(AccessDecision access, Principal principal, WorkstationJournalScope scope, string channel = WorkstationDefender.Channel)
     {
         if (principal.Type != "session" || principal.Id <= 0) return false;
         var caps = access.Capabilities;
@@ -37,11 +37,11 @@ internal static class WorkstationDefenderControl
             || caps.Policies.Any(p => p.Effect == "deny" && required.Contains(p.CapabilityKey))) return false;
         IReadOnlyList<IReadOnlyList<AccessResource>> station = [[new("domain",scope.DomainId),new("server",scope.ServerId)]];
         return ResourceAccessDecisions.Capability(caps,"workstations.read",station).Allowed
-            && ResourceAccessDecisions.Capability(caps,"events.view",[[..station[0],new("channel",Value:WorkstationDefender.Channel)]]).Allowed
+            && ResourceAccessDecisions.Capability(caps,"events.view",[[..station[0],new("channel",Value:channel)]]).Allowed
             && ResourceAccessDecisions.ReportAction(access,"workstations.overview","view",station,
                 new HashSet<string>{"technical","security"}).Allowed
             && WorkstationWorkspaceReader.CanReadChannel(access,
-                new JsonObject { ["domain_id"] = scope.DomainId, ["server_id"] = scope.ServerId }, WorkstationDefender.Channel);
+                new JsonObject { ["domain_id"] = scope.DomainId, ["server_id"] = scope.ServerId }, channel);
     }
 
     private static async Task<Target?> Resolve(NpgsqlConnection db, NpgsqlTransaction tx, JsonObject agent, CancellationToken ct,
