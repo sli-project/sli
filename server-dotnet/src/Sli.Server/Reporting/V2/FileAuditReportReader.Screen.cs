@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Sli.Server.Access;
+using Sli.Server.Agents.Control;
 using Sli.Server.Agents.FileAudit;
 using Sli.Server.Problems;
 using Sli.Server.Semantic;
@@ -59,6 +60,10 @@ public sealed partial class FileAuditReportReader
             )
             select a.id::text as agent_id,c.source_id as source_instance_id,a.registration_host_name as source_name,
                 a.policy_revision as audit_policy_revision,a.file_audit as audit, m.config as assigned,c.cached_shares,
+                jsonb_build_object('manage_windows_audit',a.collection_policy->'manage_windows_audit') ||
+                    case when a.collection_policy ? 'dc_audit_groups' then jsonb_build_object(
+                        'dc_audit_groups','[]'::jsonb,'dc_audit_consent_agent_id',a.collection_policy->'dc_audit_consent_agent_id')
+                    else '{}'::jsonb end as management,
                 case a.rights_probe->>'windows_product_type'
                     when 'WinNT' then true when 'ServerNT' then false when 'LanmanNT' then false
                     else coalesce(a.machine_role='workstation',false)
@@ -74,7 +79,40 @@ public sealed partial class FileAuditReportReader
             order by c.agent_id nulls last, a.id
             """;
 
-    private static async Task<JsonArray> CatalogRootsAsync(ISemanticSession session, JsonArray configured, CancellationToken ct)
+    private sealed record CatalogControl(bool Management, int RestoreCount);
+
+    // Keep consent and other assignments outside the report roots. Changing a selection rewrites
+    // the agent's retained roots too, so the same scope checks as ChangeResources must hold.
+    private static CatalogControl? CatalogControlFor(ReportQueryContext context, JsonObject server, string agent, string source)
+    {
+        var access = context.Access.Capabilities;
+        if (context.Action != "view" || !(access.IsOwner || access.Decide("access.manage").Allowed)) return null;
+        var audit = server["audit"];
+        var request = audit?["request"];
+        bool restoreOnly = Text(request?["command"], "action") == "restore" && Text(audit, "state") != "verified";
+        if (audit?["retired_apply"] is not null || Text(request?["config"], "source_kind") == "workstation"
+            || audit?["may_own_audit"]?.GetValue<bool>() == true && server["assigned"] is null && !restoreOnly) return null;
+        var prior = restoreOnly ? request?["config"] : server["assigned"];
+        foreach (var root in Array(prior?["roots"]))
+        {
+            string scope = Text(root, "collection_scope_id") ?? "";
+            if (!FileAuditAccess.Allowed(access, context.Principal.Role, context.Principal.Type,
+                    context.Principal.Id, agent, source, scope)
+                || !Admitted(context, new JsonObject
+                {
+                    ["agent_id"] = agent, ["source_instance_id"] = source, ["collection_scope_id"] = scope,
+                })) return null;
+        }
+        var control = AgentDcAuditConsent.Effective(new JsonObject
+        {
+            ["id"] = agent, ["collection_policy"] = server["management"]?.DeepClone(),
+        });
+        return new CatalogControl(control.Flag("manage_windows_audit"),
+            restoreOnly ? Array(request?["command"]?["collection_scope_ids"]).Count : 0);
+    }
+
+    private static async Task<JsonArray> CatalogRootsAsync(ISemanticSession session, JsonArray configured,
+        ReportQueryContext context, Dictionary<string, CatalogControl> controls, CancellationToken ct)
     {
         var agents = await session.QueryAsync(CatalogAgentsSql, ct, configured);
         var workstations = agents.OfType<JsonObject>().Where(row => row.Flag("workstation"))
@@ -85,6 +123,9 @@ public sealed partial class FileAuditReportReader
         foreach (var server in agents.OfType<JsonObject>())
         {
             string agent = Text(server, "agent_id")!, source = Text(server, "source_instance_id")!;
+            if (server["cached_shares"] is null) continue;
+            if (CatalogControlFor(context, server, agent, source) is { } control)
+                controls[agent] = control;
             foreach (var share in Array(server["cached_shares"]).OfType<JsonObject>())
             {
                 string name = Text(share, "Name")!, path = Text(share, "Path")!;
@@ -126,6 +167,7 @@ public sealed partial class FileAuditReportReader
                 root["audit_checked_at"] = (receipt?["observed_at_utc"] ?? retained?["observed_at_utc"])?.DeepClone();
                 root["audit_reason"] = reason ?? (!assigned && auditState == "disabled" ? "policy_not_assigned" : null);
                 root["audit_can_restore"] = assigned || restoring;
+                if (restoring) root["audit_restore_selected"] = true;
                 root["audit_policy_revision"] = server["audit_policy_revision"]?.DeepClone();
                 root["catalog_checkable"] = server["assigned"] is null && audit?["retired_apply"] is null
                     && audit?["may_own_audit"]?.GetValue<bool>() != true

@@ -5,6 +5,7 @@ using Sli.Agent.Core;
 using Sli.Server.Access;
 using Sli.Server.Agents.Control;
 using Sli.Server.Agents.Ingress;
+using Sli.Server.Agents.FileAudit;
 using Sli.Server.Agents.Registry;
 using Sli.Server.Agents.Updates;
 namespace Sli.Server.Agents.ClientControl;
@@ -22,7 +23,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     { await using var command=new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_agent_update_waves'))",db,tx);await command.ExecuteNonQueryAsync(ct); }
     public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
-        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false)
+        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -78,6 +79,11 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         var probe = agent["rights_probe"]!.AsObject();
         var added = new JsonObject();
         var removed = new List<string>();
+        bool spnCapable = fileSpn && result["file_audit_activity"]?.GetValue<bool>() == true
+            && FileServerSpnControl.Server(agent);
+        TrackAuditSupport(FileServerSpn.Capability, spnCapable);
+        if (spnCapable)
+            await FileServerSpnControl.OfferAsync(db, tx, agent, result, ct);
         TrackAuditSupport("dc_audit_client_v1", dcAuditClientV1);
         TrackAuditSupport("dc_optional_logs", optionalLogs);
         TrackAuditSupport("dc_ldap_audit_client_v1", dcLdapAuditClientV1);

@@ -16,6 +16,7 @@ import { fileServerColumns } from "./FileAuditCells";
 import { actionTotal, FileAuditActivityDetails, fileActivityColumns } from "./FileAuditActivity";
 import { FileAuditObjectWorkspace } from "./FileAuditObjectWorkspace";
 import { useResourceAuditControls } from "./ResourceAuditControls";
+import { ServerSpnAudit } from "./ServerSpnAudit";
 import { formatNumber } from "../../shared/format";
 import { formatDateTime } from "../../shared/date-time";
 import { workingTimeHref } from "../../app/admin/working-time";
@@ -102,7 +103,9 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   const denied = definition?.access?.allowed === false || result?.access?.allowed === false || result?.state === "denied"
     || error instanceof ApiResponseError && [401, 403].includes(error.status);
   const failed = Boolean(error) || result?.state === "error";
-  const rows = !denied && !failed ? result?.items ?? [] : [];
+  const items = !denied && !failed ? result?.items ?? [] : [];
+  const rows = access?.preview && view === "audit-state"
+    ? items.map(row => ({ ...row, audit_revision: undefined, check_revision: undefined, audit_management_disabled: undefined })) : items;
   const resources = useResourceAuditControls(view === "audit-state" ? rows : [], session + ":" + view + ":" + baseParams + ":" + pages.at(-1),
     () => void data.refetch());
   const reset = () => { setPages([null]); setFirstPage(0); setSelectedId(null); };
@@ -112,9 +115,9 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
   const canRefreshCatalog = access?.platform_owner || access?.capabilities.includes("access.manage");
   const auditLoaded = view === "audit-state" && Boolean(result) && !failed && !denied;
   useEffect(() => {
-    if (auditLoaded && canRefreshCatalog)
+    if (auditLoaded && canRefreshCatalog && !access?.preview)
       void api.refreshFileAuditCatalogs().catch(() => { /* Agents also refresh the catalog on check-in. */ });
-  }, [auditLoaded, session, canRefreshCatalog]);
+  }, [auditLoaded, session, canRefreshCatalog, access?.preview]);
   const switchView = (next: string) => {
     reset(); setView(next as FileServerView); setCompareMode(false);
     setValues(current => ({ ...current, operation: undefined, activity: undefined, record_unit: undefined }));
@@ -249,6 +252,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
     : fileServerColumns(tab, definition?.columns ?? [], baseParams, canPermissions, open, hrefFor, () => void data.refetch(), currentKeys,
       tab === "permissions" && (objectList || comparingList));
   const optionalColumns: Record<string, ((row: Row) => unknown) | undefined> = view === "audit-state" ? {
+    check: row => Number.isSafeInteger(row.check_revision) && fileAuditShare(row) ? true : undefined,
     audit_received_at: row => row.audit_received_at,
     audit_checked_at: columns.find(column => column.key === "audit_checked_at")?.value,
   } : view === "overview" ? {
@@ -257,7 +261,8 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
     latest_change_at: row => row.latest_change_at,
   } : view === "mass-operations" ? { problem: row => row.problem_id } : {};
   const tableRows = view === "audit-state" ? resources.displayRows : rows;
-  const visibleColumns = result?.has_more || pageIndex > 0 ? columns : columns.filter(column => {
+  const visibleColumns = columns.filter(column => {
+    if (column.key !== "check" && (result?.has_more || pageIndex > 0)) return true;
     const value = optionalColumns[column.key];
     return !value || tableRows.some(row => value(row) != null);
   });
@@ -315,6 +320,10 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
           message={definition && !params ? t("file-audit.invalid_period") : t("file-audit.screen.load_error", { subject: title })}
           onRetry={definition && !params ? undefined : retry}/>}>
         {definition && result ? <div ref={list}>
+          {auditLoaded && !access?.preview && values.source_instance_id && !selectedShares.length &&
+            <ServerSpnAudit key={String(values.source_instance_id)} source={String(values.source_instance_id)}
+              server={servers.find(item => item.value === values.source_instance_id)?.label}
+              status={result.coverage.server_spn} refresh={() => void data.refetch()}/>}
           {view === "overview" ? <>
             <FilterBar layout="inline" applyInline compact fields={fileAuditFields(view)}
               primaryKeys={["path_search"]} values={values}
@@ -343,6 +352,15 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
             {typeof count === "number" ? <strong>{t(plural(count, {
               one: "file-audit.overview.count_one", few: "file-audit.overview.count_few", many: "file-audit.overview.count_many",
             }) as "file-audit.overview.count_one", { count })}</strong> : null}
+          </> : null}
+          {auditLoaded && rows.length > 0 ? <>
+            {result.coverage.supported_collection_mode === "server_permissions_only"
+              ? <p role="status">{t("file-audit.audit.permissionsOnly")}</p> : null}
+            <details>
+              <summary>{t("file-audit.audit.limits")}</summary>
+              <p>{t("file-audit.audit.evidence")}</p>
+              <p>{t("file-audit.audit.smbScope")}</p>
+            </details>
           </> : null}
           {view === "audit-state" ? resources.errors.map(error => <p key={error} role="alert">{error}</p>) : null}
           {rows.length === 0 && pageIndex === 0 ? <>

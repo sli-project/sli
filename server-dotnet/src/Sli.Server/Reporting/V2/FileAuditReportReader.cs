@@ -63,6 +63,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     select 1 from pg_attribute where attrelid=to_regclass('public.sli_file_audit_smb_catalog')
                     and attname='cached_at' and not attisdropped) as catalog_available,
                     to_regprocedure('public.file_audit_scan_prefix458(uuid,text,uuid,integer,timestamptz)') is not null as file_activity,
+                    to_regclass('public.sli_file_server_spn') is not null as spn_installed,
                     to_regprocedure('public.file_action_problems462(jsonb)') is not null as action_episodes,
                     to_regprocedure('public.file_action_group_page466(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_groups,
                     to_regprocedure('public.file_action_series488(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_series,
@@ -75,7 +76,8 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
             var discovered = Array(discovery["roots"]);
             bool catalog = tab is "overview" or "audit-state" && context.Params.Text("source_kind", "server") == "server"
                 && discovery.Flag("catalog_available");
-            if (catalog) discovered = await CatalogRootsAsync(session, discovered, ct);
+            var controls = new Dictionary<string, CatalogControl>(StringComparer.Ordinal);
+            if (catalog) discovered = await CatalogRootsAsync(session, discovered, context, controls, ct);
             if (discovered.Count > 1000) return ReportResult.Create(context.Definition.Key, "partial", coverage: new() { ["state"] = "unknown", ["reason"] = "result_truncated" }, limitations: [new JsonObject { ["code"] = "root_limit", ["text"] = "Область превышает 1000 шар. Уточните назначенную область доступа." }]);
             bool serversOnly = tab == "overview" && context.Params.Text("source_kind", "server") == "server"
                 || tab == "audit-state" && context.Params.Text("source_kind") == "server";
@@ -228,12 +230,25 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                         && FileAuditAccess.Allowed(context.Access.Capabilities, context.Principal.Role, context.Principal.Type, context.Principal.Id,
                             Text(root, "agent_id")!, Text(root, "source_instance_id")!, Text(root, "collection_scope_id")!))
                     {
-                        row["audit_revision"] = root["audit_policy_revision"]?.DeepClone();
+                        if (controls.TryGetValue(Text(root, "agent_id")!, out var control))
+                        {
+                            if (!control.Management)
+                                row["audit_management_disabled"] = true;
+                            else if (control.RestoreCount == 0 || root.Flag("audit_restore_selected"))
+                            {
+                                row["audit_revision"] = root["audit_policy_revision"]?.DeepClone();
+                                if (control.RestoreCount > 0) row["audit_restore_count"] = control.RestoreCount;
+                            }
+                        }
                         if (tab == "audit-state" && root.Flag("catalog_checkable"))
                             row["check_revision"] = root["audit_policy_revision"]?.DeepClone();
                     }
                 }
             }
+            if (tab == "audit-state" && context.Action == "view" && fileActivity && discovery.Flag("spn_installed")
+                && selected.Count == 0 && context.Params.Text("source_kind") == "server"
+                && await ServerSpnAsync(session, context, readRoots, ct) is { } spn)
+                data["server_spn"] = spn;
             await RestoreEvidenceAsync(context, readRoots, Array(data["items"]), ct);
             if (tab == "mass-operations")
             {
@@ -354,6 +369,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
         if (data["schedule_configured"] is { } schedule) coverage["schedule_configured"] = schedule.DeepClone();
         if (data["latest_activity_at"] is { } lastActivity) coverage["latest_activity_at"] = lastActivity.DeepClone();
         if (data["audit_resources"] is { } auditResources) coverage["audit_resources"] = auditResources.DeepClone();
+        if (data["server_spn"] is { } spn && context.Action == "view") coverage["server_spn"] = spn.DeepClone();
         var collections = tab == "overview" ? new JsonObject { ["timeline"] = rootObservationFilter ? new JsonArray() : data["timeline"]?.DeepClone() ?? new JsonArray() } : tab == "permissions" && !objectView ? new JsonObject { ["groups"] = Groups(Array(data["inventory"]), Text(context.Params, "employee")) } : new JsonObject();
         var result = ReportResult.Create(context.Definition.Key, roots.Count > 0 ? "partial" : "not_collected", items, coverage, collections, [new JsonObject { ["code"] = "coverage_unverified", ["text"] = "Полнота сбора за выбранный период не подтверждена." }]);
         result["filtered_count"] = roots.Count > 0 ? data["filtered_count"]?.DeepClone() : null; result["has_more"] = data["has_more"]?.DeepClone() ?? JsonValue.Create(false);

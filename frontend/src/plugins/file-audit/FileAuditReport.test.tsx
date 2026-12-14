@@ -163,6 +163,68 @@ it("scopes Audit to servers and expands the grouped resources on demand", async 
   expect(screen.getByRole("columnheader", { name: t("systemStatus.computer") })).toBeTruthy();
 });
 
+const auditShare = {
+  id: "fixture-resource", share_name: "Documents", source_name: "fs.example.test",
+  agent_id: "synthetic-agent", source_instance_id: "synthetic-source", collection_scope_id: "synthetic-scope",
+};
+
+it("distinguishes server support, a verified policy and a scoped event receipt", async () => {
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: [
+    { ...auditShare, audit_state: "enabled", audit_checked_at: "2026-11-26T08:00:00Z" },
+    { ...auditShare, id: "other", share_name: "Archive", audit_state: "enabled",
+      audit_checked_at: "2026-11-26T08:00:00Z", audit_received_at: "2026-11-26T07:00:00Z" },
+  ], coverage: { state: "unknown", supported_collection_mode: "server_permissions_only" } }));
+  mount(declaration("file-audit.audit-state"));
+  expect(await screen.findByText(t("file-audit.audit.permissionsOnly"))).toBeTruthy();
+  expect(screen.getByRole("row", { name: /Documents/ }).textContent).toContain(t("file-audit.audit.noReceipt"));
+  expect(screen.getByRole("row", { name: /Archive/ }).textContent).not.toContain(t("file-audit.audit.noReceipt"));
+  await userEvent.click(screen.getByText(t("file-audit.audit.limits")));
+  expect(screen.getByText(t("file-audit.audit.smbScope")).textContent).toContain("5168");
+  expect(screen.queryByText(t("file-audit.audit.managementHint"))).toBeNull();
+  expect(screen.queryByRole("button", { name: t("file-audit.resources.enable") })).toBeNull();
+});
+
+it("keeps a permitted read-only check when Windows management is unavailable", async () => {
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: [
+    { ...auditShare, audit_state: "disabled", check_revision: 4, audit_management_disabled: true },
+  ] }));
+  mount(declaration("file-audit.audit-state"));
+  expect(await screen.findByText(t("file-audit.audit.managementHint"))).toBeTruthy();
+  expect(screen.queryByText(t("file-audit.audit.permissionsOnly"))).toBeNull();
+  expect(screen.getByRole("button", { name: t("file-audit.screen.check") })).toBeTruthy();
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(screen.queryByRole("button", { name: t("file-audit.resources.enable") })).toBeNull();
+  expect(screen.queryByRole("button", { name: t("file-audit.resources.disable") })).toBeNull();
+});
+
+it("exposes only a complete restore retry and never offers a new apply", async () => {
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: ["Docs", "Archive"].map(name => ({
+    ...auditShare, id: name, share_name: name, collection_scope_id: name, audit_state: "error",
+    audit_can_restore: true, audit_restore_count: 2, audit_revision: 3,
+  })) }));
+  mount(declaration("file-audit.audit-state"));
+  const retry = await screen.findByRole("button", { name: t("file-audit.resources.disable") });
+  expect(screen.queryByRole("button", { name: t("file-audit.resources.enable") })).toBeNull();
+  expect(screen.queryByRole("button", { name: t("file-audit.screen.check") })).toBeNull();
+  await userEvent.click(within(screen.getByRole("row", { name: /Docs/ })).getByRole("checkbox"));
+  expect(retry).toHaveProperty("disabled", true);
+  expect(screen.getByText(t("file-audit.audit.restoreGroup"))).toBeTruthy();
+  await userEvent.click(within(screen.getByRole("row", { name: /Archive/ })).getByRole("checkbox"));
+  expect(retry).toHaveProperty("disabled", false);
+});
+
+it("does not suggest or submit administrative commands during role preview", async () => {
+  mocks.access.preview = true;
+  mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: [
+    { ...auditShare, audit_state: "disabled", check_revision: 4, audit_revision: 4 },
+  ] }));
+  mount(declaration("file-audit.audit-state"));
+  expect(await screen.findByRole("row", { name: /Documents/ })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: t("file-audit.screen.check") })).toBeNull();
+  expect(screen.queryByRole("button", { name: t("file-audit.resources.enable") })).toBeNull();
+  expect(mocks.agentAction).not.toHaveBeenCalled();
+});
+
 it("shows the server's agent upgrade requirement on Audit", async () => {
   mocks.data.mockImplementation(async (key, params) => ({ ...result(key, params), items: [{
     id: "fixture-resource", share_name: "Fixture share", audit_receipt: {
@@ -475,3 +537,47 @@ it("shows a next action for an empty successful result and keeps export independ
   expect(screen.queryByRole("table")).toBeNull();
   expect(screen.queryByRole("link", { name: /CSV/ })).toBeNull();
 });
+
+it.each(["off", "upgrade", "observed", "stale", "hidden", "preview"] as const)(
+  "keeps SMB 5168 independent of share commands and reports the selected server state (%s)", async state => {
+    const source = "20000000-0000-4000-8000-000000000002";
+    const agent = "10000000-0000-4000-8000-000000000001";
+    window.history.replaceState(null, "", "/app/report/file-audit.audit-state?source_instance_id=" + source);
+    mocks.access.preview = state === "preview";
+    mocks.data.mockImplementation(async (key, params) => ({
+      ...result(key,params), items: ["Docs", "Archive"].map(share_name => ({ id: share_name, share_name, source_name: "fs.example.test" })),
+      has_more: false, next_cursor: null, filtered_count: 2,
+      filter_options: { source_instance_id: [{ label: "fs.example.test", value: source }] },
+      coverage: { state: "unknown", server_spn: state === "hidden" ? undefined : {
+        agent_id: agent, source_instance_id: source, expected_revision: 2, spn_revision: 1,
+        enabled: state === "observed" || state === "stale", state: state === "preview" ? "off" : state,
+        journal_state: "denied", policy_state: "disabled", days: [{ day: "2026-11-01", count: 7 }],
+      } },
+    }));
+    mount(declaration("file-audit.audit-state"));
+    expect(await screen.findByRole("row", { name: /Docs/ })).toBeTruthy();
+    const title = t("file-audit.spn.title", { server: "fs.example.test" });
+    if (state === "hidden" || state === "preview") {
+      expect(screen.queryByText(text => text.includes(title))).toBeNull();
+      return;
+    }
+    const summary = screen.getByText(text => text.includes(title));
+    expect(summary.closest("tr")).toBeNull();
+    await userEvent.click(summary);
+    expect(screen.getByText("2026-11-01 UTC · 7")).toBeTruthy();
+    const checkbox = screen.queryByRole("checkbox", { name: t("file-audit.spn.select") });
+    if (state === "upgrade") {
+      expect(checkbox).toBeNull();
+      return;
+    }
+    expect(Boolean(screen.queryByText(t("file-audit.spn.denied")))).toBe(state === "observed");
+    expect(mocks.agentAction).not.toHaveBeenCalled();
+    await userEvent.click(checkbox!);
+    expect(mocks.agentAction).not.toHaveBeenCalled();
+    const enabled = state === "off";
+    mocks.agentAction.mockResolvedValue({ enabled, spn_revision: 2 });
+    await userEvent.click(screen.getByRole("button", { name: t(enabled ? "file-audit.spn.enable" : "file-audit.spn.disable") }));
+    expect(mocks.agentAction).toHaveBeenCalledExactlyOnceWith("file-audit", {
+      agent_id: agent, source_instance_id: source, action: "file_server_spn", spn_revision: 1, expected_revision: 2, enabled,
+    });
+  });
