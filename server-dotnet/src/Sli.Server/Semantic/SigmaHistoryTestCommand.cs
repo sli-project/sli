@@ -22,7 +22,7 @@ internal static class SigmaHistoryTestCommand
         var plan = new Option<string>("--plan") { Required = true, Description = "JSON document with job and partitions (scope, start, end, event_ids)." };
         var files = new Option<string[]>("--rule") { Required = true, AllowMultipleArgumentsPerToken = true, Description = "Local Sigma rule files to evaluate." };
         var pageRows = new Option<int>("--page-rows") { DefaultValueFactory = _ => 1000 };
-        var root = new RootCommand("Run the bounded native Sigma TEST on event_hot for Windows events 4698, 4702 and 7045. Set ADLOG_SIGMA_TEST_DSN explicitly to the test copy database.");
+        var root = new RootCommand("Run the bounded native Sigma TEST on event_hot for Windows events 4698, 4702 and 7045. With schema 599, CIDR tests can also read retained IP observations for Security events 4624, 4625, 4768 and 4769 in separate partitions. Set ADLOG_SIGMA_TEST_DSN explicitly to the test copy database.");
         root.Options.Add(plan);
         root.Options.Add(files);
         root.Options.Add(pageRows);

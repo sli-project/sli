@@ -3214,6 +3214,7 @@ export const ru = {
   "security.sigma.reason.field_unavailable": "Необходимое поле недоступно.",
   "security.sigma.reason.field_missing": "Необходимое поле отсутствует в событии.",
   "security.sigma.reason.field_null": "Необходимое поле содержит null.",
+  "security.sigma.reason.field_ip_invalid": "В обязательном поле события нет корректного IP-адреса.",
   "security.sigma.reason.field_size_limit": "Размер поля превышает лимит проверки.",
   "security.sigma.reason.mapping": "Версия или схема mapping не подходит.",
   "security.sigma.reason.budget": "Достигнут лимит вычислений или времени.",

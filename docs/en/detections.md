@@ -124,3 +124,25 @@ See [log, audit and agent rule definitions](../../server-dotnet/src/Sli.Server/S
 
 See the [event catalog](../../config/event_catalog.json) and
 [event normalization](../../server-dotnet/src/Sli.Server/Semantic/SemanticNormalization.cs).
+
+## IP networks in Sigma rules
+
+For the Windows Security source, the Sigma evaluator supports `IpAddress|cidr`.
+Use a network address and prefix, such as `192.0.2.0/24` or `2001:db8::/32`.
+A list matches any listed network by default. Add `|all` to require each
+network to match. A network only matches addresses of the same family.
+An absent, empty or invalid address makes that comparison indeterminate, even
+under negation. The modifier does no name resolution or network activity.
+
+See the [Sigma modifier specification](https://github.com/SigmaHQ/sigma-specification/blob/main/specification/sigma-appendix-modifiers.md).
+
+On schema 599, `sigma-history-test` can validate a rule with `IpAddress|cidr`
+against retained observations from Security events 4624, 4625, 4768 and 4769.
+Select up to three of these event IDs per partition. Use separate plans for
+IP and XML tests against the same source and time period. Each IP rule must
+require one exact EventID and reference only EventID and IpAddress. Run the command
+against an authorized test copy with the existing semantic worker login and
+an active source binding. Results describe retained observations in the
+requested scope and period. They contain counts and event references, with
+IP values and source XML omitted. The command leaves live rules and
+collection settings alone.

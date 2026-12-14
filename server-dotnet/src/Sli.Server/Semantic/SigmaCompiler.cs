@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -10,6 +11,7 @@ namespace Sli.Server.Semantic;
 internal sealed record SigmaExpression(string Op, SigmaExpression[] Args, string? Field = null, string? ValueKind = null, JsonNode? Value = null)
 {
     internal IEnumerable<string> Fields => Op == "compare" ? [Field!] : Args.SelectMany(x => x.Fields);
+    internal IPNetwork? Network { get; init; }
 }
 internal sealed record SigmaRule(string Id, string Sha, string LogSource, SigmaExpression Expression, string[] Fields, JsonObject Document, string SourceUri = "", string UpstreamCommit = "", string? License = null)
 {
@@ -47,11 +49,13 @@ internal sealed record SigmaRule(string Id, string Sha, string LogSource, SigmaE
                 var pieces = pair.Key.Split('|'); string field = pieces[0]; string[] modifiers = pieces.Skip(1).ToArray();
                 if (field.Length == 0) throw new InvalidDataException("keyword_unsupported");
                 if (!Allowed[logsource].Contains(field)) throw new InvalidDataException("field_unsupported");
-                if (modifiers.Except(["contains", "endswith", "startswith", "all", "re", "windash"]).Any()) throw new InvalidDataException("modifier_unsupported");
+                if (modifiers.Except(["contains", "endswith", "startswith", "all", "re", "windash", "cidr"]).Any()) throw new InvalidDataException("modifier_unsupported");
                 var values = pair.Value is JsonArray array ? array.ToArray() : [pair.Value];
                 if (values.Length == 0) throw new InvalidDataException("empty_list_unsupported");
                 string chain = string.Join(",", modifiers.Where(x => x != "all"));
-                if (modifiers.Distinct().Count() != modifiers.Length || chain is not ("" or "contains" or "endswith" or "startswith" or "re" or "contains,windash" or "windash,contains")) throw new InvalidDataException("modifier_chain_unsupported");
+                if (modifiers.Distinct().Count() != modifiers.Length || chain is not ("" or "contains" or "endswith" or "startswith" or "re" or "contains,windash" or "windash,contains" or "cidr")) throw new InvalidDataException("modifier_chain_unsupported");
+                if (chain == "cidr" && modifiers[0] != "cidr") throw new InvalidDataException("modifier_chain_unsupported");
+                if (chain == "cidr" && field != "IpAddress") throw new InvalidDataException("modifier_field_unsupported");
                 foreach (var value in values)
                 {
                     int expansions = 1, size = 16;
@@ -66,6 +70,7 @@ internal sealed record SigmaRule(string Id, string Sha, string LogSource, SigmaE
                         }
                         size = Encoding.UTF8.GetByteCount(text) + 2;
                     }
+                    else if (chain == "cidr") throw new InvalidDataException("cidr_value_invalid");
                     else if (value is not null && !(value is JsonValue number && number.TryGetValue<long>(out _))) throw new InvalidDataException("value_unsupported");
                     expandedValues += expansions; expandedBytes += size * expansions;
                     if (expandedValues > 4096 || expandedBytes > 4 * 1048576) throw new InvalidDataException("complexity_limit");
@@ -92,7 +97,12 @@ internal sealed record SigmaRule(string Id, string Sha, string LogSource, SigmaE
                     else if (value is JsonValue scalar && scalar.TryGetValue<long>(out long number)) compares.Add(new("compare", [], field, "number", JsonValue.Create(number)));
                     else if (value is JsonValue text && text.TryGetValue<string>(out var s))
                     {
-                        if (modifiers.Contains("re")) compares.Add(new("compare", [], field, "regex", JsonValue.Create(s)));
+                        if (modifiers.Contains("cidr"))
+                        {
+                            IPNetwork network = SigmaCidr.Parse(s);
+                            compares.Add(new("compare", [], field, "cidr", JsonValue.Create(network.ToString())) { Network = network });
+                        }
+                        else if (modifiers.Contains("re")) compares.Add(new("compare", [], field, "regex", JsonValue.Create(s)));
                         else
                         {
                             if (modifiers.Contains("startswith") || modifiers.Contains("contains"))
@@ -226,7 +236,18 @@ internal sealed record SigmaRule(string Id, string Sha, string LogSource, SigmaE
                 if (expr.ValueKind == "null") { if (native is null) return true; continue; }
                 if (native is null) { reasons.Add("field_null"); missing = true; continue; }
                 string text = native.ToString(); if (text.Length > 262144) throw new InvalidDataException("field_size_limit"); Tick(text.Length);
-                if (expr.ValueKind == "number") { if (text.Length <= 21 && Regex.IsMatch(text, @"\A[+-]?[0-9]+\z") && System.Numerics.BigInteger.TryParse(text, out var n) && n == expr.Value!.GetValue<long>()) return true; }
+                if (expr.Network is { } network)
+                {
+                    if (native is not JsonValue scalar || !scalar.TryGetValue<string>(out var ipText)
+                        || !SigmaCidr.TryReadAddress(ipText, out var ip) || ip is null)
+                    {
+                        reasons.Add("field_ip_invalid");
+                        missing = true;
+                        continue;
+                    }
+                    if (ip.AddressFamily == network.BaseAddress.AddressFamily && network.Contains(ip)) return true;
+                }
+                else if (expr.ValueKind == "number") { if (text.Length <= 21 && Regex.IsMatch(text, @"\A[+-]?[0-9]+\z") && System.Numerics.BigInteger.TryParse(text, out var n) && n == expr.Value!.GetValue<long>()) return true; }
                 else if (expr.ValueKind == "regex") { if (++regexCalls > 32) throw new InvalidDataException("regex_call_limit"); if (Regex.IsMatch(text, expr.Value!.GetValue<string>(), RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250))) return true; }
                 else if (Glob(expr.Value!.GetValue<string>(), text)) return true;
             }
