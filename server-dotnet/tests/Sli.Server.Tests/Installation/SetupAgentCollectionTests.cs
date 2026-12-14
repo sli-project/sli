@@ -78,7 +78,33 @@ public sealed class SetupAgentCollectionTests
             Source()["modules"]![0]!["channels"]!.AsArray().Where(row => T(row!["state"]) == "error")
                 .Select(row => T(row!["channel"])));
         channels[DcCursor.Ntlm] = true;
+        string[] ntlmChannels = [.. DcCursor.SupportedChannels, DcCursor.Ntlm];
+        Assert.Equal(ntlmChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
+
+        channels[DcCursor.AuthenticationPolicy] = false;
+        channels[DcCursor.SmbAudit] = true;
+        string[] smbChannels = [.. ntlmChannels, DcCursor.SmbAudit];
+        Assert.Equal(smbChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
+
+        channels[DcCursor.AuthenticationPolicy] = true;
         Assert.Equal(DcCursor.AllChannels, SetupCollectionHealth.Requested(agents).Select(row => T(row!["channel"])));
+        var checks = Source()["modules"]![0]!["channels"]!.AsArray();
+        Assert.Equal(DcCursor.AllChannels, checks.Select(row => T(row!["channel"])));
+        foreach (string channel in new[] { DcCursor.AuthenticationPolicy, DcCursor.SmbAudit })
+        {
+            var check = Assert.Single(checks, row => T(row!["channel"]) == channel)!;
+            Assert.Equal("packet_missing", T(check["failure_reason"]));
+        }
+        streams.Add(new JsonObject {
+            ["agent_id"] = "agent-1", ["module_id"] = Dc, ["revision"] = "1", ["channel"] = DcCursor.AuthenticationPolicy,
+            ["last_packet_at"] = Stamp, ["last_import_at"] = Stamp,
+        });
+        checks = Source()["modules"]![0]!["channels"]!.AsArray();
+        Assert.Equal("current", T(Assert.Single(checks, row => T(row!["channel"]) == DcCursor.AuthenticationPolicy)!["state"]));
+        Assert.Equal("packet_missing", T(Assert.Single(checks, row => T(row!["channel"]) == DcCursor.SmbAudit)!["failure_reason"]));
+
+        channels[DcCursor.AuthenticationPolicy] = false;
+        channels[DcCursor.SmbAudit] = false;
         channels[DcCursor.Ntlm] = false;
         channels[DcCursor.Laps] = false;
         channels[DcCursor.DnsAudit] = false;
