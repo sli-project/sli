@@ -169,12 +169,13 @@ public sealed class SigmaHistoryTestPostgresTests
             """, ct));
         Assert.Equal(0L, await ScalarAsync(owner, "select count(*) from semantic_detection_matches", ct));
         var files = await fixture.RollbackAfterAsync(598, ct);
-        Assert.EndsWith("599_sigma_cidr_history.sql", Assert.Single(files));
+        Assert.Single(files, path => Path.GetFileName(path) == "599_sigma_cidr_history.sql");
+        Assert.EndsWith("599_sigma_cidr_history.sql", files[^1]);
         var oldSchema = await Assert.ThrowsAsync<InvalidDataException>(() => OpenAsync("old-schema", [rule], selection));
         Assert.Equal("sigma_test_cidr_schema_unavailable", oldSchema.Message);
         await using (var old = await OpenAsync("legacy-unaffected", [legacy], selection with { Kinds = [4698] }))
             Assert.Equal("completed", (await old.RunPageAsync(new(), ct)).Status);
-        await fixture.Pg.ApplyMigrationsAsync(files, ct);
+        await fixture.Pg.ApplyMigrationsAsync(files.Reverse(), ct);
         await using var reapplied = await OpenAsync("reapplied", [rule], selection);
         Assert.Equal("completed", (await reapplied.RunPageAsync(new(), ct)).Status);
         await fixture.AssertNoSqlErrorsAsync(ct);
