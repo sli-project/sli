@@ -33,8 +33,7 @@ internal sealed class KnownBundleNormalizer(string root,string? runtimeRoot,stri
         using var file=AgentAssignmentPluginAdmission.Enter("sli.file-audit",runtimeRoot,lockRoot);
         using var remote=AgentAssignmentPluginAdmission.Enter("sli.remote-access",runtimeRoot,lockRoot);
         EnsureDocuments(ct);
-        var matches=Matches(row,ct);
-        IReadOnlyList<int> family=matches.FirstOrDefault()=="dc" ? [100,102,106,129,140,200,201,324] : [];
+        IReadOnlyList<int> family=Owner(row,ct)=="dc" ? [100,102,106,129,140,200,201,324] : [];
         ct.ThrowIfCancellationRequested(); return Task.FromResult(family);
     }
     void EnsureDocuments(CancellationToken ct)
@@ -69,7 +68,7 @@ internal sealed class KnownBundleNormalizer(string root,string? runtimeRoot,stri
             Fingerprint("config/plugin_settings_schema/sli.remote-access.settings.json")!="df07b6b2693f8728886c53652a9830d4e715b7fa1a8a6332028e83864e4181ed") throw Unsupported();
         documents=loaded;
     }
-    List<string> Matches(JsonObject row,CancellationToken ct)
+    string? Owner(JsonObject row,CancellationToken ct)
     {
         string channel=Fold(row["channel"]),provider=Fold(row["provider_name"]),eventKey=Fold(row["event_id"]);
         var matches=new List<string>();
@@ -87,8 +86,25 @@ internal sealed class KnownBundleNormalizer(string root,string? runtimeRoot,stri
             }
             if(matched) matches.Add(name);
         }
-        if(provider.Length>0 && eventKey.Length>0 && matches.Count>1) throw new InvalidDataException("multiple_source_packs_own_event");
-        return matches;
+        if(matches.Count<2 || provider.Length==0 || eventKey.Length==0) return matches.FirstOrDefault();
+
+        string packId=PacketPackId(row);
+        if(packId.Length==0) return matches[0];
+        return matches.FirstOrDefault(name=>Fold(documents!["config/source_packs/"+name+".json"]["pack_id"])==packId);
+    }
+    internal static string PacketPackId(JsonObject row)
+    {
+        // The admission gate stamps the origin. EventData and the network source are not provenance.
+        var origin=EventDetailProjection.ParseObject(row["method"])["$origin"] as JsonObject;
+        string module=Fold(origin?["plugin_id"] ?? row["module_id"]);
+        return module switch
+        {
+            "sli.windows.ad-dc-history" => "sli.windows.ad-dc",
+            "sli.file-audit" => "sli.windows.file-audit",
+            "sli.workstations" => "sli.windows.workstations",
+            "sli.vpn-nps" or "sli.remote-access" => "sli.windows.vpn-radius",
+            _ => module
+        };
     }
     internal async Task<JsonObject> ProjectAsync(JsonObject row,CancellationToken ct)
     {
@@ -105,12 +121,12 @@ internal sealed class KnownBundleNormalizer(string root,string? runtimeRoot,stri
     internal string[] Catalogs(JsonObject row,CancellationToken ct)
     {
         EnsureDocuments(ct);
-        string? name=Matches(row,ct).FirstOrDefault();
+        string? name=Owner(row,ct);
         return name is null ? ["event_catalog.json"] : new[] { documents!["config/source_packs/"+name+".json"]["event_catalog"]!.ToString(), "event_catalog.json" }.Distinct().ToArray();
     }
     JsonObject BuildCard(JsonObject row,CancellationToken ct)
     {
-        string? name=Matches(row,ct).FirstOrDefault();
+        string? name=Owner(row,ct);
         JsonObject? declaration=name is null ? null : documents!["config/source_packs/"+name+".json"];
         JsonObject? pack=null;
         if(declaration is not null)

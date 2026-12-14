@@ -413,6 +413,7 @@ internal static partial class JournalPage
                        event.fields->'failed_logon_samples' as journal_failed_logon_samples,
                        event.fields->'failed_logon_finding_id' as journal_failed_logon_finding,
                        origin.computer as journal_computer,server.role as journal_server_role,
+                       event.method->'$origin'->>'plugin_id' as journal_module_id,
                        case when {ServiceControl("event.channel", "event.provider_name", "event.event_id")}
                            then left(nullif(btrim(coalesce(event.fields->>'ServiceName',event.fields->>'param1')),'-'),256)
                        end as journal_service_name,
@@ -1146,6 +1147,7 @@ internal static partial class JournalPage
                     ["domain_id"] = storedRow["domain_id"]?.DeepClone(),
                     ["server_id"] = storedRow["server_id"]?.DeepClone(),
                     ["provider_name"] = storedRow["provider_name"]?.DeepClone(),
+                    ["module_id"] = storedRow["journal_module_id"]?.DeepClone(),
                     ["server_role"] = storedRow["journal_server_role"]?.DeepClone(),
                 };
                 if (storedRow["_journal_members"] is JsonArray members)

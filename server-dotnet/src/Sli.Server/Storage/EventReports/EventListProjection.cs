@@ -88,7 +88,15 @@ internal static class EventListProjection
             return new JsonObject { ["channel"]=channel, ["provider_name"]=provider,
                 ["event_id"]=row["event_id"]?.DeepClone(),
                 ["title"]=Text(row["event_id"])=="4778" ? "Сеанс переподключён" : "Сеанс отключён" };
-        return Catalog.Value.Where(e=>Text(e["event_id"])==Text(row["event_id"]) && (Text(e["channel"])=="" || Text(e["channel"]).Equals(channel,StringComparison.OrdinalIgnoreCase)) && (Text(e["provider_name"])=="" || Text(e["provider_name"]).Equals(provider,StringComparison.OrdinalIgnoreCase))).OrderByDescending(e=>(Text(e["channel"]).Length>0?1:0)+(Text(e["provider_name"]).Length>0?1:0)).FirstOrDefault();
+        var matches=Catalog.Value.Where(e=>Text(e["event_id"])==Text(row["event_id"]) && (Text(e["channel"])=="" || Text(e["channel"]).Equals(channel,StringComparison.OrdinalIgnoreCase)) && (Text(e["provider_name"])=="" || Text(e["provider_name"]).Equals(provider,StringComparison.OrdinalIgnoreCase))).OrderByDescending(e=>(Text(e["channel"]).Length>0?1:0)+(Text(e["provider_name"]).Length>0?1:0)).ToArray();
+        if(matches.Length>1 && channel.Length>0 && provider.Length>0)
+        {
+            var exact=matches.Where(e=>Text(e["channel"]).Length>0 && Text(e["provider_name"]).Length>0).ToArray();
+            if(exact.Select(e=>Text(e["source"])).Distinct().Skip(1).Any()
+                && KnownBundleNormalizer.PacketPackId(row) is { Length: >0 } pack)
+                return exact.FirstOrDefault(e=>Text(e["source"])==pack);
+        }
+        return matches.FirstOrDefault();
     }
     internal static JsonObject Project(JsonObject row)
     {
