@@ -10,7 +10,7 @@ import { dcFirewallChannel } from "./agent-actions";
 const agent: AgentItem & { windows_audit: AgentWindowsAudit } = {
   id: "00000000-0000-4000-8000-000000000001", host_id: "00000000-0000-4000-8000-000000000002", status: "active",
   last_seen: "2026-12-13T10:00:00Z", policy_revision: 7, applied_policy_revision: 7, rights_probe: {}, certificates: [], assigned_modules: [],
-  audit_plan_ready: true,
+  audit_plan_ready: true, machine_role: "domain_controller", dc_dpapi_audit_v1: true,
   collection_policy: { state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 65536,
     manage_windows_audit: true, audit_event_channels: true, dc_audit_groups: ["scheduled_tasks"] },
   windows_audit: { policy_revision: 7, reported_at: "2026-12-13T10:00:00Z", checked_at: "2026-12-13T09:59:00Z", management_state: "blocked",
@@ -238,6 +238,75 @@ it("requires the NTLM-specific check-in and leaves OS consent off on the first p
   await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
     agent_id: agent.id, expected_revision: 7, groups: ["ntlm_dc"], windows: null,
   }));
+});
+
+const protocolOptions = ["authentication_policies", "smb_server_audit", "dpapi_activity"].map(group => ({ group, managed_event_channels: [] }));
+const authLog = "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController";
+const smbLog = "Microsoft-Windows-SMBServer/Audit";
+
+it("confirms a legacy role explicitly without sending a policy, then waits for new evidence", async () => {
+  const save = vi.spyOn(api, "agentAction").mockResolvedValue({ status: "pending" });
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const onSaved = vi.fn().mockResolvedValue(undefined);
+  const legacy: AgentItem = { ...agent, machine_role: null, windows_product_type: "LanmanNT", server_id: 23,
+    dc_optional_logs: true, dc_ntlm_v1: true, dc_dpapi_audit_v1: false, dc_role_confirmation: "available",
+    update: { status: "updated", version: "26.0.535", reason: null } };
+  const form = (value: AgentItem, canManage = true) => <AgentAuditPlanControls agent={value} options={protocolOptions}
+    canManage={canManage} timeZone="UTC" onSaved={onSaved}/>;
+  const { rerender } = render(form(legacy, false));
+  expect(screen.queryByRole("button", { name: t("agents.auditPlan.confirmRole") })).toBeNull();
+  rerender(form(legacy));
+  expect(screen.queryByText(t("agents.auditPlan.optionalUpgrade"))).toBeNull();
+  expect(screen.getAllByText(t("agents.auditPlan.dcRoleRequired"))).toHaveLength(3);
+  expect(checkbox("agents.auditPlan.authentication_policies")).toHaveProperty("disabled", true);
+  expect(checkbox("agents.auditPlan.smb_server_audit")).toHaveProperty("disabled", true);
+  expect(checkbox("agents.auditPlan.dpapi_activity")).toHaveProperty("disabled", true);
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.click(button("agents.auditPlan.confirmRole"));
+  await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+  expect(save).toHaveBeenCalledExactlyOnceWith("role", { agent_id: agent.id, expected_revision: 7, expected_server_id: 23, confirm_dc_role: true });
+  expect(preview).not.toHaveBeenCalled();
+  const pending: AgentItem = { ...legacy, machine_role: "domain_controller", dc_role_confirmation: "pending", dc_auth_smb_v1: true,
+    dc_auth_smb_manage_v1: true, dc_dpapi_audit_v1: true, windows_audit: { ...agent.windows_audit, dc_settings: [
+      { name: authLog, state: "ok", enabled: true }, { name: smbLog, state: "managed_by_gpo", enabled: false }] } };
+  rerender(form(pending));
+  expect(checkbox("agents.auditPlan.authentication_policies")).toHaveProperty("disabled", true);
+  expect(checkbox("agents.auditPlan.dpapi_activity")).toHaveProperty("disabled", true);
+  rerender(form({ ...pending, dc_role_confirmation: undefined }));
+  expect(checkbox("agents.auditPlan.authentication_policies")).toHaveProperty("disabled", false);
+  expect(checkbox("agents.auditPlan.dpapi_activity")).toHaveProperty("disabled", false);
+  expect(checkbox("agents.auditPlan.smb_server_audit")).toHaveProperty("disabled", true);
+  expect(screen.getByText(t("agents.auditPlan.logGpo"))).toBeTruthy();
+});
+
+it.each(["check_required", "verify_source", "review_windows", "review_firewall", "review_collection", "review_spn"] as const)(
+  "keeps confirmation unavailable for %s", (issue) => {
+    render(<AgentAuditPlanControls agent={{ ...agent, machine_role: null, dc_role_confirmation: issue, server_id: 23 }}
+      options={protocolOptions} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    expect(screen.queryByRole("button", { name: t("agents.auditPlan.confirmRole") })).toBeNull();
+    expect(checkbox("agents.auditPlan.authentication_policies")).toHaveProperty("disabled", true);
+  });
+
+it("allows an explicit consent after restoration and blocks a stale preview on capability loss", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const current: AgentItem = { ...agent, dc_optional_logs: true, dc_auth_smb_v1: true, dc_auth_smb_manage_v1: true,
+    windows_audit: { ...agent.windows_audit, dc_settings: [
+      { name: authLog, state: "restored", enabled: false }, { name: smbLog, state: "unknown", enabled: false }] } };
+  const form = (value: AgentItem) => <AgentAuditPlanControls agent={value} options={protocolOptions}
+    canManage timeZone="UTC" onSaved={vi.fn()}/>;
+  const { rerender } = render(form(current));
+  expect(checkbox("agents.auditPlan.smb_server_audit")).toHaveProperty("disabled", true);
+  expect(screen.getByText(t("agents.auditPlan.logConsent"))).toBeTruthy();
+  fireEvent.click(checkbox("agents.auditPlan.authentication_policies"));
+  fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+  fireEvent.click(checkbox("agents.auditPlan.audit_dc_auth_policy_channel"));
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, groups: ["authentication_policies"], windows: { audit_dc_auth_policy_channel: true },
+  }));
+  rerender(form({ ...current, dc_auth_smb_manage_v1: false }));
+  expect(button("agents.auditPlan.apply")).toHaveProperty("disabled", true);
+  expect(screen.getByText(t("agents.auditPlan.stale"))).toBeTruthy();
 });
 
 it("offers authenticated read-only DC logs only when their Windows channel is enabled", async () => {

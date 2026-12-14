@@ -15,6 +15,12 @@ const groups = ["logons", "accounts", "directory_changes", "replication", "polic
 const hostIntegrityGroups = ["boot_configuration", "code_integrity", "device_installation"];
 const firewallGroups = ["firewall_policy", "firewall_blocks", "firewall_operational"];
 const collectionOnlyGroups = ["ldap_audit", "kerberos_certificates", "boot_configuration", ...firewallGroups];
+const confirmationMessages = {
+  available: "agents.auditPlan.roleConfirmHelp", pending: "agents.auditPlan.rolePending",
+  verify_source: "agents.auditPlan.roleVerifySource", check_required: "agents.auditPlan.checkPending",
+  review_windows: "agents.auditPlan.roleReviewWindows", review_firewall: "agents.auditPlan.roleReviewFirewall",
+  review_collection: "agents.auditPlan.roleReviewCollection", review_spn: "agents.auditPlan.roleReviewSpn",
+} as const;
 const protocolLogs: Record<string, string> = {
   authentication_policies: authenticationPolicyChannel, smb_server_audit: smbAuditChannel,
 };
@@ -81,15 +87,19 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const settings = new Map(report?.dc_settings?.map(item => [item.name, item]));
   const measured = report?.dc_audit_support === "v1";
   const current = measured && agent.audit_plan_ready === true;
-  const stale = preview !== undefined && (preview.input.expected_revision !== agent.policy_revision || preview.plan.can_apply && !current);
-  const previewObservationCurrent = current && !stale && !preview?.plan.awaiting_current_report && !preview?.plan.requires_agent_update;
+  const confirmation = agent.dc_role_confirmation;
   const optionalIssue = (group: string): MessageKey | undefined => {
+    if (protocolLogs[group] || group === "dpapi_activity" || hostIntegrityGroups.includes(group) || firewallGroups.includes(group)) {
+      if (confirmation === "pending") return "agents.auditPlan.rolePending";
+      if (agent.machine_role !== "domain_controller" || confirmation) return "agents.auditPlan.dcRoleRequired";
+    }
+    if (group === "dpapi_activity" && !agent.dc_dpapi_audit_v1) return "agents.auditPlan.capabilityMissing";
     if (hostIntegrityGroups.includes(group) && !agent.host_integrity_audit_v1) return "agents.auditPlan.upgrade";
     if (firewallGroups.includes(group) && !agent.dc_firewall_audit_v1) return "agents.auditPlan.upgrade";
     const log = optionalLogs[group];
     if (!log) return undefined;
-    if (!agent.dc_optional_logs || group === "ntlm_dc" && !agent.dc_ntlm_v1
-      || protocolLogs[group] && !agent.dc_auth_smb_v1) return "agents.auditPlan.optionalUpgrade";
+    if (protocolLogs[group] && (!agent.dc_optional_logs || !agent.dc_auth_smb_v1)) return "agents.auditPlan.capabilityMissing";
+    if (!agent.dc_optional_logs || group === "ntlm_dc" && !agent.dc_ntlm_v1) return "agents.auditPlan.optionalUpgrade";
     if (!current) return "agents.auditPlan.checkPending";
     const item = settings.get(log);
     if (group === "firewall_operational" && item?.enabled !== true) {
@@ -98,13 +108,30 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     }
     if (agent.collection_policy?.manage_windows_audit && agent.collection_policy.dc_audit_managed_event_channels?.includes(log))
       return undefined; // An earlier consent can still be revoked if the log becomes unavailable.
-    if (protocolLogs[group] && (item?.enabled === true || agent.dc_auth_smb_manage_v1
-      && (item?.state === "missing" && item.enabled === false || protocolFlags.some(key =>
-        protocolConsents[key].group === group && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key])))) return undefined;
+    if (protocolLogs[group]) {
+      if (agent.dc_auth_smb_manage_v1 && protocolFlags.some(key =>
+        protocolConsents[key].group === group && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key]))
+        return undefined; // Allow revocation even after the channel disappears.
+      if (!item) return "agents.auditPlan.checkPending";
+      if (item.enabled === true) return undefined;
+      if (item.state === "managed_by_gpo") return "agents.auditPlan.logGpo";
+      if (item.state === "access_denied") return "agents.auditPlan.access_denied";
+      if (item.state === "conflict") return "agents.auditPlan.conflict";
+      if (item.state === "unknown") return "agents.auditPlan.unknown";
+      if (agent.dc_auth_smb_manage_v1 && item.enabled === false && ["missing", "restored"].includes(item.state)) return undefined;
+    }
     if (!item || item.enabled == null || !["ok", "missing", "restored"].includes(item.state)) return "agents.auditPlan.optionalUnavailable";
     if (protocolLogs[group] && !item.enabled) return "agents.auditPlan.readOnlyLogDisabled";
     return undefined;
   };
+  const selectionBlocked = selected.some(group => optionalIssue(group));
+  const canManageSetting = (item?: DcAuditSetting) => current && item?.enabled != null
+    && ["ok", "missing", "restored"].includes(item.state);
+  const consentBlocked = protocolFlags.some(key => preview?.input.windows?.[key] !== undefined
+    && (!agent.dc_auth_smb_manage_v1 || preview.input.windows[key] === true && !canManageSetting(settings.get(protocolConsents[key].setting))));
+  const stale = preview !== undefined && (preview.input.expected_revision !== agent.policy_revision
+    || preview.plan.can_apply && (!current || selectionBlocked || consentBlocked));
+  const previewObservationCurrent = current && !stale && !preview?.plan.awaiting_current_report && !preview?.plan.requires_agent_update;
   const ldap = report?.dc_ldap_audit;
   const standardWindowsTask = selected.some(group => !collectionOnlyGroups.includes(group) && !protocolLogs[group]);
   const canChangeWindows = !selected.length || standardWindowsTask || Boolean(agent.dc_auth_smb_manage_v1 && selected.some(group => protocolLogs[group]));
@@ -128,8 +155,20 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   ];
 
   function discard() { setPreview(undefined); setError(undefined); }
+  async function confirmRole() {
+    if (disabled || confirmation !== "available" || agent.machine_role != null || !Number.isSafeInteger(agent.server_id)) return;
+    setPending(true);
+    discard();
+    try {
+      await api.agentAction("role", { agent_id: agent.id, expected_revision: agent.policy_revision,
+        expected_server_id: agent.server_id, confirm_dc_role: true });
+      await onSaved();
+    } catch {
+      setError("agents.auditPlan.roleConflict");
+    } finally { setPending(false); }
+  }
   async function run(apply: boolean) {
-    if (disabled || !selected.length || apply && (!preview?.plan.can_apply || stale)) return;
+    if (disabled || !selected.length || selectionBlocked || apply && (!preview?.plan.can_apply || stale)) return;
     setPending(true);
     setError(undefined);
     try {
@@ -149,6 +188,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     } catch (failure) {
       const code = failure instanceof ApiResponseError ? failure.code : undefined;
       setError(code === "agent_policy_revision_conflict" || code === "agent_audit_plan_changed" ? "agents.auditPlan.stale"
+        : code === "agent_audit_plan_dc_required" ? "agents.auditPlan.dcRoleRequired"
         : code === "agent_audit_channel_unavailable" ? "agents.auditPlan.optionalUnavailable"
         : code === "agent_audit_plan_agent_upgrade" ? "agents.auditPlan.upgrade"
         : code === "agent_audit_plan_agent_check_pending" ? "agents.auditPlan.checkPending" : "agents.auditPlan.error");
@@ -158,6 +198,12 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
 
   return <section className="sli-agent-audit-plan" aria-label={t("agents.auditPlan.title")}>
     <h3>{t("agents.auditPlan.title")}</h3>
+    {canManage && confirmation && <div className="sli-agent-audit-restore">
+      <p role="status" id={descriptionId}>{t(confirmationMessages[confirmation])}</p>
+      {confirmation === "available" && agent.machine_role == null && Number.isSafeInteger(agent.server_id) && !preview
+        ? <div><Button aria-describedby={descriptionId} disabled={disabled} onClick={() => void confirmRole()}>
+          {t("agents.auditPlan.confirmRole")}</Button></div> : null}
+    </div>}
     {agent.dc_collection_suspended && <p role="alert">{t("agents.dcCollectionSuspended")}</p>}
     {!measured ? <p role="status">{t("agents.auditPlan.upgrade")}</p> : <p role="status">
       {t(current ? "agents.auditPlan.observed" : "agents.auditPlan.olderObservation", {
@@ -195,11 +241,14 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
         <legend>{t("agents.auditPlan.tasks")}</legend>
         <div className="sli-ds-form__grid" data-columns="2">{(options?.map(option => option.group) ?? groups).map(group =>
           <div className="sli-agent-audit-task-option" key={group}>
-            <Checkbox checked={selected.includes(group)} disabled={Boolean(optionalIssue(group))} onChange={event => {
+            <Checkbox checked={selected.includes(group)} disabled={!selected.includes(group) && Boolean(optionalIssue(group))} onChange={event => {
               setSelected(event.target.checked ? [...selected, group] : selected.filter(item => item !== group));
               discard();
             }}>{auditPlanLabel(group)}</Checkbox>
             {optionalIssue(group) && <small>{t(optionalIssue(group)!)}</small>}
+            {protocolLogs[group] && !optionalIssue(group) && settings.get(protocolLogs[group])?.enabled === false
+              && agent.dc_auth_smb_manage_v1 && ["missing", "restored"].includes(settings.get(protocolLogs[group])!.state)
+              ? <small>{t("agents.auditPlan.logConsent")}</small> : null}
             <details>
               <summary aria-label={t("agents.auditWhy.forTask", { task: auditPlanLabel(group) })}>{t("agents.auditWhy.column")}</summary>
               <AuditPurpose group={group}/>
@@ -214,8 +263,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
           <p>{t("agents.auditPlan.previousConsent")}</p>
           {applicableFlags.map(key => {
             const observed = isProtocol(key) ? settings.get(protocolConsents[key].setting) : undefined;
-            const blocked = isProtocol(key) && (!current || observed?.enabled == null
-              || !["ok", "missing", "restored"].includes(observed.state));
+            const blocked = isProtocol(key) && !canManageSetting(observed);
             const approved = isProtocol(key) && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key];
             const description = descriptionId + "-" + key;
             return <div key={key}>
@@ -244,7 +292,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
           </div> : null}
         </fieldset> : null}
       </fieldset>
-      <div className="sli-ds-form__actions"><Button type="submit" disabled={disabled || !selected.length}>
+      <div className="sli-ds-form__actions"><Button type="submit" disabled={disabled || !selected.length || selectionBlocked}>
         {t("agents.auditPlan.preview")}
       </Button></div>
     </form> : null}

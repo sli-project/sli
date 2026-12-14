@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
 using NpgsqlTypes;
+using Sli.Agent.Protocol;
 using Sli.Server.Agents.ClientControl;
 using Sli.Server.Agents.Control;
 
@@ -51,7 +52,20 @@ public sealed class AgentDiagnosticsService(AgentLifecycleService lifecycle,IAge
         var change=AgentWindowsAuditReport.Prepare(stored,body,clock.GetUtcNow());
         if(change.Write)
         {
-            await using var q=new NpgsqlCommand("update sli_agents set windows_audit=@state where id=@id",db,tx);
+            var now = clock.GetUtcNow();
+            bool verified = stored["rights_probe"]?[AgentDcRoleConfirmation.Pending]?.ToString() == "report"
+                && stored["machine_role"]?.ToString() == "domain_controller"
+                && stored["rights_probe"]?["windows_product_type"]?.ToString() == "LanmanNT"
+                && stored["rights_probe"]?["identity_conflict"] is null
+                && change.State["families"]?["domain_controller"] is JsonObject
+                && AgentDcAuditPlanService.HasCurrentObservation(change.State, stored["policy_revision"]!.GetValue<long>(),
+                    stored["applied_policy_revision"]?.GetValue<long>(), stored["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60, now)
+                && Iso8601.TryParseUtc(change.State["checked_at"]?.ToString(), out var check)
+                && (!Iso8601.TryParseUtc(stored["windows_audit"]?["checked_at"]?.ToString(), out var prior) || check > prior);
+            await using var q=new NpgsqlCommand(verified
+                ? "update sli_agents set windows_audit=@state,rights_probe=rights_probe - @pending::text where id=@id"
+                : "update sli_agents set windows_audit=@state where id=@id",db,tx);
+            if (verified) q.Parameters.AddWithValue("pending", AgentDcRoleConfirmation.Pending);
             q.Parameters.AddWithValue("state",NpgsqlDbType.Jsonb,change.State.ToJsonString());q.Parameters.AddWithValue("id",agent.Id);await q.ExecuteNonQueryAsync(ct);
         }
         return new JsonObject{["windows_audit"]=change.State};

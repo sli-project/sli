@@ -44,6 +44,13 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         var report = agent["windows_audit"] as JsonObject;
         var control = AgentDcAuditConsent.Effective(agent);
         var requested = ReadGroups(body.GetProperty("groups"));
+        if (requested.Any(AgentDcRoleConfirmation.RequiresRole))
+        {
+            if (agent["machine_role"]?.ToString() != "domain_controller")
+                throw new AgentControlException("agent_audit_plan_dc_required", 409);
+            if (AgentDcRoleConfirmation.Waiting(agent))
+                throw new AgentControlException("agent_audit_plan_agent_check_pending", 409);
+        }
         bool ldap = requested.Contains(DcLdapAudit.Group);
         bool supported = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
         supported &= !ldap || agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true;
@@ -68,6 +75,14 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 && (!optional.Contains(DcCursor.Ntlm) || SupportsNtlm(agent))
                 && (!optional.Any(DcCursor.AuthSmbLog) || SupportsAuthSmb(agent));
         current &= supported;
+        // The last report may predate a capability change at the same revision.
+        if (optional.Any(DcCursor.AuthSmbLog))
+        {
+            var settings = (report?["dc_settings"] as JsonArray ?? []).OfType<JsonObject>()
+                .Select(row => row["name"]?.ToString()).ToHashSet(StringComparer.Ordinal);
+            current &= DcAuditPlan.AuthSmbSettingNames.All(settings.Contains)
+                && (!SupportsAuthSmbManagement(agent) || DcAuthSmbSettings.ReportNames.All(settings.Contains));
+        }
         bool unavailable = false;
         if (current && optional.Length != 0)
         {

@@ -439,6 +439,91 @@ public sealed class AgentDcAuditPlanIntegrationTests
 
         var protocols = new { agent_id = agent, expected_revision = restoredNtlm.Revision,
             groups = new[] { "authentication_policies", "smb_server_audit" }, windows = (object?)null };
+        // A pre-450 registration can be running a current MSI, with a valid DC subscription and no role.
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        await using (var legacyRole = new NpgsqlCommand("""
+            update sli_agents set machine_role=null,rights_probe=rights_probe || '{"windows_product_type":"LanmanNT"}'::jsonb
+            where id=@id
+            """, owner))
+        {
+            legacyRole.Parameters.AddWithValue("id", agent);
+            Assert.Equal(1, await legacyRole.ExecuteNonQueryAsync(ct));
+        }
+        async Task<JsonElement> LegacyCard()
+        {
+            await using var readTx = await app.BeginTransactionAsync(ct);
+            var list = await new AgentManagementService(audit).ListAgentsAsync(app, readTx, agent.ToString("D"), "synthetic", ct);
+            return Assert.Single(list.GetProperty("items").EnumerateArray());
+        }
+        await using (var check = await app.BeginTransactionAsync(ct))
+        {
+            var subject = await identities.AuthenticateAsync(app, check, certificate, false, ct);
+            var wire = await control.CheckInAsync(app, check, subject, ct, dcAuditClientV1: true, optionalLogs: true,
+                dcLdapAuditClientV1: true, dcCertificatesClientV1: true, ntlm: true, authSmb: true, authSmbManagement: true,
+                dpapi: true, hostIntegrity: true, firewall: true);
+            Assert.Null(wire[DcAuditPlan.AuthSmbCapability]);
+            Assert.Null(wire[DcAuthSmbSettings.Capability]);
+            Assert.True(wire["dc_ntlm_v1"]!.GetValue<bool>());
+            Assert.True(JsonNode.DeepEquals(restoredNtlm.AdDc, AgentPolicy.Parse(wire, agent.ToString("D"), EventCatalog.Load()).AdDc));
+            await check.CommitAsync(ct);
+        }
+        var unconfirmed = await LegacyCard();
+        Assert.Equal("available", unconfirmed.GetProperty("dc_role_confirmation").GetString());
+        Assert.False(unconfirmed.TryGetProperty(DcDpapiAudit.CapabilityKey, out _));
+        var role = new { protocols.agent_id, protocols.expected_revision,
+            expected_server_id = unconfirmed.GetProperty("server_id").GetInt64(), confirm_dc_role = true };
+        await Send("/audit-plan", protocols, HttpStatusCode.Conflict, "agent_audit_plan_dc_required");
+        await Send("/role", role, HttpStatusCode.Forbidden, "explicit_deny", deniedToken);
+        await Send("/role", role with { expected_revision = role.expected_revision - 1 }, HttpStatusCode.Conflict, "agent_policy_revision_conflict");
+        await Send("/role", role with { expected_server_id = role.expected_server_id + 1 }, HttpStatusCode.Conflict, "agent_dc_confirmation_conflict");
+        await Send("/role", role with { confirm_dc_role = false }, HttpStatusCode.BadRequest, "invalid_agent_machine_role");
+        await Send("/role", new { agent_id = agent, machine_role = "domain_controller" }, HttpStatusCode.NotFound, "agent_not_found");
+        var legacyBefore = await State();
+        int writesBefore = simulatedWindows.Writes.Count;
+        Assert.Equal("pending", (await Send("/role", role, HttpStatusCode.OK))["status"]!.ToString());
+        await Send("/role", role, HttpStatusCode.Conflict, "agent_dc_confirmation_conflict");
+        await Send("/audit-plan", protocols, HttpStatusCode.Conflict, "agent_audit_plan_agent_check_pending");
+        var roleSaved = await State();
+        Assert.Equal(legacyBefore["audits"]!.GetValue<long>() + 1, roleSaved["audits"]!.GetValue<long>());
+        foreach (string field in new[] { "control", "revision", "modules", "report" })
+            Assert.True(JsonNode.DeepEquals(legacyBefore[field], roleSaved[field]), field);
+        Assert.Equal("pending", (await LegacyCard()).GetProperty("dc_role_confirmation").GetString());
+        // A policy acknowledgement alone cannot unlock a task without an actual Windows report.
+        await using (var check = await app.BeginTransactionAsync(ct))
+        {
+            var subject = await identities.AuthenticateAsync(app, check, certificate, false, ct);
+            var wire = await control.CheckInAsync(app, check, subject, ct, dcAuditClientV1: true, optionalLogs: true,
+                dcLdapAuditClientV1: true, dcCertificatesClientV1: true, ntlm: true, authSmb: true, authSmbManagement: true, dpapi: true);
+            Assert.True(wire["windows_product_type_required"]!.GetValue<bool>());
+            var policy = AgentPolicy.Parse(wire, agent.ToString("D"), EventCatalog.Load());
+            Assert.True(JsonNode.DeepEquals(restoredNtlm.AdDc, policy.AdDc));
+            var ack = policy.Report("active");
+            ack["windows_product_type"] = "LanmanNT";
+            await control.ReportAsync(app, check, subject, ack, ct);
+            await check.CommitAsync(ct);
+        }
+        await Send("/audit-plan", protocols, HttpStatusCode.Conflict, "agent_audit_plan_agent_check_pending");
+        await using (var check = await app.BeginTransactionAsync(ct))
+        {
+            var subject = await identities.AuthenticateAsync(app, check, certificate, false, ct);
+            var wire = await control.CheckInAsync(app, check, subject, ct, dcAuditClientV1: true, optionalLogs: true,
+                dcLdapAuditClientV1: true, dcCertificatesClientV1: true, ntlm: true, authSmb: true, authSmbManagement: true, dpapi: true);
+            var policy = AgentPolicy.Parse(wire, agent.ToString("D"), EventCatalog.Load());
+            var ack = policy.Report("active");
+            ack["windows_product_type"] = "LanmanNT";
+            await control.ReportAsync(app, check, subject, ack, ct);
+            await diagnostics.WindowsAuditAsync(app, check, subject, manager.Reconcile(policy, DateTimeOffset.UtcNow), ct);
+            await check.CommitAsync(ct);
+        }
+        var confirmedCard = await LegacyCard();
+        Assert.False(confirmedCard.TryGetProperty("dc_role_confirmation", out _));
+        Assert.True(confirmedCard.GetProperty(DcDpapiAudit.CapabilityKey).GetBoolean());
+        Assert.True(confirmedCard.GetProperty(DcAuditPlan.AuthSmbCapability).GetBoolean());
+        Assert.True(confirmedCard.GetProperty(DcAuthSmbSettings.Capability).GetBoolean());
+        Assert.Equal(writesBefore, simulatedWindows.Writes.Count);
+        var legacyAfterRole = await CheckInAndReport(true, true, true, ntlm: true);
+        Assert.True(JsonNode.DeepEquals(restoredNtlm.AdDc, legacyAfterRole.AdDc));
+        Assert.True(JsonNode.DeepEquals(legacyBefore["control"], (await State())["control"]));
         var incompatible = await Send("/audit-plan", protocols, HttpStatusCode.OK);
         Assert.True(incompatible["requires_agent_update"]!.GetValue<bool>());
         simulatedWindows.SetExisting(DcCursor.AuthenticationPolicy, 1);

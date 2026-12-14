@@ -199,6 +199,13 @@ enhanced audit table. The report uses the inbound server event template.
 
 ## Kerberos authentication policies and SMB server audit
 
+If a legacy SLI registration has no role, open **Windows audit policy** on the
+controller's card. Verify the computer and select **Confirm domain controller role**.
+This keeps the policy, subscriptions and revisions intact. Wait for the agent to
+verify the Windows role again and send a new report. If the registration cannot
+be linked to a single source or a previous permission could resume, the card
+shows the reason. Group Policy ownership is checked per log.
+
 In **Administration → Agents → Windows audit policy**, open **Configure audit by task** on
 a domain controller running a compatible SLI Windows agent. Select **Kerberos
 authentication policies** or **Signing, EPA and SMBv1 on the local SMB server**.
