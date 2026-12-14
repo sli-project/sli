@@ -48,6 +48,83 @@
   },
   "events": [
     {
+      "event_id": 4826,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Параметры загрузки Windows",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "KernelDebug",
+          "sources": [
+            "KernelDebug"
+          ],
+          "max_length": 6
+        },
+        {
+          "name": "TestSigning",
+          "sources": [
+            "TestSigning"
+          ],
+          "max_length": 6
+        },
+        {
+          "name": "FlightSigning",
+          "sources": [
+            "FlightSigning"
+          ],
+          "max_length": 6
+        },
+        {
+          "name": "DisableIntegrityChecks",
+          "sources": [
+            "DisableIntegrityChecks"
+          ],
+          "max_length": 6
+        }
+      ]
+    },
+    {
+      "event_id": 5038,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Сбой проверки целостности образа",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 6423,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Установка устройства запрещена политикой",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ClassId",
+          "sources": [
+            "ClassId"
+          ],
+          "max_length": 36
+        }
+      ]
+    },
+    {
+      "event_id": 6424,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Разрешена установка ранее запрещённого устройства",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ClassId",
+          "sources": [
+            "ClassId"
+          ],
+          "max_length": 36
+        }
+      ]
+    },
+    {
       "event_id": 4692,
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",

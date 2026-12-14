@@ -84,6 +84,9 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
         };
         using var fieldsSelector = names.Length == 0 ? null : new EventLogPropertySelector(
             names.Select(name => $"Event/EventData/Data[@Name='{name}']"));
+        using var sessionSelector = workstation is not null && channel == HostIntegrityAudit.Channel
+            && WorkstationSessions.EventIds.Any(workstation.SessionEnabled)
+            ? new EventLogPropertySelector(["Event/EventData/Data[@Name='SessionName']"]) : null;
         while (rows.Count < limit)
         {
             using var record = reader.ReadEvent(wait);
@@ -91,7 +94,9 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
             stage = "render";
             var xml = DcCursor.Optional(channel) ? OptionalXml(record, fieldsSelector, names)
                 : EventRecordProjection.RenderRecord(channel, record.Id, () => (record.LogName, record.ProviderName, record.Version, record.RecordId,
-                    record.TimeCreated, record.Keywords), record.ToXml);
+                    record.TimeCreated, record.Keywords), record.ToXml,
+                    () => record.MachineName, () => sessionSelector is not null && record is EventLogRecord session
+                        && session.GetPropertyValues(sessionSelector) is [string label] ? label : null);
             rows.Add(new EventRow(xml, record.Bookmark.BookmarkXml));
             stage = "read";
         }
@@ -139,8 +144,19 @@ internal static class EventRecordProjection
 {
     internal static string RenderRecord(string channel, int id,
         Func<(string? Channel, string? Provider, byte? Version, long? RecordId, DateTime? Time, long? Keywords)> readMetadata,
-        Func<string> renderBody)
+        Func<string> renderBody, Func<string?>? machine = null, Func<string?>? sessionName = null)
     {
+        if (channel == HostIntegrityAudit.Channel && WorkstationSessions.EventIds.Contains(id))
+        {
+            var metadata = readMetadata();
+            var utc = metadata.Time?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+            var flags = unchecked((ulong)(metadata.Keywords ?? 0));
+            if (sessionName is null || metadata.Version != 0 || metadata.RecordId is not > 0 || utc is null
+                || !WorkstationSessions.Matches(id,metadata.Channel,metadata.Provider)
+                || (flags & 0x0030000000000000UL) != 0x0020000000000000UL || machine?.Invoke() is not { Length: >0 and <=255 } computer)
+                return DcDpapiAudit.Render(id,null,null,metadata.RecordId,utc,0);
+            return WorkstationSessions.Render(id,metadata.RecordId.Value,utc,computer,WorkstationSessions.Kind(sessionName()));
+        }
         if (channel != DcDpapiAudit.Channel || id is not (4692 or 4693)) return renderBody();
         var record = readMetadata();
         return DcDpapiAudit.Render(id, record.Channel == channel ? record.Provider : null, record.Version, record.RecordId,

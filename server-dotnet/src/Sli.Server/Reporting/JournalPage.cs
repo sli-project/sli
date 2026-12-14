@@ -335,6 +335,8 @@ internal static partial class JournalPage
                     'image_path',left(nullif(btrim(event.fields->>'NewProcessName'),'-'),256),
                     'parent_image_path',left(nullif(btrim(event.fields->>'ParentProcessName'),'-'),256),
                     'command_line',left(nullif(btrim(event.fields->>'CommandLine'),'-'),1024)))
+                when 4778 then jsonb_build_object('session_kind',event.fields->>'SessionKind')
+                when 4779 then jsonb_build_object('session_kind',event.fields->>'SessionKind')
                 when 6416 then jsonb_strip_nulls(jsonb_build_object(
                     'device_name',left(event.fields->>'DeviceDescription',512),
                     'device_class',left(coalesce(event.fields->>'ClassName',event.fields->>'ClassId'),512))) end

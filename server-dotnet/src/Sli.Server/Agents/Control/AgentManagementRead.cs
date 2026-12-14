@@ -172,6 +172,8 @@ public sealed partial class AgentManagementService
                     && AgentDcAuditPlanService.HasCurrentObservation(auditReport, agent["policy_revision"]!.GetValue<long>(),
                         agent["applied_policy_revision"]?.GetValue<long>(), agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60,
                         AgentControlJson.Now());
+            if (probe[HostIntegrityAudit.CapabilityKey]?.GetValue<bool>() == true) agent[HostIntegrityAudit.CapabilityKey] = true;
+            if (WorkstationSessions.Supported(agent)) agent[WorkstationSessions.Capability] = true;
             var policy = AgentDcAuditConsent.Effective(agent);
             AgentWorkstationAuditConsent.Limit(policy, agent, capable: true);
             agent["collection_policy"] = policy;
@@ -184,6 +186,8 @@ public sealed partial class AgentManagementService
             if (assignment?["enabled"]?.GetValue<bool>() == true && DcDpapiAudit.EventIds.All(HasEvent)
                 && AgentDcAuditConsent.SupportsDpapi(agent))
                 auditGroups.Add(DcDpapiAudit.Group);
+            if (assignment?["enabled"]?.GetValue<bool>() == true && agent[HostIntegrityAudit.CapabilityKey]?.GetValue<bool>() == true)
+                auditGroups.AddRange(HostIntegrityAudit.Groups.Where(group => DcAuditPlan.Groups[group].EventIds.All(HasEvent) && !auditGroups.Contains(group)).ToArray());
             if (auditGroups.Count > 0)
                 agent["audit_plan_tasks"] = JsonSerializer.SerializeToNode(AgentDcAuditPlanService.ObserveTasks(
                     auditGroups, agent["audit_plan_ready"]?.GetValue<bool>() == true ? auditReport : null, policy));

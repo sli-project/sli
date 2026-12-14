@@ -12,6 +12,8 @@ import "./agent-audit-plan.css";
 
 const groups = ["logons", "accounts", "directory_changes", "replication", "policy_changes", "scheduled_tasks", "processes",
   "powershell", "dns", "dfsr", "ldap_audit", "kerberos_certificates", "group_policy"] as const;
+const hostIntegrityGroups = ["boot_configuration", "code_integrity", "device_installation"];
+const collectionOnlyGroups = ["ldap_audit", "kerberos_certificates", "boot_configuration"];
 const protocolLogs: Record<string, string> = {
   authentication_policies: authenticationPolicyChannel, smb_server_audit: smbAuditChannel,
 };
@@ -80,6 +82,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const stale = preview !== undefined && (preview.input.expected_revision !== agent.policy_revision || preview.plan.can_apply && !current);
   const previewObservationCurrent = current && !stale && !preview?.plan.awaiting_current_report && !preview?.plan.requires_agent_update;
   const optionalIssue = (group: string): MessageKey | undefined => {
+    if (hostIntegrityGroups.includes(group) && !agent.host_integrity_audit_v1) return "agents.auditPlan.upgrade";
     const log = optionalLogs[group];
     if (!log) return undefined;
     if (!agent.dc_optional_logs || group === "ntlm_dc" && !agent.dc_ntlm_v1
@@ -96,7 +99,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     return undefined;
   };
   const ldap = report?.dc_ldap_audit;
-  const standardWindowsTask = selected.some(group => !["ldap_audit", "kerberos_certificates"].includes(group) && !protocolLogs[group]);
+  const standardWindowsTask = selected.some(group => !collectionOnlyGroups.includes(group) && !protocolLogs[group]);
   const canChangeWindows = !selected.length || standardWindowsTask || Boolean(agent.dc_auth_smb_manage_v1 && selected.some(group => protocolLogs[group]));
   const relevantChecks = new Set(preview?.plan.tasks?.flatMap(task => task.checks.map(check => check.name)));
   const previewChannels = preview?.plan.collection.channels.filter(row => !relevantChecks.size || relevantChecks.has(row.name)

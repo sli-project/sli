@@ -351,3 +351,77 @@ source status and checkpoint belong to the assignment. No users, service names, 
 paths or event bodies appear in the summary. A gap or an unavailable source leaves coverage
 unconfirmed. See [Windows File Share auditing](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/audit-file-share).
 Rolling back schema 594 removes this opt-in and its counters. Folder events are preserved.
+
+## Boot configuration, integrity and device installation
+
+On a supported domain controller, open **Agents → Windows audit** and select **Windows boot configuration**, **Image integrity failures** or **Device installation policy**. The preview adds only the selected Security event IDs. On a workstation with an admitted collection profile, add the same events in **Agents → Event collection → Edit** under **Boot, integrity and device events**. The workstation's Protection and system changes family and its event filters still apply.
+
+- **4826** appears when Windows loads its boot configuration. Changing an audit subcategory does not generate it. SLI retains selected boot flags.
+- **5038** needs failure auditing for **System Integrity**. Windows could not verify the image, which can also happen after a file or storage error. SLI omits the file path.
+- **6423** records that policy denied a device installation. **6424** records that a previously denied device is now allowed. Both need success auditing for **PnP Activity**. SLI omits device instance identifiers and account information.
+
+For 5038 and the device events, inspect the existing Windows audit state before giving separate permission for agent management. The audit screen shows the current readback after the agent checks in. To stop local changes and restore agent-owned settings, use the restore action. Existing GPO settings take precedence. Read collected events in **Journal** for the assigned source and time range. An empty result leaves both collection health and policy compliance undetermined.
+
+These actions require a compatible Windows agent. Workstations also require the PostgreSQL 596 journal proof. Existing default assignments keep their event lists. See [4826](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4826), [5038](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-5038), [6423](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-6423) and [6424](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-6424).
+
+## Microsoft Defender status on a workstation
+
+Open an assigned workstation under Agents and expand Microsoft Defender status in
+its audit panel. Select Collect Defender summary, review the event IDs and confirm.
+This requires a compatible agent, management access, access to the workstation and
+its Defender channel, and security and technical field permissions. Consent applies
+only to this registration and protection profile. Existing exclusions still apply.
+Windows and Defender settings stay unchanged.
+
+The [status snapshot](https://learn.microsoft.com/powershell/module/defender/get-mpcomputerstatus)
+shows the engine version and available protection flags, including tamper protection.
+Missing values mean unknown. Freshness lasts three check-in intervals, bounded between
+15 minutes and one hour. SLI stops presenting old results as current when this period
+expires or the registration or profile changes.
+
+[Defender events](https://learn.microsoft.com/en-us/defender-endpoint/troubleshoot-microsoft-defender-antivirus)
+are counted independently. Event 5007 reports a configuration change without exposing its value.
+Event 5013 means tamper protection blocked a change. Event 1116 reports detection, 1117 an action,
+and 1118 or 1119 an action failure. These events cannot confirm removal.
+For [ASR](https://learn.microsoft.com/en-us/defender-endpoint/attack-surface-reduction-windows-events),
+1121 indicates a block, 1122 an audit event and 1129 a user override after a warning.
+
+The agent reads headers only from Microsoft-Windows-Windows Defender/Operational,
+covering up to 24 hours since consent. More than 128 matching events produce a partial
+sample. Log loss, clearing or disabling may affect results. An empty log cannot establish
+coverage. Each summary replaces the previous one. Counts from overlapping windows are
+never added together. Confirming Stop summary collection removes the latest observation.
+Rolling back schema 597 removes this feature’s consent and snapshots.
+
+## Disconnecting and reconnecting workstation sessions
+
+In Agents → Event collection → Edit, expand the advanced settings for an assigned
+workstation and select Security events
+[4778](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4778)
+and [4779](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4779).
+Save and wait for a compatible agent to acknowledge its profile. The logon family,
+event filters and rate limits continue to apply. Older agents keep the earlier ID set.
+
+Select both IDs to check event generation in Windows. Under the agent’s audit settings,
+check Existing session connections. Separately confirming this task enables Success
+auditing for Other Logon/Logoff Events on supported machines with sufficient rights.
+Coordinate Group Policy changes with the policy owner. If SLI managed the subcategory,
+restore the audit plan before removing event IDs, accounting for other tasks in the plan.
+Restore the setting before downgrading the MSI. An older agent cannot read the
+saved value for this subcategory. To restore it later, reinstall a compatible agent.
+
+In the workstation journal 4778 means reconnecting to an existing session and 4779
+means disconnecting. Fast user switching, Hyper-V and remote connections can all
+produce these events. Only the label category is retained. An RDP-Tcp label cannot
+independently confirm the protocol or a new sign-in. Unknown stays unknown. Session
+names and numbers, user data, client names and addresses are omitted.
+
+### Limits of outbound NTLM attribution
+
+[Microsoft documents](https://support.microsoft.com/en-us/servicing/os/windows/2025/07/overview-of-ntlm-auditing-enhancements-in-windows-11-version-24h2-and-windows-server-2025)
+client events 4020 and 4021 under Microsoft-Windows-NTLM/Operational on Windows 11
+24H2 and later as outbound NTLM authentication attempts. The information and warning
+levels do not establish Outlook involvement or disclosure of credentials. The current
+workstation profile omits that log. Domain controller records alone cannot identify
+the client process. Attribution would require a verified Windows event template,
+separate consent and evidence of process identity.

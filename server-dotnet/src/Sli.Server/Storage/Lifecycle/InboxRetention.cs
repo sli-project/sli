@@ -28,6 +28,7 @@ internal sealed class InboxRetention(NpgsqlDataSource maintenance, LifecycleFile
             var ready = await Rows(db, tx, """
                 select to_regprocedure('public.expire_file_server_spn594()') is not null as spn_available,
                   to_regprocedure('public.expire_weekly_telegram595()') is not null as weekly_telegram_available,
+                  to_regprocedure('public.expire_workstation_defender597()') is not null as defender_available,
                   has_table_privilege(current_user,'public.storage_v2_event_identity_allocations','SELECT')
                   and has_table_privilege(current_user,'public.sli_agent_packet_quarantine','SELECT') as ready
                 """, ct);
@@ -45,6 +46,8 @@ internal sealed class InboxRetention(NpgsqlDataSource maintenance, LifecycleFile
                 var expired = await Rows(db, tx, "select public.expire_weekly_telegram595() as deleted", ct);
                 result["weekly_telegram_jobs_deleted"] = LifecycleJson.Number(expired[0], "deleted");
             }
+            if (ready[0]["defender_available"]?.GetValue<bool>() == true)
+                await Execute(db, tx, "select public.expire_workstation_defender597()", ct);
             // File evidence can be attached without referencing inbox directly.
             // Keep its fences, but never lock agents across the packet batch.
             List<JsonObject> rows;

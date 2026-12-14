@@ -43,7 +43,7 @@ function FindingLink({ row, station, back }: { row: StationEvent; station: Stati
 }
 
 const profileChannel: Record<number, string> = {
-  4624: "Security", 4625: "Security", 1102: "Security", 4688: "Security", 4698: "Security", 4732: "Security", 4733: "Security", 6416: "Security",
+  4624: "Security", 4625: "Security", 1102: "Security", 4688: "Security", 4698: "Security", 4732: "Security", 4733: "Security", 6416: "Security", 4778: "Security", 4779: "Security",
   5001: "Microsoft-Windows-Windows Defender/Operational", 5010: "Microsoft-Windows-Windows Defender/Operational", 5012: "Microsoft-Windows-Windows Defender/Operational",
   7036: "System", 7040: "System", 7045: "System",
 };
@@ -114,6 +114,7 @@ function EventFacts({ row, station, detail, search, timeZone }: { row: StationEv
       ...(row.deviceClass ? [{ label: t("workstations.workspace.device_class"), value: deviceClassLabel(row.deviceClass) }] : []),
       { label: t("workstations.workspace.result"), value: <EventResult value={row.result} reason={row.failureReason}/> },
       ...(row.failureStatus ? [{ label: t("workstations.workspace.failure_status"), value: row.failureStatus }] : []),
+      ...(row.sessionKind ? [{ label: t("workstations.workspace.session_kind"), value: t(`workstations.workspace.session_${row.sessionKind}`) }] : []),
       ...(logonType ? [{ label: t("workstations.workspace.logon_type"), value: logonType }] : []),
       ...(source ? [{ label: t("workstations.workspace.source"), value: source }] : []),
       { label: t("workstations.workspace.channel"), value: row.channel ?? "—" },

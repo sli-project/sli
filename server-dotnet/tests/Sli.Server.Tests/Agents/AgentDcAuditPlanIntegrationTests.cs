@@ -171,13 +171,13 @@ public sealed class AgentDcAuditPlanIntegrationTests
         var control = new AgentClientControlService(audit, TimeProvider.System);
         var simulatedWindows = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
-        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false)
+        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false)
         {
             await using var tx = await app.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(app, tx, ct);
             var subject = await identities.AuthenticateAsync(app, tx, certificate, false, ct);
             var wire = await control.CheckInAsync(app, tx, subject, ct, dcAuditClientV1: true, optionalLogs: optionalLogs,
-                dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, authSmb: authSmb, authSmbManagement: authSmbManagement, dpapi: dpapi);
+                dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, authSmb: authSmb, authSmbManagement: authSmbManagement, dpapi: dpapi, hostIntegrity: hostIntegrity);
             Assert.Equal(authSmbManagement, wire[DcAuthSmbSettings.Capability]?.GetValue<bool>() == true);
             Assert.Equal(authSmb, wire[DcAuditPlan.AuthSmbCapability]?.GetValue<bool>() == true);
             Assert.Equal(optionalLogs, wire["dc_optional_logs"]?.GetValue<bool>() == true);
@@ -578,6 +578,38 @@ public sealed class AgentDcAuditPlanIntegrationTests
         Assert.Empty(AdDcConfig.Parse(priorMsi.AdDc!, EventCatalog.Load()).AllowEventIds!.Intersect(DcDpapiAudit.EventIds));
         var resumedAudit = await CheckInAndReport(true, true, true, true, authSmb: true, authSmbManagement: true, dpapi: true);
         Assert.True(JsonNode.DeepEquals(dpapiEnabled.AdDc, resumedAudit.AdDc));
+
+        Task<AgentPolicy> IntegrityCheckIn(bool support = true) => CheckInAndReport(true, true, true, true,
+            authSmb: true, authSmbManagement: true, dpapi: true, hostIntegrity: support);
+        var observe = new { agent_id = agent, expected_revision = resumedAudit.Revision, groups = HostIntegrityAudit.Groups, windows = (object?)null };
+        Assert.True((await Send("/audit-plan", observe, HttpStatusCode.OK))["requires_agent_update"]!.GetValue<bool>());
+        await IntegrityCheckIn();
+        await Send("/audit-plan", new { observe.agent_id, observe.expected_revision, groups = new[] { HostIntegrityAudit.Boot }, windows = new { } },
+            HttpStatusCode.BadRequest, "invalid_agent_audit_plan");
+        var previousControl = (await State())["control"];
+        var select = await Send("/audit-plan", observe, HttpStatusCode.OK);
+        Assert.True(select["can_apply"]!.GetValue<bool>());
+        await Send("/audit-plan/apply", new { observe.agent_id, observe.expected_revision, observe.groups, observe.windows,
+            plan_sha256 = select["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        var integrity = await IntegrityCheckIn();
+        Assert.True(JsonNode.DeepEquals(previousControl, (await State())["control"]));
+        Assert.All(HostIntegrityAudit.EventIds, code => Assert.Contains(code, AdDcConfig.Parse(integrity.AdDc!, EventCatalog.Load()).AllowEventIds!));
+        Assert.Equal(0, simulatedWindows.Query([HostIntegrityAudit.DeviceRequirement.Guid])[HostIntegrityAudit.DeviceRequirement.Guid]);
+
+        simulatedWindows.InheritedAuditGuid = HostIntegrityAudit.DeviceRequirement.Guid;
+        manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
+        await IntegrityCheckIn();
+        var manage = new { agent_id = agent, expected_revision = integrity.Revision, groups = new[] { HostIntegrityAudit.Devices }, windows = new { } };
+        var managePlan = await Send("/audit-plan", manage, HttpStatusCode.OK);
+        var group = Assert.Single(managePlan["tasks"]!.AsArray())!;
+        Assert.Equal("managed_by_gpo", Assert.Single(group["checks"]!.AsArray(), row => row?["name"]?.ToString() == "pnp_activity")!["state"]!.ToString());
+        await Send("/audit-plan/apply", new { manage.agent_id, manage.expected_revision, manage.groups, manage.windows,
+            plan_sha256 = managePlan["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+        var confirmed = await IntegrityCheckIn();
+        Assert.Contains(HostIntegrityAudit.Devices, confirmed.Control.DcAuditGroups!);
+        Assert.Equal(0, simulatedWindows.Query([HostIntegrityAudit.DeviceRequirement.Guid])[HostIntegrityAudit.DeviceRequirement.Guid]);
+        Assert.Empty(AdDcConfig.Parse((await IntegrityCheckIn(false)).AdDc!, EventCatalog.Load()).AllowEventIds!.Intersect(HostIntegrityAudit.EventIds));
+        Assert.True(JsonNode.DeepEquals(confirmed.AdDc, (await IntegrityCheckIn()).AdDc));
     }
 
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
@@ -590,6 +622,10 @@ public sealed class AgentDcAuditPlanIntegrationTests
         public bool IsSystem => true;
         public int? CommandLine { get; set; }
         public string Ownership() => "ok";
+        public string? InheritedAuditGuid { get; set; }
+        public string Ownership(IReadOnlyCollection<string> guids) => InheritedAuditGuid is string guid && guids.Contains(guid) ? "managed_by_gpo" : "ok";
+        public IReadOnlyDictionary<string, string> PolicyNames(IReadOnlyCollection<string> guids) =>
+            InheritedAuditGuid is string guid && guids.Contains(guid) ? new Dictionary<string, string> { [guid] = "Synthetic inherited policy" } : new Dictionary<string, string>();
         public string CommandLineOwnership() => "ok";
         public string? Gpo { get; set; }
         public string DcSettingOwnership(string name) => name == Gpo ? "managed_by_gpo" : "ok";

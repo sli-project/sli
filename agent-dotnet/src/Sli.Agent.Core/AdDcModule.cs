@@ -116,6 +116,12 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 if (reduced is null) allowed = false;
                 else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
             }
+            if (code is int integrityId && HostIntegrityAudit.Matches(integrityId, channel, provider))
+            {
+                var reduced = allowed && Config.AllowEventIds is not null ? HostIntegrityAudit.Minimize(native) : null;
+                if (reduced is null) allowed = false;
+                else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
+            }
             bool ldap = code is int ldapId && DcLdapAudit.Matches(ldapId, channel, provider);
             bool certificates = code is int certificateId && DcKerberosCertificateAudit.Matches(certificateId, channel, provider);
             if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed))

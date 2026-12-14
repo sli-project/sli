@@ -64,12 +64,16 @@ public class AgentHttpClientTests
     {
         var ct = CancellationToken.None;
         string[] headers = [DcAuditPlan.SupportHeader, WorkstationAuditPlan.SupportHeader, NpsWindowsAudit.Header,
-            DcAuditPlan.ChannelsHeader, DcLdapAudit.SupportHeader, DcKerberosCertificateAudit.SupportHeader, DcDpapiAudit.SupportHeader,
+            DcAuditPlan.ChannelsHeader, DcLdapAudit.SupportHeader, DcKerberosCertificateAudit.SupportHeader, DcDpapiAudit.SupportHeader, HostIntegrityAudit.Header,
             DcAuditPlan.NtlmHeader, DcAuditPlan.AuthSmbHeader, DcAuthSmbSettings.Header];
         using var client = Client(new StubHandler((request, _) =>
         {
             Assert.Equal(OperatingSystem.IsWindows() && request.Method == HttpMethod.Get
                 && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity", request.Headers.Contains(FileServerSpn.Header));
+            Assert.Equal(OperatingSystem.IsWindows() && request.Method == HttpMethod.Get
+                && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity", request.Headers.Contains(WorkstationDefender.Header));
+            Assert.Equal(OperatingSystem.IsWindows() && request.Method == HttpMethod.Get
+                && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity", request.Headers.Contains(WorkstationSessions.Header));
             foreach (string header in headers)
             {
                 if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity")

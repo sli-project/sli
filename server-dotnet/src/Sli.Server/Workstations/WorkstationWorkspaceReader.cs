@@ -495,11 +495,11 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         profile["state"] = "unsupported";
         try
         {
-            if (!WorkstationJournalAdmission.SupportsConfig(config)) return profile;
+            if (!WorkstationJournalAdmission.SupportsConfig(config, WorkstationJournalAdmission.SessionEventIds)) return profile;
             var policy = WorkstationPolicy.Parse(config);
             bool Allows(JsonNode? filter, int id) => (filter?["allow_event_ids"] is not JsonArray allow || allow.Any(v => v?.ToString() == id.ToString(CultureInfo.InvariantCulture)))
                 && (filter?["deny_event_ids"] is not JsonArray deny || !deny.Any(v => v?.ToString() == id.ToString(CultureInfo.InvariantCulture)));
-            var ids = WorkstationJournalAdmission.EventIds.Where(id => Allows(config, id) && WorkstationPolicy.FamilyEvents.Any(f => f.Value.Contains(id)
+            var ids = WorkstationJournalAdmission.SessionEventIds.Where(id => Allows(config, id) && WorkstationPolicy.FamilyEvents.Any(f => f.Value.Contains(id)
                 && policy.FamilyEnabled(f.Key) && Allows(config["family_filters"]?[f.Key], id))).ToArray();
             profile["state"] = "supported";
             profile["event_ids"] = new JsonArray(ids.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray());

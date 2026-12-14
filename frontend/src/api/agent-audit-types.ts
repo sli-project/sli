@@ -66,3 +66,14 @@ export type WorkstationAuditPlan = {
   powershell_unavailable: "not_admitted";
   observed_at: string | null;
 };
+
+export type DefenderInput = { agent_id: string; expected_revision: number; defender_observation: boolean | null };
+export type DefenderPlan = {
+  state: string; can_apply?: boolean; plan_sha256?: string; enabled?: boolean;
+  fresh_seconds?: number; event_ids?: number[];
+  observation?: {
+    revision: number; observed_at: string; from_utc: string; journal: string; engine_version: string | null;
+    snapshot: { state: string; components: Record<string, boolean | null> };
+    counts: Record<string, number>;
+  } | null;
+};

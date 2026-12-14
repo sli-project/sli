@@ -11,6 +11,13 @@ type AgentModule = Exclude<AgentItem["assigned_modules"][number], string>;
 type Config = Record<string, unknown>;
 type Draft = Record<string, string>;
 const families = ["logons", "processes", "usb", "local_admins", "protection"] as const;
+const sessionEvents = [4778, 4779];
+const integrityGroups = {
+  boot_configuration: [4826],
+  code_integrity: [5038],
+  device_installation: [6423, 6424],
+} as const;
+const integrityIds = Object.values(integrityGroups).flatMap(group => [...group]);
 const editableModules = ["sli.windows.ad-dc", "sli.windows.ad-dc-history", "sli.workstations", "sli.ad-snapshot", "sli.gpo-snapshot"];
 const limits = [
   { key: "interval_seconds", label: "agents.interval", initial: 60, min: 1, max: 86400 },
@@ -43,6 +50,10 @@ function moduleDraft(module: AgentModule) {
     draft.allow = Array.isArray(config.allow_event_ids) && config.allow_event_ids.length === 0 ? "[]" : list(config.allow_event_ids);
   } else if (module.module_id === "sli.workstations") {
     const enabled = object(config.families);
+    draft.sessionIds = Array.isArray(config.allow_event_ids)
+      ? list(config.allow_event_ids.filter((id): id is number => typeof id === "number" && sessionEvents.includes(id))) : "";
+    draft.integrityIds = Array.isArray(config.allow_event_ids) ? list(config.allow_event_ids.filter(
+      (id): id is typeof integrityIds[number] => typeof id === "number" && integrityIds.some(code => code === id))) : "";
     const filters = object(config.family_filters);
     for (const family of families) {
       const filter = object(filters[family]);
@@ -106,6 +117,12 @@ function moduleChanges(module: AgentModule, draft: Draft) {
       }
     }
     if (Object.keys(filters).length) config.family_filters = filters;
+    if (changed("sessionIds") && Array.isArray(config.allow_event_ids)) {
+      config.allow_event_ids = [...config.allow_event_ids.filter(id => !sessionEvents.includes(id)), ...ids(value("sessionIds"))];
+    }
+    if (changed("integrityIds") && Array.isArray(config.allow_event_ids)) {
+      config.allow_event_ids = [...config.allow_event_ids.filter(id => !integrityIds.some(code => code === id)), ...ids(value("integrityIds"))];
+    }
     if (changed("rates")) {
       const rates: Record<string, number> = {};
       for (const part of value("rates").trim() ? value("rates").split(",") : []) {
@@ -259,6 +276,34 @@ export function AgentCollectionControls({ agent, busy, save, openPasswordDomain 
                 ]}/> : null}
               </> : null}
               {module.module_id === "sli.workstations" && enabled ? <>
+                {agent.workstation_sessions_v1 && module.enabled && Array.isArray(module.config.allow_event_ids) ? <fieldset className="sli-ds-form__fields">
+                  <legend>{t("agents.auditPlan.session_connections")}</legend>
+                  <small>{t("agents.auditWhy.group.session_connections")}</small>
+                  {sessionEvents.map(id => {
+                    const current = ids(draft[field("sessionIds")]);
+                    const selected = current.includes(id);
+                    return <div key={id}><Checkbox checked={selected} disabled={!selected && draft[field("logons")] !== "true"}
+                      onChange={event => {
+                        const next = current.filter(code => code !== id);
+                        if (event.target.checked) next.push(id);
+                        set(field("sessionIds"), next.join(", "));
+                      }}>{t(id === 4778 ? "workstations.workspace.event_4778" : "workstations.workspace.event_4779")} · {id}</Checkbox></div>;
+                  })}
+                </fieldset> : null}
+                {agent.host_integrity_audit_v1 && module.enabled && Array.isArray(module.config.allow_event_ids) ? <fieldset className="sli-ds-form__fields">
+                  <legend>{t("agents.hostIntegrity.heading")}</legend>
+                  <small>{t("agents.hostIntegrity.collection")}</small>
+                  {Object.entries(integrityGroups).map(([group, codes]) => {
+                    const current = ids(draft[field("integrityIds")]);
+                    const selected = codes.every(code => current.includes(code));
+                    return <div key={group}><Checkbox checked={selected} disabled={!selected && draft[field("protection")] !== "true"}
+                      onChange={event => {
+                        const next = current.filter(id => !codes.some(code => code === id));
+                        if (event.target.checked) next.push(...codes);
+                        set(field("integrityIds"), next.join(", "));
+                      }}>{t("agents.auditPlan." + group as MessageKey)} · {codes.join(", ")}</Checkbox></div>;
+                  })}
+                </fieldset> : null}
                 {families.map((family) => <div key={family}>{check(field(family), t("agents.family." + family as MessageKey))}</div>)}
                 {families.map((family) => <fieldset className="sli-ds-form__fields" key={family}>
                   <legend>{t("agents.family." + family as MessageKey)}</legend>

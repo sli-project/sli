@@ -107,6 +107,8 @@ export type AgentItem = {
   audit_plan_ready?: boolean;
   dc_dfs_supported?: boolean;
   dc_unavailable_event_ids?: number[];
+  host_integrity_audit_v1?: boolean;
+  workstation_sessions_v1?: boolean;
   dc_collection_suspended?: boolean;
   dc_optional_logs?: boolean;
   dc_ntlm_v1?: boolean;
@@ -2351,6 +2353,10 @@ export const api = {
   agentPolicyHistory: (agentId: string, before: string) => request<{ policy_audit: AgentPolicyAuditEntry[]; policy_audit_next_cursor: string | null }>(
     `/api/v1/admin/agents?agent_id=${encodeURIComponent(agentId)}&history_before=${encodeURIComponent(before)}`),
   previewAgentAuditPlan: (body: AgentAuditPlanInput) => requestMutation<AgentAuditPlan>("/api/v1/admin/agents/audit-plan", "POST", body),
+  previewDefender: (body: import("./agent-audit-types").DefenderInput) =>
+    requestMutation<import("./agent-audit-types").DefenderPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
+  applyDefender: (body: import("./agent-audit-types").DefenderInput & { plan_sha256: string }) =>
+    requestMutation<{ status: "saved"; enabled: boolean }>("/api/v1/admin/agents/workstation-audit-plan/apply", "POST", body),
   previewWorkstationAuditPlan: (body: WorkstationAuditInput) => requestMutation<WorkstationAuditPlan>("/api/v1/admin/agents/workstation-audit-plan", "POST", body),
   applyWorkstationAuditPlan: (body: WorkstationAuditInput & { plan_sha256: string }) =>
     requestMutation<{ policy_revision: number; status: "saved" }>("/api/v1/admin/agents/workstation-audit-plan/apply", "POST", body),

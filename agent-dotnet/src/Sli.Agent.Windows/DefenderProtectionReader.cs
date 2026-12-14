@@ -14,13 +14,17 @@ public static class DefenderProtectionReader
     private const string Query = "$ErrorActionPreference='Stop'; $s=Get-MpComputerStatus; [ordered]@{"
         + "antivirus_enabled=$s.AntivirusEnabled;real_time_protection_enabled=$s.RealTimeProtectionEnabled;"
         + "behavior_monitor_enabled=$s.BehaviorMonitorEnabled;ioav_protection_enabled=$s.IoavProtectionEnabled;"
-        + "nis_enabled=$s.NISEnabled;tamper_protected=$s.IsTamperProtected} | ConvertTo-Json -Compress";
+        + "nis_enabled=$s.NISEnabled;tamper_protected=$s.IsTamperProtected";
+    private const string End = "} | ConvertTo-Json -Compress";
 
     [SupportedOSPlatform("windows")]
-    public static JsonObject Read() => ReadAsync().GetAwaiter().GetResult();
+    public static JsonObject Read() => ReadAsync(false).GetAwaiter().GetResult().State;
 
     [SupportedOSPlatform("windows")]
-    private static async Task<JsonObject> ReadAsync()
+    public static WorkstationDefender.Snapshot Observe() => ReadAsync(true).GetAwaiter().GetResult();
+
+    [SupportedOSPlatform("windows")]
+    private static async Task<WorkstationDefender.Snapshot> ReadAsync(bool includeVersion)
     {
         // Resolve the trusted Windows component rather than PATH/current-directory powershell.exe.
         var executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -29,23 +33,25 @@ public static class DefenderProtectionReader
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true,
         } };
-        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-Command", Query })
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-Command", Query + (includeVersion ? ";engine_version=$s.AMEngineVersion" : "") + End })
             process.StartInfo.ArgumentList.Add(argument);
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var started = false;
         try
         {
             started = process.Start();
-            if (!started) return ProtectionSnapshot.Unavailable();
+            if (!started) return WorkstationDefender.Missing();
             var output = ReadBounded(process.StandardOutput, budget.Token);
             var errors = ReadBounded(process.StandardError, budget.Token);
             await Task.WhenAll(output, errors, process.WaitForExitAsync(budget.Token)).WaitAsync(budget.Token).ConfigureAwait(false);
-            return ProtectionSnapshot.FromDefenderOutput(process.ExitCode, await output.ConfigureAwait(false));
+            string text = await output.ConfigureAwait(false);
+            return includeVersion ? WorkstationDefender.FromOutput(process.ExitCode, text)
+                : new(ProtectionSnapshot.FromDefenderOutput(process.ExitCode, text), null);
         }
         catch (Exception exception) when (exception is Win32Exception or IOException or UnauthorizedAccessException
             or InvalidOperationException or OperationCanceledException)
         {
-            return ProtectionSnapshot.Unavailable();
+            return WorkstationDefender.Missing();
         }
         finally
         {
