@@ -275,8 +275,7 @@ internal static class AdInfrastructure
                     if (patch.Requirement is not null && patch.Kb is { } kb)
                     {
                         row["expected_condition"] = patch.Requirement;
-                        row["basis"] = Obj(new { source = "microsoft", title = $"Microsoft {kb}",
-                            url = $"https://support.microsoft.com/help/{kb[2..]}", excerpt = kb });
+                        row["basis"] = Obj(new { source = "microsoft", title = $"Microsoft {kb}", excerpt = kb });
                     }
                     else row.Remove("basis");
                 }

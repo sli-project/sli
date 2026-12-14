@@ -66,7 +66,13 @@ public sealed class AdInventoryTests
             }
             var basis = Assert.IsType<JsonObject>(template["basis"]);
             Assert.Contains(basis.Text("source"), new[] { "microsoft", "cis" });
-            Assert.StartsWith("https://", basis.Text("url"));
+            if (template.Text("control_id") == "dc.security_updates")
+            {
+                Assert.Equal("microsoft", basis.Text("source"));
+                Assert.Equal("Microsoft Security Update Guide", basis.Text("title"));
+                Assert.False(basis.ContainsKey("url"));
+            }
+            else Assert.StartsWith("https://", basis.Text("url"));
             Assert.False(string.IsNullOrWhiteSpace(basis.Text("title")));
             Assert.False(string.IsNullOrWhiteSpace(basis.Text("excerpt")));
         }
@@ -154,7 +160,7 @@ public sealed class AdInventoryTests
     [InlineData(999, "failed")]
     [InlineData(1000, "passed")]
     [InlineData(1001, "passed")]
-    public void Dc_security_updates_compare_numeric_revisions_and_link_the_required_kb(int ubr, string result)
+    public void Dc_security_updates_compare_numeric_revisions_and_cite_the_required_kb(int ubr, string result)
     {
         var levels = DcPatchLevel.Load(JsonNode.Parse("""
             {"version":1,"versions":[{"server":"2022","build":20348,"minimum_ubr":1000,"kb":"KB0000001"}]}
@@ -167,7 +173,11 @@ public sealed class AdInventoryTests
         Assert.Equal(result, row.Text("qualification"));
         Assert.Equal($"20348.{ubr} · 2026-11-01", row.Text("actual_text"));
         Assert.Equal("≥ 20348.1000 (KB0000001)", row.Text("expected_condition"));
-        Assert.Equal("https://support.microsoft.com/help/0000001", row["basis"].Text("url"));
+        var basis = Assert.IsType<JsonObject>(row["basis"]);
+        Assert.Equal("microsoft", basis.Text("source"));
+        Assert.Equal("Microsoft KB0000001", basis.Text("title"));
+        Assert.Equal("KB0000001", basis.Text("excerpt"));
+        Assert.False(basis.ContainsKey("url"));
         foreach (bool english in new[] { true, false })
         {
             var payload = new JsonObject { ["report_key"] = "ad.infrastructure", ["items"] = new JsonArray(row.DeepClone()) };

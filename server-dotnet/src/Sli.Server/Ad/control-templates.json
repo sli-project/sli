@@ -99,7 +99,6 @@
     "basis": {
       "source": "microsoft",
       "title": "Microsoft Security Update Guide",
-      "url": "https://msrc.microsoft.com/update-guide/",
       "excerpt": "Security Update Guide"
     }
   },
