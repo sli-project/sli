@@ -35,8 +35,8 @@ beforeEach(() => {
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 function journal({
-  state = "ok", items = [exact, group], failure, pages = false, overview = false, serviceRows = false,
-}: { state?: ReportResultDto["state"]; items?: Record<string, unknown>[]; failure?: "definition" | "data"; pages?: boolean; overview?: boolean; serviceRows?: boolean } = {}) {
+  state = "ok", items = [exact, group], failure, pages = false, overview = false, serviceRows = false, recorders = 1,
+}: { state?: ReportResultDto["state"]; items?: Record<string, unknown>[]; failure?: "definition" | "data"; pages?: boolean; overview?: boolean; serviceRows?: boolean; recorders?: number } = {}) {
   const requests: URL[] = [];
   const data: ReportResultDto = {
     contract_id: "sli.report-result.v2", report_key: "events.journal", state, items,
@@ -52,7 +52,7 @@ function journal({
     requests.push(url);
     if (url.pathname.endsWith("/validation-evidence")) return Response.json({ state: "available",
       from_utc: windowBounds.from_utc, to_utc: windowBounds.to_utc_exclusive, as_of_utc: windowBounds.to_utc_exclusive,
-      readable_recorders: 1, counted_state: "restricted", buckets: [
+      readable_recorders: recorders, counted_state: "restricted", buckets: [
         { at: windowBounds.from_utc, wrong_password: "9007199254740993", exact_unknown: "1", counted_unknown: null },
       ] });
     const params = url.searchParams;
@@ -104,13 +104,39 @@ it("loads 4776 diagnostics only when requested and withholds restricted counts",
   expect(row.lastElementChild?.textContent).toBe("—");
 });
 
+it.each([
+  ["ru", 0, "В SLI вам недоступны события Security ни с одного зарегистрированного контроллера домена."],
+  ["ru", 1, "1 зарегистрированного контроллера домена"],
+  ["ru", 2, "2 зарегистрированных контроллеров домена"],
+  ["ru", 5, "5 зарегистрированных контроллеров домена"],
+  ["ru", 11, "11 зарегистрированных контроллеров домена"],
+  ["ru", 21, "21 зарегистрированного контроллера домена"],
+  ["ru", 111, "111 зарегистрированных контроллеров домена"],
+  ["en", 0, "In SLI, you do not have access to Security events from any registered domain controller."],
+  ["en", 1, "1 registered domain controller"],
+  ["en", 21, "21 registered domain controllers"],
+] as const)("describes Security access in %s for %i recorders", async (locale, recorders, phrase) => {
+  setLocale(locale);
+  journal({ recorders });
+  const details = (await screen.findByText(t("journal.validation.title"))).closest("details")!;
+  details.open = true;
+  fireEvent(details, new Event("toggle"));
+  const access = locale === "ru" ? "В SLI вам доступны события Security с" : "In SLI, you can view Security events from";
+  expect(await screen.findByText(recorders === 0 ? phrase : `${access} ${phrase}. ${t("journal.validation.coverage")}`)).toBeTruthy();
+});
+
 it("links a collapsed problem and domain changes, and expands only the attempts preview", async () => {
   const requests = journal({ overview: true, items: [] });
   const problem = await screen.findByRole("link", { name: "Problem #42 →" });
   expect(requests.find((request) => request.pathname.endsWith("/data"))?.searchParams.get("journal_part")).toBe("overview");
   expect(problem.getAttribute("href")).toBe("/app/report/security.problems?id=42");
   expect(screen.getByText(/Password spray.*5,000 attempts, 40 addresses/)).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Domain changes in this period: 2 →" }).getAttribute("href")).toContain("domain=7");
+  expect(screen.getByText("Source events for domain changes in this period · 2").closest("a")).toBeNull();
+  const changes = new URL(screen.getByRole<HTMLAnchorElement>("link", { name: "Open the domain changes report →" }).href);
+  expect(changes.pathname).toBe("/app/report/security.events.chains");
+  expect(Object.fromEntries(changes.searchParams)).toEqual({
+    domain: "7", period: "custom", from: windowBounds.from_utc, to: windowBounds.to_utc_exclusive,
+  });
   expect(screen.getByRole("img", { name: /Events by hour/ })).toBeTruthy();
   expect(screen.queryByText("Previous logon failure")).toBeNull();
   fireEvent.click(screen.getByRole("checkbox", { name: "Show problem attempts" }));

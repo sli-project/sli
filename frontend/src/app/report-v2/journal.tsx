@@ -683,7 +683,10 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       stateView={failed ? <div role="alert">{loadFailure} <Button onClick={() => void data.refetch()}>{t("state.retry")}</Button></div> : undefined}
       busy={data.isFetching && !data.isLoading} drawer={!wide ? drawer : undefined} inlineDrawer={wide ? drawer : undefined}>
       <TabPanel>{overview && windowBounds && typeof first?.journal_change_count === "number" && first.journal_change_count > 0
-        ? <a href={`/app/report/security.events.chains?${overviewLinks}`}>{journalText("changes_in_period", { count: formatNumber(first.journal_change_count) })}</a> : null}
+        ? <div className="sli-ds-link-list">
+          <span>{journalText("changes_in_period", { count: formatNumber(first.journal_change_count) })}</span>
+          <a href={`/app/report/security.events.chains?${overviewLinks}`}>{journalText("open_changes")}</a>
+        </div> : null}
         {(overview || active === "authentication" || active === "failures") && !finding && windowBounds && !failed &&
           <JournalValidationEvidence domain={typeof values.domain === "string" ? values.domain : ""}
             from={windowBounds.from} to={windowBounds.to}/>}
