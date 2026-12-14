@@ -61,39 +61,25 @@ public static class UserAdministrationEndpoints
             {
                 if (!mutation) return;
                 var path = context.Request.Path.Value!;
-                string action;
-                if (path == "/api/auth/users")
+                if (path == "/api/auth/users") return;
+                bool password = path.EndsWith("/password", StringComparison.Ordinal);
+                string[] parts = path.Split('/');
+                if (!TryId(parts[password ? ^2 : ^1], out var targetId) || targetId <= 0 || targetId > long.MaxValue) return;
+                string kind = HttpMethods.IsDelete(context.Request.Method) ? "user_deleted" : password ? "user_password_reset" : "user_updated";
+                if (kind == "user_updated")
                 {
-                    string name = "";
                     try
                     {
                         using var document = await AuthJsonBody.ReadAsync(context, ct);
-                        name = UserAdministrationService.Strip(AuthJsonBody.CredentialString(document.RootElement, "username"));
+                        var payload = document.RootElement;
+                        if (payload.TryGetProperty("is_active", out var enabled) &&
+                            enabled.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+                            kind = enabled.GetBoolean() ? "user_enabled" : "user_disabled";
+                        else if (payload.TryGetProperty("role", out _)) kind = "user_role_changed";
                     }
                     catch (AuthInputException) { }
-                    action = "user_created::" + (UserAdministrationService.ValidUsername(name) ? name : "");
                 }
-                else
-                {
-                    bool password = path.EndsWith("/password", StringComparison.Ordinal);
-                    string[] parts = path.Split('/');
-                    if (!TryId(parts[password ? ^2 : ^1], out var targetId) || targetId <= 0 || targetId > long.MaxValue) return;
-                    string kind = HttpMethods.IsDelete(context.Request.Method) ? "user_deleted" : password ? "user_password_reset" : "user_updated";
-                    if (kind == "user_updated")
-                    {
-                        try
-                        {
-                            using var document = await AuthJsonBody.ReadAsync(context, ct);
-                            var payload = document.RootElement;
-                            if (payload.TryGetProperty("is_active", out var enabled) &&
-                                enabled.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
-                                kind = enabled.GetBoolean() ? "user_enabled" : "user_disabled";
-                            else if (payload.TryGetProperty("role", out _)) kind = "user_role_changed";
-                        }
-                        catch (AuthInputException) { }
-                    }
-                    action = $"{kind}:{targetId}:";
-                }
+                string action = $"{kind}:{targetId}:";
                 await services.GetRequiredService<IAuthAudit>().WriteAsync(new(actor.Type, actor.Id, action, "failed", actor.RemoteAddress), ct);
             }
             if (principal.Role != "admin")
