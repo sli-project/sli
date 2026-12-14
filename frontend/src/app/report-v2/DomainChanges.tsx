@@ -437,14 +437,10 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const page = data.data?.pages[pageIndex];
   const rows = page?.items.map((row) => toChange(row, timeZone)) ?? [];
   const counts = page?.change_counts;
-  const visibleView = counts?.[active] === 0 ? "all" : active;
-  useEffect(() => {
-    if (active !== visibleView) {
-      setSelection(null);
-      setExpanded("");
-      setFilters((current) => ({ ...current, changes_view: visibleView }));
-    }
-  }, [active, visibleView]);
+  const showTabs = active !== "all" || counts?.all !== 0;
+  const narrowed = active !== "all" || ["event_id", "category", "q", "actor", "target", "group", "event_db_id", "entity_id"]
+    .some((key) => text(values[key]).trim());
+  const emptyResult = <p role="status">{t(narrowed ? "reports.domain_events.empty_filtered" : "reports.domain_events.empty")}</p>;
   const title = t("reports.v2.security.events.chains.title");
   const refresh = () => {
     setSelection(null);
@@ -541,11 +537,11 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     setExpanded("");
     setPosition({ query, page: to });
   };
-  return <Tabs items={views.filter((key) => key === "all" || counts?.[key] !== 0).map((key) => ({
+  return <Tabs items={views.filter((key) => key === "all" || key === active || counts?.[key] !== 0).map((key) => ({
     key, label: labels(key), count: counts && typeof counts[key] === "number" ? formatNumber(counts[key]) : undefined,
   }))}
-    active={visibleView} onChange={(key) => set({ ...values, changes_view: key })}>
-    <ReportLayout title={title} tabbed={counts?.all !== 0} state={state}
+    active={active} onChange={(key) => set({ ...values, changes_view: key })}>
+    <ReportLayout title={title} tabbed={showTabs} state={state}
       controls={{
         onRefresh: refresh, refreshing: data.isFetching,
         period: { value: period, precision: "datetime-local", applyPresets: true, showSelection: true, strictRange: true, showPrevious: false,
@@ -562,7 +558,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         options={[{ value: "", label: t("reports.filters.all_domains") }, ...paramOptions(definition, "domain", page?.filter_options)]}
         onChange={(domain) => set({ ...values, domain, scope: domain ? undefined : "all" })}/>}
       stateView={failed ? <ErrorLine onRetry={() => void data.refetch()}/> : state === "empty"
-        ? <p role="status">{t("reports.domain_events.empty")}</p>
+        ? emptyResult
         : page?.state === "not_collected" ? <p role="status">{installAgent
           ? <a href="/app/agents">{t("plugins.next.connect_domain_controller")}</a>
           : controllers.length ? controllers.map(({ hostname, last_security_event_utc }) => t(`${prefix}last_security_event`, {
@@ -589,7 +585,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         </div>
       </div></div>}
       tabs={<div className="sli-ds-list-toolbar">
-        {counts?.all !== 0 ? <TabList label={labels("views")}/> : null}
+        {showTabs ? <TabList label={labels("views")}/> : null}
         {["actor", "target", "group"].some((key) => values[key]) ? <Button variant="ghost"
           onClick={() => set({ ...values, actor: undefined, target: undefined, group: undefined })}>
           {labels("clear_pivot")}
@@ -616,7 +612,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
             onNext: page?.has_more ? () => void go(pageIndex + 1) : undefined }}
           renderExpanded={(row, colSpan) => expanded === row.id && row.count > 1
             ? <BatchRows id={row.id} domain={row.domain} params={query} report={definition.key} columns={columns} colSpan={colSpan} select={select} timeZone={timeZone}/> : null}/>
-        {page?.state === "ok" && !rows.length ? <p role="status">{t("reports.domain_events.empty")}</p> : null}
+        {page?.state === "ok" && !rows.length ? emptyResult : null}
       </div>
     </ReportLayout>
   </Tabs>;
