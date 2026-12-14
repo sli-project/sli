@@ -1330,6 +1330,117 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
     [Fact]
     public Task Synthetic_three_hours_preserve_password_findings_and_eliminate_95_percent_of_failed_logon_rows() => CompareReplay(3, volume: false);
 
+    [Theory]
+    [InlineData("completed")]
+    [InlineData("queued")]
+    [InlineData("conflict")]
+    [InlineData("document")]
+    [InlineData("missing")]
+    public async Task Overlapping_password_rules_preserve_the_same_risk_job_identity(string existing)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var start = DateTimeOffset.UtcNow.AddMinutes(-4);
+        var accounts = Enumerable.Repeat("fixture-shared", 20)
+            .Concat(Enumerable.Range(0, 10).Select(i => $"fixture-peer-{i}"))
+            .Append("fixture-shared").ToArray();
+        async Task Seed(SqlPostgresFixture target, NpgsqlConnection db)
+        {
+            var events = await ShortEventAdmissionPostgresTests.SeedAsync(db, ct,
+                eventKinds: Enumerable.Repeat(4625, 30).Append(4624).ToArray(), nativeAccounts: accounts,
+                nativeAddresses: Enumerable.Repeat("192.0.2.42", accounts.Length).ToArray(),
+                nativeTimestamps: accounts.Select((_, i) => D.Stamp(start.AddSeconds(i))).ToArray());
+            await ShortEventAdmissionPostgresTests.WriteAsync(target, events, ct);
+        }
+        await Seed(fixture, owner);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var scope = await Scope(worker, ct);
+        var now = start.AddMinutes(1);
+
+        if (existing == "missing") await CapturePasswordJobAttempts(owner, worker, ct);
+        Assert.Equal(2, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Brute, now, ct));
+        var initial = await QueuedPasswordJobs(owner, ct);
+        Assert.Equal(2, initial.Length);
+        var success = Assert.Single(initial, job => job.Rule == PasswordAttacks.Success).Id;
+        if (existing == "missing")
+        {
+            await using var remove = new NpgsqlCommand("delete from public.semantic_risk_evaluation_jobs where job_id=@id", owner);
+            remove.Parameters.AddWithValue("id", success);
+            Assert.Equal(1, await remove.ExecuteNonQueryAsync(ct));
+            var error = await Assert.ThrowsAnyAsync<Xunit.Sdk.XunitException>(() =>
+                CheckPasswordJobAttempts(worker, 2, [], ct));
+            Assert.Contains("has no matching stored identity", error.Message);
+            return;
+        }
+        if (existing == "document")
+        {
+            await using var read = new NpgsqlCommand("""
+                select s.signal_id, s.document_json::text
+                from public.semantic_qw_signals s join public.semantic_risk_evaluation_jobs j on j.qw_signal_id=s.signal_id
+                where j.job_id=@id
+                """, owner);
+            read.Parameters.AddWithValue("id", success);
+            string signalId, document;
+            await using (var rows = await read.ExecuteReaderAsync(ct))
+            {
+                Assert.True(await rows.ReadAsync(ct));
+                signalId = rows.GetString(0);
+                document = rows.GetString(1);
+            }
+            await using var conflict = new SqlPostgresFixture();
+            await conflict.StartAsync(ct);
+            await using var conflictOwner = await conflict.Pg.OpenAsync(ct);
+            await Seed(conflict, conflictOwner);
+            await using var wrong = new NpgsqlCommand("""
+                insert into public.semantic_qw_signals(signal_id,evaluation_mode,document_json)
+                values(@id,'enabled',jsonb_set(@document::jsonb,'{password_success_context,account}','"fixture-incompatible"'))
+                """, conflictOwner);
+            wrong.Parameters.AddWithValue("id", signalId);
+            wrong.Parameters.AddWithValue("document", document);
+            Assert.Equal(1, await wrong.ExecuteNonQueryAsync(ct));
+            await using var conflictRuntime = Runtime(conflict);
+            await using var conflictWorker = await conflictRuntime.OpenAsync(ct);
+            var conflictScope = await Scope(conflictWorker, ct);
+            var error = await Assert.ThrowsAsync<DetectionFailure>(() =>
+                DetectionProducer.RunPasswordThreshold(conflictWorker, conflictScope, PasswordAttacks.Brute, now, ct));
+            Assert.Equal("detection_signal_conflict", error.Message);
+            Assert.Empty(await QueuedPasswordJobs(conflictOwner, ct));
+            return;
+        }
+        if (existing == "completed") await PublishPasswordJobs(runtime, worker, owner, initial.Select(job => job.Id).ToArray(), ct);
+        if (existing == "conflict")
+        {
+            // Change only the synthetic fixture's job identity, leaving its idempotency key intact.
+            var conflicting = new Guid("9fa89f3c-6b30-4a26-ae29-9bf37c8c528e");
+            await using var change = new NpgsqlCommand("update public.semantic_risk_evaluation_jobs set job_id=@wrong where job_id=@id", owner);
+            change.Parameters.AddWithValue("id", success);
+            change.Parameters.AddWithValue("wrong", conflicting);
+            Assert.Equal(1, await change.ExecuteNonQueryAsync(ct));
+            var error = await Assert.ThrowsAsync<DetectionFailure>(() =>
+                DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray, now, ct));
+            Assert.Equal("detection_queue_identity_conflict", error.Message);
+            var remaining = await QueuedPasswordJobs(owner, ct);
+            Assert.Equal(2, remaining.Length);
+            Assert.Equal(conflicting, Assert.Single(remaining, job => job.Rule == PasswordAttacks.Success).Id);
+            Assert.DoesNotContain(remaining, job => job.Rule == PasswordAttacks.Spray);
+            return;
+        }
+
+        Assert.Equal(2, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray, now, ct));
+        var queued = await QueuedPasswordJobs(owner, ct);
+        var spray = Assert.Single(queued, job => job.Rule == PasswordAttacks.Spray).Id;
+        Assert.Equal((existing == "completed" ? new[] { spray } : initial.Select(job => job.Id).Append(spray)).Order(),
+            queued.Select(job => job.Id));
+        await PublishPasswordJobs(runtime, worker, owner, queued.Select(job => job.Id).ToArray(), ct);
+        Assert.Empty(await QueuedPasswordJobs(owner, ct));
+        Assert.Single(await Findings(owner, PasswordAttacks.Brute, ct));
+        Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Single(await Findings(owner, PasswordAttacks.Success, ct));
+    }
+
     private async Task CompareReplay(int hours, bool volume)
     {
         var ct = TestContext.Current.CancellationToken;
@@ -1368,6 +1479,8 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
                 "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
             await using var runtime = Runtime(fixture);
             await using var worker = await runtime.OpenAsync(ct);
+            await CapturePasswordJobAttempts(owner, worker, ct);
+            var completed = new HashSet<Guid>();
             int admitted = 0, sequence = 0;
             int cursor = 0, next = 300;
             for (; cursor < endOfReplay; cursor = next,
@@ -1414,7 +1527,13 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
 
                 var scope = await Scope(worker, ct);
                 foreach (string rule in PasswordAttacks.Rules)
-                    await Pass(runtime, worker, scope, rule, start.AddSeconds(next), ct);
+                {
+                    await PostCollectionPostgres.Sql(worker, "delete from pg_temp.password_replay_job_attempts", ct);
+                    int requested = await DetectionProducer.RunPasswordThreshold(worker, scope, rule, start.AddSeconds(next), ct);
+                    var queued = await CheckPasswordJobAttempts(worker, requested, completed, ct);
+                    await PublishPasswordJobs(runtime, worker, owner, queued, ct);
+                    completed.UnionWith(queued);
+                }
                 if (next / 3600 > cursor / 3600)
                     Console.WriteLine($"{(counted ? "Candidate" : "Reference")} replay published {admitted} events through fixture hour {next / 3600}.");
             }
@@ -2137,6 +2256,93 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
     {
         int jobs = await DetectionProducer.RunPasswordThreshold(worker, scope, rule, now, ct);
         await Publish(runtime, worker, jobs, ct);
+    }
+
+    private static async Task<(Guid Id, string Rule)[]> QueuedPasswordJobs(NpgsqlConnection db, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            select job.job_id,signal.document_json->>'rule_id'
+            from public.semantic_risk_evaluation_jobs job
+            join public.semantic_qw_signals signal on signal.signal_id=job.qw_signal_id
+            where job.evaluation_status='queued'
+              and signal.document_json->>'rule_id' in ('qw.password-brute-force','qw.password-spray','qw.password-success')
+            order by job.job_id
+            """, db);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var jobs = new List<(Guid, string)>();
+        while (await reader.ReadAsync(ct)) jobs.Add((reader.GetGuid(0), reader.GetString(1)));
+        return jobs.ToArray();
+    }
+
+    private static async Task CapturePasswordJobAttempts(NpgsqlConnection owner, NpgsqlConnection worker, CancellationToken ct)
+    {
+        await PostCollectionPostgres.Sql(worker, """
+            create temporary table password_replay_job_attempts(
+                job_id uuid, idempotency_key bytea, qw_signal_id text, policy_id text,
+                policy_version int, source_kind text, source_reference text, evaluation_mode text)
+            """, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            create function public.test_capture_password_job_attempt() returns trigger
+            language plpgsql set search_path=pg_catalog,pg_temp as $$
+            begin
+                if to_regclass('pg_temp.password_replay_job_attempts') is not null then
+                    insert into pg_temp.password_replay_job_attempts values(
+                        new.job_id,new.idempotency_key,new.qw_signal_id,new.policy_id,
+                        new.policy_version,new.source_kind,new.source_reference,new.evaluation_mode);
+                end if;
+                return new;
+            end $$;
+            create trigger test_capture_password_job_attempt before insert on public.semantic_risk_evaluation_jobs
+                for each row execute function public.test_capture_password_job_attempt()
+            """, ct);
+    }
+
+    private static async Task<Guid[]> CheckPasswordJobAttempts(NpgsqlConnection worker, int requested,
+        HashSet<Guid> previouslyCompleted, CancellationToken ct)
+    {
+        // The fixture trigger observes the submitted identity before ON CONFLICT can suppress an insert.
+        await using var command = new NpgsqlCommand("""
+            select attempt.job_id,attempt.qw_signal_id,job.evaluation_status,signal.document_json::text
+            from pg_temp.password_replay_job_attempts attempt
+            left join public.semantic_risk_evaluation_jobs job on job.job_id=attempt.job_id
+                and job.idempotency_key=attempt.idempotency_key and job.qw_signal_id=attempt.qw_signal_id
+                and job.policy_id=attempt.policy_id and job.policy_version=attempt.policy_version
+                and job.source_kind=attempt.source_kind and job.source_reference=attempt.source_reference
+                and job.evaluation_mode=attempt.evaluation_mode
+            left join public.semantic_qw_signals signal on signal.signal_id=job.qw_signal_id
+            """, worker);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var queued = new HashSet<Guid>();
+        int observed = 0;
+        while (await reader.ReadAsync(ct))
+        {
+            observed++;
+            var job = reader.GetGuid(0);
+            Assert.True(!reader.IsDBNull(2) && !reader.IsDBNull(3), $"Attempted password job {job} has no matching stored identity or signal.");
+            Assert.Equal(reader.GetString(1), DetectionSignal.Id(JsonNode.Parse(reader.GetString(3))!.AsObject()));
+            var status = reader.GetString(2);
+            if (status == "queued") queued.Add(job);
+            else
+            {
+                Assert.Equal("completed", status);
+                Assert.Contains(job, previouslyCompleted);
+            }
+        }
+        Assert.Equal(requested, observed);
+        return queued.Order().ToArray();
+    }
+
+    private static async Task PublishPasswordJobs(PasswordProducerRuntime runtime, NpgsqlConnection worker,
+        NpgsqlConnection owner, Guid[] expected, CancellationToken ct)
+    {
+        await Publish(runtime, worker, expected.Length, ct);
+        if (expected.Length == 0) return;
+        await using var command = new NpgsqlCommand("""
+            select array(select job_id from public.semantic_risk_evaluation_jobs
+                where job_id=any(@ids) and evaluation_status='completed' order by job_id)
+            """, owner);
+        command.Parameters.AddWithValue("ids", expected);
+        Assert.Equal(expected.Order(), (Guid[])(await command.ExecuteScalarAsync(ct))!);
     }
 
     private static async Task Publish(PasswordProducerRuntime runtime, NpgsqlConnection worker, int jobs, CancellationToken ct)
