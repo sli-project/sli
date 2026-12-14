@@ -90,6 +90,19 @@
       "excerpt": "Read the replication status in the repadmin /showrepl output."
     }
   },
+  "domain_controller:dc_patch": {
+    "control_id": "dc.security_updates",
+    "category": "domain_controllers",
+    "label": "Обновления безопасности контроллера",
+    "expected_condition": "—",
+    "authority": "microsoft",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Security Update Guide",
+      "url": "https://msrc.microsoft.com/update-guide/",
+      "excerpt": "Security Update Guide"
+    }
+  },
   "domain_controller:operating_system": {
     "control_id": "dc.operating_system",
     "category": "domain_controllers",
