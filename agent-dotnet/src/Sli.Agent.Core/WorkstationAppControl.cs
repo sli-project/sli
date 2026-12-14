@@ -1,0 +1,140 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
+using Sli.Agent.Protocol;
+
+namespace Sli.Agent.Core;
+
+// No paths, package names, identities, script text or publisher details cross this boundary.
+public static class WorkstationAppControl
+{
+    public const string Header = "X-SLI-Workstation-App-Control";
+    public const string Capability = "workstation_app_control_v1";
+    public const string Request = "app_control_request";
+    public const string Report = "app_control_report";
+    public const int Limit = 64;
+    public sealed record Log(string Key, string Channel, string Provider, int[] Ids);
+    public sealed record Entry(string? Channel, string? Provider, int Id, long? Record, DateTimeOffset? Time, Guid? Activity);
+    public sealed record Check(bool Enabled, string Owner, int[] Supported);
+
+    // 8039/8040 are Config CI decisions. Only use an ID on the channel linked by the local provider manifest.
+    private const string AppLocker = "Microsoft-Windows-AppLocker";
+    private const string CodeIntegrity = "Microsoft-Windows-CodeIntegrity";
+    public static readonly Log[] Logs = [
+        new("deployment", AppLocker + "/Packaged app-Deployment", AppLocker, [8023, 8039, 8040]),
+        new("script", AppLocker + "/MSI and Script", AppLocker, [8029, 8039, 8040]),
+        new("integrity", CodeIntegrity + "/Operational", CodeIntegrity, [3076, 3077, 3089]),
+    ];
+
+    public interface IJournal
+    {
+        Check Inspect(Log log);
+        void Change(Log log, bool expected, bool enabled);
+        IEnumerable<Entry> Read(Log log, int[] ids, DateTimeOffset start, DateTimeOffset end);
+    }
+
+    // The summary has separate consent from the full XML stream. Preserve exclusions on both sides.
+    public static bool Allowed(WorkstationPolicy policy, Log log)
+    {
+        var family = policy.Value["family_filters"]?["protection"];
+        static bool Contains(JsonNode? node, int id) => node is JsonArray ids && ids.Any(item => JsonRead.TryInteger(item, out var number) && number == id);
+        return policy.FamilyEnabled("protection") && log.Ids.All(id => !Contains(policy.Value["deny_event_ids"], id)
+            && !Contains(family?["deny_event_ids"], id)
+            && (family?["allow_event_ids"] is null || Contains(family["allow_event_ids"], id)));
+    }
+
+    public static bool Uuid(JsonNode? node, out Guid id)
+    {
+        id = default;
+        return JsonRead.TryString(node, out var text) && Guid.TryParseExact(text, "D", out id)
+            && id != Guid.Empty && text == id.ToString("D");
+    }
+
+    public static JsonObject? Collect(JsonObject request, string agent, string source, long revision, DateTimeOffset identityClock, DateTimeOffset now,
+        WorkstationPolicy policy, IPacketSigner signer, IJournal journal, IDurableFiles files, string directory)
+    {
+        now = Iso8601.Truncate(now);
+        if (!JsonRead.HasExactly(request, "agent_id", "source_id", "revision", "log", "command", "lease",
+                "challenge", "from_utc", "issued_at", "client_at", "event_ids")
+            || !JsonRead.TryString(request["agent_id"], out var registration) || registration != agent
+            || !Uuid(request["agent_id"], out _) || !Uuid(request["source_id"], out _) || request["source_id"]!.ToString() != source
+            || !JsonRead.TryInteger(request["revision"], out var expected) || revision != expected || revision < 1
+            || !Uuid(request["challenge"], out _) || request["lease"] is not null && !Uuid(request["lease"], out _)
+            || !Iso8601.TryParseUtc(request["issued_at"]?.ToString(), out var issued)
+            || !Iso8601.TryParseUtc(request["client_at"]?.ToString(), out var sent) || sent != Iso8601.Truncate(identityClock)
+            || (issued - sent).Duration() > TimeSpan.FromSeconds(90) || sent > now || now - sent > TimeSpan.FromMinutes(2)
+            || !Iso8601.TryParseUtc(request["from_utc"]?.ToString(), out var from) || from > now
+            || !JsonRead.TryString(request["log"], out var name) || Logs.SingleOrDefault(row => row.Key == name) is not { } log
+            || !JsonRead.TryString(request["command"], out var command) || command is not ("probe" or "read" or "enable" or "restore")
+            || command is "enable" or "restore" && request["lease"] is null
+            || command is "read" or "enable" && !Allowed(policy, log)
+            || request["event_ids"] is not JsonArray ids || !ValidateIds(log, ids, out var selected)
+            || (command is "read" or "enable") != (selected.Length > 0)) return null;
+
+        if (from < now.AddHours(-24)) from = now.AddHours(-24);
+        var events = new JsonArray();
+        var result = new JsonObject
+        {
+            ["observed_at"] = Iso8601.Format(now), ["from_utc"] = Iso8601.Format(from),
+            ["channel"] = log.Channel, ["provider"] = log.Provider,
+            ["enabled"] = null, ["owner"] = "unknown", ["management"] = "unknown",
+            ["supported"] = new JsonArray(), ["status"] = "unavailable", ["events"] = events,
+        };
+        try
+        {
+            var check = journal.Inspect(log);
+            var supported = log.Ids.Intersect(check.Supported).ToArray();
+            result["supported"] = new JsonArray(supported.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray());
+            result["enabled"] = check.Enabled;
+            result["owner"] = check.Owner;
+            bool matches = selected.SequenceEqual(supported);
+            var manager = new AppControlLogManager(directory, files, journal);
+            string management = manager.Reconcile(log, check, agent, source, request["lease"]?.ToString(),
+                command == "enable" && !matches ? "probe" : command);
+            result["management"] = management;
+            if (command is "enable" or "restore")
+            {
+                check = journal.Inspect(log);
+                result["enabled"] = check.Enabled;
+                result["owner"] = check.Owner;
+            }
+            result["status"] = !check.Enabled ? "disabled" : supported.Length == 0 ? "unsupported"
+                : command != "read" ? "available" : !matches ? "changed" : "read";
+            if (result["status"]!.ToString() == "read")
+            {
+                int inspected = 0;
+                var seen = new HashSet<long>();
+                foreach (var row in journal.Read(log, selected, from, now))
+                {
+                    if (++inspected > Limit) { result["status"] = "partial"; break; }
+                    if (row.Provider != log.Provider || row.Channel != log.Channel || !selected.Contains(row.Id)
+                        || row.Record is not { } record || record <= 0 || !seen.Add(record)
+                        || row.Time is not { } time || time < from || time > now)
+                    { result["status"] = "partial"; continue; }
+                    events.Add(new JsonObject
+                    {
+                        ["id"] = row.Id, ["at"] = Iso8601.Format(time), ["record"] = record.ToString(CultureInfo.InvariantCulture),
+                        ["activity"] = name == "integrity" && row.Activity is { } activity && activity != Guid.Empty
+                            ? activity.ToString("D") : null,
+                    });
+                }
+            }
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            result["status"] = e is UnauthorizedAccessException or System.Security.SecurityException ? "denied" : "unavailable";
+            events.Clear();
+        }
+        var report = new JsonObject { ["request"] = request.DeepClone(), ["observation"] = result };
+        return new JsonObject { [Report] = report, ["signature"] = Convert.ToBase64String(signer.Sign(CanonicalJson.ToBytes(report))) };
+    }
+
+    public static bool ValidateIds(Log log, JsonArray ids, out int[] selected)
+    {
+        if (ids.Count > log.Ids.Length) { selected = []; return false; }
+        selected = log.Ids.Where(id => ids.Any(item => JsonRead.TryInteger(item, out var n) && n == id)).ToArray();
+        if (ids.Count != selected.Length) return false;
+        for (int i = 0; i < ids.Count; i++)
+            if (!JsonRead.TryInteger(ids[i], out var n) || n != selected[i]) return false;
+        return true;
+    }
+}

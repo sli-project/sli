@@ -126,6 +126,12 @@ public sealed class WorkstationDefenderSchemaTests
         }
         var allowed = Grants("""{"kind":"all"}""");
         Assert.True(WorkstationDefenderControl.CanRead(allowed,admin,station));
+        foreach (var log in WorkstationAppControl.Logs)
+        {
+            Assert.True(WorkstationDefenderControl.CanRead(allowed, admin, station, log.Channel));
+            Assert.False(WorkstationDefenderControl.CanRead(allowed, new Principal("api_key", 7, "admin"), station, log.Channel));
+            Assert.False(WorkstationDefenderControl.CanRead(Grants("""{"kind":"domain","ids":[13]}"""), admin, station, log.Channel));
+        }
         Assert.False(WorkstationDefenderControl.CanRead(allowed,new Principal("api_key",7,"admin"),station));
         Assert.False(WorkstationDefenderControl.CanRead(Grants("""{"kind":"all"}""",false),admin,station));
         Assert.False(WorkstationDefenderControl.CanRead(Grants("""{"kind":"domain","ids":[13]}"""),admin,station));
@@ -135,6 +141,8 @@ public sealed class WorkstationDefenderSchemaTests
                 ..allowed.Capabilities.Policies, new(field,"deny",true,false,
                     JsonSerializer.SerializeToElement(new { kind="channel", values=new[] { WorkstationDefender.Channel } }))] } };
             Assert.False(WorkstationDefenderControl.CanRead(denied,admin,station));
+            foreach (var log in WorkstationAppControl.Logs)
+                Assert.False(WorkstationDefenderControl.CanRead(denied, admin, station, log.Channel));
         }
     }
 

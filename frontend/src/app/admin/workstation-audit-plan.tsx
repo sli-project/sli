@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import { AppControlStatus } from "./app-control-status";
 import { DefenderStatus } from "./defender-status";
 import { api, ApiResponseError, type AgentItem } from "../../api/client";
 import { AuditPurpose } from "./agent-audit-explanations";
@@ -48,7 +49,7 @@ function Requirement({ check }: { check: WorkstationAuditPlan["groups"][number][
   </div>;
 }
 
-export function WorkstationAuditPlanControls({ agent, onSaved, timeZone }: { agent: AgentItem; onSaved: () => Promise<unknown>; timeZone: string }) {
+export function WorkstationAuditPlanControls({ agent, onSaved, timeZone, sessionKey }: { sessionKey?: string; agent: AgentItem; onSaved: () => Promise<unknown>; timeZone: string }) {
   const [selected, setSelected] = useState<string[]>([]);
   const [commandLine, setCommandLine] = useState<boolean | null>(null);
   const [preview, setPreview] = useState<{ input: WorkstationAuditInput; plan: WorkstationAuditPlan }>();
@@ -56,7 +57,7 @@ export function WorkstationAuditPlanControls({ agent, onSaved, timeZone }: { age
   const [busy, setBusy] = useState(false);
   const [savedRevision, setSavedRevision] = useState<number>();
   const initial: WorkstationAuditInput = { agent_id: agent.id, expected_revision: agent.policy_revision, groups: [], command_line: null, restore: false };
-  const current = useQuery({ queryKey: ["agent-workstation-audit", agent.id, agent.policy_revision],
+  const current = useQuery({ queryKey: ["agent-workstation-audit", sessionKey, agent.id, agent.policy_revision],
     queryFn: () => api.previewWorkstationAuditPlan(initial), retry: false, refetchOnWindowFocus: false,
     refetchInterval: query => !preview && savedRevision === undefined && ["agent_check_pending", "role_unconfirmed"].includes(query.state.data?.blocking_reason ?? "") ? 15_000 : false });
   const scope = preview?.plan ?? current.data;
@@ -134,6 +135,8 @@ export function WorkstationAuditPlanControls({ agent, onSaved, timeZone }: { age
         <button type="button" className="sli-ds-button" disabled={disabled || !preview.plan.can_apply} onClick={() => void run("apply")}>{t("agents.auditPlan.apply")}</button>
       </div>}
       {!preview && savedRevision === undefined && <DefenderStatus agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>}
+      {!preview && savedRevision === undefined && <AppControlStatus sessionKey={sessionKey} key={agent.id + agent.policy_revision}
+        agentId={agent.id} revision={agent.policy_revision} timeZone={timeZone}/>}
       <h4>{t("agents.auditPlan.powershell")}</h4>
       <p>{t("agents.workstationAudit.powershellUnavailable")}</p>
       <dl>

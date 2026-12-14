@@ -62,6 +62,52 @@ In **Windows audit policy**, compare the requirements with the observed local or
 domain policy. Escalate Group Policy-managed settings to the policy owner.
 Check snapshots separately in [AD state](screens/ad-state.md) and [Group policies](screens/gpo.md).
 
+## AppLocker and App Control on a workstation
+
+With schema 604 and a compatible MSI, open **Agents → [workstation] →
+Windows audit policy → AppLocker and App Control**. The workstation module
+must be active, the Windows role confirmed and the assignment current.
+Use an owner session or an administrator session with management permission,
+access to the workstation and log, and technical and security field access.
+
+1. Select an event log and confirm **Check log**. The agent checks
+   availability, event IDs in the Windows provider manifest and Group Policy
+   ownership without reading events.
+2. If the log is disabled and local management is confirmed, separately
+   confirm **Enable Windows log**. Recording the entire channel can increase
+   disk usage. Consult the policy owner if Group Policy controls the log or
+   ownership is unknown. SLI leaves AppLocker rules, App Control policies and
+   enforcement modes unchanged.
+3. Wait for the response, review the event IDs and confirm **Subscribe to
+   events**. Repeat for each log. Event availability varies by Windows build
+   and provider. Check and subscribe again after profile or event set changes.
+
+| Log | How to interpret events |
+|---|---|
+| AppLocker / Packaged app-Deployment | 8023 records permission to install a package. |
+| AppLocker / MSI and Script | 8029 records an App Control denial. The host may still allow restricted script execution. |
+| AppLocker, log identified by Windows metadata | 8039 records an audit decision for a package. 8040 confirms a block. |
+| CodeIntegrity / Operational | 3076 indicates a file would have been blocked. 3077 confirms a block. 3089 provides signature information and can occur several times for one decision. |
+
+The card retains the latest sample of up to 64 headers per log for up to
+24 hours since subscription. Another read can be requested after five
+minutes. Some events can be missed at high volume. **Partial sample** means
+the agent reached the limit or discarded records. An empty sample cannot
+rule out blocks. Samples stay separate from Event journal and Sigma.
+The agent sends workstation time, event ID, record number and, for Code
+Integrity, ActivityID. SLI links 3089 to a decision only when exactly one
+matches in the sample. Paths, names, signatures and event text are omitted.
+Check time synchronization if the reported clock difference is substantial.
+
+Before replacing the agent, disabling the module or rolling back the server,
+confirm **Stop subscription** for each log. This clears the snapshot while
+keeping Windows settings intact. Check the log again and separately confirm
+**Restore original state** for logs enabled by SLI. Wait for acknowledgement.
+A conflict, changed ownership or missing local proof of the agent's change
+prevents the agent from disabling a log. Older MSI packages cannot confirm
+restoration. Active subscriptions and unresolved changes block rollback of
+schema 604.
+
 ## Generate a command from Debian
 
 On the server, `sudo sli-agent-command` uses the saved address. The example

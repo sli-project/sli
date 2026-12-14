@@ -105,6 +105,23 @@ export type FirewallAuditPlan = {
   settings_after: string[];
 };
 
+export type AppControlLog = "deployment" | "script" | "integrity";
+export type AppControlAction = "inspect" | "probe" | "enable" | "subscribe" | "stop" | "restore";
+export type AppControlInput = {
+  agent_id: string; expected_revision: number; app_control: AppControlLog; action: AppControlAction;
+};
+export type AppControlPlan = {
+  state: string; revision?: number; channel?: string; provider?: string; event_ids?: number[];
+  subscribed?: boolean; excluded?: boolean; restore_required?: boolean;
+  can_probe?: boolean; can_enable?: boolean; can_subscribe?: boolean; can_restore?: boolean;
+  can_apply?: boolean; plan_sha256?: string; fresh_seconds?: number;
+  observation?: {
+    observed_at: string; from_utc: string; status: string; enabled: boolean | null;
+    owner: string; management: string; supported: number[]; clock_difference_seconds?: number;
+    events: { id: number; record: string; at: string; activity: string | null }[];
+  } | null;
+};
+
 export type DefenderPlan = {
   state: string; can_apply?: boolean; plan_sha256?: string; enabled?: boolean;
   fresh_seconds?: number; event_ids?: number[];

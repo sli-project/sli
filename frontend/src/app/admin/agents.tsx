@@ -433,7 +433,7 @@ function AgentsContent() {
           }}/> : null}
         {auditRole === "workstation" ? <p>{t(workstationAudit ? "agents.auditWhy.role.workstation" : "agents.auditWhy.role.workstationDisabled")}</p> : null}
         {workstationAudit && selected.status === "active" && (access?.platform_owner || access?.capabilities.includes("access.manage"))
-          ? <WorkstationAuditPlanControls key={`workstation-audit:${selected.id}:${selected.policy_revision}`} agent={selected} timeZone={timeZone}
+          ? <WorkstationAuditPlanControls key={`workstation-audit:${sessionKey}:${selected.id}:${selected.policy_revision}`} sessionKey={sessionKey} agent={selected} timeZone={timeZone}
             onSaved={() => client.invalidateQueries({ queryKey: ["admin-agents"] })}/>
           : null}
         {!selected.dc_role_confirmation && (dcAudit || workstationAudit || (auditRole === "workstation" || auditRole === "domain_controller")

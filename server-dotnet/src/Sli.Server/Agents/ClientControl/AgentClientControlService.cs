@@ -23,7 +23,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     { await using var command=new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_agent_update_waves'))",db,tx);await command.ExecuteNonQueryAsync(ct); }
     public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
-        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false, bool firewallPlan = false)
+        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool appControl = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -140,6 +140,13 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         bool defenderCapable = defender && workstationAuditClientV1 && workstationAdmitted
             && agent["machine_role"]?.ToString() == "workstation"
             && agent["rights_probe"]?["windows_product_type"]?.ToString() == "WinNT";
+        bool appControlCapable = appControl && workstationAuditClientV1 && workstationAdmitted
+            && agent["machine_role"]?.ToString() == "workstation"
+            && agent["rights_probe"]?["windows_product_type"]?.ToString() == "WinNT"
+            && AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(), WorkstationsModule.ModuleId)?["enabled"]?.GetValue<bool>() == true;
+        TrackAuditSupport(WorkstationAppControl.Capability, appControlCapable);
+        if (appControlCapable || probe[WorkstationAppControl.Capability]?.GetValue<bool>() == true)
+            await WorkstationAppControlService.OfferAsync(db, tx, agent, result, appControlCapable, agentClock, ct);
         TrackAuditSupport(WorkstationDefender.Capability, defenderCapable);
         if (defenderCapable)
             await WorkstationDefenderControl.OfferAsync(db,tx,agent,result,ct);

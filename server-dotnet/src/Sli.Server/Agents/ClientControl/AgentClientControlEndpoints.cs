@@ -76,6 +76,7 @@ public static class AgentClientControlEndpoints
                     dpapi: context.Request.Headers[DcDpapiAudit.SupportHeader].ToString() == "1",
                     fileSpn: context.Request.Headers[FileServerSpn.Header].ToString() == "1",
                     hostIntegrity: context.Request.Headers[HostIntegrityAudit.Header].ToString() == "1",
+                    appControl: context.Request.Headers[WorkstationAppControl.Header].ToString() == "1",
                     defender: context.Request.Headers[WorkstationDefender.Header].ToString() == "1",
                     sessions: context.Request.Headers[WorkstationSessions.Header].ToString() == "1",
                     firewall: context.Request.Headers[DcFirewallAudit.Header].ToString() == "1",

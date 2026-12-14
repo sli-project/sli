@@ -1,0 +1,142 @@
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../../api/client";
+import type { AppControlAction, AppControlInput, AppControlLog, AppControlPlan } from "../../api/agent-audit-types";
+import { t, type MessageKey } from "../../i18n";
+import { formatDateTime } from "../../shared/date-time";
+
+const logs = {
+  deployment: "Microsoft-Windows-AppLocker/Packaged app-Deployment",
+  script: "Microsoft-Windows-AppLocker/MSI and Script",
+  integrity: "Microsoft-Windows-CodeIntegrity/Operational",
+};
+const ids = { deployment: [8023, 8039, 8040], script: [8029, 8039, 8040], integrity: [3076, 3077, 3089] };
+const label = (key: string | number) => t(("agents.appControl." + key) as MessageKey);
+type Props = { sessionKey?: string; agentId: string; revision: number; timeZone: string };
+type Observation = NonNullable<AppControlPlan["observation"]>;
+
+function Sample({ observation, log, timeZone }: { observation: Observation; log: AppControlLog; timeZone: string }) {
+  const events = observation.events.filter(item => ids[log].includes(item.id) && observation.supported.includes(item.id));
+  return <>
+    <p>{formatDateTime(observation.from_utc, timeZone)} – {formatDateTime(observation.observed_at, timeZone)}</p>
+    {events.length ? <ul>{ids[log].map(id => {
+      const count = events.filter(item => item.id === id).length;
+      return count > 0 ? <li key={id}>{id} · {label(id)} · <strong>{count}</strong></li> : null;
+    })}</ul> : <p>{label("empty")}</p>}
+    {events.length > 0 && <details>
+      <summary>{label("records")}</summary>
+      <ul>{events.map(item => {
+        const linked = item.id === 3089 && item.activity
+          ? events.filter(other => other.activity === item.activity && (other.id === 3076 || other.id === 3077)) : [];
+        return <li key={item.record}>{formatDateTime(item.at, timeZone)} · {item.id} · #{item.record}
+          {item.id === 3089 && (linked.length === 1 ? " → " + linked[0].id + " #" + linked[0].record : " · " + label("unlinked"))}
+        </li>;
+      })}</ul>
+    </details>}
+  </>;
+}
+
+function Channel({ sessionKey, agentId, revision, timeZone, log }: Props & { log: AppControlLog }) {
+  const [confirm, setConfirm] = useState<{ action: AppControlAction; digest: string; selected: number[] }>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [expired, setExpired] = useState(0);
+  const input = (action: AppControlAction): AppControlInput =>
+    ({ agent_id: agentId, expected_revision: revision, app_control: log, action });
+  const current = useQuery({
+    queryKey: ["app-control-status", sessionKey, agentId, revision, log],
+    queryFn: () => api.previewAppControl(input("inspect")),
+    refetchInterval: 30_000, retry: false, staleTime: 0, gcTime: 0,
+  });
+  const plan = current.data;
+  const deadline = current.dataUpdatedAt + 1000 * (plan?.fresh_seconds ?? 0);
+  useEffect(() => {
+    if (!plan?.observation) return;
+    const handle = setTimeout(() => setExpired(deadline), Math.max(0, deadline - Date.now()));
+    return () => clearTimeout(handle);
+  }, [plan, deadline]);
+  if (current.isFetching) return <p role="status">{t("agents.auditPlan.checkPending")}</p>;
+  if (plan?.state === "hidden") return <p role="status">{label("hidden")}</p>;
+  if (!plan || current.isError || !current.isFetchedAfterMount || plan.revision !== revision || plan.channel !== logs[log])
+    return <p role="alert">{label("failed")}</p>;
+  const observation = plan.state === "observed" && deadline > Math.max(expired, Date.now()) ? plan.observation : null;
+  const reported = observation && (observation.status === "read" || observation.status === "partial") && plan.subscribed;
+  const actions: AppControlAction[] = [];
+  if (plan.can_probe) actions.push("probe");
+  if (plan.subscribed) actions.push("stop");
+  if (observation && plan.can_enable) actions.push("enable");
+  if (observation && plan.can_subscribe) actions.push("subscribe");
+  if (observation && plan.can_restore) actions.push("restore");
+
+  async function change(action: AppControlAction) {
+    if (busy || !actions.includes(action)) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      if (confirm?.action === action) {
+        const saved = await api.applyAppControl({ ...input(action), plan_sha256: confirm.digest });
+        if (saved.status !== "saved" || saved.subscribed !== (action === "subscribe")) throw new Error();
+        setConfirm(undefined);
+        await current.refetch();
+      } else {
+        const preview = await api.previewAppControl(input(action));
+        if (!preview.can_apply || !preview.plan_sha256 || preview.channel !== logs[log] || preview.revision !== revision)
+          throw new Error();
+        setConfirm({ action, digest: preview.plan_sha256, selected: preview.observation?.supported ?? [] });
+      }
+    } catch {
+      setConfirm(undefined);
+      setFailed(true);
+      await current.refetch();
+    } finally { setBusy(false); }
+  }
+
+  return <>
+    <p>{logs[log]}</p>
+    <p>{label(plan.subscribed ? "subscribed" : "unsubscribed")}</p>
+    {plan.restore_required && <p role="status">{label("outstanding")}</p>}
+    {plan.excluded && <p>{t("agents.workstationAudit.excludedByProfile")}</p>}
+    {failed && <p role="alert">{label("failed")}</p>}
+    {observation ? <>
+      <p role="status">{label(observation.status)} · {formatDateTime(observation.observed_at, timeZone)}</p>
+      {Math.abs(observation.clock_difference_seconds ?? 0) >= 5 && <p>{t("agents.appControl.clock", {
+        seconds: String(observation.clock_difference_seconds),
+      })}</p>}
+      <p>{label("owner." + observation.owner)} · {label("management." + observation.management)}</p>
+      {observation.supported.length > 0 && <p>{label("supported")} · {observation.supported.join(", ")}</p>}
+      {reported && <>
+        <p>{label("sample")}</p>
+        <Sample observation={observation} log={log} timeZone={timeZone}/>
+      </>}
+    </> : <p role="status">{label(plan.state === "observed" ? "no_current_report" : plan.state)}</p>}
+    {confirm && actions.includes(confirm.action) ? <>
+      <p><strong>{label(confirm.action)}</strong> · {logs[log]}</p>
+      <p>{label("explain." + confirm.action)}</p>
+      {(confirm.action === "enable" || confirm.action === "subscribe") && <ul>
+        {confirm.selected.map(id => <li key={id}>{id} · {label(id)}</li>)}
+      </ul>}
+      <button type="button" className="sli-ds-button" disabled={busy} onClick={() => setConfirm(undefined)}>{t("pluginPage.checks.cancel")}</button>{" "}
+      <button type="button" className="sli-ds-button" disabled={busy} onClick={() => change(confirm.action)}>{label("confirm")}</button>
+    </> : <div className="sli-ds-form__actions">
+      {actions.map(action => <button type="button" key={action} className="sli-ds-button" disabled={busy}
+        onClick={() => change(action)}>{label(action)}</button>)}
+    </div>}
+  </>;
+}
+
+export function AppControlStatus(props: Props) {
+  const [open, setOpen] = useState(false);
+  const [log, setLog] = useState<AppControlLog>("integrity");
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{label("title")}</summary>
+    {open && <div className="sli-app-control-channel">
+      <p>{label("scope")}</p>
+      <label>{label("channel")}{" "}
+        <select value={log} onChange={event => setLog(event.target.value as AppControlLog)}>
+          {(Object.keys(logs) as AppControlLog[]).map(key => <option key={key} value={key}>{label(key)}</option>)}
+        </select>
+      </label>
+      <Channel {...props} log={log} key={log}/>
+    </div>}
+  </details>;
+}
