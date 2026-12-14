@@ -94,12 +94,12 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         var native = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "ws-audit"), new PhysicalDurableFiles(), native);
 
-        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false)
+        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false)
         {
             await using var tx = await db.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(db, tx, ct);
             var identity = await identities.AuthenticateAsync(db, tx, certificate, false, ct);
-            var wire = await control.CheckInAsync(db, tx, identity, ct, workstationAuditClientV1: supports, hostIntegrity: integrity);
+            var wire = await control.CheckInAsync(db, tx, identity, ct, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender);
             var policy = AgentPolicy.Parse(wire, id.ToString("D"), catalog);
             if (report)
             {
@@ -185,6 +185,15 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         }
         Assert.Equal("agent_check_pending", (await Send(requestBody))["blocking_reason"]!.ToString());
         await CheckIn(true);
+        Assert.Empty(native.Writes);
+        await WorkstationDefenderFixture.VerifyAsync(db, fixture, id, host, key, first.Policy.Revision,
+            async capable =>
+            {
+                var combined = await CheckIn(false, integrity:true, defender:capable);
+                Assert.True(combined.Policy.HostIntegrityReport);
+                return combined.Wire;
+            },
+            (body,apply,status) => Send(body,apply,status),ct);
         Assert.Empty(native.Writes);
         preview = await Send(requestBody);
         Assert.True(preview["can_apply"]!.GetValue<bool>());
@@ -309,6 +318,14 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         var denied = await Journal(deniedToken, HttpStatusCode.Forbidden);
         Assert.DoesNotContain(machine, denied.ToJsonString());
 
+        // Changing the signed assignment must not renew Defender consent. Either capability can be absent.
+        var compatible = await CheckIn(false, integrity:true, defender:true);
+        Assert.True(compatible.Policy.HostIntegrityReport);
+        Assert.Null(compatible.Wire[WorkstationDefender.Request]);
+        var defenderOnly = await CheckIn(false, defender:true);
+        Assert.False(defenderOnly.Policy.HostIntegrityReport);
+        Assert.Null(defenderOnly.Wire[WorkstationDefender.Request]);
+        Assert.Equal(4624, Assert.Single(defenderOnly.Policy.Workstations!["allow_event_ids"]!.AsArray())!.GetValue<int>());
         var oldMsi = (await CheckIn(false)).Policy;
         Assert.False(oldMsi.HostIntegrityReport);
         Assert.Equal(4624, Assert.Single(oldMsi.Workstations!["allow_event_ids"]!.AsArray())!.GetValue<int>());
@@ -323,12 +340,17 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         Assert.Equal(0, native.Query([HostIntegrityAudit.IntegrityRequirement.Guid])[HostIntegrityAudit.IntegrityRequirement.Guid]);
         Assert.True(JsonNode.DeepEquals(afterRestore.Workstations, selected.Policy.Workstations));
 
+        var later = await fixture.RollbackAfterAsync(596, ct);
+        Assert.Contains(later, path => Path.GetFileName(path) == "597_workstation_defender_status.sql");
         string migration = MigrationDirectory.Read(596).Single(item => item.Version == 596).Path;
+        Assert.True((await CheckIn(false, integrity: true, defender: true)).Policy.HostIntegrityReport);
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
         Assert.False((await CheckIn(false, integrity: true)).Policy.HostIntegrityReport);
         Assert.Equal(4624, Assert.Single((await CheckIn(false, integrity: true)).Policy.Workstations!["allow_event_ids"]!.AsArray())!.GetValue<int>());
         Assert.Equal(4, (await Journal(ownerToken, HttpStatusCode.OK))["items"]!.AsArray().Count);
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await fixture.Pg.ApplyMigrationsAsync(later.Reverse(), ct);
+        Assert.Null((await CheckIn(false, integrity: true, defender: true)).Wire[WorkstationDefender.Request]);
         Assert.Equal(4, (await Journal(ownerToken, HttpStatusCode.OK))["items"]!.AsArray().Count);
         Assert.Equal(integrityIds.Order(), (await CheckIn(true, integrity: true)).Policy.Workstations!["allow_event_ids"]!.AsArray()
             .Select(code => code!.GetValue<int>()).Order());

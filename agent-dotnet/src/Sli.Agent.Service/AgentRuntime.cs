@@ -382,6 +382,23 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 _fileAuditReport.Start(fileReport, http, fileAuditReadDiagnostics, cancellationToken);
             var eventActive = state == "active" && source is not null && (policy.AdDc is not null || policy.Workstations is not null);
             var workstationEventsActive = eventActive && policy.Workstations is not null;
+            if (workstationEventsActive && OperatingSystem.IsWindows() && policy.AdDc is null
+                && assignment[WorkstationDefender.Request] is JsonObject defender
+                && WorkstationDefender.ProfileAllows(WorkstationPolicy.Parse(policy.Workstations!)))
+            {
+                try
+                {
+                    var observation = WorkstationDefender.Collect(defender, _identity.AgentId, sourceHostId, policy.Revision,
+                        clock.GetUtcNow(), _identity.Signer, DefenderProtectionReader.Observe, WorkstationDefenderJournal.Read);
+                    if (observation is not null)
+                    {
+                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                        await http.PostAsync("/api/v1/agent/windows-audit-report", observation, timeout.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception) when (!cancellationToken.IsCancellationRequested) { error ??= "workstation_defender_unavailable"; }
+            }
             active = eventActive || state == "active" && (policy.Snapshots.Count > 0 || policy.FileAudit is not null || policy.NpsModules.Count > 0);
             var capturePolicy = CanonicalJson.Serialize(new JsonObject { ["dc"] = policy.AdDc?.DeepClone(), ["ws"] = policy.Workstations?.DeepClone() });
             if (!workstationEventsActive || _lastCapturePolicy != capturePolicy) _workstationCatchUpChannels.Clear();

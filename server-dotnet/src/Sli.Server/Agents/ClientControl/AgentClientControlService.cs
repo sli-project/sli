@@ -23,7 +23,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
     { await using var command=new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('sli_agent_update_waves'))",db,tx);await command.ExecuteNonQueryAsync(ct); }
     public async Task<JsonObject> CheckInAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity identity,CancellationToken ct,
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
-        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false)
+        bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -97,6 +97,12 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         TrackAuditSupport(DcDpapiAudit.CapabilityKey, dpapi);
         TrackAuditSupport(HostIntegrityAudit.CapabilityKey, hostIntegrity);
         TrackAuditSupport(AgentWorkstationAuditConsent.CapabilityKey, workstationAuditClientV1);
+        bool defenderCapable = defender && workstationAuditClientV1 && workstationAdmitted
+            && agent["machine_role"]?.ToString() == "workstation"
+            && agent["rights_probe"]?["windows_product_type"]?.ToString() == "WinNT";
+        TrackAuditSupport(WorkstationDefender.Capability, defenderCapable);
+        if (defenderCapable)
+            await WorkstationDefenderControl.OfferAsync(db,tx,agent,result,ct);
         await AgentNpsAuditPlanService.PrepareCheckInAsync(db, tx, configuration, agent, result, npsAuditClientV1, added, removed, ct);
         if (added.Count != 0 || removed.Count != 0)
         {

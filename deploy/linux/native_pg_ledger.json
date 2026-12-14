@@ -821,6 +821,8 @@
     "config/postgres_migrations/595_weekly_telegram.sql": "6bfb40102d5a9b639d3aacd750c14179f2e027240dc56171d6f73fa31aa0954f",
     "config/postgres_migrations/596_workstation_host_integrity.rollback.sql": "9837910e1d849dd5ad8ac145092b066bcfd6b52013ef8203d43847fc3dec45cf",
     "config/postgres_migrations/596_workstation_host_integrity.sql": "c1120cb3725d854a99951038bb8c45d22237add7557f8ae858211b4e21d792b2",
+    "config/postgres_migrations/597_workstation_defender_status.rollback.sql": "10c4345429c20285440fae6e1d02669e68ac47fc3d5b599ebf7d08eab11c7f48",
+    "config/postgres_migrations/597_workstation_defender_status.sql": "7af111afa7d254b9e5b2fe5ab6e58bd4589f5a21d69b71db887811fb4e2c958a",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

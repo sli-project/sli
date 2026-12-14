@@ -1,4 +1,6 @@
 using System.Text.Json.Nodes;
+using System.Security.Cryptography.X509Certificates;
+using Sli.Agent.Core;
 using Microsoft.AspNetCore.Http.Features;
 using Sli.Server.Access;
 using Sli.Server.Agents.Certificates;
@@ -65,7 +67,12 @@ public static class AgentDiagnosticsEndpoints
                     catch(AgentCertificateException){agent=await identity.AuthenticateRemovalAsync(db,tx,peer!,ct);}
                 }
                 else agent=await identity.AuthenticateAsync(db,tx,peer!,false,ct);
-                output=route.EndsWith("/uninstall",StringComparison.Ordinal)?await diagnostics.LocalUninstallAsync(db,tx,agent,ct)
+                if (route=="/api/v1/agent/windows-audit-report" && body is JsonObject observation && observation.ContainsKey(WorkstationDefender.Report))
+                {
+                    using var key = peer!.GetECDsaPublicKey();
+                    output = await WorkstationDefenderControl.ReceiveAsync(db,tx,agent.Id,observation,key,ct);
+                }
+                else output=route.EndsWith("/uninstall",StringComparison.Ordinal)?await diagnostics.LocalUninstallAsync(db,tx,agent,ct)
                     :route.EndsWith("/removal-result",StringComparison.Ordinal)?await diagnostics.RemovalResultAsync(db,tx,agent,body,ct)
                     :await diagnostics.WindowsAuditAsync(db,tx,agent,body,ct);
             }

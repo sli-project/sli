@@ -140,6 +140,10 @@ public static class AgentControlEndpoints
                 ("POST", "/api/v1/admin/agents/role") => await management.SetMachineRoleAsync(db, tx, body!.RootElement, actor, durable),
                 ("POST", AgentDcAuditPlanService.PreviewPath or AgentDcAuditPlanService.ApplyPath) =>
                     await services.GetRequiredService<AgentDcAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentDcAuditPlanService.ApplyPath, durable),
+                ("POST", AgentWorkstationAuditPlanService.PreviewPath or AgentWorkstationAuditPlanService.ApplyPath)
+                    when body!.RootElement.ValueKind == JsonValueKind.Object && body.RootElement.TryGetProperty("defender_observation",out _) =>
+                    await WorkstationDefenderControl.ExecuteAsync(db,tx,body.RootElement,principal,facts,
+                        route==AgentWorkstationAuditPlanService.ApplyPath,services.GetRequiredService<IAgentControlAudit>(),durable),
                 ("POST", AgentWorkstationAuditPlanService.PreviewPath or AgentWorkstationAuditPlanService.ApplyPath) =>
                     await services.GetRequiredService<AgentWorkstationAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentWorkstationAuditPlanService.ApplyPath, durable),
                 ("POST", AgentNpsAuditPlanService.Path or AgentNpsAuditPlanService.ApplyPath) =>
