@@ -37,6 +37,54 @@ public sealed class FakeServer : IPacketTransport
 
 public sealed class PacketDeliveryTests : IDisposable
 {
+    [Theory]
+    [InlineData(Receipt.DcChannelNotConfigured)]
+    [InlineData("agent_source_not_bound")]
+    [InlineData("agent_collection_packet_invalid")]
+    public async Task FinalDcRefusalQuarantinesOnlyTheHeadAndSignsTheNextPacketAsAGap(string code)
+    {
+        var first = Capture("", "1", AdDcModule.ModuleId);
+        var next = Capture("1", "2", AdDcModule.ModuleId);
+        var refusal = Helpers.ExpiredReceipt(first);
+        refusal["error_code"] = code;
+        refusal["transport_advanced"] = true;
+        var server = new FakeServer { Override = (packet, _) =>
+        {
+            if (packet.Envelope.PacketId == first.Envelope.PacketId) return refusal;
+            Assert.Equal(next.Envelope.PacketId, packet.Envelope.PacketId);
+            Assert.Equal("gap", packet.Envelope.ContinuityState);
+            PacketVerifier.Verify(packet.ToJson(), _key);
+            return null;
+        }};
+        var result = await new PacketDelivery(_queue, server, Helpers.Signer(_key)).DeliverOnceAsync();
+        Assert.True(result.Success);
+        Assert.Equal(1, result.Acknowledged);
+        Assert.Equal([1L, 2L], server.Posted.Select(item => item.Sequence));
+        Assert.Empty(_queue.Pending());
+        Assert.Equal(first.ToCanonical(), File.ReadAllText(Assert.Single(Directory.GetFiles(_directory, "*.rejected"))));
+    }
+
+    [Theory]
+    [InlineData("transport_advanced", "false")]
+    [InlineData("status", "retry_later")]
+    [InlineData("error_code", "agent_sequence_conflict")]
+    [InlineData("payload_sha256", "wrong")]
+    [InlineData("packet_id", "wrong")]
+    public async Task UnconfirmedDcRefusalKeepsTheHead(string field, string value)
+    {
+        var first = Capture("", "1", AdDcModule.ModuleId);
+        Capture("1", "2", AdDcModule.ModuleId);
+        var refusal = Helpers.ExpiredReceipt(first);
+        refusal["error_code"] = Receipt.DcChannelNotConfigured;
+        refusal["transport_advanced"] = true;
+        refusal[field] = value;
+        var server = new FakeServer { Override = (_, _) => refusal };
+        Assert.False((await new PacketDelivery(_queue, server).DeliverOnceAsync()).Success);
+        Assert.Single(server.Posted);
+        Assert.Equal(first.Envelope.PacketId, _queue.Pending().First().Envelope.PacketId);
+        Assert.Empty(Directory.GetFiles(_directory, "*.rejected"));
+    }
+
     [Fact]
     public async Task FinalFileAuditRejectionQuarantinesOnlyTheHeadAndContinuesWithAGap()
     {

@@ -1939,6 +1939,7 @@ export const en: Record<MessageKey, string> = {
   "systemStatus.dataGap.ad": "Active Directory collection interrupted",
   "systemStatus.dataGap.gpo": "Group Policy collection interrupted",
   "systemStatus.fileAudit": "File audit",
+  "systemStatus.dcDroppedPackets": "DC log packets dropped in total · {count}",
   "systemStatus.skippedPackets": "Skipped packets {from}–{to} · {time}",
   "systemStatus.restoreGap": "Events from {from} to {to} were not received. The server was restored from the {backup} backup.",
   "systemStatus.securityLogFull": "The Security log filled up. Some audit events may not have been recorded.",

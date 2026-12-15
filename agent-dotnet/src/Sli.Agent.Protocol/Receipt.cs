@@ -10,6 +10,7 @@ namespace Sli.Agent.Protocol;
 public static class Receipt
 {
     public const string ContractId = "sli.agent-receipt.v1";
+    public const string DcChannelNotConfigured = "agent_ad_dc_channel_not_configured";
     public const string FileAuditInvalid = "agent_file_audit_packet_invalid";
     public const string FileAuditWrongEvent = "event_id_not_file_audit";
     public const string FileAuditScopeMismatch = "scope_mismatch";
@@ -28,6 +29,14 @@ public static class Receipt
 
     public static bool IsFileAuditRejectionReason(string? reason) => reason is FileAuditWrongEvent or FileAuditScopeMismatch
         or FileAuditHostMismatch or FileAuditRevisionMismatch or FileAuditInvalidPayload or FileAuditInvalidFormat or FileAuditActivityUnavailable;
+
+    public static bool IsDcRejectionReason(string? code) =>
+        code is DcChannelNotConfigured or "agent_source_not_bound" or "agent_collection_packet_invalid";
+
+    public static bool IsFinalDcRejection(Envelope envelope, JsonNode? node) =>
+        envelope.ModuleId == "sli.windows.ad-dc" && ErrorCode(node) is { } code
+        && IsDcRejectionReason(code) && IsRefusal(envelope, node, code)
+        && node!["transport_advanced"] is JsonValue advanced && advanced.TryGetValue<bool>(out var confirmed) && confirmed;
 
     public static bool IsFinalFileAuditRejection(Envelope envelope, JsonNode? node) =>
         envelope.ModuleId == "sli.file-audit" && IsRefusal(envelope,node,FileAuditInvalid)
