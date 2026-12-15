@@ -263,7 +263,7 @@ public sealed class WorkstationSysmonPostgresTests
         Assert.Null((await Poll())[Request]);
         Assert.False((await Plan()).Flag("can_subscribe"));
 
-        // Make 610 the latest migration so its rollback reaches the retained-events guard.
+        // Make 610 the latest migration so rollback checks retained events after validating the order.
         await fixture.RollbackAfterAsync(610, ct);
         await using (var rollback = new NpgsqlCommand(await File.ReadAllTextAsync(Path.Combine(PostCollectionPostgres.Repository(),
             "config/postgres_migrations/610_workstation_sysmon.rollback.sql"), ct), owner))
@@ -272,6 +272,7 @@ public sealed class WorkstationSysmonPostgresTests
             Assert.Equal("workstation_sysmon610_events_retained", kept.MessageText);
             await Sql("rollback");
         }
+        Assert.Equal(4, await Count("select count(*) from workstation_sysmon_events610"));
         Assert.Equal(0, await Count("select public.prune_workstation_sysmon610(clock_timestamp()-interval '1 day',1000)"));
         Assert.Equal(2, await Count("select public.prune_workstation_sysmon610(clock_timestamp(),2)"));
         Assert.Equal(2, await Count("select public.prune_workstation_sysmon610(clock_timestamp(),1000)"));

@@ -64,22 +64,37 @@ public sealed class AccessReadService(IPostgresConnectionFactory connections)
         limit = Math.Clamp(limit, 1, 500);
         await using var connection = await connections.OpenAsync(ct);
         // Authentication audit has its own positive ID sequence. Negate those
-        // IDs in the merged journal and project only the action and target ID.
+        // IDs in the merged journal. Only validated account names survive deletion.
+        // Never expose arbitrary suffixes from the authentication log.
         const string recent = """
-            with user_actions as (
+            with deleted as (
+              select split_part(action,':',2) as account_id,split_part(action,':',3) as username
+              from auth_audit where outcome='ok' and action ~ '^user_deleted:[1-9][0-9]{0,18}:[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$'
+            ), user_actions as (
               select -id as id,actor_type,actor_id,split_part(action,':',1) as action,
-                case when pg_input_is_valid(split_part(action,':',2),'bigint')
+                case when action='password_changed' then actor_id
+                  when pg_input_is_valid(split_part(action,':',2),'bigint')
                   then split_part(action,':',2)::bigint end as subject_id,
+                case when outcome='failed' and action ~ '^user_created::[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$'
+                  then split_part(action,':',3) end as account_name,
                 outcome,remote_address,created_at
               from auth_audit
-              where action ~ '^user_(created|password_reset):[1-9][0-9]{0,18}:' and outcome='ok'
+              where outcome in ('ok','failed') and (
+                (action='password_changed' and actor_type='session' and actor_id>0)
+                or action ~ '^user_(created|password_reset|role_changed|disabled|enabled|deleted|updated):[1-9][0-9]{0,18}:'
+                or (outcome='failed' and starts_with(action,'user_created::')))
             )
             select * from (
               (select id,actor_type,actor_id,action,subject_type,subject_id,target_type,target_key,reason,outcome,
                 details_json,remote_address,created_at from access_audit_v4 order by created_at desc,id desc limit @limit)
               union all
               (select id,actor_type,actor_id,action,'user',subject_id,'user',null,null,outcome,
-                '{}'::jsonb,remote_address,created_at from user_actions where subject_id is not null
+                jsonb_strip_nulls(jsonb_build_object('account_name',coalesce(account_name,subject.username),
+                  'actor_name',actor.username)),
+                remote_address,created_at from user_actions
+                left join deleted subject on subject.account_id=subject_id::text
+                left join deleted actor on actor.account_id=actor_id::text and actor_type='session'
+                where subject_id is not null or (action='user_created' and outcome='failed')
                 order by created_at desc,id asc limit @limit)
             ) actions order by created_at desc,abs(id) desc,id desc limit @limit
             """;

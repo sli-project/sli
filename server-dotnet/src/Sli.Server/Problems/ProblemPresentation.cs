@@ -413,7 +413,7 @@ public static class ProblemPresentation
                 if (parameters[key] is null) foreach (string fragment in fragments) template = template.Replace(fragment, "");
             message["text"] = Render(template, parameters);
         }
-        if (suffix == "what" && !IsDcCatalogFinding(rule) && !CatalogDetection(rule) && rule != "semantic.qw.agent-tamper" && rule is not ("semantic.qw.kerberoasting" or "semantic.qw.asrep-roasting") && (!password || string.IsNullOrWhiteSpace(ProblemJson.Text(message["text"])))) {
+        if (suffix == "what" && !IsDcCatalogFinding(rule) && !CatalogDetection(rule) && rule is not ("semantic.qw.agent-tamper" or "semantic.qw.dc-dpapi-backup-key") && rule is not ("semantic.qw.kerberoasting" or "semantic.qw.asrep-roasting") && (!password || string.IsNullOrWhiteSpace(ProblemJson.Text(message["text"])))) {
             string rendered = ProblemJson.Text(message["text"]);
             var facts = new[] { "actor", "account", "computer", "source", "count", "time" }
                 .Where(key => parameters[key] is not null && !rendered.Contains(parameters[key]!.ToString(), StringComparison.Ordinal))
@@ -519,6 +519,10 @@ public static class ProblemPresentation
         string? account = Name(parameters["account"]) ?? Name(facts?["account"]) ?? Name(finding["target"]);
         switch (rule)
         {
+            case "semantic.qw.dc-dpapi-backup-key":
+                if (technical && actor is not null && parameters["target"] is not null && source is not null)
+                    row["queue_fact"] = RuleMessage(finding, "what", language, access)["text"]?.DeepClone();
+                return;
             case "semantic.qw.password-brute-force":
             case "semantic.qw.password-spray":
             case "semantic.qw.password-success":

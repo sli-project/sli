@@ -514,5 +514,5 @@ it("opens scoped DPAPI counts without export, names, event links or an attributi
   expect(within(table).queryByRole("link")).toBeNull();
   expect(screen.queryByRole("link", { name: /CSV|Аудит Windows/ })).toBeNull();
   await userEvent.click(screen.getByText("Что подтверждают эти записи"));
-  expect(screen.getByText(/Текущий фильтр 4662 охватывает только права репликации/)).toBeTruthy();
+  expect(screen.getByText(/Чтение резервного ключа домена выявляется отдельно по событию 4662/)).toBeTruthy();
 });

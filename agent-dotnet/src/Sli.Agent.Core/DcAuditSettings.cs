@@ -10,7 +10,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
     private readonly string _path = Path.Combine(directory, "dc-settings.json");
 
     private static bool Writable(string name) =>
-        DcAuditPlan.CanEnableWindowsChannel(name) || DcAuthSmbSettings.CanManage(name) || name is DcAuditPlan.ScriptBlock
+        DcAuditPlan.IsBackupKeyObject(name) || DcAuditPlan.CanEnableWindowsChannel(name) || DcAuthSmbSettings.CanManage(name) || name is DcAuditPlan.ScriptBlock
             or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.ModuleLogging;
 
     // Bits describe individual, exact audit entries. An explicit disabled
@@ -30,7 +30,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
     {
         var raw = files.ReadAll(_path);
         if (raw is null) return new JsonObject();
-        if (raw.Length > 4096 || JsonNode.Parse(raw) is not JsonObject state) throw new InvalidDataException();
+        if (raw.Length > MaxStateBytes || JsonNode.Parse(raw) is not JsonObject state) throw new InvalidDataException();
         foreach (var (name, entry) in state)
         {
             if (!Writable(name) || entry is not JsonObject saved || !JsonRead.HasExactly(saved, "previous", "phase", "scope")
@@ -42,7 +42,15 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         return state;
     }
 
-    private void Save(JsonObject state) => files.WriteAtomic(_path, CanonicalJson.ToBytes(state));
+    // One durable ownership record per secret. Refuse a write before it can
+    // outgrow the restart reader, even with an unexpectedly large directory.
+    private const int MaxStateBytes = 65536;
+    private void Save(JsonObject state)
+    {
+        var bytes = CanonicalJson.ToBytes(state);
+        if (bytes.Length > MaxStateBytes) throw new InvalidDataException();
+        files.WriteAtomic(_path, bytes);
+    }
 
     // A revoked DC role can only restore this agent's saved changes. Do not
     // inspect other channels or directory settings on a non-DC assignment.
@@ -99,6 +107,46 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             if (managed && status is not ("ok" or "restored")) blocked = true;
             if (inspect)
                 rows.Add(new JsonObject { ["name"] = name, ["state"] = status, ["enabled"] = enabled });
+        }
+        bool inspectKeys = control?.DcAuditGroups?.Contains(DcAuditPlan.DpapiBackupKey) == true;
+        bool enableKeys = inspectKeys && control is { ManageWindowsAudit: true, AuditDpapiBackupKeySacl: true };
+        bool ownsKeys = state?.Any(entry => DcAuditPlan.IsBackupKeyObject(entry.Key)) == true;
+        if (inspectKeys || ownsKeys)
+        {
+            string status;
+            bool? enabled = null;
+            try
+            {
+                if (state is null) throw new InvalidDataException();
+                var keys = api.BackupKeyObjects().Select(id => $"{DcAuditPlan.DpapiBackupKey}/{id:D}").ToHashSet();
+                // Never apply a saved removal to a replacement with the same CN.
+                bool missing = state.Any(entry => DcAuditPlan.IsBackupKeyObject(entry.Key) && !keys.Contains(entry.Key));
+                status = missing ? "conflict" : keys.Count == 0 ? "unavailable" : "ok";
+                bool all = keys.Count > 0;
+                foreach (var key in keys)
+                {
+                    bool owned = state.ContainsKey(key);
+                    if (!inspectKeys && !owned) continue;
+                    int? current = api.ReadDcSetting(key);
+                    if (!Valid(key, current)) throw new InvalidDataException();
+                    bool? present = current == 1;
+                    var result = enableKeys || owned ? Apply(state, key, enableKeys, current, out present)
+                        : present == true ? "ok" : "missing";
+                    all &= present == true;
+                    if (result is not ("ok" or "restored" or "missing")) status = result;
+                }
+                if (status == "ok")
+                {
+                    enabled = all;
+                    if (!all) status = ownsKeys && !enableKeys ? "restored" : "missing";
+                }
+            }
+            catch (UnauthorizedAccessException) { status = "access_denied"; }
+            catch (NotSupportedException) { status = "unavailable"; }
+            catch (Exception error) when (error is not OperationCanceledException) { status = "unknown"; }
+            if ((enableKeys || ownsKeys) && status is not ("ok" or "restored")) blocked = true;
+            if (inspectKeys)
+                rows.Add(new JsonObject { ["name"] = DcAuditPlan.DpapiBackupKey, ["state"] = status, ["enabled"] = enabled });
         }
         return (rows, blocked);
     }

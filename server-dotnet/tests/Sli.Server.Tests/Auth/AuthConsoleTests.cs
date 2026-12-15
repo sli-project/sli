@@ -31,6 +31,7 @@ public sealed class AuthConsoleTests
         }
         public Task<IReadOnlyList<JsonElement>> ListAsync(CancellationToken ct) => throw new NotSupportedException();
         public Task<JsonElement> UpdateAsync(UpdateUserCommand command, UserAdministrationActor actor, CancellationToken ct) => throw new NotSupportedException();
+        public Task<JsonElement> DeleteAsync(long id, UserAdministrationActor actor, CancellationToken ct) => throw new NotSupportedException();
         public Task<JsonElement> ResetPasswordAsync(BigInteger id, string password, UserAdministrationActor actor, CancellationToken ct) => throw new NotSupportedException();
     }
 

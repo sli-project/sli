@@ -179,15 +179,15 @@ public sealed partial class PasswordThresholdPostgresTests
     }
 
     [Fact]
-    public async Task Migration_617_applies_to_the_previous_maximum_and_restores_the_reader_on_rollback()
+    public async Task Migration_620_applies_to_the_previous_maximum_and_restores_the_reader_on_rollback()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        int prior = MigrationDirectory.Read().Where(m => m.Version < 617).Max(m => m.Version);
+        int prior = MigrationDirectory.Read().Where(m => m.Version < 620).Max(m => m.Version);
         await fixture.StartAsync(ct, throughVersion: prior);
         await using var owner = await fixture.Pg.OpenAsync(ct);
-        string migration = MigrationDirectory.Read(617).Single(m => m.Version == 617).Path;
-        await using var probe = new NpgsqlCommand("select to_regprocedure('public.ntlm_history617(jsonb,text[],timestamptz,timestamptz,bigint,boolean,text[],bigint)') is not null", owner);
+        string migration = MigrationDirectory.Read(620).Single(m => m.Version == 620).Path;
+        await using var probe = new NpgsqlCommand("select to_regprocedure('public.ntlm_history620(jsonb,text[],timestamptz,timestamptz,bigint,boolean,text[],bigint)') is not null", owner);
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
         Assert.Equal(true, await probe.ExecuteScalarAsync(ct));
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);

@@ -179,9 +179,13 @@ export function AccessUsersContent() {
   const username = (id?: number | null) => inventory.data?.items.find(user => user.id === id)?.username ?? EMPTY_VALUE;
   const auditActor = (item: V4AccessAuditItem) => {
     if (item.actor_type === "system" || (item.actor_type === "local" && item.actor_id == null)) return "SLI";
+    if (item.actor_type === "session" && typeof item.details_json?.actor_name === "string") return item.details_json.actor_name;
     return item.actor_type === "user" || item.actor_type === "session" ? username(item.actor_id) : EMPTY_VALUE;
   };
-  const auditAction = (item: V4AccessAuditItem) => auditActionLabel(item.action, item.target_key);
+  const auditAction = (item: V4AccessAuditItem) => {
+    const action = auditActionLabel(item.action, item.target_key);
+    return item.outcome === "failed" && item.subject_type === "user" ? t("access.audit.attemptFailed", { action }) : action;
+  };
   const auditTarget = (item: V4AccessAuditItem) => {
     const details = item.details_json;
     if (item.target_type === "notification_channel") return channelName(item.target_key) ?? EMPTY_VALUE;
@@ -195,6 +199,8 @@ export function AccessUsersContent() {
       const plugin = details?.plugin_id ?? (item.target_key.startsWith("ad.") || item.target_key === "reports.domain_fqdn" ? "sli.ad" : undefined);
       return typeof plugin === "string" && Object.hasOwn(pluginLabels, plugin) ? t(pluginLabels[plugin]) : t(settingLabels[item.target_key]);
     }
+    if (item.subject_type === "user" && !item.target_key && typeof details?.account_name === "string")
+      return details.account_name;
     return item.subject_type === "user" && !item.target_key ? username(item.subject_id)
       : item.target_key ? reportTitle(item.target_key, EMPTY_VALUE) : EMPTY_VALUE;
   };

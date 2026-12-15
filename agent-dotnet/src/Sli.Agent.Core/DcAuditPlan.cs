@@ -30,6 +30,12 @@ public static class DcAuditPlan
     public const string ScriptBlock = "powershell_script_block";
     public const string ModuleLogging = "powershell_module_logging";
     public const string GpoChildren = "gpo_children_sacl";
+    public const string DpapiBackupKey = "dpapi_backup_key_sacl";
+    public const string BackupKeyConsent = "audit_dpapi_backup_key_sacl";
+    public const string BackupKeyHeader = "X-SLI-DC-DPAPI-Backup-Key";
+    public const string BackupKeyCapability = "dc_dpapi_backup_key_v1";
+    public static bool IsBackupKeyObject(string name) => name.StartsWith(DpapiBackupKey + "/", StringComparison.Ordinal)
+        && Guid.TryParseExact(name.AsSpan(DpapiBackupKey.Length + 1), "D", out _);
     public const string ReplicationRights = "replication_rights_sacl";
     public static readonly string[] SettingNames = [.. DcCursor.DfsChannels, ScriptBlock, ModuleLogging, GpoChildren, ReplicationRights];
     public static readonly string[] ExtendedSettingNames = [.. SettingNames, DcCursor.Laps, DcCursor.DnsAudit];
@@ -82,6 +88,7 @@ public static class DcAuditPlan
         [HostIntegrityAudit.Boot] = new(["Security"], [4826], []),
         [HostIntegrityAudit.Integrity] = new(["Security"], [5038], [HostIntegrityAudit.IntegrityRequirement]),
         [HostIntegrityAudit.Devices] = new(["Security"], [6423, 6424], [HostIntegrityAudit.DeviceRequirement]),
+        [DpapiBackupKey] = new(["Security"], [4662], [Item("directory_service_access", "923b", 1)]),
         [DcDpapiAudit.Group] = new([DcDpapiAudit.Channel], DcDpapiAudit.EventIds, [Item("dpapi_activity", "922d", 3)]),
         [DcLdapAudit.Group] = new([DcLdapAudit.Channel], DcLdapAudit.EventIds, []),
         [DcKerberosCertificateAudit.Group] = new([DcKerberosCertificateAudit.Channel], DcKerberosCertificateAudit.EventIds, []),

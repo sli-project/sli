@@ -211,7 +211,7 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                        to_regprocedure('public.password_threshold_pass519(jsonb,text,timestamptz,boolean)') is not null as lanes,
                        to_regprocedure('public.password_threshold_pass539(jsonb,text,timestamptz,boolean)') is not null as windowed,
                        to_regclass('public.failed_logon_cleanup535') is not null as failed_logon_counts,
-                       to_regprocedure('public.ntlm_history617(jsonb,text[],timestamptz,timestamptz,bigint,boolean,text[],bigint)') is not null as ntlm,
+                       to_regprocedure('public.ntlm_history620(jsonb,text[],timestamptz,timestamptz,bigint,boolean,text[],bigint)') is not null as ntlm,
                        to_regprocedure('public.verify_password_success574(bigint,jsonb)') is not null as standalone_success
                 """, ct)).Single();
             bool batched = schema.Flag("batched"), lanes = schema.Flag("lanes");
@@ -488,7 +488,26 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                 signals=signals.Concat(threats.Select(t=>AttackPrecursors.SilenceSignal(t,health,now)).OfType<JsonObject>()).ToArray();
             }
         }
-        int jobs=0;foreach(var original in signals){var item=await BindEpisode(sql,original,ct);if(await Admit(sql,AttackPrecursors.PolicyDefinition(item),ct)){await VerifyPrecursors(sql,item,source,now,ct);jobs+=await Enqueue(sql,item,ct);}}
+        int jobs = 0;
+        foreach (var original in signals)
+        {
+            var item = await BindEpisode(sql, original, ct);
+            if (!await Admit(sql, AttackPrecursors.PolicyDefinition(item), ct)) continue;
+            await VerifyPrecursors(sql, item, source, now, ct);
+            if (item.Text("rule_id") == DcAuditEvents.BackupKey)
+            {
+                // Different objects (preferred pointer and key) can arrive in
+                // separate batches. Claim one verified witness per account/window.
+                var claimed = await sql.Rows("""
+                    insert into public.semantic_t109_episodes(execution_key,episode_key,scope_json,storage_kind,anchor_ref,first_seen,last_seen)
+                    values(@entity,@episode,@scope::jsonb,'core_event',@anchor::jsonb,@at,@at)
+                    on conflict(execution_key,episode_key) do nothing returning episode_key
+                    """, ct, ("entity", item.Text("entity_key")), ("episode", item.Text("episode_key")),
+                    ("scope", scope.Document), ("anchor", item["evidence_refs"]![0]), ("at", D.Time(item["occurred_at_utc"])));
+                if (claimed.Count == 0) continue;
+            }
+            jobs += await Enqueue(sql, item, ct);
+        }
         string kind=scope.PluginId=="sli.file-audit"?"file_audit_observation":scope.PluginId=="sli.workstations"?"workstation_observation":"core_event";
         foreach(var id in rows.Select(r=>D.Text(r["native_id"])).Distinct().Where(id=>!pendingStops.Contains(id)).Order(StringComparer.Ordinal))await sql.Execute("insert into public.semantic_t109_seen(source_key,native_id,scope_json,storage_kind) values(@key,@native,@scope::jsonb,@kind) on conflict do nothing",ct,("key",D.Hash(scope.Document)),("native",id),("scope",scope.Document),("kind",kind));return jobs;
     }

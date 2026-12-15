@@ -9,8 +9,8 @@ namespace Sli.Server.Semantic;
 internal sealed partial class SemanticProduction
 {
     internal static readonly int[] AccountAuthentication = [4624, 4625, 4768, 4769, 4771, 4776];
-    internal static readonly int[] AccountWatch = [.. AccountAuthentication, 4634, 4647, 4648, 4672, 4740, 4767, 4770,
-        4773, 4720, 4722, 4725, 4726, 4738, 4781, 4723, 4724, 4728, 4732, 4756, 4729, 4733, 4757];
+    internal static readonly int[] AccountWatch = [.. AccountAuthentication, 4647, 4648, 4672, 4740, 4767, 4770,
+        4720, 4722, 4725, 4726, 4738, 4781, 4723, 4724, 4728, 4732, 4756, 4729, 4733, 4757];
     private static string Digest(JsonNode? value) => Password.PasswordJson.Hash(value);
     internal static JsonObject Definition(string rule, JsonObject scope, string? agent = null, JsonObject? config = null)
     {
@@ -346,7 +346,7 @@ internal sealed partial class SemanticProduction
         var signals = new JsonArray(); var scope = definition["source_selector"]!["execution"]!["scope"]!; DateTimeOffset occurred = SigmaProjection.At(row, "occurred_at_utc"); string semantic = row.Text("semantic_type")!; int eventId = (int)row.Number("event_id");
         var auth = AccountAuthentication;
         var watched = AccountWatch;
-        string? expectedType = eventId switch { 4624 => "authentication.session.created", 4625 => "authentication.session.failed", 4768 => "authentication.kerberos.tgt.requested", 4769 => "authentication.kerberos.service_ticket.requested", 4771 => "authentication.kerberos.preauthentication.failed", 4776 => "authentication.credentials.validated", 4634 => "authentication.session.ended", 4647 => "authentication.logout.requested", 4648 => "authentication.explicit_credentials.used", 4672 => "authentication.privileged_session.created", 4740 => "authentication.account.locked", 4767 => "authentication.account.unlocked", 4770 => "authentication.kerberos.service_ticket.renewed", 4773 => "authentication.kerberos.service_ticket.failed", 4720 => "directory.account.created", 4722 => "directory.account.enabled", 4725 => "directory.account.disabled", 4726 => "directory.account.deleted", 4738 => "directory.account.changed", 4781 => "directory.account.renamed", 4728 or 4732 or 4756 => "group.member.added", 4729 or 4733 or 4757 => "group.member.removed", _ => null };
+        string? expectedType = eventId switch { 4624 => "authentication.session.created", 4625 => "authentication.session.failed", 4768 => "authentication.kerberos.tgt.requested", 4769 => "authentication.kerberos.service_ticket.requested", 4771 => "authentication.kerberos.preauthentication.failed", 4776 => "authentication.credentials.validated", 4647 => "authentication.logout.requested", 4648 => "authentication.explicit_credentials.used", 4672 => "authentication.privileged_session.created", 4740 => "authentication.account.locked", 4767 => "authentication.account.unlocked", 4770 => "authentication.kerberos.service_ticket.renewed", 4720 => "directory.account.created", 4722 => "directory.account.enabled", 4725 => "directory.account.disabled", 4726 => "directory.account.deleted", 4738 => "directory.account.changed", 4781 => "directory.account.renamed", 4728 or 4732 or 4756 => "group.member.added", 4729 or 4733 or 4757 => "group.member.removed", _ => null };
         bool passwordType = eventId == 4723 && semantic is "account.password.changed.succeeded" or "account.password.change.attempted" || eventId == 4724 && semantic is "account.password.reset.succeeded" or "account.password.reset.attempted";
         if (occurred > now || !(watch ? watched : auth).Contains(eventId) || !(expectedType == semantic || watch && passwordType)) return (signals, "not_applicable");
         var labels = row[watch ? "entries" : "labels"]!.AsArray(); var identities = row["identities"]!.AsArray(); if (labels.Count > 128 || identities.Count > 256) throw new InvalidDataException("account_identity_limit"); bool review = false;

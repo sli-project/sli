@@ -87,7 +87,7 @@ public sealed class UserAdministrationTests
         Assert.True(Assert.Single(list.GetProperty("items").EnumerateArray(), u => u.GetProperty("id").GetInt64() == f.LegacyServiceId).GetProperty("is_service").GetBoolean());
         Assert.All(list.GetProperty("items").EnumerateArray(), u => Assert.False(u.TryGetProperty("password_hash", out _)));
         await f.AssertAuditAsync("user_created:" + id + ":" + name, f.AdminId, ct);
-        await f.AssertAuditAsync("user_updated:" + id + ":" + name, f.AdminId, ct);
+        await f.AssertAuditAsync("user_role_changed:" + id + ":" + name, f.AdminId, ct);
         // No PATCH route is registered by the frozen source.
         Assert.NotEqual(HttpStatusCode.OK, (await Send(client, "PATCH", "/api/auth/users/" + id, new { role = "admin" }, f.AdminSession, null, null, ct)).Status);
         using var offHost = f.Host(authRequired: false);

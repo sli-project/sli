@@ -55,7 +55,7 @@ internal static partial class PasswordAttacks
         long after = 0;
         while (true)
         {
-            var history = await sql.Rows("select * from public.ntlm_history617(@scope,@hosts,@lo,@hi,@end,@live,@witnesses,@after)", ct,
+            var history = await sql.Rows("select * from public.ntlm_history620(@scope,@hosts,@lo,@hi,@end,@live,@witnesses,@after)", ct,
                 ("scope", scope.Document), ("hosts", hosts.ToArray()), ("lo", lo), ("hi", hi), ("end", end),
                 ("live", live), ("witnesses", witnesses.ToArray()), ("after", after));
             foreach (var row in history)

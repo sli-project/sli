@@ -177,6 +177,18 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
             if (envelope.PayloadContract!=CollectionPacket.Contract) return Reject("agent_module_unsupported");
             try { rows=AgentAdDcValidator.Validate(envelope,payload,policy,sourceName,transportGap); }
             catch (ProtocolException) { return Reject("agent_collection_packet_invalid"); }
+            // Capture-time history validates the signed packet, but cannot reopen a
+            // deselected log. Authentication holds the agent lock through receipt commit.
+            if (envelope.ModuleId == AgentAdDcValidator.Live && payload["header"]?["channel"] is JsonValue log
+                && log.TryGetValue<string>(out var channel) && (DcCursor.Optional(channel) || channel == DcCursor.DfsReplication))
+            {
+                var current = AgentPolicyAssignments.FindCurrent(state.Assignments, envelope.ModuleId);
+                if (current?["config"]?["channels"]?[channel]?.GetValue<bool>() != true)
+                    return Reject("agent_ad_dc_channel_not_configured");
+                // Repair policies saved before channel registration was introduced.
+                if (rows.Count > 0)
+                    await Control.AgentPolicyStore.RegisterChannelsAsync(connection, transaction, [channel], ct);
+            }
             // Both names must resolve uniquely. A shared short label across domains
             // is never enough to accuse or merge two computers.
             var expectedSource=await Registry.AgentEnrollmentService.ResolveDcAsync(connection,transaction,sourceName,ct,identity.Id);

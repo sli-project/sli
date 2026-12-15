@@ -19,6 +19,7 @@ public interface IWindowsAuditApi
     string Ownership();
     string Ownership(IReadOnlyCollection<string> guids) => Ownership();
     bool IsSystem { get; }
+    Guid[] BackupKeyObjects() => throw new NotSupportedException();
     int? ReadDcSetting(string name) => throw new NotSupportedException();
     DcLdapAudit.RegistryObservation ReadLdapAudit() => new(null, null, null);
     string DcSettingIdentity(string name) => name;

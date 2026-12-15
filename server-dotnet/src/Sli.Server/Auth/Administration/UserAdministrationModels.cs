@@ -13,5 +13,6 @@ public interface IUserAdministration
     Task<IReadOnlyList<JsonElement>> ListAsync(CancellationToken ct);
     Task<JsonElement> CreateAsync(CreateUserCommand command, UserAdministrationActor actor, CancellationToken ct);
     Task<JsonElement> UpdateAsync(UpdateUserCommand command, UserAdministrationActor actor, CancellationToken ct);
+    Task<JsonElement> DeleteAsync(long id, UserAdministrationActor actor, CancellationToken ct);
     Task<JsonElement> ResetPasswordAsync(BigInteger userId, string password, UserAdministrationActor actor, CancellationToken ct);
 }

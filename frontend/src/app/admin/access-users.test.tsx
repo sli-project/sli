@@ -255,6 +255,29 @@ it.each(["viewer", "operator", "failed", "pending"])("does not request the user 
   }
 });
 
+it.each(["en", "ru"] as const)("names user actions, failures and deleted accounts in %s", async locale => {
+  setLocale(locale);
+  const original = state.fetch.getMockImplementation()!;
+  const actions = ["user_created", "user_password_reset", "password_changed", "user_role_changed",
+    "user_disabled", "user_enabled", "user_deleted"] as const;
+  const items = actions.map((action, index) => ({
+    ...audit[index], action, subject_type: "user", subject_id: 9, target_key: null,
+    details_json: { account_name: "synthetic.former" },
+  }));
+  state.fetch.mockImplementation((url: string, init?: RequestInit) => url.startsWith("/api/v1/access/audit?")
+    ? response({ items: [...items, { ...items[1], id: 10, outcome: "failed" }] }) : original(url, init));
+  mount();
+  await screen.findByText("synthetic.admin");
+  fireEvent.click(screen.getByRole("tab", { name: t("access.people.audit.title") }));
+  const table = await screen.findByRole("table", { name: t("access.people.audit.title") });
+  for (const action of actions) {
+    const row = within(table).getByText(t(`access.audit.actions.${action}`)).closest("tr")!;
+    expect(row.textContent).toContain("synthetic.former");
+    expect(row.textContent).toContain("synthetic.admin");
+  }
+  expect(within(table).getByText(t("access.audit.attemptFailed", { action: t("access.audit.actions.user_password_reset") }))).toBeTruthy();
+});
+
 it("does not attribute an API key's action to a person with the same numeric identifier", async () => {
   const original = state.fetch.getMockImplementation()!;
   state.fetch.mockImplementation((url: string, init?: RequestInit) => url.startsWith("/api/v1/access/audit?limit=100")

@@ -39,6 +39,8 @@ public static class AgentPolicyStore
         if (DcAuthSmbSettings.Consents.Any(item => value.TryGetProperty(item.Key, out var flag)
             && flag.ValueKind == JsonValueKind.True && !selected.Contains(item.Value.Group)))
             throw new AgentControlException("invalid_agent_collection_policy");
+        if (value.TryGetProperty(DcAuditPlan.BackupKeyConsent, out var backupKey) && backupKey.ValueKind == JsonValueKind.True
+            && !selected.Contains(DcAuditPlan.DpapiBackupKey)) throw new AgentControlException("invalid_agent_collection_policy");
         var allowed = DcAuditPlan.Channels(selected);
         bool manageChannels = value.TryGetProperty("audit_event_channels", out var manage) && manage.ValueKind == JsonValueKind.True;
         bool hasChannels = value.TryGetProperty("dc_audit_managed_event_channels", out var channels);
@@ -93,8 +95,31 @@ public static class AgentPolicyStore
     public static async Task SnapshotAsync(NpgsqlConnection db, NpgsqlTransaction tx, Guid agent, long revision, JsonElement modules, JsonElement control, CancellationToken ct)
     {
         var normalized = NormalizeCollectionPolicy(control);
+        // log_sources is a shared dictionary. Only the assignment grants access;
+        // keep IDs after deselection for other DCs and previously admitted packets.
+        foreach (var module in modules.EnumerateArray())
+            if (module.ValueKind == JsonValueKind.Object && module.TryGetProperty("module_id", out var id)
+                && AgentControlJson.String(id) == AdDcModule.ModuleId
+                && module.TryGetProperty("enabled", out var enabled) && enabled.ValueKind == JsonValueKind.True
+                && module.TryGetProperty("config", out var config) && config.ValueKind == JsonValueKind.Object
+                && config.TryGetProperty("channels", out var channels) && channels.ValueKind == JsonValueKind.Object)
+                await RegisterChannelsAsync(db, tx, DcCursor.AllChannels.Where(name =>
+                    channels.TryGetProperty(name, out var flag) && flag.ValueKind == JsonValueKind.True).ToArray(), ct);
         await using var query = new NpgsqlCommand("insert into sli_agent_policy_history(agent_id,revision,assigned_modules,collection_policy) values(@agent,@revision,@modules::jsonb,@control::jsonb) on conflict(agent_id,revision) do nothing", db, tx);
         query.Parameters.AddWithValue("agent", agent); query.Parameters.AddWithValue("revision", revision);
         query.Parameters.AddWithValue("modules", modules.GetRawText()); query.Parameters.AddWithValue("control", normalized.GetRawText()); await query.ExecuteNonQueryAsync(ct);
+    }
+
+    internal static async Task RegisterChannelsAsync(NpgsqlConnection db, NpgsqlTransaction tx, string[] names, CancellationToken ct)
+    {
+        if (names.Length == 0) return;
+        await using var command = new NpgsqlCommand("""
+            insert into public.log_sources(name)
+            select name from unnest(@names) as channels(name)
+            where not exists (select from public.log_sources s where s.name=channels.name)
+            order by name on conflict(name) do nothing
+            """, db, tx);
+        command.Parameters.AddWithValue("names", names);
+        await command.ExecuteNonQueryAsync(ct);
     }
 }

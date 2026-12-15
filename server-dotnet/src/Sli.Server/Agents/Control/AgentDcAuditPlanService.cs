@@ -57,6 +57,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         supported &= !requested.Contains(DcKerberosCertificateAudit.Group)
             || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcDpapiAudit.Group) || AgentDcAuditConsent.SupportsDpapi(agent);
+        supported &= !requested.Contains(DcAuditPlan.DpapiBackupKey)
+            || agent["rights_probe"]?[DcAuditPlan.BackupKeyCapability]?.GetValue<bool>() == true;
         bool firewall = requested.Any(DcFirewallAudit.Group);
         supported &= !firewall || AgentDcFirewallSupport.Supported(agent) && await AgentDcFirewallSupport.AvailableAsync(db, tx, ct);
         supported &= !requested.Any(HostIntegrityAudit.Groups.Contains)
@@ -233,6 +235,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 if (Flag("manage_domain_root_sacl")) rows.Add(Requirement(WindowsAuditManager.DomainRootRequirement));
                 if (Flag("audit_gpo_children_sacl")) rows.Add(Setting("gpo_children_sacl"));
             }
+            if (task == DcAuditPlan.DpapiBackupKey) rows.Add(Setting(DcAuditPlan.DpapiBackupKey));
             if (task == "directory_changes" && Flag("audit_replication_rights_sacl")) rows.Add(Setting("replication_rights_sacl"));
             if (task == DcLdapAudit.Group)
             {
@@ -394,6 +397,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         if (Wants("audit_process_command_line") && !groups.Contains("processes")
             || (Wants("audit_powershell_script_block") || Wants("audit_powershell_modules")) && !groups.Contains("powershell")
             || (Wants("manage_domain_root_sacl") || Wants("audit_gpo_children_sacl")) && !hasDirectoryScope
+            || input.TryGetProperty(DcAuditPlan.BackupKeyConsent, out _) && !groups.Contains(DcAuditPlan.DpapiBackupKey)
             || Wants("audit_replication_rights_sacl") && !groups.Contains("directory_changes"))
             throw Invalid();
         if (DcAuthSmbSettings.Consents.Any(item => input.TryGetProperty(item.Key, out _) && !groups.Contains(item.Value.Group)))
@@ -424,7 +428,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
     }
 
     internal static readonly string[] OptionalPlanFlags = ["audit_event_channels", "audit_powershell_script_block",
-        "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", .. DcAuthSmbSettings.Consents.Keys];
+        "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", DcAuditPlan.BackupKeyConsent, .. DcAuthSmbSettings.Consents.Keys];
     private static readonly string[] WindowsFlags = ["manage_windows_audit", .. OptionalPlanFlags,
         "audit_process_command_line", "manage_domain_root_sacl"];
 

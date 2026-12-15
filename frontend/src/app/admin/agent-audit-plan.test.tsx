@@ -27,6 +27,36 @@ const plan: AgentAuditPlan = {
     flags: [], requirements: [], event_channels_before: ["Microsoft-Windows-TaskScheduler/Operational"],
     event_channels_after: ["Microsoft-Windows-TaskScheduler/Operational"] },
 };
+it("requires a capable DC and explicit permission to audit or restore backup keys", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const group = "dpapi_backup_key_sacl";
+  const form = (value: AgentItem) => <AgentAuditPlanControls agent={value} options={[{ group, managed_event_channels: [] }]}
+    canManage timeZone="UTC" onSaved={vi.fn()}/>;
+  const view = render(form(agent));
+  expect(checkbox("agents.auditPlan.dpapi_backup_key_sacl")).toHaveProperty("disabled", true);
+  const dc = { ...agent, dc_dpapi_backup_key_v1: true };
+  view.rerender(form(dc));
+  fireEvent.click(checkbox("agents.auditPlan.dpapi_backup_key_sacl"));
+  fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+  const consent = checkbox("agents.auditPlan.audit_dpapi_backup_key_sacl");
+  expect(consent).toHaveProperty("checked", false);
+  fireEvent.click(consent);
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledWith(expect.objectContaining({
+    groups: [group], windows: { audit_dpapi_backup_key_sacl: true },
+  })));
+  view.unmount();
+  render(form({ ...dc, collection_policy: { ...agent.collection_policy!, audit_dpapi_backup_key_sacl: true } }));
+  fireEvent.click(checkbox("agents.auditPlan.dpapi_backup_key_sacl"));
+  fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+  fireEvent.click(screen.getByRole("checkbox", { name: t("agents.auditPlan.revokeSetting",
+    { name: t("agents.auditPlan.audit_dpapi_backup_key_sacl") }) }));
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenLastCalledWith(expect.objectContaining({
+    groups: [group], windows: { audit_dpapi_backup_key_sacl: false },
+  })));
+});
+
 const managedOptions: AgentAuditPlanOption[] = [
   { group: "powershell", managed_event_channels: ["Microsoft-Windows-PowerShell/Operational"] },
   { group: "replication", managed_event_channels: ["Directory Service"] },

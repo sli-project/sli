@@ -53,6 +53,7 @@ public sealed class ReportKeyLifecycleTests
         { var user = await inner.CreateAsync(command, actor, ct); Id = user.GetProperty("id").GetInt64(); return user; }
         public Task<JsonElement> UpdateAsync(UpdateUserCommand command, UserAdministrationActor actor, CancellationToken ct) => inner.UpdateAsync(command, actor, ct);
         public Task<IReadOnlyList<JsonElement>> ListAsync(CancellationToken ct) => inner.ListAsync(ct);
+        public Task<JsonElement> DeleteAsync(long id, UserAdministrationActor actor, CancellationToken ct) => inner.DeleteAsync(id, actor, ct);
         public Task<JsonElement> ResetPasswordAsync(BigInteger userId, string password, UserAdministrationActor actor, CancellationToken ct) => inner.ResetPasswordAsync(userId, password, actor, ct);
     }
     private sealed class FailSecondAssignment(IReportAssignmentWriter inner) : IReportAssignmentWriter
