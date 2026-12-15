@@ -258,7 +258,7 @@ public sealed class AgentCollectionProfileTests
     [InlineData(4794,true,true)]
     [InlineData(5137,true,true)]
     [InlineData(5141,true,true)]
-    [InlineData(4634,false,false)]
+    [InlineData(4634,true,true)]
     [InlineData(4772,false,false)]
     [InlineData(4663,false,false)]
     public void Both_profiles_collect_only_table_events_that_the_server_accepts(int id,bool beta,bool full)

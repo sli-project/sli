@@ -142,6 +142,37 @@ public sealed class AgentDcPolicyUpgradeTests
     }
 
     [Fact]
+    public void Upgrade_replaces_retired_logon_ids_once_and_clears_the_watch_gap()
+    {
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        var config = agent["assigned_modules"]![0]!["config"]!;
+        agent["policy_revision"] = 11L;
+        config["policy_revision"] = "11";
+        var ids = config["allow_event_ids"]!.AsArray();
+        ids.Remove(ids.Single(id => id!.GetValue<int>() == 4634));
+        ids.Add(4773);
+        var now = DateTimeOffset.UtcNow;
+        Assert.Contains(SetupCollectionHealth.DcDetectionGaps(agent, [], now)!,
+            gap => gap!["rule"]!.ToString() == "qw.account-watch");
+
+        var updated = AgentEnrollmentService.UpgradeDcPolicy(agent, DcAuditPlan.CoreGroups)!;
+        var delivered = Deliver(updated);
+        Assert.Equal(12, delivered.Revision);
+        var dc = AdDcConfig.Parse(delivered.AdDc, EventCatalog.Load());
+        Assert.Equal("12", dc.PolicyRevision);
+        Assert.Contains(4634, dc.AllowEventIds!);
+        Assert.DoesNotContain(4773, dc.AllowEventIds!);
+        Assert.DoesNotContain(SetupCollectionHealth.DcDetectionGaps(updated, [], now)!,
+            gap => gap!["rule"]!.ToString() == "qw.account-watch");
+        Assert.Null(AgentEnrollmentService.UpgradeDcPolicy(updated, DcAuditPlan.CoreGroups));
+
+        ids.Add(4634);
+        var removalOnly = AgentEnrollmentService.UpgradeDcPolicy(agent, DcAuditPlan.CoreGroups)!;
+        Assert.DoesNotContain(4773, AdDcConfig.Parse(Deliver(removalOnly).AdDc, EventCatalog.Load()).AllowEventIds!);
+        Assert.Null(AgentEnrollmentService.UpgradeDcPolicy(removalOnly, DcAuditPlan.CoreGroups));
+    }
+
+    [Fact]
     public void Backup_key_auditing_is_explicit_and_survives_an_older_agent_check_in()
     {
         var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;

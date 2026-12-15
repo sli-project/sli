@@ -89,9 +89,9 @@ public class AdDcModuleTests
             Assert.Equal(CanonicalJson.Serialize(expectedAfter), CanonicalJson.Serialize(sample.CursorAfter.ToJson()));
             // Keep the existing backlog/error/reset inputs; assert the new collection behaviour.
             var priorRecords = JsonNode.Parse(expected["payload_canonical"]!.GetValue<string>())!["records"]!.AsArray();
-            var removed = priorRecords.Count(record => record!["payload"]!["event_id"]!.GetValue<int>() is 4634 or 6013 or 1162);
+            var removed = priorRecords.Count(record => record!["payload"]!["event_id"]!.GetValue<int>() is 6013 or 1162);
             Assert.Equal(priorRecords.Count - removed, sample.Payload["records"]!.AsArray().Count);
-            Assert.DoesNotContain(sample.Payload["records"]!.AsArray(), record => record!["payload"]!["event_id"]!.GetValue<int>() is 4634 or 6013 or 1162);
+            Assert.DoesNotContain(sample.Payload["records"]!.AsArray(), record => record!["payload"]!["event_id"]!.GetValue<int>() is 6013 or 1162);
             Assert.Equal(expected["module_version"]!.GetValue<string>(), sample.ModuleVersion);
             Assert.Equal(expected["policy_revision"]!.GetValue<string>(), sample.PolicyRevision);
             Assert.Equal(removed > 0 ? "filtered" : expected["continuity_state"]!.GetValue<string>(), sample.ContinuityState);
@@ -119,8 +119,10 @@ public class AdDcModuleTests
         Assert.False(Catalog.Contains("Security", provider, 4773));
     }
 
-    [Fact]
-    public void RaisedCorePolicyDeliversSecurity4907()
+    [Theory]
+    [InlineData(4907)]
+    [InlineData(4634)]
+    public void RaisedCorePolicyDeliversSecurityEvent(int eventId)
     {
         var ids = DcAuditPlan.EventIds(DcAuditPlan.CoreGroups);
         Assert.InRange(ids.Length, 1, 512);
@@ -133,7 +135,7 @@ public class AdDcModuleTests
         };
         string xml = $"""
             <Event xmlns="{EventXml.Namespace}"><System><Provider Name="Microsoft-Windows-Security-Auditing"/>
-            <EventID>4907</EventID><EventRecordID>27</EventRecordID>
+            <EventID>{eventId}</EventID><EventRecordID>27</EventRecordID>
             <TimeCreated SystemTime="{Iso8601.Format(Helpers.Now.AddMinutes(-1))}"/><Channel>Security</Channel>
             <Computer>dc.example.test</Computer></System></Event>
             """;
@@ -141,7 +143,7 @@ public class AdDcModuleTests
             ["rows"] = new JsonArray(new JsonObject { ["xml"] = xml, ["bookmark"] = "bookmark-27" }) } };
         var sample = Module(source, settings).Collect(null, Helpers.Now, "Security").Sample!;
         Assert.Equal(0, sample.FilteredCount);
-        Assert.Equal(4907, Assert.Single(sample.Payload["records"]!.AsArray())!["payload"]!["event_id"]!.GetValue<int>());
+        Assert.Equal(eventId, Assert.Single(sample.Payload["records"]!.AsArray())!["payload"]!["event_id"]!.GetValue<int>());
     }
 
     [Fact]

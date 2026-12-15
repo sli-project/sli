@@ -9,7 +9,7 @@ namespace Sli.Server.Semantic;
 internal sealed partial class SemanticProduction
 {
     internal static readonly int[] AccountAuthentication = [4624, 4625, 4768, 4769, 4771, 4776];
-    internal static readonly int[] AccountWatch = [.. AccountAuthentication, 4647, 4648, 4672, 4740, 4767, 4770,
+    internal static readonly int[] AccountWatch = [.. AccountAuthentication, 4634, 4647, 4648, 4672, 4740, 4767, 4770,
         4720, 4722, 4725, 4726, 4738, 4781, 4723, 4724, 4728, 4732, 4756, 4729, 4733, 4757];
     private static string Digest(JsonNode? value) => Password.PasswordJson.Hash(value);
     internal static JsonObject Definition(string rule, JsonObject scope, string? agent = null, JsonObject? config = null)

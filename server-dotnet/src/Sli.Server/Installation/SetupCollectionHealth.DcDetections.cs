@@ -37,7 +37,7 @@ public static partial class SetupCollectionHealth
     private static string? Subcategory(int code) => code switch
     {
         4624 or 4625 or 4648 => "logon",
-        4647 => "logoff",
+        4634 or 4647 => "logoff",
         4672 => "special_logon",
         4768 or 4771 => "kerberos_authentication_service",
         4769 or 4770 => "kerberos_service_ticket_operations",

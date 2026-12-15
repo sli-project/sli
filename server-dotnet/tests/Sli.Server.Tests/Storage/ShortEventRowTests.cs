@@ -89,9 +89,18 @@ public sealed class ShortEventRowTests
     }
 
     [Fact]
+    public void Logoff_retains_the_watched_account_and_session()
+    {
+        var row = Project(Native(4634, new() { ["TargetUserSid"] = TargetSid, ["TargetLogonId"] = "0x123" }))!;
+        Assert.Equal(TargetSid, row.Actor);
+        Assert.Equal("0x123", row.Fields["LogonId"]);
+    }
+
+    [Fact]
     public void Excluded_unlisted_and_same_number_from_another_provider_have_no_short_row()
     {
-        Assert.Null(Project(Native(4634)));
+
+        Assert.Null(Project(Native(4772)));
         Assert.Null(Project(Native(65000)));
         Assert.Null(Project(Native(33, channel: "System", provider: "volsnap")));
         Assert.Null(Project(Native(4720, provider: "synthetic-provider")));

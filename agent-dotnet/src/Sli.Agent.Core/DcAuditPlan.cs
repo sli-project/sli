@@ -59,7 +59,7 @@ public static class DcAuditPlan
 
     public static readonly IReadOnlyDictionary<string, DcAuditGroup> Groups = new Dictionary<string, DcAuditGroup>(StringComparer.Ordinal)
     {
-        ["logons"] = new(["Security"], [4624,4625,4647,4648,4672,4768,4769,4770,4771,4776],
+        ["logons"] = new(["Security"], [4624,4625,4634,4647,4648,4672,4768,4769,4770,4771,4776],
             [Item("logon","9215",3,[1,2,3]), Item("logoff","9216",1), Item("special_logon","921b",1),
              Item("kerberos_authentication_service","9242",3,[1,2,5]),
              Item("kerberos_service_ticket_operations","9240",3,[4]), Item("credential_validation","923f",3,[1,2])]),

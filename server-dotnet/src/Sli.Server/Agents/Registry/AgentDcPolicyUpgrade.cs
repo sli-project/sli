@@ -47,12 +47,26 @@ public sealed partial class AgentEnrollmentService
         // profile and the exclusions for opt-in IDs on shared channels.
         var change = AgentDcAuditPlanService.Plan(config, control, JsonSerializer.SerializeToElement(core),
             JsonSerializer.SerializeToElement<object?>(null));
-        if (added.Length == 0 && change.Config is null) return null;
+        var updated = change.Config;
+        // Planned filters are flat. Replace the core portion but retain only
+        // those optional IDs that the administrator already allowed.
+        if ((updated ?? config)["allow_event_ids"] is JsonArray stored)
+        {
+            var optional = DcAuditPlan.EventIds(selected.Except(DcAuditPlan.CoreGroups));
+            var oldIds = stored.Select(node => node!.GetValue<int>()).ToHashSet();
+            var shipped = DcAuditPlan.EventIds(core).Union(oldIds.Intersect(optional)).ToHashSet();
+            if (!shipped.SetEquals(oldIds))
+            {
+                updated ??= config.DeepClone().AsObject();
+                updated["allow_event_ids"] = JsonSerializer.SerializeToNode(shipped.Order());
+            }
+        }
+        if (added.Length == 0 && updated is null) return null;
         var id = Guid.Parse(agent["id"]!.ToString());
         if (added.Length > 0) SelectCoreGroups(control, id, selected.Concat(added));
         long current = agent["policy_revision"]!.GetValue<long>();
         long revision = AgentModuleAssignmentRules.NextRevision(current, current);
-        if (change.Config is { } updated)
+        if (updated is not null)
         {
             updated["policy_revision"] = revision.ToString(CultureInfo.InvariantCulture);
             live["config"] = AgentAdDcValidator.NormalizePolicy(updated, false);
