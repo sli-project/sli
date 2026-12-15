@@ -1420,7 +1420,7 @@
   "reports.v2.ad.infrastructure.controls.dc.netlogon.label": "Общая папка сценариев входа",
   "reports.v2.ad.infrastructure.controls.dc.dns.label": "DNS",
   "reports.v2.ad.infrastructure.controls.dc.security_updates.label": "Обновления безопасности контроллера",
-  "reports.v2.ad.infrastructure.controls.dc.security_updates.finding": "Версия Windows на {name} ниже требуемой.",
+  "reports.v2.ad.infrastructure.controls.dc.security_updates.finding": "Не установлено обновление безопасности {kb}",
   "reports.v2.ad.infrastructure.controls.dc.security_updates.threat": "На контроллере отсутствуют исправления безопасности LDAP и доменных служб Active Directory.",
   "reports.v2.ad.infrastructure.controls.dc.security_updates.action": "Установите на {name} указанное накопительное обновление или более позднее.",
   "reports.v2.ad.infrastructure.controls.dc.operating_system.label": "Версия ОС контроллера",

@@ -149,7 +149,7 @@ internal static class AdInfrastructure
         return lowestMaximum < 7 && maximums.Contains(10) ? null : lowestMaximum;
     }
 
-    static void AddFinding(JsonObject row, JsonObject attrs, JsonObject messages, int maxAgeDays, int? functionalLevel)
+    static void AddFinding(JsonObject row, JsonObject attrs, JsonObject messages, int maxAgeDays, int? functionalLevel, string? kb)
     {
         string control = row.Text("control_id")!;
         string ObjectText(string? value) => string.IsNullOrWhiteSpace(value)
@@ -179,6 +179,11 @@ internal static class AdInfrastructure
             name, domain, controller, shortName, days = maxAgeDays, value = row.Text("actual_value"),
             level = functionalLevel is null ? null : functionalLevel == 10 ? "2025" : FunctionalVersions[functionalLevel.Value],
         });
+        if (kb is not null)
+        {
+            arguments["kb"] = kb;
+            row["severity"] = "high";
+        }
         bool dnsDomainKnown = Regex.IsMatch(domain, @"\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\z",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
         bool disabled = control == "password.lockout_threshold" && row.Text("actual_value") == "0";
@@ -272,10 +277,11 @@ internal static class AdInfrastructure
                 var row = (JsonObject)template.DeepClone();
                 if (field == "dc_patch")
                 {
-                    if (patch.Requirement is not null && patch.Kb is { } kb)
+                    if (patch.Requirement is not null && patch.Level is { Kb: { } kb, Source: { } url })
                     {
                         row["expected_condition"] = patch.Requirement;
-                        row["basis"] = Obj(new { source = "microsoft", title = $"Microsoft {kb}", excerpt = kb });
+                        string excerpt = $"OS Build {attrs[field]!["build"]}.{patch.Level.MinimumUbr}";
+                        row["basis"] = Obj(new { source = "microsoft", title = $"Microsoft {kb}", url, excerpt });
                     }
                     else row.Remove("basis");
                 }
@@ -308,7 +314,7 @@ internal static class AdInfrastructure
                     row["expected_condition"] = $"Windows Server {version}";
                     messages.Remove("expected_condition");
                 }
-                if (qualification == "failed") AddFinding(row, attrs, messages, days, functionalLevel);
+                if (qualification == "failed") AddFinding(row, attrs, messages, days, functionalLevel, patch.Level?.Kb);
                 if (field == "dns_state" && (qualification is "passed" or "failed"))
                 {
                     var message = AdPresentation.Message($"reports.v2.ad.infrastructure.controls.dc.dns.fact.{qualification}")!;

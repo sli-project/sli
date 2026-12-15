@@ -37,6 +37,8 @@ PUBLIC_HOSTS = {
     "schemas.microsoft.com", "manifests.microsoft.com", "www.w3.org", "raw.githubusercontent.com",
 }
 AD_CONTROL_CATALOG = "server-dotnet/src/Sli.Server/Ad/control-templates.json"
+DC_PATCH_LEVEL = "server-dotnet/src/Sli.Server/Ad/DcPatchLevel.cs"
+DC_KB_SOURCE_CHECK = '|| source != $"https://support.microsoft.com/en-us/help/{kb[2..]}"))'
 AD_CONTROL_REFERENCE_URLS = {
     "https://support.microsoft.com/en-us/topic/2020-2023-and-2024-ldap-channel-binding-and-"
     "ldap-signing-requirements-for-windows-kb4520412-ef185fb8-00f7-167d-744c-f299a66fc00a",
@@ -96,6 +98,9 @@ def findings(path: str, source: str) -> list[str]:
             reference = re.fullmatch(r'\s*"url"\s*:\s*"([^"]+)"\s*,?\s*', line)
             if reference and reference[1] in AD_CONTROL_REFERENCE_URLS:
                 hosts.discard(urlsplit(reference[1]).hostname)
+        # Only the exact KB source comparison is a public reference, never a host default.
+        if path == DC_PATCH_LEVEL and line.strip() == DC_KB_SOURCE_CHECK:
+            hosts.discard("support.microsoft.com")
         if any(host not in identifiers and not allowed_host(host) for host in hosts):
             result.append(f"{path}:{number}:embedded_host")
     return result

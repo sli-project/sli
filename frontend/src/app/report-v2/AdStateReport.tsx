@@ -136,6 +136,7 @@ function CheckPanel({ row, close }: { row: Row; close: () => void }) {
   const sectionHeading = { margin: "0 0 var(--sli-space-1)", color: "var(--sli-text-muted)", fontSize: "var(--sli-text-sm)" };
   return <DetailDrawer open inline inlineDialog onClose={close} title={<><ResultSign row={row}/>{" "}{label(row)} · {name}</>}
     footer={controller ? <a className="sli-ds-link" href={withReturnTo(`/app/entities/${controller}`, returnUrl.pathname + returnUrl.search)}>{copy("controller_card", { name })}</a> : undefined}>
+    {status === "failed" && row.severity ? <SeverityBadge severity={row.severity}/> : null}
     {status === "failed" ? ([["finding", "what_found"], ["threat", "what_risk"], ["action", "what_action"]] as const).map(([field, heading]) => {
       const value = text(row[field]);
       return value ? <section key={field} style={{ overflowWrap: "anywhere" }}><h3 style={sectionHeading}>{copy(heading)}</h3>{value}</section> : null;

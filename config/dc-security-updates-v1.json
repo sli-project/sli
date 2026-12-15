@@ -2,10 +2,27 @@
   "version": 1,
   "release": "2026-11",
   "cves": ["CVE-2026-119958", "CVE-2026-118146"],
+  "source": "https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/2026-Nov",
   "versions": [
-    { "server": "2016", "build": 14393, "minimum_ubr": null, "kb": null },
-    { "server": "2019", "build": 17763, "minimum_ubr": null, "kb": null },
-    { "server": "2022", "build": 20348, "minimum_ubr": null, "kb": null },
-    { "server": "2025", "build": 26100, "minimum_ubr": null, "kb": null }
+    {
+      "server": "2016", "build": 14393, "minimum_ubr": 9688, "kb": "KB5131291",
+      "source": "https://support.microsoft.com/en-us/help/5131291"
+    },
+    {
+      "server": "2019", "build": 17763, "minimum_ubr": 9487, "kb": "KB5131085",
+      "source": "https://support.microsoft.com/en-us/help/5131085"
+    },
+    {
+      "server": "2022", "build": 20348, "minimum_ubr": 5870, "kb": "KB5131090",
+      "source": "https://support.microsoft.com/en-us/help/5131090"
+    },
+    {
+      "server": "2025", "build": 26100, "minimum_ubr": 33822, "kb": "KB5131080",
+      "source": "https://support.microsoft.com/en-us/help/5131080",
+      "hotpatch": {
+        "ubr": 33730, "kb": "KB5131077",
+        "source": "https://support.microsoft.com/en-us/help/5131077"
+      }
+    }
   ]
 }

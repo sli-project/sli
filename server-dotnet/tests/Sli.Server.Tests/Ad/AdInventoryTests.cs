@@ -156,36 +156,69 @@ public sealed class AdInventoryTests
     }
 
     [Theory]
-    [InlineData(0, "failed")]
-    [InlineData(999, "failed")]
-    [InlineData(1000, "passed")]
-    [InlineData(1001, "passed")]
-    public void Dc_security_updates_compare_numeric_revisions_and_cite_the_required_kb(int ubr, string result)
+    [InlineData(14393, 9688, "KB5131291")]
+    [InlineData(17763, 9487, "KB5131085")]
+    [InlineData(20348, 5870, "KB5131090")]
+    [InlineData(26100, 33822, "KB5131080")]
+    public void Dc_security_updates_compare_numeric_revisions_and_cite_the_required_kb(int build, int minimum, string kb)
+    {
+        foreach (int ubr in new[] { 0, minimum - 1, minimum, minimum + 1 })
+        {
+            var patch = new JsonObject { ["build"] = build, ["ubr"] = ubr, ["last_install_utc"] = "2026-11-10T01:02:03Z" };
+            var dc = HealthEntity(1, "ad_computer", "dc01.example.test",
+                new() { ["infrastructure_role"] = "domain_controller", ["dc_patch"] = patch });
+            var row = Assert.Single(AdInfrastructure.Compose([dc], new() { ["view"] = "domain_controllers" }));
+            bool failed = ubr < minimum;
+            Assert.Equal(failed ? "failed" : "passed", row.Text("qualification"));
+            Assert.Equal(failed ? "high" : null, row.Text("severity"));
+            Assert.Equal($"{build}.{ubr} · 2026-11-10", row.Text("actual_text"));
+            Assert.Equal($"≥ {build}.{minimum} ({kb})", row.Text("expected_condition"));
+            var basis = Assert.IsType<JsonObject>(row["basis"]);
+            Assert.Equal("microsoft", basis.Text("source"));
+            Assert.Equal($"Microsoft {kb}", basis.Text("title"));
+            Assert.Equal($"OS Build {build}.{minimum}", basis.Text("excerpt"));
+            Assert.Equal($"https://support.microsoft.com/en-us/help/{kb[2..]}", basis.Text("url"));
+            foreach (bool english in new[] { true, false })
+            {
+                var payload = new JsonObject { ["report_key"] = "ad.infrastructure", ["items"] = new JsonArray(row.DeepClone()) };
+                var localized = Sli.Server.Reporting.V2.ReportPresentation.Apply(payload, english)["items"]![0]!;
+                Assert.Equal(english ? "Domain controller security updates" : "Обновления безопасности контроллера", localized.Text("label"));
+                string finding = english ? $"Security update {kb} is not installed" : $"Не установлено обновление безопасности {kb}";
+                Assert.Equal(failed ? finding : null, localized.Text("finding"));
+                Assert.Equal(failed, localized.Text("action")?.Contains("dc01.example.test") == true);
+                Assert.Equal(row.Text("expected_condition"), localized.Text("expected_condition"));
+            }
+        }
+    }
+
+    [Fact]
+    public void Dc_security_updates_recognize_the_server_2025_hotpatch_without_lowering_the_cumulative_threshold()
+    {
+        var patch = new JsonObject { ["build"] = 26100, ["ubr"] = 33730 };
+        var result = DcPatchLevel.Evaluate(patch, DcPatchLevel.Shipped);
+        Assert.Equal("passed", result.Result);
+        Assert.Equal("26100.33730 (KB5131077)", result.Requirement);
+        patch["ubr"] = 33729;
+        Assert.Equal("failed", DcPatchLevel.Evaluate(patch, DcPatchLevel.Shipped).Result);
+    }
+
+    [Fact]
+    public void Dc_security_updates_show_the_observation_without_a_verdict_when_no_threshold_is_available()
     {
         var levels = DcPatchLevel.Load(JsonNode.Parse("""
-            {"version":1,"versions":[{"server":"2022","build":20348,"minimum_ubr":1000,"kb":"KB0000001"}]}
+            {"version":1,"versions":[{"server":"2022","build":20348,"minimum_ubr":null,"kb":null}]}
             """)!.AsObject());
-        var patch = new JsonObject { ["build"] = 20348, ["ubr"] = ubr, ["last_install_utc"] = "2026-11-01T01:02:03Z",
-            ["product_name"] = "Windows Server 2022 Standard", ["edition_id"] = "ServerStandard" };
-        var dc = HealthEntity(1, "ad_computer", "dc01.example.test",
-            new() { ["infrastructure_role"] = "domain_controller", ["dc_patch"] = patch });
-        var row = Assert.Single(AdInfrastructure.Compose([dc], new() { ["view"] = "domain_controllers" }, patchLevels: levels));
-        Assert.Equal(result, row.Text("qualification"));
-        Assert.Equal($"20348.{ubr} · 2026-11-01", row.Text("actual_text"));
-        Assert.Equal("≥ 20348.1000 (KB0000001)", row.Text("expected_condition"));
-        var basis = Assert.IsType<JsonObject>(row["basis"]);
-        Assert.Equal("microsoft", basis.Text("source"));
-        Assert.Equal("Microsoft KB0000001", basis.Text("title"));
-        Assert.Equal("KB0000001", basis.Text("excerpt"));
-        Assert.False(basis.ContainsKey("url"));
-        foreach (bool english in new[] { true, false })
+        var dc = HealthEntity(1, "ad_computer", "dc01.example.test", new()
         {
-            var payload = new JsonObject { ["report_key"] = "ad.infrastructure", ["items"] = new JsonArray(row.DeepClone()) };
-            var localized = Sli.Server.Reporting.V2.ReportPresentation.Apply(payload, english)["items"]![0]!;
-            Assert.Equal(english ? "Domain controller security updates" : "Обновления безопасности контроллера", localized.Text("label"));
-            Assert.Equal(result == "failed", localized.Text("action")?.Contains("dc01.example.test") == true);
-            Assert.Equal(row.Text("expected_condition"), localized.Text("expected_condition"));
-        }
+            ["infrastructure_role"] = "domain_controller",
+            ["dc_patch"] = new JsonObject { ["build"] = 20348, ["ubr"] = 1234 },
+        });
+        var row = Assert.Single(AdInfrastructure.Compose([dc], new(), patchLevels: levels));
+        Assert.Equal("20348.1234", row.Text("actual_text"));
+        Assert.Equal("not_evaluated", row.Text("qualification"));
+        Assert.Null(row["finding"]);
+        Assert.Null(row["severity"]);
+        Assert.Null(row["basis"]);
     }
 
     [Fact]
@@ -237,7 +270,7 @@ public sealed class AdInventoryTests
     {
         Assert.NotEmpty(DcPatchLevel.Shipped);
         var table = JsonNode.Parse("""
-            {"version":1,"versions":[{"server":"2022","build":20348,"minimum_ubr":1000,"kb":"KB0000001"}]}
+            {"version":1,"versions":[{"server":"2022","build":20348,"minimum_ubr":1000,"kb":"KB0000001","source":"https://support.microsoft.com/en-us/help/0000001"}]}
             """)!.AsObject();
         var versions = table["versions"]!.AsArray();
         versions.Add(versions[0]!.DeepClone());
@@ -247,6 +280,9 @@ public sealed class AdInventoryTests
         versions[1]!["build"] = 20348;
         Assert.Throws<InvalidDataException>(() => DcPatchLevel.Load(table));
         versions.RemoveAt(1);
+        versions[0]!["source"] = "https://support.microsoft.com/en-us/help/0000002";
+        Assert.Throws<InvalidDataException>(() => DcPatchLevel.Load(table));
+        versions[0]!["source"] = "https://support.microsoft.com/en-us/help/0000001";
         foreach (string? invalid in new[] { "KB123", "KB0000001/extra", "kb0000001", null })
         {
             versions[0]!["kb"] = invalid;
