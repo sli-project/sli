@@ -44,6 +44,7 @@ public static class DcAuditPlan
     public const string BackupKeyConsent = "audit_dpapi_backup_key_sacl";
     public const string BackupKeyHeader = "X-SLI-DC-DPAPI-Backup-Key";
     public const string BackupKeyCapability = "dc_dpapi_backup_key_v1";
+    public static bool IsBackupKeySetting(string name) => name == DpapiBackupKey || IsBackupKeyObject(name);
     public static bool IsBackupKeyObject(string name) => name.StartsWith(DpapiBackupKey + "/", StringComparison.Ordinal)
         && Guid.TryParseExact(name.AsSpan(DpapiBackupKey.Length + 1), "D", out _);
     public const string ReplicationRights = "replication_rights_sacl";

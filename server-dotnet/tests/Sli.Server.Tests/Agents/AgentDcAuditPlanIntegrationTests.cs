@@ -62,6 +62,43 @@ public sealed class AgentDcAuditPlanIntegrationTests
     }
 
     [Fact]
+    public void Backup_key_inventory_refreshes_during_audit_cache_and_accepts_only_guids()
+    {
+        var id = Guid.NewGuid().ToString();
+        var now = DateTimeOffset.Parse("2026-12-15T00:00:00Z");
+        const string group = DcAuditPlan.DpapiBackupKey;
+        var policy = new JsonObject { ["manage_windows_audit"] = true, ["dc_audit_groups"] = new JsonArray(group),
+            [DcAuditPlan.BackupKeyConsent] = true };
+        var assignment = new AgentPolicy(3, CollectionControl.Parse(policy), [], new JsonObject(), null, null);
+        policy[AgentDcAuditConsent.RegistrationKey] = id;
+        var agent = new JsonObject {
+            ["id"] = id, ["machine_role"] = "domain_controller", ["policy_revision"] = 3L,
+            ["collection_policy"] = policy, ["rights_probe"] = new JsonObject {
+                ["dc_audit_client_v1"] = true, [DcAuditPlan.BackupKeyCapability] = true },
+            ["assigned_modules"] = new JsonArray(new JsonObject {
+                ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true, ["config"] = new JsonObject() }),
+        };
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var api = new ObservedWindows();
+            var audit = new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api);
+            JsonNode Setting(JsonObject report) => report["dc_settings"]!.AsArray().Single(row => row!["name"]!.ToString() == group)!;
+            var empty = Setting(AgentWindowsAuditReport.Prepare(agent, audit.Reconcile(assignment, now), now).State);
+            Assert.Equal("ok", empty["state"]!.ToString());
+            Assert.Empty(empty[DcBackupKeyAudit.Inventory]!.AsArray());
+            api.Keys = [Guid.NewGuid()];
+            now = now.AddMinutes(3);
+            var later = audit.Reconcile(assignment, now);
+            var saved = Setting(AgentWindowsAuditReport.Prepare(agent, later, now).State);
+            Assert.Equal(api.Keys[0], Assert.Single(DcBackupKeyAudit.ReadInventory(saved[DcBackupKeyAudit.Inventory])!));
+            Setting(later["windows_audit"]!.AsObject())[DcBackupKeyAudit.Inventory] = new JsonArray("invalid");
+            Assert.Throws<AgentControlException>(() => AgentWindowsAuditReport.Prepare(agent, later, now));
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
     public void Preview_digest_changes_when_observed_state_changes_and_ignores_timestamps()
     {
         var plan = new JsonObject { ["groups"] = new JsonArray("dns") };
@@ -825,6 +862,8 @@ public sealed class AgentDcAuditPlanIntegrationTests
 
     private sealed class ObservedWindows : IWindowsAuditApi
     {
+        public Guid[] Keys { get; set; } = [];
+        public Guid[] BackupKeyObjects() => Keys;
         private readonly Dictionary<string, int> masks = [];
         private readonly Dictionary<string, int?> settings = new() { [DcAuditPlan.ScriptBlock] = null };
         public List<string> Writes { get; } = [];

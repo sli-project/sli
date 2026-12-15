@@ -73,7 +73,8 @@ internal static class DcAuditEvents
 
     private static string? Target(DetectionRow row) => row.EventId switch
     {
-        4662 => DcBackupKeyAudit.ReadObject(row.Get("ObjectName"), row.Get("ObjectType"), row.Get("AccessMask"), row.Get("keywords")),
+        4662 => DcBackupKeyAudit.ReadObject(row.Get("ObjectName"), row.Get("ObjectType"), row.Get("AccessMask"), row.Get("keywords"),
+            Guid.TryParseExact(row.Get("BackupKeyGuid"), "D", out var id) ? new HashSet<Guid> { id } : null),
         104 => Label(row.Get("Channel")),
         4702 => Label(row.Get("TaskName")),
         4704 or 4705 or 4912 => Label(row.Get("TargetUserName")) ?? Label(row.Get("TargetSid")),

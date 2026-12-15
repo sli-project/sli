@@ -1,3 +1,4 @@
+using System.Security.AccessControl;
 using System.Text.Json.Nodes;
 using Sli.Agent.Core;
 using Sli.Agent.Tests.Support;
@@ -18,6 +19,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         public Dictionary<string,int?> Settings { get; } = new() { [DcAuditPlan.ScriptBlock] = null };
         public List<string> Writes { get; } = [];
         public Dictionary<string, string> Secrets { get; } = [];
+        public Guid SecretClass { get; } = Guid.NewGuid();
         public Dictionary<string, string> Names { get; } = [];
         public Exception? SearchFailure { get; set; }
         public Exception? WriteFailure { get; set; }
@@ -26,7 +28,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         public Guid[] BackupKeyObjects()
         {
             if (SearchFailure is not null) throw SearchFailure;
-            return Secrets.Keys.Where(key => DcBackupKeyAudit.ReadObject(Names[key], "secret", "0x110", null) != null)
+            return Secrets.Keys.Where(DcAuditPlan.IsBackupKeyObject).Where(key => DcBackupKeyAudit.ReadObject(Names[key], "secret", "0x110", null) != null)
                 .Select(key => Guid.Parse(key.Split('/')[1])).ToArray();
         }
         public List<string> Reads { get; } = [];
@@ -51,7 +53,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         public int? ReadDcSetting(string name)
         {
             Reads.Add(name);
-            if (OperatingSystem.IsWindows() && Secrets.TryGetValue(name, out string? sddl)) return WindowsAuditApi.DirectoryAuditMask(name, sddl);
+            if (OperatingSystem.IsWindows() && Secrets.TryGetValue(name, out string? sddl)) return WindowsAuditApi.DirectoryAuditMask(name, sddl, SecretClass);
             return name == Absent ? throw new NotSupportedException() : Settings.GetValueOrDefault(name, 0);
         }
         public string DcSettingOwnership(string name) => Owner;
@@ -62,7 +64,7 @@ public sealed class DcWindowsAuditTests : IDisposable
             Writes.Add(name);
             if (IgnoreWrites) return;
             if (OperatingSystem.IsWindows() && Secrets.TryGetValue(name, out string? sddl))
-                Secrets[name] = WindowsAuditApi.WithDirectoryMask(name, sddl, value!.Value);
+                Secrets[name] = WindowsAuditApi.WithDirectoryMask(name, sddl, value!.Value, SecretClass);
             else Settings[name] = value;
         }
     }
@@ -171,38 +173,77 @@ public sealed class DcWindowsAuditTests : IDisposable
     }
 
     [Fact]
-    public void Backup_key_audit_verifies_every_secret_and_restores_only_owned_entries_after_restart()
+    public void Backup_key_audit_covers_future_secrets_and_restores_only_its_container_entry()
     {
         if (!OperatingSystem.IsWindows()) return;
         const string group = DcAuditPlan.DpapiBackupKey;
         Assert.DoesNotContain(group, DcAuditPlan.CoreGroups);
-        var profile = Profile(group);
-        var enabled = CollectionControl.Parse(JsonNode.Parse("""
-            {"manage_windows_audit":true,"dc_audit_groups":["dpapi_backup_key_sacl"],"audit_dpapi_backup_key_sacl":true}
-            """));
-        string State(CollectionControl control) => Run(control)["dc_settings"]!.AsArray().OfType<JsonObject>()
-            .Single(item => item["name"]!.ToString() == group)["state"]!.ToString();
-        Assert.Equal("unavailable", State(enabled));
-        Assert.Equal("DPAPI backup key not found.", _api.BackupError);
-        string owned = $"{group}/{Guid.NewGuid():D}", external = $"{group}/{Guid.NewGuid():D}";
+        var off = Profile(group);
+        var on = off with { AuditDpapiBackupKeySacl = true };
         const string other = "S:(AU;FA;RP;;;AU)";
-        _api.Secrets[owned] = other;
-        _api.Secrets[external] = "S:(AU;SA;RPCR;;;WD)";
-        _api.Names[owned] = "CN=BCKUPKEY_P Secret,CN=System,DC=example,DC=test";
-        _api.Names[external] = $"CN=BCKUPKEY_{Guid.NewGuid():D} Secret,CN=System,DC=example,DC=test";
-        Assert.Equal(2, _api.BackupKeyObjects().Length);
-        Assert.Equal("missing", State(profile));
+        _api.Secrets[group] = other;
+        JsonObject Row(CollectionControl control) => Run(control)["dc_settings"]!.AsArray().OfType<JsonObject>()
+            .Single(item => item["name"]!.ToString() == group);
+        Assert.Equal("missing", Row(off)["state"]!.ToString());
         Assert.Empty(_api.Writes);
-        Assert.Equal("ok", State(enabled));
-        Assert.Equal("S:(AU;FA;RP;;;AU)(AU;SA;RPCR;;;WD)", _api.Secrets[owned]);
-        Assert.Equal("ok", State(enabled));
-        Assert.Equal([owned], _api.Writes);
-        Assert.Equal("restored", State(profile));
-        Assert.Equal(other, _api.Secrets[owned]);
-        Assert.Equal("S:(AU;SA;RPCR;;;WD)", _api.Secrets[external]);
-        Assert.Equal([owned, owned], _api.Writes);
+        var empty = Row(on);
+        Assert.Equal("ok", empty["state"]!.ToString());
+        Assert.True(empty["enabled"]!.GetValue<bool>());
+        Assert.Empty(empty[DcBackupKeyAudit.Inventory]!.AsArray());
+        Assert.Null(_api.BackupError);
+        var applied = _api.Secrets[group];
+        var ace = Assert.IsType<ObjectAce>(new RawSecurityDescriptor(applied).SystemAcl![1]);
+        Assert.Equal(AceQualifier.SystemAudit, ace.AceQualifier);
+        Assert.Equal(AceFlags.SuccessfulAccess | AceFlags.ContainerInherit | AceFlags.InheritOnly, ace.AceFlags);
+        Assert.True(ace.SecurityIdentifier.IsWellKnown(System.Security.Principal.WellKnownSidType.WorldSid));
+        Assert.Equal(0x110, ace.AccessMask);
+        Assert.Equal(ObjectAceFlags.InheritedObjectAceTypePresent, ace.ObjectAceFlags);
+        Assert.Equal(_api.SecretClass, ace.InheritedObjectAceType);
+        Assert.Throws<InvalidDataException>(() =>
+        {
+            if (OperatingSystem.IsWindows()) WindowsAuditApi.WithDirectoryMask(group, other, 1);
+        });
+
+        var id = Guid.NewGuid();
+        string key = $"{group}/{id:D}";
+        _api.Secrets[key] = other;
+        _api.Names[key] = "CN=BCKUPKEY_P Secret,CN=System,DC=example,DC=test";
+        Assert.Equal(id, Assert.Single(DcBackupKeyAudit.ReadInventory(Row(on)[DcBackupKeyAudit.Inventory])!));
+        Assert.Equal([group], _api.Writes);
+        const string added = "(AU;SA;WP;;;WD)";
+        _api.Secrets[group] += added;
+        Assert.Equal("restored", Row(off)["state"]!.ToString());
+        Assert.Equal(other + added, _api.Secrets[group]);
+        _api.Secrets[group] = applied;
+        Row(on);
+        Row(off);
+        Assert.Equal(applied, _api.Secrets[group]);
+        Assert.Equal([group, group], _api.Writes);
+        _api.Secrets[group] = other;
         _api.IgnoreWrites = true;
-        Assert.Equal("conflict", State(enabled));
+        Assert.Equal("conflict", Row(on)["state"]!.ToString());
+    }
+
+    [Fact]
+    public void Backup_key_revoke_restores_journaled_legacy_entries_only()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string group = DcAuditPlan.DpapiBackupKey;
+        var off = Profile(group);
+        string owned = $"{group}/{Guid.NewGuid():D}", external = $"{group}/{Guid.NewGuid():D}";
+        const string applied = "S:(AU;FA;RP;;;AU)(AU;SA;RPCR;;;WD)";
+        _api.Secrets[owned] = _api.Secrets[external] = applied;
+        _api.Names[owned] = "CN=BCKUPKEY_P Secret,CN=System,DC=example,DC=test";
+        _api.Names[external] = "CN=BCKUPKEY_PREFERRED Secret,CN=System,DC=example,DC=test";
+        File.WriteAllText(Path.Combine(_directory, "dc-settings.json"), new JsonObject {
+            [owned] = new JsonObject { ["scope"] = _api.Scope, ["phase"] = "confirmed", ["previous"] = 0 }
+        }.ToJsonString());
+        Run(off with { AuditDpapiBackupKeySacl = true });
+        Assert.Equal([group], _api.Writes);
+        Run(off);
+        Assert.Equal("S:(AU;FA;RP;;;AU)", _api.Secrets[owned]);
+        Assert.Equal(applied, _api.Secrets[external]);
+        Assert.Equal([group, group, owned], _api.Writes);
     }
 
     [Fact]
@@ -216,15 +257,17 @@ public sealed class DcWindowsAuditTests : IDisposable
         Assert.Equal("blocked", Run(control)["management_state"]!.ToString());
         Assert.Equal("Windows audit read-back failed. DPAPI backup key search (COMException, HRESULT 0x80072020).", _api.BackupError);
         _api.SearchFailure = null;
-        string key = $"{DcAuditPlan.DpapiBackupKey}/{Guid.NewGuid():D}";
-        _api.Names[key] = "CN=BCKUPKEY_PREFERRED Secret,CN=System,DC=example,DC=test";
-        _api.Secrets[key] = "S:(AU;FA;RP;;;AU)";
+        _api.Secrets[DcAuditPlan.DpapiBackupKey] = "S:(AU;FA;RP;;;AU)";
         _api.WriteFailure = new BackupKeyAuditException("SACL write", unchecked((int)0x80070005));
         Assert.Equal("blocked", Run(control)["management_state"]!.ToString());
         Assert.Equal("Windows audit read-back failed. DPAPI backup key SACL write (Exception, HRESULT 0x80070005).", _api.BackupError);
         _api.WriteFailure = null;
         Run(control);
         Assert.Null(_api.BackupError);
+        _api.SearchFailure = new System.Runtime.InteropServices.COMException("CN=private", operationsError);
+        Run(Profile(DcAuditPlan.DpapiBackupKey));
+        Assert.Equal(0, _api.ReadDcSetting(DcAuditPlan.DpapiBackupKey));
+        Assert.Equal("Windows audit read-back failed. DPAPI backup key search (COMException, HRESULT 0x80072020).", _api.BackupError);
     }
 
     [Fact]

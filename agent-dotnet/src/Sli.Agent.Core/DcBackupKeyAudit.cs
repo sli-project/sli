@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace Sli.Agent.Core;
@@ -29,7 +30,27 @@ public static class DcBackupKeyAudit
         SecretPattern,
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
-    public static string? ReadObject(string? name, string? type, string? access, string? keywords)
+    public const string Inventory = "backup_key_guids";
+
+    public static JsonObject? Setting(JsonObject? report) =>
+        (report?["windows_audit"]?["dc_settings"] as JsonArray)?.OfType<JsonObject>()
+            .FirstOrDefault(item => item["name"]?.ToString() == DcAuditPlan.DpapiBackupKey);
+
+    public static JsonArray Report(IEnumerable<Guid> ids) =>
+        new(ids.Distinct().Select(id => (JsonNode?)JsonValue.Create(id.ToString("D"))).ToArray());
+
+    public static HashSet<Guid>? ReadInventory(JsonNode? node)
+    {
+        if (node is not JsonArray list) return null;
+        var result = new HashSet<Guid>();
+        foreach (var item in list)
+            if (item is not JsonValue value || !value.TryGetValue<string>(out var text) || text.Length != 36
+                || !Guid.TryParseExact(text, "D", out var id) || id == Guid.Empty || !result.Add(id)) return null;
+        return result;
+    }
+
+    public static string? ReadObject(string? name, string? type, string? access, string? keywords,
+        IReadOnlySet<Guid>? backupKeys = null)
     {
         if (name is not { Length: > 0 and <= 1024 } || string.IsNullOrWhiteSpace(type)
             || !Number(access, out ulong mask) || (mask & 0x110) == 0) return null;
@@ -38,6 +59,15 @@ public static class DcBackupKeyAudit
             && !Guid.TryParse(type.TrimStart('%'), out _)) return null;
         if (!string.IsNullOrEmpty(keywords) && (!Number(keywords, out ulong flags)
             || (flags & 0x0030000000000000UL) != 0x0020000000000000UL)) return null;
+        // 4662 can render ObjectName as %{objectGUID}. Only an exact, observed
+        // key identity qualifies. ObjectType and Properties are never identities.
+        if (backupKeys is not null && name.Length is 36 or 38 or 39)
+        {
+            var token = name.AsSpan();
+            if (token[0] == '%') token = token[1..];
+            if (Guid.TryParseExact(token, token.Length == 36 ? "D" : "B", out var id)
+                && id != Guid.Empty && backupKeys.Contains(id)) return id.ToString("D");
+        }
         var match = Secret.Match(name);
         return match.Success && match.Groups[1].Length <= 128 ? match.Groups[1].Value : null;
     }
