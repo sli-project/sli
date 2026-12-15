@@ -478,7 +478,9 @@ function AgentsContent() {
         {auditRole === "file_server" && (fileAudit || !npsAudit)
           ? <p>{t(fileAudit ? "agents.auditWhy.role.fileServer" : "agents.auditWhy.role.fileServerDisabled")}</p> : null}
         {fileAudit ? <a href="/app/report/file-audit.overview?tab=audit-state">{t("pluginPage.auditResources")}</a> : null}
-        {selected.machine_role === "file_server" && selected.windows_product_type === "ServerNT" && selected.status === "active"
+        {selected.status === "active" && !selected.certificate_reissue_required
+          && ((selected.machine_role === "file_server" && selected.windows_product_type === "ServerNT")
+            || (selected.machine_role === "domain_controller" && dcAudit && selected.windows_product_type === "LanmanNT"))
           && (access?.platform_owner || ["access.manage", "events.view", "field.technical", "field.security"].every(capability => access?.capabilities.includes(capability)))
           ? <CertificateAuthorityStatus key={JSON.stringify([sessionKey, selected.id, selected.policy_revision])}
             sessionKey={sessionKey} agentId={selected.id} revision={selected.policy_revision} timeZone={timeZone}/> : null}

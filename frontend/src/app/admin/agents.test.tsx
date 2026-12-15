@@ -202,6 +202,25 @@ it("skips an explicitly disabled Security channel", async () => {
   expect(state.agentEventAge).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["domain_controller", "LanmanNT", true, true, true],
+  ["domain_controller", "LanmanNT", false, true, false],
+  ["domain_controller", "LanmanNT", true, false, false],
+  ["domain_controller", "ServerNT", true, true, false],
+  ["file_server", "ServerNT", false, true, true],
+  ["workstation", "WinNT", false, true, false],
+] as const)("CA source on %s/%s with DC module %s and Security access %s", async (role, product, dc, security, visible) => {
+  state.owner = false;
+  state.capabilities = ["access.manage", "events.view", "field.technical", ...(security ? ["field.security"] : [])];
+  state.list.mockResolvedValue({ items: [{ ...agent, machine_role: role, windows_product_type: product,
+    assigned_modules: dc ? [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] : [] }] });
+  window.history.replaceState(null, "", `/app/agents?agent_id=${agent.id}&configure=audit`);
+  mount();
+  const drawer = within(await screen.findByRole("dialog", { name: agent.host_name! }));
+  expect(drawer.getByRole("tab", { name: t("agents.windowsAudit"), selected: true })).toBeTruthy();
+  expect(Boolean(drawer.queryByText(t("agents.ca.title")))).toBe(visible);
+});
+
 it("opens an authorized agent directly on Windows audit and supplies its server channel options", async () => {
   state.owner = false; state.capabilities = ["access.manage"];
   const dc = { ...agent, machine_role: "domain_controller", assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }] };
