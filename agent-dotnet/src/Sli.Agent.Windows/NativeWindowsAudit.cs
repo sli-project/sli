@@ -95,14 +95,14 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
             $ErrorActionPreference = 'Stop'
             [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
             [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $step = 'bind'
             try {
                 $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
                 $auth = [DirectoryServices.AuthenticationTypes]::Secure -bor [DirectoryServices.AuthenticationTypes]::Signing -bor [DirectoryServices.AuthenticationTypes]::Sealing
                 $backup = $request.listBackupKeys -or $null -ne $request.backupKey
-                $diagnose = $backup -or $request.systemContainer -eq $true -or $request.templateContainer -eq $true
+                $serverBind = $backup -or $request.systemContainer -eq $true -or $request.templateContainer -eq $true
                 $server = 'LDAP://localhost/'
-                if ($diagnose) {
-                    $step = 'bind'
+                if ($serverBind) {
                     $auth = $auth -bor [DirectoryServices.AuthenticationTypes]::ServerBind
                     $server = 'LDAP://' + [Environment]::MachineName + '/'
                 }
@@ -110,7 +110,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 $domain = [string]$dse.Properties['defaultNamingContext'][0]
                 if ([string]::IsNullOrWhiteSpace($domain)) { throw 'domain' }
                 $dn = if ($request.policyContainer -eq $true) { 'CN=Policies,CN=System,' + $domain } else { $domain }
-                if ($diagnose) {
+                if ($serverBind) {
                     $hostName = [string]$dse.Properties['dnsHostName'][0]
                     if ([Uri]::CheckHostName($hostName) -ne [UriHostNameType]::Dns) { throw 'host' }
                     $server = 'LDAP://' + $hostName + '/'
@@ -166,36 +166,30 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     $step = 'bind'
                 }
                 $root = [DirectoryServices.DirectoryEntry]::new(($server + $dn), [NullString]::Value, [NullString]::Value, $auth)
-                if ($diagnose) {
-                    $root.RefreshCache([string[]]@('objectGUID'))
-                    $step = 'SACL read'
-                }
-                $root.Options.SecurityMasks = [DirectoryServices.SecurityMasks]::Sacl
-                $root.RefreshCache(@('ntSecurityDescriptor'))
-                $security = $root.ObjectSecurity
+                # Bypass the Windows PowerShell ADSI adapter for DirectoryEntry members.
+                $root.PSBase.RefreshCache([string[]]@('objectGUID'))
+                $step = 'SACL read'
+                $root.PSBase.Options.SecurityMasks = [DirectoryServices.SecurityMasks]::Sacl
+                $root.PSBase.RefreshCache([string[]]@('ntSecurityDescriptor'))
+                $security = $root.PSBase.ObjectSecurity
                 $sddl = $security.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Audit)
                 if ($null -ne $request.sddl) {
-                    if ($diagnose) { $step = 'SACL write' }
+                    $step = 'SACL write'
                     if ($request.domain -cne $domain -or $request.expected -cne $sddl -or
-                        ($request.identity -and $request.identity -cne $root.Guid.ToString('D'))) { throw 'conflict' }
+                        ($request.identity -and $request.identity -cne $root.PSBase.Guid.ToString('D'))) { throw 'conflict' }
                     $security.SetSecurityDescriptorSddlForm([string]$request.sddl, [Security.AccessControl.AccessControlSections]::Audit)
-                    $root.ObjectSecurity = $security
-                    $root.CommitChanges()
-                    if ($diagnose) { $step = 'SACL read' }
-                    $root.RefreshCache(@('ntSecurityDescriptor'))
-                    $sddl = $root.ObjectSecurity.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Audit)
+                    $root.PSBase.ObjectSecurity = $security
+                    $root.PSBase.CommitChanges()
+                    $step = 'SACL read'
+                    $root.PSBase.RefreshCache([string[]]@('ntSecurityDescriptor'))
+                    $sddl = $root.PSBase.ObjectSecurity.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Audit)
                 }
-                @{ domain = $domain; identity = $root.Guid.ToString('D'); sddl = $sddl; secretClass = $secretClass } | ConvertTo-Json -Compress
+                @{ domain = $domain; identity = $root.PSBase.Guid.ToString('D'); sddl = $sddl; secretClass = $secretClass } | ConvertTo-Json -Compress
             } catch {
-                if ($diagnose) {
-                    $cause = $_.Exception.GetBaseException()
-                    $type = $cause.GetType().Name
-                    if ($type -cnotin @('COMException','DirectoryServicesCOMException','UnauthorizedAccessException','InvalidOperationException','SecurityException','RuntimeException')) { $type = 'Exception' }
-                    @{ step = $step; result = $cause.HResult; type = $type } | ConvertTo-Json -Compress
-                    return
-                }
-                if ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.HResult -eq -2147024891) { exit 5 }
-                exit 1
+                $cause = $_.Exception.GetBaseException()
+                $type = $cause.GetType().Name
+                if ($type -cnotin @('COMException','DirectoryServicesCOMException','UnauthorizedAccessException','InvalidOperationException','SecurityException','RuntimeException','MethodException')) { $type = 'Exception' }
+                @{ step = $step; result = $cause.HResult; type = $type } | ConvertTo-Json -Compress
             }
             finally {
                 if ($null -ne $results) { try { $results.Dispose() } catch {} }
@@ -209,12 +203,11 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
     {
         bool backup = request["listBackupKeys"] is not null || request["backupKey"] is not null;
         if (backup) request["secretPattern"] = DcBackupKeyAudit.SecretPattern;
-        bool diagnose = backup || request["systemContainer"]?.GetValue<bool>() == true || request["templateContainer"]?.GetValue<bool>() == true;
         // Enable SeSecurityPrivilege on the process token before starting ADSI under that token.
         SecurityPrivilege EnablePrivilege()
         {
             try { return new SecurityPrivilege(); }
-            catch (FileAuditNativeReadException error) when (diagnose)
+            catch (FileAuditNativeReadException error)
             {
                 throw new BackupKeyAuditException("privilege", unchecked((int)(0x80070000u | error.NativeStatus)), nameof(FileAuditNativeReadException));
             }
@@ -229,7 +222,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         {
             if (!process.Start()) throw new AgentException("agent_domain_audit_failed");
         }
-        catch (Exception error) when (diagnose && error is not OperationCanceledException)
+        catch (Exception error) when (error is not OperationCanceledException)
         {
             throw new BackupKeyAuditException("helper start", error.HResult, error.GetType().Name);
         }
@@ -244,13 +237,9 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 output.Append(buffer, 0, count);
             }
             process.WaitForExit(); errors.GetAwaiter().GetResult();
-            if (diagnose) return BackupKeyResponse(process.ExitCode, output.ToString());
-            if (process.ExitCode == 5) throw new UnauthorizedAccessException();
-            if (process.ExitCode != 0) throw new AgentException("agent_domain_audit_failed");
-            var response = JsonNode.Parse(output.ToString().TrimStart('\uFEFF'))!.AsObject();
-            return response;
+            return BackupKeyResponse(process.ExitCode, output.ToString());
         }
-        catch (Exception error) when (diagnose && error is not (BackupKeyAuditException or OperationCanceledException))
+        catch (Exception error) when (error is not (BackupKeyAuditException or OperationCanceledException))
         {
             throw new BackupKeyAuditException("helper exit", error.HResult, error.GetType().Name);
         }

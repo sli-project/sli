@@ -16,7 +16,7 @@ public sealed class BackupKeyAuditException(string step, int result, string? typ
     public string ExceptionType { get; } = SafeType(type);
 
     public static string SafeType(string? type) => type is "COMException" or "DirectoryServicesCOMException"
-        or "UnauthorizedAccessException" or "InvalidOperationException" or "SecurityException" or "RuntimeException"
+        or "UnauthorizedAccessException" or "InvalidOperationException" or "SecurityException" or "RuntimeException" or "MethodException"
         or "Win32Exception" or "FileAuditNativeReadException" or "IOException" or "JsonException"
         or "InvalidDataException" or "AgentException" ? type : "Exception";
 }
