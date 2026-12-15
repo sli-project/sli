@@ -44,6 +44,12 @@ function FindingLink({ row, station, back }: { row: StationEvent; station: Stati
 
 const profileChannel: Record<number, string> = {
   4624: "Security", 4625: "Security", 1102: "Security", 4688: "Security", 4698: "Security", 4732: "Security", 4733: "Security", 6416: "Security", 4778: "Security", 4779: "Security",
+  1116: "Microsoft-Windows-Windows Defender/Operational", 1117: "Microsoft-Windows-Windows Defender/Operational", 1118: "Microsoft-Windows-Windows Defender/Operational", 1119: "Microsoft-Windows-Windows Defender/Operational", 5007: "Microsoft-Windows-Windows Defender/Operational", 5013: "Microsoft-Windows-Windows Defender/Operational",
+  8002: "Microsoft-Windows-AppLocker/EXE and DLL", 8003: "Microsoft-Windows-AppLocker/EXE and DLL", 8004: "Microsoft-Windows-AppLocker/EXE and DLL",
+  8005: "Microsoft-Windows-AppLocker/MSI and Script", 8006: "Microsoft-Windows-AppLocker/MSI and Script", 8007: "Microsoft-Windows-AppLocker/MSI and Script", 8028: "Microsoft-Windows-AppLocker/MSI and Script", 8029: "Microsoft-Windows-AppLocker/MSI and Script",
+  8021: "Microsoft-Windows-AppLocker/Packaged app-Execution", 8022: "Microsoft-Windows-AppLocker/Packaged app-Execution",
+  8023: "Microsoft-Windows-AppLocker/Packaged app-Deployment", 8024: "Microsoft-Windows-AppLocker/Packaged app-Deployment", 8025: "Microsoft-Windows-AppLocker/Packaged app-Deployment",
+  3076: "Microsoft-Windows-CodeIntegrity/Operational", 3077: "Microsoft-Windows-CodeIntegrity/Operational", 3089: "Microsoft-Windows-CodeIntegrity/Operational",
   5001: "Microsoft-Windows-Windows Defender/Operational", 5010: "Microsoft-Windows-Windows Defender/Operational", 5012: "Microsoft-Windows-Windows Defender/Operational",
   7036: "System", 7040: "System", 7045: "System",
 };
@@ -107,6 +113,8 @@ function EventFacts({ row, station, detail, search, timeZone }: { row: StationEv
       { label: t("workstations.workspace.observations"), value: row.count === null ? "—" : formatNumber(row.count) },
       { label: t("workstations.workspace.account"), value: row.account ?? "—" },
       ...(row.initiator ? [{ label: t("workstations.workspace.initiator"), value: row.initiator }] : []),
+      ...(row.sourceFile ? [{ label: t("workstations.workspace.source_file"), value: row.sourceFile }] : []),
+      ...(row.threat ? [{ label: t("workstations.workspace.threat"), value: row.threat }] : []),
       ...(row.imagePath ? [{ label: t("workstations.workspace.process_path"), value: row.imagePath }] : []),
       ...(row.parentImagePath ? [{ label: t("workstations.workspace.parent_process"), value: fileName(row.parentImagePath) }] : []),
       ...(row.commandLine ? [{ label: t("workstations.workspace.command_line"), value: row.commandLine }] : []),
@@ -254,7 +262,7 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
     { key: "operation", label: t("workstations.workspace.operation"), width: "20%", minWidth: "15rem", render: event => <span className="sli-workstations__cell">
       <a className="sli-ds-table__link" title={event.title ?? undefined} href={localHref(patchedSearch(search, { event: event.key }))} onClick={click => {
         click.stopPropagation(); if (click.ctrlKey || click.metaKey || click.shiftKey || click.altKey) return; click.preventDefault(); select(event);
-      }}>{[eventTitle(event), fileName(event.imagePath) ?? event.deviceName].filter(Boolean).join(" · ")}</a>
+      }}>{[eventTitle(event), event.threat ?? fileName(event.sourceFile ?? event.imagePath) ?? event.deviceName].filter(Boolean).join(" · ")}</a>
       <small>{[event.code, event.deviceClass && deviceClassLabel(event.deviceClass), event.parentImagePath && t("workstations.workspace.parent_process_value", {
         name: fileName(event.parentImagePath) ?? event.parentImagePath,
       })].filter(Boolean).join(" · ")}</small>

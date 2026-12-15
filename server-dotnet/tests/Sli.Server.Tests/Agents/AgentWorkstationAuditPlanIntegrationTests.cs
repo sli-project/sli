@@ -266,8 +266,13 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         await Assert.ThrowsAsync<AgentControlException>(()=>Assign(changedProfile.Policy.Revision, extendedIds, []));
         var integrityHint = await Assert.ThrowsAsync<AgentControlException>(() => Assign(changedProfile.Policy.Revision, [4104], []));
         Assert.Equal("workstation_journal_profile_unsupported", integrityHint.Message);
-        Assert.Equal(new[] { 1102, 4624, 4625, 4688, 4698, 4732, 4733, 5001, 5010, 5012, 6416, 7036, 7040, 7045, 4826, 5038, 6423, 6424 },
-            integrityHint.AllowedEventIds);
+        int[] expectedIntegrityIds = [
+            1102, 4624, 4625, 4688, 4698, 4732, 4733, 5001, 5010, 5012, 6416, 7036, 7040, 7045,
+            1116, 1117, 1118, 1119, 5007, 5013,
+            8002, 8003, 8004, 8005, 8006, 8007, 8028, 8029, 8021, 8022, 8023, 8024, 8025, 3076, 3077, 3089,
+            4826, 5038, 6423, 6424
+        ];
+        Assert.Equal(expectedIntegrityIds, integrityHint.AllowedEventIds);
         await CheckIn(true, integrity:true, sessions:true);
         var sessionHint = await Assert.ThrowsAsync<AgentControlException>(() => Assign(changedProfile.Policy.Revision, [4104], []));
         Assert.Equal("workstation_journal_profile_unsupported", sessionHint.Message);

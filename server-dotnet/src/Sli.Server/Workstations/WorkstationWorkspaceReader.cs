@@ -511,11 +511,14 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         return profile;
     }
 
+    internal static readonly string[] JournalChannels = ["Security", "System", WorkstationDefender.Channel,
+        DcFirewallAudit.Channel, .. WorkstationAppControl.JournalLogs.Select(log => log.Channel)];
+
     internal static bool CanReadEvents(AccessDecision access, JsonObject station)
     {
         if (Ws.Number(station, "server_id") <= 0 || Ws.Number(station, "domain_id") <= 0 || !Id(Ws.Text(station, "source_instance_id"))) return false;
         // One source channel can be readable even when another is denied.
-        return new[] { "Security", "System", "Microsoft-Windows-Windows Defender/Operational", DcFirewallAudit.Channel }
+        return JournalChannels
             .Any(channel => CanReadChannel(access, station, channel));
     }
 
@@ -570,7 +573,7 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         {
             RequestTime = c.RequestTime, Language = c.Language, WorkstationServerId = Ws.Number(station, "server_id"),
             StationActivity = activity, WorkstationProgram = Ws.Text(c.Params, "program"),
-            WorkstationPageChannels = pageOnly ? new[] { "Security", "System", "Microsoft-Windows-Windows Defender/Operational", DcFirewallAudit.Channel }
+            WorkstationPageChannels = pageOnly ? JournalChannels
                 .Where(channel => CanReadChannel(c.Access, station, channel)).ToArray() : null,
             WorkstationFailures = Ws.Text(c.Params, "failed_logons") is { } failureKey
                 ? activity?.Failures(failureKey) ?? new([], []) : null,

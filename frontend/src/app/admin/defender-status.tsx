@@ -19,7 +19,7 @@ function Observation({ value, timeZone }: { value: NonNullable<DefenderPlan["obs
     <dl>
       {flags.map(key => {
         const actual = value.snapshot.state === "available" ? value.snapshot.components[key] : null;
-        return <div key={key}><dt>{label(key)}</dt><dd>{label(actual === true ? "on" : actual === false ? "offValue" : "unknown")}</dd></div>;
+        return <div key={key}><dt>{label(key)}</dt><dd>{key === "tamper_protected" && actual == null ? "—" : label(actual === true ? "on" : actual === false ? "offValue" : "unknown")}</dd></div>;
       })}
       <div><dt>{label("engine")}</dt><dd>{value.engine_version && /^[0-9]{1,5}(\.[0-9]{1,5}){3}$/.test(value.engine_version)
         ? value.engine_version : label("unknown")}</dd></div>

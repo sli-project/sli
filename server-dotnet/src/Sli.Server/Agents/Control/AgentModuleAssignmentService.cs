@@ -220,6 +220,8 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
                     throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
                 admitted = [.. admitted, .. DcFirewallAudit.EventIds];
             }
+            bool protection = await WorkstationJournalAdmission.ProtectionAsync(db, tx, ct);
+            if (protection) admitted = [.. admitted, .. WorkstationPolicy.AdditionalIds];
             bool supportsIntegrity = integrity && AgentDcAuditConsent.SupportsHostIntegrity(agent);
             bool supportsSessions = sessions && WorkstationSessions.Supported(agent);
             // The schema admits retained assignments, but the editor may only
@@ -228,6 +230,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
                 throw new AgentControlException("workstation_journal_profile_unsupported")
                 {
                     AllowedEventIds = [.. workstationEvents,
+                        .. protection ? WorkstationPolicy.AdditionalIds : Array.Empty<int>(),
                         .. supportsIntegrity ? HostIntegrityAudit.EventIds : Array.Empty<int>(),
                         .. supportsSessions ? WorkstationSessions.EventIds : Array.Empty<int>()],
                 };

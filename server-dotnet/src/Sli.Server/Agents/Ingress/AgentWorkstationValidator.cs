@@ -23,7 +23,8 @@ public static class AgentWorkstationValidator
         Require(e.SourceInstanceId==hostId && e.Generation==hostId && e.Channel=="workstations"
             && (e.ModuleVersion is "1.0.0" or WorkstationsModule.ModuleVersion || firewall && p.UsesFirewallWire)
             && e.PayloadContract==CollectionPacket.Contract && e.PolicyRevision==p.Revision && header["source"]!.GetValue<string>()==hostId);
-        var channels=e.ModuleVersion=="1.0.0" ? WorkstationPolicy.Channels[..^1] : firewall ? p.RotationChannels : WorkstationPolicy.Channels;
+        var channels=e.ModuleVersion=="1.0.0" ? WorkstationPolicy.Channels[..^1] : p.CursorChannels(
+            e.CursorBefore.Token == "" ? null : JsonNode.Parse(e.CursorBefore.Token) as JsonObject);
         Require(firewall || !WorkstationFirewall.HasOperationalBookmark(p.Value));
         if (!firewall && p.UsesFirewallWire)
         {

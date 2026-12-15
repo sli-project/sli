@@ -12,18 +12,38 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
     public static readonly string[] Channels = ["Security", "System", "Microsoft-Windows-Windows Defender/Operational",
         "Microsoft-Windows-TaskScheduler/Operational", "Microsoft-Windows-DriverFrameworks-UserMode/Operational", "Microsoft-Windows-Kernel-PnP/Configuration", "Microsoft-Windows-PowerShell/Operational"];
     public static readonly string[] FirewallChannels = [.. Channels, DcFirewallAudit.Channel];
-    public string[] RotationChannels => WorkstationFirewall.HasOperationalBookmark(Value) ? FirewallChannels : Channels;
+    public static readonly int[] DefenderIds = [1116, 1117, 1118, 1119, 5001, 5007, 5010, 5012, 5013];
+    public static readonly int[] AppIds = WorkstationAppControl.JournalLogs.SelectMany(log => log.Ids).ToArray();
+    public static readonly int[] AdditionalIds = [1116, 1117, 1118, 1119, 5007, 5013, .. AppIds];
+    public static bool MatchesProtection(int id, string channel, string provider) =>
+        DefenderIds.Contains(id) ? channel == WorkstationDefender.Channel && provider == WorkstationDefender.Provider
+            : WorkstationAppControl.JournalLogs.Any(log => log.Channel == channel && log.Provider == provider && log.Ids.Contains(id));
+
+    private static readonly string[] ExtendedChannels = [.. FirewallChannels, .. WorkstationAppControl.JournalLogs.Select(log => log.Channel)];
+    private static string[] Rotation(JsonObject config) =>
+        config["allow_event_ids"] is JsonArray ids && ids.Any(item => item is JsonValue v && v.TryGetValue<int>(out var id) && AppIds.Contains(id))
+            ? ExtendedChannels : WorkstationFirewall.HasOperationalBookmark(config) ? FirewallChannels : Channels;
+    public string[] RotationChannels => Rotation(Value);
+
+    // Retain existing bookmarks when a profile stops selecting application events.
+    public string[] CursorChannels(JsonObject? state)
+    {
+        var rotation = RotationChannels;
+        return state?["channels"] is JsonObject saved && (WorkstationAppControl.JournalLogs.Any(log => saved.ContainsKey(log.Channel))
+            || JsonRead.TryInteger(state["next"], out var next) && next == rotation.Length && saved.ContainsKey(rotation[^1]))
+            ? ExtendedChannels : rotation;
+    }
     public string[] EnabledChannels => RotationChannels.Where((_, index) => ChannelEnabled(index)).ToArray();
     public static readonly string[] Providers = ["Microsoft-Windows-Security-Auditing", "Service Control Manager", "Microsoft-Windows-Windows Defender",
         "Microsoft-Windows-TaskScheduler", "Microsoft-Windows-DriverFrameworks-UserMode", "Microsoft-Windows-Kernel-PnP", "Microsoft-Windows-PowerShell",
-        DcFirewallAudit.OperationalProvider];
+        DcFirewallAudit.OperationalProvider, .. WorkstationAppControl.JournalLogs.Select(log => log.Provider)];
     public static readonly int[][] ChannelEvents = [[1102,4624,4625,4634,4647,4688,4697,4698,4699,4700,4701,4702,4732,4733,4719,6416,
             .. HostIntegrityAudit.EventIds, .. WorkstationSessions.EventIds, .. DcFirewallAudit.SecurityIds],
-        [7036,7040,7045], [5001,5010,5012], [106,140,141,142], [2003,2100,2101], [400,410,420], [4104], DcFirewallAudit.OperationalIds];
+        [7036,7040,7045], DefenderIds, [106,140,141,142], [2003,2100,2101], [400,410,420], [4104], DcFirewallAudit.OperationalIds, .. WorkstationAppControl.JournalLogs.Select(log => log.Ids)];
     public static readonly IReadOnlyDictionary<string, int[]> FamilyEvents = new Dictionary<string, int[]>
     {
         ["logons"] = [4624,4625,4634,4647, .. WorkstationSessions.EventIds], ["processes"] = [4688], ["usb"] = [6416,2003,2100,2101,400,410,420],
-        ["local_admins"] = [4732,4733], ["protection"] = [1102,7036,7040,4104,4697,4698,4699,4700,4701,4702,4719,7045,5001,5010,5012,106,140,141,142,
+        ["local_admins"] = [4732,4733], ["protection"] = [1102,7036,7040,4104,4697,4698,4699,4700,4701,4702,4719,7045, .. DefenderIds, .. AppIds,106,140,141,142,
             .. HostIntegrityAudit.EventIds, .. DcFirewallAudit.EventIds],
     };
 
@@ -37,7 +57,7 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
     }
 
     internal bool EventEnabled(int id, string family) => FamilyEnabled(family)
-        && (!HostIntegrityAudit.EventIds.Contains(id) && !WorkstationSessions.EventIds.Contains(id) && !WorkstationFirewall.IsEvent(id)
+        && (!HostIntegrityAudit.EventIds.Contains(id) && !WorkstationSessions.EventIds.Contains(id) && !WorkstationFirewall.IsEvent(id) && !AdditionalIds.Contains(id)
             || Value["allow_event_ids"] is JsonArray)
         && (!DcFirewallAudit.OperationalIds.Contains(id) || WorkstationFirewall.HasOperationalBookmark(Value))
         && MatchesEventFilter(Value, id)
@@ -64,7 +84,7 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
             var config = (JsonObject)value.DeepClone();
             if (config.ContainsKey(WorkstationFirewall.Extension)
                 && config[WorkstationFirewall.Extension]?.GetValue<bool>() != true) throw new InvalidOperationException();
-            var channels = WorkstationFirewall.HasOperationalBookmark(config) ? FirewallChannels : Channels;
+            var channels = Rotation(config);
             if (config.ContainsKey("protected_services") && (config["protected_services"] is not JsonArray services || services.Count > 64
                 || services.Any(s => !JsonRead.TryString(s, out var text) || string.IsNullOrWhiteSpace(text) || text.Length > 256))) throw new InvalidOperationException();
             if (config.ContainsKey("policy_revision") && (!JsonRead.TryString(config["policy_revision"], out var revision) || string.IsNullOrWhiteSpace(revision) || revision.Length > 128)) throw new InvalidOperationException();
@@ -154,6 +174,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             {
                 if (captured.Generation != hostId || before.Strategy != "bookmark") throw InvalidCursor();
                 state = JsonNode.Parse(before.Token)!.AsObject();
+                rotation = policy.CursorChannels(state);
                 if (!JsonRead.HasExactly(state, "next", "channels", "rate") || !JsonRead.TryInteger(state["next"], out var next) || next < 0 || next >= rotation.Length
                     || state["channels"] is not JsonObject saved || saved.Any(item => !rotation.Contains(item.Key))
                     || state["rate"] is not JsonObject rateState || !JsonRead.HasExactly(rateState, "window", "counts")

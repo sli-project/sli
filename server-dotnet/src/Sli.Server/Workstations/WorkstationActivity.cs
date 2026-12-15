@@ -8,6 +8,7 @@ internal sealed record StationObservation(long? Id, string? SummaryKey, int Code
     DateTimeOffset First, DateTimeOffset Last, long Count)
 {
     internal string? Path { get; init; }
+    internal bool ActionFailed { get; init; }
     internal bool? Signed { get; init; }
     internal string? DriveType { get; init; }
     internal string? Name { get; init; }
@@ -200,7 +201,26 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
 
         foreach (var row in current)
         {
-            if (row is { Code: 7045, Channel: "System", Provider: "Service Control Manager", Path: not null })
+            if (Sli.Agent.Core.WorkstationPolicy.MatchesProtection(row.Code, row.Channel, row.Provider))
+            {
+                switch (row.Code)
+                {
+                    case 1117 when row.ActionFailed:
+                    case 1118 or 1119:
+                        Flag(row, "remediation_failed", High, row.Name ?? host);
+                        break;
+                    case 5001 or 5010 or 5012:
+                        Flag(row, "defender_disabled", High, host);
+                        break;
+                    case 5013:
+                        Flag(row, "tamper_blocked", High, host);
+                        break;
+                    case 8004 or 8007 or 8022 or 8025 or 3077:
+                        Flag(row, "application_blocked", Medium, row.Name ?? host);
+                        break;
+                }
+            }
+            else if (row is { Code: 7045, Channel: "System", Provider: "Service Control Manager", Path: not null })
             {
                 string binary = ServiceBinary(row.Path);
                 bool trustedLocation = SystemDirectory(binary);

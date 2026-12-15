@@ -57,7 +57,7 @@ internal static partial class WorkstationActivityReader
         var from = Ws.Time(context.Params["period"].Text("from_utc"));
         var to = Ws.Time(context.Params["period"].Text("to_utc"));
         bool securityOnly = detailPart is "logons" or "devices" or "programs";
-        string[] channels = securityOnly ? ["Security"] : ["Security", "System"];
+        string[] channels = securityOnly ? ["Security"] : WorkstationWorkspaceReader.JournalChannels;
         var scope = stations.SelectMany(station => channels
             .Where(channel => WorkstationWorkspaceReader.CanReadChannel(context.Access, station, channel))
             .Select(channel => new
@@ -112,6 +112,8 @@ internal static partial class WorkstationActivityReader
             _ => logonsOnly ? "4624,4625" : groupLaunches ? "1102,4624,4625,4719,4720,4732,6416,7045"
                 : "1102,4624,4625,4688,4719,4720,4732,6416,7045"
         };
+        if (!logonsOnly && detailPart is not ("devices" or "programs" or "logons"))
+            kinds += ",1117,1118,1119,5001,5010,5012,5013,8004,8007,8022,8025,3077";
         string periodSelection = $"{period} and h.event_kind in ({kinds})";
         if (detailPart == "devices")
             periodSelection = """
@@ -374,10 +376,12 @@ internal static partial class WorkstationActivityReader
                        case event_id when 4688 then nullif(btrim(fields->>'NewProcessName'),'-')
                                      when 7045 then nullif(btrim(coalesce(fields->>'ImagePath',fields->>'ServiceFileName')),'-') end as path,
                        case when event_id=4688 and first_seen_utc<@p1 then lower({{programKey}}) end as program_key,
-                       fields->>'ProcessSignatureStatus' as signature_status, fields->>'ProcessDriveType' as drive_type,
+                       fields->>'ProcessSignatureStatus' as signature_status,
+                       case when event_id=1117 then fields->>'ActionFailed' else fields->>'ProcessDriveType' end as drive_type,
                        case event_id when 6416 then fields->>'DeviceDescription'
                                      when 7045 then coalesce(fields->>'ServiceName',target)
-                                     when 4732 then case when event.identities then coalesce(fields->>'MemberName',fields->>'MemberSid') end end as name,
+                                     when 4732 then case when event.identities then coalesce(fields->>'MemberName',fields->>'MemberSid') end
+                                     else coalesce(fields->>'ThreatName',fields->>'SourceFile') end as name,
                        case when event.identities then coalesce(
                            case when p.account_name is not null and p.account_domain is not null
                                      and strpos(p.account_name,chr(92))=0 and strpos(p.account_name,'@')=0
@@ -458,7 +462,8 @@ internal static partial class WorkstationActivityReader
             Path = Clean(row, 9), Name = Clean(row, 13), Account = Clean(row, 14),
             AccountSid = Clean(row, 15), ProcessUser = Clean(row, 16), Source = Clean(row, 17),
             Signed = Clean(row, 11) switch { "signed" => true, "unsigned" => false, _ => null },
-            DriveType = Clean(row, 12),
+            DriveType = row.GetInt32(3) == 1117 ? null : Clean(row, 12),
+            ActionFailed = row.GetInt32(3) == 1117 && Clean(row, 12) == "true",
             LogonType = Clean(row, 18), DeviceId = Clean(row, 19), DeviceClass = Clean(row, 20),
             GroupSid = Clean(row, 21), TargetDomain = Clean(row, 22),
             SourceWorkstation = sourceWorkstation >= 0 ? Clean(row, sourceWorkstation) : null,
