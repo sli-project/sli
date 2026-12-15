@@ -72,7 +72,8 @@ public static class AgentWindowsAuditReport
         var policy=AgentDcAuditConsent.Effective(agent, dcAuditClientV1, AgentDcAuditPlanService.SupportsOptionalLogs(agent),
             AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent), AgentDcAuditPlanService.SupportsAuthSmbManagement(agent),
             AgentDcAuditConsent.SupportsDpapi(agent), AgentDcAuditConsent.SupportsHostIntegrity(agent),
-            agent["rights_probe"]?[DcAuditPlan.BackupKeyCapability]?.GetValue<bool>() == true);
+            agent["rights_probe"]?[DcAuditPlan.BackupKeyCapability]?.GetValue<bool>() == true,
+            agent["rights_probe"]?[DcAuditPlan.AdwsCapability]?.GetValue<bool>() == true);
         bool hostIntegrity = AgentDcAuditConsent.SupportsHostIntegrity(agent);
         bool sessions = WorkstationSessions.Supported(agent);
         AgentWorkstationAuditConsent.Limit(policy, agent, workstationCapable, hostIntegrity: hostIntegrity, sessions: sessions);

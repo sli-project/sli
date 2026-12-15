@@ -52,7 +52,7 @@ public class EventQueriesTests
         // Catalog membership alone must never turn on Firewall collection.
         int[] policy = [4954, 4957, 4958, 5027, 5028];
         int[] blocks = [5157];
-        int[] optional = [.. policy, .. blocks];
+        int[] optional = [5156, .. policy, .. blocks];
         var selected = new HashSet<int>(firewallPolicy ? policy : []);
         if (rejectedConnections) selected.UnionWith(blocks);
         Assert.All(optional, id => Assert.Contains(id, Catalog.EventIds("Security")));
@@ -97,7 +97,7 @@ public class EventQueriesTests
         var sampleIds = Catalog.EventIds("Security").Concat([4656, 4663, 5156]).Distinct();
         foreach (int id in sampleIds)
         {
-            bool expected = !DcFirewallAudit.SecurityIds.Contains(id) && Catalog.EventIds("Security").Contains(id)
+            bool expected = id != 5156 && !DcFirewallAudit.SecurityIds.Contains(id) && Catalog.EventIds("Security").Contains(id)
                 || chosen.Contains(id);
             Assert.Equal(expected ? 1 : 0, Matches(baseline, id, 19));
             Assert.Equal(1, Matches(selected, id, 20));

@@ -123,6 +123,15 @@ public sealed class EventValueCollectionTests
     }
 
     [Fact]
+    public void Adws_connection_without_explicit_selection_is_filtered_and_advances_cursor()
+    {
+        var sample = Collect("Security", DcFirewallAudit.SecurityProvider, 5156);
+        Assert.Empty(sample.Payload["records"]!.AsArray());
+        Assert.Equal(1, sample.FilteredCount);
+        Assert.Equal(1, DcCursor.Parse(sample.CursorAfter).Progress["Security"].RecordId);
+    }
+
+    [Fact]
     public void AnOldPolicyCannotEnableNotCollectedEvents()
         => Assert.Empty(Collect("Security", "Microsoft-Windows-Security-Auditing", 4634, allow: new JsonArray(4634)).Payload["records"]!.AsArray());
 
@@ -178,11 +187,18 @@ public sealed class EventValueCollectionTests
     }
 
     private static ScriptedSource CreateSource(string channel, string provider, int id, string value, string field)
-        => new() { Script = new JsonObject { ["mode"] = "rows", ["rows"] = new JsonArray(new JsonObject {
+    {
+        var data = id == 5156 ? """
+            <Data Name="Direction">%%14592</Data><Data Name="Protocol">6</Data><Data Name="DestPort">9389</Data>
+            <Data Name="SourceAddress">192.0.2.14</Data><Data Name="SourcePort">49876</Data>
+            <Data Name="Application">Microsoft.ActiveDirectory.WebServices.exe</Data>
+            """ : $"<Data Name=\"{field}\">{SecurityElement.Escape(value)}</Data>";
+        return new() { Script = new JsonObject { ["mode"] = "rows", ["rows"] = new JsonArray(new JsonObject {
             ["xml"] = $"""
                 <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{provider}"/><EventID>{id}</EventID><Version>0</Version>
                 <EventRecordID>1</EventRecordID><Channel>{channel}</Channel><Computer>dc.example.test</Computer>
                 <TimeCreated SystemTime="2026-10-07T11:00:00Z"/></System>
-                <EventData><Data Name="{field}">{SecurityElement.Escape(value)}</Data></EventData></Event>
+                <EventData>{data}</EventData></Event>
                 """, ["bookmark"] = "fixture-bookmark" }) } };
+    }
 }

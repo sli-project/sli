@@ -94,6 +94,13 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
             using var record = reader.ReadEvent(wait);
             if (record is null) break;
             stage = "render";
+            if (channel == "Security" && record.Id == 5156 && filterSecurity && workstation is null)
+            {
+                if (firewallSecurity?.Contains(5156) == true
+                    && DcFirewallAudit.Minimize(EventXml.ParseBounded(record.ToXml())) is { } connection)
+                    rows.Add(new EventRow(connection, record.Bookmark.BookmarkXml));
+                continue;
+            }
             var xml = DcCursor.Optional(channel) || channel == "Security" && DcFirewallAudit.SecurityIds.Contains(record.Id)
                 ? OptionalXml(record, fieldsSelector, names)
                 : EventRecordProjection.RenderRecord(channel, record.Id, () => (record.LogName, record.ProviderName, record.Version, record.RecordId,

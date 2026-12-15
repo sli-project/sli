@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using Sli.Agent.Protocol;
@@ -56,7 +57,7 @@ public static class DcFirewallAudit
         var provider = Field("Provider")?.Attribute("Name")?.Value;
         var time = Field("TimeCreated")?.Attribute("SystemTime")?.Value;
         if (!int.TryParse(Field("EventID")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int id)
-            || !Matches(id, channel, provider) || !Iso8601.TryParseUtc(time, out _)
+            || !(Matches(id, channel, provider) || id == 5156 && channel == "Security" && provider == SecurityProvider) || !Iso8601.TryParseUtc(time, out _)
             || !long.TryParse(Field("EventRecordID")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out long record) || record <= 0)
             return null;
         var metadata = new XElement(ns + "System",
@@ -70,12 +71,26 @@ public static class DcFirewallAudit
 
         var fields = new XElement(ns + "EventData");
         var version = Field("Version")?.Value;
-        if (version == "0" || id == 5157 && version == "1")
+        if (id == 5156 || version == "0" || id == 5157 && version == "1")
         {
-            metadata.Add(new XElement(ns + "Version", version));
+            if (id != 5156) metadata.Add(new XElement(ns + "Version", version));
             var named = root.Elements(ns + "EventData").Elements(ns + "Data").ToLookup(item => (string?)item.Attribute("Name"));
             string? Single(string name) => named[name].Take(2).ToArray() is [var item] && !item.HasElements ? item.Value : null;
             void Add(string name, object value) => fields.Add(new XElement(ns + "Data", new XAttribute("Name", name), value));
+            if (id == 5156)
+            {
+                if (Single("Direction") != "%%14592" || Single("Protocol") != "6" || Single("DestPort") != "9389"
+                    || Single("SourceAddress") is not { Length: > 0 and <= 45 } address || address.Contains('%')
+                    || !IPAddress.TryParse(address, out var ip)
+                    || !ushort.TryParse(Single("SourcePort"), NumberStyles.None, CultureInfo.InvariantCulture, out ushort port) || port == 0
+                    || Single("Application") is not { Length: > 0 and <= 1024 } application || application.Any(char.IsControl)) return null;
+                Add("Direction", "%%14592");
+                Add("Protocol", 6);
+                Add("DestPort", 9389);
+                Add("SourceAddress", (ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip).ToString());
+                Add("SourcePort", port);
+                Add("Application", application);
+            }
             if (id == 5157)
             {
                 var direction = Single("Direction");

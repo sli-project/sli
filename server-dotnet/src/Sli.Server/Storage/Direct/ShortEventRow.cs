@@ -49,6 +49,11 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         bool dpapi = DcDpapiAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
         bool integrity = HostIntegrityAudit.EventIds.Contains(projection.EventKind);
         bool firewall = DcFirewallAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
+        if (projection.EventKind == 5156)
+        {
+            if (workstation || row["xml"] is not JsonValue text || !text.TryGetValue<string>(out var minimal)
+                || minimal != DcFirewallAudit.Minimize(EventXml.ParseBounded(minimal))) return null;
+        }
         if (firewall)
         {
             if (row["xml"] is not JsonValue xmlValue || !xmlValue.TryGetValue<string>(out var minimized)

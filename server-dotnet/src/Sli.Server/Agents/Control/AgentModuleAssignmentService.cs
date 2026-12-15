@@ -74,7 +74,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
     }
 
     internal async Task<JsonElement> AssignAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonElement body,string actor,CancellationToken ct,
-        bool optionalPlan = false, bool dpapiPlan = false, bool hostIntegrityPlan = false, bool firewallPlan = false)
+        bool optionalPlan = false, bool dpapiPlan = false, bool hostIntegrityPlan = false, bool firewallPlan = false, bool adwsPlan = false)
     {
         if (body.ValueKind==JsonValueKind.Object && body.TryGetProperty("password_detection_domain",out _)) return await PasswordDomainAsync(db,tx,body,actor,ct);
         if (body.ValueKind!=JsonValueKind.Object || body.EnumerateObject().Any(p=>p.Name is not ("agent_id" or "module_id" or "enabled" or "config" or "expected_revision"))
@@ -175,7 +175,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
             && config["allow_event_ids"] is JsonArray requestedIds
             && requestedIds.Any(id => id is JsonValue v && v.TryGetValue<int>(out var code)
-                && (!dpapiPlan && DcDpapiAudit.EventIds.Contains(code) || !hostIntegrityPlan && HostIntegrityAudit.EventIds.Contains(code)
+                && (!adwsPlan && code == 5156 || !dpapiPlan && DcDpapiAudit.EventIds.Contains(code) || !hostIntegrityPlan && HostIntegrityAudit.EventIds.Contains(code)
                     || !firewallPlan && DcFirewallAudit.EventIds.Contains(code))
                 && (priorAssignment?["enabled"]?.GetValue<bool>() != true
                     || (priorAssignment?["config"]?["allow_event_ids"] as JsonArray)?.Any(previous => JsonNode.DeepEquals(previous, id)) != true)))

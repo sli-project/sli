@@ -68,6 +68,20 @@ public static class AttackPrecursors
         if(rule==Rules[6])context["anchor_ref"]=refs[0].Document;
         var result=DetectionSignal.Create(rule,rule==Rules[0]||rule==Rules[5]?"ransom":"threshold",D.Hash(new JsonArray("t109b.v1",rule,policy.Document)),entity,D.Hash(new JsonArray(rule,entity,refs[0].Params)),refs,rows.Max(r=>r.At),now,"high","attack_context",context,[reason]);result.Remove("evidence_total");return result;
     }
+    internal static JsonObject AdwsSignal(DetectionRow row, PrecursorPolicy policy, DateTimeOffset now, string severity)
+    {
+        D.Require(row.EventId == 5156 && row.Ref.Scope.PluginId == "sli.windows.ad-dc" && row.Ref.Kind == "core_event"
+            && row.Channel == "Security" && row.Provider == "Microsoft-Windows-Security-Auditing"
+            && System.Net.IPAddress.TryParse(row.Get("SourceAddress"), out _) && severity is "medium" or "high",
+            "adws_event_invalid");
+        string entity = D.Hash(new JsonArray(row.Ref.Scope.Document, row.Get("SourceAddress")));
+        var item = Signal(DcAuditEvents.Adws, [row], policy, now, severity == "high" ? "adws_burst" : "adws_new", entity);
+        item["episode_key"] = D.Hash(new JsonArray(DcAuditEvents.Adws, entity));
+        item["base_severity"] = severity;
+        item["effective_severity"] = severity;
+        return item;
+    }
+
     public static IReadOnlyList<JsonObject> DetectEvents(IReadOnlyList<DetectionRow> rows,DateTimeOffset now,PrecursorPolicy? policy=null,IEnumerable<string>? agentServices=null)
     {
         policy??=new();policy.Validate();D.Require(rows.Count<=10000,"t109_source_window_truncated");var result=new SortedDictionary<string,JsonObject>(StringComparer.Ordinal);
@@ -115,7 +129,8 @@ public static class AttackPrecursors
     public static PrecursorPolicy Validate(JsonObject signal)
     {
         DetectionSignal.ValidateEnvelope(signal);var c=signal["attack_context"]!.AsObject();var p=PrecursorPolicy.Read(c["policy"]);string rule=D.Text(signal["rule_id"]);string[] keys=["version","policy","host","reason","count","shares","first","last","health","anchor_ref"];
-        D.Require((Rules.Contains(rule)||DcAuditEvents.Rules.ContainsKey(rule))&&!c.Select(v=>v.Key).Except(keys).Any()&&c["version"]!.GetValue<int>()==1&&D.Text(c["host"]).Length<=960&&!D.Text(c["host"]).Any(ch=>"<>\"'".Contains(ch))&&c["count"]!.GetValue<int>() is >=1 and <=32768&&c["shares"]!.GetValue<int>() is >=0 and <=32768&&D.Time(c["first"])<=D.Time(c["last"])&&D.Text(signal["rule_sha256"])==D.Hash(new JsonArray("t109b.v1",rule,p.Document))&&D.Text(signal["base_severity"])=="high"&&D.Text(signal["effective_severity"])=="high"&&JsonNode.DeepEquals(signal["severity_reasons"],new JsonArray(D.Text(c["reason"])))&&D.Text(signal["kind"])==(rule==Rules[0]||rule==Rules[5]?"ransom":"threshold"),"t109_signal_invalid");
+        string severity = rule == DcAuditEvents.Adws && D.Text(c["reason"]) == "adws_new" ? "medium" : "high";
+        D.Require((Rules.Contains(rule)||DcAuditEvents.Rules.ContainsKey(rule))&&!c.Select(v=>v.Key).Except(keys).Any()&&c["version"]!.GetValue<int>()==1&&D.Text(c["host"]).Length<=960&&!D.Text(c["host"]).Any(ch=>"<>\"'".Contains(ch))&&c["count"]!.GetValue<int>() is >=1 and <=32768&&c["shares"]!.GetValue<int>() is >=0 and <=32768&&D.Time(c["first"])<=D.Time(c["last"])&&D.Text(signal["rule_sha256"])==D.Hash(new JsonArray("t109b.v1",rule,p.Document))&&D.Text(signal["base_severity"])==severity&&D.Text(signal["effective_severity"])==severity&&JsonNode.DeepEquals(signal["severity_reasons"],new JsonArray(D.Text(c["reason"])))&&D.Text(signal["kind"])==(rule==Rules[0]||rule==Rules[5]?"ransom":"threshold"),"t109_signal_invalid");
         if(rule==Rules[6])D.Require(JsonNode.DeepEquals(c["anchor_ref"],signal["evidence_refs"]![0]),"t109_signal_invalid");return p;
     }
     public static JsonObject PolicyDefinition(JsonObject signal)

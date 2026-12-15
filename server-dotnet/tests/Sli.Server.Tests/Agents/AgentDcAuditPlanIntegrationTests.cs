@@ -171,14 +171,14 @@ public sealed class AgentDcAuditPlanIntegrationTests
         var control = new AgentClientControlService(audit, TimeProvider.System);
         var simulatedWindows = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), simulatedWindows);
-        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool firewall = false)
+        async Task<AgentPolicy> CheckInAndReport(bool optionalLogs = false, bool ldap = false, bool certificates = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool firewall = false, bool adws = false)
         {
             await using var tx = await app.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(app, tx, ct);
             var subject = await identities.AuthenticateAsync(app, tx, certificate, false, ct);
             var wire = await control.CheckInAsync(app, tx, subject, ct, dcAuditClientV1: true, optionalLogs: optionalLogs,
                 dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, authSmb: authSmb, authSmbManagement: authSmbManagement,
-                dpapi: dpapi, hostIntegrity: hostIntegrity, firewall: firewall);
+                dpapi: dpapi, hostIntegrity: hostIntegrity, firewall: firewall, adws: adws);
             Assert.Equal(authSmbManagement, wire[DcAuthSmbSettings.Capability]?.GetValue<bool>() == true);
             Assert.Equal(authSmb, wire[DcAuditPlan.AuthSmbCapability]?.GetValue<bool>() == true);
             Assert.Equal(optionalLogs, wire["dc_optional_logs"]?.GetValue<bool>() == true);
@@ -756,6 +756,31 @@ public sealed class AgentDcAuditPlanIntegrationTests
         Assert.DoesNotContain(DcFirewallAudit.Channel, simulatedWindows.Writes);
         Assert.Null((await FirewallCheckIn(false)).AdDc);
         Assert.True(JsonNode.DeepEquals(operationalFirewall.AdDc, (await FirewallCheckIn()).AdDc));
+
+        simulatedWindows.InheritedAuditGuid = null;
+        Task<AgentPolicy> AdwsCheckIn() => CheckInAndReport(true, true, true, true,
+            authSmb: true, authSmbManagement: true, dpapi: true, hostIntegrity: true, firewall: true, adws: true);
+        async Task<AgentPolicy> SetAdws(bool enable)
+        {
+            var current = await AdwsCheckIn();
+            var groups = new[] { DcAuditPlan.Adws };
+            var windows = new JsonObject { [DcAuditPlan.AdwsConsent] = enable };
+            if (enable) windows[AgentDcAuditPlanService.AdwsThreshold] = 12;
+            var preview = await Send("/audit-plan", new { agent_id = agent, expected_revision = current.Revision,
+                groups, windows }, HttpStatusCode.OK);
+            Assert.True(preview["can_apply"]!.GetValue<bool>());
+            await Send("/audit-plan/apply", new { agent_id = agent, expected_revision = current.Revision,
+                groups, windows, plan_sha256 = preview["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
+            return await AdwsCheckIn();
+        }
+        var enabledAdws = await SetAdws(true);
+        Assert.Contains(5156, AdDcConfig.Parse(enabledAdws.AdDc!, EventCatalog.Load()).AllowEventIds!);
+        Assert.Equal(1, simulatedWindows.Query([DcFirewallAudit.RejectedConnections.Guid])[DcFirewallAudit.RejectedConnections.Guid]);
+        Assert.DoesNotContain(5156, AdDcConfig.Parse((await FirewallCheckIn()).AdDc!, EventCatalog.Load()).AllowEventIds!);
+        var restoredAdws = await SetAdws(false);
+        Assert.DoesNotContain(5156, AdDcConfig.Parse(restoredAdws.AdDc!, EventCatalog.Load()).AllowEventIds!);
+        Assert.Contains(5157, AdDcConfig.Parse(restoredAdws.AdDc!, EventCatalog.Load()).AllowEventIds!);
+        Assert.Equal(0, simulatedWindows.Query([DcFirewallAudit.RejectedConnections.Guid])[DcFirewallAudit.RejectedConnections.Guid]);
     }
 
     private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));

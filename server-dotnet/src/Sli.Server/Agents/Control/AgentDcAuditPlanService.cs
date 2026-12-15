@@ -10,9 +10,10 @@ namespace Sli.Server.Agents.Control;
 
 internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assignments, IAgentControlAudit audit)
 {
+    internal const string AdwsThreshold = "adws_burst_threshold";
     internal const string PreviewPath = "/api/v1/admin/agents/audit-plan";
     internal const string ApplyPath = PreviewPath + "/apply";
-    internal static bool IsPlanKey(string key) => key is "dc_audit_groups" or "dc_audit_managed_event_channels" or AgentDcAuditConsent.RegistrationKey || OptionalPlanFlags.Contains(key);
+    internal static bool IsPlanKey(string key) => key is AdwsThreshold or "dc_audit_groups" or "dc_audit_managed_event_channels" or AgentDcAuditConsent.RegistrationKey || OptionalPlanFlags.Contains(key);
     internal static readonly object Options = DcAuditPlan.Groups.Select(item => new
     {
         group = item.Key, managed_event_channels = DcAuditPlan.IsCollectionOnly(item.Key) ? []
@@ -56,6 +57,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         supported &= !ldap || agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcKerberosCertificateAudit.Group)
             || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
+        supported &= !requested.Contains(DcAuditPlan.Adws) || agent["rights_probe"]?[DcAuditPlan.AdwsCapability]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcDpapiAudit.Group) || AgentDcAuditConsent.SupportsDpapi(agent);
         supported &= !requested.Contains(DcAuditPlan.DpapiBackupKey)
             || agent["rights_probe"]?[DcAuditPlan.BackupKeyCapability]?.GetValue<bool>() == true;
@@ -105,7 +107,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         if (apply && !supported) throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
         if (apply && unavailable) throw new AgentControlException("agent_audit_channel_unavailable", 409);
         if (apply && !ready) throw new AgentControlException("agent_audit_plan_agent_check_pending", 409);
-        var change = Plan(config, control, body.GetProperty("groups"), body.GetProperty("windows"));
+        var change = Plan(config, control, body.GetProperty("groups"), windows);
         var plannedPolicy = control.DeepClone().AsObject();
         foreach (var (key, value) in change.Policy) plannedPolicy[key] = value?.DeepClone();
         var tasks = ObserveTasks(change.Groups, current ? report : null, plannedPolicy);
@@ -138,7 +140,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 agent_id = id, expected_revision = revision, module_id = AdDcModule.ModuleId,
                 enabled = true, config = change.Config,
             }), actor, ct, optionalPlan: optional.Length > 0, dpapiPlan: requested.Contains(DcDpapiAudit.Group),
-                hostIntegrityPlan: requested.Any(HostIntegrityAudit.Groups.Contains), firewallPlan: firewall);
+                hostIntegrityPlan: requested.Any(HostIntegrityAudit.Groups.Contains), firewallPlan: firewall, adwsPlan: requested.Contains(DcAuditPlan.Adws));
             revision = result.GetProperty("policy_revision").GetInt64();
         }
         if (change.Policy.Count != 0)
@@ -300,6 +302,21 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
     {
         var groups = ReadGroups(groupInput);
         if (groups.Length == 0) throw Invalid();
+        bool adws = groups.Contains(DcAuditPlan.Adws);
+        bool hasConsent = windows.ValueKind == JsonValueKind.Object && windows.TryGetProperty(DcAuditPlan.AdwsConsent, out _);
+        if (adws != hasConsent) throw Invalid();
+        bool revokeAdws = adws && windows.GetProperty(DcAuditPlan.AdwsConsent).ValueKind == JsonValueKind.False;
+        if (revokeAdws && control[DcAuditPlan.AdwsConsent]?.GetValue<bool>() != true) throw Invalid();
+        int? threshold = null;
+        if (windows.ValueKind == JsonValueKind.Object && windows.TryGetProperty(AdwsThreshold, out var limit))
+        {
+            if (!adws || revokeAdws || limit.ValueKind != JsonValueKind.Number || !limit.TryGetInt32(out int n) || n < 0
+                || windows.EnumerateObject().Select(p => p.Name).Distinct().Count() != windows.EnumerateObject().Count()) throw Invalid();
+            threshold = n;
+            var flags = JsonNode.Parse(windows.GetRawText())!.AsObject();
+            flags.Remove(AdwsThreshold);
+            windows = AgentControlJson.Element(flags);
+        }
         var revoked = RevokedOptionalLogs(control, windows);
         var collect = groups.Where(group => !DcAuditPlan.Groups[group].Channels.Any(revoked.Contains)).ToArray();
         var proposed = DcAuditPlan.Channels(collect).ToHashSet(StringComparer.Ordinal);
@@ -319,6 +336,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             : newChannels.Except(oldChannels).Any(name => !DcCursor.AuthSmbLog(name)) || groupIds.Overlaps(DcAuditPlan.ExplicitEventIds)
                 ? oldChannels.Where(name => !DcCursor.AuthSmbLog(name)).SelectMany(catalog.EventIds)
                     .Except(DcAuditPlan.ExplicitEventIds).Union(groupIds).ToHashSet() : null;
+        if (revokeAdws) newIds?.Remove(5156);
         if (newIds is { Count: > 512 } || groupIds.Any(id => !catalog.KnownEventIds.Contains(id))) throw Invalid();
         bool idsChanged = newIds is not null && (oldIds is null || !newIds.SetEquals(oldIds));
         var collection = JsonSerializer.SerializeToNode(new
@@ -356,6 +374,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 && DcAuthSmbSettings.Consents.Any(item => item.Value.Group == group && windows.TryGetProperty(item.Key, out _)))).ToArray();
         if (windowsGroups.Length == 0 && windows.ValueKind != JsonValueKind.Null) throw Invalid();
         var wanted = WindowsPolicy(windows, windowsGroups, control);
+        if (threshold.HasValue || revokeAdws) wanted[AdwsThreshold] = threshold ?? 0;
         var policy = new JsonObject();
         foreach (var (key, value) in wanted)
             if (!JsonNode.DeepEquals(control[key] ?? (key.StartsWith("dc_", StringComparison.Ordinal) ? null : JsonValue.Create(false)), value))
@@ -380,6 +399,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 name = need.Name, success = (need.Mask & 1) != 0, failure = (need.Mask & 2) != 0,
             }).ToArray(),
         })!.AsObject();
+        if (adws) preview[AdwsThreshold] = threshold ?? (revokeAdws ? 0 : control[AdwsThreshold]?.GetValue<int>() ?? 0);
         return new(groups, assignment, policy, collection, preview);
 
         int[] EventIds(string channel, HashSet<int>? allowed) => catalog.EventIds(channel)
@@ -405,6 +425,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         bool active = current["manage_windows_audit"]?.GetValue<bool>() == true;
         var oldGroups = active && current["dc_audit_groups"] is JsonArray previous ? ReadGroups(AgentControlJson.Element(previous)) : [];
         var requestedGroups = oldGroups.Concat(groups).ToHashSet(StringComparer.Ordinal);
+        if (groups.Contains(DcAuditPlan.Adws) && !Wants(DcAuditPlan.AdwsConsent)) requestedGroups.Remove(DcAuditPlan.Adws);
         var managedGroups = DcAuditPlan.Groups.Keys.Where(requestedGroups.Contains).ToArray();
         var answer = new JsonObject { ["manage_windows_audit"] = true, ["dc_audit_groups"] = JsonSerializer.SerializeToNode(managedGroups) };
         if (!active)
@@ -428,7 +449,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
     }
 
     internal static readonly string[] OptionalPlanFlags = ["audit_event_channels", "audit_powershell_script_block",
-        "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", DcAuditPlan.BackupKeyConsent, .. DcAuthSmbSettings.Consents.Keys];
+        "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", DcAuditPlan.BackupKeyConsent, DcAuditPlan.AdwsConsent, .. DcAuthSmbSettings.Consents.Keys];
     private static readonly string[] WindowsFlags = ["manage_windows_audit", .. OptionalPlanFlags,
         "audit_process_command_line", "manage_domain_root_sacl"];
 

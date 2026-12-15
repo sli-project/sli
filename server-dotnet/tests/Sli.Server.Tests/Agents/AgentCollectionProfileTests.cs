@@ -85,9 +85,17 @@ public sealed class AgentCollectionProfileTests
             JsonSerializer.SerializeToElement<object?>(null));
         var expanded = AdDcConfig.Parse(Assert.IsType<JsonObject>(plan.Config), catalog);
         Assert.Equal(DcCursor.DfsChannels, expanded.RotationChannels);
-        var requestedExplicit = DcAuditPlan.ExplicitEventIds.Except(DcFirewallAudit.EventIds);
+        int[] requestedExplicit = [.. DcLdapAudit.EventIds, .. DcKerberosCertificateAudit.EventIds,
+            .. DcDpapiAudit.EventIds, .. HostIntegrityAudit.EventIds];
         Assert.Empty(new[] { 1058, 2087, 2213, 4012, 4930, 6144, 6145 }.Concat(requestedExplicit).Except(expanded.AllowEventIds!));
         Assert.Empty(expanded.AllowEventIds!.Intersect(DcFirewallAudit.EventIds));
+        Assert.DoesNotContain(5156, expanded.AllowEventIds!);
+        var adws = AgentDcAuditPlanService.Plan(Receive(true).AdDc!, agent["collection_policy"]!.AsObject(),
+            JsonSerializer.SerializeToElement(new[] { DcAuditPlan.Adws }),
+            JsonSerializer.SerializeToElement(new JsonObject { [DcAuditPlan.AdwsConsent] = true }));
+        var optedIn = AdDcConfig.Parse(Assert.IsType<JsonObject>(adws.Config), catalog);
+        Assert.Contains(5156, optedIn.AllowEventIds!);
+        Assert.Empty(optedIn.AllowEventIds!.Intersect(DcFirewallAudit.EventIds));
         Assert.Equal(original, modules.ToJsonString());
     }
 

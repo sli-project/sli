@@ -40,7 +40,7 @@ type ProtocolConsent = keyof typeof protocolConsents;
 const protocolFlags = Object.keys(protocolConsents) as ProtocolConsent[];
 const isProtocol = (flag: string): flag is ProtocolConsent => Object.hasOwn(protocolConsents, flag);
 const flags = ["audit_event_channels", "audit_process_command_line", "audit_powershell_script_block", "audit_powershell_modules",
-  "audit_gpo_children_sacl", "audit_replication_rights_sacl", "audit_dpapi_backup_key_sacl", "manage_domain_root_sacl", ...protocolFlags] as const;
+  "audit_gpo_children_sacl", "audit_replication_rights_sacl", "audit_dpapi_backup_key_sacl", "audit_adws_connections", "manage_domain_root_sacl", ...protocolFlags] as const;
 export const auditPlanLabel = (name: string) => {
   const key = `agents.auditPlan.${name}` as MessageKey;
   const subcategory = `agents.auditSubcategory.${name}` as MessageKey;
@@ -75,6 +75,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const report = agent.windows_audit;
   const descriptionId = useId();
   const [selected, setSelected] = useState<string[]>([]);
+  const [adwsLimit, setAdwsLimit] = useState<string>();
   const [manageOs, setManageOs] = useState(false);
   const [changes, setChanges] = useState<Partial<Record<(typeof flags)[number], boolean>>>({});
   const [preview, setPreview] = useState<{ input: AgentAuditPlanInput; plan: AgentAuditPlan }>();
@@ -89,10 +90,11 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const current = measured && agent.audit_plan_ready === true;
   const confirmation = agent.dc_role_confirmation;
   const optionalIssue = (group: string): MessageKey | undefined => {
-    if (protocolLogs[group] || group === "dpapi_activity" || group === "dpapi_backup_key_sacl" || hostIntegrityGroups.includes(group) || firewallGroups.includes(group)) {
+    if (protocolLogs[group] || group === "adws_connections" || group === "dpapi_activity" || group === "dpapi_backup_key_sacl" || hostIntegrityGroups.includes(group) || firewallGroups.includes(group)) {
       if (confirmation === "pending") return "agents.auditPlan.rolePending";
       if (agent.machine_role !== "domain_controller" || confirmation) return "agents.auditPlan.dcRoleRequired";
     }
+    if (group === "adws_connections" && !agent.dc_adws_v1) return "agents.auditPlan.capabilityMissing";
     if (group === "dpapi_backup_key_sacl" && !agent.dc_dpapi_backup_key_v1) return "agents.auditPlan.capabilityMissing";
     if (group === "dpapi_activity" && !agent.dc_dpapi_audit_v1) return "agents.auditPlan.capabilityMissing";
     if (hostIntegrityGroups.includes(group) && !agent.host_integrity_audit_v1) return "agents.auditPlan.upgrade";
@@ -125,7 +127,8 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     if (protocolLogs[group] && !item.enabled) return "agents.auditPlan.readOnlyLogDisabled";
     return undefined;
   };
-  const selectionBlocked = selected.some(group => optionalIssue(group));
+  const selectionBlocked = selected.some(group => optionalIssue(group))
+    || selected.includes("adws_connections") && (!manageOs || changes.audit_adws_connections === undefined);
   const canManageSetting = (item?: DcAuditSetting) => current && item?.enabled != null
     && ["ok", "missing", "restored"].includes(item.state);
   const consentBlocked = protocolFlags.some(key => preview?.input.windows?.[key] !== undefined
@@ -147,6 +150,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     || key === "audit_process_command_line" && selected.includes("processes")
     || (key === "audit_powershell_script_block" || key === "audit_powershell_modules") && selected.includes("powershell")
     || (key === "manage_domain_root_sacl" || key === "audit_gpo_children_sacl") && selected.some(item => item === "directory_changes" || item === "group_policy")
+    || key === "audit_adws_connections" && selected.includes("adws_connections")
     || key === "audit_dpapi_backup_key_sacl" && selected.includes("dpapi_backup_key_sacl")
     || key === "audit_replication_rights_sacl" && selected.includes("directory_changes"));
   const columns: TableColumn<AgentAuditPlan["collection"]["channels"][number]>[] = [
@@ -178,11 +182,14 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
         const result = await api.applyAgentAuditPlan({ ...preview.input, plan_sha256: preview.plan.plan_sha256 });
         setSavedRevision(result.policy_revision);
         setPreview(undefined);
+        setAdwsLimit(undefined);
         setManageOs(false);
         setChanges({});
         await onSaved();
       } else {
-        const windows = Object.fromEntries(applicableFlags.flatMap(key => changes[key] === undefined ? [] : [[key, changes[key]]]));
+        const windows: Record<string, boolean | number> = Object.fromEntries(applicableFlags.flatMap(key => changes[key] === undefined ? [] : [[key, changes[key]]]));
+        if (windows.audit_adws_connections && adwsLimit !== undefined)
+          windows.adws_burst_threshold = Number(adwsLimit);
         const input = { agent_id: agent.id, expected_revision: agent.policy_revision, groups: selected,
           windows: manageOs && canChangeWindows && (standardWindowsTask || Object.keys(windows).length > 0) ? windows : null };
         setPreview({ input, plan: await api.previewAgentAuditPlan(input) });
@@ -266,7 +273,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
           {applicableFlags.map(key => {
             const observed = isProtocol(key) ? settings.get(protocolConsents[key].setting) : undefined;
             const blocked = isProtocol(key) && !canManageSetting(observed);
-            const approved = (isProtocol(key) || key === "audit_dpapi_backup_key_sacl") && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key];
+            const approved = (isProtocol(key) || key === "audit_adws_connections" || key === "audit_dpapi_backup_key_sacl") && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key];
             const description = descriptionId + "-" + key;
             return <div key={key}>
               <Checkbox aria-describedby={description} checked={changes[key] === true}
@@ -275,6 +282,12 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
               }}>{auditPlanLabel(key)}</Checkbox>
               <p id={description}>{key === "audit_event_channels"
                 ? t("agents.auditWhy.manageChannels", { channels: windowsChannels.join(", ") }) : auditPlanLabel(key + "_help")}</p>
+              {key === "audit_adws_connections" && changes[key] === true ? <label className="sli-ds-field">
+                {t("agents.auditPlan.adwsLimit")}
+                <input type="number" min={1} max={2147483647} step={1} placeholder={t("agents.auditPlan.adwsAutomatic")}
+                  value={adwsLimit ?? (agent.collection_policy?.adws_burst_threshold || "")}
+                  onChange={event => { setAdwsLimit(event.target.value); discard(); }}/>
+              </label> : null}
               {blocked ? <p>{stateLabel(current ? observed : undefined)}</p> : null}
               {approved ? <Checkbox checked={changes[key] === false} disabled={changes[key] === true} onChange={event => {
                 setChanges({ ...changes, [key]: event.target.checked ? false : undefined }); discard();
