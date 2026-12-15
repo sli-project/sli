@@ -44,6 +44,10 @@ internal sealed class SemanticOutboxPump : IAsyncDisposable
     private readonly object progress = new();
     private readonly JsonObject totals = new() { ["claimed"] = 0, ["completed"] = 0, ["failed"] = 0, ["normalized"] = 0, ["actions"] = 0 };
     private JsonObject reported = new();
+    private Func<TimeSpan, Task<JsonObject?>>? replay;
+    private JsonObject replayTotals = new();
+    private Exception? replayError;
+    internal TimeSpan FirstSlice { get; private set; }
     private static readonly string[] Counters = ["claimed", "completed", "failed", "normalized", "actions",
         "risk_claimed", "risk_completed", "risk_failed", "risk_published"];
     internal Task Ready => Task.WhenAll(ready.Task, liveReady.Task);
@@ -115,13 +119,31 @@ internal sealed class SemanticOutboxPump : IAsyncDisposable
                 {
                     var watch = Stopwatch.StartNew();
                     var slice = await production.ProcessOutbox(db, ct, prioritizeLive: true);
-                    rate.Observe(slice.Number("completed"), watch.Elapsed);
+                    var elapsed = watch.Elapsed;
+                    rate.Observe(slice.Number("completed"), elapsed);
+                    if (!ready.Task.IsCompleted) FirstSlice = elapsed;
                     ready.TrySetResult();
+                    Func<TimeSpan, Task<JsonObject?>>? poll;
                     lock (progress) {
                         foreach (string key in new[] { "claimed", "completed", "failed", "normalized", "actions" })
                             totals[key] = totals.Number(key) + slice.Number(key);
                         totals["jobs_per_second"] = rate.JobsPerSecond * 2;
                         totals["backfill_high_watermark"] = rate.HighWatermark;
+                        poll = replayError is null ? replay : null;
+                    }
+                    // The independent work scheduler only starts or collects a
+                    // slice here. Never wait on a replay query in the fresh lane.
+                    if (poll is not null && !stop.IsCancellationRequested && !ct.IsCancellationRequested) {
+                        try {
+                            if (await poll(elapsed) is { } page && page.Number("selected") > 0)
+                                lock (progress) {
+                                    foreach (var (key, _) in page)
+                                        if (key != "has_more") replayTotals[key] = replayTotals.Number(key) + page.Number(key);
+                                    replayTotals["has_more"] = page.Flag("has_more");
+                                }
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                        catch (Exception error) { lock (progress) replayError = error; }
                     }
                     if (slice.Number("claimed") == 0) await WaitForWork(100);
                     // Repair stays explicitly bounded; ordinary normalization
@@ -135,6 +157,19 @@ internal sealed class SemanticOutboxPump : IAsyncDisposable
                 var failure = new WorkerFailure("processing_outbox", WorkerFailure.Describe(error, "cycle"), error);
                 ready.TrySetException(failure); throw failure;
             }
+        }
+    }
+    internal JsonObject ReplayProgress(Func<TimeSpan, Task<JsonObject?>> poll)
+    {
+        lock (progress) {
+            replay ??= poll;
+            if (replayError is { } error) {
+                replayError = null;
+                throw new WorkerFailure("quarantine_replay", WorkerFailure.Describe(error, "cycle"), error);
+            }
+            var result = replayTotals;
+            replayTotals = new();
+            return result;
         }
     }
     internal async Task<JsonObject> StopAsync() {

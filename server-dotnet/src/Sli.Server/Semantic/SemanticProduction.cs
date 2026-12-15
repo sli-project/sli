@@ -26,20 +26,31 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
     private readonly SemanticQueueRate queueRate = new();
     private SemanticOutboxPump? continuousPump;
     private SemanticQuarantineReplay? automaticReplay;
-    private SemanticQuarantineReplay AutomaticReplay => LazyInitializer.EnsureInitialized(ref automaticReplay,
-        () => new SemanticQuarantineReplay(new SemanticDatabase(new ReplayConnections(runtime)), ReplayQuarantined));
+    internal SemanticQuarantineReplay AutomaticReplay => LazyInitializer.EnsureInitialized(ref automaticReplay,
+        () => new SemanticQuarantineReplay(new SemanticDatabase(new ReplayConnections(runtime)), ReplayQuarantined)
+            { OpenWriter = authorizedArchive is null ? runtime.OpenAsync : null });
     internal Action<Guid>? ArchiveQuarantined { get; init; }
+    private bool replayPending;
+
+    private async Task<JsonObject?> PollReplayAsync(TimeSpan elapsed, CancellationToken ct)
+    {
+        // Collect a completed task even when it has just exhausted the sweep.
+        if (!replayPending && !AutomaticReplay.Due) return null;
+        var page = await work.Run("quarantine_replay", () => ReplayFixedQuarantineAsync(ct, elapsed), ct);
+        replayPending = page is null;
+        return page;
+    }
 
     private sealed class ReplayConnections(PasswordProducerRuntime runtime) : Sli.Server.Infrastructure.IPostgresConnectionFactory
     {
         public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => runtime.OpenAsync(ct);
     }
 
-    internal async Task<JsonObject> ReplayFixedQuarantineAsync(CancellationToken ct)
+    internal async Task<JsonObject> ReplayFixedQuarantineAsync(CancellationToken ct, TimeSpan budget = default)
     {
         if (Stopping) return EmptyStage();
-        return await AutomaticReplay.PollFixedAsync(Math.Clamp(limit, 1, 1000), settings.Correlation, ct,
-            SemanticWork.Progress, () => Stopping) ?? EmptyStage();
+        return await AutomaticReplay.PollFixedAsync(SemanticQuarantineReplay.PageSize, settings.Correlation, ct,
+            SemanticWork.Progress, () => Stopping, budget) ?? EmptyStage();
     }
 
     internal async Task<SemanticOutboxPump> ContinuousPumpAsync(CancellationToken ct)
@@ -186,10 +197,12 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
         var pump = ownedPump ?? await ContinuousPumpAsync(ct);
         await pump.Ready;
         await CheckArchiveAtStartup(db, ct);
-        // First finish one normal slice, then keep the independently connected
-        // pump running while a single bounded quarantine page is processed.
+        // Follow fresh outbox turns even during the coordinator's polling sleep.
+        // Only independent work can be polled without blocking normalization.
         step = "quarantine_replay";
-        var quarantine = await work.Run("quarantine_replay", () => ReplayFixedQuarantineAsync(ct), ct) ?? EmptyStage();
+        var quarantine = keepPump && independent
+            ? pump.ReplayProgress(elapsed => PollReplayAsync(elapsed, ct))
+            : await work.Run("quarantine_replay", () => ReplayFixedQuarantineAsync(ct, pump.FirstSlice), ct) ?? EmptyStage();
         Detections.DetectionBatch? liveBatch = null;
         JsonObject? livePasswordRisk = null;
         async Task<Detections.DetectionBatch?> Detect(bool live, JsonArray? sources = null) {

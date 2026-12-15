@@ -203,6 +203,8 @@ public sealed class SemanticQuarantineReplayTests
     {
         internal DateTimeOffset Time = DateTimeOffset.Parse(Now);
         public override DateTimeOffset GetUtcNow() => Time;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Time.UtcTicks;
     }
 
     [Fact]
@@ -284,21 +286,54 @@ public sealed class SemanticQuarantineReplayTests
     }
 
     [Fact]
+    public async Task Measured_budget_yields_between_pages_and_preserves_earlier_retry_and_receipts()
+    {
+        var db = new Database(Enumerable.Range(1, 7).Select(i => Job(id: i)).ToArray());
+        var clock = new ReplayClock();
+        bool fail = true;
+        var replay = new SemanticQuarantineReplay(db, (_, row, _, _) =>
+        {
+            clock.Time = clock.Time.AddSeconds(1);
+            if (fail && row.Number("source_event_id") == 1) throw new IOException();
+            db.Effects.Add(row.Number("source_event_id"));
+            return Task.FromResult(1);
+        }) { Clock = clock };
+        var first = await replay.PollFixedAsync(2, false, Ct, budget: TimeSpan.FromSeconds(4));
+        Assert.Equal(4, first.Number("selected"));
+        Assert.Equal(3, first.Number("replayed"));
+        Assert.Equal(1, first.Number("retryable_failed"));
+        Assert.True(first.Flag("has_more"));
+        var second = await replay.PollFixedAsync(2, false, Ct, budget: TimeSpan.FromTicks(1));
+        Assert.Equal(2, second.Number("selected"));
+        Assert.True(second.Flag("has_more"));
+        var last = await replay.PollFixedAsync(2, false, Ct, budget: TimeSpan.FromMinutes(1));
+        Assert.Equal(1, last.Number("replayed"));
+        Assert.False(last.Flag("has_more"));
+        fail = false;
+        Assert.Null(await replay.PollFixedAsync(2, false, Ct));
+        clock.Time = clock.Time.AddSeconds(30);
+        var retry = await replay.PollFixedAsync(2, false, Ct, budget: TimeSpan.FromMinutes(1));
+        Assert.Equal(1, retry.Number("replayed"));
+        Assert.Equal(6, retry.Number("already_resolved"));
+        Assert.Equal(new long[] { 2, 3, 4, 5, 6, 7, 1 }, db.Effects);
+    }
+
+    [Fact]
     public async Task Startup_handles_one_page_of_a_large_quarantine_and_keeps_a_stable_cursor()
     {
         var db = new Database(Enumerable.Range(1, 4096).Select(i => Job(detail: "not-retryable", id: i)).ToArray());
         var replay = Replay(db);
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        var first = await replay.PollFixedAsync(1000, false, Ct);
+        var first = await replay.PollFixedAsync(32, false, Ct);
         watch.Stop();
         TestContext.Current.TestOutputHelper?.WriteLine($"4096 fixture jobs, first page in {watch.ElapsedMilliseconds} ms");
         Assert.Equal(32, first.Number("selected"));
         Assert.Equal(32, first.Number("blocked"));
         Assert.True(first.Flag("has_more"));
-        var select = Assert.Single(db.Sql.Where(q => q.Sql.Contains("from semantic_processing_outbox")));
+        var select = Assert.Single(db.Sql, q => q.Sql.Contains("from semantic_processing_outbox"));
         Assert.Equal(33, select.Values[^1]);
         Assert.Empty(db.Effects);
-        Assert.Equal(32, (await replay.PollFixedAsync(1000, false, Ct)).Number("blocked"));
+        Assert.Equal(32, (await replay.PollFixedAsync(32, false, Ct)).Number("blocked"));
         var continuation = db.Sql.Last(q => q.Sql.Contains("from semantic_processing_outbox"));
         Assert.Contains("(source_event_id,job_id) >", continuation.Sql);
         Assert.Equal(32L, continuation.Values[^3]);
