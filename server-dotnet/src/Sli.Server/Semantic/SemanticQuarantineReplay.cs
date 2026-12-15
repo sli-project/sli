@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Npgsql;
 
 namespace Sli.Server.Semantic;
 
@@ -124,13 +125,16 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
 
     private static Task<JsonArray> Record(ISemanticSession session, JsonObject row, string outcome, string reason, string digest, bool dispatch, int actions, CancellationToken ct, JsonNode? closed = null) =>
         session.QueryAsync("select public.record_semantic_quarantine_resolution368($1,$2::jsonb)", ct,
-            row.Text("job_id"), new JsonObject {
-                ["job_id"] = row.Text("job_id"), ["source_event_id"] = row.Number("source_event_id"), ["outcome"] = outcome,
-                ["reason"] = reason, ["plan_digest"] = digest, ["original_fingerprint"] = Fingerprint(row),
-                ["final"] = outcome == "closed" || outcome == "failed" && FinalFailure(reason),
-                ["processor_version"] = SemanticEvent.Version, ["assembler_version"] = AssemblerVersion, ["actions"] = actions, ["dispatch"] = dispatch,
-                ["closed_fingerprint"] = closed is null ? null : Fingerprint(closed), ["original_updated_at"] = row["updated_at"].Copy()
-            });
+            row.Text("job_id"), Receipt(row, outcome, reason, digest, dispatch, actions, closed));
+
+    private static JsonObject Receipt(JsonObject row, string outcome, string reason, string digest, bool dispatch, int actions, JsonNode? closed) =>
+        new() {
+            ["job_id"] = row.Text("job_id"), ["source_event_id"] = row.Number("source_event_id"), ["outcome"] = outcome,
+            ["reason"] = reason, ["plan_digest"] = digest, ["original_fingerprint"] = Fingerprint(row),
+            ["final"] = outcome == "closed" || outcome == "failed" && FinalFailure(reason),
+            ["processor_version"] = SemanticEvent.Version, ["assembler_version"] = AssemblerVersion, ["actions"] = actions, ["dispatch"] = dispatch,
+            ["closed_fingerprint"] = closed is null ? null : Fingerprint(closed), ["original_updated_at"] = row["updated_at"].Copy()
+        };
 
     internal async Task<JsonObject> RunAsync(QuarantineSelection selection, bool apply = false, string planDigest = "", CancellationToken ct = default,
         Action<JsonObject>? progress = null)
@@ -158,7 +162,9 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
     private bool scan = true, polling;
     private DateTimeOffset nextReplay = DateTimeOffset.MinValue;
     private int retryDelaySeconds = 30;
-    private const int PageLimit = 32;
+    internal Func<CancellationToken, Task<NpgsqlConnection>>? OpenWriter { get; init; }
+    // SemanticQuarantineRestartTests measures this separately from the live claim limit.
+    internal const int PageSize = 512;
     private sealed class Sweep(Guid[]? jobs)
     {
         public Guid[]? Jobs { get; } = jobs;
@@ -166,6 +172,11 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
         public bool NeedsRetry;
     }
     private Sweep? active;
+
+    internal bool Due
+    {
+        get { lock (pending) return !polling && Clock.GetUtcNow() >= nextReplay && (active is not null || scan || pending.Count > 0); }
+    }
 
     // Wake this process only after durable quarantine. The startup scan remains
     // authoritative across restarts and bounds memory on overflow.
@@ -180,7 +191,7 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
     }
 
     internal async Task<JsonObject?> PollFixedAsync(int batchSize, bool dispatch, CancellationToken ct,
-        Action<JsonObject>? progress = null, Func<bool>? stopping = null)
+        Action<JsonObject>? progress = null, Func<bool>? stopping = null, TimeSpan budget = default)
     {
         if (stopping?.Invoke() == true) return null;
         Sweep pass;
@@ -202,37 +213,47 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
         bool interrupted = true;
         try
         {
-            // One lookahead row distinguishes the end of an exact-size page
-            // without processing it or including it in the digest.
-            var selection = AutomaticSelection(Math.Min(batchSize, PageLimit), dispatch);
-            JsonArray rows;
-            HashSet<string> resolved;
-            bool more;
-            await using (var session = await database.OpenAsync(false, ct))
-            {
-                rows = await Select(session, selection, ct, pass.After, batch: true, exactJobs: pass.Jobs, lookAhead: true);
-                more = rows.Count > selection.Limit;
-                if (more) rows.RemoveAt(selection.Limit);
-                resolved = await Resolved(session, rows, dispatch, ct);
-                await session.CommitAsync(ct);
-            }
-            var page = await RunRowsAsync(selection, rows, resolved, true, PlanDigest(selection, rows), ct, progress, stopping);
+            var started = Clock.GetTimestamp();
+            var selection = AutomaticSelection(batchSize, dispatch);
             var result = Totals();
-            foreach (string key in result.Select(pair => pair.Key).ToArray()) result[key] = page.Number(key);
-            result["retryable_failed"] = RetryCount(page);
-            result["has_more"] = more;
-            if (stopping?.Invoke() == true)
+            // Always allow one page. Charge its actual cost before admitting another.
+            do
             {
+                ct.ThrowIfCancellationRequested();
+                JsonArray rows;
+                HashSet<string> resolved;
+                bool more;
+                // Production logins are unpooled. Share one verified login across
+                // the read snapshot and the independent write transactions.
+                await using var writer = OpenWriter is null ? null : await OpenWriter(ct);
+                if (writer is not null) {
+                    await using var setup = new NpgsqlCommand("set jit=off", writer);
+                    await setup.ExecuteNonQueryAsync(ct);
+                }
+                await using (var session = writer is null ? await database.OpenAsync(false, ct)
+                    : new SemanticSession(writer, await writer.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct)))
+                {
+                    if (writer is not null) await session.QueryAsync("set transaction read only", ct);
+                    rows = await Select(session, selection, ct, pass.After, batch: true, exactJobs: pass.Jobs, lookAhead: true);
+                    more = rows.Count > selection.Limit;
+                    if (more) rows.RemoveAt(selection.Limit); // Exclude lookahead from the digest.
+                    resolved = await Resolved(session, rows, dispatch, ct);
+                    await session.CommitAsync(ct);
+                }
+                var page = await RunRowsAsync(selection, rows, resolved, true, PlanDigest(selection, rows), ct, progress, stopping, writer);
+                foreach (string key in Counters) Increment(result, key, page.Number(key));
+                Increment(result, "retryable_failed", RetryCount(page));
                 result["has_more"] = true;
-                return result;
-            }
-            pass.NeedsRetry |= result.Number("retryable_failed") > 0;
-            if (more)
-            {
+                if (stopping?.Invoke() == true) return result;
+                pass.NeedsRetry |= result.Number("retryable_failed") > 0;
+                if (!more) {
+                    active = null;
+                    result["has_more"] = false;
+                    break;
+                }
                 var last = rows[^1]!;
                 pass.After = (last.Number("source_event_id"), Guid.Parse(last.Text("job_id")!));
-            }
-            else active = null;
+            } while (Clock.GetElapsedTime(started) < budget);
             interrupted = false;
             return result;
         }
@@ -269,7 +290,8 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
         return selection;
     }
 
-    private static JsonObject Totals() => new JsonObject { ["selected"] = 0, ["replayed"] = 0, ["closed"] = 0, ["failed"] = 0, ["blocked"] = 0, ["already_resolved"] = 0, ["changed"] = 0, ["actions"] = 0 };
+    private static readonly string[] Counters = ["selected", "replayed", "closed", "failed", "blocked", "already_resolved", "changed", "actions"];
+    private static JsonObject Totals() => new(Counters.Select(key => KeyValuePair.Create<string, JsonNode?>(key, 0)));
 
     private static long RetryCount(JsonObject result) => result["failures"]!.AsObject()
         .Where(pair => !FinalFailure(pair.Key)).Sum(pair => pair.Value!.GetValue<long>());
@@ -291,31 +313,90 @@ internal sealed class SemanticQuarantineReplay(ISemanticDatabase database,
             }
             if (rows.Count == 0) break;
             var result = await RunRowsAsync(selection, rows, resolved, true, PlanDigest(selection, rows), ct, progress, stopping);
-            foreach (string key in totals.Select(pair => pair.Key).ToArray()) Increment(totals, key, result.Number(key));
+            foreach (string key in Counters) Increment(totals, key, result.Number(key));
             Increment(totals, "retryable_failed", RetryCount(result));
             var last = rows[^1]!; cursor = (last.Number("source_event_id"), Guid.Parse(last.Text("job_id")!));
         }
         return totals;
     }
 
+    // Only the ordinary production reader can prove absence in bulk. Preserve
+    // lock order, recheck the selected fingerprints and receipts under lock,
+    // then commit the terminal rows and their audit together. Any retained
+    // source (including an unattested one) still goes through ReplayQuarantined.
+    private static async Task<HashSet<string>> CloseExpiredAsync(NpgsqlConnection writer, JsonArray rows,
+        HashSet<string> resolved, string digest, bool dispatch, CancellationToken ct)
+    {
+        var candidates = new Dictionary<string, JsonObject>();
+        foreach (var row in rows.OfType<JsonObject>()) {
+            string id = row.Text("job_id")!;
+            if (row.Text("status") != "quarantined" || resolved.Contains(id) || RetryReason(row) is null) continue;
+            try { SemanticProduction.SourceIdentity(row["source_identity_json"]!.AsObject()); }
+            catch (InvalidDataException) { continue; } // Let the reader record the integrity failure.
+            candidates.Add(id, row);
+        }
+        if (candidates.Count < 2) return [];
+        await using var session = new SemanticSession(writer, await writer.BeginTransactionAsync(ct));
+        await session.ExecuteAsync("""
+            select pg_advisory_xact_lock(hashtextextended('semantic_source:'||id,0))
+            from (select distinct id from unnest($1::bigint[]) id order by id) ordered
+            """, ct, candidates.Values.Select(row => row.Number("source_event_id")).ToArray());
+        var locked = await session.QueryAsync("""
+            select * from semantic_processing_outbox where job_id=any($1)
+            order by source_event_id,job_id for update
+            """, ct, candidates.Keys.Select(Guid.Parse).ToArray());
+        var done = await Resolved(session, locked, dispatch, ct);
+        var ids = locked.OfType<JsonObject>().Where(row => !done.Contains(row.Text("job_id")!)
+            && Fingerprint(row) == Fingerprint(candidates[row.Text("job_id")!]))
+            .Select(row => Guid.Parse(row.Text("job_id")!)).ToArray();
+        var closed = await session.QueryAsync("""
+            update semantic_processing_outbox j set status='closed',completed_at=now(),updated_at=now()
+            where j.job_id=any($1) and j.status='quarantined'
+              and not public.semantic_source_exists374(j.source_event_id)
+              and not exists (select 1 from public.semantic_event_source355 e where e.id=j.source_event_id)
+              and not exists (select 1 from storage_v2_archive_blocks b where b.archive_kind='event'
+                  and b.state='published' and j.source_event_id between b.first_event_id and b.last_event_id)
+            returning j.*
+            """, ct, ids);
+        var receipts = new JsonArray();
+        var result = new HashSet<string>();
+        foreach (var row in closed) {
+            string id = row.Text("job_id")!;
+            receipts.Add(Receipt(candidates[id], "closed", "source_deleted", digest, dispatch, 0, row));
+            result.Add(id);
+        }
+        if (receipts.Count > 0)
+            await session.ExecuteAsync("""
+                select public.record_semantic_quarantine_resolution368(item->>'job_id',item)
+                from jsonb_array_elements($1) item
+                """, ct, receipts);
+        await session.CommitAsync(ct);
+        return result;
+    }
+
     private async Task<JsonObject> RunRowsAsync(QuarantineSelection selection, JsonArray rows, HashSet<string> resolved,
-        bool apply, string digest, CancellationToken ct, Action<JsonObject>? progress, Func<bool>? stopping = null)
+        bool apply, string digest, CancellationToken ct, Action<JsonObject>? progress, Func<bool>? stopping = null,
+        NpgsqlConnection? writer = null)
     {
         var decisions = new JsonObject(); var failures = new JsonObject();
         var result = new JsonObject { ["mode"] = apply ? "apply" : "dry_run", ["plan_digest"] = digest, ["decisions"] = decisions, ["failures"] = failures, ["selected"] = rows.Count };
         foreach (string key in new[] { "retryable", "blocked", "already_resolved", "replayed", "closed", "failed", "changed", "actions" }) result[key] = 0;
         void Count(string key, long n = 1) => Increment(result, key, n);
+        HashSet<string> expired = writer is not null && stopping?.Invoke() != true
+            ? await CloseExpiredAsync(writer, rows, resolved, digest, selection.Dispatch, ct) : [];
         foreach (var node in rows)
         {
             ct.ThrowIfCancellationRequested(); if (stopping?.Invoke() == true) break; var row = node!.AsObject(); string id = row.Text("job_id")!;
             progress?.Invoke(new JsonObject { ["cursor"] = row.Number("source_event_id"), ["heartbeat"] = DateTimeOffset.UtcNow });
             if (resolved.Contains(id)) { Count("already_resolved"); continue; }
+            if (expired.Contains(id)) { Count("closed"); continue; }
             if (row.Text("status") == "closed") { Count("blocked"); continue; }
             string? reason = selection.CloseReason ?? RetryReason(row);
             if (reason is null) { Count("blocked"); Increment(decisions, "unsupported_failure"); continue; }
             Increment(decisions, reason);
             if (!apply) { Count(selection.CloseReason is null ? "retryable" : "closed"); continue; }
-            await using var session = await database.OpenAsync(true, ct);
+            await using var session = writer is null ? await database.OpenAsync(true, ct)
+                : new SemanticSession(writer, await writer.BeginTransactionAsync(ct));
             await session.QueryAsync("select pg_advisory_xact_lock(hashtextextended($1,0))", ct, "semantic_source:" + row.Number("source_event_id"));
             var current = (await session.QueryAsync("select * from semantic_processing_outbox where job_id=$1 for update", ct, Guid.Parse(id))).FirstOrDefault();
             if (current is null || Fingerprint(current) != Fingerprint(row)) { Count("changed"); await session.CommitAsync(ct); continue; }
