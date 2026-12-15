@@ -178,6 +178,19 @@ public sealed class SetupAgentCollectionTests
     }
 
     [Fact]
+    public void System_status_counts_only_dropped_live_dc_packets()
+    {
+        var agents = Agents();
+        agents[0]!["packet_expiry"] = O("""
+            {"sli.file-audit":{"rejected_count":9},"sli.windows.ad-dc":{"rejected_count":2}}
+            """);
+        JsonNode Source() => Assert.Single(SetupCollectionHealth.View(agents, Streams(), DateTimeOffset.Parse(Stamp))["items"]!.AsArray())!;
+        Assert.Equal(2L, Source()["dc_dropped_packets"]!.GetValue<long>());
+        agents[0]!["packet_expiry"]!.AsObject().Remove(Dc);
+        Assert.Null(Source()["dc_dropped_packets"]);
+    }
+
+    [Fact]
     public void Skipped_file_audit_packets_expire_from_system_status_without_losing_completeness_history()
     {
         var acceptedAt = DateTimeOffset.Parse(Stamp);

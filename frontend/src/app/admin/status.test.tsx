@@ -134,6 +134,19 @@ it.each(["en", "ru"] as const)("shows one File Audit gap row with the agent, exa
   expect(table.getAllByText(fact)).toHaveLength(1);
 });
 
+it.each(["en", "ru"] as const)("shows dropped DC packets once for the affected agent (%s)", async (locale) => {
+  setLocale(locale);
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, dc_dropped_packets: 17 },
+    { ...agent, id: "other", name: "DC02", dc_dropped_packets: 0 }]));
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("agents.title") }));
+  const label = locale === "en" ? "DC log packets dropped in total" : "Всего отброшено пакетов журналов контроллера домена";
+  const rows = table.getAllByRole("row", { name: new RegExp(label) });
+  expect(rows).toHaveLength(1);
+  expect(within(rows[0]).getByText("LAB-DC01")).toBeTruthy();
+  expect(within(rows[0]).getByText(`${label} · 17`)).toBeTruthy();
+});
+
 it.each(["en", "ru"] as const)("shows a restore gap once as text in System status (%s)", async (locale) => {
   setLocale(locale);
   const data = setup([agent]);

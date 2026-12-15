@@ -57,13 +57,15 @@ internal static class DirectAdDcPacket
         if (assigned.Length != 1 || assigned[0]["enabled"] is not JsonValue flag || !flag.TryGetValue<bool>(out var enabled) || !enabled)
             throw new InvalidOperationException("agent_module_not_assigned");
         reportStep?.Invoke(AdDcProjectionStep.ReceiptAttestation);
-        await using (var receipt = new NpgsqlCommand("select envelope::text,envelope_sha256 from sli_agent_receipts where packet_id=@packet and agent_id=@agent and module_id=@module",db,tx))
+        bool transportGap;
+        await using (var receipt = new NpgsqlCommand("select envelope::text,envelope_sha256,(receipt->'transport_gap'='true'::jsonb) is true from sli_agent_receipts where packet_id=@packet and agent_id=@agent and module_id=@module",db,tx))
         {
             receipt.Parameters.AddWithValue("packet",packetId); receipt.Parameters.AddWithValue("agent",agentId); receipt.Parameters.AddWithValue("module",envelope.ModuleId);
             await using var reader = await receipt.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct) || !WorkstationJsonEquality.Equals(JsonNode.Parse(reader.GetString(0)),envelopeNode) ||
                 reader.GetString(1) != Packets.Digest(envelopeNode) || envelope.PayloadSha256 != Packets.Digest(packet))
                 throw new InvalidOperationException("agent_packet_attestation_invalid");
+            transportGap = reader.GetBoolean(2);
         }
         reportStep?.Invoke(AdDcProjectionStep.PluginAdmission);
         await using (var pluginLock = new NpgsqlCommand("select pg_advisory_xact_lock(hashtext('ad_log_reports_plugin_runtime_v76'))",db,tx)) await pluginLock.ExecuteNonQueryAsync(ct);
@@ -97,7 +99,7 @@ internal static class DirectAdDcPacket
         }
         reportStep?.Invoke(AdDcProjectionStep.PacketValidation);
         JsonArray validated;
-        try { validated = AgentAdDcValidator.RevalidateAdmitted(envelope,packet,packetSource); }
+        try { validated = AgentAdDcValidator.RevalidateAdmitted(envelope,packet,packetSource,transportGap); }
         catch (ProtocolException error) when (error.Code == "agent_collection_cursor_invalid")
         { throw new InvalidOperationException("agent_packet_attestation_invalid"); }
         if (!WorkstationJsonEquality.Equals(validated,rows)) throw new InvalidOperationException("agent_packet_attestation_invalid");
