@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Npgsql;
 using Sli.Server.Access;
 using Sli.Server.Auth;
@@ -325,6 +327,99 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         {
             await transaction.RollbackAsync(ct);
         }
+    }
+
+    [Fact]
+    public async Task Startup_reads_each_active_domain_once()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await SeedAsync(fixture, DateTimeOffset.UtcNow, ct, 100);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(db, """
+                insert into domains(id,forest_id,fqdn,is_archived)
+                select v.id,d.forest_id,v.name,v.archived from domains d cross join
+                    (values (2,'second.example.test',false),(3,'old.example.test',true)) v(id,name,archived)
+                where d.id=1
+                """, ct);
+        await WarmAsync(new Connections(fixture), [1, 2], ct);
+    }
+
+    private sealed class RecordingJournal(EventsJournalReader reader, List<long> reads) : IReportV2Reader
+    {
+        public string OwnerId => reader.OwnerId;
+        public bool Handles(string key) => reader.Handles(key);
+        public async Task<JsonObject> QueryAsync(ReportQueryContext context, CancellationToken ct)
+        {
+            var result = await reader.QueryAsync(context, ct);
+            reads.Add(context.Params.Number("domain"));
+            return result;
+        }
+    }
+
+    private async Task WarmAsync(Connections connections, long[] expected, CancellationToken ct)
+    {
+        var reads = new List<long>();
+        using var app = new HostBuilder().ConfigureServices(services =>
+        {
+            services.AddSingleton(TimeProvider.System);
+            services.AddSingleton<IPostgresConnectionFactory>(connections);
+            services.AddReportStudio();
+            services.AddSingleton<IReportDefinitionRegistry, ReportDefinitionRegistry>();
+            services.AddSingleton<IReportCatalogProvider>(new ReportRuleCatalog(new PluginGenerationReader(null)));
+            services.AddSingleton<IReportV2Metadata>(new ReportFixture.Metadata());
+            services.AddSingleton<IReportDomains>(new ReportFixture.Domains());
+            services.AddScoped<ReportV2Dispatcher>();
+            services.AddScoped<IReportV2Reader>(s => new RecordingJournal(new EventsJournalReader(s.GetRequiredService<ReportRunner>(),
+                s.GetRequiredService<IAccessFactsRepository>(), new SemanticDatabase(connections), null!), reads));
+            services.AddSingleton<JournalWarmupService>();
+            services.AddHostedService(s => s.GetRequiredService<JournalWarmupService>());
+            services.AddScoped<IReportDatabase>(_ => new SearchTimings(new ReportDatabase(connections), output));
+        }).Build();
+        await app.StartAsync(ct);
+        var service = app.Services.GetRequiredService<JournalWarmupService>();
+        await service.ExecuteTask!.WaitAsync(ct);
+        await app.StopAsync(ct);
+        Assert.Equal(expected, reads);
+    }
+
+    [Fact(Explicit = true)]
+    public Task Journal_startup_volume() => MeasureStartupAsync(true);
+
+    [Fact(Explicit = true)]
+    public Task Journal_startup_baseline() => MeasureStartupAsync(false);
+
+    private async Task MeasureStartupAsync(bool warm)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = DateTimeOffset.UtcNow;
+        await SeedAsync(fixture, end, ct, 500000);
+        var connections = new Connections(fixture);
+        if (warm) await WarmAsync(connections, [1], ct);
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var reader = new EventsJournalReader(new ReportRunner(new SearchTimings(new ReportDatabase(connections), output)),
+            new ReportFixture.FactsRepo(facts), new SemanticDatabase(connections), null!);
+        await using var host = await ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
+        // Exercise TestServer and routing as a readiness probe would. No report route matches this request.
+        var startup = Stopwatch.StartNew();
+        using var probe = await host.Client.GetAsync("/health", ct);
+        output.WriteLine($"TestServer first transport request: {startup.Elapsed.TotalMilliseconds:F1} ms");
+        double[] times = new double[4];
+        for (int i = 0; i < times.Length; i++)
+        {
+            if (i == 2) await fixture.Pg.RestartExistingAsync(ct);
+            var clock = Stopwatch.StartNew();
+            using var response = await host.Client.GetAsync("/api/v2/reports/events.journal/data?period=24h&view=all&collapse=on", ct);
+            clock.Stop();
+            times[i] = clock.Elapsed.TotalMilliseconds;
+            output.WriteLine($"HTTP {i}: {clock.Elapsed.TotalMilliseconds:F1} ms");
+            response.EnsureSuccessStatusCode();
+            Assert.NotEmpty((await ReportFixture.Body(response)).Array("items"));
+        }
+        if (warm) Assert.True(times[0] <= 2 * times[1], $"First {times[0]:F1} ms, warm {times[1]:F1} ms");
     }
 
     private static Task<ReportFixture.Host> StartOverviewHost(IPostgresConnectionFactory connections)

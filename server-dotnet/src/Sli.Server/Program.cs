@@ -306,6 +306,7 @@ Sli.Server.InstallationSetup.InstallationEndpoints.AddInstallation(builder.Servi
 Sli.Server.Reporting.V2.ReportV2Endpoints.AddReportV2Engine(builder.Services);
 builder.Services.AddReportKeyServices();
 Sli.Server.Reporting.ReportStudioEndpoints.AddReportStudio(builder.Services);
+builder.Services.AddHostedService<Sli.Server.Reporting.V2.JournalWarmupService>();
 Sli.Server.Compatibility.LegacyHttpEndpoints.AddLegacyHttp(builder.Services);
 builder.Services.AddAgentEnrollment();
 builder.Services.AddAgentPacketIngress();
