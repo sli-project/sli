@@ -67,13 +67,19 @@ begin
         'provider text,status text,needs_spray_input boolean,event_kind integer,workstation text');
 end $$;
 
+-- Keep IP-only pages compact. A missing workstation needs no extra field
+-- on every read of an overlapping threshold window.
 select public.patch_ntlm620(
     'public.read_password_threshold_events517(jsonb,text,timestamptz,timestamptz,bigint,timestamptz,bigint,integer)',
     $a$'domain_id',h.domain_id)$a$,
-    $b$'domain_id',h.domain_id,
-            'Workstation',case when r='qw.password-spray' and h.event_kind in (4625,4776) then
+    $b$'domain_id',h.domain_id) || case
+        when r='qw.password-spray' and h.event_kind in (4625,4776)
+            and (h.method->'$principals' ?| array['Workstation','WorkstationName']
+                or h.fields ?| array['Workstation','WorkstationName'])
+        then jsonb_build_object('Workstation',
                 left(coalesce(h.method#>>'{$principals,Workstation}',h.method#>>'{$principals,WorkstationName}',
-                    h.fields->>'Workstation',h.fields->>'WorkstationName'),257) end)$b$);
+                    h.fields->>'Workstation',h.fields->>'WorkstationName'),257))
+        else '{}'::jsonb end$b$);
 
 -- Only warm stations with new activity. Do not widen the paged IP or brute-force pass.
 create function public.ntlm_history620(s jsonb,hosts text[],lo timestamptz,hi timestamptz,checkpoint bigint,live boolean,
