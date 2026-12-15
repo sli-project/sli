@@ -809,6 +809,22 @@
       "fields": []
     },
     {
+      "event_id": 4602,
+      "channel": "DFS Replication",
+      "provider": "DFSR",
+      "kind": "DFSR завершила начальную синхронизацию SYSVOL",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 4604,
+      "channel": "DFS Replication",
+      "provider": "DFSR",
+      "kind": "DFSR инициализировала SYSVOL",
+      "layer": "fact",
+      "fields": []
+    },
+    {
       "event_id": 2095,
       "channel": "Directory Service",
       "provider": "Microsoft-Windows-ActiveDirectory_DomainService",

@@ -1307,6 +1307,8 @@
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.4012": "DFSR stopped replicating a stale folder",
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.sysvol_stale": "DFSR stopped SYSVOL replication due to stale data",
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.2213": "DFSR paused replication on a volume after an unclean shutdown",
+  "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.4602": "DFSR completed initial SYSVOL synchronization",
+  "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.4604": "DFSR initialized SYSVOL",
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.2095": "USN rollback detected",
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.1988": "A lingering object blocked partition replication",
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.2042": "Replication gap exceeded the tombstone lifetime",
