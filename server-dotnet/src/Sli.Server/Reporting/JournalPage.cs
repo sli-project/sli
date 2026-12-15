@@ -332,13 +332,15 @@ internal static partial class JournalPage
             source = $"""
                 select min(id) as id,min(time_created_utc) as time_created_utc,event_id,domain_id,
                        actor,null::text as target,source,computer,method,outcome,
-                       jsonb_build_object('Workstation',fields->>'Workstation') as fields,
+                       jsonb_build_object('Workstation',fields->>'Workstation',
+                           'SourceAddress',case when event_id=5156 then fields->>'SourceAddress' end) as fields,
                        (method->>'$server_id')::bigint as server_id,method->>'$channel' as channel,
                        method->>'$provider' as provider_name,null::date as day,count(*) as event_count,
                        min(time_created_utc) as first_seen_utc,max(time_created_utc) as last_seen_utc,
                        ''::text as summary_key,bit_or({mask}) as buckets
                 from ({sources[0]}) hot
-                group by event_id,domain_id,actor,source,computer,method,outcome,fields->>'Workstation'
+                group by event_id,domain_id,actor,source,computer,method,outcome,fields->>'Workstation',
+                         case when event_id=5156 then fields->>'SourceAddress' end
                 union all
                 select retained.*,{mask} as buckets
                 from ({string.Join("\nunion all\n", sources.Skip(1).Select(part => $"({part})"))}) retained
@@ -641,10 +643,12 @@ internal static partial class JournalPage
                 witnessRows = $"""
                     select h.finding_id,h.priority,h.domain_id,h.event_kind as event_id,h.source,h.method,h.outcome,
                            (h.method->>'$server_id')::bigint as server_id,h.method->>'$channel' as channel,
-                           h.method->>'$provider' as provider_name,jsonb_build_object('Workstation',h.fields->>'Workstation') as fields,
+                           h.method->>'$provider' as provider_name,jsonb_build_object('Workstation',h.fields->>'Workstation',
+                           'SourceAddress',case when h.event_kind=5156 then h.fields->>'SourceAddress' end) as fields,
                            array_agg(h.event_id) as ids,array_agg(h.time_created_utc) as stamps
                     from journal_exact_copies h where {retained}
-                    group by h.finding_id,h.priority,h.domain_id,h.event_kind,h.source,h.method,h.outcome,h.fields->>'Workstation'
+                    group by h.finding_id,h.priority,h.domain_id,h.event_kind,h.source,h.method,h.outcome,h.fields->>'Workstation',
+                         case when h.event_kind=5156 then h.fields->>'SourceAddress' end
                     """;
             }
             // JournalOutcome only classifies native Security events. The logon
@@ -1837,7 +1841,8 @@ internal static partial class JournalPage
         cross join lateral (
             select btrim(event.method#>>'{$principals,IpAddress}') as ip,
                    btrim(event.method#>>'{$principals,ClientAddress}') as client,
-                   btrim(event.method#>>'{$principals,SourceNetworkAddress}') as network,
+                   case when native.native_code=5156 then btrim(event.fields->>'SourceAddress')
+                        else btrim(event.method#>>'{$principals,SourceNetworkAddress}') end as network,
                    btrim(event.source) as stored
         ) inputs
         """;
