@@ -20,6 +20,8 @@ type Editor = { mode: "create" } | { mode: "details" | "role" | "password"; user
 const smtpServerLabel: MessageKey = "notify.smtp.host";
 
 const settingLabels: Record<string, MessageKey> = {
+  "storage.event_retention_days": "operations.retention.events",
+  "security.problem_autoclose_days": "notify.autoclose.label",
   "server.timezone": "access.audit.snapshotScheduleTimeZone",
   "reports.domain_fqdn": "platformSettings.report_domain.title",
   "ad.snapshot_history_days": "plugins.sli.ad.settings.ad.snapshot_history_days.label",
@@ -188,6 +190,11 @@ export function AccessUsersContent() {
   };
   const auditTarget = (item: V4AccessAuditItem) => {
     const details = item.details_json;
+    if (item.action === "workstation_software_review_changed") {
+      const names = [details?.software_name, details?.hostname]
+        .flatMap(value => typeof value === "string" && value.trim() ? [value.trim().slice(0, 253)] : []);
+      return names.join(" · ") || EMPTY_VALUE;
+    }
     if (item.target_type === "notification_channel") return channelName(item.target_key) ?? EMPTY_VALUE;
     if (item.target_type === "agent") {
       const name = typeof details?.object_name === "string" && details.object_name.trim() ? details.object_name.slice(0, 253) : t("agents.title");
@@ -196,8 +203,13 @@ export function AccessUsersContent() {
     if (item.target_type === "notification" && item.action === "notification_subscription_update")
       return [t("notify.rules"), channelName(details?.channel), typeof details?.recipient === "number" ? username(details.recipient) : null].filter(Boolean).join(" · ");
     if (item.target_type === "platform_setting" && item.target_key && Object.hasOwn(settingLabels, item.target_key)) {
-      const plugin = details?.plugin_id ?? (item.target_key.startsWith("ad.") || item.target_key === "reports.domain_fqdn" ? "sli.ad" : undefined);
-      return typeof plugin === "string" && Object.hasOwn(pluginLabels, plugin) ? t(pluginLabels[plugin]) : t(settingLabels[item.target_key]);
+      const key = item.target_key;
+      const plugin = details?.plugin_id;
+      const moduleName = typeof plugin === "string" && Object.hasOwn(pluginLabels, plugin) ? t(pluginLabels[plugin])
+        : /^(ad|windows_auth)\./.test(key) || key === "reports.domain_fqdn" ? t("plugins.sli.ad.name")
+        : key.startsWith("workstations.") ? t("agents.moduleWorkstations")
+        : key.startsWith("file_audit.") ? t("plugins.sli.file-audit.name") : "SLI";
+      return moduleName + " · " + t(settingLabels[key]);
     }
     if (item.subject_type === "user" && !item.target_key && typeof details?.account_name === "string")
       return details.account_name;
@@ -211,16 +223,38 @@ export function AccessUsersContent() {
     { key: "is_active", label: t("access.people.status"), render: user => t(user.is_active ? "access.admin.status.active" : "access.admin.status.disabled") },
     { key: "last_login_at", label: t("access.admin.users.col.lastLogin"), render: user => user.last_login_at ? date(user.last_login_at) : t("access.people.neverSignedIn") },
   ];
+  const actionLines = (item: V4AccessAuditItem) => {
+    const changes = settingFacts(item, username);
+    return changes.length ? changes.map(({ label, value }) => label + " · " + value) : [auditAction(item)];
+  };
+  // Server groups can still differ by hidden IDs, addresses or metadata.
+  // Rebuild from originals so interleaved groups retain their first and last times.
+  const auditRows: AuditEntry[] = [];
+  if (collapse) {
+    const groups = new Map<string, AuditEntry>();
+    const originals = (audit.data?.items ?? []).flatMap(item => item.occurrences?.length ? item.occurrences : [item]);
+    originals.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    for (const item of originals) {
+      const key = JSON.stringify([auditActor(item), actionLines(item), auditTarget(item)]);
+      const group = groups.get(key);
+      if (group) {
+        (group.occurrences ??= [{ ...group }]).push(item);
+      } else {
+        const row = { ...item };
+        groups.set(key, row);
+        auditRows.push(row);
+      }
+    }
+  } else {
+    auditRows.push(...(audit.data?.items ?? []));
+  }
   const auditColumns: TableColumn<AuditEntry>[] = [
     { key: "created_at", label: t(collapse ? "journal.last" : "access.center.col.time"), render: item => date(item.created_at) },
     { key: "actor_id", label: t("access.people.audit.actor"), render: auditActor },
-    { key: "action", label: t("access.audit.action"), wrap: true, render: (item) => {
-      const changes = settingFacts(item, username);
-      return changes.length ? changes.map(({ label, value }, index) => <div key={index}>{label} · {value}</div>) : auditAction(item);
-    } },
-    { key: "target_key", label: t("access.people.audit.object"), render: auditTarget },
+    { key: "action", label: t("access.audit.action"), wrap: true, render: item => actionLines(item).map((line, index) => <div key={index}>{line}</div>) },
+    { key: "target_key", label: t("access.people.audit.object"), wrap: true, render: auditTarget },
   ];
-  if (collapse && audit.data?.items.some((item) => item.occurrences?.length)) auditColumns.push(
+  if (collapse && auditRows.some((item) => item.occurrences?.length)) auditColumns.push(
     { key: "count", label: t("journal.count"), render: (item) => item.occurrences?.length ?? 1 },
     { key: "first", label: t("journal.first"), render: (item) => date(item.occurrences?.at(-1)?.created_at ?? item.created_at) },
   );
@@ -245,7 +279,7 @@ export function AccessUsersContent() {
         <Checkbox checked={collapse} onChange={(event) => setCollapse(event.target.checked)}>{t("journal.collapse")}</Checkbox>
         {audit.isLoading ? <StateView state="loading" skeleton="table"/>
           : audit.isError || !audit.data ? <StateView state="unavailable" detail={t("access.people.error.audit")} onRetry={() => void audit.refetch()}/>
-            : audit.data.items.length ? <DataTable localPagination columns={auditColumns} rows={audit.data.items} rowKey={item => String(item.id)} caption={t("access.people.audit.title")}
+            : audit.data.items.length ? <DataTable localPagination columns={auditColumns} rows={auditRows} rowKey={item => String(item.id)} caption={t("access.people.audit.title")}
               onRowClick={(item) => { setOriginal(null); setAuditItem(item); }}/>
               : <div>{t("access.people.audit.empty")}</div>}
       </>}</TabPanel>

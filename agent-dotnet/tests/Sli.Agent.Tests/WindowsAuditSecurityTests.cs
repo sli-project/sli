@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using Sli.Agent.Windows;
@@ -8,9 +9,71 @@ namespace Sli.Agent.Tests;
 [SupportedOSPlatform("windows")]
 public sealed class WindowsAuditSecurityTests
 {
+    public sealed record Property(object? data)
+    {
+        public object? Value => data is Exception error ? throw error : data;
+    }
+
+    public sealed record Properties(Dictionary<string, object?> values)
+    {
+        public Property Item(string name) => values.TryGetValue(name, out var value)
+            ? new(value) : throw new COMException("private-value", unchecked((int)0x80041002));
+    }
+
     public sealed record Gpo(object? extensionIds, object fileSystemPath, bool enabled = true,
-        bool accessDenied = false, bool filterAllowed = true);
-    public sealed record RegistryPolicy(object keyName);
+        bool accessDenied = false, bool filterAllowed = true)
+    {
+        public Properties Properties_ => new(new()
+        {
+            ["enabled"] = enabled, ["accessDenied"] = accessDenied, ["filterAllowed"] = filterAllowed,
+            ["fileSystemPath"] = fileSystemPath, ["extensionIds"] = extensionIds
+        });
+    }
+    public sealed record RegistryPolicy(object keyName)
+    {
+        public Properties Properties_ => new(new() { ["keyName"] = keyName });
+    }
+    public sealed record Row(Properties Properties_);
+    public sealed record AuditRows(object Count);
+
+    [Fact]
+    public void Only_missing_optional_lookup_is_ignored()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = new WindowsAuditApi();
+        var row = new Row(new Gpo("other", @"\\example.test\SYSVOL").Properties_);
+        var values = row.Properties_.values;
+        values.Remove("extensionIds");
+        Assert.Equal("ok", api.RsopRowOwnership(row, false));
+        Assert.Null(api.ReadbackError);
+        values["extensionIds"] = new COMException("private-value", unchecked((int)0x80041002));
+        Assert.Equal("unknown", api.RsopRowOwnership(row, false));
+        Assert.Contains("RSOP_GPO.extensionIds: COMException (HRESULT 0x80041002)", api.ReadbackError);
+        Assert.DoesNotContain("private-value", api.ReadbackError);
+        values["enabled"] = 1;
+        Assert.Equal("unknown", api.RsopRowOwnership(row, false));
+        Assert.Contains("RSOP_GPO.enabled: InvalidCastException", api.ReadbackError);
+        values.Remove("enabled");
+        Assert.Equal("unknown", api.RsopRowOwnership(row, false));
+        Assert.Contains("RSOP_GPO.enabled: COMException", api.ReadbackError);
+        Assert.Equal("unknown", api.RsopRowOwnership(new RegistryPolicy(
+            new COMException("private-value", unchecked((int)0x80070005))), true));
+        Assert.Contains("RSOP_RegistryPolicySetting.keyName: COMException (HRESULT 0x80070005)", api.ReadbackError);
+        Assert.DoesNotContain("private-value", api.ReadbackError);
+    }
+
+    [Fact]
+    public void Audit_policy_count_must_be_a_nonnegative_integer()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = new WindowsAuditApi();
+        Assert.Equal("managed_by_gpo", api.AuditPolicyOwnership(new AuditRows(1)));
+        foreach (var count in new object[] { -1, "0", false })
+        {
+            Assert.Equal("unknown", api.AuditPolicyOwnership(new AuditRows(count)));
+            Assert.Contains("RSOP_AuditPolicy.Count: InvalidCastException", api.ReadbackError);
+        }
+    }
 
     [Fact]
     public void Reads_scalar_and_array_rsop_properties_for_applicable_domain_policies()
