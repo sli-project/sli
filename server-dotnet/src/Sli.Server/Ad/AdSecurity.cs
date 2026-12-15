@@ -213,14 +213,36 @@ public static class AdSecurity
             """, ct)).Single();
         bool countFailures = request.Filters["changes_view"] is null && (await AdJson.ReadAsync(db,
             "select to_regclass('public.failed_logon_counts') is not null as present", ct)).Single()["present"]?.GetValue<bool>() == true;
+        bool indexed = changeFeatures?["indexed"]?.GetValue<bool>() == true;
+        // In the report's repeatable-read snapshot, rule out empty sources using
+        // the change indexes before planning the cold-to-hot duplicate check
+        // across every retained hot partition. A hit still needs the scoped read.
+        bool cold = true, possibleHistory = true;
+        if (indexed)
+        {
+            const string nativeChanges = """
+                domain_id=$1 and public.journal_domain_change_kind550(event_kind)
+                and method->>'$channel'='Security' and method->>'$provider'='Microsoft-Windows-Security-Auditing'
+                """;
+            var sources = (await AdJson.ReadAsync(db, $"""
+                select exists(select 1 from event_cold_facts where {nativeChanges}
+                              and time_created_utc>=$2 and time_created_utc<$3) as cold,
+                       exists(select 1 from journal_domain_changes550 where domain_id=$1)
+                       or exists(select 1 from event_cold_facts where {nativeChanges})
+                       or exists(select 1 from event_cold_daily where {nativeChanges}) as history
+                """, ct, request.Domain, request.Period!.Start.UtcDateTime, request.Period.End.UtcDateTime)).Single();
+            cold = sources["cold"]!.GetValue<bool>();
+            possibleHistory = sources["history"]!.GetValue<bool>();
+        }
         var query = AdSecurityQuery.Create(request,config:config,maintenance:changeFeatures?["maintenance"]?.GetValue<bool>() == true,
-            includeCountedFailures:countFailures,indexedChanges:changeFeatures?["indexed"]?.GetValue<bool>() == true);
+            includeCountedFailures:countFailures,indexedChanges:indexed,includeColdChanges:cold);
         var rows = await AdJson.ReadAsync(db, query.SelectSql, ct, query.Args.ToArray());
         var counts = query.ChangeCounts ? rows[0] : null;
         if (counts is not null) rows = rows.Where(r => r["event_db_id"] is not null).ToList();
         bool more = rows.Count > request.Limit; rows = rows.Take(request.Limit).ToList();
         await AdSecurityQuery.ResolveEntitiesAsync(db, rows.Where(r=>r["day"] is null).ToList(), request.Domain, ct);
-        bool history = rows.Count > 0 || counts?.Int("all") > 0 || await AdReportStore.Presence(db, "security", request.Domain, ct,query.Selected.Where(code => code != 7045).ToArray(),config:config,securityServers:scope.Servers);
+        bool history = rows.Count > 0 || counts?.Int("all") > 0 || possibleHistory &&
+            await AdReportStore.Presence(db, "security", request.Domain, ct,query.Selected.Where(code => code != 7045).ToArray(),config:config,securityServers:scope.Servers);
         var categories = counts is null ? await query.CategoriesAsync(db, ct) : new JsonObject();
         foreach(var row in rows.Where(r=>r["day"] is null)) {
             var fields=JsonNode.Parse(row.Text("compact_fields")!)!.AsObject();

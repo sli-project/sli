@@ -633,10 +633,11 @@ internal static partial class JournalPage
             bool coverHotLogons = !hasDefinitionFilters && filters.Count == 0 && options.EventCode is null &&
                 options.Computer is null && options.SourceIp is null && options.SourcePlugin is null && options.ServerId is null;
             bool groupWitnesses = coverHotLogons && !counted && !overview.ShowAttempts && search.Length == 0;
+            // Hash the small set of recorder buckets even when counted attempts
+            // require individual witnesses. Sorting every failed logon can spill.
+            if (coverHotLogons) await db.QueryAsync("set local enable_sort=off", [], ct);
             if (groupWitnesses)
             {
-                // Hash the repeated inputs instead of sorting full JSON payloads.
-                await db.QueryAsync("set local enable_sort=off", [], ct);
                 // Resolve repeated recorder, outcome and address inputs once. Both
                 // arrays consume the same rows in the same aggregate, then unnest
                 // together so overlapping findings still compete for each event.

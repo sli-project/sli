@@ -16,6 +16,11 @@ using Xunit;
 
 namespace Sli.Server.Tests.Workstations;
 
+// Measure the activity request without concurrent database imports on the same runner.
+[CollectionDefinition("Workstation report performance", DisableParallelization = true)]
+public sealed class WorkstationReportPerformanceCollection;
+
+[Collection("Workstation report performance")]
 public sealed class NativeWorkstationsReportPostgresTests
 {
     private sealed class Connections(SqlPostgresFixture fixture) : IPostgresConnectionFactory

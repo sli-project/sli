@@ -12,13 +12,14 @@ internal static class AdColdFactsSql
     // Individual reads share the retention boundary and routing identity with
     // the event reader. Daily authentication groups remain explicitly marked.
     internal static string Joins(IConfiguration? config = null, bool authentication = false, bool includeRecordId = false,
-        string? countedFailures = null, (string Domain, string Start, string End)? indexedChanges = null)
+        string? countedFailures = null, (string Domain, string Start, string End)? indexedChanges = null,
+        bool includeColdChanges = true)
     {
         string boundary = "timestamptz '" + EventReadService.ShortBoundary(config).ToString("O",CultureInfo.InvariantCulture) + "'";
         const string signIn = "s.event_id in (4624,4625,4771,4776)";
         string target = $"(case when {signIn} then s.actor else s.target end)";
         string source = indexedChanges is { } window
-            ? IndexedChangeSource(boundary, window.Domain, window.Start, window.End)
+            ? IndexedChangeSource(boundary, window.Domain, window.Start, window.End, includeColdChanges)
             : EntityShortSql.Source(boundary, daily:authentication, includeRecordId:includeRecordId);
         if (countedFailures is not null) source += "\nunion all\n" + countedFailures;
         return $"""
@@ -46,7 +47,7 @@ internal static class AdColdFactsSql
             """;
     }
 
-    private static string IndexedChangeSource(string boundary, string domain, string start, string end)
+    private static string IndexedChangeSource(string boundary, string domain, string start, string end, bool includeCold)
     {
         // Read hot payloads by their full key. The projection is maintained with
         // event_hot and the cold condition matches the partial index from migration 550.
@@ -62,6 +63,7 @@ internal static class AdColdFactsSql
             change.domain_id={domain} and change.time_created_utc>=greatest({boundary},{start}) and change.time_created_utc<{end}
             and h.time_created_utc>={boundary}
             """, includeRecordId: true);
+        if (!includeCold) return hot;
         string cold = EventReadService.ShortIndividualSource("event_cold_facts h", $"""
             h.domain_id={domain} and h.time_created_utc>={start} and h.time_created_utc<{end}
             and public.journal_domain_change_kind550(h.event_kind)

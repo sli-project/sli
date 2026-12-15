@@ -134,7 +134,7 @@ internal static partial class JournalPage
             string domainScope = domain is null
                 ? $"=any({sql.Parameter(origins.Select(row => row.Number("domain_id")).Distinct().ToArray())})"
                 : $"={domain}";
-            string otherLogonCodes = sql.Parameter(Views["authentication"].Where(code => code is not 4624 and not 4672).ToArray());
+            string otherLogonCodes = sql.Parameter(Views["authentication"].Where(code => code is not 4624 and not 4625 and not 4672).ToArray());
             const string Hot = "from event_hot h where ";
             chartSources = sources.SelectMany(part =>
             {
@@ -145,16 +145,24 @@ internal static partial class JournalPage
                     $"{Hot}h.domain_id=any({archivedDomains}) and h.event_kind=any({logonKinds}) and ",
                     StringComparison.Ordinal)];
             }).ToArray();
-            // The covering recorder column identifies native Security 4624s.
-            // Count them from the hot index without hydrating their payloads.
+            // Both native event kinds have a fixed outcome. Aggregate by the
+            // complete grant key before joining servers and sorting buckets.
+            // Keep counted attempts and archived workstation rows in journal_scope.
             hotLogons = $"""
                 union all
-                select event.time_created_utc,'success'::text,event.event_count
+                select event.time_created_utc,event.journal_result,event.event_count
                 from (
                     select date_bin(interval '1 {interval}',h.time_created_utc,timestamptz 'epoch') as time_created_utc,
-                           h.domain_id,h.ad_user_logon_recorder435 as server_id,count(*) as event_count
+                           h.domain_id,h.ad_user_logon_recorder435 as server_id,count(*) as event_count,'success'::text as journal_result
                     from event_hot h where h.ad_user_logon_recorder435 is not null
                       and h.domain_id{domainScope}
+                      and h.time_created_utc>={boundary} and h.time_created_utc>={from} and h.time_created_utc<{to}
+                    group by 1,2,3
+                    union all
+                    select date_bin(interval '1 {interval}',h.time_created_utc,timestamptz 'epoch'),
+                           h.domain_id,(h.method->>'$server_id')::bigint,count(*),'failure'::text
+                    from event_hot h where h.event_kind=4625 and h.domain_id{domainScope}
+                      and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
                       and h.time_created_utc>={boundary} and h.time_created_utc>={from} and h.time_created_utc<{to}
                     group by 1,2,3
                 ) event
@@ -191,7 +199,18 @@ internal static partial class JournalPage
             journal_open_findings as materialized (
                 select findings.id,findings.rule_code,findings.title,findings.severity,findings.actor,findings.target,
                     case findings.severity when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end as priority
-                from findings_active findings
+                -- Check publication and domain visibility only for potential open findings.
+                -- An expired acceptance can reopen even a stored closed row.
+                from (
+                    select id from findings_active where status in ('new','confirmed','repeated','active','review')
+                    union
+                    select finding_id from semantic_suppressions
+                    where kind='risk_acceptance' and state='active' and expires_at<=statement_timestamp()
+                ) candidates
+                cross join lateral (
+                    select id,rule_code,title,severity,actor,target,status,repeat_count
+                    from findings_active where id=candidates.id offset 0
+                ) findings
                 {openFindings}
                 and {(visibleServers.Length == 0 ? "false" : "true")}
             ),
