@@ -126,6 +126,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 // Never apply a saved removal to a replacement with the same CN.
                 bool missing = state.Any(entry => DcAuditPlan.IsBackupKeyObject(entry.Key) && !keys.Contains(entry.Key));
                 status = missing ? "conflict" : keys.Count == 0 ? "unavailable" : "ok";
+                if (keys.Count == 0) diagnostics?.RecordBackupKeyError("DPAPI backup key not found.");
                 bool all = keys.Count > 0;
                 foreach (var key in keys)
                 {
@@ -149,16 +150,18 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
+                string type = BackupKeyAuditException.SafeType(error.GetType().Name);
                 int result = error.HResult;
                 if (error is BackupKeyAuditException failure)
                 {
+                    type = failure.ExceptionType;
                     result = failure.Result;
-                    if (failure.Step is "bind" or "search" or "SACL read" or "SACL write" or "privilege")
+                    if (failure.Step is "bind" or "search" or "SACL read" or "SACL write" or "privilege" or "helper start" or "helper exit")
                         step = failure.Step;
                 }
-                diagnostics?.RecordBackupKeyError($"Windows audit read-back failed. DPAPI backup key {step} (HRESULT 0x{result:X8}).");
+                diagnostics?.RecordBackupKeyError($"Windows audit read-back failed. DPAPI backup key {step} ({type}, HRESULT 0x{result:X8}).");
                 status = result == unchecked((int)0x80070005) ? "access_denied"
-                    : error is NotSupportedException ? "unavailable" : "unknown";
+                    : "unknown";
             }
             if ((enableKeys || ownsKeys) && status is not ("ok" or "restored")) blocked = true;
             if (inspectKeys)

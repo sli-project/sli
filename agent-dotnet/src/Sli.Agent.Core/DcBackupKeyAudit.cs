@@ -8,10 +8,16 @@ public interface IBackupKeyAuditDiagnostics
     void RecordBackupKeyError(string? error);
 }
 
-public sealed class BackupKeyAuditException(string step, int result) : Exception
+public sealed class BackupKeyAuditException(string step, int result, string? type = null) : Exception
 {
     public string Step { get; } = step;
     public int Result { get; } = result;
+    public string ExceptionType { get; } = SafeType(type);
+
+    public static string SafeType(string? type) => type is "COMException" or "DirectoryServicesCOMException"
+        or "UnauthorizedAccessException" or "InvalidOperationException" or "SecurityException" or "RuntimeException"
+        or "Win32Exception" or "FileAuditNativeReadException" or "IOException" or "JsonException"
+        or "InvalidDataException" or "AgentException" ? type : "Exception";
 }
 
 public static class DcBackupKeyAudit
