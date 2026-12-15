@@ -60,6 +60,28 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         bool authSmb = false, bool authSmbManagement = false, bool firewall = false)
     {
         var rows = new JsonArray();
+        var directoryErrors = new List<string>();
+        string DirectoryFailure(string target, string step, Exception error, JsonObject? row = null)
+        {
+            int result = error.HResult;
+            string type = BackupKeyAuditException.SafeType(error.GetType().Name);
+            if (error is BackupKeyAuditException failure)
+            {
+                result = failure.Result;
+                type = failure.ExceptionType;
+                if (DcAuditPlan.TemplateStep(failure.Step) || row is null && failure.Step == "search")
+                    step = failure.Step;
+            }
+            directoryErrors.Add($"{target} {step} ({type}, HRESULT 0x{result:X8}).");
+            if (row is not null)
+            {
+                row["step"] = step;
+                row["hresult"] = result;
+            }
+            if (result == unchecked((int)0x80070005)) return "access_denied";
+            return row is null ? "unknown" : "unavailable";
+        }
+
         var channels = DcAuditPlan.Channels(control?.DcAuditGroups ?? []);
         JsonObject? state;
         try { state = Load(); }
@@ -82,6 +104,8 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                     _ => control.AuditEventChannels && control.DcAuditManagedEventChannels.Contains(name) && channels.Contains(name)
                 });
             bool managed = selected || state?.ContainsKey(name) == true;
+            var row = new JsonObject { ["name"] = name };
+            string step = "SACL read";
             bool? enabled = null;
             string status;
             try
@@ -101,15 +125,25 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 if (Writable(name) && state is null) status = "unknown";
                 else if (Writable(name) && managed)
                 {
+                    step = "SACL write";
                     status = Apply(state!, name, selected, value, out enabled);
                 }
+            }
+            catch (Exception error) when (error is not OperationCanceledException && name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
+            {
+                enabled = null;
+                status = DirectoryFailure(name == DcAuditPlan.GpoChildren ? "GPO children" : "Replication rights", step, error, row);
             }
             catch (UnauthorizedAccessException) { status = "access_denied"; }
             catch (NotSupportedException) { status = "unavailable"; }
             catch (Exception error) when (error is not OperationCanceledException) { status = "unknown"; }
             if (managed && status is not ("ok" or "restored")) blocked = true;
             if (inspect)
-                rows.Add(new JsonObject { ["name"] = name, ["state"] = status, ["enabled"] = enabled });
+            {
+                row["state"] = status;
+                row["enabled"] = enabled;
+                rows.Add(row);
+            }
         }
         bool inspectKeys = control?.DcAuditGroups?.Contains(DcAuditPlan.DpapiBackupKey) == true;
         bool enableKeys = inspectKeys && control is { ManageWindowsAudit: true, AuditDpapiBackupKeySacl: true };
@@ -118,8 +152,6 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         string[] legacy = state?.Select(entry => entry.Key).Where(DcAuditPlan.IsBackupKeyObject).ToArray() ?? [];
         bool ownsKeys = ownsContainer || legacy.Length > 0;
         Guid[]? keys = null;
-        var diagnostics = api as IBackupKeyAuditDiagnostics;
-        diagnostics?.RecordBackupKeyError(null);
         if (inspectKeys || ownsKeys)
         {
             string status;
@@ -169,18 +201,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
-                string type = BackupKeyAuditException.SafeType(error.GetType().Name);
-                int result = error.HResult;
-                if (error is BackupKeyAuditException failure)
-                {
-                    type = failure.ExceptionType;
-                    result = failure.Result;
-                    if (failure.Step is "bind" or "search" or "SACL read" or "SACL write" or "privilege" or "helper start" or "helper exit")
-                        step = failure.Step;
-                }
-                diagnostics?.RecordBackupKeyError($"Windows audit read-back failed. DPAPI backup key {step} ({type}, HRESULT 0x{result:X8}).");
-                status = result == unchecked((int)0x80070005) ? "access_denied"
-                    : "unknown";
+                status = DirectoryFailure("DPAPI backup key", step, error);
             }
             if ((enableKeys || ownsKeys) && status is not ("ok" or "restored")) blocked = true;
             if (inspectKeys)
@@ -213,16 +234,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
-                int result = error.HResult;
-                if (error is BackupKeyAuditException failure)
-                {
-                    if (DcAuditPlan.TemplateStep(failure.Step)) step = failure.Step;
-                    result = failure.Result;
-                }
-                // Send only bounded fields. The local status file is not sent to the server.
-                row["step"] = step;
-                row["hresult"] = result;
-                status = result == unchecked((int)0x80070005) ? "access_denied" : "unknown";
+                status = DirectoryFailure("Certificate templates", step, error, row);
                 present = null;
             }
             if ((enableTemplates || ownsTemplates) && status is not ("ok" or "restored")) blocked = true;
@@ -230,6 +242,8 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             row["enabled"] = present;
             if (inspectTemplates) rows.Add(row);
         }
+        (api as IBackupKeyAuditDiagnostics)?.RecordBackupKeyError(directoryErrors.Count == 0 ? null
+            : "Windows audit read-back failed. " + string.Join(" ", directoryErrors));
         return (rows, blocked);
     }
 

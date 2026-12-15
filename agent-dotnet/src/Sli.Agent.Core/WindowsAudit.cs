@@ -37,6 +37,23 @@ public sealed record DomainRootAuditSnapshot(string Domain, string Sddl, bool Co
 /// <summary>Write intent before mutation, retain original values, verify readback and stop on external drift.</summary>
 public sealed class WindowsAuditManager(string directory, IDurableFiles files, IWindowsAuditApi api) : IWindowsAudit
 {
+    // V1 accepts step and HRESULT only on template errors, with a restricted state.
+    // The local read-back diagnostic retains every failed directory target.
+    public static void PrepareDirectorySettingsForV1(JsonArray settings)
+    {
+        foreach (var row in settings.OfType<JsonObject>())
+        {
+            if (!row.ContainsKey("step")) continue;
+            if (row["name"]?.ToString() is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
+            {
+                row.Remove("step");
+                row.Remove("hresult");
+            }
+            else if (row["name"]?.ToString() == DcAuditPlan.CertificateTemplates && row["state"]?.ToString() == "unavailable")
+                row["state"] = "unknown";
+        }
+    }
+
     public static readonly AuditRequirement DomainRootRequirement = new("domain_root_sacl", "domain_root_sacl", 1, DomainChanges: true);
     private static AuditRequirement Spec(string name, string suffix, int mask) => new(name, $"0cce{suffix}-69ae-11d9-bed3-505054503030", mask);
     public static readonly AuditRequirement[] AdditionalDcRequirements = [

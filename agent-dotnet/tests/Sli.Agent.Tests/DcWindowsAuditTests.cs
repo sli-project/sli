@@ -22,6 +22,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         public Guid SecretClass { get; } = Guid.NewGuid();
         public Dictionary<string, string> Names { get; } = [];
         public Exception? SearchFailure { get; set; }
+        public Dictionary<string, Exception> ReadFailures { get; } = [];
         public Exception? WriteFailure { get; set; }
         public string? BackupError { get; private set; }
         public void RecordBackupKeyError(string? error) => BackupError = error;
@@ -53,6 +54,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         public int? ReadDcSetting(string name)
         {
             Reads.Add(name);
+            if (ReadFailures.TryGetValue(name, out var failure)) throw failure;
             if (OperatingSystem.IsWindows() && Secrets.TryGetValue(name, out string? sddl)) return WindowsAuditApi.DirectoryAuditMask(name, sddl, SecretClass);
             return name == Absent ? throw new NotSupportedException() : Settings.GetValueOrDefault(name, 0);
         }
@@ -105,18 +107,51 @@ public sealed class DcWindowsAuditTests : IDisposable
             $dse = @{Properties=@{configurationNamingContext=@('CN=Configuration,DC=example,DC=test')}}
             $domain = 'DC=child,DC=example,DC=test'
             """ + "\n" + WindowsAuditApi.TemplateContainerScript + "\n$dn";
+        string dn = await RunPowerShell(script);
+        Assert.Equal("CN=Certificate Templates,CN=Public Key Services,CN=Services,CN=Configuration,DC=example,DC=test", dn);
+    }
+
+    [Fact]
+    public async Task Directory_entry_members_bypass_the_ADSI_adapter()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        // Parse the production script as data. Never execute its directory binds.
+        const string parse = """
+            $ErrorActionPreference = 'Stop'
+            $tokens = $errors = $null
+            $ast = [Management.Automation.Language.Parser]::ParseInput([Console]::In.ReadToEnd(), [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw 'Invalid script' }
+            $members = $ast.FindAll({ param($n) $n -is [Management.Automation.Language.MemberExpressionAst] }, $true)
+            foreach ($m in $members) {
+                $base = $m.Expression
+                if ($base -is [Management.Automation.Language.VariableExpressionAst] -and $base.VariablePath.UserPath -eq 'root') {
+                    if ($m.Member.Value -ne 'PSBase') { throw 'Adapted root member' }
+                    $m.Parent.Member.Value
+                }
+            }
+            """;
+        var members = (await RunPowerShell(parse, WindowsAuditApi.DomainAuditScript)).Split(
+            ['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string member in new[] { "Options", "Guid", "ObjectSecurity", "CommitChanges", "RefreshCache", "Dispose" })
+            Assert.Contains(member, members);
+    }
+
+    private static async Task<string> RunPowerShell(string script, string? input = null)
+    {
         var start = new System.Diagnostics.ProcessStartInfo {
             FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
                 "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardInput = true,
             ArgumentList = { "-NoProfile", "-NonInteractive", "-EncodedCommand",
                 Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script)) },
         };
         using var process = System.Diagnostics.Process.Start(start)!;
-        string dn = await process.StandardOutput.ReadToEndAsync();
+        if (input is not null) await process.StandardInput.WriteAsync(input);
+        process.StandardInput.Close();
+        string output = await process.StandardOutput.ReadToEndAsync();
         await process.WaitForExitAsync();
         Assert.Equal(0, process.ExitCode);
-        Assert.Equal("CN=Certificate Templates,CN=Public Key Services,CN=Services,CN=Configuration,DC=example,DC=test", dn.Trim());
+        return output.Trim();
     }
 
     [Fact]
@@ -154,6 +189,51 @@ public sealed class DcWindowsAuditTests : IDisposable
         Run(off);
         Assert.Equal(applied, _api.Secrets[group]);
         Assert.Equal([group, group], _api.Writes);
+    }
+
+    [Fact]
+    public void Directory_read_errors_retain_each_target_and_clear_after_recovery()
+    {
+        var control = Profile("directory_changes", DcAuditPlan.CertificateTemplates) with {
+            AuditGpoChildrenSacl = true, AuditReplicationRightsSacl = true, AuditCertificateTemplatesSacl = true
+        };
+        const int result = unchecked((int)0x80131501);
+        _api.ReadFailures[DcAuditPlan.GpoChildren] = new BackupKeyAuditException("SACL read", result, "RuntimeException");
+        _api.ReadFailures[DcAuditPlan.ReplicationRights] = new BackupKeyAuditException("bind", result, "MethodException");
+        _api.ReadFailures[DcAuditPlan.CertificateTemplates] = new BackupKeyAuditException("CN=private", result, "CN=private");
+        var report = Run(control);
+        Assert.Equal("blocked", report["management_state"]!.ToString());
+        Assert.Empty(_api.Writes);
+        foreach (string name in _api.ReadFailures.Keys)
+        {
+            var row = Row(report, name);
+            Assert.Equal("unavailable", row["state"]!.ToString());
+            Assert.Null(row["enabled"]);
+            Assert.Equal(name == DcAuditPlan.ReplicationRights ? "bind" : "SACL read", row["step"]!.ToString());
+            Assert.Equal(result, row["hresult"]!.GetValue<int>());
+        }
+        Assert.Contains("GPO children SACL read (RuntimeException, HRESULT 0x80131501)", _api.BackupError);
+        Assert.Contains("Replication rights bind (MethodException, HRESULT 0x80131501)", _api.BackupError);
+        Assert.Contains("Certificate templates SACL read (Exception, HRESULT 0x80131501)", _api.BackupError);
+        Assert.DoesNotContain("private", _api.BackupError);
+        Assert.DoesNotContain("private", report.ToJsonString());
+
+        WindowsAuditManager.PrepareDirectorySettingsForV1(report["dc_settings"]!.AsArray());
+        foreach (string name in new[] { DcAuditPlan.GpoChildren, DcAuditPlan.ReplicationRights })
+        {
+            var row = Row(report, name).AsObject();
+            Assert.False(row.ContainsKey("step"));
+            Assert.False(row.ContainsKey("hresult"));
+            Assert.Equal("unavailable", row["state"]!.ToString());
+        }
+        var template = Row(report, DcAuditPlan.CertificateTemplates);
+        Assert.Equal("unknown", template["state"]!.ToString());
+        Assert.Equal("SACL read", template["step"]!.ToString());
+        Assert.Equal(result, template["hresult"]!.GetValue<int>());
+
+        _api.ReadFailures.Clear();
+        Assert.Equal("ok", Row(Run(control), DcAuditPlan.GpoChildren)["state"]!.ToString());
+        Assert.Null(_api.BackupError);
     }
 
     [Fact]
