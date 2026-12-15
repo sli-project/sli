@@ -40,14 +40,26 @@ type ProtocolConsent = keyof typeof protocolConsents;
 const protocolFlags = Object.keys(protocolConsents) as ProtocolConsent[];
 const isProtocol = (flag: string): flag is ProtocolConsent => Object.hasOwn(protocolConsents, flag);
 const flags = ["audit_event_channels", "audit_process_command_line", "audit_powershell_script_block", "audit_powershell_modules",
-  "audit_gpo_children_sacl", "audit_replication_rights_sacl", "audit_dpapi_backup_key_sacl", "audit_adws_connections", "manage_domain_root_sacl", ...protocolFlags] as const;
+  "audit_gpo_children_sacl", "audit_replication_rights_sacl", "audit_dpapi_backup_key_sacl", "audit_certificate_templates_sacl", "audit_adws_connections", "manage_domain_root_sacl", ...protocolFlags] as const;
 export const auditPlanLabel = (name: string) => {
   const key = `agents.auditPlan.${name}` as MessageKey;
   const subcategory = `agents.auditSubcategory.${name}` as MessageKey;
   return Object.hasOwn(ru, key) ? t(key) : Object.hasOwn(ru, subcategory) ? t(subcategory) : name;
 };
 const flagLabel = (value: boolean) => t(value ? "agents.on" : "agents.off");
-const stateLabel = (item?: DcAuditSetting) => auditPlanLabel(item?.state ?? "unknown");
+const templateSteps = {
+  journal: "agents.templates.journal", bind: "agents.templates.bind", privilege: "agents.templates.privilege",
+  "SACL read": "agents.templates.read", "SACL write": "agents.templates.write",
+  "helper start": "agents.templates.start", "helper exit": "agents.templates.exit",
+} as const;
+export function templateFailure(item?: DcAuditSetting) {
+  if (item?.name !== "certificate_templates_sacl" || !["unknown", "access_denied"].includes(item.state)
+    || !item.step || !Object.hasOwn(templateSteps, item.step) || typeof item.hresult !== "number"
+    || !Number.isInteger(item.hresult) || item.hresult < -2147483648 || item.hresult > 2147483647) return null;
+  const code = "0x" + (item.hresult >>> 0).toString(16).toUpperCase().padStart(8, "0");
+  return t(templateSteps[item.step as keyof typeof templateSteps], { code });
+}
+const stateLabel = (item?: DcAuditSetting) => templateFailure(item) ?? auditPlanLabel(item?.state ?? "unknown");
 const eventIds = (ids: number[]) => ids.length <= 10 ? ids.join(", ") || t("agents.dcNoAllowedIds") :
   <details><summary>{t("agents.auditPlan.eventCount", { count: ids.length })}</summary>{ids.join(", ")}</details>;
 
@@ -90,11 +102,12 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const current = measured && agent.audit_plan_ready === true;
   const confirmation = agent.dc_role_confirmation;
   const optionalIssue = (group: string): MessageKey | undefined => {
-    if (protocolLogs[group] || group === "adws_connections" || group === "dpapi_activity" || group === "dpapi_backup_key_sacl" || hostIntegrityGroups.includes(group) || firewallGroups.includes(group)) {
+    if (protocolLogs[group] || group === "adws_connections" || group === "dpapi_activity" || group === "dpapi_backup_key_sacl" || group === "certificate_templates_sacl" || hostIntegrityGroups.includes(group) || firewallGroups.includes(group)) {
       if (confirmation === "pending") return "agents.auditPlan.rolePending";
       if (agent.machine_role !== "domain_controller" || confirmation) return "agents.auditPlan.dcRoleRequired";
     }
     if (group === "adws_connections" && !agent.dc_adws_v1) return "agents.auditPlan.capabilityMissing";
+    if (group === "certificate_templates_sacl" && !agent.dc_certificate_templates_v1) return "agents.auditPlan.capabilityMissing";
     if (group === "dpapi_backup_key_sacl" && !agent.dc_dpapi_backup_key_v1) return "agents.auditPlan.capabilityMissing";
     if (group === "dpapi_activity" && !agent.dc_dpapi_audit_v1) return "agents.auditPlan.capabilityMissing";
     if (hostIntegrityGroups.includes(group) && !agent.host_integrity_audit_v1) return "agents.auditPlan.upgrade";
@@ -151,6 +164,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     || (key === "audit_powershell_script_block" || key === "audit_powershell_modules") && selected.includes("powershell")
     || (key === "manage_domain_root_sacl" || key === "audit_gpo_children_sacl") && selected.some(item => item === "directory_changes" || item === "group_policy")
     || key === "audit_adws_connections" && selected.includes("adws_connections")
+    || key === "audit_certificate_templates_sacl" && selected.includes("certificate_templates_sacl")
     || key === "audit_dpapi_backup_key_sacl" && selected.includes("dpapi_backup_key_sacl")
     || key === "audit_replication_rights_sacl" && selected.includes("directory_changes"));
   const columns: TableColumn<AgentAuditPlan["collection"]["channels"][number]>[] = [
@@ -198,6 +212,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
       const code = failure instanceof ApiResponseError ? failure.code : undefined;
       setError(code === "agent_policy_revision_conflict" || code === "agent_audit_plan_changed" ? "agents.auditPlan.stale"
         : code === "agent_audit_plan_dc_required" ? "agents.auditPlan.dcRoleRequired"
+        : code === "agent_audit_plan_ca_required" ? "agents.templates.caRequired"
         : code === "agent_audit_channel_unavailable" ? "agents.auditPlan.optionalUnavailable"
         : code === "agent_audit_plan_agent_upgrade" ? "agents.auditPlan.upgrade"
         : code === "agent_audit_plan_agent_check_pending" ? "agents.auditPlan.checkPending" : "agents.auditPlan.error");
@@ -273,7 +288,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
           {applicableFlags.map(key => {
             const observed = isProtocol(key) ? settings.get(protocolConsents[key].setting) : undefined;
             const blocked = isProtocol(key) && !canManageSetting(observed);
-            const approved = (isProtocol(key) || key === "audit_adws_connections" || key === "audit_dpapi_backup_key_sacl") && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key];
+            const approved = (isProtocol(key) || key === "audit_adws_connections" || key === "audit_dpapi_backup_key_sacl" || key === "audit_certificate_templates_sacl") && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key];
             const description = descriptionId + "-" + key;
             return <div key={key}>
               <Checkbox aria-describedby={description} checked={changes[key] === true}

@@ -13,7 +13,7 @@ public sealed partial class WindowsAuditApi
     public int? ReadDcSetting(string name)
     {
         if (name == DcAuditPlan.ModuleLogging) return ModuleState();
-        if (DcAuditPlan.IsBackupKeyObject(name) || name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights) return ReadDirectorySetting(name);
+        if (DcAuditPlan.IsBackupKeyObject(name) || name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.CertificateTemplates) return ReadDirectorySetting(name);
         if (name == DcAuditPlan.ScriptBlock)
         {
             var value = ReadDword(ScriptKey, ScriptValue);
@@ -40,9 +40,9 @@ public sealed partial class WindowsAuditApi
         bool channel = appControl || DcAuditPlan.CanEnableWindowsChannel(name) || DcCursor.AuthSmbLog(name) || name == DcFirewallAudit.Channel;
         string? smb = DcAuthSmbSettings.CanManage(name) ? WindowsSmbAuditSettings.Property(name) : null;
         if (!channel && smb is null && !DcAuditPlan.IsBackupKeyObject(name) && name is not (DcAuditPlan.ScriptBlock
-            or DcAuditPlan.ModuleLogging or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights))
+            or DcAuditPlan.ModuleLogging or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.CertificateTemplates))
             return "unknown";
-        if (DcAuditPlan.IsBackupKeyObject(name) || name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights) return "ok";
+        if (DcAuditPlan.IsBackupKeyObject(name) || name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.CertificateTemplates) return "ok";
         object? locator = null, service = null, rows = null;
         try
         {
@@ -111,7 +111,7 @@ public sealed partial class WindowsAuditApi
     public void SetDcSetting(string name, int? expected, int? value)
     {
         if (!IsSystem || !DcAuditPlan.CanEnableWindowsChannel(name) && !DcAuthSmbSettings.CanManage(name) && !DcAuditPlan.IsBackupKeyObject(name) && name is not (DcFirewallAudit.Channel or DcAuditPlan.ScriptBlock
-            or DcAuditPlan.ModuleLogging or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
+            or DcAuditPlan.ModuleLogging or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.CertificateTemplates)
             || value is null && name != DcAuditPlan.ScriptBlock
             || DcSettingOwnership(name) != "ok")
             throw new UnauthorizedAccessException();
@@ -122,7 +122,7 @@ public sealed partial class WindowsAuditApi
             return;
         }
         if (name == DcAuditPlan.ModuleLogging) { SetModuleState(expected, value); return; }
-        if (DcAuditPlan.IsBackupKeyObject(name) || name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
+        if (DcAuditPlan.IsBackupKeyObject(name) || name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.CertificateTemplates)
         {
             WriteDirectorySetting(name, expected, value);
             return;

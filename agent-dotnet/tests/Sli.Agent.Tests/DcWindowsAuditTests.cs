@@ -93,6 +93,84 @@ public sealed class DcWindowsAuditTests : IDisposable
     }
 
     [Fact]
+    public async Task Template_target_uses_the_forest_configuration_partition_on_a_child_dc()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        // Execute only the DN selection with synthetic RootDSE properties, never bind to AD.
+        string script = """
+            $ErrorActionPreference = 'Stop'
+            $request = @{templateContainer=$true}
+            $dse = @{Properties=@{configurationNamingContext=@('CN=Configuration,DC=example,DC=test')}}
+            $domain = 'DC=child,DC=example,DC=test'
+            """ + "\n" + WindowsAuditApi.TemplateContainerScript + "\n$dn";
+        var start = new System.Diagnostics.ProcessStartInfo {
+            FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
+            ArgumentList = { "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script)) },
+        };
+        using var process = System.Diagnostics.Process.Start(start)!;
+        string dn = await process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.Equal(0, process.ExitCode);
+        Assert.Equal("CN=Certificate Templates,CN=Public Key Services,CN=Services,CN=Configuration,DC=example,DC=test", dn.Trim());
+    }
+
+    [Fact]
+    public void Template_audit_needs_consent_and_restores_only_its_exact_entry()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string group = DcAuditPlan.CertificateTemplates;
+        const string other = "S:(AU;FA;RP;;;AU)";
+        _api.Secrets[group] = other;
+        var off = Profile(group);
+        var on = CollectionControl.Parse(JsonNode.Parse("""
+            {"manage_windows_audit":true,"dc_audit_groups":["certificate_templates_sacl"],"audit_certificate_templates_sacl":true}
+            """));
+        JsonObject Row(CollectionControl control) => Run(control)["dc_settings"]!.AsArray().OfType<JsonObject>()
+            .Single(item => item["name"]!.ToString() == group);
+        Assert.Equal("missing", Row(off)["state"]!.ToString());
+        Assert.Empty(_api.Writes);
+        Assert.Equal("ok", Row(on)["state"]!.ToString());
+        var applied = _api.Secrets[group];
+        var acl = new System.Security.AccessControl.RawSecurityDescriptor(applied).SystemAcl!;
+        var ace = Assert.IsType<System.Security.AccessControl.ObjectAce>(acl[1]);
+        Assert.Equal(System.Security.AccessControl.AceQualifier.SystemAudit, ace.AceQualifier);
+        Assert.Equal(System.Security.AccessControl.AceFlags.SuccessfulAccess | System.Security.AccessControl.AceFlags.ContainerInherit, ace.AceFlags);
+        Assert.True(ace.SecurityIdentifier.IsWellKnown(System.Security.Principal.WellKnownSidType.WorldSid));
+        Assert.Equal(0x10063, ace.AccessMask);
+        Assert.Equal(System.Security.AccessControl.ObjectAceFlags.InheritedObjectAceTypePresent, ace.ObjectAceFlags);
+        Assert.Equal(new Guid("e5209ca2-3bba-11d2-90cc-00c04fd91ab1"), ace.InheritedObjectAceType);
+        Assert.Equal("ok", Row(on)["state"]!.ToString());
+        const string added = "(AU;SA;WP;;;WD)";
+        _api.Secrets[group] += added;
+        Assert.Equal("restored", Row(off)["state"]!.ToString());
+        Assert.Equal(other + added, _api.Secrets[group]);
+        _api.Secrets[group] = applied;
+        Run(on);
+        Run(off);
+        Assert.Equal(applied, _api.Secrets[group]);
+        Assert.Equal([group, group], _api.Writes);
+    }
+
+    [Fact]
+    public void Template_failure_reports_only_the_safe_step_and_hresult()
+    {
+        const string group = DcAuditPlan.CertificateTemplates;
+        _api.Secrets[group] = "S:(AU;FA;RP;;;AU)";
+        const int denied = unchecked((int)0x80070005);
+        _api.WriteFailure = new BackupKeyAuditException("SACL write", denied, "CN=private");
+        var report = Run(Profile(group) with { AuditCertificateTemplatesSacl = true });
+        var item = report["dc_settings"]!.AsArray().Single(row => row!["name"]!.ToString() == group)!;
+        Assert.Equal("blocked", report["management_state"]!.ToString());
+        Assert.Equal("access_denied", item["state"]!.ToString());
+        Assert.Equal("SACL write", item["step"]!.ToString());
+        Assert.Equal(denied, item["hresult"]!.GetValue<int>());
+        Assert.DoesNotContain("private", report.ToJsonString());
+    }
+
+    [Fact]
     public void Backup_key_audit_verifies_every_secret_and_restores_only_owned_entries_after_restart()
     {
         if (!OperatingSystem.IsWindows()) return;

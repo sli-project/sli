@@ -94,6 +94,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     private string? _firewallRegistration;
     private string[]? _firewallSelection;
     private DateTimeOffset _checkedAt, _verifyUntil;
+    private bool _templateConsent;
     private bool _optionalLogs, _ntlm, _authSmb, _authSmbManagement;
 
     public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now)
@@ -106,6 +107,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             ? TimeSpan.FromMinutes(10) : TimeSpan.FromDays(1);
         if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _authSmb == policy.AuthSmbDcLogs && _authSmbManagement == policy.AuthSmbManagement && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1 && _hostIntegrityReport == policy.HostIntegrityReport && _sessionReport == policy.SessionReport
             && _firewallReport == policy.FirewallAudit && _firewallPlanReport == policy.FirewallAuditPlanSupported
+            && _templateConsent == policy.Control.AuditCertificateTemplatesSacl
             && _firewallRegistration == policy.FirewallAuditRegistration
             && (_firewallSelection is null ? policy.FirewallAuditSelection is null
                 : policy.FirewallAuditSelection is { } selectedFirewall && _firewallSelection.SequenceEqual(selectedFirewall))
@@ -119,6 +121,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         _sessionReport = policy.SessionReport;
         _firewallReport = policy.FirewallAudit;
         _firewallPlanReport = policy.FirewallAuditPlanSupported;
+        _templateConsent = policy.Control.AuditCertificateTemplatesSacl;
         _firewallRegistration = policy.FirewallAuditRegistration;
         _firewallSelection = policy.FirewallAuditSelection;
         _optionalLogs = policy.OptionalDcLogs; _ntlm = policy.NtlmDcLog; _authSmb = policy.AuthSmbDcLogs; _authSmbManagement = policy.AuthSmbManagement;

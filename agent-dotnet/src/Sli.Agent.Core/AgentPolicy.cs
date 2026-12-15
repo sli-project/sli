@@ -13,6 +13,7 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
     public bool AuditPowershellScriptBlock { get; init; }
     public bool AuditPowershellModules { get; init; }
     public bool AuditGpoChildrenSacl { get; init; }
+    public bool AuditCertificateTemplatesSacl { get; init; }
     public bool AuditDpapiBackupKeySacl { get; init; }
     public bool AuditReplicationRightsSacl { get; init; }
     public string[]? WorkstationAuditGroups { get; init; }
@@ -23,7 +24,7 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
         static AgentException Invalid() => new("agent_collection_policy_invalid");
         string[] allowed = ["state", "interval_seconds", "batch_size", "rate_limit_per_minute", "spool_max_bytes", "manage_windows_audit", "audit_process_command_line", "manage_domain_root_sacl",
             "dc_audit_groups", "audit_event_channels", "dc_audit_managed_event_channels", "audit_powershell_script_block",
-            "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", DcAuditPlan.BackupKeyConsent, DcAuditPlan.AdwsConsent,
+            "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", DcAuditPlan.BackupKeyConsent, DcAuditPlan.TemplateConsent, DcAuditPlan.AdwsConsent,
             WorkstationAuditPlan.GroupsKey, WorkstationAuditPlan.CommandLineKey, .. Sli.Agent.Core.DcAuthSmbSettings.Consents.Keys];
         if (node is not JsonObject body || body.Any(item => !allowed.Contains(item.Key))) throw Invalid();
         long Number(string name, long minimum, long maximum, long fallback)
@@ -60,6 +61,7 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
         if ((Flag("audit_powershell_script_block") || Flag("audit_powershell_modules")) && groups?.Contains("powershell") != true
             || Flag("audit_gpo_children_sacl") && groups?.Any(group => group is "group_policy" or "directory_changes") != true
             || Flag(DcAuditPlan.AdwsConsent) != (groups?.Contains(DcAuditPlan.Adws) == true)
+            || Flag(DcAuditPlan.TemplateConsent) && groups?.Contains(DcAuditPlan.CertificateTemplates) != true
             || Flag(DcAuditPlan.BackupKeyConsent) && groups?.Contains(DcAuditPlan.DpapiBackupKey) != true
             || Flag("audit_replication_rights_sacl") && groups?.Contains("directory_changes") != true
             || Flag("audit_event_channels") != (managed.Length > 0))
@@ -79,6 +81,7 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
                 AuditPowershellScriptBlock = Flag("audit_powershell_script_block"),
                 AuditPowershellModules = Flag("audit_powershell_modules"),
                 AuditGpoChildrenSacl = Flag("audit_gpo_children_sacl"),
+                AuditCertificateTemplatesSacl = Flag(DcAuditPlan.TemplateConsent),
                 AuditDpapiBackupKeySacl = Flag(DcAuditPlan.BackupKeyConsent),
                 AuditReplicationRightsSacl = Flag("audit_replication_rights_sacl"), WorkstationAuditGroups = workstationGroups,
                 WorkstationAuditCommandLine = workstationCommandLine,

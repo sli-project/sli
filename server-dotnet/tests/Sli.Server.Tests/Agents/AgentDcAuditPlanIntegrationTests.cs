@@ -24,6 +24,44 @@ namespace Sli.Server.Tests.Agents;
 public sealed class AgentDcAuditPlanIntegrationTests
 {
     [Fact]
+    public void Template_readback_accepts_only_known_steps_and_tracks_the_applied_entry()
+    {
+        var id = Guid.NewGuid().ToString();
+        var now = DateTimeOffset.Parse("2026-12-15T00:00:00Z");
+        const string group = DcAuditPlan.CertificateTemplates;
+        var policy = new JsonObject { ["manage_windows_audit"] = true, ["dc_audit_groups"] = new JsonArray(group),
+            [DcAuditPlan.TemplateConsent] = true };
+        var control = CollectionControl.Parse(policy);
+        policy[AgentDcAuditConsent.RegistrationKey] = id;
+        var agent = new JsonObject {
+            ["id"] = id, ["machine_role"] = "domain_controller", ["policy_revision"] = 3L,
+            ["collection_policy"] = policy, ["rights_probe"] = new JsonObject {
+                ["dc_audit_client_v1"] = true, [DcAuditPlan.TemplateCapability] = true },
+            ["assigned_modules"] = new JsonArray(new JsonObject {
+                ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true, ["config"] = new JsonObject() }),
+        };
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var api = new ObservedWindows { Absent = group };
+            JsonObject Report() => new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api)
+                .Reconcile(new AgentPolicy(3, control, [], new JsonObject(), null, null), now);
+            JsonNode Setting(JsonObject report) => report["dc_settings"]!.AsArray().Single(row => row!["name"]!.ToString() == group)!;
+            var failed = Report();
+            var saved = AgentWindowsAuditReport.Prepare(agent, failed, now).State;
+            Assert.Equal("SACL read", Setting(saved)["step"]!.ToString());
+            Assert.NotNull(Setting(saved)["hresult"]);
+            Setting(failed["windows_audit"]!.AsObject())["step"] = "CN=private";
+            Assert.Throws<AgentControlException>(() => AgentWindowsAuditReport.Prepare(agent, failed, now));
+            api.Absent = null;
+            var applied = AgentWindowsAuditReport.Prepare(agent, Report(), now).State;
+            var task = Assert.Single(AgentDcAuditPlanService.ObserveTasks([group], applied, policy));
+            Assert.Contains(task.checks, row => row.name == group && row.state == "ok" && row.confirmed == true);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
     public void Preview_digest_changes_when_observed_state_changes_and_ignores_timestamps()
     {
         var plan = new JsonObject { ["groups"] = new JsonArray("dns") };

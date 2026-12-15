@@ -149,6 +149,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
                     if (OperatingSystem.IsWindows()) request.Headers.Add(FirewallAuditPlan.Header, "1");
                     request.Headers.Add(DcAuditPlan.AdwsHeader, "1");
                     request.Headers.Add(DcDpapiAudit.SupportHeader, "1");
+                    request.Headers.Add(DcAuditPlan.TemplateHeader, "1");
                     request.Headers.Add(DcAuditPlan.BackupKeyHeader, "1");
                     request.Headers.Add(HostIntegrityAudit.Header, "1");
                     request.Headers.Add(DcAuditPlan.NtlmHeader, "1");

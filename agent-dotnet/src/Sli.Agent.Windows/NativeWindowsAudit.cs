@@ -83,6 +83,14 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
             ["expected"] = current, ["sddl"] = WithDirectoryMask(name, sddl, DirectoryAuditMask(name, current)) });
     }
 
+    internal const string TemplateContainerScript = """
+                if ($request.templateContainer -eq $true) {
+                    $domain = [string]$dse.Properties['configurationNamingContext'][0]
+                    if ([string]::IsNullOrWhiteSpace($domain)) { throw 'configuration' }
+                    $dn = 'CN=Certificate Templates,CN=Public Key Services,CN=Services,' + $domain
+                }
+            """;
+
     internal const string DomainAuditScript = """
             $ErrorActionPreference = 'Stop'
             [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
@@ -91,8 +99,9 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
                 $auth = [DirectoryServices.AuthenticationTypes]::Secure -bor [DirectoryServices.AuthenticationTypes]::Signing -bor [DirectoryServices.AuthenticationTypes]::Sealing
                 $backup = $request.listBackupKeys -or $null -ne $request.backupKey
+                $diagnose = $backup -or $request.templateContainer -eq $true
                 $server = 'LDAP://localhost/'
-                if ($backup) {
+                if ($diagnose) {
                     $step = 'bind'
                     $auth = $auth -bor [DirectoryServices.AuthenticationTypes]::ServerBind
                     $server = 'LDAP://' + [Environment]::MachineName + '/'
@@ -101,10 +110,13 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 $domain = [string]$dse.Properties['defaultNamingContext'][0]
                 if ([string]::IsNullOrWhiteSpace($domain)) { throw 'domain' }
                 $dn = if ($request.policyContainer -eq $true) { 'CN=Policies,CN=System,' + $domain } else { $domain }
-                if ($backup) {
+                if ($diagnose) {
                     $hostName = [string]$dse.Properties['dnsHostName'][0]
                     if ([Uri]::CheckHostName($hostName) -ne [UriHostNameType]::Dns) { throw 'host' }
                     $server = 'LDAP://' + $hostName + '/'
+                }
+            """ + "\n" + TemplateContainerScript + "\n" + """
+                if ($backup) {
                     $container = [DirectoryServices.DirectoryEntry]::new(($server + 'CN=System,' + $domain), [NullString]::Value, [NullString]::Value, $auth)
                     $container.RefreshCache([string[]]@('distinguishedName'))
                     $step = 'search'
@@ -137,7 +149,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     $step = 'bind'
                 }
                 $root = [DirectoryServices.DirectoryEntry]::new(($server + $dn), [NullString]::Value, [NullString]::Value, $auth)
-                if ($backup) {
+                if ($diagnose) {
                     $root.RefreshCache([string[]]@('objectGUID'))
                     $step = 'SACL read'
                 }
@@ -146,19 +158,19 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 $security = $root.ObjectSecurity
                 $sddl = $security.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Audit)
                 if ($null -ne $request.sddl) {
-                    if ($backup) { $step = 'SACL write' }
+                    if ($diagnose) { $step = 'SACL write' }
                     if ($request.domain -cne $domain -or $request.expected -cne $sddl -or
                         ($request.identity -and $request.identity -cne $root.Guid.ToString('D'))) { throw 'conflict' }
                     $security.SetSecurityDescriptorSddlForm([string]$request.sddl, [Security.AccessControl.AccessControlSections]::Audit)
                     $root.ObjectSecurity = $security
                     $root.CommitChanges()
-                    if ($backup) { $step = 'SACL read' }
+                    if ($diagnose) { $step = 'SACL read' }
                     $root.RefreshCache(@('ntSecurityDescriptor'))
                     $sddl = $root.ObjectSecurity.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Audit)
                 }
                 @{ domain = $domain; identity = $root.Guid.ToString('D'); sddl = $sddl } | ConvertTo-Json -Compress
             } catch {
-                if ($backup) {
+                if ($diagnose) {
                     $cause = $_.Exception.GetBaseException()
                     $type = $cause.GetType().Name
                     if ($type -cnotin @('COMException','DirectoryServicesCOMException','UnauthorizedAccessException','InvalidOperationException','SecurityException','RuntimeException')) { $type = 'Exception' }
@@ -180,11 +192,12 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
     {
         bool backup = request["listBackupKeys"] is not null || request["backupKey"] is not null;
         if (backup) request["secretPattern"] = DcBackupKeyAudit.SecretPattern;
+        bool diagnose = backup || request["templateContainer"]?.GetValue<bool>() == true;
         // Enable SeSecurityPrivilege on the process token before starting ADSI under that token.
         SecurityPrivilege EnablePrivilege()
         {
             try { return new SecurityPrivilege(); }
-            catch (FileAuditNativeReadException error) when (backup)
+            catch (FileAuditNativeReadException error) when (diagnose)
             {
                 throw new BackupKeyAuditException("privilege", unchecked((int)(0x80070000u | error.NativeStatus)), nameof(FileAuditNativeReadException));
             }
@@ -199,7 +212,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         {
             if (!process.Start()) throw new AgentException("agent_domain_audit_failed");
         }
-        catch (Exception error) when (backup && error is not OperationCanceledException)
+        catch (Exception error) when (diagnose && error is not OperationCanceledException)
         {
             throw new BackupKeyAuditException("helper start", error.HResult, error.GetType().Name);
         }
@@ -214,13 +227,13 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 output.Append(buffer, 0, count);
             }
             process.WaitForExit(); errors.GetAwaiter().GetResult();
-            if (backup) return BackupKeyResponse(process.ExitCode, output.ToString());
+            if (diagnose) return BackupKeyResponse(process.ExitCode, output.ToString());
             if (process.ExitCode == 5) throw new UnauthorizedAccessException();
             if (process.ExitCode != 0) throw new AgentException("agent_domain_audit_failed");
             var response = JsonNode.Parse(output.ToString().TrimStart('\uFEFF'))!.AsObject();
             return response;
         }
-        catch (Exception error) when (backup && error is not (BackupKeyAuditException or OperationCanceledException))
+        catch (Exception error) when (diagnose && error is not (BackupKeyAuditException or OperationCanceledException))
         {
             throw new BackupKeyAuditException("helper exit", error.HResult, error.GetType().Name);
         }

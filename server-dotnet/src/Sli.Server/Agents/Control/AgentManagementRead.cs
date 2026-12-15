@@ -169,6 +169,8 @@ public sealed partial class AgentManagementService
             if (AgentDcAuditPlanService.SupportsNtlm(agent)) agent["dc_ntlm_v1"] = true;
             if (AgentDcAuditPlanService.SupportsAuthSmb(agent)) agent[DcAuditPlan.AuthSmbCapability] = true;
             if (AgentDcAuditPlanService.SupportsAuthSmbManagement(agent)) agent[DcAuthSmbSettings.Capability] = true;
+            if (agent["rights_probe"]?[DcAuditPlan.TemplateCapability]?.GetValue<bool>() == true)
+                agent[DcAuditPlan.TemplateCapability] = true;
             if (agent["rights_probe"]?[DcAuditPlan.BackupKeyCapability]?.GetValue<bool>() == true)
                 agent[DcAuditPlan.BackupKeyCapability] = true;
             if (probe[DcAuditPlan.AdwsCapability]?.GetValue<bool>() == true) agent[DcAuditPlan.AdwsCapability] = true;

@@ -13,7 +13,7 @@ import { Note } from "./gate";
 import { AgentCollectionControls } from "./agent-collection-controls";
 import { AgentActions, agentHasDcAudit, agentHostName, agentModuleName } from "./agent-actions";
 import { AgentHistory, AgentTechnicalDetails } from "./agent-card-details";
-import { AgentAuditPlanControls } from "./agent-audit-plan";
+import { AgentAuditPlanControls, templateFailure } from "./agent-audit-plan";
 import { WorkstationAuditPlanControls } from "./workstation-audit-plan";
 import { CertificateAuthorityStatus } from "./certificate-authority-status";
 import { AgentNpsAudit } from "./agent-nps-audit";
@@ -176,6 +176,8 @@ function dcAuditFailure(agent: AgentItem) {
   if (report?.policy_revision !== agent.policy_revision) return null;
   const policy = auditGroupPolicyStatus(report);
   if (policy || !agentHasDcAudit(agent)) return policy;
+  const templateError = templateFailure(report.dc_settings?.find(item => item.name === "certificate_templates_sacl"));
+  if (templateError) return templateError;
   const key = report.dc_settings?.find(item => item.name === "dpapi_backup_key_sacl");
   if (key && report.management_state === "blocked" && agent.collection_policy.audit_dpapi_backup_key_sacl) {
     if (key.state === "unavailable" && key.enabled === null) return t("agents.dpapi.notFound");

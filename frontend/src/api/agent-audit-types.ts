@@ -1,5 +1,5 @@
 export type DcAuditSettingState = "ok" | "missing" | "managed_by_gpo" | "access_denied" | "unavailable" | "unknown" | "conflict" | "restored";
-export type DcAuditSetting = { name: string; state: DcAuditSettingState; enabled: boolean | null };
+export type DcAuditSetting = { name: string; state: DcAuditSettingState; enabled: boolean | null; step?: string; hresult?: number };
 export type AgentAuditPlanOption = { group: string; managed_event_channels: string[] };
 export type DcAuditTaskObservation = { group: string; state: DcAuditSettingState;
   checks: Array<{ name: string; state: DcAuditSettingState; confirmed?: boolean | null; policy_name?: string | null; enabled_at?: string | null;

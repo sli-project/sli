@@ -11,7 +11,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
 
     private static bool Writable(string name) =>
         DcAuditPlan.IsBackupKeyObject(name) || DcAuditPlan.CanEnableWindowsChannel(name) || DcAuthSmbSettings.CanManage(name) || name is DcAuditPlan.ScriptBlock
-            or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.ModuleLogging;
+            or DcAuditPlan.CertificateTemplates or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.ModuleLogging;
 
     // Bits describe individual, exact audit entries. An explicit disabled
     // module-logging DWORD (bit 3) differs from an absent value.
@@ -166,6 +166,46 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             if ((enableKeys || ownsKeys) && status is not ("ok" or "restored")) blocked = true;
             if (inspectKeys)
                 rows.Add(new JsonObject { ["name"] = DcAuditPlan.DpapiBackupKey, ["state"] = status, ["enabled"] = enabled });
+        }
+        const string templates = DcAuditPlan.CertificateTemplates;
+        bool inspectTemplates = control?.DcAuditGroups?.Contains(templates) == true;
+        bool enableTemplates = inspectTemplates && control is { ManageWindowsAudit: true, AuditCertificateTemplatesSacl: true };
+        bool ownsTemplates = state?.ContainsKey(templates) == true;
+        if (inspectTemplates || ownsTemplates)
+        {
+            var row = new JsonObject { ["name"] = templates };
+            string step = "journal";
+            string status;
+            bool? present = null;
+            try
+            {
+                if (state is null) throw new InvalidDataException();
+                step = "SACL read";
+                int? current = api.ReadDcSetting(templates);
+                if (!Valid(templates, current)) throw new InvalidDataException();
+                present = current == Target(templates);
+                step = "SACL write";
+                status = enableTemplates || ownsTemplates ? Apply(state, templates, enableTemplates, current, out present)
+                    : present == true ? "ok" : "missing";
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                int result = error.HResult;
+                if (error is BackupKeyAuditException failure)
+                {
+                    if (DcAuditPlan.TemplateStep(failure.Step)) step = failure.Step;
+                    result = failure.Result;
+                }
+                // Send only bounded fields. The local status file is not sent to the server.
+                row["step"] = step;
+                row["hresult"] = result;
+                status = result == unchecked((int)0x80070005) ? "access_denied" : "unknown";
+                present = null;
+            }
+            if ((enableTemplates || ownsTemplates) && status is not ("ok" or "restored")) blocked = true;
+            row["state"] = status;
+            row["enabled"] = present;
+            if (inspectTemplates) rows.Add(row);
         }
         return (rows, blocked);
     }
