@@ -219,6 +219,23 @@ public sealed class DcWindowsAuditTests : IDisposable
         .Single(item => item!["name"]!.ToString() == name)!;
 
     [Fact]
+    public void Empty_rsop_audit_policy_allows_local_dc_audit_changes()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var api = new WindowsAuditApi();
+        _api.AuditOwner = api.AuditPolicyOwnership(new WindowsAuditSecurityTests.AuditRows(0));
+        var report = Run(Profile("policy_changes", "directory_changes"));
+        Assert.Null(api.ReadbackError);
+        Assert.Equal("applied", report["management_state"]!.ToString());
+        var rows = report["families"]!["domain_controller"]!["required"]!.AsArray();
+        foreach (var name in new[] { "authorization_policy_change", "directory_service_changes" })
+        {
+            var row = Assert.Single(rows, row => row!["subcategory"]!.ToString() == name)!;
+            Assert.True(row["actual_success"]!.GetValue<bool>());
+        }
+    }
+
+    [Fact]
     public void Missing_rsop_property_prevents_writes_to_unverified_subcategories()
     {
         if (!OperatingSystem.IsWindows()) return;
