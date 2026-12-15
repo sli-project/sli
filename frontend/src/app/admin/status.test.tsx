@@ -378,6 +378,17 @@ function renderPage() {
   return render(<QueryClientProvider client={client}><SystemStatusPage/></QueryClientProvider>);
 }
 
+it.each(["ru", "en"] as const)("names incomplete AD sections once beside the affected domain (%s)", async locale => {
+  setLocale(locale);
+  vi.mocked(api.setupStatus).mockResolvedValue({ ...setup([agent]), ad_snapshot_issues: [
+    { domain: "alpha.example.test", observed_at_utc: "2026-12-15T06:01:00Z", sections: ["group_graph", "password_expiry"] },
+  ] });
+  renderPage();
+  const domain = await screen.findByText("alpha.example.test");
+  const sections = [t("systemStatus.adSection.groups"), t("systemStatus.adSection.expiry")].join(", ");
+  expect(within(domain.closest("tr")!).getByText(t("systemStatus.adIncomplete", { sections }))).toBeTruthy();
+});
+
 it("shows the missing GPO facts without a partial badge and keeps the recovered gap", async () => {
   setLocale("ru");
   const lastPacket = "2026-12-02T21:04:00Z";

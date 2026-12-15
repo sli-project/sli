@@ -17,6 +17,14 @@ import { diagnosticsQuery, installedReleaseVersion } from "../installed-release"
 
 const updateCommand = "sudo apt update && sudo apt upgrade";
 
+const adSections = {
+  users_v2: "systemStatus.adSection.users", computers_v6: "systemStatus.adSection.computers",
+  directory: "systemStatus.adSection.directory", group_graph: "systemStatus.adSection.groups",
+  exact_last_logon: "systemStatus.adSection.lastLogon", password_expiry: "systemStatus.adSection.expiry",
+  manager_resolution: "systemStatus.adSection.manager", ad: "systemStatus.adSection.ad",
+  dns: "systemStatus.adSection.dns", site: "systemStatus.adSection.site",
+} as const;
+
 type StatusRow = {
   id: string;
   name: string;
@@ -121,6 +129,12 @@ export function SystemStatusPage() {
   const health = collection && { ...collection, items: collection.items.map((agent) =>
     ({ ...agent, name: agent.name.trim() || names.get(agent.id) || "" })) };
   const domains = setup.data?.domains ?? [];
+  const adIssues: StatusRow[] = (setup.data?.ad_snapshot_issues ?? []).map((issue) => {
+    const sections = issue.sections.filter((section) => Object.hasOwn(adSections, section))
+      .map((section) => t(adSections[section as keyof typeof adSections]));
+    return { id: `ad:${issue.domain}`, name: issue.domain, checked: checkedAt(issue.observed_at_utc, timeZone),
+      state: t("systemStatus.adIncomplete", { sections: sections.join(", ") || t("systemStatus.collect.ad") }) };
+  });
   const lastCheck = checkedAt(health?.checked_at_utc, timeZone);
   const lastCheckFull = checkedAt(health?.checked_at_utc, timeZone, { withYear: true });
   const sources = statusSources(health, domains, timeZone);
@@ -290,7 +304,7 @@ export function SystemStatusPage() {
       ]}/> : null}
     <StatusArea id="status-sources" title={t("systemStatus.sources")} nameLabel={t("systemStatus.computer")} timeLabel={t("systemStatus.lastData")} showDetails
       pending={setup.isPending} retry={sourcesReady ? undefined : setup.refetch} empty={t("systemStatus.noSources")}
-      rows={hosts.map((host) => {
+      rows={[...adIssues, ...hosts.map((host) => {
         const agent = host.eventAgeAgent;
         const sample = agent && ageSamples.get(agent.id);
         const age = sample?.policy_revision === agent?.policy_revision ? validSecurityEventAge(sample, snapshot?.checked_at_utc) : undefined;
@@ -332,7 +346,7 @@ export function SystemStatusPage() {
             : canViewAgents ? agentLink(host.gpo ? `/app/agents?agent_id=${encodeURIComponent(host.gpo.agentId)}`
               : host.primary?.href ?? `/app/agents?agent_id=${encodeURIComponent(host.agentId)}`) : null,
         };
-      })}/>
+      })]}/>
     {canViewOperations && (securityLogFull.isError || !!securityLogFull.data?.items.length) ? <StatusArea id="status-security-log"
       title={t("systemStatus.securityLogEvents")} nameLabel={t("systemStatus.computer")} retry={securityLogFull.isError ? securityLogFull.refetch : undefined}
       rows={(securityLogFull.data?.items ?? []).map((event) => ({

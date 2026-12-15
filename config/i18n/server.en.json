@@ -1072,6 +1072,7 @@
   "reports.v2.ad.computers.v6.params.view.options.changes": "Changes",
   "reports.v2.ad.computers.v6.params.view.options.semantic": "Related findings",
   "reports.v2.ad.computers.v6.params.check.label": "Check",
+  "reports.v2.ad.computers.v6.params.period.label": "Period",
   "reports.v2.ad.computers.v6.params.q.label": "Search",
   "reports.v2.ad.computers.v6.params.type.label": "Type",
   "reports.v2.ad.computers.v6.params.type.options.workstation": "Workstation",

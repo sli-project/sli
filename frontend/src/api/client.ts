@@ -2302,6 +2302,7 @@ export type SetupStatus = {
   steps: SetupStep[];
   report_domain: { key: string; value: string; source: PlatformSetting["source"]; configured_value?: string; suggested_value?: string | null } | null;
   domains: SetupDomain[];
+  ad_snapshot_issues?: { domain: string; observed_at_utc: string; sections: string[] }[] | null;
   domain_controllers: SetupDomainController[];
   domain_controller_source: SetupDomainControllerSource | null;
   sources: SetupSource[];

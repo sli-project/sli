@@ -171,10 +171,9 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const definition = useMemo<ReportDefinitionDto>(() => {
     if (sourceDefinition.key === "ad.gpo.v2") return gpoReportDefinition(sourceDefinition);
     if (sourceDefinition.key === "ad.computers.v6") return { ...sourceDefinition,
-      params: [...sourceDefinition.params.filter((param) => param.key !== "check")
+      params: sourceDefinition.params.filter((param) => param.key !== "check")
         .map((param) => param.key === "domain" ? { ...param, hidden: false }
-          : param.key === "reason_code" ? { ...param, hidden: false, kind: "choice" as const, options_from: "reason_code" } : param),
-        { key: "period", label: t("period.label"), kind: "period", default: "30d", presets: ["7d", "30d", "90d", "custom"] }] };
+          : param.key === "reason_code" ? { ...param, hidden: false, kind: "choice" as const, options_from: "reason_code" } : param) };
     if (sourceDefinition.key === "ad.computer-logons") return { ...sourceDefinition,
       params: sourceDefinition.params.map((param) => param.key === "domain_id" ? { ...param, key: "domain", hidden: false, options_from: "domain" }
         : param.key === "with_logons" ? { ...param, hidden: false }
@@ -384,7 +383,8 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   }, [baseParams, restoredList]);
   const listOffset = restoredCursor ? restoredList!.index : 0;
   const pinnedWindow = useRef<{ period: FilterValues["period"]; refresh: number; from: string; to: string } | null>(null);
-  const pinPreset = (computerLogons || disabledActivity) && (values.period as PeriodValue | undefined)?.preset !== "custom";
+  const snapshotChanges = (independentUsers || computerReport) && view.key === "changes";
+  const pinPreset = (computerLogons || disabledActivity || snapshotChanges) && (values.period as PeriodValue | undefined)?.preset !== "custom";
   const data = useInfiniteQuery({
     queryKey: ["report-v2", "data", definition.key, baseParams, restoredCursor, pinPreset ? refreshWindow : undefined],
     queryFn: async ({ pageParam, signal }) => {
@@ -396,7 +396,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         params.set("to", pinned.to);
       }
       if (pageParam) params.set("cursor", pageParam);
-      const result = await api.reportV2Data(definition.key, params, computerLogons || disabledActivity ? signal : undefined);
+      const result = await api.reportV2Data(definition.key, params, computerLogons || userHistory ? signal : undefined);
       if (pinPreset && !signal.aborted && result.window.from_utc && result.window.to_utc_exclusive) {
         pinnedWindow.current = { period: values.period, refresh: refreshWindow, from: result.window.from_utc, to: result.window.to_utc_exclusive };
       }
@@ -648,6 +648,11 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const exportsByTab = independentUsers || computerReport || definition.key === "ad.infrastructure" || definition.key === "ad.gpo.v2";
   const exportParams = new URLSearchParams(baseParams);
   exportParams.delete("limit");
+  if (snapshotChanges && !data.isPlaceholderData && window_?.from_utc && window_.to_utc_exclusive) {
+    exportParams.set("period", "custom");
+    exportParams.set("from", window_.from_utc);
+    exportParams.set("to", window_.to_utc_exclusive);
+  }
   if (exportsByTab) exportParams.set("tab", view.key);
   else exportParams.delete("tab");
   const exportHref = definition.export && ready && !viewDenied ? `/api/v2/reports/${encodeURIComponent(definition.key)}/export.csv?${exportParams.toString()}` : null;
@@ -777,9 +782,9 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     setValues((current) => ({ ...current, ...Object.fromEntries(directoryFilters.map((key) => [key, resetValues[key]])) }));
   };
   const directoryEmpty = (message: Parameters<typeof t>[0]) => {
-    if ((independentUsers || computerReport) && view.key === "changes" && state === "partial"
-      && first?.state_details?.reason === "history_missing")
-      return <span role="status">{t("reports.ad.directory.history_missing")}</span>;
+    if (snapshotChanges && state === "partial")
+      return <span role="status">{t(first?.state_details?.reason === "history_missing"
+        ? "reports.ad.directory.history_missing" : message)}</span>;
     if (state === "not_collected") {
       return <span role="status"><a href="/app/agents">{t(computerLogons || disabledActivity ? "reports.computers.collect_logons" : "reports.ad.directory.snapshot_missing")}</a></span>;
     }
@@ -825,7 +830,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
           : [{ value: "", label: t("reports.filters.all_domains") }, ...computerDomainField.options]}
       onChange={(domain) => { setSelected(null); setValues({ ...values, domain: domain || undefined, domain_id: undefined, scope: domain ? undefined : "all" }); }}/> : undefined}
     controls={state === "denied" ? undefined : {
-      period: computerReport ? undefined : headerPeriod,
+      period: computerReport && !snapshotChanges ? undefined : headerPeriod,
       scope: computerLogons && bounds && periodMeta ? <span className="sli-ds-header__updated">{periodMeta} ·
         {" "}{formatClockWithOffset(new Date(bounds.to), timeZone).zone}</span> : undefined,
       dataAsOf: independentUsers && typeof snapshotAt === "string" ? snapshotAt : undefined,
@@ -834,7 +839,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       refreshing: data.isFetching,
       showRefreshLabel: computersScreen || independentUsers,
       onRefresh: ready ? () => {
-        if (computersScreen || disabledActivity) setRefreshWindow((value) => value + 1);
+        if (computersScreen || userHistory) setRefreshWindow((value) => value + 1);
         if (pinPreset) {
           setUserPaging({ params: baseParams, index: 0 });
           setRestoredList(null);
