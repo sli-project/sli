@@ -10,7 +10,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
     private readonly string _path = Path.Combine(directory, "dc-settings.json");
 
     private static bool Writable(string name) =>
-        DcAuditPlan.IsBackupKeyObject(name) || DcAuditPlan.CanEnableWindowsChannel(name) || DcAuthSmbSettings.CanManage(name) || name is DcAuditPlan.ScriptBlock
+        DcAuditPlan.IsBackupKeySetting(name) || DcAuditPlan.CanEnableWindowsChannel(name) || DcAuthSmbSettings.CanManage(name) || name is DcAuditPlan.ScriptBlock
             or DcAuditPlan.CertificateTemplates or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.ModuleLogging;
 
     // Bits describe individual, exact audit entries. An explicit disabled
@@ -42,7 +42,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         return state;
     }
 
-    // One durable ownership record per secret. Refuse a write before it can
+    // Include legacy per-secret ownership records. Refuse a write before it can
     // outgrow the restart reader, even with an unexpectedly large directory.
     private const int MaxStateBytes = 65536;
     private void Save(JsonObject state)
@@ -110,7 +110,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         }
         bool inspectKeys = control?.DcAuditGroups?.Contains(DcAuditPlan.DpapiBackupKey) == true;
         bool enableKeys = inspectKeys && control is { ManageWindowsAudit: true, AuditDpapiBackupKeySacl: true };
-        bool ownsKeys = state?.Any(entry => DcAuditPlan.IsBackupKeyObject(entry.Key)) == true;
+        const string container = DcAuditPlan.DpapiBackupKey;
+        bool ownsContainer = state?.ContainsKey(container) == true;
+        string[] legacy = state?.Select(entry => entry.Key).Where(DcAuditPlan.IsBackupKeyObject).ToArray() ?? [];
+        bool ownsKeys = ownsContainer || legacy.Length > 0;
+        Guid[]? keys = null;
         var diagnostics = api as IBackupKeyAuditDiagnostics;
         diagnostics?.RecordBackupKeyError(null);
         if (inspectKeys || ownsKeys)
@@ -121,31 +125,43 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             try
             {
                 if (state is null) throw new InvalidDataException();
-                step = "search";
-                var keys = api.BackupKeyObjects().Select(id => $"{DcAuditPlan.DpapiBackupKey}/{id:D}").ToHashSet();
-                // Never apply a saved removal to a replacement with the same CN.
-                bool missing = state.Any(entry => DcAuditPlan.IsBackupKeyObject(entry.Key) && !keys.Contains(entry.Key));
-                status = missing ? "conflict" : keys.Count == 0 ? "unavailable" : "ok";
-                if (keys.Count == 0) diagnostics?.RecordBackupKeyError("DPAPI backup key not found.");
-                bool all = keys.Count > 0;
-                foreach (var key in keys)
+                if (enableKeys)
                 {
-                    bool owned = state.ContainsKey(key);
-                    if (!inspectKeys && !owned) continue;
-                    step = "SACL read";
-                    int? current = api.ReadDcSetting(key);
-                    if (!Valid(key, current)) throw new InvalidDataException();
-                    bool? present = current == 1;
-                    step = "SACL write";
-                    var result = enableKeys || owned ? Apply(state, key, enableKeys, current, out present)
-                        : present == true ? "ok" : "missing";
-                    all &= present == true;
-                    if (result is not ("ok" or "restored" or "missing")) status = result;
+                    step = "search";
+                    keys = api.BackupKeyObjects();
                 }
-                if (status == "ok")
+                status = "missing";
+                if (inspectKeys || ownsContainer)
                 {
-                    enabled = all;
-                    if (!all) status = ownsKeys && !enableKeys ? "restored" : "missing";
+                    step = "SACL read";
+                    int? current = api.ReadDcSetting(container);
+                    if (!Valid(container, current)) throw new InvalidDataException();
+                    enabled = current == Target(container);
+                    step = "SACL write";
+                    status = enableKeys || ownsContainer ? Apply(state, container, enableKeys, current, out enabled)
+                        : enabled == true ? "ok" : "missing";
+                }
+                // Inventory failures must never prevent removal of our container ACE.
+                if (!enableKeys && (inspectKeys || legacy.Length > 0))
+                {
+                    step = "search";
+                    keys = api.BackupKeyObjects();
+                }
+                // Keep legacy ownership until revoke. Never target a replacement by CN.
+                if (!enableKeys && legacy.Length > 0)
+                {
+                    var available = keys!.Select(id => $"{container}/{id:D}").ToHashSet();
+                    foreach (var name in legacy)
+                    {
+                        if (!available.Contains(name)) { status = "conflict"; continue; }
+                        step = "SACL read";
+                        int? current = api.ReadDcSetting(name);
+                        if (!Valid(name, current)) throw new InvalidDataException();
+                        step = "SACL write";
+                        var result = Apply(state, name, false, current, out _);
+                        if (result != "restored") status = result;
+                        else if (status == "missing") status = "restored";
+                    }
                 }
             }
             catch (Exception error) when (error is not OperationCanceledException)
@@ -165,7 +181,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             }
             if ((enableKeys || ownsKeys) && status is not ("ok" or "restored")) blocked = true;
             if (inspectKeys)
-                rows.Add(new JsonObject { ["name"] = DcAuditPlan.DpapiBackupKey, ["state"] = status, ["enabled"] = enabled });
+            {
+                var row = new JsonObject { ["name"] = container, ["state"] = status, ["enabled"] = enabled };
+                if (keys is not null) row[DcBackupKeyAudit.Inventory] = DcBackupKeyAudit.Report(keys);
+                rows.Add(row);
+            }
         }
         const string templates = DcAuditPlan.CertificateTemplates;
         bool inspectTemplates = control?.DcAuditGroups?.Contains(templates) == true;

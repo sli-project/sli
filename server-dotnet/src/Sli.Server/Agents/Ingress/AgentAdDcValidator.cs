@@ -141,6 +141,9 @@ public static class AgentAdDcValidator
         if(oversized) ValidateOversized(context["oversized_records"],channel,start,last,ids,e.FilteredCount,failed,
             AdDcConfig.MaxRecordBytes,AdDcConfig.OversizedReason);
         if(policy is not null) Require(Text(header["generation"])==(generations[channel] is null?e.SourceInstanceId:Text(generations[channel])) && rows.Count+e.FilteredCount<=Integer(policy["batch_size"]));
+        var backupKeys = DcBackupKeyAudit.ReadInventory(context[DcBackupKeyAudit.Inventory]);
+        if (context.ContainsKey(DcBackupKeyAudit.Inventory))
+            Require(!history && channel == "Security" && backupKeys is { Count: > 0 } && backupKeys.Count <= rows.Count);
         foreach(var node in rows) {
             var row=node!.AsObject(); Require(row.ContainsKey("connect_address")); var eventId=Number(row["event_id"]); var provider=row["provider_name"] is null?"None":Text(row["provider_name"]);
             // Do not strand durable packets captured before the collection table was introduced.
@@ -171,7 +174,7 @@ public static class AgentAdDcValidator
                     && string.Equals(xml, DcFirewallAudit.Minimize(root), StringComparison.Ordinal));
             native["connect_address"]=row["connect_address"]?.DeepClone();
             if (DcCursor.Optional(channel)) Require(DcOptionalEvent.Project(xml,channel)==xml);
-            Require(Equal(native,row) && (eventId!=4662 || Catalog.AcceptsPayload(row)));
+            Require(Equal(native,row) && (eventId!=4662 || Catalog.AcceptsPayload(row, backupKeys)));
             var when=AgentAdDcUtc.Parse(Text(row["time_created"]));
             if(bounds["since_utc"] is not null && start is null) Require(when>=AgentAdDcUtc.Parse(Text(bounds["since_utc"])));
             if(bounds["before_utc"] is not null) Require(when<AgentAdDcUtc.Parse(Text(bounds["before_utc"])));

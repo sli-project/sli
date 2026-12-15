@@ -99,7 +99,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
                 $auth = [DirectoryServices.AuthenticationTypes]::Secure -bor [DirectoryServices.AuthenticationTypes]::Signing -bor [DirectoryServices.AuthenticationTypes]::Sealing
                 $backup = $request.listBackupKeys -or $null -ne $request.backupKey
-                $diagnose = $backup -or $request.templateContainer -eq $true
+                $diagnose = $backup -or $request.systemContainer -eq $true -or $request.templateContainer -eq $true
                 $server = 'LDAP://localhost/'
                 if ($diagnose) {
                     $step = 'bind'
@@ -116,6 +116,23 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     $server = 'LDAP://' + $hostName + '/'
                 }
             """ + "\n" + TemplateContainerScript + "\n" + """
+                if ($request.systemContainer -eq $true) {
+                    $dn = 'CN=System,' + $domain
+                    $schemaDn = [string]$dse.Properties['schemaNamingContext'][0]
+                    if ([string]::IsNullOrWhiteSpace($schemaDn)) { throw 'schema' }
+                    $container = [DirectoryServices.DirectoryEntry]::new(($server + $schemaDn), [NullString]::Value, [NullString]::Value, $auth)
+                    $step = 'search'
+                    $search = [DirectoryServices.DirectorySearcher]::new($container)
+                    $search.SearchScope = [DirectoryServices.SearchScope]::OneLevel
+                    $search.ReferralChasing = [DirectoryServices.ReferralChasingOption]::None
+                    $search.Filter = '(&(objectClass=classSchema)(lDAPDisplayName=secret))'
+                    [void]$search.PropertiesToLoad.Add('schemaIDGUID')
+                    $class = $search.FindOne()
+                    if ($null -eq $class) { throw 'schema' }
+                    $secretClass = ([Guid]::new([byte[]]$class.Properties['schemaidguid'][0])).ToString('D')
+                    if ($request.sddl -and $request.secretClass -cne $secretClass) { throw 'conflict' }
+                    $step = 'bind'
+                }
                 if ($backup) {
                     $container = [DirectoryServices.DirectoryEntry]::new(($server + 'CN=System,' + $domain), [NullString]::Value, [NullString]::Value, $auth)
                     $container.RefreshCache([string[]]@('distinguishedName'))
@@ -168,7 +185,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     $root.RefreshCache(@('ntSecurityDescriptor'))
                     $sddl = $root.ObjectSecurity.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Audit)
                 }
-                @{ domain = $domain; identity = $root.Guid.ToString('D'); sddl = $sddl } | ConvertTo-Json -Compress
+                @{ domain = $domain; identity = $root.Guid.ToString('D'); sddl = $sddl; secretClass = $secretClass } | ConvertTo-Json -Compress
             } catch {
                 if ($diagnose) {
                     $cause = $_.Exception.GetBaseException()
@@ -192,7 +209,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
     {
         bool backup = request["listBackupKeys"] is not null || request["backupKey"] is not null;
         if (backup) request["secretPattern"] = DcBackupKeyAudit.SecretPattern;
-        bool diagnose = backup || request["templateContainer"]?.GetValue<bool>() == true;
+        bool diagnose = backup || request["systemContainer"]?.GetValue<bool>() == true || request["templateContainer"]?.GetValue<bool>() == true;
         // Enable SeSecurityPrivilege on the process token before starting ADSI under that token.
         SecurityPrivilege EnablePrivilege()
         {

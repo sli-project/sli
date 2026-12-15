@@ -102,20 +102,30 @@ public sealed class EventValueCollectionTests
     public void Backup_key_4662_preserves_the_read_identity_and_drops_other_access()
     {
         var config = AdDcConfig.Parse(new JsonObject { ["source_name"] = "dc.example.test", ["connect_address"] = "localhost" }, Catalog);
-        JsonArray CollectRead(string dn, string mask, string flags = "0x8020000000000000")
+        JsonArray CollectRead(string dn, string mask, string flags = "0x8020000000000000", HashSet<Guid>? keys = null)
         {
             var source = CreateSource("Security", DcDpapiAudit.Provider, 4662, dn, "ObjectName");
             var record = source.Script!["rows"]![0]!;
             record["xml"] = record["xml"]!.ToString().Replace("</System>", $"<Keywords>{flags}</Keywords></System>")
                 .Replace("</EventData>", $"<Data Name='ObjectType'>secret</Data><Data Name='AccessMask'>{mask}</Data>"
                     + "<Data Name='SubjectUserName'>operator</Data><Data Name='SubjectLogonId'>0x123</Data></EventData>");
-            return new AdDcModule(Helpers.HostId, config, source, Catalog).Collect(null, Helpers.Now, "Security")
-                .Sample!.Payload["records"]!.AsArray();
+            var packet = new AdDcModule(Helpers.HostId, config, source, Catalog, keys).Collect(null, Helpers.Now, "Security")
+                .Sample!.Payload;
+            var records = packet["records"]!.AsArray();
+            var reported = DcBackupKeyAudit.ReadInventory(packet["context"]!["ad_dc"]![DcBackupKeyAudit.Inventory]);
+            if (keys is not null && records.Count > 0) Assert.Equal(dn, $"%{Assert.Single(reported!):B}");
+            else Assert.Null(reported);
+            return records;
         }
         const string key = "CN=BCKUPKEY_PREFERRED,CN=System,DC=example,DC=test";
         var xml = Assert.Single(CollectRead(key, "0x10"))!["payload"]!["xml"]!.ToString();
         foreach (var value in new[] { key, "secret", "0x10", "operator", "0x123" }) Assert.Contains(value, xml);
         Assert.Single(CollectRead(key, "0x100"));
+        var id = Guid.NewGuid();
+        Assert.Empty(CollectRead($"%{id:B}", "0x10", keys: []));
+        Assert.Single(CollectRead($"%{id:B}", "0x10", keys: [id, Guid.NewGuid()]));
+        Assert.Empty(CollectRead($"%{Guid.NewGuid():B}", "0x10", keys: [id]));
+        Assert.Empty(CollectRead($"%{id:B}", "0x20", keys: [id]));
         Assert.Empty(CollectRead(key.Replace("BCKUPKEY_", "OTHER_"), "0x10"));
         Assert.Empty(CollectRead(key.Replace("CN=System", "OU=Other,CN=System"), "0x10"));
         Assert.Empty(CollectRead(key, "0x20"));

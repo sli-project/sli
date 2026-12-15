@@ -45,8 +45,12 @@ public sealed class EventCatalog
         eventId is { } id && id >= int.MinValue && id <= int.MaxValue
         && _identities.Contains((channel, (provider ?? "None").ToLowerInvariant(), (int)id));
 
-    public bool AcceptsPayload(JsonObject payload)
+    public bool AcceptsPayload(JsonObject payload, IReadOnlySet<Guid>? backupKeys = null) =>
+        AcceptsPayload(payload, backupKeys, out _);
+
+    internal bool AcceptsPayload(JsonObject payload, IReadOnlySet<Guid>? backupKeys, out Guid? matchedKey)
     {
+        matchedKey = null;
         if (!JsonRead.TryString(payload["channel"], out var channel)
             || !JsonRead.TryString(payload["provider_name"], out var provider)
             || !JsonRead.TryInteger(payload["event_id"], out var id) || !Contains(channel, provider, id)) return false;
@@ -57,7 +61,11 @@ public sealed class EventCatalog
         var fields = root.Elements(ns + "EventData").Elements(ns + "Data");
         string? Value(string key) => fields.FirstOrDefault(data => data.Attribute("Name")?.Value == key)?.Value;
         if (DcBackupKeyAudit.ReadObject(Value("ObjectName"), Value("ObjectType"), Value("AccessMask"),
-            root.Element(ns + "System")?.Element(ns + "Keywords")?.Value) is not null) return true;
+            root.Element(ns + "System")?.Element(ns + "Keywords")?.Value, backupKeys) is { } key)
+        {
+            if (Guid.TryParseExact(key, "D", out var idValue)) matchedKey = idValue;
+            return true;
+        }
         return fields
             .Where(data => data.Attribute("Name")?.Value == "Properties")
             .SelectMany(data => GuidToken.Matches(data.Value).Cast<Match>())

@@ -647,6 +647,29 @@ it("filters silent computers and disabled audit requirements from received obser
   expect(router.state.location.searchStr).toBe("?filter=auditOff");
 });
 
+it("excludes unavailable DC checks after revoke and counts only missing settings", async () => {
+  const group = "dpapi_backup_key_sacl";
+  const controller: AgentItem = { ...agent, last_seen: new Date().toISOString(), audit_plan_ready: true,
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],
+    collection_policy: { state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120,
+      spool_max_bytes: 67108864, manage_windows_audit: false, dc_audit_groups: [group], audit_dpapi_backup_key_sacl: false },
+    windows_audit: { policy_revision: 2, reported_at: "2026-11-20T00:00:00Z", management_state: "restored",
+      command_line_enabled: null, families: { domain_controller: { state: "ok", required: [], non_security_channels: [] } } },
+    audit_plan_tasks: [{ group, state: "unavailable", checks: [{ name: group, state: "unavailable", confirmed: null }] }] };
+  state.list.mockResolvedValue({ items: [controller, { ...controller, id: "other", host_id: "other", host_name: "other.example.test",
+    audit_plan_tasks: [{ group, state: "unavailable", checks: [
+      { name: group, state: "unavailable", confirmed: null }, { name: "directory_service_access", state: "missing", confirmed: false },
+    ] }] }] });
+  mount();
+  const row = (await screen.findByText(controller.host_name!)).closest("tr")!;
+  expect(within(row).queryByText(t("agents.auditOffStatus.one", { count: 1 }))).toBeNull();
+  expect(within(row).queryByText(t("agents.auditConfigured"))).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Аудит выключен 1" }));
+  expect(screen.queryByText(controller.host_name!)).toBeNull();
+  expect(screen.getByText("other.example.test")).toBeTruthy();
+  expect(screen.getByText(t("agents.auditDisabledCount", { count: 1 }))).toBeTruthy();
+});
+
 it("does not claim audit configuration for an unreported audit", async () => {
   mount(); const table = await screen.findByRole("table");
   expect(within(table).queryByText(t("agents.auditConfigured"))).toBeNull();

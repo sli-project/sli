@@ -94,6 +94,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     private string? _firewallRegistration;
     private string[]? _firewallSelection;
     private DateTimeOffset _checkedAt, _verifyUntil;
+    private bool _backupKeyConsent;
     private bool _templateConsent;
     private bool _optionalLogs, _ntlm, _authSmb, _authSmbManagement;
 
@@ -107,11 +108,30 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             ? TimeSpan.FromMinutes(10) : TimeSpan.FromDays(1);
         if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _authSmb == policy.AuthSmbDcLogs && _authSmbManagement == policy.AuthSmbManagement && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1 && _hostIntegrityReport == policy.HostIntegrityReport && _sessionReport == policy.SessionReport
             && _firewallReport == policy.FirewallAudit && _firewallPlanReport == policy.FirewallAuditPlanSupported
+            && _backupKeyConsent == policy.Control.AuditDpapiBackupKeySacl
             && _templateConsent == policy.Control.AuditCertificateTemplatesSacl
             && _firewallRegistration == policy.FirewallAuditRegistration
             && (_firewallSelection is null ? policy.FirewallAuditSelection is null
                 : policy.FirewallAuditSelection is { } selectedFirewall && _firewallSelection.SequenceEqual(selectedFirewall))
-            && now >= _checkedAt && now > _verifyUntil && now - _checkedAt < maxAge) return (JsonObject)_cached.DeepClone();
+            && now >= _checkedAt && now > _verifyUntil && now - _checkedAt < maxAge)
+        {
+            var cached = (JsonObject)_cached.DeepClone();
+            if (policy.Control.DcAuditGroups?.Contains(DcAuditPlan.DpapiBackupKey) != true) return cached;
+            // Keep the expensive audit checks cached, but resolve new keys before each capture.
+            var setting = DcBackupKeyAudit.Setting(cached);
+            if (setting?[DcBackupKeyAudit.Inventory] is JsonArray)
+            {
+                try
+                {
+                    setting[DcBackupKeyAudit.Inventory] = DcBackupKeyAudit.Report(api.BackupKeyObjects());
+                    return cached;
+                }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    // Retry through reconciliation to report the safe step and HRESULT.
+                }
+            }
+        }
         if (_cached is null || _revision != policy.Revision) _verifyUntil = now.AddMinutes(2);
         var report = ReconcileNow(policy, now);
         _cached = report["windows_audit"]?["management_state"]?.ToString() == "unknown" ? null : (JsonObject)report.DeepClone();
@@ -121,6 +141,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         _sessionReport = policy.SessionReport;
         _firewallReport = policy.FirewallAudit;
         _firewallPlanReport = policy.FirewallAuditPlanSupported;
+        _backupKeyConsent = policy.Control.AuditDpapiBackupKeySacl;
         _templateConsent = policy.Control.AuditCertificateTemplatesSacl;
         _firewallRegistration = policy.FirewallAuditRegistration;
         _firewallSelection = policy.FirewallAuditSelection;
