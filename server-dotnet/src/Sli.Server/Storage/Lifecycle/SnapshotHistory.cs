@@ -83,7 +83,7 @@ internal sealed class SnapshotHistory(NpgsqlDataSource source, Func<string, stri
         var previous = (await Rows(db, tx, "select manifest_id,coverage_state from ad_snapshot_manifests where domain_id=@domain and slot_start_utc<@slot order by slot_start_utc desc limit 1", ct, ("domain", domain), ("slot", slot))).SingleOrDefault();
         step = "manifest_sources";
         var members = await Rows(db, tx, "select family,source_id,observed_at_utc,encode(payload_sha256,'hex') as hash from ad_snapshot_manifest_sources where manifest_id=@id order by family", ct, ("id", id));
-        var oldMembers = previous is null ? [] : await Rows(db, tx, "select family,source_id,encode(payload_sha256,'hex') as hash from ad_snapshot_manifest_sources where manifest_id=@id order by family", ct, ("id", Guid.Parse(LifecycleJson.Text(previous, "manifest_id"))));
+        var oldMembers = previous is null ? [] : await Rows(db, tx, "select family,source_id,observed_at_utc,encode(payload_sha256,'hex') as hash from ad_snapshot_manifest_sources where manifest_id=@id order by family", ct, ("id", Guid.Parse(LifecycleJson.Text(previous, "manifest_id"))));
         long count = 0;
         foreach (string family in Families) {
             var member = members.SingleOrDefault(r => LifecycleJson.Text(r, "family") == family);
@@ -96,7 +96,8 @@ internal sealed class SnapshotHistory(NpgsqlDataSource source, Func<string, stri
             count += await PublishPair(db, tx, id, oldMember is null ? null : Guid.Parse(LifecycleJson.Text(previous!, "manifest_id")), domain, family, slot,
                 DateTimeOffset.Parse(LifecycleJson.Text(member, "observed_at_utc"), CultureInfo.InvariantCulture), payload, oldPayload,
                 LifecycleJson.Text(member, "hash"), oldMember?["hash"]?.ToString(),
-                LifecycleJson.Text(current, "coverage_state") == "complete" && (previous is null || LifecycleJson.Text(previous, "coverage_state") == "complete"), ct);
+                LifecycleJson.Text(current, "coverage_state") == "complete" && (previous is null || LifecycleJson.Text(previous, "coverage_state") == "complete"), ct,
+                oldMember is null ? null : DateTimeOffset.Parse(LifecycleJson.Text(oldMember, "observed_at_utc"), CultureInfo.InvariantCulture));
         }
         return count;
     }
@@ -136,7 +137,7 @@ internal sealed class SnapshotHistory(NpgsqlDataSource source, Func<string, stri
             DateTimeOffset.Parse(LifecycleJson.Text(current, "source_observed_at_utc"), CultureInfo.InvariantCulture), payload, oldPayload, LifecycleJson.Text(current, "hash"), previous?["hash"]?.ToString(), true, ct);
     }
     async Task<long> PublishPair(NpgsqlConnection db, NpgsqlTransaction tx, Guid id, Guid? previousId, long domain, string family, DateTime slot, DateTimeOffset sourceObserved,
-        JsonObject payload, JsonObject? oldPayload, string hash, string? oldHash, bool coverageComplete, CancellationToken ct)
+        JsonObject payload, JsonObject? oldPayload, string hash, string? oldHash, bool coverageComplete, CancellationToken ct, DateTimeOffset? previousObserved = null)
     {
         step = "changes_extract";
         var values = new List<(string? Before, string? After)>();
@@ -149,17 +150,21 @@ internal sealed class SnapshotHistory(NpgsqlDataSource source, Func<string, stri
             ["record_id"] = LifecycleJson.Hash(new JsonArray(JsonValue.Create(batch), change.DeepClone())).ToLowerInvariant(), ["domain_id"] = domain, ["family"] = family,
             ["observed_at"] = LifecycleJson.Stamp(slot), ["payload_json"] = LifecycleJson.Canonical(change) }).ToArray();
         var display = new List<JsonObject>();
-        if (oldPayload is not null && family == "users_v2") {
+        bool inventory = family is "users_v2" or "computers_v6";
+        bool comparable = previousObserved < sourceObserved && oldPayload is not null
+            && Ad.AdSnapshotChanges.Comparable(payload, oldPayload, family == "users_v2");
+        if (comparable && oldPayload is not null && family == "users_v2") {
             display = Ad.AdSnapshotChanges.CompareUsers(payload, oldPayload);
             foreach (var row in display) row["observed_at_utc"] = payload["metadata"]?["observed_at"]?.DeepClone();
         }
-        if (oldPayload is not null && family == "computers_v6") {
+        if (comparable && oldPayload is not null && family == "computers_v6") {
             var names = await Rows(db, tx, "select fqdn from public.domains where id=@domain", ct, ("domain", domain));
             display = Ad.AdSnapshotChanges.CompareComputers(payload, oldPayload, domain, names.Single()["fqdn"]?.ToString(), sourceObserved);
         }
         step = "postgres_changes_insert";
         await SnapshotChangeStore.WriteAsync(db, tx, id, batch, domain, family, slot, records, values, display,
-            oldPayload?["metadata"]?["observed_at"]?.ToString(), payload["metadata"]?["observed_at"]?.ToString(), ct);
+            previousObserved is {} prior ? Ad.AdJson.Iso(prior) : oldPayload?["metadata"]?["observed_at"]?.ToString(),
+            inventory ? Ad.AdJson.Iso(sourceObserved) : payload["metadata"]?["observed_at"]?.ToString(), ct, inventory ? comparable : null);
         var sequence = new JsonArray(records.OrderBy(r => LifecycleJson.Text(r, "record_id"), StringComparer.Ordinal).Select(r => (JsonNode)new JsonArray(r["record_id"]!.DeepClone(), r["payload_json"]!.DeepClone())).ToArray());
         bool complete = oldPayload is not null && SnapshotChanges.Complete(oldPayload) && SnapshotChanges.Complete(payload) && SnapshotChanges.Comparable(oldPayload, payload) && coverageComplete;
         (string Key, object Value)[] parameters = [("id", id), ("family", family), ("domain", domain),

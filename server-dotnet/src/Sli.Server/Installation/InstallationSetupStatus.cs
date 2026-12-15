@@ -39,6 +39,13 @@ public sealed partial class InstallationService
         var domains = await Safe(() => DomainsAsync(ct));
         var controllers = await Safe(() => ControllersAsync(ct));
         var health = await SystemStatusAgentsAsync(domains, ct);
+        var activeDomains = domains?.OfType<JsonObject>().Where(d => !Bool(d["is_archived"]))
+            .Select(d => Text(d["fqdn"])).ToArray();
+        var snapshotIssues = activeDomains is not { Length: > 0 } ? null : await Safe(async () =>
+        {
+            using var admission = Admission("sli.ad");
+            return await database.ReadAsync(s => s.QueryAsync(SnapshotIssuesSql, ct, (object)activeDomains), ct);
+        });
         var bindings = health["_setup_bindings"]?.DeepClone().AsArray() ?? new(); health.Remove("_setup_bindings");
         var sources = new JsonArray();
         foreach (string file in new[] { "ad_context", "dc", "file_audit", "radius", "workstations" })
@@ -102,11 +109,43 @@ public sealed partial class InstallationService
         var collectionStep = Step("first-collection", "Первый сбор", collectionState, summary); collectionStep["link"] = "/operations";
         return new() { ["api_version"] = "v1", ["generated_at_utc"] = now.ToString("o"), ["read_only"] = true,
             ["steps"] = new JsonArray(reportStep, domainsStep, dcStep, sourcesStep, collectionStep), ["report_domain"] = report,
+            ["ad_snapshot_issues"] = snapshotIssues,
             ["domains"] = domains ?? new(), ["domain_controllers"] = controllers?["items"]?.DeepClone() ?? new JsonArray(),
             ["domain_controller_source"] = controllers?["source"]?.DeepClone(), ["sources"] = sources, ["next_step"] = next,
             ["collection"] = new JsonObject { ["collection_enabled"] = Text(health["state"]) == "unavailable" ? null : JsonValue.Create(Number(health["active_agents"]) > 0), ["block_reason"] = null,
                 ["channels"] = checks.Length, ["last_success_utc"] = lastSuccess }, ["agent_collection"] = health };
     }
+    // Only the section names from the latest partial inventory belong in System Status.
+    // Never return object values, DC error text or sections the collector was not asked for.
+    internal const string SnapshotIssuesSql = """
+        with partial_sources as (
+            select d.fqdn, s.observed_at_utc, s.family,
+                case s.family when 'users_v2' then u.payload_json else c.payload_json end #> '{metadata,sources}' as sections
+            from domains d
+            cross join lateral (
+                select manifest_id from ad_snapshot_manifests where domain_id=d.id
+                order by slot_start_utc desc,manifest_id desc limit 1
+            ) latest
+            join ad_snapshot_manifest_sources s on s.manifest_id=latest.manifest_id
+            left join users_report_v2_snapshots u on s.family='users_v2' and u.domain_id=d.id
+                and u.snapshot_id::text=s.source_id and u.payload_sha256=s.payload_sha256
+            left join computers_v6_source_snapshots c on s.family='computers_v6' and c.domain_id=d.id
+                and c.snapshot_uuid::text=s.source_id and c.payload_sha256=s.payload_sha256
+            where d.fqdn=any(@p0) and s.family in ('users_v2','computers_v6') and s.source_state='partial'
+        )
+        select fqdn as domain, max(observed_at_utc) as observed_at_utc,
+            jsonb_agg(distinct coalesce(section.name,family) order by coalesce(section.name,family)) as sections
+        from partial_sources
+        left join lateral (
+            select item->>'name' as name
+            from jsonb_array_elements(case when jsonb_typeof(sections)='array' then sections else '[]'::jsonb end) item
+            where item->>'name' in ('directory','group_graph','exact_last_logon','password_expiry','manager_resolution','ad','dns','site')
+              and item->>'status' not in ('observed','complete','not_applicable','no_record')
+              and item->>'requested' is distinct from 'false'
+        ) section on true
+        group by fqdn order by fqdn
+        """;
+
     private async Task<JsonObject> SystemStatusAgentsAsync(JsonArray? domains, CancellationToken ct)
     {
         var health = await SetupCollectionHealth.ReadAsync(database, ct);

@@ -2742,6 +2742,14 @@
       },
       "params": [
         {
+          "key": "period",
+          "label": "Period",
+          "kind": "period",
+          "default": "30d",
+          "max_days": 90,
+          "presets": ["24h", "7d", "30d", "90d", "custom"]
+        },
+        {
           "key": "domain_id",
           "label": "Домен",
           "kind": "domain",
@@ -3477,6 +3485,7 @@
     ],
     "scope": "domain",
     "param_fields": {
+      "period": [],
       "domain_id": [],
       "domain": [],
       "view": [],

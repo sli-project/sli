@@ -203,18 +203,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         if(rows.Count==0||rows[0].Text("payload") is not {} payload)return null;
         if(!forChanges && rows[0].Text("scope")!=source.Text("scope"))return null;
         var snapshot=JsonNode.Parse(payload)!.AsObject();if(AdJobPlugin.Digest(snapshot)!=rows[0].Text("hash"))throw new InvalidDataException("ad_snapshot_hash_mismatch");
-        if (forChanges)
-        {
-            // The query binds both snapshots to the same domain and family. Compare
-            // their data contract and directory population, independent of the collector.
-            if (source["snapshot"] is not JsonObject current || snapshot[users ? "users" : "objects"] is not JsonArray
-                || snapshot["metadata"] is not JsonObject prior || current["metadata"] is not JsonObject now
-                || snapshot.Text("schema_version") != current.Text("schema_version")
-                || prior.Text("schema_version") != now.Text("schema_version")
-                || prior.Text("contract_id") != now.Text("contract_id")
-                || !string.Equals(prior.Text("search_base"), now.Text("search_base"), StringComparison.OrdinalIgnoreCase))
-                return null;
-        }
+        if (forChanges && (source["snapshot"] is not JsonObject current || !AdSnapshotChanges.Comparable(current, snapshot, users))) return null;
         rows[0]["snapshot"]=snapshot;rows[0]["fqdn"]=source["fqdn"]?.DeepClone();rows[0]["entity_ids"]=source["entity_ids"]?.DeepClone();return rows[0];
     }
     async Task<JsonObject> Inventory(NpgsqlConnection db, AdV2Request request, List<JsonObject> sources, Func<IEnumerable<string>, bool> fields, CancellationToken ct)

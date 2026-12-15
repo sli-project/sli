@@ -211,7 +211,7 @@ public sealed class AdReportDomainSelectionTests
         Assert.Empty(result["items"]!.AsArray()); Assert.Empty(result["coverage"]!["domains"]!.AsArray());
     }
 
-    static async Task Seed(NpgsqlConnection db, bool publishChanges = true, bool incompatible = false)
+    static async Task Seed(NpgsqlConnection db, bool publishChanges = true, bool incompatible = false, bool threeDays = false)
     {
         await PostCollectionPostgres.Sql(db, """
             create role adlog_user;
@@ -236,13 +236,13 @@ public sealed class AdReportDomainSelectionTests
             var registration = Guid.NewGuid();
             await using var alias = new NpgsqlCommand("insert into ad_context_entity_aliases values(@domain,'object_guid',@guid,@domain)", db);
             alias.Parameters.AddWithValue("domain", domain); alias.Parameters.AddWithValue("guid", guid); await alias.ExecuteNonQueryAsync(Ct);
-            foreach (int version in new[] { 1, 2 })
+            foreach (int version in Enumerable.Range(1, threeDays ? 3 : 2))
             {
                 // Same DC, updated in one domain and re-registered in the other.
                 if (domain == 22 && version == 2) registration = Guid.NewGuid();
                 var manifest = Guid.NewGuid(); var snapshot = Guid.NewGuid();
                 // Another domain's current snapshot falls between this domain's current and previous.
-                var observed = DateTimeOffset.UtcNow.AddDays((domain == 22 ? -2 : 0) - 10 * (2 - version)).AddMinutes(-1);
+                var observed = DateTimeOffset.UtcNow.AddDays(threeDays ? version - 3 : (domain == 22 ? -2 : 0) - 10 * (2 - version)).AddMinutes(-1);
                 observed = observed.AddTicks(-(observed.Ticks % 10)); // PostgreSQL timestamp precision.
                 foreach (string family in new[] { "users_v2", "computers_v6" })
                 {
@@ -281,6 +281,77 @@ public sealed class AdReportDomainSelectionTests
                 if (publishChanges && version == 2) await PostCollectionPostgres.PublishSnapshotChangesAsync(db, manifest, Ct);
             }
         }
+    }
+
+    [Fact]
+    public async Task Changes_include_every_observation_in_the_window_and_page_repeated_fields()
+    {
+        await using var pg = new PostCollectionPostgres(canonicalSchema: true); await pg.StartAsync(Ct);
+        await using var db = await pg.OpenAsync(Ct);
+        await Seed(db, threeDays: true); // The middle pair is published, the latest is pending.
+        await PostCollectionPostgres.Sql(db, """
+            update ad_snapshot_manifest_sources set source_state='partial' where observed_at_utc > now()-interval '1 day';
+            """, Ct);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = pg.ConnectionString }).Build();
+        var store = new AdV2Store(new PostgresConnectionFactory(config), config);
+        foreach (string key in new[] { "ad.users.v2", "ad.computers.v6" })
+        {
+            AdV2Request Query(string preset)
+            {
+                var http = new DefaultHttpContext();
+                http.Request.QueryString = new QueryString("?tab=changes&period=" + preset);
+                return AdV2Endpoints.Parse(http.Request, key, "view", [11]);
+            }
+            var week = Query("7d");
+            var result = await store.ReadAsync(week, _ => true, Ct);
+            Assert.Equal("partial", result.Text("state"));
+            var rows = result["items"]!.AsArray();
+            Assert.Collection(rows, latest => Assert.False(bool.Parse(latest!["after"]!.ToString())),
+                middle => Assert.True(bool.Parse(middle!["after"]!.ToString())));
+            Assert.True(rows[0].Time("observed_at_utc") > rows[1].Time("observed_at_utc"));
+            var day = await store.ReadAsync(Query("24h"), _ => true, Ct);
+            Assert.True(JsonNode.DeepEquals(rows[0], Assert.Single(day["items"]!.AsArray())));
+            var first = await store.ReadAsync(week with { Limit = 1 }, _ => true, Ct);
+            var second = await store.ReadAsync(week with { Limit = 1, Cursor = first.Text("next_cursor") }, _ => true, Ct);
+            Assert.True(JsonNode.DeepEquals(rows[1], Assert.Single(second["items"]!.AsArray())));
+            Assert.Null(second["next_cursor"]);
+            var between = week with { Params = Obj(new { period = new {
+                from_utc = rows[1].Text("observed_at_utc"), to_utc = rows[0].Text("observed_at_utc") } }) };
+            var historical = await store.ReadAsync(between, _ => true, Ct);
+            Assert.True(JsonNode.DeepEquals(rows[1], Assert.Single(historical["items"]!.AsArray())));
+        }
+        await PostCollectionPostgres.Sql(db, "delete from ad_snapshot_manifests where slot_start_utc < now()-interval '1 day'", Ct);
+        foreach (string key in new[] { "ad.users.v2", "ad.computers.v6" })
+        {
+            var retained = await store.ReadAsync(Request(key, [11], "changes"), _ => true, Ct);
+            Assert.True(bool.Parse(Assert.Single(retained["items"]!.AsArray())!["after"]!.ToString()));
+        }
+    }
+
+    [Fact]
+    public async Task System_status_reports_only_current_partial_sections_in_scope()
+    {
+        await using var pg = new PostCollectionPostgres(canonicalSchema: true); await pg.StartAsync(Ct);
+        await using var db = await pg.OpenAsync(Ct);
+        await Seed(db, publishChanges: false);
+        await PostCollectionPostgres.Sql(db, """
+            update ad_snapshot_manifest_sources set source_state='partial';
+            update users_report_v2_snapshots set payload_json=jsonb_set(payload_json,'{metadata,sources}',
+                '[{"name":"group_graph","status":"partial"},{"name":"directory","status":"observed"}]');
+            update computers_v6_source_snapshots set payload_json=jsonb_set(payload_json,'{metadata,sources}',
+                '[{"name":"site","status":"failed"},{"name":"dns","status":"not_collected","requested":false}]');
+            """, Ct);
+        await using var issues = new NpgsqlCommand(Sli.Server.InstallationSetup.InstallationService.SnapshotIssuesSql, db);
+        issues.Parameters.AddWithValue("p0", new[] { Name(11) });
+        await using (var reader = await issues.ExecuteReaderAsync(Ct))
+        {
+            Assert.True(await reader.ReadAsync(Ct));
+            Assert.Equal(Name(11), reader.GetString(0));
+            Assert.Equal(new[] { "group_graph", "site" }, JsonSerializer.Deserialize<string[]>(reader.GetString(2)));
+            Assert.False(await reader.ReadAsync(Ct));
+        }
+        await PostCollectionPostgres.Sql(db, "update ad_snapshot_manifest_sources set source_state='complete' where observed_at_utc > now()-interval '1 day'", Ct);
+        Assert.Null(await issues.ExecuteScalarAsync(Ct));
     }
 
     [Fact]

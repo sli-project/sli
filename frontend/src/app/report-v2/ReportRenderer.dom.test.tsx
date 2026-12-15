@@ -2053,6 +2053,36 @@ it.each(["ad.users.v2", "ad.computers.v6"] as const)(
     expect(screen.queryByText(ru["reports.ad.directory.snapshot_missing"])).toBeNull();
   });
 
+it.each(["ad.users.v2", "ad.computers.v6"] as const)(
+  "respects the selected period and shows partial %s changes or a factual empty row", async (key) => {
+    const raw = { ...adDefinitions[key].declaration, default_domain_state: "available",
+      filter_options: { domain: [{ value: "2", label: "example.test" }] } };
+    for (const populated of [false, true]) {
+      const items = populated ? [{ row_id: "first", display_name: "fixture-01", type: "enabled_changed",
+        change_type: "enabled_changed", field: "enabled", before: false, after: true, observed_at_utc: "2026-12-15T06:01:00Z" }] : [];
+      const body = page({ report_key: key, state: "partial", items, filtered_count: items.length,
+        window: { from_utc: "2026-12-14T08:00:00Z", to_utc_exclusive: "2026-12-15T08:00:00Z" },
+        state_details: { reason: "coverage_incomplete" } });
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+        if (!String(input).includes("/data?")) return Response.json(raw);
+        requested.push(String(input));
+        return Response.json(body);
+      }));
+      window.history.replaceState(null, "", `/app/report/${key}?tab=changes&domain=2&period=24h`);
+      renderReport(key);
+      const empty = ru[key === "ad.users.v2" ? "reports.ad.users.changes_empty" : "reports.ad.computers.changes_empty"];
+      expect((await screen.findByText(populated ? "fixture-01" : empty)).closest("tbody")).toBeTruthy();
+      expect(new URL(requested.at(-1)!, window.location.origin).searchParams.get("period")).toBe("24h");
+      expect(screen.queryByText(ru["reports.ad.directory.incomplete"])).toBeNull();
+      if (populated) expect(screen.queryByText(empty)).toBeNull();
+      const previous = requested.length;
+      fireEvent.click(screen.getByRole("button", { name: t("shell.header.refresh") }));
+      await waitFor(() => expect(requested.length).toBeGreaterThan(previous));
+      expect(new URL(requested.at(-1)!, window.location.origin).searchParams.get("period")).toBe("24h");
+      cleanup();
+    }
+  });
+
 it.each(["ru", "en"] as const)("keeps user and computer inventories free of source warnings and view notes (%s)", async (locale) => {
   setLocale(locale);
   for (const [key, tab] of [["ad.users.v2", "all"], ["ad.computers.v6", "computers"]]) {
