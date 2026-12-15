@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Agent.Protocol.Compatibility;
 using Sli.Server.Agents.Consumer;
@@ -224,7 +225,9 @@ internal static class DirectAdDcPacket
         var roles=activeInputs.SelectMany(input=>input.Projection.Entities).Select(e=>e.Role).Distinct(StringComparer.Ordinal)
             .ToDictionary(role=>role,role=>checked((short)dictionaries[("role",role)]),StringComparer.Ordinal);
         return new(capability,worker,batch,serverId,domainId,roles,reportStep,Guid.Parse(envelope.PacketId),
-            reserved.Select(input => input.Ordinal).ToArray(),envelope.ModuleId==DirectWindowsEventLogPacket.Module);
+            reserved.Select(input => input.Ordinal).ToArray(),envelope.ModuleId==DirectWindowsEventLogPacket.Module,
+            envelope.ModuleId == AgentAdDcValidator.Live
+                ? DcBackupKeyAudit.ReadInventory(packet["context"]?["ad_dc"]?[DcBackupKeyAudit.Inventory]) : null);
     }
     internal static List<(JsonObject Row,Direct4624Projection Projection,DateTime Time,int Ordinal)> PrepareBatch(JsonArray rows)
     {

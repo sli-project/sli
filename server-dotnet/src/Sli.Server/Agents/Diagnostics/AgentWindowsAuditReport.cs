@@ -262,6 +262,9 @@ public static class AgentWindowsAuditReport
             string? state = AgentDiagnosticRules.Text(item["state"]);
             bool? enabled = item["enabled"]?.GetValue<bool>();
             if (!AgentDiagnosticRules.Keys(item, "name", "state", "enabled")
+                && !(names[index] == DcAuditPlan.DpapiBackupKey
+                    && AgentDiagnosticRules.Keys(item, "name", "state", "enabled", DcBackupKeyAudit.Inventory)
+                    && DcBackupKeyAudit.ReadInventory(item[DcBackupKeyAudit.Inventory]) is not null)
                 && (names[index] != DcAuditPlan.CertificateTemplates || enabled is not null || state is not ("unknown" or "access_denied")
                     || !AgentDiagnosticRules.Keys(item, "name", "state", "enabled", "step", "hresult")
                     || !DcAuditPlan.TemplateStep(AgentDiagnosticRules.Text(item["step"]))

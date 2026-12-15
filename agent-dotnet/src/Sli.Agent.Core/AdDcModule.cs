@@ -14,7 +14,8 @@ public sealed record CollectResult(Sample? Sample, string? CatchUpChannel);
 /// <c>sli.windows.ad-dc</c>: filtered capture of the DC channels behind one durable cursor and one sequence
 /// The shared event meanings table bounds collection; a signed assignment may narrow it further.
 /// </summary>
-public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource source, EventCatalog catalog)
+public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource source, EventCatalog catalog,
+    IReadOnlySet<Guid>? backupKeys = null)
 {
     public const string ModuleId = "sli.windows.ad-dc";
     public const string PackId = "sli.windows.ad-dc";
@@ -79,6 +80,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         if (batch.Rows.Count > Config.BatchSize) throw new AgentException("agent_ad_dc_range_invalid");
 
         var records = new List<PacketRecord>();
+        var matchedKeys = new HashSet<Guid>();
         var recordBytes = 2; // Canonical array brackets; add each record and its comma once.
         long filtered = 0;
         var payloadFull = false;
@@ -131,7 +133,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             if (channel == DcFirewallAudit.Channel && Config.AllowEventIds is null) allowed = false;
             bool ldap = code is int ldapId && DcLdapAudit.Matches(ldapId, channel, provider);
             bool certificates = code is int certificateId && DcKerberosCertificateAudit.Matches(certificateId, channel, provider);
-            if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed))
+            if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed, backupKeys, out var matchedKey))
             {
                 if (ldap)
                     parsed = EventXml.Parse(DcLdapAudit.Minimize(native), Config.SourceName, Config.ConnectAddress, channel);
@@ -143,8 +145,10 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                     ["record_id"] = JsonRead.Integer(recordId),
                     ["payload"] = parsed.DeepClone(),
                 };
-                // The wire budget is checked on the records list alone, before the rest of the packet is added.
+                // Charge the signed GUID (quotes and comma included) before the oversized check
+                // so even a single large event can advance the cursor.
                 var nodeBytes = CanonicalJson.Length(node);
+                if (matchedKey is Guid key && !matchedKeys.Contains(key)) nodeBytes += 39;
                 if (nodeBytes > AdDcConfig.MaxRecordBytes)
                 {
                     // It can never fit a packet: report a bounded marker, count it as filtered and move past it,
@@ -177,6 +181,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                     payloadFull = true;
                     break;
                 }
+                if (matchedKey is Guid accepted) matchedKeys.Add(accepted);
                 records.Add(new PacketRecord("event_xml", recordId, parsed));
                 recordBytes += addedBytes;
             }
@@ -209,6 +214,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 ["channel_generations"] = settings["channel_generations"]!.DeepClone(),
             },
         };
+        if (matchedKeys.Count > 0) context["ad_dc"]![DcBackupKeyAudit.Inventory] = DcBackupKeyAudit.Report(matchedKeys);
         if (batch.BookmarkRecovered) context["ad_dc"]!["bookmark_recovered"] = true;
         if (oversized.Count > 0) context["ad_dc"]!["oversized_records"] = oversized;
         var cursor = new JsonObject

@@ -149,8 +149,7 @@ function auditDisabled(agent: AgentItem): number | null {
   if (agentHasDcAudit(agent) && agent.collection_policy?.dc_audit_groups?.length) {
     if (!agent.audit_plan_ready) return null;
     const tasks = agent.audit_plan_tasks?.flatMap(task => task.checks) ?? [];
-    const missing = new Set(tasks.filter(check => check.confirmed !== true && ["missing", "unavailable", "access_denied", "managed_by_gpo", "conflict"]
-      .includes(check.state)).map(check => check.name)).size;
+    const missing = new Set(tasks.filter(check => check.confirmed !== true && check.state === "missing").map(check => check.name)).size;
     return missing || (tasks.length && tasks.every(check => check.confirmed === true || check.state === "ok") ? 0 : null);
   }
   const families = agentHasDcAudit(agent) ? [report.families?.domain_controller] : Object.values(report.families ?? {});

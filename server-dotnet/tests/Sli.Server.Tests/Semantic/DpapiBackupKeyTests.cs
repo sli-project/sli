@@ -71,14 +71,14 @@ public sealed class DpapiBackupKeyTests
             key => key == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
             _ => throw new InvalidOperationException());
         await using var worker = await runtime.OpenAsync(ct);
-        async Task<int> Read(int sequence, string name)
+        async Task<int> Read(int sequence, string name, Guid? discovered = null)
         {
-            var fields = new Dictionary<string, string> { ["SubjectUserName"] = "operator", ["SubjectLogonId"] = "0x123",
+            var fields = new Dictionary<string, string> { ["SubjectUserName"] = discovered is null ? "operator" : "reader", ["SubjectLogonId"] = "0x123",
                 ["ObjectName"] = name, ["ObjectType"] = "secret", ["AccessMask"] = "0x100" };
             await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
                 await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [4662], registered: dc,
                     nativeFields: fields, occurredAt: at, packetId: Guid.NewGuid(), sequence: sequence,
-                    firstRecordId: sequence * 100), ct);
+                    firstRecordId: sequence * 100, backupKeys: discovered is Guid id ? new HashSet<Guid> { id } : null), ct);
             await using var tx = await worker.BeginTransactionAsync(ct);
             var sql = new DetectionSql(worker, tx);
             var source = Assert.Single(await sql.Rows("select source from public.t109_detection_sources()", ct))["source"]!.AsObject();
@@ -88,16 +88,21 @@ public sealed class DpapiBackupKeyTests
         }
         Assert.Equal(1, await Read(1, Dn));
         Assert.Equal(0, await Read(2, Dn.Replace("PREFERRED", "P")));
+        var key = Guid.NewGuid();
+        Assert.Equal(1, await Read(3, $"%{key:B}", key));
         var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(_ => null), SemanticRuntimeSettings.FindingsMode, 32);
         var results = await production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
         Assert.Equal(0, results.Number("failed"));
-        Assert.Equal(1, results.Number("published"));
+        Assert.Equal(2, results.Number("published"));
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
         await using var verify = new NpgsqlCommand("""
             select (select count(*) from findings where rule_code='semantic.qw.dc-dpapi-backup-key'
                 and severity='high' and actor='operator' and target='BCKUPKEY_PREFERRED' and source='dc.example.test')=1
+                and (select count(*) from findings where rule_code='semantic.qw.dc-dpapi-backup-key'
+                    and severity='high' and actor='reader' and target=@key and source='dc.example.test')=1
                 and not exists(select 1 from semantic_policy_admission where policy_id like 'default:qw.dc-dpapi-backup-key:%' and enabled)
             """, owner);
+        verify.Parameters.AddWithValue("key", key.ToString("D"));
         Assert.Equal(true, await verify.ExecuteScalarAsync(ct));
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
     }

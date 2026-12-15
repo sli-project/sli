@@ -22,7 +22,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         ]);
 
     internal static ShortEventRow? Create(long eventId, long domainId, JsonObject row, Direct4624Projection projection,
-        long? serverId = null, bool workstation = false)
+        long? serverId = null, bool workstation = false, IReadOnlySet<Guid>? backupKeys = null)
     {
         var catalog = EventStorageMeaning.Current;
         var meaning = workstation && projection.EventKind == WorkstationDevice.EventId
@@ -131,13 +131,17 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             }
         }
         var rights = meaning.ReplicationRights.Where(g => ContainsGuid(data.GetValueOrDefault("Properties"), g)).ToArray();
+        string? backupKeyGuid = null;
         if (meaning.ReplicationRights.Length > 0)
         {
             if (DcBackupKeyAudit.ReadObject(data.GetValueOrDefault("ObjectName"), data.GetValueOrDefault("ObjectType"),
-                data.GetValueOrDefault("AccessMask"), projection.Keywords) is not null)
+                data.GetValueOrDefault("AccessMask"), projection.Keywords, backupKeys) is { } key)
+            {
+                if (Guid.TryParseExact(key, "D", out _)) backupKeyGuid = key;
                 meaning = meaning with { Fields = [new("ObjectName", ["ObjectName"], 1024),
                     new("ObjectType", ["ObjectType"], 256), new("AccessMask", ["AccessMask"], 32),
                     new("SubjectLogonId", ["SubjectLogonId"], 64)], TargetFields = ["ObjectName"] };
+            }
             else if (rights.Length == 0) return null;
         }
         string computer = Bound(row["computer_name"]?.GetValue<string>(), limit)
@@ -168,6 +172,8 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             return JsonSerializer.Serialize(values);
         }
         var fields = meaning.Fields.ToDictionary(f => f.Name, f => Pick(f.Sources, f.MaxLength), StringComparer.Ordinal);
+        // Only the signed packet context can attest a GUID, never native EventData.
+        if (backupKeyGuid is not null) fields["BackupKeyGuid"] = backupKeyGuid;
         if (workstation && projection.EventKind == 4688)
             fields["ParentProcessName"] = Pick(["ParentProcessName", "CreatorProcessName"], 256);
         // Keep the admitted source identity with the short row. Readers must not

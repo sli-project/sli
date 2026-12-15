@@ -4,6 +4,8 @@ using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents.Ingress;
 using Sli.Server.Storage.Direct;
+using Sli.Server.Semantic.Detections;
+using Sli.Server.Semantic.Password;
 using Xunit;
 
 namespace Sli.Server.Tests.Agents;
@@ -72,6 +74,47 @@ public sealed class AdDcAuditDeliveryTests
             Assert.Equal(Sid, compact.Fields["SubjectUserSid"]);
             Assert.Equal("ClockService.exe", compact.Fields["ProcessName"]);
         }
+    }
+
+    [Fact]
+    public void Backup_key_guid_matches_only_after_discovery_and_survives_packet_revalidation()
+    {
+        var key = Guid.NewGuid();
+        string Read(Guid id, int record)
+        {
+            var root = EventXml.ParseBounded(Native(4662, "Security", Audit, record, "ObjectName", $"%{id:B}"));
+            var data = root.Element(Event + "EventData")!;
+            foreach (var (name, value) in new[] { ("SubjectUserName", "operator"), ("ObjectType", "secret"),
+                ("AccessMask", "0x110"), ("BackupKeyGuid", id.ToString("D")) })
+                data.Add(new XElement(Event + "Data", new XAttribute("Name", name), value));
+            return root.ToString(SaveOptions.DisableFormatting);
+        }
+        var other = Guid.NewGuid();
+        var source = new FixedSource(_ => [Read(key, 1), Read(other, 2)]);
+        var catalog = EventCatalog.Load();
+        var config = new JsonObject { ["source_name"] = Source, ["connect_address"] = Source, ["allow_event_ids"] = new JsonArray(4662) };
+        var policy = AgentAdDcValidator.NormalizePolicy(config, false);
+        Sample Capture(HashSet<Guid> keys) => new AdDcModule(Host, AdDcConfig.Parse(config, catalog), source, catalog, keys)
+            .Collect(null, Now, "Security").Sample!;
+        Assert.Empty(Capture([]).Payload["records"]!.AsArray());
+        var sample = Capture([key]);
+        Assert.Single(AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, policy, Source));
+        var row = Assert.IsType<JsonObject>(Assert.Single(AgentAdDcValidator.RevalidateAdmitted(Bind(sample, 1), sample.Payload, Source)));
+        var context = sample.Payload["context"]!["ad_dc"]!;
+        var keys = DcBackupKeyAudit.ReadInventory(context[DcBackupKeyAudit.Inventory]);
+        var projection = Direct4624Projection.Create(row);
+        Assert.Null(ShortEventRow.Create(500, 7, row, projection));
+        var compact = Assert.IsType<ShortEventRow>(ShortEventRow.Create(500, 7, row, projection, backupKeys: keys));
+        var fields = System.Text.Json.JsonSerializer.SerializeToNode(compact.Fields)!.AsObject();
+        fields["SubjectUserName"] = "operator";
+        var scope = new PasswordScope(Guid.Empty.ToString(), AdDcModule.ModuleId, "dc", "v1", "");
+        var detected = new DetectionRow(new DetectionRef(scope, "core_event", "500", new string('a', 64)),
+            Now, 4662, Source, fields) { Channel = "Security", Provider = Audit };
+        Assert.Equal(DcAuditEvents.BackupKey, DcAuditEvents.Match(detected)?.Rule);
+        fields["ObjectName"] = $"%{other:B}";
+        Assert.Null(DcAuditEvents.Match(detected));
+        context[DcBackupKeyAudit.Inventory] = DcBackupKeyAudit.Report([other]);
+        Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(Bind(sample, 1), sample.Payload, policy, Source));
     }
 
     [Fact]
