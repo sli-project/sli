@@ -318,7 +318,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 audit.Remove("dc_settings");
             }
             else if (auditReport?["windows_audit"]?["dc_settings"] is JsonArray settings)
-                PrepareDirectorySettingsForV1(settings);
+                WindowsAuditManager.PrepareDirectorySettingsForV1(settings);
             var rights = ProbeRights(policy, source, store.ReadHostId());
             var npsReport = ReconcileNpsAudit(policy);
             if (state != "drain")
@@ -1135,23 +1135,6 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         if (error is not null || failed) ContinueImmediately = false;
         return new(error ?? reportedError, active, captured, pending, failed)
         { ErrorDetail = detail, SnapshotFailures = snapshotFailures, FileAuditCatalog = catalogDiagnostic };
-    }
-
-    // V1 accepts step and HRESULT only on template errors, with a restricted state.
-    // The local read-back diagnostic retains every failed directory target.
-    internal static void PrepareDirectorySettingsForV1(JsonArray settings)
-    {
-        foreach (var row in settings.OfType<JsonObject>())
-        {
-            if (!row.ContainsKey("step")) continue;
-            if (row["name"]?.ToString() is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
-            {
-                row.Remove("step");
-                row.Remove("hresult");
-            }
-            else if (row["name"]?.ToString() == DcAuditPlan.CertificateTemplates && row["state"]?.ToString() == "unavailable")
-                row["state"] = "unknown";
-        }
     }
 
     private JsonObject? ReconcileNpsAudit(AgentPolicy policy)

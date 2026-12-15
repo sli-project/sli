@@ -44,13 +44,20 @@ public sealed class AgentDcAuditPlanIntegrationTests
         try
         {
             var api = new ObservedWindows { Absent = group };
-            JsonObject Report() => new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api)
-                .Reconcile(new AgentPolicy(3, control, [], new JsonObject(), null, null), now);
+            JsonObject Report()
+            {
+                var report = new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api)
+                    .Reconcile(new AgentPolicy(3, control, [], new JsonObject(), null, null), now);
+                WindowsAuditManager.PrepareDirectorySettingsForV1(report["windows_audit"]!["dc_settings"]!.AsArray());
+                return report;
+            }
             JsonNode Setting(JsonObject report) => report["dc_settings"]!.AsArray().Single(row => row!["name"]!.ToString() == group)!;
             var failed = Report();
             var saved = AgentWindowsAuditReport.Prepare(agent, failed, now).State;
+            Assert.Equal("unknown", Setting(saved)["state"]!.ToString());
+            Assert.Null(Setting(saved)["enabled"]);
             Assert.Equal("SACL read", Setting(saved)["step"]!.ToString());
-            Assert.NotNull(Setting(saved)["hresult"]);
+            Assert.Equal(new NotSupportedException().HResult, Setting(saved)["hresult"]!.GetValue<int>());
             Setting(failed["windows_audit"]!.AsObject())["step"] = "CN=private";
             Assert.Throws<AgentControlException>(() => AgentWindowsAuditReport.Prepare(agent, failed, now));
             api.Absent = null;

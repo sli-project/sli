@@ -218,7 +218,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         Assert.DoesNotContain("private", _api.BackupError);
         Assert.DoesNotContain("private", report.ToJsonString());
 
-        Sli.Agent.Service.AgentRuntime.PrepareDirectorySettingsForV1(report["dc_settings"]!.AsArray());
+        WindowsAuditManager.PrepareDirectorySettingsForV1(report["dc_settings"]!.AsArray());
         foreach (string name in new[] { DcAuditPlan.GpoChildren, DcAuditPlan.ReplicationRights })
         {
             var row = Row(report, name).AsObject();
