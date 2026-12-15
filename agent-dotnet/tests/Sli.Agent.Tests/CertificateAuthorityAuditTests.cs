@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
+using Sli.Agent.Windows;
 using Xunit;
 using static Sli.Agent.Core.CertificateAuthorityAudit;
 
@@ -13,6 +14,27 @@ public sealed class CertificateAuthorityAuditTests
     private static readonly string Host = Guid.NewGuid().ToString();
     private static readonly string Agent = Guid.NewGuid().ToString();
     private static readonly string Authority = new('a', 64);
+
+    [Theory]
+    [InlineData("ServerNT", "running", "Fixture CA", "available")]
+    [InlineData("LanmanNT", "running", "Fixture CA", "available")]
+    [InlineData("LanmanNT", "running", null, "unconfirmed")]
+    [InlineData("LanmanNT", "running", " ", "unconfirmed")]
+    [InlineData("LanmanNT", "running", @"Fixture\Other", "unconfirmed")]
+    [InlineData("LanmanNT", "missing", null, "missing")]
+    [InlineData("LanmanNT", "stopped", "Fixture CA", "stopped")]
+    [InlineData("WinNT", "running", "Fixture CA", "unconfirmed")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void Journal_checks_host_service_and_active_authority_before_security(
+        string product, string service, string? active, string expected)
+    {
+        bool checkedAccess = false;
+        var role = CertificateAuthorityJournal.Inspect(product, Host, () => service, () => active, () => checkedAccess = true);
+        Assert.Equal(expected, role.Status);
+        Assert.Equal(expected == "available", checkedAccess);
+        if (checkedAccess) Assert.True(Fingerprint(JsonValue.Create(role.Fingerprint)));
+        else Assert.Null(role.Fingerprint);
+    }
 
     private sealed class Journal : IJournal
     {

@@ -14,20 +14,34 @@ namespace Sli.Agent.Windows;
 public sealed class CertificateAuthorityJournal(Func<string?> productType, string source) : IJournal
 {
     // Test the local CA service, its active configuration and Security metadata before any sample.
-    public Role Inspect()
+    public Role Inspect() => Inspect(productType(), source, () => NativeServiceState.Query("CertSvc"), ActiveName, CheckAccess);
+
+    internal static Role Inspect(string? product, string sourceId, Func<string> service, Func<string?> activeName, Action checkAccess)
     {
-        if (productType() != "ServerNT") return new("unconfirmed");
-        var state = NativeServiceState.Query("CertSvc");
+        if (product is not ("ServerNT" or "LanmanNT")) return new("unconfirmed");
+        var state = service();
         if (state != "running") return new(state == "unknown" ? "unavailable" : state);
+        var active = activeName();
+        if (!ValidName(active)) return new("unconfirmed");
+        checkAccess();
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(sourceId + "\n" + active));
+        return new("available", Convert.ToHexStringLower(hash));
+    }
+
+    private static bool ValidName(string? name) => !string.IsNullOrWhiteSpace(name) && !name.Contains('\\');
+
+    private static string? ActiveName()
+    {
         using var config = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\CertSvc\Configuration");
-        if (config?.GetValue("Active") is not string active || string.IsNullOrWhiteSpace(active) || active.Contains('\\'))
-            return new("unconfirmed");
+        if (config?.GetValue("Active") is not string active || !ValidName(active)) return null;
         using var authority = config.OpenSubKey(active);
-        if (authority is null) return new("unconfirmed");
+        return authority is null ? null : active;
+    }
+
+    private static void CheckAccess()
+    {
         // Opening a local query checks read access without fetching any record during the probe.
         using var access = new EventLogReader(new EventLogQuery(Channel, PathType.LogName, "*"));
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(source + "\n" + active));
-        return new("available", Convert.ToHexStringLower(hash));
     }
 
     public Boundary Head()

@@ -9176,7 +9176,7 @@ export const en: Record<MessageKey, string> = {
   "agents.ca.empty": "The sample is empty. Windows auditing and the absence of changes cannot be verified from this result.",
   "agents.ca.entry": "{time} · event {id} · record {record}",
   "agents.ca.list": "Show records ({count})",
-  "agents.ca.off": "Reading is off. First check whether this server hosts a certification authority.",
+  "agents.ca.off": "Reading is off. Check whether a certification authority is running on this computer.",
   "agents.ca.upgrade": "A compatible Windows agent is required.",
   "agents.ca.offline": "The agent has not checked in recently. No current data is available.",
   "agents.ca.paused": "Agent collection is paused.",

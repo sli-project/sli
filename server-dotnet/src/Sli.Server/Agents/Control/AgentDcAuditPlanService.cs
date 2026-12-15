@@ -157,6 +157,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 agent_id = id, expected_revision = revision, collection_policy = change.Policy,
             }), actor, ct);
             revision = result.GetProperty("policy_revision").GetInt64();
+            if (change.Policy[DcAuditPlan.TemplateConsent]?.GetValue<bool>() == true)
+                await CertificateAuthorityControl.AdvanceTemplateSubscriptionAsync(db, tx, agent, revision, ct);
         }
         await audit.AppendAsync(db, tx, "policy_update", actor, id.ToString("D"),
             new { revision, base_revision = expected, kind = "windows_audit_plan", groups = change.Groups, plan_sha256 = digest,

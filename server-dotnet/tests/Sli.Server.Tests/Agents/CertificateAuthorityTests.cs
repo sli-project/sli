@@ -103,16 +103,43 @@ public sealed class CertificateAuthorityTests
         Assert.False(CertificateAuthorityControl.Server(row));
     }
 
-    private sealed class Journal : IJournal
+    [Fact]
+    public void Dc_probe_requires_a_matching_active_registration_and_dc_module()
     {
-        public Role Inspect() => new("available", new string('b', 64));
+        var probe = new JsonObject { ["windows_product_type"] = "LanmanNT" };
+        var dc = new JsonObject { ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true };
+        var modules = new JsonArray(dc);
+        var row = new JsonObject { ["status"] = "active", ["machine_role"] = "domain_controller",
+            ["rights_probe"] = probe, ["assigned_modules"] = modules };
+        Assert.True(CertificateAuthorityControl.Server(row));
+        dc["enabled"] = false;
+        Assert.False(CertificateAuthorityControl.Server(row));
+        dc["enabled"] = true;
+        probe["identity_conflict"] = "duplicate";
+        Assert.False(CertificateAuthorityControl.Server(row));
+        probe.Remove("identity_conflict");
+        probe["certificate_reissue_required"] = true;
+        Assert.False(CertificateAuthorityControl.Server(row));
+        probe.Remove("certificate_reissue_required");
+        row["status"] = "disabled";
+        Assert.False(CertificateAuthorityControl.Server(row));
+        row["status"] = "active";
+        modules.Add(WorkstationsModule.ModuleId);
+        Assert.False(CertificateAuthorityControl.Server(row));
+    }
+
+    private sealed class Journal(bool missing = false) : IJournal
+    {
+        public Role Inspect() => missing ? new("missing") : new("available", new string('b', 64));
         public Boundary Head() => new(1, DateTimeOffset.UnixEpoch, null);
         public IEnumerable<Entry> Read(DateTimeOffset from, DateTimeOffset to) =>
             [new(4882, 52, to, Channel, Provider, true), new(4885, 51, from, Channel, Provider, true)];
     }
 
-    [Fact]
-    public async Task Optional_ca_registration_uses_signed_agent_without_enabling_file_audit()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Optional_ca_registration_uses_signed_agent_without_enabling_file_audit(bool dc)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -126,6 +153,17 @@ public sealed class CertificateAuthorityTests
         var control = new AgentClientControlService(audit, TimeProvider.System);
         var host = Guid.NewGuid();
         const string name = "ca-fixture.example.test";
+        string product = dc ? "LanmanNT" : "ServerNT";
+        if (dc)
+        {
+            await using var owner = await fixture.Pg.OpenAsync(ct);
+            await using var seed = new NpgsqlCommand("""
+                insert into servers(domain_id,hostname,fqdn,role)
+                select id,@name,@name,'domain_controller' from domains where fqdn='example.test'
+                """, owner);
+            seed.Parameters.AddWithValue("name", name);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
         Guid id;
         X509Certificate2 issued;
         await using (var tx = await db.BeginTransactionAsync(ct))
@@ -139,7 +177,7 @@ public sealed class CertificateAuthorityTests
             {
                 ["token"] = token.GetProperty("token").GetString(), ["reported_hostname"] = name,
                 ["csr_pem"] = new CertificateRequest($"CN={host}", key, HashAlgorithmName.SHA256).CreateSigningRequestPem(),
-                ["machine_role"] = "file_server", ["windows_product_type"] = "ServerNT",
+                ["machine_role"] = dc ? "domain_controller" : "file_server", ["windows_product_type"] = product,
             }, ct);
             id = Guid.Parse(enrollment["agent_id"]!.ToString());
             issued = X509Certificate2.CreateFromPem(enrollment["certificate_pem"]!.ToString());
@@ -154,7 +192,8 @@ public sealed class CertificateAuthorityTests
             await AgentClientControlService.LockUpdateWavesAsync(db, tx, ct);
             var identity = await identities.AuthenticateAsync(db, tx, certificate, false, ct);
             var wire = await control.CheckInAsync(db, tx, identity, ct, agentClock: DateTimeOffset.UtcNow.AddSeconds(skew),
-                workstationAuditClientV1: true, workstationSigma: sigma, certificateAuthority: capable);
+                workstationAuditClientV1: true, workstationSigma: sigma, certificateAuthority: capable,
+                dcAuditClientV1: dc, templates: dc);
             Assert.Null(wire[WorkstationSigma.Key]);
             await using (var role = new NpgsqlCommand("""
                 select (rights_probe ? @ca) = @expected and not (rights_probe ? @sigma) from public.sli_agents where id=@id
@@ -168,9 +207,10 @@ public sealed class CertificateAuthorityTests
             }
             var policy = AgentPolicy.Parse(wire, id.ToString(), EventCatalog.Load());
             revision = policy.Revision;
-            Assert.Empty(wire["assigned_modules"]!.AsArray());
+            if (dc) Assert.NotNull(policy.AdDc);
+            else Assert.Empty(wire["assigned_modules"]!.AsArray());
             var report = policy.Report("active");
-            report["windows_product_type"] = "ServerNT";
+            report["windows_product_type"] = product;
             await control.ReportAsync(db, tx, identity, report, ct);
             await tx.CommitAsync(ct);
             return wire;
@@ -197,13 +237,13 @@ public sealed class CertificateAuthorityTests
             Assert.Equal("saved", (await Plan(action, digest))["status"]!.ToString());
             await Assert.ThrowsAsync<AgentControlException>(() => Plan(action, digest));
         }
-        async Task<JsonObject> Packet(string command)
+        async Task<JsonObject> Packet(string command, bool missing = false)
         {
             var request = Assert.IsType<JsonObject>((await CheckIn())[Request]);
             Assert.Equal(command, request["command"]!.ToString());
             var stamp = Iso8601.ParseUtc(request["client_at"]!.ToString());
             return Assert.IsType<JsonObject>(Collect(request, id.ToString(), host.ToString(), revision,
-                stamp, stamp.AddSeconds(1), new EcdsaPacketSigner(key), new Journal()));
+                stamp, stamp.AddSeconds(1), new EcdsaPacketSigner(key), new Journal(missing)));
         }
         async Task Receive(JsonObject packet)
         {
@@ -222,6 +262,11 @@ public sealed class CertificateAuthorityTests
         Assert.Equal("off", (await Plan())["state"]!.ToString());
         Assert.False((await Plan("subscribe"))["can_apply"]!.GetValue<bool>());
         await Assert.ThrowsAsync<AgentControlException>(() => Plan("probe", expected: revision + 1));
+        await Apply("probe");
+        await Receive(await Packet("probe", missing: true));
+        Assert.Equal("missing", (await Plan())["state"]!.ToString());
+        Assert.False((await Plan("subscribe"))["can_apply"]!.GetValue<bool>());
+        if (dc) await TemplateConsent(db, audit, id, revision, false, ct);
         await Apply("probe");
         Assert.Null((await CheckIn(skew: -100))[Request]);
         var probe = await Packet("probe");
@@ -249,6 +294,16 @@ public sealed class CertificateAuthorityTests
         Assert.Equal("read", status["state"]!.ToString());
         Assert.Equal(new[] { 4882, 4885 }, status["events"]!.AsArray().Select(row => row!["id"]!.GetValue<int>()));
         Assert.DoesNotContain("authority\"", status.ToJsonString());
+        if (dc)
+        {
+            await TemplateConsent(db, audit, id, revision, true, ct);
+            var next = await CheckIn();
+            Assert.True(next["collection_policy"]![DcAuditPlan.TemplateConsent]?.GetValue<bool>());
+            await Apply("stop");
+            Assert.Null((await CheckIn())["collection_policy"]![DcAuditPlan.TemplateConsent]);
+            await fixture.AssertNoSqlErrorsAsync(ct);
+            return;
+        }
         Assert.Null((await CheckIn())[Request]);
         await PostCollectionPostgres.Sql(db, "update public.sli_certificate_authority609 set received_at=now()-interval '4 hours'", ct);
         var stale = await Plan();
@@ -282,6 +337,39 @@ public sealed class CertificateAuthorityTests
         await fixture.Pg.ApplyFileAsync(paths[0], null, ct);
         Assert.Equal("off", (await Plan())["state"]!.ToString());
         await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    private static async Task TemplateConsent(NpgsqlConnection db, AgentControlAudit audit, Guid id, long revision,
+        bool subscribed, CancellationToken ct)
+    {
+        await using var tx = await db.BeginTransactionAsync(ct);
+        var plan = new AgentDcAuditPlanService(new AgentModuleAssignmentService(audit), audit);
+        var body = new JsonObject
+        {
+            ["agent_id"] = id.ToString(), ["expected_revision"] = revision,
+            ["groups"] = new JsonArray(DcAuditPlan.CertificateTemplates),
+            ["windows"] = new JsonObject { [DcAuditPlan.TemplateConsent] = true },
+        };
+        Task<JsonElement> Execute(bool apply) =>
+            plan.ExecuteAsync(db, tx, JsonSerializer.SerializeToElement(body), "session:1", apply, ct);
+        if (!subscribed)
+        {
+            Assert.Equal("agent_audit_plan_ca_required", (await Assert.ThrowsAsync<AgentControlException>(() => Execute(false))).Message);
+            return;
+        }
+        var stamp = Iso8601.Format(DateTimeOffset.UtcNow.AddSeconds(-1));
+        await using var report = new NpgsqlCommand("""
+            update sli_agents set windows_audit=jsonb_build_object('dc_audit_support','v1',
+                'policy_revision',policy_revision,'checked_at',@stamp,'reported_at',@stamp) where id=@id
+            """, db, tx);
+        report.Parameters.AddWithValue("id", id);
+        report.Parameters.AddWithValue("stamp", stamp);
+        await report.ExecuteNonQueryAsync(ct);
+        var preview = await Execute(false);
+        Assert.True(preview.GetProperty("can_apply").GetBoolean());
+        body["plan_sha256"] = preview.GetProperty("plan_sha256").GetString();
+        Assert.Equal("saved", (await Execute(true)).GetProperty("status").GetString());
+        await tx.CommitAsync(ct);
     }
 
     // TestServer supplies the client certificate in memory. The registered identity, ECDSA

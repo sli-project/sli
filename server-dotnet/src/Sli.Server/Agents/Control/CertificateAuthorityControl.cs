@@ -20,17 +20,25 @@ internal static partial class CertificateAuthorityControl
     private static AgentControlException Denied() => new("agent_certificate_authority_denied", 403);
     private sealed record Target(Guid Id, string Source, long Revision, string Binding, int Age, string? Blocker);
 
-    // A CA is an opt-in role layered on ServerNT. No workstation or DC fallback, even with an event match.
-    internal static bool Server(JsonObject agent) =>
-        agent["machine_role"]?.ToString() == "file_server" && agent["status"]?.ToString() == "active"
-        && agent["rights_probe"]?["windows_product_type"]?.ToString() == "ServerNT"
-        && agent["rights_probe"]?["identity_conflict"] is null
-        && agent["rights_probe"]?["certificate_reissue_required"]?.GetValue<bool>() != true
-        && agent["assigned_modules"] is JsonArray modules
-        && !modules.Any(item => (item is JsonObject row ? row["module_id"] : item)?.ToString()
-            is WorkstationsModule.ModuleId or AdDcModule.ModuleId or FilePacketQueue.HistoryModuleId);
+    // Eligible for a probe only. Both server roles require a fresh signed CA check before opt-in.
+    internal static bool Server(JsonObject agent)
+    {
+        if (agent["status"]?.ToString() != "active" || agent["rights_probe"] is not JsonObject probe
+            || probe["identity_conflict"] is not null || probe["certificate_reissue_required"]?.GetValue<bool>() == true
+            || agent["assigned_modules"] is not JsonArray modules) return false;
 
-    // A stand-alone CA has no domain/server grant to narrow this Security sample. Require global access.
+        static string? Module(JsonNode? item) => (item is JsonObject row ? row["module_id"] : item)?.ToString();
+        if (modules.Any(item => Module(item) == WorkstationsModule.ModuleId)) return false;
+        return (agent["machine_role"]?.ToString(), probe["windows_product_type"]?.ToString()) switch
+        {
+            ("file_server", "ServerNT") => !modules.Any(item => Module(item) is AdDcModule.ModuleId or FilePacketQueue.HistoryModuleId),
+            ("domain_controller", "LanmanNT") => modules.Any(item => Module(item) == AdDcModule.ModuleId
+                && (item is not JsonObject row || row["enabled"]?.GetValue<bool>() == true)),
+            _ => false,
+        };
+    }
+
+    // The CA sample has no verified domain scope. Require global access for both host roles.
     internal static bool CanRead(Principal principal, AccessDecision access)
     {
         if (principal.Type != "session" || principal.Id <= 0) return false;
@@ -50,15 +58,14 @@ internal static partial class CertificateAuthorityControl
         return await command.ExecuteScalarAsync(ct) is true;
     }
 
-    // The CA runs on a member server. Its subscription alone never grants
-    // permission to change a DC. Ignore probes and stale registration bindings.
+    // A subscription never grants permission to change a DC. Ignore probes and stale registration bindings.
     internal static async Task<bool> SubscribedAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct)
     {
         if (!await AvailableAsync(db, tx, ct)) return false;
         await using var cmd = new NpgsqlCommand("""
             select to_jsonb(a)::text, s.binding_sha256
             from public.sli_certificate_authority609 s join public.sli_agents a on a.id=s.agent_id
-            where s.authority is not null and a.status='active' and a.machine_role='file_server'
+            where s.authority is not null and a.status='active'
             """, db, tx);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
@@ -78,6 +85,28 @@ internal static partial class CertificateAuthorityControl
         return await cmd.ExecuteScalarAsync(ct) is string json ? JsonNode.Parse(json)!.AsObject() : throw Conflict();
     }
 
+    // Opting in to template audit advances the policy on the CA itself when both roles share a DC.
+    // Carry only a matching subscription across that transaction. Old challenges and samples expire.
+    internal static async Task AdvanceTemplateSubscriptionAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+        JsonObject agent, long revision, CancellationToken ct)
+    {
+        if (!Server(agent) || agent["machine_role"]?.ToString() != "domain_controller"
+            || agent["collection_policy"]?["state"]?.ToString() != "active") return;
+        var current = Resolve(agent);
+        if (current.Blocker is not null || revision <= current.Revision) return;
+        var next = agent.DeepClone().AsObject();
+        next["policy_revision"] = revision;
+        await using var cmd = new NpgsqlCommand("""
+            update public.sli_certificate_authority609
+            set binding_sha256=@next,generation=generation+1,offered=null,received_at=null,observation=null
+            where agent_id=@id and binding_sha256=@current and authority is not null and not probe
+            """, db, tx);
+        cmd.Parameters.AddWithValue("id", current.Id);
+        cmd.Parameters.AddWithValue("current", current.Binding);
+        cmd.Parameters.AddWithValue("next", Resolve(next).Binding);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     private static Target Resolve(JsonObject agent)
     {
         if (!Server(agent) || !Guid.TryParseExact(agent["id"]?.ToString(), "D", out var id) || id == Guid.Empty
@@ -90,7 +119,8 @@ internal static partial class CertificateAuthorityControl
         var binding = AgentWorkstationAuditConsent.ProfileSha256(new JsonObject
         {
             ["agent_id"] = id.ToString(), ["source_id"] = host.ToString(), ["revision"] = revision,
-            ["key"] = agent["key_fingerprint"]?.DeepClone(), ["role"] = Capability,
+            ["key"] = agent["key_fingerprint"]?.DeepClone(),
+            ["role"] = agent["machine_role"]?.ToString() == "domain_controller" ? Capability + ":domain_controller" : Capability,
         });
         string? blocker = agent["rights_probe"]?[Capability]?.GetValue<bool>() != true ? "upgrade"
             : controls["state"]?.ToString() != "active" ? "paused"
