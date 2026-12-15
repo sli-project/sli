@@ -275,6 +275,99 @@ public sealed class PacketDeliveryTests : IDisposable
     private SignedPacket Capture(string before, string after, string module = "sli.test") =>
         _queue.Capture(Helpers.Signer(_key), Helpers.AgentId, Helpers.Sample(before, after, module), Helpers.Now);
 
+    private SignedPacket WorkstationPacket(string before, string after)
+    {
+        var sample = Helpers.Sample(before, after, WorkstationsModule.ModuleId, Helpers.HostId, "workstations");
+        sample.Payload["continuity"] = new JsonObject { ["status"] = "not_proven" };
+        sample.Payload["context"] = new JsonObject { ["workstations"] = new JsonObject { ["policy_revision"] = "1" } };
+        return _queue.Capture(Helpers.Signer(_key), Helpers.AgentId, sample, Helpers.Now);
+    }
+
+    [Fact]
+    public async Task ReenabledWorkstationSignsOnlyTheDiscardedTail()
+    {
+        var server = new FakeServer();
+        var delivery = new PacketDelivery(_queue, server, Helpers.Signer(_key));
+        WorkstationPacket("", "1");
+        Assert.True((await delivery.DeliverOnceAsync()).Success);
+        var first = WorkstationPacket("1", "2");
+        WorkstationPacket("2", "3");
+        var refusal = Helpers.ExpiredReceipt(first);
+        refusal["error_code"] = "module_disabled";
+        server.Override = (_, _) => refusal;
+        Assert.Contains(WorkstationsModule.ModuleId, (await delivery.DeliverOnceAsync()).DisabledModules);
+        Assert.Empty(_queue.Pending());
+        WorkstationPacket("3", "4");
+        WorkstationPacket("4", "5");
+        server.Override = (packet, _) =>
+        {
+            var envelope = PacketVerifier.Verify(packet.ToJson(), _key);
+            var start = packet.Payload["continuity"]![Receipt.DiscardedFrom];
+            if (envelope.Sequence == 4)
+            {
+                Assert.Equal("gap", envelope.ContinuityState);
+                Assert.Equal(2L, start!.GetValue<long>());
+            }
+            else Assert.Null(start);
+            return null;
+        };
+        Assert.Equal(2, (await delivery.DeliverOnceAsync()).Acknowledged);
+        Assert.Empty(_queue.Pending());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OnlyADurableLegacyGapCanConfirmTheServersRequestedRange(bool pending)
+    {
+        var first = WorkstationPacket("", "1");
+        var receipt = pending ? Helpers.ExpiredReceipt(first) : Helpers.Receipt(first);
+        if (pending) receipt["error_code"] = "module_disabled";
+        Assert.True(_queue.Acknowledge(first, receipt));
+        var path = Path.Combine(_directory, "checkpoints.json");
+        var state = JsonNode.Parse(File.ReadAllText(path))!;
+        state[WorkstationsModule.ModuleId]!.AsObject().Remove(Receipt.DiscardedFrom);
+        File.WriteAllText(path, state.ToJsonString());
+        var head = WorkstationPacket("1", "2");
+        var gap = Helpers.ExpiredReceipt(head);
+        gap["status"] = "retry_later";
+        gap["error_code"] = "agent_sequence_gap";
+        gap["expected_sequence"] = 1;
+        var server = new FakeServer { Override = (_, _) => gap };
+        Assert.False((await new PacketDelivery(_queue, server, Helpers.Signer(_key)).DeliverOnceAsync()).Success);
+        var retry = Assert.Single(_queue.Pending());
+        PacketVerifier.Verify(retry.ToJson(), _key);
+        if (pending) Assert.Equal(1L, retry.Payload["continuity"]![Receipt.DiscardedFrom]!.GetValue<long>());
+        else Assert.Equal(head.ToCanonical(), retry.ToCanonical());
+    }
+
+    [Fact]
+    public async Task StaleRevisionKeepsPendingWorkstationPacketsAndResignsOnlyRefusedHeads()
+    {
+        var head = WorkstationPacket("", "1");
+        var tail = WorkstationPacket("1", "2");
+        var server = new FakeServer { Override = (packet, _) =>
+        {
+            var envelope = PacketVerifier.Verify(packet.ToJson(), _key);
+            Assert.Equal(envelope.PolicyRevision, packet.Payload["context"]!["workstations"]!["policy_revision"]!.ToString());
+            if (envelope.PolicyRevision == "2") return null;
+            var stale = Helpers.ExpiredReceipt(packet);
+            stale["status"] = "retry_later";
+            stale["error_code"] = Receipt.WorkstationRevisionMismatch;
+            stale["policy_revision"] = "2";
+            return stale;
+        }};
+        var delivery = new PacketDelivery(_queue, server, Helpers.Signer(_key));
+        Assert.False((await delivery.DeliverOnceAsync(workstationRevision: "1")).Success);
+        Assert.Equal(new[] { head.ToCanonical(), tail.ToCanonical() }, _queue.Pending().Select(p => p.ToCanonical()));
+        Assert.False((await delivery.DeliverOnceAsync(workstationRevision: "2")).Success);
+        Assert.Equal(head.Envelope.PacketId, _queue.Pending()[0].Envelope.PacketId);
+        Assert.Equal(tail.ToCanonical(), _queue.Pending()[1].ToCanonical());
+        Assert.Equal(1, (await delivery.DeliverOnceAsync(workstationRevision: "2")).Acknowledged);
+        Assert.Equal(1, (await delivery.DeliverOnceAsync(workstationRevision: "2")).Acknowledged);
+        Assert.Empty(_queue.Pending());
+    }
+
     [Fact]
     public async Task DeliversInOrderAndEmptiesTheQueue()
     {

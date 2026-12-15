@@ -9539,6 +9539,7 @@ export const ru = {
   "agents.roleDc": "Контроллер домена",
   "agents.roleWorkstation": "Рабочая станция",
   "agents.roleServer": "Сервер",
+  "agents.foreignMachineCount": "Отброшено событий с другим именем компьютера: {count}",
   "agents.lastData": "Последняя связь",
   "agents.silentSince": "Молчит с {date}",
   "agents.notConnected": "Не подключён",

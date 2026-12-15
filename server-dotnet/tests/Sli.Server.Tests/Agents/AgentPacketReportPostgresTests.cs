@@ -711,7 +711,9 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         var wrongSource = Packets.Make(signer, agent.ToString("D"), 1, first with { SourceInstanceId=Guid.NewGuid().ToString("D") }, now);
         Assert.True(Receipt.IsModuleDisabled(wrongSource.Envelope, await PostAsync(station, wrongSource, ct)));
         var wrongRevision = Packets.Make(signer, agent.ToString("D"), 1, first with { PolicyRevision="1" }, now);
-        Assert.True(Receipt.IsModuleDisabled(wrongRevision.Envelope, await PostAsync(station, wrongRevision, ct)));
+        var retry = await PostAsync(station, wrongRevision, ct);
+        Assert.True(Receipt.IsWorkstationRetry(wrongRevision.Envelope, retry, Receipt.WorkstationRevisionMismatch));
+        Assert.Equal(first.PolicyRevision, retry["policy_revision"]?.GetValue<string>());
         var logon = Packets.Make(signer, agent.ToString("D"), 1, first, now);
         var status = await PostAsync(station, logon, ct);
         Assert.Equal("committed", status["status"]?.ToString());

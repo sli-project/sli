@@ -9543,6 +9543,7 @@ export const en: Record<MessageKey, string> = {
   "agents.roleDc": "Domain controller",
   "agents.roleWorkstation": "Workstation",
   "agents.roleServer": "Server",
+  "agents.foreignMachineCount": "Events dropped due to a different computer name: {count}",
   "agents.lastData": "Last contact",
   "agents.silentSince": "Silent since {date}",
   "agents.notConnected": "Not connected",

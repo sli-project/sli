@@ -32,8 +32,11 @@ internal static class WorkstationJournalInbox
         if (envelope.ModuleVersion == WorkstationFirewall.ModuleVersion && !scope.Firewall)
             throw new WorkstationPendingException("agent_packet_attestation_invalid");
         bool transportGap;
+        int foreignBlocks;
         await using (var receipt = new NpgsqlCommand("""
-            select envelope::text,envelope_sha256,(receipt->'transport_gap'='true'::jsonb) is true from sli_agent_receipts
+            select envelope::text,envelope_sha256,(receipt->'transport_gap'='true'::jsonb) is true,
+                   receipt->>'journal_sha256', (receipt->>'foreign_machine_count')::bigint,
+                   coalesce((receipt->>'foreign_firewall_blocks')::integer,0) from sli_agent_receipts
             where packet_id=@packet and agent_id=@agent and module_id='sli.workstations' and receipt->>'status'='committed'
             """, db, tx))
         {
@@ -41,12 +44,18 @@ internal static class WorkstationJournalInbox
             receipt.Parameters.AddWithValue("agent", agentId);
             await using var stored = await receipt.ExecuteReaderAsync(ct);
             if (!await stored.ReadAsync(ct) || !WorkstationJsonEquality.Equals(JsonNode.Parse(stored.GetString(0)), row.Envelope)
-                || stored.GetString(1) != Packets.Digest(row.Envelope) || envelope.PayloadSha256 != Packets.Digest(row.Packet))
+                || stored.GetString(1) != Packets.Digest(row.Envelope)
+                || (stored.IsDBNull(3) ? envelope.PayloadSha256 : stored.GetString(3)) != Packets.Digest(row.Packet)
+                || !stored.IsDBNull(3) && (stored.IsDBNull(4) || stored.GetInt64(4) <= 0
+                    || envelope.RecordCount - stored.GetInt64(4) != row.Rows.Count))
                 throw new WorkstationPendingException("agent_packet_attestation_invalid");
             transportGap = stored.GetBoolean(2);
+            foreignBlocks = stored.GetInt32(5);
+            if (foreignBlocks != 0 && (foreignBlocks < 0 || stored.IsDBNull(3) || foreignBlocks > stored.GetInt64(4)))
+                throw new WorkstationPendingException("agent_packet_attestation_invalid");
         }
         JsonArray verified;
-        try { verified = AgentWorkstationValidator.Validate(envelope, row.Packet, WorkstationPolicy.Parse(scope.Config), sourceId, transportGap); }
+        try { verified = AgentWorkstationValidator.Validate(envelope, row.Packet, WorkstationPolicy.Parse(scope.Config), sourceId, transportGap, foreignBlocks); }
         catch (ProtocolException) { throw new WorkstationPendingException("agent_packet_attestation_invalid"); }
         if (!WorkstationJsonEquality.Equals(verified, row.Rows) || !WorkstationJournalAdmission.MatchesRows(scope, verified))
             throw new WorkstationPendingException("agent_packet_attestation_invalid");

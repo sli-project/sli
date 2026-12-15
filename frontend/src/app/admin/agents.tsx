@@ -433,6 +433,8 @@ function AgentsContent() {
         {isApplyingCollectionPolicy(selected) ? <p role="status">{t("agents.collectionApplying")}</p>
           : selectedState && selectedState.action !== EMPTY_VALUE ? <p>{selectedState.state}. {collectionAction(selectedState)}</p> : null}
         {computerRole(selected) === "file_server" ? <a href="/app/report/file-audit.overview?tab=overview">{t("file-audit.screen.overview")}</a> : null}
+        {selected.workstation_foreign_machine_count != null && selected.workstation_foreign_machine_count > 0
+          ? <p>{t("agents.foreignMachineCount", { count: selected.workstation_foreign_machine_count })}</p> : null}
         <AgentRemovalStatus removal={selected.removal}/>
         {!(listed ? inventory.isError : card.isError)
           && (access?.platform_owner || access?.capabilities.includes("access.manage"))

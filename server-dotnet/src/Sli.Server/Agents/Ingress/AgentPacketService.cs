@@ -76,9 +76,9 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
             }
             if (envelope.ModuleId==WorkstationsModule.ModuleId && await WorkstationJournalAdmission.AvailableAsync(connection,transaction,ct))
             {
-                if(envelope.Channel=="workstations")
-                    workstationScope=await WorkstationJournalAdmission.ReadAsync(connection,transaction,identity.Id,
-                        envelope.SourceInstanceId,envelope.PolicyRevision,ct);
+                if (envelope.Channel != "workstations") return Reject("agent_workstations_packet_invalid");
+                workstationScope=await WorkstationJournalAdmission.ReadAsync(connection,transaction,identity.Id,
+                    envelope.SourceInstanceId,null,ct);
                 enabled=workstationScope is not null;
             }
             if(!enabled && !accounting && !fileRevisionMismatch) return Reject("module_disabled");
@@ -117,13 +117,23 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
             return refusal;
         }
         if (await ledger.PacketExistsAsync(envelope.PacketId,envelope.AgentId,ct)) return Reject("agent_packet_id_conflict");
+        // Replays above must resolve against the original digest, even after a policy change.
+        if (workstationScope is not null && workstationScope.Config["policy_revision"]?.ToString() != envelope.PolicyRevision)
+        {
+            var retry = Reject(Receipt.WorkstationRevisionMismatch, "retry_later");
+            retry["policy_revision"] = workstationScope.Config["policy_revision"]?.DeepClone();
+            return retry;
+        }
         var age=now-Iso8601.ParseUtc(envelope.ObservedAtUtc);
         if (age < TimeSpan.FromMinutes(-5)) return Reject("agent_replay_window");
         var (previous, tipReceivedAt)=await ledger.LatestAsync(envelope,ct);
         long lastSequence=previous?["sequence"]?.GetValue<long>() ?? 0;
         bool aheadOfTip = envelope.Sequence - 1 > lastSequence;
         bool pastReplayWindow = age > TimeSpan.FromDays(7);
-        if (pastReplayWindow && !(canResend && aheadOfTip))
+        bool declared = workstationScope is not null && aheadOfTip && envelope.ContinuityState == "gap"
+            && payload["continuity"] is JsonObject continuity
+            && JsonRead.TryInteger(continuity[Receipt.DiscardedFrom], out var first) && first == lastSequence + 1;
+        if (pastReplayWindow && !declared && !(canResend && aheadOfTip))
         {
             // Only the next signed packet can move the transport tip. No events or delivery receipt are stored.
             bool known=envelope.ModuleId is "sli.heartbeat" or "sli.windows-eventlog" or AgentAdDcValidator.Live or AgentAdDcValidator.History
@@ -134,6 +144,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         bool transportGap=summary?["expiry_pending"]?.GetValue<bool>() == true && Follows(envelope,previous);
         if (transportGap && envelope.ContinuityState != "gap") return Reject("agent_reset_invalid");
         bool markedTransportGap = transportGap || aheadOfTip && envelope.ContinuityState == "gap";
+        int foreignMachines = 0, foreignBlocks = 0;
         JsonArray? rows=null; SnapshotPrepared? snapshot=null; JsonObject? workstationCurrent=null, hardware=null, software=null;
         if (envelope.ModuleId == "sli.heartbeat")
         {
@@ -253,12 +264,16 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                         return Reject("agent_workstations_packet_invalid");
                     workstationCurrent=current["config"] as JsonObject ?? new JsonObject();
                     rows=AgentWorkstationValidator.Validate(envelope,payload,selected,state.SourceHost ?? identity.HostId,markedTransportGap && workstationScope is not null);
-                    if(workstationScope is not null && !WorkstationJournalAdmission.MatchesRows(workstationScope,rows))
-                        return Reject("agent_workstations_packet_invalid");
                     if (payload["context"]?["workstations"]?[WorkstationSigma.Key] is JsonObject sigma
                         && (workstationScope is null || !await Control.WorkstationSigmaControl.WasGrantedAsync(
                             connection, transaction, envelope, workstationScope, sigma, rows, ct)))
                         return Reject("agent_workstations_packet_invalid");
+                    if (workstationScope is not null)
+                    {
+                        foreignMachines = WorkstationJournalAdmission.FilterComputer(workstationScope, rows, ref payload, out foreignBlocks);
+                        if (!WorkstationJournalAdmission.MatchesRows(workstationScope, rows))
+                            return Reject("agent_workstations_packet_invalid");
+                    }
                 }
             }
             catch (Exception e) when (e is AgentException or ProtocolException or InvalidOperationException or ArgumentException)
@@ -330,13 +345,14 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         if (aheadOfTip)
         {
             if (envelope.ModuleId == "sli.heartbeat" && (envelope.CursorAfter.Strategy != "record_id" || envelope.CursorAfter.Token != envelope.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture))) return Reject("agent_heartbeat_invalid");
-            if (!pastReplayWindow && previous is not null && tipReceivedAt is { } receivedAt)
+            if (!declared && !pastReplayWindow && previous is not null && tipReceivedAt is { } receivedAt)
                 restore=await recovery.FindRestoreForTipAsync(receivedAt,ct);
-            var decision=await recovery.ObserveAsync(identity,envelope,previous,now,canResend,ct,restore is not null);
+            var decision=await recovery.ObserveAsync(identity,envelope,previous,now,canResend,ct,restore is not null,declared);
             observation=decision.Observation;
             if (!decision.Authorized)
             {
                 var retry=Reject("agent_sequence_gap","retry_later");
+                if (workstationScope is not null) retry["expected_sequence"] = expected;
                 var request=summary?["sequence_resend"] as JsonObject;
                 bool requestMatches = canResend && observation is not null && request?["observation_id"]?.GetValue<string>() == observation;
                 if (!decision.ResendDue && !requestMatches) return retry;
@@ -360,6 +376,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 ["from_sequence"]=expected.ToString(CultureInfo.InvariantCulture),
                 ["to_sequence"]=(envelope.Sequence-1).ToString(CultureInfo.InvariantCulture)
             };
+            if (declared) sequenceGap["reason"] = "agent_discarded";
         }
         if (pastReplayWindow)
         {
@@ -393,7 +410,14 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         var receipt=AgentReceipt.Make(envelope,"committed",null,now);
         if ((fileAudit || workstationScope is not null) && markedTransportGap
             || envelope.ModuleId == AgentAdDcValidator.Live && transportGap) receipt["transport_gap"]=true;
-        if (sequenceGap is not null && fileAudit) receipt["sequence_gap"]=sequenceGap.DeepClone();
+        if (sequenceGap is not null && (fileAudit || declared)) receipt["sequence_gap"]=sequenceGap.DeepClone();
+        if (foreignMachines > 0)
+        {
+            // Keep the signed digest for retransmission and bind the reduced inbox to this receipt.
+            receipt["journal_sha256"] = Packets.Digest(payload);
+            receipt["foreign_machine_count"] = foreignMachines;
+            if (foreignBlocks > 0) receipt["foreign_firewall_blocks"] = foreignBlocks;
+        }
         (string? quota, short? dcGap) = snapshot is null
             ? await AgentInboxQuota.AssessAsync(connection,transaction,envelope,payload,hardware is null && software is null ? rows : new JsonArray(),
                 receipt,limits,diagnostics,AgentDcGap.ForValidatedPacket(envelope,payload,markedTransportGap),ct)
@@ -404,6 +428,12 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 Guid.Parse(envelope.SourceInstanceId), now, software, ct))
             return Reject("agent_workstations_packet_invalid");
         await ledger.StoreAsync(envelope,payload,rows,receipt,ct,dcGap);
+        if (foreignMachines > 0)
+        {
+            summary ??= new JsonObject();
+            summary["foreign_machine_count"] = (summary["foreign_machine_count"]?.GetValue<long>() ?? 0) + foreignMachines;
+            if (envelope.ContinuityState != "gap") await ledger.SaveSummaryAsync(envelope,summary,ct);
+        }
         if (hardware is not null)
             await WorkstationHardwareInventory.StoreAsync(connection, transaction, workstationScope!, Guid.Parse(envelope.SourceInstanceId),
                 Guid.Parse(envelope.PacketId), Iso8601.ParseUtc(envelope.ObservedAtUtc), hardware, ct);
@@ -426,7 +456,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         if (snapshot is not null) await SnapshotIngress.StoreAsync(connection,transaction,snapshot,ct);
         if (sequenceGap is not null)
         {
-            if (fileAudit)
+            if (fileAudit || declared)
             {
                 summary ??= new JsonObject();
                 summary["sequence_gap"]=sequenceGap.DeepClone();
