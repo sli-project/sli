@@ -44,6 +44,23 @@ export function auditActionLabel(value: string, target?: string | null): string 
     user_password_reset: "access.audit.actions.user_password_reset",
     report_assignment_created: "access.audit.actions.report_assignment_created",
     package_assignment_created: "access.audit.actions.package_assignment_created",
+    workstation_software_review_changed: "access.audit.actions.workstation_software_review_changed",
+    agent_collection_update: "access.audit.actions.agent_collection_update",
+    report_key_capabilities_created: "access.audit.actions.report_key_capabilities_created",
+    report_api_key_issued: "access.audit.actions.report_api_key_issued",
+    report_preference_updated: "access.audit.actions.report_preference_updated",
+    report_published: "access.audit.actions.report_published",
+    report_draft_created: "access.audit.actions.report_draft_created",
+    report_version_promoted: "access.audit.actions.report_version_promoted",
+    report_retired: "access.audit.actions.report_retired",
+    report_visibility_changed: "access.audit.actions.report_visibility_changed",
+    setup_domain_add: "access.audit.actions.setup_domain_add",
+    setup_domain_update: "access.audit.actions.setup_domain_update",
+    setup_dc_add: "access.audit.actions.setup_dc_add",
+    setup_dc_update: "access.audit.actions.setup_dc_update",
+    semantic_suppression_create: "access.audit.actions.semantic_suppression_create",
+    semantic_suppression_revoke: "access.audit.actions.semantic_suppression_revoke",
+    semantic_policy_admission: "access.audit.actions.semantic_policy_admission",
     platform_setting_update: "access.audit.actions.platform_setting_update",
     notification_channel_update: "access.audit.actions.notification_channel_update",
     notification_subscription_update: "access.audit.actions.notification_subscription_update",
@@ -56,7 +73,7 @@ export function auditActionLabel(value: string, target?: string | null): string 
     report_access_request_approved: "access.audit.actions.report_access_request_approved",
     report_access_request_rejected: "access.audit.actions.report_access_request_rejected",
   } as const;
-  return Object.hasOwn(keys, value) ? t(keys[value as keyof typeof keys]) : value;
+  return Object.hasOwn(keys, value) ? t(keys[value as keyof typeof keys]) : t("access.audit.generic");
 }
 
 export function auditReasonLabel(value: string | null | undefined): string {
