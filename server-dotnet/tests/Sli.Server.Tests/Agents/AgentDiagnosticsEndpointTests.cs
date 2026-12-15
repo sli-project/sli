@@ -23,11 +23,12 @@ public sealed class AgentDiagnosticsEndpointTests
     public async Task FiveRealRoutesKeepIndependentAuthorityBodyPrecedenceAndExactPaths()
     {
         var ct=TestContext.Current.CancellationToken;var database=new NoDatabase();
-        using var host=new WebApplicationFactory<Program>().WithWebHostBuilder(b=>b.ConfigureServices(s=>s.AddSingleton<IPostgresConnectionFactory>(database)).ConfigureLogging(l=>l.ClearProviders()).ConfigureAppConfiguration((_,cfg)=>cfg.AddInMemoryCollection(new Dictionary<string,string?> {
+        using var host=new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(Domains.SafeTestEnvironment.ConfigureApiHost)
+            .WithWebHostBuilder(b=>b.ConfigureServices(s=>s.AddSingleton<IPostgresConnectionFactory>(database)).ConfigureLogging(l=>l.ClearProviders()).ConfigureAppConfiguration((_,cfg)=>cfg.AddInMemoryCollection(new Dictionary<string,string?> {
             ["Sli:AgentMtlsCaFile"]="",["urls"] = "http://127.0.0.1:0", ["Sli:TrustedProxies"]="",["Sli:AuthRequired"]="0",["Sli:AllowUnauthenticated"]="1",["Sli:AuthAllowInsecureHttp"]="1",["Sli:OwnerSetup"]="0" }))).WithWebHostBuilder(b => b.ConfigureLogging(logging => logging.ClearProviders()).ConfigureServices(services => {
             foreach (var worker in services.Where(d => d.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService)
-                && (d.ImplementationType == typeof(Sli.Server.Workspace.DashboardWarmupService)
-                    || d.ImplementationType == typeof(Sli.Server.Agents.Registry.AgentRegistrationReconciliation)
+                && (d.ImplementationType == typeof(Sli.Server.Agents.Registry.AgentRegistrationReconciliation)
                     || d.ImplementationType == typeof(Sli.Server.Legacy.LegacyJobWorker)
                     || d.ImplementationType == typeof(Sli.Server.Legacy.LegacyScheduler)
                     || d.ImplementationType == typeof(Sli.Server.Legacy.LegacyPostCollectionHostedService))).ToArray())

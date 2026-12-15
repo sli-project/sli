@@ -24,7 +24,9 @@ public sealed class AgentTemplateEndpointTests
         foreach(bool required in new[]{true,false})
         {
             var database=new RefuseDatabase();
-            using var host=new WebApplicationFactory<Program>().WithWebHostBuilder(b=>
+            using var host=new WebApplicationFactory<Program>()
+                .WithWebHostBuilder(Domains.SafeTestEnvironment.ConfigureApiHost)
+                .WithWebHostBuilder(b=>
             {
                 b.ConfigureAppConfiguration((_,cfg)=>cfg.AddInMemoryCollection(new Dictionary<string,string?>{
                     ["Sli:AgentMtlsCaFile"]="",["urls"] = "http://127.0.0.1:0", ["Sli:TrustedProxies"]="",["Sli:AuthRequired"]=required?"1":"0",
@@ -33,8 +35,7 @@ public sealed class AgentTemplateEndpointTests
                 b.ConfigureServices(s=>{s.RemoveAll<IPostgresConnectionFactory>();s.AddSingleton<IPostgresConnectionFactory>(database);});
             }).WithWebHostBuilder(b => b.ConfigureLogging(logging => logging.ClearProviders()).ConfigureServices(services => {
             foreach (var worker in services.Where(d => d.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService)
-                && (d.ImplementationType == typeof(Sli.Server.Workspace.DashboardWarmupService)
-                    || d.ImplementationType == typeof(Sli.Server.Agents.Registry.AgentRegistrationReconciliation)
+                && (d.ImplementationType == typeof(Sli.Server.Agents.Registry.AgentRegistrationReconciliation)
                     || d.ImplementationType == typeof(Sli.Server.Legacy.LegacyJobWorker)
                     || d.ImplementationType == typeof(Sli.Server.Legacy.LegacyScheduler)
                     || d.ImplementationType == typeof(Sli.Server.Legacy.LegacyPostCollectionHostedService))).ToArray())

@@ -42,10 +42,12 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         public SourceBatch Read(string channel, ChannelProgress progress, int limit) => Batch ?? throw new EventLogReadException();
     }
 
-    private static EventRow Row(int id, int kind = 4104, bool large = false) => new(
+    private readonly DateTimeOffset collectedAt = Iso8601.Truncate(DateTimeOffset.UtcNow);
+
+    private EventRow Row(int id, int kind = 4104, bool large = false) => new(
         $"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-PowerShell'/>" +
         $"<EventID>{kind}</EventID><EventRecordID>{id}</EventRecordID><Channel>{Channel}</Channel>" +
-        "<Computer>dc-fixture.example.test</Computer><TimeCreated SystemTime='2026-12-14T08:59:30Z'/></System>" +
+        $"<Computer>dc-fixture.example.test</Computer><TimeCreated SystemTime='{Iso8601.Format(collectedAt.AddSeconds(-30))}'/></System>" +
         $"<EventData><Data Name='Padding'>private-marker-{new string('x', large ? 45 * 1024 : 1)}</Data></EventData></Event>",
         $"private-position-{id}");
 
@@ -73,7 +75,7 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
     public void Flags_distinguish_equal_spans_and_keep_combined_causes()
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var source = new Collector(key, DateTimeOffset.UtcNow);
+        var source = new Collector(key, collectedAt);
         static short? Code(SignedPacket p, bool transport = false) => AgentDcGap.ForValidatedPacket(p.Envelope,p.Payload,transport);
         const int ps = 3 << 11;
         Assert.Null(Code(source.Next(new([Row(1)]))));
@@ -131,7 +133,7 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         await fixture.StartAsync(ct);
         await fixture.RollbackAfterAsync(606,ct);
         var migration = Path.Combine(PostCollectionPostgres.Repository(),"config/postgres_migrations/607_agent_dc_gap.sql");
-        var now = Iso8601.Truncate(DateTimeOffset.UtcNow);
+        var now = collectedAt;
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var peer = new CertificateRequest("CN=fixture.invalid",key,HashAlgorithmName.SHA256)
             .CreateSelfSigned(now.AddDays(-1),now.AddDays(1));
