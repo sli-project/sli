@@ -366,7 +366,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     limit: Math.Max(0, policy.Control.RateLimitPerMinute - _attempts.Count),
                     cancellationToken: cancellationToken, deferFileAudit: fileAuditDeferred,
                     fileAuditDisabledByPolicy: fileAuditDisabledByPolicy,
-                    deferWorkstationSoftware: !SoftwareAssigned(policy, assignment)).ConfigureAwait(false);
+                    deferWorkstationSoftware: !SoftwareAssigned(policy, assignment), workstationRevision: workstation?.Revision).ConfigureAwait(false);
                 for (var i = 0; i < result.Attempted; i++) _attempts.Enqueue(now);
                 if (isolateFileAudit && result.FileAuditGapOnly)
                 {

@@ -10,6 +10,8 @@ namespace Sli.Agent.Protocol;
 public static class Receipt
 {
     public const string ContractId = "sli.agent-receipt.v1";
+    public const string WorkstationRevisionMismatch = "agent_workstation_revision_mismatch";
+    public const string DiscardedFrom = "discarded_from_sequence";
     public const string DcChannelNotConfigured = "agent_ad_dc_channel_not_configured";
     public const string FileAuditInvalid = "agent_file_audit_packet_invalid";
     public const string FileAuditWrongEvent = "event_id_not_file_audit";
@@ -47,6 +49,9 @@ public static class Receipt
     public static bool IsExpired(Envelope envelope, JsonNode? node) => IsRefusal(envelope,node,"agent_packet_expired");
 
     public static bool IsModuleDisabled(Envelope envelope, JsonNode? node) => IsRefusal(envelope,node,"module_disabled");
+
+    public static bool IsWorkstationRetry(Envelope envelope, JsonNode? node, string code) =>
+        envelope.ModuleId == "sli.workstations" && IsRefusal(envelope, node, code, "retry_later");
 
     public static bool IsFileAuditSequenceGap(Envelope envelope, JsonNode? node) =>
         envelope.ModuleId == "sli.file-audit" && IsRefusal(envelope, node, "agent_sequence_gap", "retry_later");

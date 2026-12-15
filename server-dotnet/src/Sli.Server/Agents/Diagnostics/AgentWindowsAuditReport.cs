@@ -187,9 +187,10 @@ public static class AgentWindowsAuditReport
                     && !(p.Key == "domain_controller" && extraDcGuids.Length > 0
                         && p.Value["required"]!.AsArray().Where(row => !extraDcGuids.Contains(row?["guid"]?.ToString()))
                             .All(row => AgentDiagnosticRules.Text(row?["state"]) == "ok"))
-                    && !(p.Key == "protection" && wsIntegrity.Length > 0
-                        && AgentDiagnosticRules.Text(p.Value!["state"]) == "missing"
-                        && p.Value["required"]!.AsArray().Take(WindowsAuditManager.Families["protection"].Length).All(row =>
+                    && !((p.Key == "protection" && wsIntegrity.Length > 0
+                            && AgentDiagnosticRules.Text(p.Value!["state"]) == "missing"
+                          || p.Key == WorkstationSessions.Family && sessionObservation)
+                        && p.Value!["required"]!.AsArray().Take(WindowsAuditManager.Families[p.Key].Length).All(row =>
                             (!Truthy(row!["success"]) || Truthy(row["actual_success"]))
                             && (!Truthy(row["failure"]) || Truthy(row["actual_failure"])))))
                 || revision == current && (!Truthy(policy["manage_windows_audit"]) || Truthy(policy["audit_process_command_line"])

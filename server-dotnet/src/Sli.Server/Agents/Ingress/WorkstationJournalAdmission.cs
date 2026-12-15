@@ -90,6 +90,52 @@ internal static class WorkstationJournalAdmission
         config["allow_event_ids"] is JsonArray requested
         && requested.All(value => value is JsonValue item && item.TryGetValue<int>(out int id) && (eventIds ?? EventIds).Contains(id));
 
+    private static bool MatchesComputer(WorkstationJournalScope scope, string name) =>
+        string.Equals(name, scope.Computer, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, scope.Alias, StringComparison.OrdinalIgnoreCase)
+        || scope.InstallerScope && name.IndexOf('.') is > 0 and var separator
+            && string.Equals(name[..separator], scope.Alias, StringComparison.OrdinalIgnoreCase);
+
+    // The SQL proof compares event_rows and records by ordinal. Compact both together,
+    // retaining the original capture cursor even when every event predates the rename.
+    internal static int FilterComputer(WorkstationJournalScope scope, JsonArray rows, ref JsonObject packet, out int foreignBlocks)
+    {
+        foreignBlocks = 0;
+        var removed = new HashSet<string>();
+        for (int i = rows.Count - 1; i >= 0; i--)
+        {
+            var row = rows[i]!;
+            if (row["machine_name"] is not JsonValue machine || !machine.TryGetValue<string>(out var name))
+                throw new ArgumentException();
+            if (MatchesComputer(scope, name)) continue;
+            if (removed.Count == 0) packet = packet.DeepClone().AsObject();
+            if (row["event_id"]!.ToJsonString() == WorkstationFirewall.BlockEventKey) foreignBlocks++;
+            removed.Add(row["record_id"]!.ToJsonString());
+            packet["records"]!.AsArray().RemoveAt(i);
+            rows.RemoveAt(i);
+        }
+        if (removed.Count == 0) return 0;
+        packet["header"]!["record_id_range"] = new JsonObject {
+            ["first"] = rows.FirstOrDefault()?["record_id"]?.DeepClone(),
+            ["last"] = rows.LastOrDefault()?["record_id"]?.DeepClone()
+        };
+        var context = packet["context"]!["workstations"]!.AsObject();
+        if (context["process_signatures"] is JsonArray signatures)
+            foreach (var entry in signatures.Where(item => removed.Contains(item!["record_id"]!.ToJsonString())).ToArray())
+                signatures.Remove(entry);
+        foreach (string id in removed)
+            (context["process_drive_types"] as JsonObject)?.Remove(id);
+        if (context[WorkstationSigma.Key] is JsonObject sigma)
+        {
+            var commands = sigma["commands"]!.AsObject();
+            foreach (string id in removed) commands.Remove(id);
+            int retained = rows.Count(row => row!["event_id"]!.ToJsonString() == "4688");
+            if (retained == 0) context.Remove(WorkstationSigma.Key);
+            else sigma["too_long"] = Math.Min(sigma["too_long"]!.GetValue<int>(), retained - commands.Count);
+        }
+        return removed.Count;
+    }
+
     internal static bool MatchesRows(WorkstationJournalScope scope, JsonArray rows)
     {
         var firewall = scope.Firewall && rows.Any(row => row?["event_id"] is JsonValue kind && kind.TryGetValue<int>(out var id)
@@ -101,10 +147,7 @@ internal static class WorkstationJournalAdmission
                 && allowed.Any(item => item is JsonValue value && value.TryGetValue<int>(out int code) && code == id)
             || firewall?.FirewallEventEnabled(id) == true)
         && row["machine_name"] is JsonValue machine && machine.TryGetValue<string>(out var name)
-        && (string.Equals(name, scope.Computer, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(name, scope.Alias, StringComparison.OrdinalIgnoreCase)
-            || scope.InstallerScope && name.IndexOf('.') is > 0 and var separator
-                && string.Equals(name[..separator], scope.Alias, StringComparison.OrdinalIgnoreCase))
+        && MatchesComputer(scope, name)
         && (id is not (4688 or 6416) || BoundedFields(row.AsObject(), id)));
     }
 

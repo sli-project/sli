@@ -347,7 +347,7 @@ it("denies before loading inventory without owner or access.manage", () => {
 
 it.each(["2026-11-20T00:00:00Z", null])("shows packet arrival as the last data in the list and card (%s)", async (last_packet_at) => {
   const last_seen = "2026-11-21T12:00:00Z";
-  state.list.mockResolvedValue({ items: [{ ...agent, last_seen, last_packet_at }] });
+  state.list.mockResolvedValue({ items: [{ ...agent, last_seen, last_packet_at, workstation_foreign_machine_count: last_packet_at ? 7 : null }] });
   mount();
   const header = await screen.findByRole("columnheader", { name: t("systemStatus.lastData") });
   const row = (await screen.findByText("fixture-host")).closest("tr")!;
@@ -356,6 +356,7 @@ it.each(["2026-11-20T00:00:00Z", null])("shows packet arrival as the last data i
 
   const dialog = within(await openCard());
   expect(dialog.getByText(t("systemStatus.lastData")).nextElementSibling?.textContent).toBe(formatDateTime(last_packet_at, "UTC"));
+  expect(dialog.queryByText(t("agents.foreignMachineCount", { count: 7 })) !== null).toBe(Boolean(last_packet_at));
   expect(dialog.getByText(t("agents.lastData")).nextElementSibling?.textContent).toBe(formatDateTime(last_seen, "UTC"));
 });
 

@@ -5,6 +5,11 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Sli.Server.Agents.Certificates;
+using Sli.Server.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -72,24 +77,7 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         var diagnostics = new AgentDiagnosticsService(new AgentLifecycleService(management, audit), audit, TimeProvider.System);
         var assignments = new AgentModuleAssignmentService(audit);
         var catalog = EventCatalog.Load();
-        X509Certificate2 issued;
-        Guid id;
-        await using (var tx = await db.BeginTransactionAsync(ct))
-        {
-            var token = await management.CreateTokenAsync(db, tx, JsonSerializer.SerializeToElement(new
-            {
-                host_id = host, registration_host_name = machine,
-                key_fingerprint = Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo())),
-            }), "session:1", ct);
-            var enrollment = await new AgentEnrollmentService(certificates.Ca, identities).EnrollAsync(db, tx, new JsonObject
-            {
-                ["token"] = token.GetProperty("token").GetString(), ["csr_pem"] = new CertificateRequest($"CN={host}", key, HashAlgorithmName.SHA256).CreateSigningRequestPem(),
-                ["machine_role"] = "workstation", ["reported_hostname"] = machine, ["windows_product_type"] = "WinNT",
-            }, ct);
-            id = Guid.Parse(enrollment["agent_id"]!.ToString());
-            issued = X509Certificate2.CreateFromPem(enrollment["certificate_pem"]!.ToString());
-            await tx.CommitAsync(ct);
-        }
+        var (id, issued) = await EnrollAsync(db, certificates, key, host, machine, management, identities, ct);
         using var certificate = issued;
         var native = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "ws-audit"), new PhysicalDurableFiles(), native);
@@ -318,10 +306,10 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         var now = Iso8601.Truncate(DateTimeOffset.UtcNow);
         var packets = new AgentPacketService(TimeProvider.System, new AgentInboxLimits(1000,10_000_000,1000,10_000_000,1000,10_000_000,10_000_000),
             server.Services.GetRequiredService<AgentIngressDiagnostics>());
-        var source = new IntegrityEvents(extendedIds.Skip(1).Select((kind, offset) => new EventRow($"""
+        var source = new IntegrityEvents(extendedIds.Skip(1).Prepend(4778).Select((kind, offset) => new EventRow($"""
             <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{HostIntegrityAudit.Provider}"/><EventID>{kind}</EventID><Version>0</Version><Keywords>0x8020000000000000</Keywords>
             <EventRecordID>{offset + 1}</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(now.AddMinutes(-1))}"/>
-            <Channel>Security</Channel><Computer>{machine}</Computer></System><EventData>
+            <Channel>Security</Channel><Computer>{(offset == 0 ? "old.example.test" : machine)}</Computer></System><EventData>
             <Data Name="SessionName">{(kind==4778 ? "RDP-Tcp#3" : "Console")}</Data>
             <Data Name="ClientName">{hidden}</Data><Data Name="ClientAddress">{hidden}</Data><Data Name="AccountName">{hidden}</Data>
             <Data Name="TestSigning">%%1843</Data><Data Name="ClassId">{classId}</Data>
@@ -329,17 +317,50 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
             """, $"book-{offset + 1}")).ToArray());
         var sample = Assert.IsType<Sample>(new WorkstationsModule(host.ToString("D"), WorkstationPolicy.Parse(managedIntegrity.Workstations!), source)
             .Collect(null, now, "Security").Sample);
-        Assert.Equal(6, sample.Payload["records"]!.AsArray().Count);
+        Assert.Equal(7, sample.Payload["records"]!.AsArray().Count);
         Assert.Contains("rdp_label",sample.Payload.ToJsonString());
         Assert.Contains("console",sample.Payload.ToJsonString());
         Assert.DoesNotContain("RDP-Tcp#",sample.Payload.ToJsonString());
         Assert.DoesNotContain(hidden, sample.Payload.ToJsonString());
+        // Exercise a disabled tail and a retry on a new revision without advancing the later journal fixture.
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            var identity = await identities.AuthenticateAsync(db, tx, certificate, false, ct);
+            Task<JsonObject> Receive(SignedPacket packet) => packets.ReceiveAsync(db, tx, identity, certificate, packet.ToJson(), ct);
+            var signer = new EcdsaPacketSigner(key);
+            var stale = await Receive(Packets.Make(signer, id.ToString(), 1, sample with { PolicyRevision = "1" }, now));
+            Assert.Equal("retry_later", stale["status"]!.ToString());
+            Assert.Equal(Receipt.WorkstationRevisionMismatch, stale["error_code"]!.ToString());
+            Assert.True(await WorkstationJournalAdmission.SetAsync(db, tx, id, false, ct));
+            using var queue = new FilePacketQueue(Path.Combine(fixture.Pg.Root, "ws-spool"), new PhysicalDurableFiles(), 1_000_000, 86400);
+            var disabled = queue.Capture(signer, id.ToString(), sample, now);
+            var rejection = await Receive(disabled);
+            Assert.Equal("module_disabled", rejection["error_code"]!.ToString());
+            Assert.True(queue.Acknowledge(disabled, rejection));
+            Assert.True(await WorkstationJournalAdmission.SetAsync(db, tx, id, true, ct));
+            var resumed = new WorkstationsModule(host.ToString(), WorkstationPolicy.Parse(managedIntegrity.Workstations!), new IntegrityEvents([]))
+                .Collect(queue.Captured(WorkstationsModule.ModuleId), now).Sample!;
+            var head = queue.Capture(signer, id.ToString(), resumed, now);
+            Assert.Equal("agent_sequence_gap", (await Receive(head))["error_code"]!.ToString());
+            var declared = queue.PrepareDelivery(head, signer);
+            var accepted = await Receive(declared);
+            Assert.Equal("committed", accepted["status"]!.ToString());
+            Assert.Equal("1", accepted["sequence_gap"]!["from_sequence"]!.ToString());
+            Assert.Equal("1", accepted["sequence_gap"]!["to_sequence"]!.ToString());
+            Assert.True(queue.Acknowledge(declared, accepted));
+            await tx.RollbackAsync(ct);
+        }
         var signed = Packets.Make(new EcdsaPacketSigner(key), id.ToString("D"), 1, sample, now);
         await using (var tx = await db.BeginTransactionAsync(ct))
         {
             var identity = await identities.AuthenticateAsync(db, tx, certificate, false, ct);
             var receipt = await packets.ReceiveAsync(db, tx, identity, certificate, signed.ToJson(), ct);
             Assert.Equal("committed", receipt["status"]!.ToString());
+            Assert.Equal(1, receipt["foreign_machine_count"]!.GetValue<int>());
+            var duplicate = await packets.ReceiveAsync(db, tx, identity, certificate, signed.ToJson(), ct);
+            Assert.Equal("duplicate", duplicate["status"]!.ToString());
+            var card = await management.ListAgentsAsync(db, tx, id.ToString(), "session:1", ct);
+            Assert.Equal(1, card.GetProperty("items")[0].GetProperty("workstation_foreign_machine_count").GetInt64());
             await tx.CommitAsync(ct);
         }
 
@@ -453,6 +474,104 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
             Assign, CommitFirewallPacket, () => Journal(ownerToken, HttpStatusCode.OK, station: true),
             unknown => native.UnknownFirewallOwner = unknown,
             sample, now, machine, ct);
+    }
+
+    private static async Task<(Guid, X509Certificate2)> EnrollAsync(NpgsqlConnection db, WriteSqlPostgresTests.Certificates certificates,
+        ECDsa key, Guid host, string machine, AgentManagementService management, AgentIdentityService identities, CancellationToken ct)
+    {
+        X509Certificate2 issued;
+        Guid id;
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            var token = await management.CreateTokenAsync(db, tx, JsonSerializer.SerializeToElement(new
+            {
+                host_id = host, registration_host_name = machine,
+                key_fingerprint = Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo())),
+            }), "session:1", ct);
+            var enrollment = await new AgentEnrollmentService(certificates.Ca, identities).EnrollAsync(db, tx, new JsonObject
+            {
+                ["token"] = token.GetProperty("token").GetString(), ["csr_pem"] = new CertificateRequest($"CN={host}", key, HashAlgorithmName.SHA256).CreateSigningRequestPem(),
+                ["machine_role"] = "workstation", ["reported_hostname"] = machine, ["windows_product_type"] = "WinNT",
+            }, ct);
+            id = Guid.Parse(enrollment["agent_id"]!.ToString());
+            issued = X509Certificate2.CreateFromPem(enrollment["certificate_pem"]!.ToString());
+            await tx.CommitAsync(ct);
+        }
+        return (id, issued);
+    }
+
+    [Fact]
+    public async Task AppliedAuditAcceptsMissingObservedOtherLogonButRequiresBaselineAndSelectedSessions()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await db.OpenAsync(ct);
+        using var certificates = new WriteSqlPostgresTests.Certificates();
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var (id, issued) = await EnrollAsync(db, certificates, key, Guid.NewGuid(), "station.example.test",
+            new AgentManagementService(new AgentControlAudit()), new AgentIdentityService(certificates.Ca), ct);
+        using var certificate = issued;
+        var config = new JsonObject { ["allow_event_ids"] = new JsonArray(4624, 4778, 4779) };
+        var control = new JsonObject { ["manage_windows_audit"] = true, ["audit_process_command_line"] = false };
+        async Task SetPlan()
+        {
+            await using var owner = await fixture.Pg.OpenAsync(ct);
+            await using var update = new NpgsqlCommand("""
+                update sli_agents set policy_revision=2, collection_policy=@control::jsonb,
+                  rights_probe=rights_probe || '{"windows_product_type":"WinNT","workstation_audit_client_v1":true,"workstation_sessions_v1":true}'::jsonb,
+                  assigned_modules=jsonb_build_array(jsonb_build_object('module_id','sli.workstations','enabled',true,'config',@config::jsonb))
+                where id=@agent
+                """, owner);
+            update.Parameters.AddWithValue("agent", id);
+            update.Parameters.AddWithValue("control", control.ToJsonString());
+            update.Parameters.AddWithValue("config", config.ToJsonString());
+            await update.ExecuteNonQueryAsync(ct);
+        }
+        await SetPlan();
+        var trust = Path.Combine(fixture.Pg.Root, "synthetic-agent-chain.pem");
+        await File.WriteAllTextAsync(trust, certificates.Root.ExportCertificatePem() + "\n" + certificates.Issuer.ExportCertificatePem(), ct);
+        using var transport = new AgentTlsTrust(trust);
+        using var server = new WebApplicationFactory<Program>().WithWebHostBuilder(SafeTestEnvironment.ConfigureApiHost)
+            .WithWebHostBuilder(builder => builder.UseTestServer().ConfigureAppConfiguration((_, settings) =>
+                settings.AddInMemoryCollection(new Dictionary<string,string?> {
+                    ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user"), ["Sli:AuthRequired"] = "1",
+                    ["Sli:OwnerSetup"] = "0", ["Sli:AgentMtlsCaFile"] = trust, ["Sli:ProjectRoot"] = SqlPostgresFixture.Repository(),
+                    ["Sli:DataDirectory"] = Path.Combine(fixture.Pg.Root, "app-data")
+                })).ConfigureServices(services => {
+                    services.RemoveAll<AgentIssuingCa>();
+                    services.AddSingleton(certificates.Ca);
+                    services.AddSingleton(transport);
+                }));
+        using var client = new HttpClient(server.Server.CreateHandler(context => {
+            context.Features.Get<IHttpRequestFeature>()!.RawTarget = context.Request.Path;
+            context.Connection.ClientCertificate = certificate;
+        })) { BaseAddress = new Uri("https://localhost") };
+        var policy = new AgentPolicy(2, CollectionControl.Parse(control), [], null, config, null)
+            { SessionReport = true, WorkstationAuditReportV1 = true };
+        var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "audit"), new PhysicalDurableFiles(), new ObservedWindows());
+        var report = manager.Reconcile(policy, DateTimeOffset.UtcNow);
+        var audit = report["windows_audit"]!;
+        var logons = audit["families"]![WorkstationSessions.Family]!;
+        Assert.Equal("applied", audit["management_state"]!.ToString());
+        Assert.Equal("missing", logons["state"]!.ToString());
+        async Task<HttpStatusCode> Post()
+        {
+            using var response = await client.PostAsync("/api/v1/agent/windows-audit-report",
+                new StringContent(report.ToJsonString(), Encoding.UTF8, "application/json"), ct);
+            return response.StatusCode;
+        }
+        Assert.Equal(HttpStatusCode.OK, await Post());
+        var baseline = logons["required"]![0]!;
+        baseline["actual_success"] = false;
+        Assert.Equal(HttpStatusCode.BadRequest, await Post());
+        baseline["actual_success"] = true;
+        control[WorkstationAuditPlan.GroupsKey] = new JsonArray(WorkstationSessions.Group);
+        control[AgentWorkstationAuditConsent.RegistrationKey] = id.ToString();
+        control[AgentWorkstationAuditConsent.ProfileKey] = AgentWorkstationAuditConsent.ProfileSha256(config);
+        await SetPlan();
+        Assert.Equal(HttpStatusCode.BadRequest, await Post());
     }
 
     private sealed class IntegrityEvents(EventRow[] rows) : IEventLogSource

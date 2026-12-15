@@ -166,6 +166,7 @@ internal static class WorkstationFirewallFixture
         }
         var observed = await journal();
         int[] ids = observed["items"]!.AsArray().Select(row => int.Parse(row!["event_id"]!.ToString())).ToArray();
+        Assert.Single(ids, kind => kind == 5157);
         Assert.All(new[] { 4954, 5157, 2004 }, kind => Assert.Contains(kind, ids));
         Assert.DoesNotContain(SyntheticFirewall.Sensitive, observed.ToJsonString());
 
@@ -221,12 +222,12 @@ internal static class WorkstationFirewallFixture
         internal const string Sensitive = "private-firewall-rule";
         public SourceBatch Read(string channel, ChannelProgress progress, int limit)
         {
-            int[] ids = channel switch { "Security" => [4954, 5157], DcFirewallAudit.Channel => [2004], _ => [] };
+            int[] ids = channel switch { "Security" => [4954, 5157, 5157], DcFirewallAudit.Channel => [2004], _ => [] };
             string provider = channel == "Security" ? DcFirewallAudit.SecurityProvider : DcFirewallAudit.OperationalProvider;
             return new SourceBatch(ids.Select((kind, index) => new EventRow($"""
                 <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{provider}"/><EventID>{kind}</EventID><Version>0</Version>
                 <EventRecordID>{index + 100}</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(now.AddSeconds(-30))}"/>
-                <Channel>{channel}</Channel><Computer>{machine}</Computer></System><EventData>
+                <Channel>{channel}</Channel><Computer>{(index == 2 ? "old.example.test" : machine)}</Computer></System><EventData>
                 <Data Name="Direction">%%14592</Data><Data Name="Protocol">6</Data><Data Name="RuleName">{Sensitive}</Data>
                 <Data Name="Application">{Sensitive}</Data><Data Name="SourceAddress">{Sensitive}</Data></EventData></Event>
                 """, $"firewall-book-{index + 100}")).ToArray());

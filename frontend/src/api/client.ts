@@ -105,6 +105,7 @@ export type AgentItem = {
     connection: "online" | "offline" | "never_seen"; requested_at: string; reported_at: string | null } | null;
   id: string; host_id: string; status: "active" | "disabled" | "replaced"; last_seen: string | null;
   last_packet_at?: string | null;
+  workstation_foreign_machine_count?: number | null;
   machine_role?: AgentMachineRole | null;
   dc_role_confirmation?: "available" | "pending" | "verify_source" | "check_required" | "review_windows" | "review_firewall" | "review_collection" | "review_spn";
   windows_product_type?: "WinNT" | "ServerNT" | "LanmanNT" | null;

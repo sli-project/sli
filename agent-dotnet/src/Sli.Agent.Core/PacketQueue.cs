@@ -18,6 +18,8 @@ public interface IPacketQueue
 
     SignedPacket PrepareDelivery(SignedPacket packet, IPacketSigner? signer);
 
+    void RetryWorkstation(SignedPacket packet, JsonNode? receipt, string? revision, IPacketSigner signer);
+
     /// <summary>Closes the oldest packet on exact proof or a final refusal; module disable closes that module's queue.</summary>
     bool Acknowledge(SignedPacket packet, JsonNode? receipt);
 
@@ -80,6 +82,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         public Envelope? Captured { get; set; }
 
         public bool GapPending { get; set; }
+        public long? DiscardedFrom { get; set; }
         public string? ExpiredFromUtc { get; set; }
         public string? ExpiredToUtc { get; set; }
         public long Quarantined { get; set; }
@@ -89,7 +92,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         public (string Digest, long LastSequence)? SoftwarePending { get; set; }
 
         public ModuleState Clone() => new() { Committed = Committed, Captured = Captured,
-            GapPending = GapPending, ExpiredFromUtc = ExpiredFromUtc, ExpiredToUtc = ExpiredToUtc,
+            GapPending = GapPending, DiscardedFrom = DiscardedFrom, ExpiredFromUtc = ExpiredFromUtc, ExpiredToUtc = ExpiredToUtc,
             Quarantined = Quarantined, LastRejectionReason = LastRejectionReason, HardwareDigest = HardwareDigest,
             SoftwareSent = SoftwareSent, SoftwarePending = SoftwarePending };
     }
@@ -163,6 +166,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
                 {
                     Committed = (long)committed,
                     Captured = JsonRead.IsNull(item["captured"]) ? null : Envelope.Parse(item["captured"]),
+                    DiscardedFrom = item[Receipt.DiscardedFrom]?.GetValue<long>(),
                     GapPending = item["gap_pending"]?.GetValue<bool>() ?? false,
                     ExpiredFromUtc = item["expired_from_utc"]?.GetValue<string>(),
                     ExpiredToUtc = item["expired_to_utc"]?.GetValue<string>(),
@@ -198,6 +202,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
                 ["quarantined"] = module.Quarantined,
                 ["last_rejection_reason"] = module.LastRejectionReason,
             };
+            if (module.DiscardedFrom is long first) root[moduleId]![Receipt.DiscardedFrom] = first;
             if (module.HardwareDigest is not null) root[moduleId]!["hardware_digest"] = module.HardwareDigest;
             if (module.SoftwareSent is { } sent)
                 root[moduleId]!["software_sent"] = new JsonObject { ["digest"] = sent.Digest, ["at"] = Iso8601.Format(sent.At) };
@@ -361,13 +366,63 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         lock (_gate)
         {
             Recover();
-            if (_state.GetValueOrDefault(packet.Envelope.ModuleId)?.GapPending != true || packet.Envelope.ContinuityState == "gap") return packet;
+            var module = _state.GetValueOrDefault(packet.Envelope.ModuleId);
+            if (module?.GapPending != true) return packet;
+            if (module.DiscardedFrom is long first && packet.Envelope.Sequence == module.Committed + 1
+                && packet.Payload["continuity"] is JsonObject continuity && !continuity.ContainsKey(Receipt.DiscardedFrom))
+                return ResignWorkstation(packet, signer, packet.Envelope.PolicyRevision, first);
+            if (packet.Envelope.ContinuityState == "gap") return packet;
             if (signer is null) throw new AgentException("agent_gap_signer_required");
             var envelope = packet.Envelope with { ContinuityState = "gap" };
             var updated = packet with { Envelope = envelope, Signature = Convert.ToBase64String(signer.Sign(Packets.SignedMessage(envelope))) };
             _files.WriteAtomic(PacketPath(envelope.PacketId), Encoding.ASCII.GetBytes(updated.ToCanonical()));
             return updated;
         }
+    }
+
+    // Only change a refused head. A lost success response must replay the original signature and digest.
+    public void RetryWorkstation(SignedPacket packet, JsonNode? receipt, string? revision, IPacketSigner signer)
+    {
+        var envelope = packet.Envelope;
+        var stale = Receipt.IsWorkstationRetry(envelope, receipt, Receipt.WorkstationRevisionMismatch);
+        if (!stale && !Receipt.IsWorkstationRetry(envelope, receipt, "agent_sequence_gap")) return;
+        lock (_gate)
+        {
+            var head = Recover().FirstOrDefault(item => item.Packet.Envelope.ModuleId == WorkstationsModule.ModuleId).Packet;
+            if (head?.ToCanonical() != packet.ToCanonical()) return;
+            if (stale)
+            {
+                if (revision is not null && revision != envelope.PolicyRevision && receipt!["policy_revision"]?.ToString() == revision)
+                    ResignWorkstation(packet, signer, revision, null);
+                return;
+            }
+            // Older checkpoints stored only the durable gap flag and the end of the discarded tail.
+            // Complete that range from the server's next requested sequence, then sign it explicitly.
+            var module = _state[WorkstationsModule.ModuleId];
+            if (module.GapPending && module.DiscardedFrom is null && module.Committed == envelope.Sequence - 1
+                && JsonRead.TryInteger(receipt!["expected_sequence"], out var first) && first > 0 && first <= module.Committed)
+                ResignWorkstation(packet, signer, envelope.PolicyRevision, (long)first);
+        }
+    }
+
+    private SignedPacket ResignWorkstation(SignedPacket packet, IPacketSigner? signer, string revision, long? first)
+    {
+        if (signer is null) throw new AgentException("agent_gap_signer_required");
+        if (packet.Envelope.ModuleId != WorkstationsModule.ModuleId || Packets.Digest(packet.Payload) != packet.Envelope.PayloadSha256)
+            throw new AgentException("agent_spool_corrupt");
+        var payload = packet.Payload.DeepClone().AsObject();
+        if (payload["context"]?["workstations"] is JsonObject context) context["policy_revision"] = revision;
+        // The signed sequence is the exclusive upper bound of the discarded interval.
+        if (first.HasValue) payload["continuity"]![Receipt.DiscardedFrom] = first.Value;
+        var envelope = packet.Envelope with {
+            PolicyRevision = revision, PayloadSha256 = Packets.Digest(payload), PayloadBytes = CanonicalJson.Length(payload),
+            ContinuityState = first.HasValue ? "gap" : packet.Envelope.ContinuityState
+        };
+        var updated = new SignedPacket(envelope, payload, Convert.ToBase64String(signer.Sign(Packets.SignedMessage(envelope))));
+        var raw = Encoding.ASCII.GetBytes(updated.ToCanonical());
+        if (raw.Length > Packets.MaxPacketBytes) throw new AgentException("agent_packet_size_limit");
+        _files.WriteAtomic(PacketPath(envelope.PacketId), raw);
+        return updated;
     }
 
     public bool Acknowledge(SignedPacket packet, JsonNode? receipt)
@@ -386,6 +441,8 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
             var state = _state.ToDictionary(pair => pair.Key, pair => pair.Value.Clone());
             var module = state[envelope.ModuleId];
             if (envelope.Sequence != module.Committed + 1 && !Receipt.HasRecordedFileAuditGap(envelope, receipt)) return false;
+            if (disabled && envelope.ModuleId == WorkstationsModule.ModuleId)
+                module.DiscardedFrom ??= envelope.Sequence;
             module.Committed = disabled ? entries[^1].Packet.Envelope.Sequence : envelope.Sequence;
             if (expired || disabled || rejected)
             {
@@ -394,6 +451,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
                 module.GapPending = true;
             }
             else if (envelope.ContinuityState == "gap") module.GapPending = false;
+            if (!disabled) module.DiscardedFrom = null;
             if (!expired && !disabled && !rejected && WorkstationHardware.IsPacket(envelope, packet.Payload))
                 module.HardwareDigest = Packets.Digest(packet.Payload["records"]![0]!["payload"]!);
             if (module.SoftwarePending is { } software)

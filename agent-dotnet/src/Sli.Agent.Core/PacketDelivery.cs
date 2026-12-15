@@ -38,7 +38,7 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
 
     public async Task<DeliveryResult> DeliverOnceAsync(int batchSize = 16, int? limit = null,
         ISet<string>? batchedModules = null, CancellationToken cancellationToken = default, bool deferFileAudit = false,
-        bool fileAuditDisabledByPolicy = false, bool deferWorkstationSoftware = false)
+        bool fileAuditDisabledByPolicy = false, bool deferWorkstationSoftware = false, string? workstationRevision = null)
     {
         var blocked = new HashSet<string>();
         var disabled = new HashSet<string>();
@@ -87,6 +87,8 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
                     continue;
                 }
                 accepted = queue.Acknowledge(prepared, receipt);
+                if (!accepted && module == WorkstationsModule.ModuleId && signer is not null)
+                    queue.RetryWorkstation(prepared, receipt, workstationRevision, signer);
                 sequenceGap = !accepted && Receipt.IsFileAuditSequenceGap(prepared.Envelope, receipt);
                 if (module == FileAuditPolicy.ModuleId)
                     _fileAuditResend = Receipt.FileAuditResendToken(prepared.Envelope, receipt) is { } token

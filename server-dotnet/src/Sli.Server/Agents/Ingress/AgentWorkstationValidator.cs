@@ -9,13 +9,13 @@ namespace Sli.Server.Agents.Ingress;
 /// <summary>Source workstation packet cursor, rotation, rate and evidence admission.</summary>
 public static class AgentWorkstationValidator
 {
-    public static JsonArray Validate(Envelope envelope,JsonObject packet,WorkstationPolicy policy,Guid host,bool transportGap=false)
+    public static JsonArray Validate(Envelope envelope,JsonObject packet,WorkstationPolicy policy,Guid host,bool transportGap=false,int foreignBlocks=0)
     {
-        try { return ValidateCore(envelope,packet,policy,host,transportGap); }
+        try { return ValidateCore(envelope,packet,policy,host,transportGap,foreignBlocks); }
         catch (Exception e) when (e is AgentException or ProtocolException or JsonException or ArgumentException or InvalidOperationException or NullReferenceException or FormatException or OverflowException)
         { throw new ProtocolException("agent_workstations_packet_invalid"); }
     }
-    private static JsonArray ValidateCore(Envelope e,JsonObject packet,WorkstationPolicy p,Guid host,bool transportGap)
+    private static JsonArray ValidateCore(Envelope e,JsonObject packet,WorkstationPolicy p,Guid host,bool transportGap,int foreignBlocks)
     {
         static void Require(bool value) { if (!value) throw new ArgumentException(); }
         var rows=AgentCollectionRows.ExtractEvents(packet); var header=packet["header"]!.AsObject(); string hostId=host.ToString("D");
@@ -87,7 +87,8 @@ public static class AgentWorkstationValidator
             Require(Integer(newRate["window"])==expectedWindow);
             ValidateRate("4104", channel==WorkstationPolicy.Channels[^1] ? rows.Count : 0);
             if (firewall && p.FirewallEventEnabled(5157))
-                ValidateRate(WorkstationFirewall.BlockEventKey, rows.Count(row => row?["event_id"]?.ToString() == WorkstationFirewall.BlockEventKey));
+                // The signed cursor includes pre-rename blocks removed from the journal at ingress.
+                ValidateRate(WorkstationFirewall.BlockEventKey, foreignBlocks + rows.Count(row => row?["event_id"]?.ToString() == WorkstationFirewall.BlockEventKey));
         }
         return rows;
     }

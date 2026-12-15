@@ -26,6 +26,7 @@ internal static class AgentWorkstationEvidence
                 if (!string.IsNullOrEmpty(name)) { Require(!data.ContainsKey(name)); data.Add(name,Text(field)); }
             }
             Require(Allowed(row,data,policy,index));
+            Require(Text(root.Element(Ns+"System")?.Element(Ns+"Computer")) == row["machine_name"]?.GetValue<string>());
             if (row["event_id"] is JsonValue code && code.TryGetValue<int>(out var id) && HostIntegrityAudit.EventIds.Contains(id))
                 Require(string.Equals(row["xml"]!.GetValue<string>(), HostIntegrityAudit.Minimize(root), StringComparison.Ordinal));
             if (row["event_id"] is JsonValue sessionCode && sessionCode.TryGetValue<int>(out var sessionId)

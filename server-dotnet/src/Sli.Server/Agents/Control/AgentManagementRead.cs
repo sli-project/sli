@@ -51,6 +51,7 @@ public sealed partial class AgentManagementService
         var agents = await RowsAsync(db, tx, """
             select id,host_id,key_fingerprint,status,assigned_modules,last_seen,created_at,instance_name,policy_revision,machine_role,
                 applied_policy_revision,rights_probe,collection_policy,applied_collection_state,windows_audit,
+                packet_expiry#>'{sli.workstations,foreign_machine_count}' as workstation_foreign_machine_count,
                 (select r.received_at from sli_agent_receipts r
                     where r.agent_id=sli_agents.id and r.module_id<>'sli.heartbeat'
                     order by r.received_at desc limit 1) as last_packet_at,
