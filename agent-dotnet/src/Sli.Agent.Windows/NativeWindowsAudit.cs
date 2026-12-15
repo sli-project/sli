@@ -83,10 +83,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
             ["expected"] = current, ["sddl"] = WithDirectoryMask(name, sddl, DirectoryAuditMask(name, current)) });
     }
 
-    private static JsonObject DomainRootRequest(JsonObject request)
-    {
-        // Fixed, shipped ADSI operation; only JSON data travels on stdin. No RSAT module is required.
-        const string script = """
+    internal const string DomainAuditScript = """
             $ErrorActionPreference = 'Stop'
             [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
             [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -100,7 +97,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     $auth = $auth -bor [DirectoryServices.AuthenticationTypes]::ServerBind
                     $server = 'LDAP://' + [Environment]::MachineName + '/'
                 }
-                $dse = [DirectoryServices.DirectoryEntry]::new(($server + 'RootDSE'), $null, $null, $auth)
+                $dse = [DirectoryServices.DirectoryEntry]::new(($server + 'RootDSE'), [NullString]::Value, [NullString]::Value, $auth)
                 $domain = [string]$dse.Properties['defaultNamingContext'][0]
                 if ([string]::IsNullOrWhiteSpace($domain)) { throw 'domain' }
                 $dn = if ($request.policyContainer -eq $true) { 'CN=Policies,CN=System,' + $domain } else { $domain }
@@ -108,15 +105,14 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     $hostName = [string]$dse.Properties['dnsHostName'][0]
                     if ([Uri]::CheckHostName($hostName) -ne [UriHostNameType]::Dns) { throw 'host' }
                     $server = 'LDAP://' + $hostName + '/'
-                    $container = [DirectoryServices.DirectoryEntry]::new(($server + 'CN=System,' + $domain), $null, $null, $auth)
+                    $container = [DirectoryServices.DirectoryEntry]::new(($server + 'CN=System,' + $domain), [NullString]::Value, [NullString]::Value, $auth)
+                    $container.RefreshCache([string[]]@('distinguishedName'))
                     $step = 'search'
                     $search = [DirectoryServices.DirectorySearcher]::new($container)
                     $search.SearchScope = [DirectoryServices.SearchScope]::OneLevel
                     $search.ReferralChasing = [DirectoryServices.ReferralChasingOption]::None
                     $search.Filter = '(&(objectClass=secret)(cn=BCKUPKEY*))'
-                    $search.SecurityMasks = [DirectoryServices.SecurityMasks]::Sacl
                     [void]$search.PropertiesToLoad.Add('distinguishedName')
-                    [void]$search.PropertiesToLoad.Add('nTSecurityDescriptor')
                     $search.PageSize = 100
                     $results = $search.FindAll()
                     $ids = @(foreach ($result in $results) {
@@ -124,11 +120,11 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                         if ($keyDn -notmatch $request.secretPattern) { continue }
                         # Resolve the immutable journal identity separately. Never fill the whole property cache.
                         $step = 'bind'
-                        $entry = [DirectoryServices.DirectoryEntry]::new(($server + $keyDn), $null, $null, $auth)
+                        $entry = [DirectoryServices.DirectoryEntry]::new(($server + $keyDn), [NullString]::Value, [NullString]::Value, $auth)
                         try {
                             $entry.RefreshCache([string[]]@('objectGUID'))
                             ([Guid]::new([byte[]]$entry.Properties['objectGUID'][0])).ToString('D')
-                        } finally { $entry.Dispose() }
+                        } finally { if ($null -ne $entry) { try { $entry.PSBase.Dispose() } catch {} } }
                         $step = 'search'
                     })
                     if ($request.listBackupKeys) {
@@ -138,9 +134,13 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     $id = ([Guid]::ParseExact($request.backupKey, 'D')).ToString('D')
                     if ($ids -cnotcontains $id) { throw 'conflict' }
                     $dn = '<GUID=' + $id + '>'
+                    $step = 'bind'
+                }
+                $root = [DirectoryServices.DirectoryEntry]::new(($server + $dn), [NullString]::Value, [NullString]::Value, $auth)
+                if ($backup) {
+                    $root.RefreshCache([string[]]@('objectGUID'))
                     $step = 'SACL read'
                 }
-                $root = [DirectoryServices.DirectoryEntry]::new(($server + $dn), $null, $null, $auth)
                 $root.Options.SecurityMasks = [DirectoryServices.SecurityMasks]::Sacl
                 $root.RefreshCache(@('ntSecurityDescriptor'))
                 $security = $root.ObjectSecurity
@@ -159,18 +159,25 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 @{ domain = $domain; identity = $root.Guid.ToString('D'); sddl = $sddl } | ConvertTo-Json -Compress
             } catch {
                 if ($backup) {
-                    @{ step = $step; result = $_.Exception.GetBaseException().HResult } | ConvertTo-Json -Compress
+                    $cause = $_.Exception.GetBaseException()
+                    $type = $cause.GetType().Name
+                    if ($type -cnotin @('COMException','DirectoryServicesCOMException','UnauthorizedAccessException','InvalidOperationException','SecurityException','RuntimeException')) { $type = 'Exception' }
+                    @{ step = $step; result = $cause.HResult; type = $type } | ConvertTo-Json -Compress
                     return
                 }
                 if ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.HResult -eq -2147024891) { exit 5 }
                 exit 1
             }
             finally {
-                if ($null -ne $results) { $results.Dispose() }
-                if ($null -ne $search) { $search.Dispose() }
-                if ($null -ne $container) { $container.Dispose() }
-                if ($null -ne $root) { $root.Dispose() }; if ($null -ne $dse) { $dse.Dispose() } }
+                if ($null -ne $results) { try { $results.Dispose() } catch {} }
+                if ($null -ne $search) { try { $search.Dispose() } catch {} }
+                if ($null -ne $container) { try { $container.PSBase.Dispose() } catch {} }
+                if ($null -ne $root) { try { $root.PSBase.Dispose() } catch {} }
+                if ($null -ne $dse) { try { $dse.PSBase.Dispose() } catch {} } }
             """;
+
+    private static JsonObject DomainRootRequest(JsonObject request)
+    {
         bool backup = request["listBackupKeys"] is not null || request["backupKey"] is not null;
         if (backup) request["secretPattern"] = DcBackupKeyAudit.SecretPattern;
         // Enable SeSecurityPrivilege on the process token before starting ADSI under that token.
@@ -179,7 +186,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
             try { return new SecurityPrivilege(); }
             catch (FileAuditNativeReadException error) when (backup)
             {
-                throw new BackupKeyAuditException("privilege", unchecked((int)(0x80070000u | error.NativeStatus)));
+                throw new BackupKeyAuditException("privilege", unchecked((int)(0x80070000u | error.NativeStatus)), nameof(FileAuditNativeReadException));
             }
         }
         using var privilege = EnablePrivilege();
@@ -187,8 +194,15 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
             FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = new UTF8Encoding(false) } };
-        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) }) process.StartInfo.ArgumentList.Add(arg);
-        if (!process.Start()) throw new AgentException("agent_domain_audit_failed");
+        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(DomainAuditScript)) }) process.StartInfo.ArgumentList.Add(arg);
+        try
+        {
+            if (!process.Start()) throw new AgentException("agent_domain_audit_failed");
+        }
+        catch (Exception error) when (backup && error is not OperationCanceledException)
+        {
+            throw new BackupKeyAuditException("helper start", error.HResult, error.GetType().Name);
+        }
         try
         {
             var errors = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
@@ -200,15 +214,30 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 output.Append(buffer, 0, count);
             }
             process.WaitForExit(); errors.GetAwaiter().GetResult();
+            if (backup) return BackupKeyResponse(process.ExitCode, output.ToString());
             if (process.ExitCode == 5) throw new UnauthorizedAccessException();
             if (process.ExitCode != 0) throw new AgentException("agent_domain_audit_failed");
             var response = JsonNode.Parse(output.ToString().TrimStart('\uFEFF'))!.AsObject();
-            if (backup && response["step"] is { } step)
-                throw new BackupKeyAuditException(step.ToString(), response["result"]!.GetValue<int>());
             return response;
+        }
+        catch (Exception error) when (backup && error is not (BackupKeyAuditException or OperationCanceledException))
+        {
+            throw new BackupKeyAuditException("helper exit", error.HResult, error.GetType().Name);
         }
         finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); process.WaitForExit(); } }
     }
+
+    internal static JsonObject BackupKeyResponse(int exitCode, string output)
+    {
+        if (exitCode != 0)
+            throw new BackupKeyAuditException("helper exit", exitCode is > 0 and <= 65535
+                ? unchecked((int)0x80070000) | exitCode : exitCode);
+        var response = JsonNode.Parse(output.TrimStart('\uFEFF'))!.AsObject();
+        if (response["step"] is { } step)
+            throw new BackupKeyAuditException(step.ToString(), response["result"]!.GetValue<int>(), response["type"]?.ToString());
+        return response;
+    }
+
     private Dictionary<string, string>? _scopedPolicies;
     internal string? ReadbackError { get; private set; }
     private const string CommandKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit";

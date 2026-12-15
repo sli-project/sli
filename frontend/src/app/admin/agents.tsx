@@ -159,12 +159,31 @@ function auditDisabled(agent: AgentItem): number | null {
   const count = rows.filter(missingAuditSetting).length;
   return count || (rows.length && rows.every((row) => row.actual_success !== null && row.actual_failure !== null) ? 0 : null);
 }
+const backupKeySteps = {
+  bind: "agents.dpapi.bind", search: "agents.dpapi.search",
+  "SACL read": "agents.dpapi.read", "SACL write": "agents.dpapi.write",
+  privilege: "agents.dpapi.privilege", "helper start": "agents.dpapi.start", "helper exit": "agents.dpapi.exit",
+} as const;
+function backupKeyFailure(value: unknown) {
+  if (typeof value !== "string" || value.length > 192) return null;
+  const match = /^Windows audit read-back failed\. DPAPI backup key ([A-Za-z ]+) \((?:[A-Za-z]+Exception, |Exception, )?HRESULT (0x[A-F0-9]{8})\)\.$/.exec(value);
+  if (!match || !Object.hasOwn(backupKeySteps, match[1])) return null;
+  return t(backupKeySteps[match[1] as keyof typeof backupKeySteps], { code: match[2] });
+}
 function dcAuditFailure(agent: AgentItem) {
   if (agent.status !== "active" || !agent.collection_policy?.manage_windows_audit) return null;
   const report = agent.windows_audit;
   if (report?.policy_revision !== agent.policy_revision) return null;
   const policy = auditGroupPolicyStatus(report);
   if (policy || !agentHasDcAudit(agent)) return policy;
+  const key = report.dc_settings?.find(item => item.name === "dpapi_backup_key_sacl");
+  if (key && report.management_state === "blocked" && agent.collection_policy.audit_dpapi_backup_key_sacl) {
+    if (key.state === "unavailable" && key.enabled === null) return t("agents.dpapi.notFound");
+    if ("windows_audit_readback_error" in report && ["unknown", "access_denied"].includes(key.state)) {
+      const failure = backupKeyFailure(report.windows_audit_readback_error);
+      if (failure) return failure;
+    }
+  }
   const rows = report.families?.domain_controller?.required.filter((row) => row.subcategory !== "domain_root_sacl");
   if (!rows?.length) return null;
   const missing = rows.filter(missingAuditSetting);

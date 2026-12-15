@@ -673,6 +673,29 @@ it.each([["managed_by_gpo", "agents.auditBlockedByPolicy"], ["unknown", "agents.
     expect(within(row).queryByText(t("agents.auditOffStatus.one", { count: 1 }))).toBeNull();
   });
 
+it.each([
+  ["unavailable", "", "agents.dpapi.notFound"],
+  ["unknown", "Windows audit read-back failed. DPAPI backup key bind (COMException, HRESULT 0x80072020).", "agents.dpapi.bind"],
+  ["unknown", "CN=private", "agents.auditApplyFailed"],
+] as const)("shows a safe DPAPI result for %s (%s)", async (auditState, diagnostic, message) => {
+  const report = { policy_revision: 2, reported_at: "2026-11-20T00:00:00Z", management_state: "blocked" as const,
+    command_line_enabled: null, windows_audit_readback_error: diagnostic,
+    dc_settings: [{ name: "dpapi_backup_key_sacl", enabled: null, state: auditState }],
+    families: { domain_controller: { state: "unknown" as const, non_security_channels: [], required: [{
+      guid: "fixture-logon", subcategory: "logon", success: true, failure: true, actual_success: true, actual_failure: true,
+    }] } } };
+  const controller: AgentItem = { ...agent, last_seen: new Date().toISOString(),
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],
+    collection_policy: { state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120,
+      spool_max_bytes: 67108864, manage_windows_audit: true, audit_dpapi_backup_key_sacl: true },
+    windows_audit: report };
+  state.list.mockResolvedValue({ items: [controller] });
+  mount();
+  const row = (await screen.findByText(controller.host_name!)).closest("tr")!;
+  expect(within(row).getByText(t(message, { code: "0x80072020" }))).toBeTruthy();
+  expect(row.textContent).not.toContain("CN=private");
+});
+
 it("reports the blocking group policy even when the current settings match", async () => {
   const controller: AgentItem = { ...agent, last_seen: new Date().toISOString(),
     assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],

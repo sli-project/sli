@@ -105,6 +105,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         string State(CollectionControl control) => Run(control)["dc_settings"]!.AsArray().OfType<JsonObject>()
             .Single(item => item["name"]!.ToString() == group)["state"]!.ToString();
         Assert.Equal("unavailable", State(enabled));
+        Assert.Equal("DPAPI backup key not found.", _api.BackupError);
         string owned = $"{group}/{Guid.NewGuid():D}", external = $"{group}/{Guid.NewGuid():D}";
         const string other = "S:(AU;FA;RP;;;AU)";
         _api.Secrets[owned] = other;
@@ -135,17 +136,54 @@ public sealed class DcWindowsAuditTests : IDisposable
         const int operationsError = unchecked((int)0x80072020);
         _api.SearchFailure = new System.Runtime.InteropServices.COMException("CN=private", operationsError);
         Assert.Equal("blocked", Run(control)["management_state"]!.ToString());
-        Assert.Equal("Windows audit read-back failed. DPAPI backup key search (HRESULT 0x80072020).", _api.BackupError);
+        Assert.Equal("Windows audit read-back failed. DPAPI backup key search (COMException, HRESULT 0x80072020).", _api.BackupError);
         _api.SearchFailure = null;
         string key = $"{DcAuditPlan.DpapiBackupKey}/{Guid.NewGuid():D}";
         _api.Names[key] = "CN=BCKUPKEY_PREFERRED Secret,CN=System,DC=example,DC=test";
         _api.Secrets[key] = "S:(AU;FA;RP;;;AU)";
         _api.WriteFailure = new BackupKeyAuditException("SACL write", unchecked((int)0x80070005));
         Assert.Equal("blocked", Run(control)["management_state"]!.ToString());
-        Assert.Equal("Windows audit read-back failed. DPAPI backup key SACL write (HRESULT 0x80070005).", _api.BackupError);
+        Assert.Equal("Windows audit read-back failed. DPAPI backup key SACL write (Exception, HRESULT 0x80070005).", _api.BackupError);
         _api.WriteFailure = null;
         Run(control);
         Assert.Null(_api.BackupError);
+    }
+
+    [Fact]
+    public void Directory_entries_use_implicit_credentials_and_safe_cleanup()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string script = WindowsAuditApi.DomainAuditScript;
+        Assert.All(script.Split('\n').Where(line => line.Contains("[DirectoryServices.DirectoryEntry]::new")),
+            line => Assert.Contains("[NullString]::Value, [NullString]::Value, $auth", line));
+        foreach (string name in new[] { "$entry", "$container", "$root", "$dse" })
+        {
+            Assert.Contains(name + ".PSBase.Dispose()", script);
+            Assert.DoesNotContain(name + ".Dispose()", script);
+        }
+        Assert.DoesNotContain("$search.SecurityMasks", script);
+    }
+
+    [Theory]
+    [InlineData("bind")]
+    [InlineData("search")]
+    [InlineData("SACL read")]
+    [InlineData("SACL write")]
+    [InlineData("privilege")]
+    [InlineData("helper start")]
+    [InlineData("helper exit")]
+    public void Backup_helper_failures_reach_readback_without_directory_values(string step)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var output = new JsonObject { ["step"] = step, ["type"] = "CN=private", ["result"] = unchecked((int)0x80072020) };
+        _api.SearchFailure = Assert.Throws<BackupKeyAuditException>(() =>
+        {
+            if (OperatingSystem.IsWindows())
+                WindowsAuditApi.BackupKeyResponse(step == "helper exit" ? 5 : 0, output.ToJsonString());
+        });
+        Run(Profile(DcAuditPlan.DpapiBackupKey));
+        string code = step == "helper exit" ? "80070005" : "80072020";
+        Assert.Equal($"Windows audit read-back failed. DPAPI backup key {step} (Exception, HRESULT 0x{code}).", _api.BackupError);
     }
 
     private JsonObject Run(CollectionControl control, bool extra = false)
