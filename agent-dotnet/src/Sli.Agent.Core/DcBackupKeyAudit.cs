@@ -3,12 +3,24 @@ using System.Text.RegularExpressions;
 
 namespace Sli.Agent.Core;
 
+public interface IBackupKeyAuditDiagnostics
+{
+    void RecordBackupKeyError(string? error);
+}
+
+public sealed class BackupKeyAuditException(string step, int result) : Exception
+{
+    public string Step { get; } = step;
+    public int Result { get; } = result;
+}
+
 public static class DcBackupKeyAudit
 {
     // Match the entire DN. A marker inside another object's name, a nested
     // container or an arbitrary property must never widen the 4662 filter.
+    public const string SecretPattern = @"\ACN=(BCKUPKEY_[a-z0-9_{}-]{1,128})(?: Secret)?,CN=System(?:,DC=[a-z0-9_-]+)+\z";
     private static readonly Regex Secret = new(
-        @"\ACN=(BCKUPKEY_[a-z0-9_{}-]+),CN=System(?:,DC=[a-z0-9_-]+)+\z",
+        SecretPattern,
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
     public static string? ReadObject(string? name, string? type, string? access, string? keywords)

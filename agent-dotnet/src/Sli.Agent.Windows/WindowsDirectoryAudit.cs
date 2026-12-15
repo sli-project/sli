@@ -5,8 +5,12 @@ using Sli.Agent.Core;
 
 namespace Sli.Agent.Windows;
 
-public sealed partial class WindowsAuditApi
+public sealed partial class WindowsAuditApi : IBackupKeyAuditDiagnostics
 {
+    private string? _backupKeyError;
+    void IBackupKeyAuditDiagnostics.RecordBackupKeyError(string? error) => _backupKeyError = error;
+    internal string? BackupKeyError => _backupKeyError;
+
     private sealed record DirectoryMask(string Domain, string Identity, string Sddl, int Mask);
     private readonly Dictionary<string, DirectoryMask> _observed = [];
 
