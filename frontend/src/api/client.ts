@@ -1309,6 +1309,7 @@ export type AgentCollectionHealth = {
     eventlog_diagnostics?: AgentItem["eventlog_diagnostics"];
     collection_interval_seconds?: number;
     data_gaps?: Array<{ module_id?: string; channel?: string; from_utc: string; to_utc: string }>;
+    dc_dropped_packets?: number;
     file_audit_sequence_gap?: { from_sequence: string; to_sequence: string; accepted_at: string };
     completeness?: AgentCollectionCompleteness & { last_accepted_gap_at: string | null };
     state: "current" | "error" | "waiting" | "lagging" | "unknown" | "paused" | "disabled";
@@ -2304,6 +2305,7 @@ export type SetupStatus = {
   steps: SetupStep[];
   report_domain: { key: string; value: string; source: PlatformSetting["source"]; configured_value?: string; suggested_value?: string | null } | null;
   domains: SetupDomain[];
+  ad_snapshot_issues?: { domain: string; observed_at_utc: string; sections: string[] }[] | null;
   domain_controllers: SetupDomainController[];
   domain_controller_source: SetupDomainControllerSource | null;
   sources: SetupSource[];

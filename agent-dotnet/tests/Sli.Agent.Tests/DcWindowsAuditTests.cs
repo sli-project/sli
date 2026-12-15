@@ -12,13 +12,23 @@ public sealed class DcWindowsAuditTests : IDisposable
     private readonly AuditApi _api = new();
     public void Dispose() => Directory.Delete(_directory, true);
 
-    private sealed class AuditApi : IWindowsAuditApi
+    private sealed class AuditApi : IWindowsAuditApi, IBackupKeyAuditDiagnostics
     {
         public Dictionary<string,int> Masks { get; } = [];
         public Dictionary<string,int?> Settings { get; } = new() { [DcAuditPlan.ScriptBlock] = null };
         public List<string> Writes { get; } = [];
         public Dictionary<string, string> Secrets { get; } = [];
-        public Guid[] BackupKeyObjects() => Secrets.Keys.Select(key => Guid.Parse(key.Split('/')[1])).ToArray();
+        public Dictionary<string, string> Names { get; } = [];
+        public Exception? SearchFailure { get; set; }
+        public Exception? WriteFailure { get; set; }
+        public string? BackupError { get; private set; }
+        public void RecordBackupKeyError(string? error) => BackupError = error;
+        public Guid[] BackupKeyObjects()
+        {
+            if (SearchFailure is not null) throw SearchFailure;
+            return Secrets.Keys.Where(key => DcBackupKeyAudit.ReadObject(Names[key], "secret", "0x110", null) != null)
+                .Select(key => Guid.Parse(key.Split('/')[1])).ToArray();
+        }
         public List<string> Reads { get; } = [];
         public string Owner { get; set; } = "ok";
         public string AuditOwner { get; set; } = "ok";
@@ -47,6 +57,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         public string DcSettingOwnership(string name) => Owner;
         public void SetDcSetting(string name, int? expected, int? value)
         {
+            if (Secrets.ContainsKey(name) && WriteFailure is not null) throw WriteFailure;
             Assert.Equal(expected, ReadDcSetting(name));
             Writes.Add(name);
             if (IgnoreWrites) return;
@@ -98,6 +109,9 @@ public sealed class DcWindowsAuditTests : IDisposable
         const string other = "S:(AU;FA;RP;;;AU)";
         _api.Secrets[owned] = other;
         _api.Secrets[external] = "S:(AU;SA;RPCR;;;WD)";
+        _api.Names[owned] = "CN=BCKUPKEY_P Secret,CN=System,DC=example,DC=test";
+        _api.Names[external] = $"CN=BCKUPKEY_{Guid.NewGuid():D} Secret,CN=System,DC=example,DC=test";
+        Assert.Equal(2, _api.BackupKeyObjects().Length);
         Assert.Equal("missing", State(profile));
         Assert.Empty(_api.Writes);
         Assert.Equal("ok", State(enabled));
@@ -110,6 +124,28 @@ public sealed class DcWindowsAuditTests : IDisposable
         Assert.Equal([owned, owned], _api.Writes);
         _api.IgnoreWrites = true;
         Assert.Equal("conflict", State(enabled));
+    }
+
+    [Fact]
+    public void Backup_key_failures_report_only_the_step_and_hresult_and_clear_on_recovery()
+    {
+        var control = CollectionControl.Parse(JsonNode.Parse("""
+            {"manage_windows_audit":true,"dc_audit_groups":["dpapi_backup_key_sacl"],"audit_dpapi_backup_key_sacl":true}
+            """));
+        const int operationsError = unchecked((int)0x80072020);
+        _api.SearchFailure = new System.Runtime.InteropServices.COMException("CN=private", operationsError);
+        Assert.Equal("blocked", Run(control)["management_state"]!.ToString());
+        Assert.Equal("Windows audit read-back failed. DPAPI backup key search (HRESULT 0x80072020).", _api.BackupError);
+        _api.SearchFailure = null;
+        string key = $"{DcAuditPlan.DpapiBackupKey}/{Guid.NewGuid():D}";
+        _api.Names[key] = "CN=BCKUPKEY_PREFERRED Secret,CN=System,DC=example,DC=test";
+        _api.Secrets[key] = "S:(AU;FA;RP;;;AU)";
+        _api.WriteFailure = new BackupKeyAuditException("SACL write", unchecked((int)0x80070005));
+        Assert.Equal("blocked", Run(control)["management_state"]!.ToString());
+        Assert.Equal("Windows audit read-back failed. DPAPI backup key SACL write (HRESULT 0x80070005).", _api.BackupError);
+        _api.WriteFailure = null;
+        Run(control);
+        Assert.Null(_api.BackupError);
     }
 
     private JsonObject Run(CollectionControl control, bool extra = false)

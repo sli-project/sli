@@ -176,17 +176,18 @@ public sealed class UsersMockupContractTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Changes_expose_change_count_observation_and_comparison_interval()
+    public async Task Changes_expose_change_count_observation_and_selected_interval()
     {
         var prior = DateTimeOffset.Parse("2026-10-06T00:00:00Z", CultureInfo.InvariantCulture);
         var current = prior.AddDays(1);
         await Save(1, prior, [User(1, false)]);
         await Save(2, current, [User(1), User(2, false), User(3, null)], publishChanges: true);
-        var data = await Read("tab=changes");
+        var data = await Read($"tab=changes&period=custom&from={Iso(current)}&to={Iso(current.AddDays(1))}");
         var changes = data["collections"]!["changes"]!.AsArray();
         Assert.NotEmpty(changes); Assert.Equal(changes.Count, data.Int("filtered_count"));
         Assert.Contains(changes, r => r.Text("type") == "enabled_changed");
-        Assert.Equal(Iso(prior), data["window"].Text("from_utc")); Assert.Equal(Iso(current), data["window"].Text("to_utc"));
+        Assert.Equal(Iso(current), data["window"].Text("from_utc"));
+        Assert.Equal(Iso(current.AddDays(1)), data["window"].Text("to_utc_exclusive"));
         Assert.All(changes, r => Assert.Equal(Iso(current), r.Text("observed_at_utc")));
     }
 }

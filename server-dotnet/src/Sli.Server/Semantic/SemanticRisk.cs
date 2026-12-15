@@ -370,6 +370,8 @@ internal sealed partial class SemanticProduction
                     if (policy.Risk != "high" || policy.Kind != policy.Selector || policy.Window != Detections.PasswordAttacks.QuietSeconds)
                         throw new InvalidDataException("password_threshold_policy_mismatch");
                     passwordFacts = facts;
+                    if (facts["workstation"] is not null && document.Text("effective_severity") == "medium")
+                        policy = policy with { Risk = "medium", Raw = 40, Points = 40 };
                     if (document.Text("effective_severity") == "critical") policy = policy with { Risk = "critical", Raw = 80, Points = 80 };
                 }
                 if (document.Text("rule_id") == Detections.PasswordAttacks.Success)

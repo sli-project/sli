@@ -39,7 +39,7 @@ internal static class SnapshotChangeStore
             """, ct, ("batch", batch), ("domain", domain), ("family", family), ("observed", observed), ("include_values", includeValues));
 
     internal static async Task WriteAsync(NpgsqlConnection db, NpgsqlTransaction tx, Guid manifest, string batch, long domain, string family, DateTime observed,
-        JsonObject[] history, List<(string? Before, string? After)> values, List<JsonObject> display, string? from, string? to, CancellationToken ct)
+        JsonObject[] history, List<(string? Before, string? After)> values, List<JsonObject> display, string? from, string? to, CancellationToken ct, bool? comparable = null)
     {
         await Execute(db, tx, "select public.create_ad_snapshot_change_partition(@observed)", ct, ("observed", observed));
         var rows = new List<JsonObject>();
@@ -57,6 +57,7 @@ internal static class SnapshotChangeStore
         // Even a pair with zero changes has a verified header. It remains readable
         // after the seven-day source ring expires, without inventing source data.
         var header = new JsonObject { ["count"] = display.Count, ["records_sha256"] = LifecycleJson.Hash(pairs).ToLowerInvariant(), ["from_utc"] = from, ["to_utc"] = to };
+        if (comparable.HasValue) header["comparable"] = comparable.Value;
         rows.Add(new JsonObject { ["record_id"] = LifecycleJson.Hash(new JsonArray(batch, "changes_header", header.DeepClone())).ToLowerInvariant(),
             ["record_kind"] = "changes_header", ["ordinal"] = 0, ["payload_json"] = LifecycleJson.Canonical(header) });
         foreach (var part in rows.Chunk(1000)) {

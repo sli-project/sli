@@ -66,62 +66,155 @@ internal static class AdSnapshotChanges
         if(type.StartsWith("direct_group_",StringComparison.Ordinal)||type.StartsWith("effective_group_",StringComparison.Ordinal)||type=="primary_group_changed")return fields(["privilege"]);
         return FieldCategories.All(p=>fields([p.Key])||!p.Value!.AsArray().Any(k=>k!.ToString()==field));
     }
+    internal static bool Comparable(JsonObject current, JsonObject previous, bool users)
+    {
+        // The caller binds the domain and family. Collector updates do not change the population.
+        string collection = users ? "users" : "objects";
+        return current[collection] is JsonArray && previous[collection] is JsonArray
+            && current["metadata"] is JsonObject now && previous["metadata"] is JsonObject prior
+            && previous.Text("schema_version") == current.Text("schema_version")
+            && prior.Text("schema_version") == now.Text("schema_version")
+            && prior.Text("contract_id") == now.Text("contract_id")
+            && string.Equals(prior.Text("search_base"), now.Text("search_base"), StringComparison.OrdinalIgnoreCase);
+    }
+
+    static async Task<JsonObject?> LoadSnapshot(NpgsqlConnection db, long domain, string manifest, string family, CancellationToken ct)
+    {
+        bool users = family == "users_v2";
+        string table = users ? "users_report_v2_snapshots" : "computers_v6_source_snapshots";
+        string id = users ? "snapshot_id" : "snapshot_uuid";
+        var rows = await AdJson.ReadAsync(db, $"""
+            select snap.payload_json::text as payload, encode(s.payload_sha256,'hex') as hash
+            from ad_snapshot_manifest_sources s
+            join {table} snap on snap.domain_id=$1 and snap.{id}::text=s.source_id and snap.payload_sha256=s.payload_sha256
+            where s.manifest_id=$2 and s.family=$3
+            """, ct, domain, Guid.Parse(manifest), family);
+        if (rows.SingleOrDefault()?.Text("payload") is not {} text) return null;
+        var snapshot = JsonNode.Parse(text)!.AsObject();
+        if (AdJobPlugin.Digest(snapshot) != rows[0].Text("hash")) throw new InvalidDataException("ad_snapshot_hash_mismatch");
+        return snapshot;
+    }
+
+    // Select neighbours before applying the window. The first observation can have a
+    // predecessor outside the window. Confirmations survive expiry of the raw snapshots.
+    static Task<List<JsonObject>> Pairs(NpgsqlConnection db, long domain, string family, AdPeriod period, CancellationToken ct)
+        => AdJson.ReadAsync(db, """
+            with live as (
+                select m.manifest_id, s.observed_at_utc, s.source_state,
+                    lag(m.manifest_id) over slots as prior_id,
+                    lag(s.observed_at_utc) over slots as prior_at,
+                    lag(s.source_state) over slots as prior_state
+                from ad_snapshot_manifests m
+                left join ad_snapshot_manifest_sources s on s.manifest_id=m.manifest_id and s.family=$2
+                where m.domain_id=$1
+                window slots as (order by m.slot_start_utc,m.manifest_id)
+            ), retained as (
+                select manifest_id,previous_manifest_id,coverage_state,observed_at,batch_id
+                from ad_snapshot_history_confirmations
+                where domain_id=$1 and family=$2 and previous_manifest_id is not null
+            )
+            select coalesce(l.manifest_id,h.manifest_id)::text as manifest_id,
+                l.observed_at_utc,l.source_state,l.prior_id::text,l.prior_at,l.prior_state,
+                h.previous_manifest_id::text as published_prior,h.coverage_state
+            from live l full join retained h using(manifest_id)
+            where (l.observed_at_utc >= $3 and l.observed_at_utc < $4)
+               or (l.manifest_id is null and exists (
+                   select 1 from ad_snapshot_change_history header
+                   where header.manifest_id=h.manifest_id and header.domain_id=$1 and header.family=$2
+                     and header.batch_id=h.batch_id and header.observed_at=h.observed_at and header.record_kind='changes_header'
+                     and (header.payload_json::jsonb->>'to_utc' is null
+                          or (header.payload_json::jsonb->>'to_utc')::timestamptz >= $3
+                         and (header.payload_json::jsonb->>'to_utc')::timestamptz < $4)
+               ))
+            order by l.observed_at_utc desc nulls last,manifest_id
+            """, ct, domain, family, period.Start, period.End);
+
     public static async Task<JsonObject> ReadAsync(NpgsqlConnection db,AdV2Request request,List<JsonObject> sources,Func<IEnumerable<string>,bool> fields,CancellationToken ct,IConfiguration? config=null)
     {
         bool users=request.Key=="ad.users.v2";var changes=new List<JsonObject>();var missing=new List<string>();bool partial=false;
         Guid? computer = null;
         if (!users && request.Params.Text("object_guid") is {} rawGuid)
             computer = Guid.TryParse(rawGuid, out var guid) ? guid : throw new AdInputException("report_parameter_invalid:object_guid");
-        var fromTimes=new List<string>();var toTimes=new List<string>();
-        var nowUtc = DateTimeOffset.UtcNow;
+        var end = AdInventoryRows.Date(request.Params["period"]?["to_utc"]) ?? DateTimeOffset.UtcNow;
+        var start = AdInventoryRows.Date(request.Params["period"]?["from_utc"]) ?? end.AddDays(users ? -7 : -30);
+        var period = new AdPeriod(start, end);
+        string family = users ? "users_v2" : "computers_v6";
+        bool readStored = config is not null && SnapshotChangeStore.PostgresReads(config);
         foreach(var source in sources)
         {
             if (computer is {} target && request.Action == "view" && source["snapshot"]?["objects"] is JsonArray currentObjects)
             {
                 var account = currentObjects.OfType<JsonObject>()
                     .FirstOrDefault(row => Guid.TryParse(row.Text("objectGuid"), out var candidate) && candidate == target);
-                var period = new AdPeriod(nowUtc.AddDays(-30), nowUtc);
                 long domain = source.Int("domain_id");
                 if (account?.Text("sid") is {} sid)
                     changes.AddRange(await ComputerMembershipAsync(db, request, target, account, sid, domain, period, ct, config));
                 if (account?.Text("dnsHostName") is { Length: > 0 } hostname)
                     changes.AddRange(await ComputerHostChangesAsync(db, request.Access, target, hostname, domain, period, ct, config));
             }
-            string family = users ? "users_v2" : "computers_v6";
-            var previous=await AdV2Store.PreviousSnapshot(db,source,family,ct,forChanges:true);
-            var currentAt=AdInventoryRows.Date(source["observed_at_utc"]);var previousAt=AdInventoryRows.Date(previous?["observed_at_utc"]);
-            if(source["snapshot"] is not JsonObject now||previous?["snapshot"] is not JsonObject prior||currentAt is null||previousAt is null||currentAt<=previousAt){missing.Add(source.Text("fqdn")??source.Int("domain_id").ToString());continue;}
-            partial|=source.Text("source_state")!="complete"||previous.Text("source_state")!="complete";
-            if(config is not null && SnapshotChangeStore.PostgresReads(config)
-                && await SnapshotChangeStore.DisplayAsync(db,Guid.Parse(source.Text("manifest_id")!),source.Int("domain_id"),family,ct) is {} stored)
+            long domainId = source.Int("domain_id");
+            var pairs = await Pairs(db, domainId, family, period, ct);
+            bool compared = false, unavailable = false;
+            string? cachedId = source.Text("manifest_id");
+            JsonObject? cached = source["snapshot"] as JsonObject;
+            foreach (var pair in pairs)
             {
-                changes.AddRange(stored.Items.Where(r=>!users||Visible(r,fields)));
-                if(users){if(stored.Header.Text("from_utc") is {} from)fromTimes.Add(from);if(stored.Header.Text("to_utc") is {} to)toTimes.Add(to);}
-                continue;
-            }
-            // Publication can lag behind ingestion. Compare the verified pair in
-            // the report's read-only transaction without writing history.
-            if(users)
-            {
-                if(prior["metadata"].Text("observed_at") is {} from)fromTimes.Add(from);
-                if(now["metadata"].Text("observed_at") is {} to)toTimes.Add(to);
-                if (!fields(["identity_basic", "technical", "security", "privilege", "contact", "hr"]))
+                string id = pair.Text("manifest_id")!;
+                string? priorId = pair.Text("prior_id");
+                var at = AdInventoryRows.Date(pair["observed_at_utc"]);
+                var previousAt = AdInventoryRows.Date(pair["prior_at"]);
+                if (priorId is not null && (previousAt is null || previousAt >= at)) { unavailable = true; continue; }
+                var stored = readStored ? await SnapshotChangeStore.DisplayAsync(db, Guid.Parse(id), domainId, family, ct) : null;
+                if (stored is not null && pair.Text("published_prior") is {} predecessor && priorId is not null && priorId != predecessor)
+                    stored = null;
+                at ??= AdInventoryRows.Date(stored?.Header["to_utc"]) ?? AdInventoryRows.Date(stored?.Items.FirstOrDefault()?["observed_at_utc"]);
+                if (at is null || at < start || at >= end) continue;
+                bool? compatible = AdInventoryRows.Bool(stored?.Header["comparable"]);
+                if (compatible == false) { unavailable = true; continue; }
+
+                List<JsonObject> items;
+                if (stored is {} set && (compatible == true || priorId is null && pair.Text("published_prior") is not null))
+                    items = set.Items;
+                else
                 {
-                    var redact = AdInventoryRows.UserRedactor(fields);
-                    now = now.DeepClone().AsObject();
-                    prior = prior.DeepClone().AsObject();
-                    foreach (var snapshot in new[] { now, prior })
-                        foreach (var user in snapshot["users"]!.AsArray().OfType<JsonObject>()) redact(user);
+                    // Pending publication or a legacy header with no compatibility decision.
+                    if (priorId is null) { unavailable = true; continue; }
+                    var now = id == cachedId ? cached : await LoadSnapshot(db, domainId, id, family, ct);
+                    var prior = await LoadSnapshot(db, domainId, priorId, family, ct);
+                    cached = prior;
+                    cachedId = priorId;
+                    if (now is null || prior is null || !Comparable(now, prior, users)) { unavailable = true; continue; }
+                    if (stored is {} legacy) items = legacy.Items;
+                    else if (users)
+                    {
+                        if (!fields(["identity_basic", "technical", "security", "privilege", "contact", "hr"]))
+                        {
+                            var redact = AdInventoryRows.UserRedactor(fields);
+                            now = now.DeepClone().AsObject();
+                            prior = prior.DeepClone().AsObject();
+                            foreach (var snapshot in new[] { now, prior })
+                                foreach (var user in snapshot["users"]!.AsArray().OfType<JsonObject>()) redact(user);
+                        }
+                        items = CompareUsers(now, prior).Select(SnapshotChangeStore.DisplayItem).ToList();
+                    }
+                    else items = CompareComputers(now, prior, domainId, source.Text("fqdn"), at.Value)
+                        .Select(SnapshotChangeStore.DisplayItem).ToList();
                 }
-                foreach(var row in CompareUsers(now,prior).Where(r=>Visible(r,fields)))
+
+                compared = true;
+                partial |= priorId is null ? pair.Text("coverage_state") != "complete"
+                    : pair.Text("source_state") != "complete" || pair.Text("prior_state") != "complete";
+                foreach (var row in items.Where(r => !users || Visible(r, fields)))
                 {
-                    row["observed_at_utc"]=now["metadata"]?["observed_at"]?.DeepClone();
-                    row["domain_id"]=source["domain_id"]?.DeepClone();
-                    row["domain_name"]=source["fqdn"]?.DeepClone();
-                    changes.Add(SnapshotChangeStore.DisplayItem(row));
+                    row["domain_id"] = source["domain_id"]!.DeepClone();
+                    row["domain_name"] = source.Text("fqdn");
+                    row["observed_at_utc"] = Iso(at.Value);
+                    if (!users) row["row_id"] = id + ":" + row.Text("row_id");
+                    changes.Add(row);
                 }
             }
-            else changes.AddRange(CompareComputers(now,prior,source.Int("domain_id"),source.Text("fqdn"),currentAt.Value).Select(SnapshotChangeStore.DisplayItem));
+            if (!compared && (unavailable || source["snapshot"] is null || source["observed_at_utc"] is null))
+                missing.Add(source.Text("fqdn") ?? domainId.ToString());
         }
         if (computer is {} selected)
             changes = changes.Where(row => Guid.TryParse(row.Text("object_guid"), out var candidate) && candidate == selected).ToList();
@@ -129,20 +222,20 @@ internal static class AdSnapshotChanges
         bool noPair = missing.Count == sources.Count && changes.Count == 0;
         bool hasSnapshot = sources.Any(s => s["snapshot"] is JsonObject);
         string state = noPair && !hasSnapshot ? "not_collected" : partial || missing.Count > 0 ? "partial"
-            : sources.Any(s=>s.Time("observed_at_utc")<DateTimeOffset.UtcNow.AddDays(-1)) ? "stale" : changes.Count>0 ? "ok" : "empty";
+            : sources.Any(s=>AdInventoryRows.Date(s["observed_at_utc"])<DateTimeOffset.UtcNow.AddDays(-1)) ? "stale" : changes.Count>0 ? "ok" : "empty";
         var coverage=AdV2Store.Coverage(sources);
         coverage["comparison_missing_domains"]=Array(missing);
-        coverage["history_mode"]="latest_compatible_agent_pair";
+        coverage["history_mode"]="period_compatible_pairs";
         if (noPair) coverage["reason"] = hasSnapshot ? "history_missing" : "snapshot_history_not_collected";
-        var result=AdV2Store.Result(request.Key,state,changes,coverage);
-        if(users)
-        {
-            AdV2Store.Page(result,request,changes);
-            result["window"]=new JsonObject{["from_utc"]=fromTimes.Order(StringComparer.Ordinal).FirstOrDefault(),["to_utc"]=toTimes.Order(StringComparer.Ordinal).FirstOrDefault()};
-        }
+        changes = changes.OrderByDescending(r => r.Time("observed_at_utc"))
+            .ThenByDescending(r => r.Text("row_id"), StringComparer.Ordinal).ToList();
+        var result = AdV2Store.Result(request.Key, state, coverage: coverage);
+        result["window"] = period.Bounds;
+        result["window"]!["to_utc"] = Iso(end);
+        if (users) AdV2Store.Page(result, request, changes);
         else
         {
-            changes=changes.OrderByDescending(r=>r.Text("observed_at_utc"),StringComparer.Ordinal).ThenByDescending(r=>r.Text("row_id"),StringComparer.Ordinal).ToList();int offset=0;
+            int offset=0;
             if(request.Cursor is {} cursor){int index=changes.FindIndex(r=>r.Text("row_id")==cursor);if(index<0)throw new AdInputException("computer_changes_cursor_invalid");offset=index+1;}
             var page=changes.Skip(offset).Take(request.Limit).ToArray();bool more=offset+page.Length<changes.Count;result["items"]=Array(page);result["filtered_count"]=changes.Count;result["has_more"]=more;result["next_cursor"]=more?page[^1].Text("row_id"):null;
         }

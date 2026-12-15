@@ -199,6 +199,9 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
         Assert.Equal("computer_changes_cursor_invalid", (await Assert.ThrowsAsync<AdInputException>(() => data.Read(request with { Domains = [2], Cursor = first["items"]![0]!["row_id"]!.ToString() }))).Message);
 
         await PostCollectionPostgres.Sql(data.Db, "delete from ad_snapshot_manifests where domain_id=2 and slot_start_utc=(select min(slot_start_utc) from ad_snapshot_manifests where domain_id=2)", Ct);
+        // A verified set survives raw snapshot expiry. Without that set a lone snapshot has no comparison.
+        Assert.Single((await data.Read(Request()))["items"]!.AsArray());
+        await PostCollectionPostgres.Sql(data.Db, "delete from ad_snapshot_change_history where domain_id=2", Ct);
         var missing = await data.Read(Request());
         Assert.Equal("partial", missing["state"]!.ToString());
         Assert.Equal("history_missing", missing["state_details"]!["reason"]!.ToString());
@@ -416,7 +419,7 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
         internal async Task Seed(long domain, JsonObject obj, DateTimeOffset? at = null, int count = 1, bool publishChanges = false)
         {
             var stamp = at ?? Stamp;
-            await using var clean = new NpgsqlCommand("delete from ad_snapshot_manifest_sources where manifest_id in(select manifest_id from ad_snapshot_manifests where domain_id=@domain); delete from ad_snapshot_manifests where domain_id=@domain; delete from computers_v6_source_snapshots where domain_id=@domain; delete from ad_context_entity_aliases where domain_id=@domain", db);
+            await using var clean = new NpgsqlCommand("delete from ad_snapshot_history_confirmations where domain_id=@domain; delete from ad_snapshot_change_history where domain_id=@domain; delete from ad_snapshot_manifest_sources where manifest_id in(select manifest_id from ad_snapshot_manifests where domain_id=@domain); delete from ad_snapshot_manifests where domain_id=@domain; delete from computers_v6_source_snapshots where domain_id=@domain; delete from ad_context_entity_aliases where domain_id=@domain", db);
             clean.Parameters.AddWithValue("domain", domain); await clean.ExecuteNonQueryAsync(Ct);
             for (int slot = 0; slot < 2; slot++)
             {

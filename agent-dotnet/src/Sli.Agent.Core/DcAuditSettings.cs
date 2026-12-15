@@ -111,13 +111,17 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         bool inspectKeys = control?.DcAuditGroups?.Contains(DcAuditPlan.DpapiBackupKey) == true;
         bool enableKeys = inspectKeys && control is { ManageWindowsAudit: true, AuditDpapiBackupKeySacl: true };
         bool ownsKeys = state?.Any(entry => DcAuditPlan.IsBackupKeyObject(entry.Key)) == true;
+        var diagnostics = api as IBackupKeyAuditDiagnostics;
+        diagnostics?.RecordBackupKeyError(null);
         if (inspectKeys || ownsKeys)
         {
             string status;
             bool? enabled = null;
+            string step = "journal";
             try
             {
                 if (state is null) throw new InvalidDataException();
+                step = "search";
                 var keys = api.BackupKeyObjects().Select(id => $"{DcAuditPlan.DpapiBackupKey}/{id:D}").ToHashSet();
                 // Never apply a saved removal to a replacement with the same CN.
                 bool missing = state.Any(entry => DcAuditPlan.IsBackupKeyObject(entry.Key) && !keys.Contains(entry.Key));
@@ -127,9 +131,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 {
                     bool owned = state.ContainsKey(key);
                     if (!inspectKeys && !owned) continue;
+                    step = "SACL read";
                     int? current = api.ReadDcSetting(key);
                     if (!Valid(key, current)) throw new InvalidDataException();
                     bool? present = current == 1;
+                    step = "SACL write";
                     var result = enableKeys || owned ? Apply(state, key, enableKeys, current, out present)
                         : present == true ? "ok" : "missing";
                     all &= present == true;
@@ -141,9 +147,19 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                     if (!all) status = ownsKeys && !enableKeys ? "restored" : "missing";
                 }
             }
-            catch (UnauthorizedAccessException) { status = "access_denied"; }
-            catch (NotSupportedException) { status = "unavailable"; }
-            catch (Exception error) when (error is not OperationCanceledException) { status = "unknown"; }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                int result = error.HResult;
+                if (error is BackupKeyAuditException failure)
+                {
+                    result = failure.Result;
+                    if (failure.Step is "bind" or "search" or "SACL read" or "SACL write" or "privilege")
+                        step = failure.Step;
+                }
+                diagnostics?.RecordBackupKeyError($"Windows audit read-back failed. DPAPI backup key {step} (HRESULT 0x{result:X8}).");
+                status = result == unchecked((int)0x80070005) ? "access_denied"
+                    : error is NotSupportedException ? "unavailable" : "unknown";
+            }
             if ((enableKeys || ownsKeys) && status is not ("ok" or "restored")) blocked = true;
             if (inspectKeys)
                 rows.Add(new JsonObject { ["name"] = DcAuditPlan.DpapiBackupKey, ["state"] = status, ["enabled"] = enabled });

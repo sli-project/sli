@@ -152,7 +152,7 @@ export function apiParams(definition: ReportDefinitionDto, values: FilterValues,
   if (definition.key === "security.events.chains" && options.view === "events") {
     for (const key of ["caller", "failure_code", "min_repeats", "failure_window", "persistence_type", "persistence_path", "persistence_change", "persistence_rarity", "activity_type", "minimum_delay", "revocation_window", "identity_scope"]) params.delete(key);
   }
-  if (definition.key === "ad.computers.v6" || definition.key === "ad.gpo.v2" && options.view !== "changes") {
+  if ((definition.key === "ad.computers.v6" || definition.key === "ad.gpo.v2") && options.view !== "changes") {
     for (const key of ["period", "from", "to"]) params.delete(key);
   }
   params.set("tz", options.timeZone);
@@ -165,7 +165,7 @@ export function apiParams(definition: ReportDefinitionDto, values: FilterValues,
 export function valuesReady(definition: ReportDefinitionDto, values: FilterValues, view?: string): boolean {
   if (definition.key === "security.events.chains" && ["persistence-changes", "account-revocation", "lockout-recurring", "chains"].includes(view ?? "") && !values.domain) return false;
   return definition.params.every((param) => {
-    if (param.kind === "period" && (definition.key === "ad.computers.v6" || definition.key === "ad.gpo.v2" && view !== "changes")) return true;
+    if (param.kind === "period" && (definition.key === "ad.computers.v6" || definition.key === "ad.gpo.v2") && view !== "changes") return true;
     const value = values[param.key];
     if (param.kind === "period") {
       const period = value as PeriodValue | undefined;
