@@ -220,13 +220,15 @@ it("resets the selected user's password through the existing endpoint after moda
   expect(confirmSpy).not.toHaveBeenCalled();
 });
 
-it.each(["ru", "en"] as const)("keeps all returned audit rows, translates known actions and shows an unknown action's code in %s", async locale => {
+it.each(["ru", "en"] as const)("keeps uncollapsed records and hides unknown codes in %s", async locale => {
   setLocale(locale);
   const user = userEvent.setup();
   mount();
   await screen.findByText("synthetic.admin");
   await user.click(screen.getByRole("tab", { name: t("access.people.audit.title") }));
-  const unknown = await screen.findByText("future_action");
+  await user.click(await screen.findByRole("checkbox", { name: t("journal.collapse") }));
+  const unknown = await screen.findByText(locale === "ru" ? "Действие в SLI" : "Action in SLI");
+  expect(screen.queryByText("future_action")).toBeNull();
   const table = screen.getByRole("table", { name: t("access.people.audit.title") });
   expect(within(table).getAllByRole("row")).toHaveLength(audit.length + 1);
   expect(within(table).getAllByText(t("access.audit.actions.platform_setting_update"))).toHaveLength(24);
@@ -370,4 +372,24 @@ it("localizes audit outcome and event families and omits raw internal IDs", asyn
   await user.click(within(dialog).getByRole("button", { name: t("drawer.close") }));
   await user.click(screen.getByText(t("access.audit.actions.platform_setting_update")).closest("tr")!);
   expect(within(screen.getByRole("dialog")).getByText(t("operations.actions.sectionStatusFailed"))).toBeTruthy();
+});
+
+it.each(["en", "ru"] as const)("combines visible journal twins without exposing hidden keys in %s", async locale => {
+  setLocale(locale);
+  const review = { ...audit[0], action: "workstation_software_review_changed", target_type: "workstation_software_change", target_key: "change-a" };
+  const setting = { ...audit[2], target_type: "platform_setting", target_key: "windows_auth.distributed_min_sources" };
+  const original = state.fetch.getMockImplementation()!;
+  state.fetch.mockImplementation((url: string, init?: RequestInit) => url.includes("collapse=1")
+    ? response({ items: [review, { ...review, id: 2, target_key: "change-b" }, setting,
+      { ...setting, id: 4, details_json: { plugin_id: "sli.ad" }, reason: "different" }] }) : original(url, init));
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: t("access.people.audit.title") }));
+  const table = within(await screen.findByRole("table", { name: t("access.people.audit.title") }));
+  for (const action of [locale === "ru" ? "Отмечено ПО рабочих станций" : "Workstation software review changed",
+    t("access.audit.actions.platform_setting_update")]) {
+    const row = table.getByText(action).closest("tr")!;
+    expect(within(row).getByRole("cell", { name: "2" })).toBeTruthy();
+  }
+  expect(table.getByText("Active Directory · " + t("platformSettings.spray.distributed_min_sources.title"))).toBeTruthy();
+  expect(table.queryByText(/workstation_software_review_changed|change-[ab]/)).toBeNull();
 });
