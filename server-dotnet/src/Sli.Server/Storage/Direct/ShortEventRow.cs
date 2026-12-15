@@ -29,6 +29,18 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             && string.Equals(projection.Channel, WorkstationDevice.Channel, StringComparison.OrdinalIgnoreCase)
             && string.Equals(projection.Provider, WorkstationDevice.Provider, StringComparison.OrdinalIgnoreCase)
             ? WorkstationDevice : catalog.Find(projection);
+        bool protection = workstation && (WorkstationPolicy.DefenderIds.Contains(projection.EventKind)
+            || WorkstationPolicy.AppIds.Contains(projection.EventKind));
+        if (protection)
+        {
+            if (!WorkstationPolicy.MatchesProtection(projection.EventKind, projection.Channel, projection.Provider)) return null;
+            meaning = new EventStorageDefinition(projection.EventKind, projection.Channel, projection.Provider, "Workstation protection", "fact", [
+                new("SourceFile", ["Path", "FilePath", "FileName", "File Name", "FullFilePath", "PackageName", "Process Name"], 512),
+                new("ThreatName", ["Threat Name", "ThreatName"], 256),
+                new("ActionError", ["Error Code", "ErrorCode"], 32),
+                new("ActionStatus", ["Action Status", "ActionStatus"], 64)
+            ]) { ActorFields = ["Detection User", "Remediation User", "TargetUser", "User", "UserName", "UserId", "$user_id"], ActorDomainFields = [] };
+        }
         bool session = WorkstationSessions.EventIds.Contains(projection.EventKind);
         if (session)
         {
@@ -89,6 +101,10 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         // parser exposes only its top-level wrapper. Keep only named leaves.
         if (row["xml"] is JsonValue xml && xml.TryGetValue<string>(out var native)) {
             var root = EventXml.ParseBounded(native);
+            if (protection)
+                foreach (var field in root.Elements(XName.Get("UserData", EventXml.Namespace)).Descendants()
+                    .Where(field => !field.HasElements && field.Name.LocalName is "FilePath" or "FileName" or "PackageName" or "TargetUser" or "UserId"))
+                    data.TryAdd(field.Name.LocalName, field.Value);
             if (!workstation && projection.EventKind is 5136 or 5137 or 5141 or 6144 or 6145 or 1058)
                 policy = GpoEventIdentity.Project(root, projection.EventKind, projection.Channel, projection.Provider);
             machine = Bound(root.Element(XName.Get("System", EventXml.Namespace))?.Element(XName.Get("Computer", EventXml.Namespace))?.Value, limit);
@@ -172,6 +188,14 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             return JsonSerializer.Serialize(values);
         }
         var fields = meaning.Fields.ToDictionary(f => f.Name, f => Pick(f.Sources, f.MaxLength), StringComparer.Ordinal);
+        if (protection && projection.EventKind == 1117)
+        {
+            string? error = fields["ActionError"];
+            if (fields["ActionStatus"]?.ToLowerInvariant() is "failed" or "failure" or "false"
+                || error is not null && uint.TryParse(error.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? error[2..] : error,
+                    System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var code) && code != 0)
+                fields["ActionFailed"] = "true";
+        }
         // Only the signed packet context can attest a GUID, never native EventData.
         if (backupKeyGuid is not null) fields["BackupKeyGuid"] = backupKeyGuid;
         if (workstation && projection.EventKind == 4688)

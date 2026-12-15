@@ -414,7 +414,7 @@ internal static partial class JournalPage
                 or {ServiceControl("channel", "provider_name", "event_id", workstation)}
                 or lower(channel) like '%taskscheduler%',false)
             """ : "false";
-        string workstationFields = workstation && security ? """
+        string workstationFields = workstation && security ? $$"""
             case when event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing' then
                 case event.event_id when 4688 then jsonb_strip_nulls(jsonb_build_object(
                     'image_path',left(nullif(btrim(event.fields->>'NewProcessName'),'-'),256),
@@ -425,6 +425,9 @@ internal static partial class JournalPage
                 when 6416 then jsonb_strip_nulls(jsonb_build_object(
                     'device_name',left(event.fields->>'DeviceDescription',512),
                     'device_class',left(coalesce(event.fields->>'ClassName',event.fields->>'ClassId'),512))) end
+            when event.event_id in (1116,1117,1118,1119,5001,5007,5010,5012,5013,8002,8003,8004,8005,8006,8007,8021,8022,8023,8024,8025,8028,8029,3076,3077,3089)
+                then jsonb_strip_nulls(jsonb_build_object('source_file',left(event.fields->>'SourceFile',512),
+                    'threat',left(event.fields->>'ThreatName',256),'account',{{(accounts ? "left(event.actor,256)" : "null::text")}}))
             end
             """ : "null::jsonb";
         string stationCode = accounts ? "native.native_code" : """

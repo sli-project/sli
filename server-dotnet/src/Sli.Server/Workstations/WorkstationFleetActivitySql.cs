@@ -180,7 +180,7 @@ internal static partial class WorkstationActivityReader
         )
         select {{ActivityColumns}} from (select s.station_key,s.identities,event.* from scopes s
         cross join lateral (
-            select * from ({{FleetPartitionSource("h.event_kind in (1102,4719,4732,7045) and h.time_created_utc>=@p1 and h.time_created_utc<@p2", includeDaily ? """
+            select * from ({{FleetPartitionSource("h.event_kind in (1102,4719,4732,7045,1117,1118,1119,5001,5010,5012,5013) and h.time_created_utc>=@p1 and h.time_created_utc<@p2", includeDaily ? """
                 d.event_kind in (1102,4719) and d.first_seen_utc>=@p1 and d.last_seen_utc<@p2
                 and d.day>=(@p1 at time zone 'UTC')::date and d.day<=(@p2 at time zone 'UTC')::date
                 """ : null)}}) recent offset 0

@@ -90,7 +90,16 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                 var lookup = source.Copy();
                 lookup["provider_name"] = catalogKey.Provider;
                 lookup["channel"] = catalogKey.Channel;
-                if (EventListProjection.ExactTitleEntry(lookup) is { } entry)
+                if (identity.EventId is > 0 and <= 65535 && Sli.Agent.Core.WorkstationPolicy.MatchesProtection(
+                    (int)identity.EventId, catalogKey.Channel, catalogKey.Provider))
+                {
+                    string code = $"events.semantic.{catalogKey.Channel}:{catalogKey.Provider}:{identity.EventId}.title";
+                    title = ReportResult.Message("events.catalog_title");
+                    var russian = ReportResult.Message(code, false).Text("text");
+                    title["params"] = new JsonObject { ["ru"] = russian, ["en"] = ReportResult.Message(code, true).Text("text") };
+                    title["text"] = russian;
+                }
+                else if (EventListProjection.ExactTitleEntry(lookup) is { } entry)
                 {
                     string code = $"events.semantic.{entry["channel"]}:{entry["provider_name"]}:{identity.EventId}.title";
                     string english = ReportResult.Message(code, true).Text("text");
@@ -262,6 +271,10 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
         }
         if (code is 4778 or 4779 && fields.Text("session_kind") is "console" or "rdp_label" or "unknown")
             result["session_kind"] = fields.Text("session_kind");
+        if (exact && code is > 0 and <= 65535 && (Sli.Agent.Core.WorkstationPolicy.DefenderIds.Contains((int)code)
+            || Sli.Agent.Core.WorkstationPolicy.AppIds.Contains((int)code)))
+            foreach (string key in new[] { "source_file", "threat", "account" })
+                if (fields.Text(key) is { Length: > 0 } detail) result[key] = detail;
         if (code == 6416)
             foreach (string field in new[] { "device_name", "device_class" })
                 if (fields.Text(field) is { Length: > 0 } value) result[field] = value;

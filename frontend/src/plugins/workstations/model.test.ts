@@ -102,3 +102,9 @@ it("uses only approved single-session labels from workstation Security events", 
   expect(result.map(value => value.sessionKind)).toEqual(["rdp_label", "console", undefined, undefined, undefined]);
   expect(JSON.stringify(result)).not.toContain("untrusted");
 });
+
+it("keeps workstation protection details separate from process launches", () => {
+  const [row] = eventRows([{ id: 1, event_id: 1116, event_count: 1, time_created_utc: "2026-12-15T01:00:00Z",
+    workstation_event: { source_file: "sample.exe", threat: "Example", account: "alice" } }]);
+  expect(row).toMatchObject({ sourceFile: "sample.exe", threat: "Example", account: "alice", imagePath: null });
+});

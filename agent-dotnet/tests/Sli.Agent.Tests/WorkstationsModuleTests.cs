@@ -8,6 +8,46 @@ namespace Sli.Agent.Tests;
 
 public sealed class WorkstationsModuleTests
 {
+    [Fact]
+    public void JournalQueriesRespectProtectionSelectionAndExclusions()
+    {
+        foreach (var log in WorkstationAppControl.JournalLogs.Append(
+            new WorkstationAppControl.Log("defender", WorkstationDefender.Channel, WorkstationDefender.Provider, WorkstationPolicy.DefenderIds)))
+        foreach (var id in log.Ids)
+        {
+            var config = new JsonObject { ["allow_event_ids"] = new JsonArray(id) };
+            bool Selected()
+            {
+                var policy = WorkstationPolicy.Parse(config);
+                return policy.EnabledChannels.Contains(log.Channel) && EventQueries.BuildWorkstation(log.Channel,
+                    new ChannelProgress(31, "<BookmarkList/>", "g"), policy).Contains($"EventID={id}", StringComparison.Ordinal);
+            }
+            Assert.True(Selected());
+            config["families"] = new JsonObject { ["protection"] = false };
+            Assert.False(Selected());
+            config.Remove("families");
+            config["deny_event_ids"] = new JsonArray(id);
+            Assert.False(Selected());
+        }
+    }
+
+    [Fact]
+    public void ApplicationBookmarksSurviveDeselectionWithoutReadingExcludedChannels()
+    {
+        var config = new JsonObject { ["allow_event_ids"] = new JsonArray(8003) };
+        var log = WorkstationAppControl.JournalLogs.Single(item => item.Ids.Contains(8003));
+        var selected = new WorkstationsModule(Helpers.HostId, WorkstationPolicy.Parse(config),
+            new RowsSource([Native(8003, 12, log.Channel, log.Provider, ("FilePath", "sample.exe"))]));
+        var sample = selected.Collect(null, Helpers.Now, log.Channel).Sample!;
+        Assert.Single(sample.Payload["records"]!.AsArray());
+        config["allow_event_ids"] = new JsonArray(4624);
+        var source = new RecordingSource();
+        var changed = new WorkstationsModule(Helpers.HostId, WorkstationPolicy.Parse(config), source);
+        var next = changed.Collect(new CapturedPosition(sample.Generation, sample.CursorAfter), Helpers.Now).Sample!;
+        Assert.Equal(["Security"], source.Channels);
+        Assert.Equal("bookmark-12", JsonNode.Parse(next.CursorAfter.Token)!["channels"]![log.Channel]!["bookmark"]!.ToString());
+    }
+
     private sealed class RowsSource(List<EventRow> rows) : IEventLogSource
     {
         public SourceBatch Read(string channel, ChannelProgress progress, int limit) => new(rows.Take(limit).ToList());

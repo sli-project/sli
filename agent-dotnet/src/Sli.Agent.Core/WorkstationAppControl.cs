@@ -20,6 +20,15 @@ public static class WorkstationAppControl
     // 8039/8040 are Config CI decisions. Only use an ID on the channel linked by the local provider manifest.
     private const string AppLocker = "Microsoft-Windows-AppLocker";
     private const string CodeIntegrity = "Microsoft-Windows-CodeIntegrity";
+    // Full journal filters are independent of summary leases.
+    public static readonly Log[] JournalLogs = [
+        new("exe", AppLocker + "/EXE and DLL", AppLocker, [8002, 8003, 8004]),
+        new("script", AppLocker + "/MSI and Script", AppLocker, [8005, 8006, 8007, 8028, 8029]),
+        new("execution", AppLocker + "/Packaged app-Execution", AppLocker, [8021, 8022]),
+        new("deployment", AppLocker + "/Packaged app-Deployment", AppLocker, [8023, 8024, 8025]),
+        new("integrity", CodeIntegrity + "/Operational", CodeIntegrity, [3076, 3077, 3089]),
+    ];
+
     public static readonly Log[] Logs = [
         new("deployment", AppLocker + "/Packaged app-Deployment", AppLocker, [8023, 8039, 8040]),
         new("script", AppLocker + "/MSI and Script", AppLocker, [8029, 8039, 8040]),

@@ -28,6 +28,29 @@ public static class DefenderProtectionReader
     {
         // Resolve the trusted Windows component rather than PATH/current-directory powershell.exe.
         var executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        var snapshot = await QueryAsync(executable, includeVersion).ConfigureAwait(false);
+        var components = snapshot.State["components"]!.AsObject();
+        if (components["tamper_protected"] is null)
+        {
+            try
+            {
+                using var machine = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine,
+                    Microsoft.Win32.RegistryView.Registry64);
+                using var features = machine.OpenSubKey(@"SOFTWARE\Microsoft\Windows Defender\Features");
+                if (features?.GetValue("TamperProtection") is int value and (4 or 5))
+                {
+                    snapshot.State["state"] = "available";
+                    components["tamper_protected"] = value == 5;
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException) { }
+        }
+        return snapshot;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static async Task<WorkstationDefender.Snapshot> QueryAsync(string executable, bool includeVersion)
+    {
         using var process = new Process { StartInfo = new ProcessStartInfo(executable)
         {
             UseShellExecute = false, CreateNoWindow = true,
