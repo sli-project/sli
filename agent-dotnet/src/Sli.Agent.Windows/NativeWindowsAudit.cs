@@ -18,7 +18,17 @@ public sealed class NativeWindowsAudit : IWindowsAudit
     private readonly WindowsAuditManager _manager;
     public NativeWindowsAudit(string directory, IDurableFiles files) => _manager = new(directory, files, _api);
     public string? ReadbackError => _api.ReadbackError;
-    public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now) => _manager.Reconcile(policy, now);
+    public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now)
+    {
+        var previous = ReadbackError;
+        var report = _manager.Reconcile(policy, now);
+        if (ReadbackError is { } error && error != previous)
+        {
+            try { EventLog.WriteEntry("SLIAgentNet", error, EventLogEntryType.Warning); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { Trace.TraceWarning(error); }
+        }
+        return report;
+    }
 }
 
 /// <summary>Native audit calls and fixed local ADSI operations; no server supplied commands.</summary>
@@ -334,54 +344,100 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         return found;
     }
 
+    private string RsopFailure(string type, string member, Exception error)
+    {
+        ReadbackError = $"Windows audit read-back failed. Group Policy {type}.{member}: {error.GetType().Name} (HRESULT 0x{error.HResult:X8}).";
+        return "unknown";
+    }
+
+    private static void ReleaseRsop(object? item)
+    {
+        if (item is not null && Marshal.IsComObject(item)) Marshal.FinalReleaseComObject(item);
+    }
+
     internal string RsopRowOwnership(object record, bool commandOnly)
     {
+        string type = commandOnly ? "RSOP_RegistryPolicySetting" : "RSOP_GPO";
+        string member = "Properties_";
+        object? properties = null;
+        object? Read(string name)
+        {
+            member = name;
+            object property;
+            try { property = ((dynamic)properties!).Item(name); }
+            // WBEM_E_NOT_FOUND applies only to lookup, never to reading Value.
+            catch (COMException ex) when (name == "extensionIds" && ex.HResult == unchecked((int)0x80041002))
+            {
+                return Array.Empty<string>();
+            }
+            try { return ((dynamic)property).Value; }
+            finally { ReleaseRsop(property); }
+        }
+
         try
         {
-            dynamic row = record;
+            properties = ((dynamic)record).Properties_;
             if (commandOnly)
-                return MatchesRsopText((object?)row.keyName, key => key.EndsWith(CommandKey, StringComparison.OrdinalIgnoreCase)) switch
+                return MatchesRsopText(Read("keyName"), key => key.EndsWith(CommandKey, StringComparison.OrdinalIgnoreCase)) switch
                 {
                     true => "managed_by_gpo", false => "ok", null => Invalid("keyName")
                 };
-            if (row.enabled is not bool enabled) return Invalid("enabled");
+            if (Read("enabled") is not bool enabled) return Invalid("enabled");
             if (!enabled) return "ok";
-            if (row.accessDenied is not bool denied) return Invalid("accessDenied");
+            if (Read("accessDenied") is not bool denied) return Invalid("accessDenied");
             if (denied) return "ok";
-            if (row.filterAllowed is not bool allowed) return Invalid("filterAllowed");
+            if (Read("filterAllowed") is not bool allowed) return Invalid("filterAllowed");
             if (!allowed) return "ok";
-            var domain = MatchesRsopText((object?)row.fileSystemPath, path => path.StartsWith(@"\\", StringComparison.Ordinal));
+            var domain = MatchesRsopText(Read("fileSystemPath"), path => path.StartsWith(@"\\", StringComparison.Ordinal));
             if (domain is null) return Invalid("fileSystemPath");
             if (!domain.Value) return "ok";
-            return MatchesRsopText((object?)row.extensionIds, id => id.Contains(AuditCse, StringComparison.OrdinalIgnoreCase)
+            return MatchesRsopText(Read("extensionIds"), id => id.Contains(AuditCse, StringComparison.OrdinalIgnoreCase)
                 || id.Equals(AuditCse[1..^1], StringComparison.OrdinalIgnoreCase), allowEmpty: true) switch
             {
                 true => "managed_by_gpo", false => "ok", null => Invalid("extensionIds")
             };
         }
-        catch (Exception error) when (error is Microsoft.CSharp.RuntimeBinder.RuntimeBinderException or COMException)
+        catch (Exception error) when (error is not OperationCanceledException)
         {
-            ReadbackError = "Windows audit read-back failed. A Group Policy property could not be read.";
-            return "unknown";
+            return RsopFailure(type, member, error);
         }
+        finally { ReleaseRsop(properties); }
 
-        string Invalid(string property)
+        string Invalid(string property) => RsopFailure(type, property, new InvalidCastException());
+    }
+
+    internal string AuditPolicyOwnership(object rows)
+    {
+        try
         {
-            ReadbackError = $"Windows audit read-back failed. Group Policy returned an unexpected format for {property}.";
-            return "unknown";
+            object count = ((dynamic)rows).Count;
+            return count switch
+            {
+                0 => "ok",
+                int n when n > 0 => "managed_by_gpo",
+                _ => throw new InvalidCastException()
+            };
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return RsopFailure("RSOP_AuditPolicy", "Count", error);
         }
     }
 
     private string ReadRsop(int? force, bool commandOnly)
     {
         object? locator = null, service = null, rows = null, legacy = null;
+        string type = commandOnly ? "RSOP_RegistryPolicySetting" : "RSOP_GPO";
+        string member = "ConnectServer";
         try
         {
             locator = Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator")!);
             service = ((dynamic)locator!).ConnectServer(".", @"root\RSOP\Computer");
+            member = "ExecQuery";
             rows = ((dynamic)service).ExecQuery(commandOnly
                 ? "SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='ProcessCreationIncludeCmdLine_Enabled'"
                 : "SELECT * FROM RSOP_GPO");
+            member = "_NewEnum";
             foreach (object row in (System.Collections.IEnumerable)rows)
             {
                 try
@@ -393,16 +449,18 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
             }
             if (!commandOnly && force != 1)
             {
+                type = "RSOP_AuditPolicy";
+                member = "ExecQuery";
                 legacy = ((dynamic)service).ExecQuery("SELECT * FROM RSOP_AuditPolicy");
-                if ((int)((dynamic)legacy).Count > 0) return "managed_by_gpo";
+                return AuditPolicyOwnership(legacy);
             }
             return "ok";
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            if (commandOnly || force != 1) return "unknown";
-            if (NetGetJoinInformation(null, out var name, out var status) != 0) return "unknown";
-            try { return status == 3 ? "unknown" : "ok"; }
+            if (commandOnly || force != 1 || NetGetJoinInformation(null, out var name, out var status) != 0)
+                return RsopFailure(type, member, exception);
+            try { return status == 3 ? RsopFailure(type, member, exception) : "ok"; }
             finally { NetApiBufferFree(name); }
         }
         finally
