@@ -27,7 +27,7 @@ const taskRules: Record<string, MessageKey[]> = {
   logons: [1, 2, 3, 4, 5].map(id => numberedDetections[id]),
   accounts: [numberedDetections[6], dsrm],
   directory_changes: [objectAudit],
-  adws_connections: [rule("dc-adws-client")],
+  adws_connections: ["security.problems.presentation.t109.dc-adws-client.rule"],
   dpapi_backup_key_sacl: [rule("dc-dpapi-backup-key")],
   policy_changes: [auditPolicy, rule("dc-log-cleared"), auditLoss, rule("dc-time-changed"), ...trustChanges],
   scheduled_tasks: [numberedDetections[10], taskUpdated],

@@ -33,6 +33,9 @@ it("requires explicit ADWS consent before previewing 5156 and its per-DC burst t
     options={[{ group: "adws_connections", managed_event_channels: [] }]} canManage timeZone="UTC" onSaved={vi.fn()}/>;
   const view = render(form(agent));
   expect(checkbox("agents.auditPlan.adws_connections")).toHaveProperty("disabled", true);
+  expect(screen.getByText(t("agents.auditWhy.findings", {
+    findings: t("security.problems.presentation.t109.dc-adws-client.rule"),
+  }))).toBeTruthy();
   view.rerender(form({ ...agent, dc_adws_v1: true }));
   fireEvent.click(checkbox("agents.auditPlan.adws_connections"));
   fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
