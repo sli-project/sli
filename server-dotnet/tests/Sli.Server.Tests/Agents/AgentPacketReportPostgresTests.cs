@@ -675,7 +675,8 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
             Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
             var error = JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))!;
             Assert.Equal("workstation_journal_profile_unsupported", error["error"]?.GetValue<string>());
-            Assert.Equal(WorkstationJournalAdmission.EventIds, error["allowed_event_ids"]!.AsArray().Select(id => id!.GetValue<int>()));
+            Assert.Equal(WorkstationJournalAdmission.EventIds.Concat(WorkstationPolicy.AdditionalIds),
+                error["allowed_event_ids"]!.AsArray().Select(id => id!.GetValue<int>()));
         }
         using (var response = await AssignRole(legacyAgent, true, 1,
             new JsonObject { ["allow_event_ids"] = new JsonArray(4624, 4826, 5038, 6423, 6424, 4778, 4779) }))

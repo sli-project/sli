@@ -1,12 +1,21 @@
+using Sli.Agent.Core;
 using Sli.Server.Entities;
 
 namespace Sli.Server.Workstations;
 
 internal static partial class WorkstationActivityReader
 {
-    private const string ScopeRows = """
+    // Match each authorized channel to its possible High findings before
+    // probing the fleet indexes. Process launches use a separate bucket seek.
+    private const string ScopeRows = $$"""
         scopes as (
-            select * from jsonb_to_recordset(@p0) as scope(station_key text,domain_id bigint,server_id text,source_id text,channel text,identities boolean)
+            select scope.*, kinds.high_ids
+            from jsonb_to_recordset(@p0) as scope(station_key text,domain_id bigint,server_id text,source_id text,channel text,identities boolean)
+            join (values
+                ('Security', array[1102,4719,4732]),
+                ('System', array[7045]),
+                ('{{WorkstationDefender.Channel}}', array[1117,1118,1119,5001,5010,5012,5013])
+            ) as kinds(channel, high_ids) using (channel)
         )
         """;
     private const string Bucket = "public.workstation_program_bucket492(h.fields->>'NewProcessName')";
@@ -180,8 +189,8 @@ internal static partial class WorkstationActivityReader
         )
         select {{ActivityColumns}} from (select s.station_key,s.identities,event.* from scopes s
         cross join lateral (
-            select * from ({{FleetPartitionSource("h.event_kind in (1102,4719,4732,7045,1117,1118,1119,5001,5010,5012,5013) and h.time_created_utc>=@p1 and h.time_created_utc<@p2", includeDaily ? """
-                d.event_kind in (1102,4719) and d.first_seen_utc>=@p1 and d.last_seen_utc<@p2
+            select * from ({{FleetPartitionSource("h.event_kind=any(s.high_ids) and h.time_created_utc>=@p1 and h.time_created_utc<@p2", includeDaily ? """
+                s.channel='Security' and d.event_kind in (1102,4719) and d.first_seen_utc>=@p1 and d.last_seen_utc<@p2
                 and d.day>=(@p1 at time zone 'UTC')::date and d.day<=(@p2 at time zone 'UTC')::date
                 """ : null)}}) recent offset 0
         ) event) recent_events
@@ -198,7 +207,7 @@ internal static partial class WorkstationActivityReader
         select s.station_key,null,null,0,null,null,@p1,@p1,1::bigint,
                null,null,null,null,null,null,null,null,null,null,null,null,null,null
         from scopes s
-        where not exists (
+        where s.channel='Security' and not exists (
             select 1 from observations event where event.station_key=s.station_key and event.first_seen_utc>=@p1
         ) and exists (
             select 1 from ({{FleetPartitionSource("h.event_kind in (4624,4625,4688,4720,6416) and h.time_created_utc>=@p1 and h.time_created_utc<@p2", includeDaily ? """
