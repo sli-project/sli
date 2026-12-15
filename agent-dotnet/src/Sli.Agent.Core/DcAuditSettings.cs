@@ -17,13 +17,15 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
     // module-logging DWORD (bit 3) differs from an absent value.
     private static int Target(string name) => name switch
     {
+        DcAuthSmbSettings.NtlmIncoming => 2,
+        DcAuthSmbSettings.NtlmDomain => 7,
         DcAuditPlan.GpoChildren => 3,
         DcAuditPlan.ReplicationRights or DcAuditPlan.ModuleLogging => 7,
         _ => 1
     };
 
     private static bool Valid(string name, int? value) =>
-        value is null ? name == DcAuditPlan.ScriptBlock :
+        value is null ? name == DcAuditPlan.ScriptBlock || DcAuthSmbSettings.NtlmNames.Contains(name) :
         value >= 0 && (value <= Target(name) || name == DcAuditPlan.ModuleLogging && value is >= 8 and <= 11);
 
     private JsonObject Load()
@@ -63,10 +65,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         try { state = Load(); }
         catch (Exception error) when (error is not OperationCanceledException) { state = null; }
         var blocked = state is null;
-        foreach (string name in DcAuditPlan.NtlmSettingNames.Concat(DcAuditPlan.AuthSmbSettingNames).Concat(DcAuthSmbSettings.ReportNames).Append(DcFirewallAudit.Channel))
+        foreach (string name in DcAuditPlan.NtlmSettingNames.Concat(DcAuditPlan.AuthSmbSettingNames).Concat(DcAuthSmbSettings.ReportNames).Concat(DcAuthSmbSettings.NtlmNames).Append(DcFirewallAudit.Channel))
         {
             bool inspect = control is not null && (optionalLogs || !DcCursor.Optional(name)) && (name != DcCursor.Ntlm || ntlm)
                 && (!DcCursor.AuthSmbLog(name) || authSmb) && (authSmbManagement || !DcAuthSmbSettings.ReportNames.Contains(name))
+                && (!DcAuthSmbSettings.NtlmNames.Contains(name) || ntlm && authSmbManagement)
                 && (name != DcFirewallAudit.Channel || firewall);
             if (!inspect && state?.ContainsKey(name) != true) continue;
             bool selected = inspect && control is { ManageWindowsAudit: true, DcAuditGroups: not null }
@@ -235,10 +238,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         enabled = current == Target(name);
         var saved = state[name] as JsonObject;
         if (DcAuthSmbSettings.CanManage(name) && !api.IsSystem) return "access_denied";
-        if (saved is null && current == Target(name)) return "ok"; // already enabled by another owner
+        if (saved is null && current == Target(name) && !DcAuthSmbSettings.NtlmNames.Contains(name)) return "ok"; // already enabled by another owner
         if (!api.IsSystem) return "access_denied";
         string ownership = api.DcSettingOwnership(name);
         if (ownership != "ok") return ownership is "managed_by_gpo" or "unavailable" or "access_denied" ? ownership : "unknown";
+        if (saved is null && current == Target(name)) return "ok";
         string scope = api.DcSettingIdentity(name);
         if (scope.Length is < 1 or > 128) return "unknown";
         if (saved is null)

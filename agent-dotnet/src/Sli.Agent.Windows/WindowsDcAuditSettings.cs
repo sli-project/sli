@@ -10,8 +10,16 @@ public sealed partial class WindowsAuditApi
     private const string ScriptKey = @"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging";
     private const string ScriptValue = "EnableScriptBlockLogging";
 
+    private static (string Path, string Value, int Target)? NtlmAudit(string name) => name switch
+    {
+        DcAuthSmbSettings.NtlmDomain => (@"SYSTEM\CurrentControlSet\Services\Netlogon\Parameters", "AuditNTLMInDomain", 7),
+        DcAuthSmbSettings.NtlmIncoming => (@"SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0", "AuditReceivingNTLMTraffic", 2),
+        _ => null
+    };
+
     public int? ReadDcSetting(string name)
     {
+        if (NtlmAudit(name) is { } audit) return ReadDword(audit.Path, audit.Value);
         if (name == DcAuditPlan.ModuleLogging) return ModuleState();
         if (DcAuditPlan.IsBackupKeySetting(name) || name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.CertificateTemplates) return ReadDirectorySetting(name);
         if (name == DcAuditPlan.ScriptBlock)
@@ -39,7 +47,8 @@ public sealed partial class WindowsAuditApi
             && WorkstationAppControl.Logs.Any(log => log.Channel == name);
         bool channel = appControl || DcAuditPlan.CanEnableWindowsChannel(name) || DcCursor.AuthSmbLog(name) || name == DcFirewallAudit.Channel;
         string? smb = DcAuthSmbSettings.CanManage(name) ? WindowsSmbAuditSettings.Property(name) : null;
-        if (!channel && smb is null && !DcAuditPlan.IsBackupKeySetting(name) && name is not (DcAuditPlan.ScriptBlock
+        var ntlm = NtlmAudit(name);
+        if (!channel && ntlm is null && smb is null && !DcAuditPlan.IsBackupKeySetting(name) && name is not (DcAuditPlan.ScriptBlock
             or DcAuditPlan.ModuleLogging or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.CertificateTemplates))
             return "unknown";
         if (DcAuditPlan.IsBackupKeySetting(name) || name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.CertificateTemplates) return "ok";
@@ -51,8 +60,45 @@ public sealed partial class WindowsAuditApi
             if (channel
                 && ReadDword(@"SOFTWARE\Policies\Microsoft\Windows\EventLog\" + name, "Enabled") is not null)
                 return "managed_by_gpo";
+            if (ntlm is { } option)
+            {
+                using var root = Machine();
+                foreach (string suffix in new[] { option.Path, @"Microsoft\Windows\" + option.Path.Split('\\').Last(),
+                    @"Microsoft\Windows\Netlogon", @"Microsoft\Windows\Lsa\MSV1_0", @"Microsoft\Windows\NTLM" })
+                {
+                    using var policy = root.OpenSubKey(@"SOFTWARE\Policies\" + suffix);
+                    if (policy?.GetValueNames().Contains(option.Value, StringComparer.OrdinalIgnoreCase) == true)
+                        return "managed_by_gpo";
+                }
+            }
             locator = Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator")!);
             service = ((dynamic)locator!).ConnectServer(".", @"root\RSOP\Computer");
+            if (ntlm is { } audit)
+            {
+                // Security options are stored as full MACHINE paths, separately from registry policies.
+                foreach (bool registry in new[] { true, false })
+                {
+                    rows = ((dynamic)service).ExecQuery(registry
+                        ? $"SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='{audit.Value}'"
+                        : "SELECT * FROM RSOP_SecuritySettingNumeric");
+                    foreach (dynamic row in (System.Collections.IEnumerable)rows)
+                    {
+                        try
+                        {
+                            string key = row.keyName;
+                            if (registry
+                                ? key.EndsWith(audit.Path, StringComparison.OrdinalIgnoreCase)
+                                    || key.Contains(@"SOFTWARE\Policies\", StringComparison.OrdinalIgnoreCase)
+                                : key.EndsWith(@"\" + audit.Value, StringComparison.OrdinalIgnoreCase)
+                                    || key.Equals(audit.Value, StringComparison.OrdinalIgnoreCase))
+                                return "managed_by_gpo";
+                        }
+                        finally { Marshal.FinalReleaseComObject(row); }
+                    }
+                    Marshal.FinalReleaseComObject(rows);
+                    rows = null;
+                }
+            }
             if ((appControl || DcAuthSmbSettings.CanManage(name) || name == DcFirewallAudit.Channel) && !HasRsopPolicy(service))
                 return "unknown";
             if (smb is not null && ReadDword(@"SOFTWARE\Policies\Microsoft\Windows\LanmanServer", smb) is not null)
@@ -112,9 +158,19 @@ public sealed partial class WindowsAuditApi
     {
         if (!IsSystem || !DcAuditPlan.CanEnableWindowsChannel(name) && !DcAuthSmbSettings.CanManage(name) && !DcAuditPlan.IsBackupKeySetting(name) && name is not (DcFirewallAudit.Channel or DcAuditPlan.ScriptBlock
             or DcAuditPlan.ModuleLogging or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.CertificateTemplates)
-            || value is null && name != DcAuditPlan.ScriptBlock
+            || value is null && name != DcAuditPlan.ScriptBlock && NtlmAudit(name) is null
             || DcSettingOwnership(name) != "ok")
             throw new UnauthorizedAccessException();
+        if (NtlmAudit(name) is { } audit)
+        {
+            if (value < 0 || value > audit.Target || expected != audit.Target && value != audit.Target
+                || ReadDcSetting(name) != expected) throw new InvalidDataException("agent_audit_setting_changed");
+            using var root = Machine();
+            using var key = root.OpenSubKey(audit.Path, writable: true) ?? throw new NotSupportedException();
+            if (value is null) key.DeleteValue(audit.Value, false);
+            else key.SetValue(audit.Value, value.Value, RegistryValueKind.DWord);
+            return;
+        }
         if (WindowsSmbAuditSettings.Property(name) is not null)
         {
             if (expected is not (0 or 1) || value is not (0 or 1)) throw new InvalidDataException();
