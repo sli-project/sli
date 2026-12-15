@@ -851,6 +851,8 @@
     "config/postgres_migrations/610_workstation_sysmon.sql": "ec9f2a6a33dd366f86d2b28b1e476adbf69ade9a380efdd04177b543d8681248",
     "config/postgres_migrations/619_dpapi_backup_key.rollback.sql": "31135d53b8f99cf00a068e6adfc0dde9fbbed5cf1f61de249d57f76290ed8220",
     "config/postgres_migrations/619_dpapi_backup_key.sql": "a14bed1952a3cba8a285bc7342442f53f379211b9fdfdc3884c5d54b63aec853",
+    "config/postgres_migrations/620_ntlm_spray.rollback.sql": "0ae33a8984e9b044a3bfea0598602f85bb2a49581b6053ff183877553a4ce8b5",
+    "config/postgres_migrations/620_ntlm_spray.sql": "eff08cda3cecaf63396a41df2bebf06d4be8eb82eca6bbb8bdbc09c91fc90142",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

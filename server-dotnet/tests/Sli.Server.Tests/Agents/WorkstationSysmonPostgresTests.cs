@@ -263,7 +263,7 @@ public sealed class WorkstationSysmonPostgresTests
         Assert.Null((await Poll())[Request]);
         Assert.False((await Plan()).Flag("can_subscribe"));
 
-        // Reach the retention guard only after satisfying the rollback order check.
+        // Make 610 the latest migration so rollback checks retained events after validating the order.
         await fixture.RollbackAfterAsync(610, ct);
         await using (var rollback = new NpgsqlCommand(await File.ReadAllTextAsync(Path.Combine(PostCollectionPostgres.Repository(),
             "config/postgres_migrations/610_workstation_sysmon.rollback.sql"), ct), owner))
