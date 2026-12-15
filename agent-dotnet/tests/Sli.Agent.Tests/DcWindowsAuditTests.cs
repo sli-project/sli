@@ -314,6 +314,39 @@ public sealed class DcWindowsAuditTests : IDisposable
         return manager.Reconcile(policy, Helpers.Now)["windows_audit"]!.AsObject();
     }
 
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(false, 0)]
+    public void Ntlm_traffic_requires_consent_and_restores_both_values_after_restart(bool revoke, int? incoming)
+    {
+        const string domain = DcAuthSmbSettings.NtlmDomain, inbound = DcAuthSmbSettings.NtlmIncoming;
+        _api.Settings[domain] = 3;
+        _api.Settings[inbound] = incoming;
+        var control = Profile("ntlm_dc");
+        JsonArray Run(CollectionControl policy) => new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api)
+            .Reconcile(new AgentPolicy(3, policy, [], new JsonObject(), null, null) {
+                OptionalDcLogs = true, NtlmDcLog = true, AuthSmbDcLogs = true, AuthSmbManagement = true,
+            }, Helpers.Now)["windows_audit"]!["dc_settings"]!.AsArray();
+        Run(control);
+        Assert.Empty(_api.Writes);
+        var approved = CollectionControl.Parse(new JsonObject {
+            ["manage_windows_audit"] = true, ["dc_audit_groups"] = new JsonArray("ntlm_dc"),
+            ["audit_dc_ntlm_traffic"] = true,
+        });
+        _api.Owner = "managed_by_gpo";
+        var blocked = Run(approved);
+        foreach (var name in DcAuthSmbSettings.NtlmNames)
+            Assert.Equal("managed_by_gpo", blocked.Single(row => row!["name"]!.ToString() == name)!["state"]!.ToString());
+        Assert.Empty(_api.Writes);
+        _api.Owner = "ok";
+        Run(approved);
+        Assert.Equal(7, _api.Settings[domain]);
+        Assert.Equal(2, _api.Settings[inbound]);
+        Run(revoke ? control : approved with { DcAuditGroups = ["logons"] });
+        Assert.Equal(3, _api.Settings[domain]);
+        Assert.Equal(incoming, _api.Settings[inbound]);
+    }
+
     [Fact]
     public void Protocol_settings_require_capability_and_local_ownership_and_detect_drift_after_restart()
     {

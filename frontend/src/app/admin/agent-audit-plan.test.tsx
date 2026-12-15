@@ -405,6 +405,29 @@ it("offers authenticated read-only DC logs only when their Windows channel is en
   expect(screen.queryByRole("checkbox", { name: t("agents.auditPlan.authentication_policies") })).toBeNull();
 });
 
+it("requires both NTLM audit settings to be manageable and previews one separate consent", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const channel = "Microsoft-Windows-NTLM/Operational";
+  const form = (state: "missing" | "managed_by_gpo") => <AgentAuditPlanControls agent={{ ...agent,
+    dc_optional_logs: true, dc_ntlm_v1: true, dc_auth_smb_v1: true, dc_auth_smb_manage_v1: true,
+    windows_audit: { ...agent.windows_audit, dc_settings: [
+      { name: channel, state: "ok", enabled: true },
+      { name: "ntlm_domain_audit", state: "missing", enabled: false },
+      { name: "ntlm_incoming_audit", state, enabled: false },
+    ] } }} options={[{ group: "ntlm_dc", managed_event_channels: [channel] }]}
+    canManage timeZone="UTC" onSaved={vi.fn()}/>;
+  const { rerender } = render(form("managed_by_gpo"));
+  fireEvent.click(checkbox("agents.auditPlan.ntlm_dc"));
+  fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+  expect(checkbox("agents.auditPlan.audit_dc_ntlm_traffic")).toHaveProperty("disabled", true);
+  rerender(form("missing"));
+  fireEvent.click(checkbox("agents.auditPlan.audit_dc_ntlm_traffic"));
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
+    agent_id: agent.id, expected_revision: 7, groups: ["ntlm_dc"], windows: { audit_dc_ntlm_traffic: true },
+  }));
+});
+
 it("previews each protocol audit consent separately and blocks a Windows-owned signing setting", async () => {
   const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
   const channel = "Microsoft-Windows-SMBServer/Audit";

@@ -248,6 +248,11 @@ public static class AgentWindowsAuditReport
         var names = ntlm ? DcAuditPlan.NtlmSettingNames : optionalLogs ? DcAuditPlan.ExtendedSettingNames : DcAuditPlan.SettingNames;
         if (authSmb) names = [.. names, .. DcAuditPlan.AuthSmbSettingNames];
         if (authSmbManagement) names = [.. names, .. DcAuthSmbSettings.ReportNames];
+        // Older agents report the NTLM channel alone. Accept only a complete, ordered audit pair.
+        if (ntlm && authSmbManagement && value["dc_settings"] is JsonArray rows
+            && rows.Count > names.Length && rows[names.Length] is JsonObject first
+            && first["name"]?.ToString() == DcAuthSmbSettings.NtlmDomain)
+            names = [.. names, .. DcAuthSmbSettings.NtlmNames];
         if (firewall) names = [.. names, DcFirewallAudit.Channel];
         if (groupJson is JsonArray selected && selected.Any(entry => entry?.ToString() == DcAuditPlan.DpapiBackupKey))
             names = [.. names, DcAuditPlan.DpapiBackupKey];

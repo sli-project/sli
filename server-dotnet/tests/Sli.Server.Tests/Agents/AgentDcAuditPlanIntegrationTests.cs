@@ -111,6 +111,22 @@ public sealed class AgentDcAuditPlanIntegrationTests
     }
 
     [Fact]
+    public void Ntlm_traffic_consent_is_independent_of_channel_consent_and_scoped_to_ntlm()
+    {
+        var config = JsonNode.Parse("""{"source_name":"dc.example.test","connect_address":"localhost"}""")!.AsObject();
+        var groups = JsonSerializer.SerializeToElement(new[] { "ntlm_dc" });
+        var consent = JsonSerializer.SerializeToElement(new { audit_dc_ntlm_traffic = true });
+        var grant = AgentDcAuditPlanService.Plan(config, new JsonObject(), groups, consent);
+        Assert.True(grant.Policy[DcAuthSmbSettings.NtlmConsent]!.GetValue<bool>());
+        Assert.False(grant.Policy["audit_event_channels"]?.GetValue<bool>() ?? false);
+        var revoke = AgentDcAuditPlanService.Plan(config, grant.Policy, groups,
+            JsonSerializer.SerializeToElement(new { audit_dc_ntlm_traffic = false }));
+        Assert.False(revoke.Policy[DcAuthSmbSettings.NtlmConsent]!.GetValue<bool>());
+        Assert.Throws<AgentControlException>(() => AgentDcAuditPlanService.Plan(config, new JsonObject(),
+            JsonSerializer.SerializeToElement(new[] { "dns" }), consent));
+    }
+
+    [Fact]
     public void Channel_consent_applies_or_is_removed_only_for_selected_groups()
     {
         var config = JsonNode.Parse("""{"source_name":"dc.example.test","connect_address":"localhost"}""")!.AsObject();

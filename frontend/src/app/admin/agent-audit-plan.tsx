@@ -31,6 +31,7 @@ const optionalLogs: Record<string, string> = {
   firewall_operational: dcFirewallChannel,
 };
 const protocolConsents = {
+  audit_dc_ntlm_traffic: { group: "ntlm_dc", setting: "ntlm_domain_audit" },
   audit_dc_auth_policy_channel: { group: "authentication_policies", setting: authenticationPolicyChannel },
   audit_dc_smb_channel: { group: "smb_server_audit", setting: smbAuditChannel },
   audit_dc_smb1_access: { group: "smb_server_audit", setting: "smb1_access_audit" },
@@ -144,8 +145,12 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
     || selected.includes("adws_connections") && (!manageOs || changes.audit_adws_connections === undefined);
   const canManageSetting = (item?: DcAuditSetting) => current && item?.enabled != null
     && ["ok", "missing", "restored"].includes(item.state);
+  const consentObservation = (key: ProtocolConsent) => {
+    const first = settings.get(protocolConsents[key].setting);
+    return key === "audit_dc_ntlm_traffic" && canManageSetting(first) ? settings.get("ntlm_incoming_audit") : first;
+  };
   const consentBlocked = protocolFlags.some(key => preview?.input.windows?.[key] !== undefined
-    && (!agent.dc_auth_smb_manage_v1 || preview.input.windows[key] === true && !canManageSetting(settings.get(protocolConsents[key].setting))));
+    && (!agent.dc_auth_smb_manage_v1 || preview.input.windows[key] === true && !canManageSetting(consentObservation(key))));
   const stale = preview !== undefined && (preview.input.expected_revision !== agent.policy_revision
     || preview.plan.can_apply && (!current || selectionBlocked || consentBlocked));
   const previewObservationCurrent = current && !stale && !preview?.plan.awaiting_current_report && !preview?.plan.requires_agent_update;
@@ -159,6 +164,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
   const approvedChannels = windowsChannels.filter(channel => agent.collection_policy?.dc_audit_managed_event_channels?.includes(channel));
   const applicableFlags = flags.filter(key => isProtocol(key)
     ? agent.dc_auth_smb_manage_v1 && selected.includes(protocolConsents[key].group)
+      && (key !== "audit_dc_ntlm_traffic" || settings.has("ntlm_domain_audit") || agent.collection_policy?.audit_dc_ntlm_traffic)
     : key === "audit_event_channels" && windowsChannels.length > 0
     || key === "audit_process_command_line" && selected.includes("processes")
     || (key === "audit_powershell_script_block" || key === "audit_powershell_modules") && selected.includes("powershell")
@@ -286,7 +292,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
           <legend>{t("agents.auditPlan.consents")}</legend>
           <p>{t("agents.auditPlan.previousConsent")}</p>
           {applicableFlags.map(key => {
-            const observed = isProtocol(key) ? settings.get(protocolConsents[key].setting) : undefined;
+            const observed = isProtocol(key) ? consentObservation(key) : undefined;
             const blocked = isProtocol(key) && !canManageSetting(observed);
             const approved = (isProtocol(key) || key === "audit_adws_connections" || key === "audit_dpapi_backup_key_sacl" || key === "audit_certificate_templates_sacl") && agent.collection_policy?.manage_windows_audit && agent.collection_policy[key];
             const description = descriptionId + "-" + key;

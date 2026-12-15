@@ -40,6 +40,7 @@ export type AgentCollectionPolicy = { state: "active" | "paused" | "drain"; inte
   audit_powershell_modules?: boolean; audit_gpo_children_sacl?: boolean; audit_replication_rights_sacl?: boolean; audit_dpapi_backup_key_sacl?: boolean; audit_certificate_templates_sacl?: boolean;
   audit_adws_connections?: boolean; adws_burst_threshold?: number;
   audit_dc_auth_policy_channel?: boolean; audit_dc_smb_channel?: boolean;
+  audit_dc_ntlm_traffic?: boolean;
   audit_dc_smb1_access?: boolean; audit_dc_smb_signing?: boolean;
   workstation_audit_groups?: string[] };
 export type AgentWindowsAudit = {

@@ -103,7 +103,9 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 ? !(Observed(name, row => row["enabled"]?.GetValue<bool>() == true) || RequestedEnable(name) && Manageable(name))
                 : !Manageable(name)));
             unavailable |= authSmbConsents.Any(item => item.Value.ValueKind == JsonValueKind.True
-                && !Manageable(DcAuthSmbSettings.Consents[item.Name].Setting));
+                && (item.Name == DcAuthSmbSettings.NtlmConsent
+                    ? !DcAuthSmbSettings.NtlmNames.All(Manageable)
+                    : !Manageable(DcAuthSmbSettings.Consents[item.Name].Setting)));
         }
         bool ready = current && !unavailable;
         if (apply && !supported) throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
@@ -230,6 +232,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             var group = DcAuditPlan.Groups[task];
             var rows = group.Channels.Select(Setting)
                 .Concat(group.Requirements.Select(Requirement)).ToList();
+            if (task == "ntlm_dc")
+                rows.AddRange(DcAuthSmbSettings.NtlmNames.Where(settings.ContainsKey).Select(Setting));
             if (task == DcAuthSmbSettings.SmbGroup)
                 rows.AddRange(DcAuthSmbSettings.ReportNames.Where(settings.ContainsKey).Select(Setting));
             if (task == "powershell")
