@@ -29,7 +29,7 @@ public sealed class NpsBookmarkSource(INpsEventLogReaders readers) : INpsEventSo
             {
                 reader.Seek(bookmark);
                 var anchor = reader.Read();
-                if (anchor is null || !JsonRead.TryInteger(EventXml.Parse(anchor.Xml, "", "", "Security")["record_id"], out var id) || id != after
+                if (anchor is null || !MatchesAnchor(anchor, after, progress["anchor_sha256"] is not null)
                     || progress["anchor_sha256"] is { } expected && NpsModule.Hash(anchor.Xml) != expected.GetValue<string>())
                     throw new EventLogReadException(code: "agent_nps_read_failed");
             }
@@ -43,5 +43,19 @@ public sealed class NpsBookmarkSource(INpsEventLogReaders readers) : INpsEventSo
             return new(rows);
         }
         catch (Exception e) when (e is not OperationCanceledException) { throw new EventLogReadException(code: "agent_nps_read_failed"); }
+    }
+
+    private static bool MatchesAnchor(EventRow anchor, long? after, bool hashed)
+    {
+        if (anchor.RecordId is { } native && native != after) return false;
+        try
+        {
+            return JsonRead.TryInteger(EventXml.Parse(anchor.Xml, "", "", "Security")["record_id"], out var id) && id == after;
+        }
+        catch (EventXmlException) when (hashed)
+        {
+            // The caller still verifies the exact hash of the skipped record.
+            return after is not null && anchor.SkippedId("Security", null, "agent_nps_range_invalid", "agent_nps_channel_invalid") == after;
+        }
     }
 }

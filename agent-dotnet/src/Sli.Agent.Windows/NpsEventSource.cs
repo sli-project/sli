@@ -21,7 +21,7 @@ public sealed class NpsEventSource : INpsEventSource
         public EventRow? Read()
         {
             using var record = reader.ReadEvent(TimeSpan.FromSeconds(1));
-            return record is null ? null : new(record.ToXml(), record.Bookmark.BookmarkXml);
+            return record is null ? null : new(record.ToXml(), record.Bookmark.BookmarkXml, record.RecordId);
         }
         public void Dispose() => reader.Dispose();
     }

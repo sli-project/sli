@@ -54,7 +54,7 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
         var query = new EventLogQuery(channel, PathType.LogName, selector) { TolerateQueryErrors = false };
         using var reader = new EventLogReader(query) { BatchSize = Math.Clamp(limit, 1, 1024) };
         var wait = progress.SinceUtc is not null || progress.BeforeUtc is not null ? ScanWait : TailWait;
-        if (anchor is { } expected)
+        if (progress.Bookmark.Length > 0)
         {
             stage = "bookmark";
             var bookmark = new EventBookmark(progress.Bookmark);
@@ -71,7 +71,7 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
             }
             stage = "anchor";
             using var first = reader.ReadEvent(wait);
-            if (first?.RecordId != expected) return null;
+            if (first is null || (anchor is { } expected ? first.RecordId != expected : first.Bookmark.BookmarkXml != progress.Bookmark)) return null;
         }
         stage = "read";
         var rows = new List<EventRow>();
@@ -96,9 +96,19 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
             stage = "render";
             if (channel == "Security" && record.Id == 5156 && filterSecurity && workstation is null)
             {
-                if (firewallSecurity?.Contains(5156) == true
-                    && DcFirewallAudit.Minimize(EventXml.ParseBounded(record.ToXml())) is { } connection)
-                    rows.Add(new EventRow(connection, record.Bookmark.BookmarkXml));
+                if (firewallSecurity?.Contains(5156) == true)
+                {
+                    try
+                    {
+                        if (DcFirewallAudit.Minimize(EventXml.ParseBounded(record.ToXml())) is { } connection)
+                            rows.Add(new EventRow(connection, record.Bookmark.BookmarkXml, record.RecordId));
+                    }
+                    catch (EventXmlException)
+                    {
+                        // Pass only the failed position to the capture loop, never the unminimized body.
+                        rows.Add(new EventRow(string.Empty, record.Bookmark.BookmarkXml, record.RecordId));
+                    }
+                }
                 continue;
             }
             var xml = DcCursor.Optional(channel) || channel == "Security" && DcFirewallAudit.SecurityIds.Contains(record.Id)
@@ -107,7 +117,7 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
                     record.TimeCreated, record.Keywords), record.ToXml,
                     () => record.MachineName, () => sessionSelector is not null && record is EventLogRecord session
                         && session.GetPropertyValues(sessionSelector) is [string label] ? label : null);
-            rows.Add(new EventRow(xml, record.Bookmark.BookmarkXml));
+            rows.Add(new EventRow(xml, record.Bookmark.BookmarkXml, record.RecordId));
             stage = "read";
         }
         return rows;

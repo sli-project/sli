@@ -199,6 +199,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         if (batch.Rows.Count > policy.BatchSize) throw new AgentException("agent_workstations_range_invalid");
         var records = new List<PacketRecord>();
         var oversized = new JsonArray();
+        var malformed = new JsonArray();
         var recordBytes = 0;
         var markerBytes = 0;
         var signatureCandidates = new List<(long Id, string Path, JsonObject Row)>();
@@ -208,13 +209,40 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         var dropped = new JsonObject();
         var filtered = 0;
         var full = false;
+        bool AddMarker(JsonArray markers, JsonObject marker)
+        {
+            int bytes = CanonicalJson.Length(marker) + 1;
+            if (oversized.Count + malformed.Count >= CollectionPacket.MaxOversizedMarkers
+                || recordBytes + driveTypeBytes + markerBytes + bytes > MaxRecordBytes)
+            {
+                full = true;
+                return false;
+            }
+            markers.Add(marker);
+            markerBytes += bytes;
+            filtered++;
+            return true;
+        }
         foreach (var raw in batch.Rows)
         {
-            var row = EventXml.Parse(raw.Xml, hostId, "localhost", channel);
+            JsonObject row;
+            System.Xml.Linq.XElement root;
+            try
+            {
+                row = EventXml.Parse(raw.Xml, hostId, "localhost", channel);
+                root = EventXml.ParseBounded(raw.Xml);
+            }
+            catch (EventXmlException)
+            {
+                var skipped = raw.SkippedId(channel, previousId, "agent_workstations_range_invalid", "agent_workstations_channel_invalid");
+                if (!AddMarker(malformed, EventRow.MalformedMarker(channel, skipped))) break;
+                previousId = skipped ?? previousId;
+                progress = new JsonObject { ["record_id"] = previousId, ["bookmark"] = raw.Bookmark, ["generation"] = generation };
+                continue;
+            }
             if (!JsonRead.TryInteger(row["record_id"], out var id) || id < 0 || id > long.MaxValue || previousId is not null && id <= previousId || string.IsNullOrEmpty(raw.Bookmark))
                 throw new AgentException("agent_workstations_range_invalid");
             previousId = (long)id;
-            var root = EventXml.ParseBounded(raw.Xml);
             if (EventXml.NativeChannel(root) != channel) throw new AgentException("agent_workstations_channel_invalid");
             var data = new Dictionary<string, string?>();
             System.Xml.Linq.XNamespace ns = "http://schemas.microsoft.com/win/2004/08/events/event";
@@ -248,16 +276,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                 if (size > MaxRecordBytes && id > 0)
                 {
                     var marker = CollectionPacket.OversizedRecord(row, channel, id, size, OversizedReason);
-                    int addedMarkerBytes = CanonicalJson.Length(marker) + 1;
-                    if (oversized.Count >= CollectionPacket.MaxOversizedMarkers
-                        || recordBytes + driveTypeBytes + markerBytes + addedMarkerBytes > MaxRecordBytes)
-                    {
-                        full = true;
-                        break;
-                    }
-                    oversized.Add(marker);
-                    markerBytes += addedMarkerBytes;
-                    filtered++;
+                    if (!AddMarker(oversized, marker)) break;
                     progress = new JsonObject { ["record_id"] = (long)id, ["bookmark"] = raw.Bookmark, ["generation"] = generation };
                     continue;
                 }
@@ -265,10 +284,10 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                 string? drive = process is null ? null : WorkstationExecutableEvidence.DriveType(process);
                 const int DriveTypeEntryBudget = 40; // JSON key and value, including a 19-digit record ID.
                 int addedRecordBytes = size + (records.Count == 0 ? 0 : 1);
-                if (size > MaxRecordBytes || (records.Count > 0 || oversized.Count > 0)
+                if (size > MaxRecordBytes || (records.Count > 0 || markerBytes > 0)
                     && recordBytes + addedRecordBytes + driveTypeBytes + (drive is null ? 0 : DriveTypeEntryBudget) + markerBytes > MaxRecordBytes)
                 {
-                    if (records.Count == 0 && oversized.Count == 0) throw new AgentException(OversizedReason);
+                    if (records.Count == 0 && markerBytes == 0) throw new AgentException(OversizedReason);
                     full = true;
                     break;
                 }
@@ -303,6 +322,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             ["rate_window_seconds"] = policy.RateWindowSeconds, ["channel_reset"] = reset, ["read_error"] = error,
         };
         if (oversized.Count > 0) context["oversized_records"] = oversized;
+        if (malformed.Count > 0) context["malformed_records"] = malformed;
         if (driveTypes.Count > 0) context["process_drive_types"] = driveTypes;
         var signatures = new JsonArray();
         // Spend the bounded signature budget on distinct paths before sampling repeated launches.
