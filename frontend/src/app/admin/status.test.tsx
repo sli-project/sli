@@ -1113,6 +1113,32 @@ it("shows unified compact dates and visible actions in first-run, agents and aud
   expect(checksTable.getByText(expectedDate)).toBeTruthy();
 });
 
+it.each(["en", "ru"] as const)("renders DC detection names without unresolved parameters (%s)", async (locale) => {
+  setLocale(locale);
+  const rules = [
+    "l1-dc-scheduled-task-created", "l1-dc-service-installed", "l1-audit-policy-changed",
+    "l1-eventlog-cleared", "l1-privileged-group-member-added",
+    ...[
+      "dc-adws-client", "dc-dpapi-backup-key", "dc-dsrm-password", "dc-log-cleared", "dc-task-updated",
+      "dc-security-log-full", "dc-eventlog-error", "dc-audit-loss", "dc-audit-recovery", "dc-audit-fail-disabled",
+      "dc-right-assigned", "dc-right-removed", "dc-forest-entry-added", "dc-forest-entry-removed",
+      "dc-forest-entry-changed", "dc-sacl-changed", "dc-user-audit-changed", "dc-time-changed",
+      "password-brute-force", "password-spray", "password-success", "disabled-account-logon", "account-decoy",
+      "account-watch", "kerberoasting", "asrep-roasting", "logon-fanout", "privileged-group-addition",
+      "security-log-cleared", "audit-disabled", "ransom-precursor", "agent-tamper", "agent-silenced",
+    ].map(name => "qw." + name),
+  ];
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent,
+    dc_detection_gaps: rules.map(rule => ({ rule, missing: [{ event_id: 5156, name: "filtering_platform_connection" }] })),
+  }]));
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
+  expect(table.getByText(locale === "en" ? /New ADWS clients/ : /Новые клиенты ADWS/)).toBeTruthy();
+  const rows = table.getAllByText(/5156/);
+  expect(rows).toHaveLength(rules.length);
+  for (const row of rows) expect(row.textContent).not.toContain("{");
+});
+
 it("shows one row per affected DC detection and opens the matching agent audit settings", async () => {
   vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent,
     dc_detection_gaps: [{ rule: "qw.dc-sacl-changed", missing: [{ event_id: 4907, name: "policy_changes" }] },

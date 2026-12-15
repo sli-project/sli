@@ -157,7 +157,11 @@ const detectionNames: Record<string, MessageKey> = {
 
 function detectionName(rule: string) {
   const key = detectionNames[rule] ?? `security.problems.presentation.${rule.replace(/^qw\.(?!password-)/, "t109.")}.title` as MessageKey;
-  return Object.hasOwn(ru, key) ? t(key) : t("systemStatus.auditChecks");
+  const title = Object.hasOwn(ru, key) ? t(key) : "";
+  if (title && !/\{\w+\}/u.test(title)) return title;
+  const name = key.replace(/\.title$/, ".name") as MessageKey;
+  const label = Object.hasOwn(ru, name) ? t(name) : "";
+  return label && !/\{\w+\}/u.test(label) ? label : t("systemStatus.auditChecks");
 }
 
 export function statusAuditChecks(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[]) {

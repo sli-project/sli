@@ -83,6 +83,7 @@ export const en: Record<MessageKey, string> = {
   "agents.auditPlan.adwsLimit": "High severity above this many connections in 10 minutes",
   "agents.auditPlan.adwsAutomatic": "Automatic (3 × learned peak)",
   "security.problems.presentation.t109.dc-adws-client.rule": "New ADWS client (5156)",
+  "security.problems.presentation.t109.dc-adws-client.name": "New ADWS clients",
   "security.problems.presentation.t109.dc-adws-client.title": "New ADWS client on controller {dc}: {address}",
   "security.problems.presentation.t109.dc-adws-client.what": "Address: {address} · Connections: {connections} · First seen: {first}",
   "security.problems.presentation.t109.dc-adws-client.what_named": "Address: {address} · Connections: {connections} · First seen: {first} · Computer: {client}",
