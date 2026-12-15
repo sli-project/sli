@@ -23,7 +23,7 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
         static AgentException Invalid() => new("agent_collection_policy_invalid");
         string[] allowed = ["state", "interval_seconds", "batch_size", "rate_limit_per_minute", "spool_max_bytes", "manage_windows_audit", "audit_process_command_line", "manage_domain_root_sacl",
             "dc_audit_groups", "audit_event_channels", "dc_audit_managed_event_channels", "audit_powershell_script_block",
-            "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", DcAuditPlan.BackupKeyConsent,
+            "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", DcAuditPlan.BackupKeyConsent, DcAuditPlan.AdwsConsent,
             WorkstationAuditPlan.GroupsKey, WorkstationAuditPlan.CommandLineKey, .. Sli.Agent.Core.DcAuthSmbSettings.Consents.Keys];
         if (node is not JsonObject body || body.Any(item => !allowed.Contains(item.Key))) throw Invalid();
         long Number(string name, long minimum, long maximum, long fallback)
@@ -59,6 +59,7 @@ public sealed record CollectionControl(string State, int IntervalSeconds, int Ba
         }
         if ((Flag("audit_powershell_script_block") || Flag("audit_powershell_modules")) && groups?.Contains("powershell") != true
             || Flag("audit_gpo_children_sacl") && groups?.Any(group => group is "group_policy" or "directory_changes") != true
+            || Flag(DcAuditPlan.AdwsConsent) != (groups?.Contains(DcAuditPlan.Adws) == true)
             || Flag(DcAuditPlan.BackupKeyConsent) && groups?.Contains(DcAuditPlan.DpapiBackupKey) != true
             || Flag("audit_replication_rights_sacl") && groups?.Contains("directory_changes") != true
             || Flag("audit_event_channels") != (managed.Length > 0))
@@ -185,6 +186,9 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             {
                 var parsed = AdDcConfig.Parse(config, catalog);
                 if (parsed.Channels.Keys.Any(UnsupportedChannel) || !authSmb && parsed.AllowEventIds?.Any(DcAuditPlan.AuthSmbNewIds.Contains) == true)
+                    throw new AgentException("agent_ad_dc_config_invalid");
+                if (parsed.AllowEventIds?.Contains(5156) == true
+                    && (!control.ManageWindowsAudit || control.DcAuditGroups?.Contains(DcAuditPlan.Adws) != true))
                     throw new AgentException("agent_ad_dc_config_invalid");
                 if (!firewall && parsed.AllowEventIds?.Any(DcFirewallAudit.EventIds.Contains) == true)
                     throw new AgentException("agent_ad_dc_config_invalid");

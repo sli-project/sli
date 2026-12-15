@@ -56,6 +56,31 @@ public sealed class DcWindowsAuditTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Adws_and_firewall_consent_restore_only_their_own_bits(bool adwsFirst)
+    {
+        var setting = DcFirewallAudit.RejectedConnections;
+        int Reconcile(bool success, bool failure)
+        {
+            var control = success ? CollectionControl.Parse(JsonNode.Parse("""
+                {"manage_windows_audit":true,"dc_audit_groups":["adws_connections"],"audit_adws_connections":true}
+                """)) : Profile("logons");
+            var policy = new AgentPolicy(3, control, [], new JsonObject(), null, null)
+            {
+                FirewallAuditPlanSupported = true, FirewallAuditRegistration = Helpers.AgentId,
+                FirewallAuditSelection = failure ? [setting.Name] : [],
+            };
+            new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api).Reconcile(policy, Helpers.Now);
+            return _api.Masks.GetValueOrDefault(setting.Guid);
+        }
+        Assert.Equal(adwsFirst ? 1 : 2, Reconcile(adwsFirst, !adwsFirst));
+        Assert.Equal(3, Reconcile(true, true));
+        Assert.Equal(adwsFirst ? 2 : 1, Reconcile(!adwsFirst, adwsFirst));
+        Assert.Equal(0, Reconcile(false, false));
+    }
+
     [Fact]
     public void Backup_key_audit_verifies_every_secret_and_restores_only_owned_entries_after_restart()
     {

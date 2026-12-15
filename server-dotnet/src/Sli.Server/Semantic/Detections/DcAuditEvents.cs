@@ -9,12 +9,14 @@ namespace Sli.Server.Semantic.Detections;
 // channel in its payload. Security clears already have their own QW rule.
 internal static class DcAuditEvents
 {
+    internal const string Adws = "qw.dc-adws-client";
     internal const string BackupKey = "qw.dc-dpapi-backup-key";
     private const string Audit = "Microsoft-Windows-Security-Auditing";
     private const string Eventlog = "Microsoft-Windows-Eventlog";
     internal sealed record Rule(string Id, string Title);
     internal static readonly IReadOnlyDictionary<int, Rule> Events = new Dictionary<int, Rule>()
     {
+        [5156] = new(Adws, "New ADWS client"),
         [4662] = new(BackupKey, "Domain DPAPI backup key was read"),
         [4794] = new("qw.dc-dsrm-password", "DSRM administrator password reset attempted"),
         [104] = new("qw.dc-log-cleared", "Windows event log cleared"),
@@ -44,6 +46,8 @@ internal static class DcAuditEvents
             row.Provider != (row.EventId is 104 or 1104 or 1108 ? Eventlog : Audit))
             return null;
 
+        // A 5156 alone is not a detection. Only the stateful producer can select a witness.
+        if (row.EventId == 5156) return null;
         if (row.EventId == 4662 && (Target(row) is null || Label(row.Get("SubjectUserName")) is null)) return null;
         if (row.EventId == 104 && (Target(row) is not { } log || log.Equals("Security", StringComparison.OrdinalIgnoreCase)))
             return null;
@@ -96,7 +100,21 @@ internal static class DcAuditEvents
         {
             Channel = data.Text("channel")!, Provider = data.Text("provider")!
         };
-        var verified = AttackPrecursors.DetectEvents([row], D.Time(document["received_at_utc"]), policy);
+        var received = D.Time(document["received_at_utc"]);
+        if (document.Text("rule_id") == Adws)
+        {
+            var witness = (await session.QueryAsync("""
+                select case when burst_event=$1 then 'high' else 'medium' end as severity
+                from public.adws_clients621 where (new_event=$1 or burst_event=$1) and address=$2::inet
+                """, ct, long.Parse(reference.NativeId, CultureInfo.InvariantCulture), row.Get("SourceAddress"))).SingleOrDefault();
+            if (witness?.Text("severity") is not { } severity ||
+                !JsonNode.DeepEquals(AttackPrecursors.AdwsSignal(row, policy, received, severity), document))
+                throw new InvalidDataException("adws_evidence_mismatch");
+            strict["target_entity"] = row.Host;
+            strict["source_ip"] = row.Get("SourceAddress");
+            return;
+        }
+        var verified = AttackPrecursors.DetectEvents([row], received, policy);
         if (verified.Count != 1 || !JsonNode.DeepEquals(verified[0], document))
             throw new InvalidDataException("dc_audit_evidence_mismatch");
         if (Label(row.Host) is { } host) strict["source_host"] = host;

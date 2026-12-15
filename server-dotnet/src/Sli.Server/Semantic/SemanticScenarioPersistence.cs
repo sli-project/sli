@@ -298,7 +298,7 @@ internal sealed partial class SemanticProduction
             string type = pair.Key switch
             {
                 "source_host" => "host",
-                "target_entity" when rule == "semantic.qw.agent-tamper" => "host",
+                "target_entity" when rule is "semantic.qw.agent-tamper" or "semantic.qw.dc-adws-client" => "host",
                 "target_entity" when rule == "semantic.qw.dc-log-cleared" => "log_source",
                 "target_entity" when rule == "semantic.qw.dc-task-updated" => "scheduled_task",
                 "target_entity" when rule is "semantic.qw.dc-sacl-changed" or "semantic.qw.dc-dpapi-backup-key" => "object",

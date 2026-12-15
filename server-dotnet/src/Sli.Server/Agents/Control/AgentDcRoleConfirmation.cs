@@ -15,7 +15,7 @@ internal static class AgentDcRoleConfirmation
     internal static bool Waiting(JsonObject agent) => agent["rights_probe"]?[Pending] is not null;
 
     internal static bool RequiresRole(string group) => DcAuthSmbSettings.OwnsGroup(group)
-        || group is DcDpapiAudit.Group or DcAuditPlan.DpapiBackupKey || HostIntegrityAudit.Groups.Contains(group) || DcFirewallAudit.Group(group);
+        || group is DcAuditPlan.Adws or DcDpapiAudit.Group or DcAuditPlan.DpapiBackupKey || HostIntegrityAudit.Groups.Contains(group) || DcFirewallAudit.Group(group);
 
     internal static string? Review(JsonObject agent)
     {
@@ -33,7 +33,7 @@ internal static class AgentDcRoleConfirmation
             // Even a disabled key can suspend the entire signed cursor on a legacy client.
             if (config["channels"] is JsonObject channels && channels.Any(entry => DcCursor.FixedPositionLog(entry.Key))
                 || config["allow_event_ids"] is JsonArray ids && ids.Any(id => id is JsonValue scalar
-                    && scalar.TryGetValue<int>(out var code) && (DcDpapiAudit.EventIds.Contains(code)
+                    && scalar.TryGetValue<int>(out var code) && (code == 5156 || DcDpapiAudit.EventIds.Contains(code)
                         || HostIntegrityAudit.EventIds.Contains(code) || DcFirewallAudit.EventIds.Contains(code)
                         || DcAuditPlan.AuthSmbNewIds.Contains(code))))
                 return "review_collection";

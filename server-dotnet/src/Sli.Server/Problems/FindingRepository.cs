@@ -23,6 +23,7 @@ public sealed partial class ProblemRepository
         foreach (var row in rows.OfType<JsonObject>()) NormalizeSeenTimes(row);
         var summary = await Rows(tx, "select severity,status,count(*) as count from findings_active group by severity,status", null, ct);
         await AttachDetails(tx, rows, ct);
+        await AttachAdwsFacts(tx, rows.OfType<JsonObject>().ToArray(), ct);
         await AttachKerberosFacts(tx, rows.OfType<JsonObject>().ToArray(), ct);
         var refresh = await Sli.Server.Legacy.LegacyFindings.ReadStatusAsync((sql,token) => Rows(tx,sql,null,token),ct);
         await tx.CommitAsync(ct);
@@ -674,6 +675,7 @@ public sealed partial class ProblemRepository
             await AttachIdentities(tx, rows, ct);
             if (!query.QueueList) await AttachCases(tx, rows, access, ct);
         }
+        await AttachAdwsFacts(tx, rows.OfType<JsonObject>().ToArray(), ct);
         await AttachKerberosFacts(tx, rows.OfType<JsonObject>().ToArray(), ct);
         if (!query.Compact) await AttachFileRansomFacts(tx, rows, query.Domains, ct);
         if (query.FindingId is not null && !query.Compact && access.Fields("technical", "raw_evidence")
@@ -761,6 +763,45 @@ public sealed partial class ProblemRepository
             new() { ["ids"] = fileRows.Keys.ToArray(), ["domains"] = domains }, ct);
         foreach (var fact in facts.OfType<JsonObject>())
             fileRows[ProblemJson.Long(fact["finding_id"])]["file_ransom_facts"] = fact["facts"]?.DeepClone();
+    }
+
+    internal static async Task AttachAdwsFacts(NpgsqlTransaction tx, IReadOnlyList<JsonObject> rows, CancellationToken ct)
+    {
+        long Id(JsonObject row) => ProblemJson.Long(row["id"] ?? row["representative"]?["id"]);
+        var adwsIds = rows.Where(r => ProblemJson.Text(r["rule_code"]) == "semantic.qw.dc-adws-client")
+            .Select(Id).Where(id => id > 0).Distinct().ToArray();
+        if (adwsIds.Length > 0)
+        {
+            var clients = await Rows(tx, """
+                with clients as materialized (
+                    select distinct e.finding_id,e.domain_id,host(c.address) as address,c.connections,c.first_seen
+                    from public.finding_event_copies337 e
+                    join public.adws_clients621 c on e.event_id in (c.new_event,c.burst_event)
+                        and e.fields->>'SourceAddress'=host(c.address)
+                    where e.finding_id=any(@ids) and e.event_kind=5156
+                ), inventory as materialized (
+                    select d.domain_id,item
+                    from (select distinct domain_id from clients) d
+                    cross join lateral (
+                        select payload_json from public.computers_v6_source_snapshots
+                        where domain_id=d.domain_id and collection_status in ('complete','partial')
+                        order by source_completed_at_utc desc,source_snapshot_id desc limit 1
+                    ) snapshot
+                    cross join lateral jsonb_array_elements(snapshot.payload_json->'objects') item
+                    where item#>>'{sources,dns,status}'='observed' and item#>>'{sources,ad,status}'='observed'
+                )
+                select c.finding_id,jsonb_build_object('connections',c.connections,
+                    'first',to_char(c.first_seen at time zone 'UTC','YYYY-MM-DD HH24:MI:SS "UTC"'),
+                    'client',case when count(i.item)=1 then
+                        left(min(coalesce(nullif(i.item->>'dnsHostName',''),i.item->>'name')),254) end) as facts
+                from clients c left join inventory i on i.domain_id=c.domain_id
+                    and (i.item->'ipv4s' ? c.address or i.item->'ipv6s' ? c.address)
+                group by c.finding_id,c.connections,c.first_seen
+                """, new() { ["ids"] = adwsIds }, ct);
+            foreach (var row in rows)
+                if (clients.OfType<JsonObject>().FirstOrDefault(item => ProblemJson.Long(item["finding_id"]) == Id(row)) is { } client)
+                    row["presentation_facts"] = client["facts"]?.DeepClone();
+        }
     }
 
     internal static async Task AttachKerberosFacts(NpgsqlTransaction tx, IReadOnlyList<JsonObject> rows, CancellationToken ct)

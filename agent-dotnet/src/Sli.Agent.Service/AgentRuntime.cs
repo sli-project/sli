@@ -292,8 +292,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             _snapshots ??= new SnapshotCapture(Path.Combine(_options.StateDir, "snapshots"), _files, snapshotReader ?? new DirectorySnapshotReader(), clock);
             if (state != "active") _snapshots.Cancel(clearFailures: true);
             var workstation = policy.Workstations is { } config ? WorkstationPolicy.Parse(config) : null;
-            var firewallSecurity = policy.FirewallAudit && policy.AdDc?["allow_event_ids"] is JsonArray explicitIds
-                ? explicitIds.Select(id => id!.GetValue<int>()).Where(DcFirewallAudit.SecurityIds.Contains).ToHashSet()
+            var firewallSecurity = policy.AdDc?["allow_event_ids"] is JsonArray explicitIds
+                ? explicitIds.Select(id => id!.GetValue<int>()).Where(id => id == 5156 || policy.FirewallAudit && DcFirewallAudit.SecurityIds.Contains(id)).ToHashSet()
                 : workstation is null ? null : DcFirewallAudit.SecurityIds.Where(workstation.FirewallEventEnabled).ToHashSet();
             var source = eventSource ?? (OperatingSystem.IsWindows() ? new EventLogBookmarkSource(_catalog,
                 filterSecurity: policy.AdDc is not null, workstation: policy.AdDc is null ? workstation : null,

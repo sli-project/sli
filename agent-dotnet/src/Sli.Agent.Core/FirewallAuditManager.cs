@@ -77,6 +77,13 @@ internal sealed class FirewallAuditManager(string directory, IDurableFiles files
 
         int previous = entry["previous"]!.GetValue<int>();
         int applied = entry["applied"]!.GetValue<int>();
+        // Filtering Platform Connection success is independently managed by ADWS.
+        // This plan may only restore its failure bit.
+        if (requirement == DcFirewallAudit.RejectedConnections)
+        {
+            previous = (previous & 2) | (current & 1);
+            applied = (applied & 2) | (current & 1);
+        }
         if (phase == "applied" && current != applied || current != previous && current != applied)
         {
             entry["phase"] = "conflict";

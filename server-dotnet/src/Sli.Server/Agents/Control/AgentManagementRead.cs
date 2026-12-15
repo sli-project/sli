@@ -171,6 +171,7 @@ public sealed partial class AgentManagementService
             if (AgentDcAuditPlanService.SupportsAuthSmbManagement(agent)) agent[DcAuthSmbSettings.Capability] = true;
             if (agent["rights_probe"]?[DcAuditPlan.BackupKeyCapability]?.GetValue<bool>() == true)
                 agent[DcAuditPlan.BackupKeyCapability] = true;
+            if (probe[DcAuditPlan.AdwsCapability]?.GetValue<bool>() == true) agent[DcAuditPlan.AdwsCapability] = true;
             if (AgentDcAuditConsent.SupportsDpapi(agent)) agent[DcDpapiAudit.CapabilityKey] = true;
             if (AgentDcAuditPlanService.SupportsOptionalLogs(agent)) agent["dc_optional_logs"] = true;
             if (AgentDcFirewallSupport.Supported(agent)) agent[DcFirewallAudit.Capability] = true;

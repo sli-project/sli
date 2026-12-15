@@ -39,8 +39,13 @@ public static class AgentPolicyStore
         if (DcAuthSmbSettings.Consents.Any(item => value.TryGetProperty(item.Key, out var flag)
             && flag.ValueKind == JsonValueKind.True && !selected.Contains(item.Value.Group)))
             throw new AgentControlException("invalid_agent_collection_policy");
+        if (selected.Contains(DcAuditPlan.Adws) != (value.TryGetProperty(DcAuditPlan.AdwsConsent, out var adws) && adws.GetBoolean()))
+            throw new AgentControlException("invalid_agent_collection_policy");
         if (value.TryGetProperty(DcAuditPlan.BackupKeyConsent, out var backupKey) && backupKey.ValueKind == JsonValueKind.True
             && !selected.Contains(DcAuditPlan.DpapiBackupKey)) throw new AgentControlException("invalid_agent_collection_policy");
+        if (value.TryGetProperty(AgentDcAuditPlanService.AdwsThreshold, out var limit)
+            && (limit.ValueKind != JsonValueKind.Number || !limit.TryGetInt32(out int threshold) || threshold < 0
+                || threshold > 0 && !selected.Contains(DcAuditPlan.Adws))) throw new AgentControlException("invalid_agent_collection_policy");
         var allowed = DcAuditPlan.Channels(selected);
         bool manageChannels = value.TryGetProperty("audit_event_channels", out var manage) && manage.ValueKind == JsonValueKind.True;
         bool hasChannels = value.TryGetProperty("dc_audit_managed_event_channels", out var channels);

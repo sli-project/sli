@@ -190,6 +190,13 @@ public sealed class AgentDcPolicyUpgradeTests
         }
         foreach (var (code, rule) in DcAuditEvents.Events)
         {
+            if (rule.Id == DcAuditEvents.Adws)
+            {
+                Assert.DoesNotContain(code, dc.AllowEventIds!);
+                Assert.Contains(gaps, g => g!["rule"]!.ToString() == rule.Id
+                    && g["missing"]![0]!["name"]!.ToString() == DcAuditPlan.Adws);
+                continue;
+            }
             Assert.Contains(code, dc.AllowEventIds!);
             if (rule.Id == DcAuditEvents.BackupKey)
                 Assert.Contains(gaps, g => g!["rule"]!.ToString() == rule.Id
@@ -215,6 +222,7 @@ public sealed class AgentDcPolicyUpgradeTests
         groups.Remove(groups.Single(g => g!.ToString() == "accounts"));
         var gaps = SetupCollectionHealth.DcDetectionGaps(agent, [], now)!;
         string Reason(string rule) => Assert.Single(gaps, gap => gap!["rule"]!.ToString() == rule)!["missing"]![0]!["name"]!.ToString();
+        Assert.Equal(DcAuditPlan.Adws, Reason("qw.dc-adws-client"));
         Assert.Equal(DcAuditPlan.DpapiBackupKey, Reason("qw.dc-dpapi-backup-key"));
         groups.Add(DcAuditPlan.DpapiBackupKey);
         agent["collection_policy"]![DcAuditPlan.BackupKeyConsent] = true;

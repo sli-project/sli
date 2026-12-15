@@ -26,12 +26,12 @@ public static class EventQueries
         if (DcCursor.Optional(channel)) return catalog.EventIds(channel).Select(id => new Clause($"EventID={id}")).ToArray();
         if (channel is not ("Security" or DcCursor.DfsReplication)) return null;
         var groups = new List<List<int>>();
-        foreach (var id in catalog.EventIds(channel).Where(id => channel != "Security" || !DcFirewallAudit.SecurityIds.Contains(id)))
+        foreach (var id in catalog.EventIds(channel).Where(id => channel != "Security" || id != 5156 && !DcFirewallAudit.SecurityIds.Contains(id)))
         {
             // Keep 4662 separate so its neighbouring file-access events never widen the DC query.
             // An ordinary range must not span an opt-in Firewall event.
             if (groups.Count > 0 && id - groups[^1][^1] <= 16 && id != 4662 && groups[^1][^1] != 4662
-                && (channel != "Security" || !DcFirewallAudit.SecurityIds.Any(optional => optional > groups[^1][^1] && optional < id)))
+                && (channel != "Security" || !DcFirewallAudit.SecurityIds.Append(5156).Any(optional => optional > groups[^1][^1] && optional < id)))
                 groups[^1].Add(id);
             else groups.Add([id]);
         }
@@ -47,7 +47,8 @@ public static class EventQueries
         Build(progress, CatalogFilter(channel, progress, catalog, firewallSecurity));
 
     public static string BuildWindows(string channel, ChannelProgress progress, EventCatalog catalog, IReadOnlySet<int>? firewallSecurity = null) =>
-        BuildWindows(channel, progress, CatalogClauses(channel, catalog, firewallSecurity));
+        BuildWindows(channel, progress, CatalogClauses(channel, catalog, firewallSecurity),
+            channel == "Security" && firewallSecurity?.Contains(5156) == true);
 
     public static string BuildWorkstation(string channel, ChannelProgress progress, WorkstationPolicy policy)
     {
@@ -59,13 +60,13 @@ public static class EventQueries
         return BuildWindows(channel, progress, terms);
     }
 
-    private static string BuildWindows(string channel, ChannelProgress progress, Clause[]? clauses)
+    private static string BuildWindows(string channel, ChannelProgress progress, Clause[]? clauses, bool adws = false)
     {
         if (clauses is null) return Build(progress, null);
         long? anchor = Anchor(progress);
         var bounds = Bounds(progress);
         int comparisons = clauses.Sum(clause => clause.Comparisons) + bounds.Count + (anchor is null ? 0 : 1);
-        if (comparisons <= DirectComparisonLimit) return Build(progress, WithAnchor(clauses, progress));
+        if (!adws && comparisons <= DirectComparisonLimit) return Build(progress, WithAnchor(clauses, progress));
 
         // One native query on one channel. Each selector covers a disjoint
         // set of event IDs, with a separate selector for the seek record.
@@ -75,6 +76,12 @@ public static class EventQueries
         if (anchor is { } saved) AddSelect($"EventRecordID={saved}", bounds);
         var dataBounds = new List<string>(bounds);
         if (anchor is { } existing) dataBounds.Add($"EventRecordID != {existing}");
+        if (adws)
+        {
+            var system = Selector("EventID=5156", dataBounds);
+            query.Add(new XElement("Select", new XAttribute("Path", channel), system[..^1] +
+                " and EventData[Data[@Name='Direction']='%%14592' and Data[@Name='Protocol']=6 and Data[@Name='DestPort']=9389]]"));
+        }
         var terms = new List<string>();
         int used = dataBounds.Count;
         foreach (var clause in clauses)

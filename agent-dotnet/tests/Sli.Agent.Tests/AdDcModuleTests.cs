@@ -145,6 +145,35 @@ public class AdDcModuleTests
     }
 
     [Fact]
+    public void Adws_buffer_excludes_unselected_unrelated_and_private_fields()
+    {
+        JsonObject Connection(int record, int port) => new() {
+            ["bookmark"] = $"bookmark-{record}",
+            ["xml"] = $"""
+                <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{DcFirewallAudit.SecurityProvider}"/>
+                <EventID>5156</EventID><EventRecordID>{record}</EventRecordID>
+                <TimeCreated SystemTime="{Iso8601.Format(Helpers.Now.AddMinutes(-1))}"/>
+                <Channel>Security</Channel><Computer>dc.example.test</Computer></System>
+                <EventData><Data Name="Direction">%%14592</Data><Data Name="Protocol">6</Data>
+                <Data Name="DestPort">{port}</Data><Data Name="SourceAddress">192.0.2.44</Data>
+                <Data Name="SourcePort">50001</Data><Data Name="Application">Microsoft.ActiveDirectory.WebServices.exe</Data>
+                <Data Name="RemoteUserID">private</Data></EventData></Event>
+                """
+        };
+        var source = new ScriptedSource { Script = new JsonObject {
+            ["mode"] = "ok", ["rows"] = new JsonArray(Connection(1, 389), Connection(2, 9389))
+        }};
+        Assert.Empty(Module(source).Collect(null, Helpers.Now, "Security").Sample!.Payload["records"]!.AsArray());
+        var settings = new JsonObject { ["allow_event_ids"] = new JsonArray(5156) };
+        var sample = Module(source, settings).Collect(null, Helpers.Now, "Security").Sample!;
+        Assert.Equal(1, sample.FilteredCount);
+        var payload = Assert.Single(sample.Payload["records"]!.AsArray())!["payload"]!;
+        Assert.Equal(2, payload["record_id"]!.GetValue<long>());
+        Assert.DoesNotContain("private", sample.Payload.ToJsonString());
+        Assert.Contains("192.0.2.44", payload["xml"]!.ToString());
+    }
+
+    [Fact]
     public void LdapCollectionRequiresAnExplicitFilterAndMinimizesTheSignedRecords()
     {
         var at = Helpers.Now.AddMinutes(-1);

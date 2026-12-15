@@ -211,11 +211,22 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                 {
                     // A targeted apply cannot revoke settings that SLI manages for another group.
                     // Switching management off still restores the recorded original masks.
-                    if (profile is not null && policy.Control.ManageWindowsAudit && !needed.ContainsKey(pair.Key)) continue;
+                    if (profile is not null && policy.Control.ManageWindowsAudit && !needed.ContainsKey(pair.Key)
+                        && pair.Key != DcFirewallAudit.RejectedConnections.Guid) continue;
                     if (workstationTargets.Length > 0 && !needed.ContainsKey(pair.Key) && unavailable?.Contains(pair.Key) != true) continue;
                     var spec = pair.Value!.AsObject();
                     var previous = spec["previous"]!.GetValue<int>();
                     var applied = spec["applied"]!.GetValue<int>();
+                    // ADWS owns success only. Preserve the current failure bit, including
+                    // changes made independently by the firewall audit plan.
+                    if (pair.Key == DcFirewallAudit.RejectedConnections.Guid)
+                    {
+                        int failures = actual[pair.Key] & 2;
+                        previous = (previous & 1) | failures;
+                        applied = (applied & 1) | failures;
+                        spec["previous"] = previous;
+                        spec["applied"] = applied;
+                    }
                     var phase = spec["phase"]!.GetValue<string>();
                     var target = previous | (manageAudit ? needed.GetValueOrDefault(pair.Key) : policy.FileAuditMasks.GetValueOrDefault(pair.Key));
                     var current = actual[pair.Key];

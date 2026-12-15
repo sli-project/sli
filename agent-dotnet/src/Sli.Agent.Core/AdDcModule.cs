@@ -122,7 +122,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 if (reduced is null) allowed = false;
                 else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
             }
-            if (channel == "Security" && code is int firewallId && DcFirewallAudit.Matches(firewallId, channel, provider))
+            if (channel == "Security" && (code == 5156 || code is int firewallId && DcFirewallAudit.Matches(firewallId, channel, provider)))
             {
                 var reduced = allowed && Config.AllowEventIds is not null ? DcFirewallAudit.Minimize(native) : null;
                 if (reduced is null) allowed = false;

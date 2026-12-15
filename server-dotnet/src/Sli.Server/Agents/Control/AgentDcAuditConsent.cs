@@ -10,21 +10,27 @@ internal static class AgentDcAuditConsent
 
     // Runtime replacement deliberately retains collection assignments and policy history.
     // Explicit Windows management must be authorized again for the new registration.
-    internal static JsonObject Effective(JsonObject agent, bool supportsPlan = true, bool optionalLogs = true, bool ntlm = true, bool authSmb = true, bool authSmbManagement = true, bool dpapi = true, bool hostIntegrity = true, bool backupKey = true)
+    internal static JsonObject Effective(JsonObject agent, bool supportsPlan = true, bool optionalLogs = true, bool ntlm = true, bool authSmb = true, bool authSmbManagement = true, bool dpapi = true, bool hostIntegrity = true, bool backupKey = true, bool adws = true)
     {
         var control = agent["collection_policy"]?.DeepClone().AsObject() ?? [];
         // A previous MSI still understands the other groups. Remove only the
         // unsupported component of this response, never the stored consent.
+        if (!adws)
+        {
+            control.Remove(DcAuditPlan.AdwsConsent);
+            control.Remove(AgentDcAuditPlanService.AdwsThreshold);
+        }
         if (!backupKey) control.Remove(DcAuditPlan.BackupKeyConsent);
         if (control["dc_audit_groups"] is JsonArray selected)
             foreach (var item in selected.Where(row => !dpapi && row?.ToString() == DcDpapiAudit.Group
+                || !adws && row?.ToString() == DcAuditPlan.Adws
                 || !backupKey && row?.ToString() == DcAuditPlan.DpapiBackupKey
                 || !hostIntegrity && HostIntegrityAudit.Groups.Contains(row?.ToString())).ToArray())
                 selected.Remove(item);
         if (control.ContainsKey("dc_audit_groups") && (!supportsPlan || !IsBound(control, agent["id"])
             || !authSmb && control["dc_audit_groups"] is JsonArray readOnly && readOnly.Any(group =>
                 group?.ToString() is "authentication_policies" or "smb_server_audit")
-            || (!dpapi || !hostIntegrity || !backupKey) && control["dc_audit_groups"] is JsonArray { Count: 0 }
+            || (!dpapi || !hostIntegrity || !backupKey || !adws) && control["dc_audit_groups"] is JsonArray { Count: 0 }
             || !ntlm && control["dc_audit_groups"] is JsonArray targeted && targeted.Any(group => group?.ToString() == "ntlm_dc")
             || !optionalLogs && control["dc_audit_groups"] is JsonArray groups
                 && groups.Any(group => group?.ToString() is "dc_laps" or "dns_records")))
@@ -65,17 +71,18 @@ internal static class AgentDcAuditConsent
     internal static int[] UnavailableExplicitIds(JsonObject agent) => UnavailableExplicitIds(
         agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true,
         agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true,
-        SupportsDpapi(agent), SupportsHostIntegrity(agent), AgentDcFirewallSupport.Supported(agent));
+        SupportsDpapi(agent), SupportsHostIntegrity(agent), AgentDcFirewallSupport.Supported(agent),
+        agent["rights_probe"]?[DcAuditPlan.AdwsCapability]?.GetValue<bool>() == true);
 
     internal static bool SupportsDpapi(JsonObject agent) => agent["rights_probe"]?[DcDpapiAudit.CapabilityKey]?.GetValue<bool>() == true;
 
     internal static bool SupportsHostIntegrity(JsonObject agent) =>
         agent["rights_probe"]?[HostIntegrityAudit.CapabilityKey]?.GetValue<bool>() == true;
 
-    internal static int[] UnavailableExplicitIds(bool ldap, bool certificates, bool dpapi, bool hostIntegrity = false, bool firewall = false) =>
+    internal static int[] UnavailableExplicitIds(bool ldap, bool certificates, bool dpapi, bool hostIntegrity = false, bool firewall = false, bool adws = false) =>
         [.. (ldap ? [] : DcLdapAudit.EventIds), .. (certificates ? [] : DcKerberosCertificateAudit.EventIds),
             .. (dpapi ? [] : DcDpapiAudit.EventIds), .. (hostIntegrity ? [] : HostIntegrityAudit.EventIds),
-            .. (firewall ? [] : DcFirewallAudit.EventIds)];
+            .. (firewall ? [] : DcFirewallAudit.EventIds), .. (adws ? Array.Empty<int>() : [5156])];
 
     internal static bool NeedsUpgrade(JsonObject config, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb = false, bool firewall = false)
     {

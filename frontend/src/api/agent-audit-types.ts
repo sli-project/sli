@@ -9,7 +9,7 @@ export type AgentAuditPlanInput = {
   agent_id: string;
   expected_revision: number;
   groups: string[];
-  windows: null | Record<string, boolean>;
+  windows: null | Record<string, boolean | number>;
 };
 
 export type AgentAuditPlan = {

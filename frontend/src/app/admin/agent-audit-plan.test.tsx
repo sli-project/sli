@@ -27,6 +27,24 @@ const plan: AgentAuditPlan = {
     flags: [], requirements: [], event_channels_before: ["Microsoft-Windows-TaskScheduler/Operational"],
     event_channels_after: ["Microsoft-Windows-TaskScheduler/Operational"] },
 };
+it("requires explicit ADWS consent before previewing 5156 and its per-DC burst threshold", async () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
+  const form = (value: AgentItem) => <AgentAuditPlanControls agent={value}
+    options={[{ group: "adws_connections", managed_event_channels: [] }]} canManage timeZone="UTC" onSaved={vi.fn()}/>;
+  const view = render(form(agent));
+  expect(checkbox("agents.auditPlan.adws_connections")).toHaveProperty("disabled", true);
+  view.rerender(form({ ...agent, dc_adws_v1: true }));
+  fireEvent.click(checkbox("agents.auditPlan.adws_connections"));
+  fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+  expect(button("agents.auditPlan.preview")).toHaveProperty("disabled", true);
+  fireEvent.click(checkbox("agents.auditPlan.audit_adws_connections"));
+  fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "12" } });
+  fireEvent.click(button("agents.auditPlan.preview"));
+  await waitFor(() => expect(preview).toHaveBeenCalledWith(expect.objectContaining({
+    groups: ["adws_connections"], windows: { audit_adws_connections: true, adws_burst_threshold: 12 },
+  })));
+});
+
 it("requires a capable DC and explicit permission to audit or restore backup keys", async () => {
   const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
   const group = "dpapi_backup_key_sacl";

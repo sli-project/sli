@@ -13,6 +13,10 @@ public static class DcAuditPlan
     public static readonly IReadOnlyList<string> CoreGroups = Array.AsReadOnly<string>(
         ["logons", "accounts", "directory_changes", "group_policy", "replication", "policy_changes", "scheduled_tasks", "processes"]);
 
+    public const string Adws = "adws_connections";
+    public const string AdwsConsent = "audit_adws_connections";
+    public const string AdwsHeader = "X-SLI-DC-ADWS";
+    public const string AdwsCapability = "dc_adws_v1";
     public const string SupportHeader = "X-SLI-DC-Audit-Plan";
     public const string AuthSmbHeader = "X-SLI-DC-Auth-Smb-Audit";
     public const string AuthSmbCapability = "dc_auth_smb_v1";
@@ -89,6 +93,7 @@ public static class DcAuditPlan
         [HostIntegrityAudit.Integrity] = new(["Security"], [5038], [HostIntegrityAudit.IntegrityRequirement]),
         [HostIntegrityAudit.Devices] = new(["Security"], [6423, 6424], [HostIntegrityAudit.DeviceRequirement]),
         [DpapiBackupKey] = new(["Security"], [4662], [Item("directory_service_access", "923b", 1)]),
+        [Adws] = new(["Security"], [5156], [Item("filtering_platform_connection", "9226", 1)]),
         [DcDpapiAudit.Group] = new([DcDpapiAudit.Channel], DcDpapiAudit.EventIds, [Item("dpapi_activity", "922d", 3)]),
         [DcLdapAudit.Group] = new([DcLdapAudit.Channel], DcLdapAudit.EventIds, []),
         [DcKerberosCertificateAudit.Group] = new([DcKerberosCertificateAudit.Channel], DcKerberosCertificateAudit.EventIds, []),
@@ -118,6 +123,6 @@ public static class DcAuditPlan
 
     public static bool IsCollectionOnly(string group) => group is DcLdapAudit.Group or DcKerberosCertificateAudit.Group or HostIntegrityAudit.Boot
         || DcFirewallAudit.Group(group);
-    public static readonly int[] ExplicitEventIds = [.. DcLdapAudit.EventIds, .. DcKerberosCertificateAudit.EventIds,
+    public static readonly int[] ExplicitEventIds = [5156, .. DcLdapAudit.EventIds, .. DcKerberosCertificateAudit.EventIds,
         .. DcDpapiAudit.EventIds, .. HostIntegrityAudit.EventIds, .. DcFirewallAudit.EventIds];
 }

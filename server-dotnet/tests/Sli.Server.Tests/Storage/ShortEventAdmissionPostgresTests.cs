@@ -111,6 +111,8 @@ public sealed class ShortEventAdmissionPostgresTests
             if (kind == 2889 && ldapEndpoint is not null)
                 payload = $"<EventData>{new XElement("Data", ldapEndpoint)}<Data>hidden-ldap-name</Data><Data>1</Data></EventData>";
             string xml = $"<Event xmlns='{EventXml.Namespace}'><System><Provider Name='{provider}'/><EventID>{kind}</EventID>{version}<EventRecordID>{natives.Count+firstRecordId}</EventRecordID><TimeCreated SystemTime='{stamp}'/><Channel>{channel}</Channel><Computer>{hostName}</Computer></System>{payload}</Event>";
+            if (kind == 5156) xml = DcFirewallAudit.Minimize(EventXml.ParseBounded(xml))
+                ?? throw new InvalidOperationException("Invalid synthetic ADWS connection");
             if (DcDpapiAudit.Matches(kind, channel, provider))
                 xml = DcDpapiAudit.Render(kind, provider, 0, natives.Count + firstRecordId, stamp, dpapiFlags);
             if (DcLdapAudit.Matches(kind, channel, provider)) xml = DcLdapAudit.Minimize(EventXml.ParseBounded(xml));

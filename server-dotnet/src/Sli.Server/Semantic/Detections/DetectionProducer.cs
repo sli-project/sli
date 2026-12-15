@@ -470,7 +470,16 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             var healthRows=await sql.Rows("select public.read_t109_agent_health(@scope::jsonb) as context",ct,("scope",scope.Document));var context=healthRows.Single()["context"];
             var native = await ExcludeAgentUpdateStops(sql, scope, DetectionNative.ParseEvents(scope, rows),
                 now, policy, context?["agent"]?["collection_policy"], pendingStops, ct);
-            signals=AttackPrecursors.DetectEvents(native,now,policy,services);
+            var detected = AttackPrecursors.DetectEvents(native,now,policy,services).ToList();
+            foreach (var row in native.Where(r => r.EventId == 5156 && r.At <= now && scope.PluginId == "sli.windows.ad-dc"))
+            {
+                var decision = (await sql.Rows("""
+                    select public.adws_observe621(@scope::jsonb,@id::bigint,@at,@hash) as severity
+                    """, ct, ("scope", scope.Document), ("id", row.Ref.NativeId), ("at", row.At), ("hash", row.Ref.Sha256))).Single();
+                if (decision.Text("severity") is { } severity)
+                    detected.Add(AttackPrecursors.AdwsSignal(row, policy, now, severity));
+            }
+            signals = detected;
             if(context is JsonObject healthContext){var health=DetectionHealth.Project(healthContext,now);var recent=await sql.Rows("select signal_id from public.read_t109_recent_threats(@scope::jsonb)",ct,("scope",scope.Document));var threats=signals.ToList();foreach(var r in recent){var stored=await sql.Rows("select document_json from public.semantic_qw_signals where signal_id=@id",ct,("id",D.Text(r["signal_id"])));if(stored.Count==1){var s=stored[0]["document_json"]!.AsObject();D.Require(DetectionSignal.Id(s)==D.Text(r["signal_id"]),"t109_signal_conflict");AttackPrecursors.Validate(s);threats.Add(s);}}
                 signals=signals.Concat(threats.Select(t=>AttackPrecursors.SilenceSignal(t,health,now)).OfType<JsonObject>()).ToArray();
             }
@@ -556,7 +565,12 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
         var rows=await sql.Rows("select * from public.read_t109_native(@scope::jsonb,@from,@to)",ct,("scope",scope.Document),("from",first),("to",last));
         var refs=signal["evidence_refs"]!.AsArray().Select(DetectionRef.Read).ToArray();var selected=rows.Where(r=>refs.Any(w=>w.NativeId==D.Text(r["native_id"])&&w.Sha256==D.Text(r["sha256"]))).ToList();
         var native=scope.PluginId=="sli.file-audit"?FileRows(scope,selected,D.Text(source["host_name"])):DetectionNative.ParseEvents(scope,selected);
-        if(rule=="qw.agent-silenced"){
+        if (rule == DcAuditEvents.Adws)
+        {
+            D.Require(native.Count == 1 && JsonNode.DeepEquals(signal,
+                AttackPrecursors.AdwsSignal(native[0], policy, now, D.Text(signal["effective_severity"]))), "adws_native_proof_invalid");
+        }
+        else if(rule=="qw.agent-silenced"){
             var threats=AttackPrecursors.DetectEvents(native,now,policy);var health=(await sql.Rows("select public.read_t109_agent_health(@scope::jsonb) as context",ct,("scope",scope.Document))).Single()["context"]!.AsObject();
             D.Require(threats.Any(t=>AttackPrecursors.SilenceSignal(t,DetectionHealth.Project(health,now),now) is {} s&&JsonNode.DeepEquals(s["attack_context"],signal["attack_context"])),"t109_native_proof_invalid");
         }else{

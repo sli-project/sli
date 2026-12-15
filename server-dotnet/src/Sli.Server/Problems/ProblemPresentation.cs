@@ -261,6 +261,26 @@ public static class ProblemPresentation
     internal static JsonObject RuleMessage(JsonObject finding, string suffix, string language, ProblemAccess? access = null, bool queueTitle = false)
     {
         string rule = ProblemJson.Text(finding["rule_code"]);
+        if (rule == "semantic.qw.dc-adws-client" && suffix is "title" or "what" or "next")
+        {
+            if (access is not null && !access.Fields("identity_basic", "technical"))
+                return suffix == "title" ? Message(RuleMessageCode(rule, "rule"), language) : new();
+            var facts = finding["presentation_facts"];
+            var args = new JsonObject
+            {
+                ["dc"] = finding["target"]?.DeepClone(), ["address"] = finding["source"]?.DeepClone(),
+                ["connections"] = facts?["connections"]?.DeepClone(), ["first"] = facts?["first"]?.DeepClone()
+            };
+            if (suffix == "what" && ProblemJson.Text(facts?["client"]) is { Length: > 0 } client &&
+                client.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '.' or '-' or '_'))
+            {
+                args["client"] = client;
+                suffix = "what_named";
+            }
+            var result = Message(RuleMessageCode(rule, suffix), language, args);
+            result["rendered"] = true;
+            return result;
+        }
         if (suffix == "title" && rule == "semantic.qw.password-brute-force" &&
             finding["presentation_facts"] is { } guess && ProblemJson.Bool(guess["guess_address_group"]) &&
             (access is null || access.Fields("identity_basic", "technical")) &&
@@ -509,6 +529,9 @@ public static class ProblemPresentation
         string? account = Name(parameters["account"]) ?? Name(facts?["account"]) ?? Name(finding["target"]);
         switch (rule)
         {
+            case "semantic.qw.dc-adws-client":
+                if (technical) row["queue_fact"] = RuleMessage(finding, "what", language, access)["text"]?.DeepClone();
+                return;
             case "semantic.qw.dc-dpapi-backup-key":
                 if (technical && actor is not null && parameters["target"] is not null && source is not null)
                     row["queue_fact"] = RuleMessage(finding, "what", language, access)["text"]?.DeepClone();
