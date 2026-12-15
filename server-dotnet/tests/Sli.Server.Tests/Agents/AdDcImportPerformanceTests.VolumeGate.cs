@@ -382,24 +382,29 @@ public sealed partial class AdDcImportPerformanceTests
         VolumeProgress(results[^1].Markdown);
         if (queueOnly)
         {
+            await Measure("Home 24 h with 200 open", "/api/v1/home/summary?contract=v5&" + window, null, maximum: 1,
+                verify: body => Assert.Equal(200, body["problems"]!["open_count"]!.GetValue<long>()));
             string queueWindow = $"time_from={Uri.EscapeDataString(end.AddDays(-7).ToString("O"))}&time_to={Uri.EscapeDataString(end.ToString("O"))}";
-            await Measure("Problems open page with 200 open", problems + "&" + queueWindow, 50,
-                verify: body => Assert.Equal(2, body["items"]!.AsArray().Count(row =>
-                    row?["queue_attack"]?["event_count"]?.GetValue<long>() >= 1_000_000 &&
-                    row?["queue_attack"]?["address_count"]?.GetValue<long>() >= 100)));
-            await Measure("Plugin status", "/api/v1/plugins", -1, median: 0.2, maximum: 0.2);
-            await Measure("Journal overview with 1.2 million attempts in one open problem", journalOverview, -1,
+            await Measure("Problems open page with 200 open", problems + "&" + queueWindow, 50, maximum: 1,
                 verify: body => {
-                    Assert.True(body["histogram"]!["buckets"]!.AsArray().Sum(bucket => bucket!["failure"]!.GetValue<long>()) >= 1_200_000);
+                    Assert.Equal(200, body["filtered_count"]!.GetValue<long>());
+                    Assert.Equal(2, body["items"]!.AsArray().Count(row =>
+                        row?["queue_attack"]?["event_count"]?.GetValue<long>() >= 1_000_000 &&
+                        row?["queue_attack"]?["address_count"]?.GetValue<long>() >= 100));
+                });
+            await Measure("Plugin status", "/api/v1/plugins", -1, median: 0.2, maximum: 0.2);
+            await Measure("Journal overview with 1.2 million attempts in one open problem", journalOverview, -1, maximum: 1,
+                verify: body => {
+                    Assert.Equal(1_200_000 + VolumeAccounts, body["histogram"]!["buckets"]!.AsArray().Sum(bucket => bucket!["failure"]!.GetValue<long>()));
                     Assert.Single(body["items"]!.AsArray(), row => row?["journal_problem"] is not null
                         && row["event_count"]!.GetValue<long>() >= 1_200_000);
                 });
             return results;
         }
-        await Measure("Home 24 h", "/api/v1/home/summary?contract=v5&" + window, null);
-        await Measure("Problems open page", problems, 50);
-        await Measure("Journal 24 h first page", journal, 50);
-        await Measure("Journal 24 h overview", journalOverview, 50);
+        await Measure("Home 24 h", "/api/v1/home/summary?contract=v5&" + window, null, maximum: 1);
+        await Measure("Problems open page", problems, 50, maximum: 1);
+        await Measure("Journal 24 h first page", journal, 50, maximum: 1);
+        await Measure("Journal 24 h overview", journalOverview, 50, maximum: 1);
         await Measure("Journal account hit", journal + "&q=" + VolumeSearchAccount, -1);
         await Measure("Journal account miss", journal + "&q=volume-no-such-name", 0);
         await Measure("Journal IP", journal + "&q=" + VolumeSearchAddress, -1);
@@ -443,7 +448,8 @@ public sealed partial class AdDcImportPerformanceTests
                 verify?.Invoke(body!);
                 if (items is null)
                 {
-                    Assert.NotNull(body?["problems"]?["items"]);
+                    Assert.NotEmpty(body!["problems"]!["items"]!.AsArray());
+                    Assert.NotNull(body["changes"]?["items"]);
                     if (body?["readers"] is JsonArray readers)
                     {
                         if (readers.Any(reader => reader?["reason"]?.ToString() == "read_timeout"))
@@ -462,8 +468,8 @@ public sealed partial class AdDcImportPerformanceTests
                 }
             }
             samples.Sort();
-            results.Add(new(name, samples[1], samples[2], FormattableString.Invariant($"median < {median:F1} s, max ≤ {maximum:F1} s"),
-                timeouts == 0 && samples[1] < median && samples[2] <= maximum, timeouts == 0 ? null : $"{timeouts}/3 read timeouts"));
+            results.Add(new(name, samples[1], samples[2], FormattableString.Invariant($"median < {median:F1} s, max < {maximum:F1} s"),
+                timeouts == 0 && samples[1] < median && samples[2] < maximum, timeouts == 0 ? null : $"{timeouts}/3 read timeouts"));
         }
     }
 

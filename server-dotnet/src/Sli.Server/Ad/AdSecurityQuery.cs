@@ -23,7 +23,8 @@ internal sealed class AdSecurityQuery
     const string TargetSid = "coalesce(nullif(nullif(btrim(event.target_user_sid),'-'),''),nullif(nullif(btrim(facts.account_target_sid),'-'),''))";
     const string TargetName = "coalesce(nullif(nullif(btrim(event.target_user_name),'-'),''),nullif(nullif(btrim(facts.account_target_name),'-'),''))";
     public static AdSecurityQuery Create(AdReportRequest r,JsonArray? cold=null,DateTimeOffset? cutoff=null,bool useColdFacts=false,
-        IConfiguration? config=null,bool maintenance=false,bool includeCountedFailures=false,bool indexedChanges=false)
+        IConfiguration? config=null,bool maintenance=false,bool includeCountedFailures=false,bool indexedChanges=false,
+        bool includeColdChanges=true)
     {
         var q = new AdSecurityQuery(); var f = r.Filters;
         bool changes = f["changes_view"] is not null;
@@ -40,7 +41,7 @@ internal sealed class AdSecurityQuery
         string? counted = includeCountedFailures && !changes && q.selected.Any(id => id is 4625 or 4771 or 4776)
             ? EntityShortSql.FailedLogonCounts(start, end, $"and c.domain_id={domain} and c.event_kind=any({codes})") : null;
         string joins = AdColdFactsSql.Joins(config, authentication:!changes, includeRecordId:changes, countedFailures:counted,
-            indexedChanges:changes && indexedChanges ? (domain,start,end) : null);
+            indexedChanges:changes && indexedChanges ? (domain,start,end) : null, includeColdChanges:includeColdChanges);
         string day = "event.day";
         const string securityChannel = "(channel.value='Security' and ((event.event_id=1102 and provider.value='Microsoft-Windows-Eventlog') or (event.event_id<>1102 and provider.value='Microsoft-Windows-Security-Auditing')))";
         string lowerBound = changes ? $"event.time_created_utc>={start}"

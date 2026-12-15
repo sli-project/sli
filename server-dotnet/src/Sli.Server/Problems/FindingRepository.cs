@@ -301,8 +301,9 @@ public sealed partial class ProblemRepository
         if (query.ClosedFrom is {} closedFrom) { args["closed_from"] = closedFrom; clauses.Add("findings.closed_at::timestamptz>=@closed_from::timestamptz"); }
         if (query.ClosedTo is {} closedTo) { args["closed_to"] = closedTo; clauses.Add("findings.closed_at::timestamptz<@closed_to::timestamptz"); }
         if (query.Population == "attention") clauses.Add($"({EffectiveStatus}) in ('new','confirmed','repeated')");
-        if (query.Population == "open" && (query.QueueView is not null && query.EntityId is not null
-            || string.IsNullOrEmpty(query.Status) && string.IsNullOrEmpty(query.Risk)))
+        bool openPopulation = query.Population == "open" && (query.QueueView is not null && query.EntityId is not null
+            || string.IsNullOrEmpty(query.Status) && string.IsNullOrEmpty(query.Risk));
+        if (openPopulation)
             clauses.Add($"({EffectiveStatus}) in ('new','confirmed','repeated','active','review') and not ({Accepted})");
         if (query.ExcludeDeferred) clauses.Add("not exists(select 1 from finding_queue_deferrals deferred where deferred.finding_id=findings.id and deferred.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated'))");
         bool activityFilter = query.ActivityFrom is not null && query.ActivityTo is not null;
@@ -323,17 +324,24 @@ public sealed partial class ProblemRepository
         args["limit"] = query.Limit + 1;
         string deferral = query.QueueView is null ? "" : " left join finding_queue_deferrals d on d.finding_id=findings.id";
         string storedPopulation = "from problem_queue_visible543 findings";
-        if (useStoredRows && period.Count > 0) {
-            string candidates = $"select id from problem_queue_visible543 findings where {string.Join(" and ", period)}";
-            if (query.KeepOpenOutsidePeriod) candidates += """
-
-                union select id from problem_queue_visible543 where status not in ('deferred','closed','false_positive')
+        // An open tab alone still needs counters for the other tabs. Only restrict
+        // the entire population when the predicates above require an open finding.
+        bool openOnly = openPopulation || trend || activityFilter || query.Population == "attention";
+        if (useStoredRows && (openOnly || period.Count > 0)) {
+            const string openCandidates = """
+                select id from problem_queue_visible543 where status not in ('deferred','closed','false_positive')
                 union select finding_id from semantic_suppressions
                     where kind='risk_acceptance' and state='active' and expires_at<=statement_timestamp()
                 """;
-            // Expired acceptances can reopen a finding. The normal effective state and
-            // admission predicates still decide membership of these indexed candidates.
-            storedPopulation = $"from ({candidates}) period_candidates join problem_queue_visible543 findings using(id)";
+            string candidates = openOnly ? openCandidates :
+                $"select id from problem_queue_visible543 findings where {string.Join(" and ", period)}"
+                + (query.KeepOpenOutsidePeriod ? " union " + openCandidates : "");
+            // Keep the indexed lookup inside the visibility barrier. Expired
+            // acceptances still pass through the full effective-state check.
+            storedPopulation = $"""
+                from ({candidates}) candidate_ids
+                cross join lateral (select * from problem_queue_visible543 where id=candidate_ids.id offset 0) findings
+                """;
         }
         string population = useQueueRead
             ? (useStoredRows ? storedPopulation : "from problem_queue_visible443 findings") + QueueRisk + deferral +
