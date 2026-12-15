@@ -63,7 +63,7 @@ public sealed class ShortEventWriterPostgresTests(ITestOutputHelper output)
         ShortEventRow?[] rows = [
             Row(1,4662,new() { ["Properties"]="{1131f6ad-9c07-11d1-f79f-00c04fc2dcd2}" }),
             Row(2,4662,new() { ["Properties"]="synthetic-unrelated-right" }),
-            Row(3,4634),
+            Row(3,4772),
             Row(4,4688,new() { ["SubjectUserName"]=longValue,["NewProcessName"]=longValue,["CommandLine"]=longValue,
                 ["IpAddress"]=longValue,["LogonType"]=longValue,["Status"]=longValue })
         ];

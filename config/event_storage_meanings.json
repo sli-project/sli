@@ -3400,8 +3400,35 @@
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",
       "kind": "Выход из системы",
-      "layer": "not_collected",
-      "fields": []
+      "layer": "summary",
+      "fields": [
+        {
+          "name": "LogonId",
+          "sources": [
+            "SubjectLogonId",
+            "TargetLogonId",
+            "LogonId"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "LogonType",
+          "sources": [
+            "LogonType"
+          ],
+          "max_length": 256
+        }
+      ],
+      "actor_fields": [
+        "SubjectUserSid",
+        "SubjectUserName",
+        "TargetUserSid",
+        "TargetUserName"
+      ],
+      "target_fields": [
+        "$computer"
+      ],
+      "target_domain_fields": []
     },
     {
       "event_id": 4647,

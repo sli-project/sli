@@ -133,7 +133,7 @@ public sealed class EventValueCollectionTests
 
     [Fact]
     public void AnOldPolicyCannotEnableNotCollectedEvents()
-        => Assert.Empty(Collect("Security", "Microsoft-Windows-Security-Auditing", 4634, allow: new JsonArray(4634)).Payload["records"]!.AsArray());
+        => Assert.Empty(Collect("Security", "Microsoft-Windows-Security-Auditing", 4772, allow: new JsonArray(4772)).Payload["records"]!.AsArray());
 
     [Fact]
     public void Reserved_4773_is_filtered_even_from_an_old_explicit_policy()

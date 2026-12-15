@@ -167,11 +167,11 @@ public class DirectWorkerMixedDatabaseTests
                 result.GetFieldValue<string[]>(5));
             Assert.Equal(0,result.GetInt64(6));Assert.True(result.GetBoolean(7));Assert.True(result.GetBoolean(8));
             Assert.Equal(4625,result.GetInt32(9));Assert.True(result.GetBoolean(10));
-            // The current storage catalog leaves 4634 out of retained events.
+            // Logoff now contributes to both replay identity and retained summaries.
             // Its admitted source still participates in the batch's replay identity.
             Assert.True(await result.ReadAsync(ct));Assert.Equal(8,result.GetInt64(0));Assert.Equal(4634,result.GetInt32(1));
             Assert.Equal(0,result.GetInt64(6));Assert.True(result.GetBoolean(7));Assert.True(result.GetBoolean(8));
-            Assert.True(result.IsDBNull(9));Assert.False(await result.ReadAsync(ct));
+            Assert.Equal(4634,result.GetInt32(9));Assert.False(await result.ReadAsync(ct));
         }
         await using(var pendingCheck=new NpgsqlCommand("""
             select imported_at is null,(select count(*) from event_hot),
@@ -181,7 +181,7 @@ public class DirectWorkerMixedDatabaseTests
             pendingCheck.Parameters.AddWithValue("id",unsupported);
             await using var rr=await pendingCheck.ExecuteReaderAsync(ct);
             Assert.True(await rr.ReadAsync(ct));Assert.True(rr.GetBoolean(0));
-            Assert.Equal(2,rr.GetInt64(1));Assert.Equal(2,rr.GetInt64(2));
+            Assert.Equal(3,rr.GetInt64(1));Assert.Equal(3,rr.GetInt64(2));
         }
         await using(var reservations=new NpgsqlCommand("select count(*) from storage_v2_event_identity_allocations",monitor))
             Assert.Equal(3L,(long)(await reservations.ExecuteScalarAsync(ct))!);

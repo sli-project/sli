@@ -127,14 +127,14 @@ public sealed partial class AdDcImportPerformanceTests
         await using (var query = new NpgsqlCommand("""
             select (select count(*) from event_hot),
                    (select count(*) from event_cold_facts), (select sum(event_count) from event_cold_daily)::bigint,
-                   not exists(select 1 from event_hot where event_kind=4634);
+                   (select count(*) from event_hot where event_kind=4634);
             select event_count,first_seen_utc,last_seen_utc from event_cold_daily
-            where day='2026-10-31' and outcome->>'SubStatus'='0xc000006a';
+            where event_kind=4625 and day='2026-10-31' and outcome->>'SubStatus'='0xc000006a';
             select char_length(actor),actor from event_hot where event_kind=4720;
             """, admin)) {
             await using var r = await query.ExecuteReaderAsync(ct); Assert.True(await r.ReadAsync(ct));
-            Assert.Equal(6, r.GetInt64(0)); Assert.Equal(2, r.GetInt64(1));
-            Assert.Equal(4, r.GetInt64(2)); Assert.True(r.GetBoolean(3));
+            Assert.Equal(8, r.GetInt64(0)); Assert.Equal(2, r.GetInt64(1));
+            Assert.Equal(6, r.GetInt64(2)); Assert.Equal(2, r.GetInt64(3));
             Assert.True(await r.NextResultAsync(ct)); Assert.True(await r.ReadAsync(ct));
             Assert.Equal(2, r.GetInt64(0)); Assert.Equal(new DateTime(2026,10,31,1,0,0,DateTimeKind.Utc), r.GetDateTime(1));
             Assert.Equal(new DateTime(2026,10,31,23,59,59,DateTimeKind.Utc), r.GetDateTime(2)); Assert.False(await r.ReadAsync(ct));
@@ -161,7 +161,7 @@ public sealed partial class AdDcImportPerformanceTests
                    (select count(*) from event_hot), (select count(*) from event_cold_facts);
             """, admin)) {
             await using var r = await query.ExecuteReaderAsync(ct); Assert.True(await r.ReadAsync(ct));
-            Assert.True(r.GetBoolean(0)); Assert.Equal(6, r.GetInt64(1)); Assert.Equal(2, r.GetInt64(2));
+            Assert.True(r.GetBoolean(0)); Assert.Equal(8, r.GetInt64(1)); Assert.Equal(2, r.GetInt64(2));
         }
         await PostCollectionPostgres.Sql(admin, "alter table event_cold_facts drop constraint synthetic_reject_fact", ct);
         await using (var tx = await app.BeginTransactionAsync(ct)) {
@@ -172,7 +172,7 @@ public sealed partial class AdDcImportPerformanceTests
                    (select count(*) from event_hot where event_record_id=20);
             """, admin)) {
             await using var r = await query.ExecuteReaderAsync(ct); Assert.True(await r.ReadAsync(ct));
-            Assert.Equal(7, r.GetInt64(0)); Assert.Equal(3, r.GetInt64(1)); Assert.Equal(1, r.GetInt64(2));
+            Assert.Equal(9, r.GetInt64(0)); Assert.Equal(3, r.GetInt64(1)); Assert.Equal(1, r.GetInt64(2));
         }
     }
     private static async Task AssertLegacyStoreRetiredAsync(NpgsqlConnection db, CancellationToken ct)
