@@ -79,6 +79,7 @@ export const ru = {
   "agents.auditPlan.adwsLimit": "Высокая важность при превышении числа подключений за 10 минут",
   "agents.auditPlan.adwsAutomatic": "Автоматически (3 × максимум за время обучения)",
   "security.problems.presentation.t109.dc-adws-client.rule": "Новый клиент ADWS (5156)",
+  "security.problems.presentation.t109.dc-adws-client.name": "Новые клиенты ADWS",
   "security.problems.presentation.t109.dc-adws-client.title": "Новый клиент ADWS на контроллере {dc}: {address}",
   "security.problems.presentation.t109.dc-adws-client.what": "Адрес: {address} · Подключений: {connections} · Впервые: {first}",
   "security.problems.presentation.t109.dc-adws-client.what_named": "Адрес: {address} · Подключений: {connections} · Впервые: {first} · Компьютер: {client}",

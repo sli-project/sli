@@ -39,6 +39,37 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Adws_source_shows_the_link_local_address_without_the_port()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, """
+                insert into servers(id,domain_id,hostname,fqdn,role) values
+                    (900001,1,'dc01','dc01.example.test','domain_controller');
+                select create_event_storage_partitions(current_date-1,current_date);
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+                values (1,((current_date-1)::timestamp at time zone 'UTC')+interval '11 hours 1 second',
+                    5156,1,null,null,null,'dc01.example.test',
+                    '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                    '{}','{"SourceAddress":"fe80::1234","SourcePort":"50123","DestPort":"9389"}');
+                """, ct);
+
+        var day = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        await using var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var sql = new ReportQuery();
+        var page = await JournalPage.ReadAsync(db, sql, $" where event.domain_id={sql.Parameter(1L)} and event.server_id={sql.Parameter(900001L)}",
+            new JsonObject(), ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
+            new Dictionary<string, string> {
+                ["time_from"] = day.AddHours(11).ToString("O", CultureInfo.InvariantCulture),
+                ["time_to"] = day.AddHours(12).ToString("O", CultureInfo.InvariantCulture)
+            }, new JournalOptions(true, null, null, "all", "", "", null), 30, day.AddDays(-13), ct);
+        var row = Assert.Single(page["items"]!.AsArray());
+        Assert.Equal("fe80::1234", row!["journal_address"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task Earlier_process_rows_collapse_missing_targets_without_merging_distinct_executions()
     {
         var ct = TestContext.Current.CancellationToken;
