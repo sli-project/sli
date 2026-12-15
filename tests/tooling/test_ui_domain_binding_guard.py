@@ -65,6 +65,23 @@ def test_ad_control_catalog_allows_only_the_exact_public_reference_urls():
     ]
 
 
+def test_dc_patch_level_allows_only_the_exact_kb_source_comparison():
+    path = "server-dotnet/src/Sli.Server/Ad/DcPatchLevel.cs"
+    url = "https://support.microsoft.com/en-us/help/{kb[2..]}"
+    comparison = f'    || source != $"{url}"))'
+    assert findings(path, comparison) == []
+    for other in (
+        comparison.replace("microsoft.com", "microsoft.com.tenant.test.evil"),
+        comparison.replace("/help/", "/other/"),
+        comparison.replace("{kb[2..]}", "{host}"),
+        f'var source = $"{url}";',
+        'HOST = "support.microsoft.com";',
+        comparison + ' // "tenant.local"',
+    ):
+        assert findings(path, other) == [f"{path}:1:embedded_host"]
+    assert findings("server-dotnet/src/new.cs", comparison) == ["server-dotnet/src/new.cs:1:embedded_host"]
+
+
 def test_template_urls_query_values_and_url_validation_patterns_are_not_hosts():
     assert findings("frontend/src/new.tsx", '`http://localhost${path}`') == []
     assert findings("frontend/src/new.tsx", '"?return_to=https://outside.invalid&key=value"') == []

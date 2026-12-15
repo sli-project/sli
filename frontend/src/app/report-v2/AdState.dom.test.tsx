@@ -57,12 +57,13 @@ function renderReport() {
 }
 
 it("keeps an unknown DC build neutral and filters patch failures by controller", async () => {
+  const kbUrl = "https://support.example.test/en-us/help/0000001";
   const row = { control_id: "dc.security_updates", label: "Domain controller security updates", entity_type: "domain_controller", category: "domain_controllers" };
   vi.mocked(api.reportV2Data).mockResolvedValue(result([
     { ...row, row_id: "1:dc.security_updates", entity_name: "dc01.example.test", qualification: "failed",
       actual_value: "20348.999 · 2026-11-01", actual_text: "20348.999 · 2026-11-01", expected_condition: "≥ 20348.1000 (KB0000001)",
       severity: "high", finding: "Security update KB0000001 is not installed",
-      basis: { title: "Microsoft KB0000001", url: "https://support.microsoft.com/en-us/help/0000001", excerpt: "OS Build 20348.1000" } },
+      basis: { title: "Microsoft KB0000001", url: kbUrl, excerpt: "OS Build 20348.1000" } },
     { ...row, row_id: "2:dc.security_updates", entity_name: "dc02.example.test", qualification: "not_evaluated",
       actual_value: "—", actual_text: "—", expected_condition: "—" },
   ]));
@@ -78,7 +79,7 @@ it("keeps an unknown DC build neutral and filters patch failures by controller",
   await userEvent.click(within(failed).getByRole("button", { name: row.label }));
   expect(await screen.findByText("Security update KB0000001 is not installed")).toBeTruthy();
   expect(screen.getByText("High")).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Microsoft KB0000001" }).getAttribute("href")).toBe("https://support.microsoft.com/en-us/help/0000001");
+  expect(screen.getByRole("link", { name: "Microsoft KB0000001" }).getAttribute("href")).toBe(kbUrl);
 });
 
 it.each([
