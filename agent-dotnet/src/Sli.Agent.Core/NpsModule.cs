@@ -49,8 +49,20 @@ public sealed class NpsModule(string hostId, NpsPolicy policy, INpsEventSource s
         long filtered = 0;
         foreach (var row in batch.Rows)
         {
-            if (EventXml.NativeChannel(EventXml.ParseBounded(row.Xml)) != "Security") throw new AgentException("agent_nps_channel_invalid");
-            var parsed = EventXml.Parse(NpsEventXml.Mask(row.Xml), policy.Text("source_name"), policy.Text("connect_address"), "Security");
+            JsonObject parsed;
+            try
+            {
+                if (EventXml.NativeChannel(EventXml.ParseBounded(row.Xml)) != "Security") throw new AgentException("agent_nps_channel_invalid");
+                parsed = EventXml.Parse(NpsEventXml.Mask(row.Xml), policy.Text("source_name"), policy.Text("connect_address"), "Security");
+            }
+            catch (EventXmlException)
+            {
+                var skipped = row.SkippedId("Security", progress["record_id"]?.GetValue<long>(), "agent_nps_range_invalid", "agent_nps_channel_invalid")
+                    ?? throw new AgentException("agent_nps_range_invalid");
+                filtered++;
+                progress = Position(row, skipped);
+                continue;
+            }
             if (!JsonRead.TryInteger(parsed["record_id"], out var id) || id <= 0 || id > long.MaxValue || progress["record_id"] is not null && id <= progress["record_id"]!.GetValue<long>()
                 || row.Bookmark.Length == 0 || JsonRead.CodePoints(row.Bookmark) > 2048) throw new AgentException("agent_nps_range_invalid");
             if (parsed["provider_name"]?.ToString() == Provider && JsonRead.TryInteger(parsed["event_id"], out var eventId) && (eventId == 6272 || eventId == 6273))
@@ -66,8 +78,10 @@ public sealed class NpsModule(string hostId, NpsPolicy policy, INpsEventSource s
                 records.Add(new("event_xml", id, parsed));
             }
             else filtered++;
-            progress = new JsonObject { ["record_id"] = (long)id, ["bookmark"] = row.Bookmark, ["generation"] = generation, ["anchor_sha256"] = Hash(row.Xml) };
+            progress = Position(row, (long)id);
         }
+        JsonObject Position(EventRow row, long id) =>
+            new() { ["record_id"] = id, ["bookmark"] = row.Bookmark, ["generation"] = generation, ["anchor_sha256"] = Hash(row.Xml) };
         var drained = false;
         if (progress["record_id"] is not null)
         {

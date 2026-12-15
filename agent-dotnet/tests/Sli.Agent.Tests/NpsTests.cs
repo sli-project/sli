@@ -213,6 +213,26 @@ public sealed class NpsTests
     }
 
     [Fact]
+    public void MalformedNpsTailCanBeProbedAndResumedOnlyWithTheSameAnchor()
+    {
+        var bad = new EventRow("<private-fragment", "b1", 1);
+        var source = new NpsBookmarkSource(new NativeReaders([bad]));
+        var module = new NpsModule(Helpers.HostId, NpsPolicy.Parse(NpsPolicy.Nps, Config(NpsPolicy.Nps)), source);
+        var sample = module.Collect(null, Helpers.Now);
+        Assert.Equal(1, sample.FilteredCount);
+        Assert.Empty(sample.Payload["records"]!.AsArray());
+        Assert.DoesNotContain("private-fragment", sample.Payload.ToJsonString());
+        Assert.DoesNotContain("private-fragment", sample.CursorAfter.Token);
+        var position = JsonNode.Parse(sample.CursorAfter.Token)!.AsObject();
+        Assert.Equal("b1", position["bookmark"]!.GetValue<string>());
+        Assert.Equal(1L, position["record_id"]!.GetValue<long>());
+        var next = NativeRow(1);
+        Assert.Equal(next, Assert.Single(new NpsBookmarkSource(new NativeReaders([bad, next])).Read(position, 1).Rows));
+        var replaced = new NpsBookmarkSource(new NativeReaders([bad with { Xml = "<changed" }]));
+        Assert.Throws<EventLogReadException>(() => replaced.Read(position, 1));
+    }
+
+    [Fact]
     public void NativeBoundarySkipsTheVerifiedAnchorAndUsesRecordIdOnlyForLegacyUnbookmarkedReads()
     {
         var readers = new NativeReaders([NativeRow(0), NativeRow(1)]);

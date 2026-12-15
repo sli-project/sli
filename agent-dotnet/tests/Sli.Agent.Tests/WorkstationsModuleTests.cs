@@ -73,6 +73,20 @@ public sealed class WorkstationsModuleTests
     }
 
     [Fact]
+    public void MalformedRecordDoesNotBlockTheNextWorkstationEvent()
+    {
+        var sample = CollectSecurity(new EventRow("<private-fragment", "bookmark-1", 1),
+            Native(4624, 2, "Security", WorkstationPolicy.Providers[0]));
+        Assert.Equal(1, sample.FilteredCount);
+        var marker = Assert.Single(sample.Payload["context"]!["workstations"]!["malformed_records"]!.AsArray())!;
+        Assert.Equal("malformed", marker["reason"]!.GetValue<string>());
+        Assert.Equal(1L, marker["record_id"]!.GetValue<long>());
+        Assert.Equal(2L, Assert.Single(sample.Payload["records"]!.AsArray())!["record_id"]!.GetValue<long>());
+        Assert.Equal("bookmark-2", JsonNode.Parse(sample.CursorAfter.Token)!["channels"]!["Security"]!["bookmark"]!.GetValue<string>());
+        Assert.DoesNotContain("private-fragment", sample.Payload.ToJsonString());
+    }
+
+    [Fact]
     public void OversizedRecordDoesNotBlockFollowingRecord()
     {
         var sample = CollectSecurity(

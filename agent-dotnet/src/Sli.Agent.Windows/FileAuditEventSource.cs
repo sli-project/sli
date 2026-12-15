@@ -50,7 +50,7 @@ public sealed class FileAuditEventSource(FileAuditPolicy policy) : IFileAuditEve
         }
         var rows=new List<EventRow>();
         var wait=progress.ContainsKey("since_utc") ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(1);
-        while (rows.Count<limit) { using var record=reader.ReadEvent(wait); if (record is null) break; rows.Add(new(record.ToXml(),record.Bookmark.BookmarkXml)); }
+        while (rows.Count<limit) { using var record=reader.ReadEvent(wait); if (record is null) break; rows.Add(new(record.ToXml(),record.Bookmark.BookmarkXml,record.RecordId)); }
         return new(rows);
     }
     private static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));

@@ -195,6 +195,23 @@ public sealed class FileAuditTests
     }
 
     [Fact]
+    public void MalformedFileEventAdvancesTheHashedBookmarkAndPreservesValidEvents()
+    {
+        var policy = FileAuditPolicy.Parse(FileAuditManagerTests.Config());
+        var sample = new FileAuditModule(Helpers.HostId,policy,new RowsSource([
+            new("<private-fragment", "b1", 1), NativeRow(2,4663,@"C:\synthetic\notes.txt",11),
+            new("<private-fragment", "b3", 3)]), (_,_) => { }).Collect(null,Helpers.Now);
+        Assert.Equal(2, sample.FilteredCount);
+        Assert.Equal(2L, Assert.Single(sample.Payload["records"]!.AsArray())!["record_id"]!.GetValue<long>());
+        var state = JsonNode.Parse(sample.CursorAfter.Token)!;
+        Assert.Equal("b3", state["bookmark"]!.GetValue<string>());
+        Assert.Equal(3L, state["record_id"]!.GetValue<long>());
+        Assert.NotNull(state["anchor_sha256"]);
+        Assert.DoesNotContain("private-fragment", sample.Payload.ToJsonString());
+        Assert.DoesNotContain("private-fragment", sample.CursorAfter.Token);
+    }
+
+    [Fact]
     public void OversizedRecordAloneAdvancesTheBookmarkAtMinimumPacketBudget()
     {
         var config=FileAuditManagerTests.Config(); config["max_bytes"]=1024;

@@ -83,10 +83,27 @@ public sealed class FileAuditModule(string hostId, FileAuditPolicy policy, IFile
             return context;
         }
         int recordBudget = policy.PacketByteLimit - FileAuditPolicy.PacketSizeReserve;
+        void Advance(EventRow raw, long id)
+        {
+            progress["record_id"]=id; progress["bookmark"]=raw.Bookmark; progress["generation"]=generation;
+            progress["anchor_sha256"]=Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw.Xml)));
+        }
         foreach (var raw in batch.Rows)
         {
             if (Clock() >= deadline) break;
-            var (row,data) = FileAuditEvents.Parse(raw.Xml,sourceName);
+            JsonObject row;
+            Dictionary<string,string> data;
+            try { (row,data) = FileAuditEvents.Parse(raw.Xml,sourceName); }
+            catch (EventXmlException)
+            {
+                var skipped = raw.SkippedId("Security",previous,"file_audit_range_invalid","file_audit_channel_invalid",3000)
+                    ?? throw new AgentException("file_audit_range_invalid");
+                if (raw.Bookmark.Length > 3000) throw new AgentException("file_audit_range_invalid");
+                previous = skipped;
+                filtered++;
+                Advance(raw,skipped);
+                continue;
+            }
             if (!JsonRead.TryInteger(row["record_id"],out var id) || id <= 0 || id > long.MaxValue || previous is not null && id <= previous
                 || raw.Bookmark.Length is < 1 or > 3000) throw new AgentException("file_audit_range_invalid");
             previous = (long)id;
@@ -179,8 +196,7 @@ public sealed class FileAuditModule(string hostId, FileAuditPolicy policy, IFile
                 }
                 else _scopedHandles.Remove(key);
             }
-            progress["record_id"]=(long)id; progress["bookmark"]=raw.Bookmark; progress["generation"]=generation;
-            progress["anchor_sha256"]=Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw.Xml)));
+            Advance(raw,(long)id);
             if (full || allowed && permissionsOnly && journalCleared) break;
         }
         var payload = Packet(records,progress["record_id"]?.GetValue<long>(),Context(filtered,lost,error,objectKinds,oversized));

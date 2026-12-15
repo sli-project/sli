@@ -23,6 +23,10 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
 
     public AdDcConfig Config { get; } = config;
 
+    // The durable cursor requires a positive ID with every nonempty bookmark.
+    // Keep an opaque bookmark only until a subsequent row supplies a durable position.
+    private readonly Dictionary<string, (ChannelProgress Start, string Bookmark, long Count)> _pending = [];
+
     public CollectResult Collect(CapturedPosition? captured, DateTimeOffset now, string? channelOverride = null)
     {
         now = Iso8601.Truncate(now);
@@ -66,18 +70,29 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             progress = progress with { SinceUtc = Iso8601.Format(now - TimeSpan.FromHours(hours)) };
 
         var afterId = progress.RecordId;
+        var start = progress;
+        var readPosition = progress;
+        long pendingCount = 0;
+        if (_pending.TryGetValue(channel, out var pending) && pending.Start == start)
+        {
+            if (pending.Bookmark != start.Bookmark)
+                readPosition = progress with { Bookmark = pending.Bookmark, RecordId = null };
+            pendingCount = pending.Count;
+        }
+        // Leave room for at least one new record, even if many markers are pending.
+        var limit = Config.BatchSize - (int)Math.Min(pendingCount, Math.Min(Config.BatchSize - 1, AdDcConfig.MaxOversizedMarkers));
         string? readError = null;
         SourceBatch batch;
         try
         {
-            batch = source.Read(channel, progress, Config.BatchSize);
+            batch = source.Read(channel, readPosition, limit);
         }
         catch (EventLogReadException)
         {
             batch = new SourceBatch([]);
             readError = "agent_ad_dc_read_failed";
         }
-        if (batch.Rows.Count > Config.BatchSize) throw new AgentException("agent_ad_dc_range_invalid");
+        if (batch.Rows.Count > limit) throw new AgentException("agent_ad_dc_range_invalid");
 
         var records = new List<PacketRecord>();
         var matchedKeys = new HashSet<Guid>();
@@ -85,19 +100,49 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         long filtered = 0;
         var payloadFull = false;
         var oversized = new JsonArray();
+        // Ingress reserves oversized_records for size-limit failures with a measured size.
+        var malformed = new JsonArray();
+        bool AddMarker(JsonArray markers, JsonObject marker)
+        {
+            var bytes = CanonicalJson.Length(marker) + 1;
+            if (oversized.Count + malformed.Count >= AdDcConfig.MaxOversizedMarkers
+                || recordBytes + bytes > AdDcConfig.MaxPayloadBytes - 4096)
+            {
+                payloadFull = true;
+                return false;
+            }
+            markers.Add(marker);
+            recordBytes += bytes;
+            filtered++;
+            return true;
+        }
         long? previous = afterId;
         foreach (var row in batch.Rows)
         {
             string xml = PrepareWindowsXml(row.Xml);
-            var parsed = EventXml.Parse(xml, Config.SourceName, Config.ConnectAddress, channel);
+            JsonObject parsed;
+            System.Xml.Linq.XElement native;
+            try
+            {
+                parsed = EventXml.Parse(xml, Config.SourceName, Config.ConnectAddress, channel);
+                native = EventXml.ParseBounded(xml);
+            }
+            catch (EventXmlException)
+            {
+                var skipped = row.SkippedId(channel, previous, "agent_ad_dc_range_invalid", "agent_ad_dc_channel_invalid");
+                if (!AddMarker(malformed, EventRow.MalformedMarker(channel, skipped))) break;
+                previous = skipped ?? previous;
+                progress = progress with { RecordId = previous, Bookmark = row.Bookmark, Generation = generation };
+                continue;
+            }
             if (!JsonRead.TryInteger(parsed["record_id"], out var recordId) || recordId <= 0 || recordId > long.MaxValue
+                || row.RecordId is { } nativeId && recordId != nativeId
                 || previous is { } last && recordId <= last
-                || row.Bookmark.Length == 0 || JsonRead.CodePoints(row.Bookmark) > ChannelProgress.MaxBookmarkCodePoints)
+                || string.IsNullOrEmpty(row.Bookmark) || JsonRead.CodePoints(row.Bookmark) > ChannelProgress.MaxBookmarkCodePoints)
             {
                 throw new AgentException("agent_ad_dc_range_invalid");
             }
             previous = (long)recordId;
-            var native = EventXml.ParseBounded(xml);
             if (EventXml.NativeChannel(native) != channel) throw new AgentException("agent_ad_dc_channel_invalid");
 
             JsonRead.TryInteger(parsed["event_id"], out var eventId);
@@ -162,16 +207,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                         ["size"] = nodeBytes,
                         ["reason"] = AdDcConfig.OversizedReason,
                     };
-                    // The markers travel in the packet context, so they share the same wire budget as the records.
-                    var markerBytes = CanonicalJson.Length(marker) + 1;
-                    if (oversized.Count >= AdDcConfig.MaxOversizedMarkers || recordBytes + markerBytes > AdDcConfig.MaxPayloadBytes - 4096)
-                    {
-                        payloadFull = true;
-                        break;
-                    }
-                    oversized.Add(marker);
-                    recordBytes += markerBytes;
-                    filtered++;
+                    if (!AddMarker(oversized, marker)) break;
                     progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, Generation = generation };
                     continue;
                 }
@@ -192,9 +228,25 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, Generation = generation };
         }
 
+        if (malformed.Count > 0 && progress.RecordId == afterId)
+        {
+            // No advancing ID yet. Rotate normally without signing an unusable cursor.
+            _pending[channel] = (start, progress.Bookmark, pendingCount + malformed.Count);
+            progress = start;
+            filtered -= malformed.Count;
+            malformed.Clear();
+        }
+        else if (progress.RecordId != afterId && pendingCount > 0)
+        {
+            // A pending marker must never displace the only row that can advance the cursor.
+            while (pendingCount > 0 && records.Count + filtered < Config.BatchSize
+                && AddMarker(malformed, EventRow.MalformedMarker(channel, null))) pendingCount--;
+            if (pendingCount == 0) _pending.Remove(channel);
+            else _pending[channel] = (progress, progress.Bookmark, pendingCount);
+        }
         state.Progress[channel] = progress;
         state.Next = (index + 1) % count;
-        var catchUp = readError is null && (payloadFull || batch.Rows.Count == Config.BatchSize) ? channel : null;
+        var catchUp = readError is null && (payloadFull || batch.Rows.Count == limit) ? channel : null;
         var after = state.ToCursor();
 
         // Any extra channels needed to represent the saved cursor remain disabled.
@@ -217,9 +269,10 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         if (matchedKeys.Count > 0) context["ad_dc"]![DcBackupKeyAudit.Inventory] = DcBackupKeyAudit.Report(matchedKeys);
         if (batch.BookmarkRecovered) context["ad_dc"]!["bookmark_recovered"] = true;
         if (oversized.Count > 0) context["ad_dc"]!["oversized_records"] = oversized;
+        if (malformed.Count > 0) context["ad_dc"]!["malformed_records"] = malformed;
         var cursor = new JsonObject
         {
-            ["after_record_id"] = afterId is { } start ? JsonValue.Create(start) : null,
+            ["after_record_id"] = afterId is { } initial ? JsonValue.Create(initial) : null,
             ["last_record_id"] = progress.RecordId is { } end ? JsonValue.Create(end) : null,
         };
         var payload = CollectionPacket.Make(Config.SourceName, channel, generation, cursor, records, "not_proven", context, now);

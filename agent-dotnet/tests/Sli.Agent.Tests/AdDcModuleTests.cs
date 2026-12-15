@@ -371,13 +371,116 @@ public class AdDcModuleTests
     }
 
     [Fact]
-    public void AMalformedEventStopsTheCycleInsteadOfBeingSkipped()
+    public void MalformedEventIsCountedOnceWithoutLosingEitherNeighbour()
+    {
+        var log = new OrderedLog((963, Xml(963)), (964, "<Event><EventID>4739</EventID>private-fragment"), (965, Xml(965)), (966, Xml(966)));
+        var module = Module(log, new JsonObject { ["batch_size"] = 3 });
+        var first = module.Collect(null, Helpers.Now).Sample!;
+        Assert.Equal([963L, 965L], first.Payload["records"]!.AsArray().Select(r => r!["record_id"]!.GetValue<long>()).ToArray());
+        Assert.Equal(1, first.FilteredCount);
+        var context = first.Payload["context"]!["ad_dc"]!;
+        Assert.Equal(1, context["filtered_count"]!.GetValue<long>());
+        var marker = Assert.Single(context["malformed_records"]!.AsArray());
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"channel":"Security","record_id":964,"reason":"malformed"}"""), marker));
+        Assert.DoesNotContain("private-fragment", CanonicalJson.Serialize(first.Payload));
+        Assert.Equal("b965", DcCursor.Parse(first.CursorAfter).Progress["Security"].Bookmark);
+
+        var second = module.Collect(new(Helpers.HostId, first.CursorAfter), Helpers.Now).Sample!;
+        Assert.Equal(966, Assert.Single(second.Payload["records"]!.AsArray())!["record_id"]!.GetValue<long>());
+        Assert.Equal(0, second.FilteredCount);
+    }
+
+    [Fact]
+    public void SkippedRowsShareTheMarkerLimitAndResumeAtTheFirstUnreportedRow()
+    {
+        var rows = Enumerable.Range(1, AdDcConfig.MaxOversizedMarkers + 1)
+            .Select(i => ((long)i, i == 1 ? Xml(i, filler: new string('x', 45000)) : "<broken")).ToArray();
+        var module = Module(new OrderedLog(rows), new JsonObject { ["batch_size"] = rows.Length });
+        var result = module.Collect(null, Helpers.Now);
+        var first = result.Sample!;
+        Assert.Equal("Security", result.CatchUpChannel);
+        Assert.Equal(AdDcConfig.MaxOversizedMarkers, first.FilteredCount);
+        Assert.Equal(AdDcConfig.MaxOversizedMarkers - 1, first.Payload["context"]!["ad_dc"]!["malformed_records"]!.AsArray().Count);
+        Assert.True(CanonicalJson.Length(first.Payload) <= AdDcConfig.MaxPayloadBytes);
+        var position = DcCursor.Parse(first.CursorAfter).Progress["Security"];
+        Assert.Equal(AdDcConfig.MaxOversizedMarkers, position.RecordId);
+        Assert.Equal("b" + position.RecordId, position.Bookmark);
+        var second = module.Collect(new(Helpers.HostId, first.CursorAfter), Helpers.Now).Sample!;
+        Assert.Equal(1, second.FilteredCount);
+        Assert.Equal("b" + rows.Length, DcCursor.Parse(second.CursorAfter).Progress["Security"].Bookmark);
+    }
+
+    [Fact]
+    public void NativeBookmarkSuppliesTheIdWhenTheBodyAndNativeIdAreUnavailable()
+    {
+        const string bookmark = "<BookmarkList><Bookmark Channel='Security' RecordId='964' IsCurrent='true'/></BookmarkList>";
+        var source = new ScriptedSource
+        {
+            Script = new JsonObject { ["mode"] = "rows", ["rows"] = new JsonArray(new JsonObject { ["xml"] = "<broken", ["bookmark"] = bookmark }) },
+        };
+        var sample = Module(source).Collect(null, Helpers.Now).Sample!;
+        var position = DcCursor.Parse(sample.CursorAfter).Progress["Security"];
+        Assert.Equal(964, position.RecordId);
+        Assert.Equal(bookmark, position.Bookmark);
+        Assert.Equal(1, sample.FilteredCount);
+    }
+
+    [Fact]
+    public void OpaqueBookmarkResumesBeforeTheNextIdWithoutSigningAnInvalidCursor()
     {
         var source = new ScriptedSource
         {
-            Script = new JsonObject { ["mode"] = "rows", ["rows"] = new JsonArray(new JsonObject { ["xml"] = "<broken", ["bookmark"] = "b" }) },
+            Script = new JsonObject { ["mode"] = "rows", ["rows"] = new JsonArray(new JsonObject { ["xml"] = "<broken", ["bookmark"] = "opaque" }) },
         };
-        Assert.IsAssignableFrom<AgentException>(Record.Exception(() => Module(source).Collect(null, Helpers.Now)));
+        var module = Module(source);
+        var first = module.Collect(null, Helpers.Now).Sample!;
+        Assert.Null(DcCursor.Parse(first.CursorAfter).Progress["Security"].RecordId);
+        source.Script["rows"] = new JsonArray(new JsonObject { ["xml"] = Xml(965), ["bookmark"] = "b965" });
+        var next = module.Collect(new(Helpers.HostId, first.CursorAfter), Helpers.Now).Sample!;
+        Assert.Equal("opaque", JsonNode.Parse(source.Calls[^1].Cursor)!["bookmark"]!.GetValue<string>());
+        Assert.Equal(1, next.FilteredCount);
+        Assert.Null(Assert.Single(next.Payload["context"]!["ad_dc"]!["malformed_records"]!.AsArray())!["record_id"]);
+        Assert.Equal("b965", DcCursor.Parse(next.CursorAfter).Progress["Security"].Bookmark);
+    }
+
+    [Fact]
+    public void DeferredMarkerCannotBlockAnEventThatOnlyFitsAlone()
+    {
+        var small = Module(new OrderedLog((2, Xml(2)))).Collect(null, Helpers.Now).Sample!;
+        var remaining = AdDcConfig.MaxRecordBytes - CanonicalJson.Length(small.Payload["records"]![0]!);
+        // The filler appears in both the XML and the parsed property.
+        var full = Xml(2, filler: new string('x', remaining / 2));
+        var source = new ScriptedSource
+        {
+            Script = new JsonObject { ["mode"] = "rows", ["rows"] = new JsonArray(new JsonObject { ["xml"] = "<broken", ["bookmark"] = "opaque" }) },
+        };
+        var module = Module(source);
+        var first = module.Collect(null, Helpers.Now).Sample!;
+        source.Script["rows"] = new JsonArray(new JsonObject { ["xml"] = full, ["bookmark"] = "b2" });
+        var next = module.Collect(new(Helpers.HostId, first.CursorAfter), Helpers.Now).Sample!;
+        Assert.Single(next.Payload["records"]!.AsArray());
+        Assert.Equal("b2", DcCursor.Parse(next.CursorAfter).Progress["Security"].Bookmark);
+        Assert.Equal(0, next.FilteredCount);
+        source.Script["rows"] = new JsonArray(new JsonObject { ["xml"] = Xml(3), ["bookmark"] = "b3" });
+        var last = module.Collect(new(Helpers.HostId, next.CursorAfter), Helpers.Now).Sample!;
+        Assert.Equal(1, last.FilteredCount);
+        Assert.Single(last.Payload["context"]!["ad_dc"]!["malformed_records"]!.AsArray());
+    }
+
+    [Fact]
+    public void MalformedRowsDoNotBypassRangeBookmarkOrChannelChecks()
+    {
+        var regressed = Module(new OrderedLog((5, Xml(5)), (4, "<broken")));
+        Assert.Equal("agent_ad_dc_range_invalid", Assert.Throws<AgentException>(() => regressed.Collect(null, Helpers.Now)).Code);
+        var repeated = Module(new OrderedLog((5, "<broken"), (5, Xml(5))));
+        Assert.Equal("agent_ad_dc_range_invalid", Assert.Throws<AgentException>(() => repeated.Collect(null, Helpers.Now)).Code);
+        var wrong = Module(new OrderedLog((5, "<broken"), (6, Xml(6, "System"))));
+        Assert.Equal("agent_ad_dc_channel_invalid", Assert.Throws<AgentException>(() => wrong.Collect(null, Helpers.Now)).Code);
+        var missing = new ScriptedSource
+        {
+            Script = new JsonObject { ["mode"] = "rows", ["rows"] = new JsonArray(new JsonObject { ["xml"] = "<broken", ["bookmark"] = "" }) },
+        };
+        Assert.Equal("agent_ad_dc_range_invalid", Assert.Throws<AgentException>(() => Module(missing).Collect(null, Helpers.Now)).Code);
     }
 
     [Fact]
@@ -393,7 +496,7 @@ public class AdDcModuleTests
     private sealed class OrderedLog(params (long Id, string Xml)[] records) : IEventLogSource
     {
         public SourceBatch Read(string channel, ChannelProgress progress, int limit) =>
-            new(records.Where(r => progress.RecordId is not { } after || r.Id > after).Take(limit).Select(r => new EventRow(r.Xml, "b" + r.Id)).ToList());
+            new(records.Where(r => progress.RecordId is not { } after || r.Id > after).Take(limit).Select(r => new EventRow(r.Xml, "b" + r.Id, r.Id)).ToList());
     }
 
     [Fact]
