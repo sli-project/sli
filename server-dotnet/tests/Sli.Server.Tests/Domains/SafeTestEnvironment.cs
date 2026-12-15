@@ -19,7 +19,8 @@ internal static class SafeTestEnvironment
         builder.ConfigureServices(services =>
         {
             var warmup = services.Where(s => s.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService)
-                && s.ImplementationType == typeof(Sli.Server.Workspace.DashboardWarmupService)).ToArray();
+                && (s.ImplementationType == typeof(Sli.Server.Workspace.DashboardWarmupService)
+                    || s.ImplementationType == typeof(Sli.Server.Reporting.V2.JournalWarmupService))).ToArray();
             foreach (var service in warmup) services.Remove(service);
         });
         builder.ConfigureLogging(logging =>
