@@ -98,7 +98,8 @@ public sealed class AdLdapAuditTests
             "dc.example.test", DcLdapAudit.Channel, ct, "Security", completePolicy: true, thirdChannel: "System");
         await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, hidden.Agent, hidden.Host, hidden.Server, hidden.Domain,
             "hidden.example.test", DcLdapAudit.Channel, ct, "Security", completePolicy: true, thirdChannel: "System");
-        var recent = DateTimeOffset.UtcNow.AddMinutes(-2);
+        // Fractional seconds can match the client port "1234" in the full response.
+        var recent = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).AddMinutes(-2);
         async Task Write((Guid Agent, Guid Host, long Server, long Domain) registration, string name, string hostIp, int sequence, int[] eventIds)
         {
             var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: eventIds, registered: registration,

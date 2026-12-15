@@ -87,6 +87,17 @@ function renderQueue(data = (params: URLSearchParams) => {
   return reads;
 }
 
+it.each(["en", "ru"] as const)("keeps the NTLM workstation title and fact in %s", async locale => {
+  setLocale(locale);
+  const values = { workstation: "WS-01", account_count: 12, attempts: 64 };
+  const title = t("security.problems.presentation.ntlm_spray_title", values);
+  const fact = t("security.problems.presentation.ntlm_spray_fact", values);
+  renderQueue(() => page([{ ...problem, title_text: title, queue_fact: fact, actor_text: null,
+    queue_attack: { ...problem.queue_attack, addresses: [], workstation: "WS-01" } }]));
+  const link = await screen.findByRole("link", { name: title });
+  expect(link.closest("td")?.textContent).toContain(fact);
+});
+
 it("keeps the problem link and its complete details in one cell", async () => {
   renderQueue(() => page([{ ...problem, queue_attack: { ...problem.queue_attack, address_count: 23,
     first: "2026-11-21T00:00:00Z", last: "2026-11-21T18:01:00Z", successful_sign_in_count: 0 } }]));

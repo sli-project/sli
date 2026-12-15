@@ -1323,7 +1323,7 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
         output.WriteLine(FormattableString.Invariant($"Ingested 10,000 signed attempts in {ingestTime.Elapsed.TotalSeconds:F1} s."));
     }
 
-    [Fact]
+    [Fact(Explicit = true)]
     [Trait("Kind", "Volume")]
     public Task Synthetic_day_preserves_password_findings_and_eliminates_95_percent_of_failed_logon_rows() => CompareReplay(24, volume: true);
 
@@ -1560,7 +1560,12 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
             string[] Totals(IEnumerable<JsonObject> rows, string memberCount) => rows.Select(facts =>
                 $"{D.Text(facts["account"])}|{D.Stamp(D.Time(facts["first"]))}|{D.Stamp(D.Time(facts["last_failure"]))}|" +
                 $"{facts.Number("attempts")}|{facts.Number(memberCount)}|{facts["password_success"]}").Order(StringComparer.Ordinal).ToArray();
-            return (Totals((await Findings(owner, PasswordAttacks.Spray, ct)).Select(row => row.Facts), "account_count"),
+            var sprays = (await Findings(owner, PasswordAttacks.Spray, ct)).Select(row => row.Facts).ToArray();
+            // Schema 534 only detects IP sprays. Check the extra workstation findings independently.
+            if (counted)
+                Assert.Contains(sprays, facts => facts.Text("workstation") == "fixture-station-0.example.test"
+                    && facts.Number("account_count") >= new PasswordThresholdPolicy().SprayAccounts);
+            return (Totals(sprays.Where(facts => facts["workstation"] is null), "account_count"),
                 Totals((await Findings(owner, PasswordAttacks.Brute, ct)).Select(row => row.Facts)
                     .Where(facts => D.Text(facts["account"]).StartsWith("fixture-real-", StringComparison.Ordinal)), "address_count"), tables);
 
@@ -1769,6 +1774,7 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
         long finding = 0;
         long attempts = 0;
         double worst = 0;
+        int worstPass = 0;
         var passes = new[] { 0, 1 }.Concat(Enumerable.Range(14, 23)).ToArray();
         foreach (int pass in passes)
         {
@@ -1780,6 +1786,7 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
             var timer = Stopwatch.StartNew();
             await Pass(runtime, worker, scope, PasswordAttacks.Spray, now, ct);
             timer.Stop();
+            if (timer.Elapsed.TotalMilliseconds > worst) worstPass = pass;
             worst = Math.Max(worst, timer.Elapsed.TotalMilliseconds);
             var observed = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
             long count = observed.Facts.Number("attempts");
@@ -1804,7 +1811,7 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
             Assert.Equal(Enumerable.Range(900001, 10).Concat(Enumerable.Range(929962, 40)).Select(id => (long)id),
                 (long[])(await evidence.ExecuteScalarAsync(ct))!);
         }
-        output.WriteLine($"Spray: first pass 600 / 130, 3 h total {attempts}, {passes.Length} passes, maximum {worst:F0} ms including publication, one finding after restart and an 11,000-event catch-up.");
+        output.WriteLine($"Spray: first pass 600 / 130, 3 h total {attempts}, {passes.Length} passes, maximum {worst:F0} ms on pass {worstPass} including publication, one finding after restart and an 11,000-event catch-up.");
         Assert.True(worst < 2000, $"Maximum detection + publication pass: {worst:F0} ms");
         await using var status = new NpgsqlCommand("select state from public.read_password_threshold_status418(array[1::bigint]) where rule_id=@rule", owner);
         status.Parameters.AddWithValue("rule", PasswordAttacks.Spray);

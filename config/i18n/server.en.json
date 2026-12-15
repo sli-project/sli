@@ -379,6 +379,8 @@
   "security.problems.presentation.qw.password-success.why": "These attempts may indicate someone is trying to gain access to your systems.",
   "security.problems.presentation.qw.password-success.next": "1) Change the account password immediately. 2) End its sessions. 3) Check Domain changes for its actions after the sign-in.",
   "security.problems.presentation.spray_title": "Passwords tried across several accounts",
+  "security.problems.presentation.ntlm_spray_title": "NTLM password spraying from {workstation}",
+  "security.problems.presentation.ntlm_spray_fact": "Accounts: {account_count} · Attempts: {attempts} · Computer: {workstation}",
   "security.problems.presentation.spray_threshold_title": "Sign-in attempts from {source} against {account_quantity} · {attempt_quantity}",
   "security.problems.presentation.spray_campaign_title": "Password spray · {address_quantity} · {account_quantity} · {attempt_quantity}",
   "security.problems.presentation.spray_campaign_what": "Several addresses attempted to sign in to multiple accounts.",

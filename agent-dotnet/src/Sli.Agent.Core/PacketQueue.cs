@@ -376,7 +376,8 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
         var expired = Receipt.IsExpired(envelope, receipt);
         var disabled = Receipt.IsModuleDisabled(envelope, receipt);
         if (disabled && envelope.ModuleId == FileAuditPolicy.ModuleId) return false;
-        var rejected = Receipt.IsFinalFileAuditRejection(envelope, receipt);
+        var dcRejected = Receipt.IsFinalDcRejection(envelope, receipt);
+        var rejected = dcRejected || Receipt.IsFinalFileAuditRejection(envelope, receipt);
         if (!expired && !disabled && !rejected && !Receipt.IsDeliveryProof(envelope, receipt)) return false;
         lock (_gate)
         {
@@ -410,7 +411,7 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
                 var name = envelope.Sequence.ToString("D19",CultureInfo.InvariantCulture) + "-" + envelope.PacketId + ".rejected";
                 _files.WriteAtomic(Path.Combine(_root,name),Encoding.ASCII.GetBytes(packet.ToCanonical()));
                 module.Quarantined++;
-                module.LastRejectionReason = Receipt.FileAuditRejectionReason(receipt);
+                module.LastRejectionReason = dcRejected ? Receipt.ErrorCode(receipt) : Receipt.FileAuditRejectionReason(receipt);
             }
             SaveState(state); // the delivery checkpoint before the evidence is deleted
             _state = state;

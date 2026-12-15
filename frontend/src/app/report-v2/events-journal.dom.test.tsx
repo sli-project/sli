@@ -95,6 +95,7 @@ it("loads 4776 diagnostics only when requested and withholds restricted counts",
   disclosure.open = true;
   fireEvent(disclosure, new Event("toggle"));
   expect(await screen.findByText(t("journal.validation.counted.restricted"))).toBeTruthy();
+  expect(title.closest("details")?.textContent).not.toMatch(/4776 has no client IP|В 4776 нет IP клиента/i);
   const request = requests.find(url => url.pathname.endsWith("/validation-evidence"))!;
   expect([...request.searchParams.keys()]).toEqual(["domain", "period", "from", "to"]);
   expect(request.searchParams.get("domain")).toBe("7");

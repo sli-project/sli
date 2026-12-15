@@ -111,15 +111,18 @@ public sealed class SemanticQuarantineResumeTests(ITestOutputHelper output)
                 where source_event_id=7 and job_kind='normalize_event'
                 """, ct);
             var worker = new SemanticProduction(runtime, new(true, true, false, true, false, false), SemanticProduction.DevelopmentMode, 128);
-            for (int page = 1; page <= 2; page++)
+            const int pageSize = SemanticQuarantineReplay.PageSize;
+            for (int offset = 0; offset < 4096; offset += pageSize)
             {
+                int expected = Math.Min(pageSize, 4096 - offset);
                 var watch = System.Diagnostics.Stopwatch.StartNew();
                 var slice = await worker.ReplayFixedQuarantineAsync(ct);
-                output.WriteLine($"4096 synthetic PostgreSQL jobs, page {page}: {watch.ElapsedMilliseconds} ms");
-                Assert.Equal(32, slice.Number("selected"));
-                Assert.Equal(32, slice.Number("blocked"));
-                Assert.True(slice.Flag("has_more"));
+                output.WriteLine($"4096 synthetic PostgreSQL jobs, page {offset / pageSize + 1}: {watch.ElapsedMilliseconds} ms");
+                Assert.Equal(expected, slice.Number("selected"));
+                Assert.Equal(expected, slice.Number("blocked"));
+                Assert.Equal(offset + expected < 4096, slice["has_more"]!.GetValue<bool>());
             }
+            Assert.False(worker.AutomaticReplay.Due);
             await using (var unchanged = new NpgsqlCommand("""
                 select count(*) from semantic_processing_outbox where status='quarantined' and source_event_id>10000
                 """, owner))

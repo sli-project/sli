@@ -91,7 +91,8 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
                 if (module == FileAuditPolicy.ModuleId)
                     _fileAuditResend = Receipt.FileAuditResendToken(prepared.Envelope, receipt) is { } token
                         ? (prepared.Envelope.PacketId, token) : null;
-                if (accepted && Receipt.IsFinalFileAuditRejection(prepared.Envelope,receipt)) continue;
+                if (accepted && (Receipt.IsFinalFileAuditRejection(prepared.Envelope,receipt)
+                    || Receipt.IsFinalDcRejection(prepared.Envelope,receipt))) continue;
                 if(accepted && moduleDisabled) {
                     disabled.Add(module); blocked.Add(module);
                     continue;

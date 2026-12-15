@@ -46,10 +46,28 @@ public static class AgentAdDcValidator
     public static JsonArray Validate(Envelope envelope,JsonObject packet,JsonObject? policy,string sourceName,bool transportGap=false)
         => ValidatePacket(envelope,packet,policy,sourceName,transportGap,admitted:false);
 
+    internal static bool CanAdvanceRejected(Envelope e, JsonObject packet, Guid host)
+    {
+        if (e.SourceInstanceId != host.ToString("D") || e.Generation != e.SourceInstanceId || e.Channel != "ad-dc"
+            || !SupportsVersion(e.ModuleVersion) || e.PayloadContract != CollectionPacket.Contract
+            || packet["header"] is not JsonObject header || !JsonRead.TryString(header["channel"], out var channel))
+            return false;
+        try
+        {
+            var before = State(e.CursorBefore)["channels"]!.AsObject();
+            var after = State(e.CursorAfter)["channels"]!.AsObject();
+            before.Remove(channel);
+            return after.Remove(channel) && Equal(before, after);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or NullReferenceException
+            or FormatException or OverflowException or JsonException or AgentException or ProtocolException or KeyNotFoundException)
+        { return false; }
+    }
+
     // Only storage revalidating an already admitted, signed packet can use
     // its original channel map instead of the current mutable assignment.
-    internal static JsonArray RevalidateAdmitted(Envelope envelope, JsonObject packet, string sourceName)
-        => ValidatePacket(envelope,packet,null,sourceName,transportGap:false,admitted:true);
+    internal static JsonArray RevalidateAdmitted(Envelope envelope, JsonObject packet, string sourceName, bool transportGap=false)
+        => ValidatePacket(envelope,packet,null,sourceName,transportGap,admitted:true);
 
     private static JsonArray ValidatePacket(Envelope envelope, JsonObject packet, JsonObject? policy,
         string sourceName, bool transportGap, bool admitted)

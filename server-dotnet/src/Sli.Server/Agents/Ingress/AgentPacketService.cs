@@ -27,6 +27,12 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         var payload=packet!["payload"]!.AsObject(); var ledger=new AgentPacketLedger(connection,transaction);
         var now=Iso8601.Truncate(clock.GetUtcNow());
         JsonObject Reject(string code,string status="rejected") => AgentReceipt.Make(envelope,status,code,null);
+        JsonObject DcReject(string reason)
+        {
+            var receipt = Reject(reason);
+            receipt["transport_advanced"] = true;
+            return receipt;
+        }
         JsonObject FileReject(string reason,bool advanced=false,string status="rejected")
         {
             var receipt=Reject(Receipt.FileAuditInvalid,status);
@@ -102,6 +108,9 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         if (expired?["sequence"]?.GetValue<long>() == envelope.Sequence)
         {
             if (Packets.Digest(expired)!=Packets.Digest(envelope.ToJson())) return Reject("agent_sequence_conflict");
+            if (envelope.ModuleId == AgentAdDcValidator.Live
+                && JsonRead.TryString(summary?["expired_envelope_rejection"], out var reason) && Receipt.IsDcRejectionReason(reason))
+                return DcReject(reason);
             var refusal = Reject("agent_packet_expired");
             if (summary?["sequence_gap"] is JsonObject gap && gap["packet_id"]?.GetValue<string>() == envelope.PacketId)
                 refusal["sequence_gap"] = gap.DeepClone();
@@ -151,11 +160,21 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 || n is JsonObject o && o["module_id"] is JsonValue module && module.TryGetValue<string>(out var name) && name==envelope.ModuleId
                 && o["enabled"] is JsonValue enabled && enabled.TryGetValue<bool>(out var on) && on);
             if (!assigned) return Reject("agent_module_not_assigned");
+            // A refusal can advance only this authenticated DC's next signed bookmark.
+            // Keep the transport checkpoint separate from accepted receipts and event rows.
+            async Task<JsonObject> RefuseDcAsync(string reason)
+            {
+                if (envelope.ModuleId != AgentAdDcValidator.Live || !Follows(envelope, previous)
+                    || !AgentAdDcValidator.CanAdvanceRejected(envelope, payload, state.SourceHost ?? identity.HostId))
+                    return Reject(reason);
+                await ledger.ExpireAsync(envelope, previous, summary, ct, reason);
+                return DcReject(reason);
+            }
             JsonObject? policy=null; string? sourceName=null;
             if (AgentPolicyAssignments.FindCurrent(state.Assignments,envelope.ModuleId) is not null)
             {
                 var assignment=await AgentPolicyAssignments.ResolveAsync(connection,transaction,state.Assignments,identity.Id,envelope.ModuleId,envelope.PolicyRevision,ct);
-                if (assignment is null) return Reject("agent_source_not_bound");
+                if (assignment is null) return await RefuseDcAsync("agent_source_not_bound");
                 try
                 {
                     if (assignment["config"] is not null and not JsonObject) return Reject("agent_source_not_bound");
@@ -175,20 +194,18 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 sourceName=binding.Value.SourceName;
             }
             if (envelope.PayloadContract!=CollectionPacket.Contract) return Reject("agent_module_unsupported");
+            // Only the stored assignment for the signed revision can authorize a log.
+            // Draining an older revision never changes the current collection settings.
+            string? optional = envelope.ModuleId == AgentAdDcValidator.Live && payload["header"] is JsonObject header
+                && JsonRead.TryString(header["channel"], out var channel) && (DcCursor.Optional(channel) || channel == DcCursor.DfsReplication)
+                ? channel : null;
+            if (optional is not null && policy?["channels"]?[optional]?.GetValue<bool>() != true)
+                return await RefuseDcAsync(Receipt.DcChannelNotConfigured);
             try { rows=AgentAdDcValidator.Validate(envelope,payload,policy,sourceName,transportGap); }
-            catch (ProtocolException) { return Reject("agent_collection_packet_invalid"); }
-            // Capture-time history validates the signed packet, but cannot reopen a
-            // deselected log. Authentication holds the agent lock through receipt commit.
-            if (envelope.ModuleId == AgentAdDcValidator.Live && payload["header"]?["channel"] is JsonValue log
-                && log.TryGetValue<string>(out var channel) && (DcCursor.Optional(channel) || channel == DcCursor.DfsReplication))
-            {
-                var current = AgentPolicyAssignments.FindCurrent(state.Assignments, envelope.ModuleId);
-                if (current?["config"]?["channels"]?[channel]?.GetValue<bool>() != true)
-                    return Reject("agent_ad_dc_channel_not_configured");
-                // Repair policies saved before channel registration was introduced.
-                if (rows.Count > 0)
-                    await Control.AgentPolicyStore.RegisterChannelsAsync(connection, transaction, [channel], ct);
-            }
+            catch (ProtocolException) { return await RefuseDcAsync("agent_collection_packet_invalid"); }
+            // Repair policies saved before channel registration was introduced.
+            if (optional is not null && rows.Count > 0)
+                await Control.AgentPolicyStore.RegisterChannelsAsync(connection, transaction, [optional], ct);
             // Both names must resolve uniquely. A shared short label across domains
             // is never enough to accuse or merge two computers.
             var expectedSource=await Registry.AgentEnrollmentService.ResolveDcAsync(connection,transaction,sourceName,ct,identity.Id);
@@ -374,7 +391,8 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         if (envelope.ModuleId==AgentAdDcValidator.History && await ledger.HistoryPendingAsync(identity.Id,ct))
             return Reject("agent_history_pending","retry_later");
         var receipt=AgentReceipt.Make(envelope,"committed",null,now);
-        if ((fileAudit || workstationScope is not null) && markedTransportGap) receipt["transport_gap"]=true;
+        if ((fileAudit || workstationScope is not null) && markedTransportGap
+            || envelope.ModuleId == AgentAdDcValidator.Live && transportGap) receipt["transport_gap"]=true;
         if (sequenceGap is not null && fileAudit) receipt["sequence_gap"]=sequenceGap.DeepClone();
         (string? quota, short? dcGap) = snapshot is null
             ? await AgentInboxQuota.AssessAsync(connection,transaction,envelope,payload,hardware is null && software is null ? rows : new JsonArray(),
