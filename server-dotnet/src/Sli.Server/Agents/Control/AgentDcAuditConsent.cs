@@ -10,7 +10,7 @@ internal static class AgentDcAuditConsent
 
     // Runtime replacement deliberately retains collection assignments and policy history.
     // Explicit Windows management must be authorized again for the new registration.
-    internal static JsonObject Effective(JsonObject agent, bool supportsPlan = true, bool optionalLogs = true, bool ntlm = true, bool authSmb = true, bool authSmbManagement = true, bool dpapi = true, bool hostIntegrity = true, bool backupKey = true, bool adws = true)
+    internal static JsonObject Effective(JsonObject agent, bool supportsPlan = true, bool optionalLogs = true, bool ntlm = true, bool authSmb = true, bool authSmbManagement = true, bool dpapi = true, bool hostIntegrity = true, bool backupKey = true, bool adws = true, bool templates = true)
     {
         var control = agent["collection_policy"]?.DeepClone().AsObject() ?? [];
         // A previous MSI still understands the other groups. Remove only the
@@ -20,17 +20,19 @@ internal static class AgentDcAuditConsent
             control.Remove(DcAuditPlan.AdwsConsent);
             control.Remove(AgentDcAuditPlanService.AdwsThreshold);
         }
+        if (!templates) control.Remove(DcAuditPlan.TemplateConsent);
         if (!backupKey) control.Remove(DcAuditPlan.BackupKeyConsent);
         if (control["dc_audit_groups"] is JsonArray selected)
             foreach (var item in selected.Where(row => !dpapi && row?.ToString() == DcDpapiAudit.Group
                 || !adws && row?.ToString() == DcAuditPlan.Adws
+                || !templates && row?.ToString() == DcAuditPlan.CertificateTemplates
                 || !backupKey && row?.ToString() == DcAuditPlan.DpapiBackupKey
                 || !hostIntegrity && HostIntegrityAudit.Groups.Contains(row?.ToString())).ToArray())
                 selected.Remove(item);
         if (control.ContainsKey("dc_audit_groups") && (!supportsPlan || !IsBound(control, agent["id"])
             || !authSmb && control["dc_audit_groups"] is JsonArray readOnly && readOnly.Any(group =>
                 group?.ToString() is "authentication_policies" or "smb_server_audit")
-            || (!dpapi || !hostIntegrity || !backupKey || !adws) && control["dc_audit_groups"] is JsonArray { Count: 0 }
+            || (!dpapi || !hostIntegrity || !backupKey || !adws || !templates) && control["dc_audit_groups"] is JsonArray { Count: 0 }
             || !ntlm && control["dc_audit_groups"] is JsonArray targeted && targeted.Any(group => group?.ToString() == "ntlm_dc")
             || !optionalLogs && control["dc_audit_groups"] is JsonArray groups
                 && groups.Any(group => group?.ToString() is "dc_laps" or "dns_records")))

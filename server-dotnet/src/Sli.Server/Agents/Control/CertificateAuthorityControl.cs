@@ -50,6 +50,26 @@ internal static partial class CertificateAuthorityControl
         return await command.ExecuteScalarAsync(ct) is true;
     }
 
+    // The CA runs on a member server. Its subscription alone never grants
+    // permission to change a DC. Ignore probes and stale registration bindings.
+    internal static async Task<bool> SubscribedAsync(NpgsqlConnection db, NpgsqlTransaction tx, CancellationToken ct)
+    {
+        if (!await AvailableAsync(db, tx, ct)) return false;
+        await using var cmd = new NpgsqlCommand("""
+            select to_jsonb(a)::text, s.binding_sha256
+            from public.sli_certificate_authority609 s join public.sli_agents a on a.id=s.agent_id
+            where s.authority is not null and a.status='active' and a.machine_role='file_server'
+            """, db, tx);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var agent = JsonNode.Parse(reader.GetString(0))!.AsObject();
+            if (Server(agent) && agent["collection_policy"]?["state"]?.ToString() == "active"
+                && Resolve(agent).Binding == reader.GetString(1)) return true;
+        }
+        return false;
+    }
+
     private static async Task<JsonObject> LoadAsync(NpgsqlConnection db, NpgsqlTransaction tx, Guid id, bool change, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand("select to_jsonb(a)::text from public.sli_agents a where id=@id" +

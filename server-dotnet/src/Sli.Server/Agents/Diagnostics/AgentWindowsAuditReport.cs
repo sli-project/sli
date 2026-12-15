@@ -73,7 +73,8 @@ public static class AgentWindowsAuditReport
             AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent), AgentDcAuditPlanService.SupportsAuthSmbManagement(agent),
             AgentDcAuditConsent.SupportsDpapi(agent), AgentDcAuditConsent.SupportsHostIntegrity(agent),
             agent["rights_probe"]?[DcAuditPlan.BackupKeyCapability]?.GetValue<bool>() == true,
-            agent["rights_probe"]?[DcAuditPlan.AdwsCapability]?.GetValue<bool>() == true);
+            agent["rights_probe"]?[DcAuditPlan.AdwsCapability]?.GetValue<bool>() == true,
+            agent["rights_probe"]?[DcAuditPlan.TemplateCapability]?.GetValue<bool>() == true);
         bool hostIntegrity = AgentDcAuditConsent.SupportsHostIntegrity(agent);
         bool sessions = WorkstationSessions.Supported(agent);
         AgentWorkstationAuditConsent.Limit(policy, agent, workstationCapable, hostIntegrity: hostIntegrity, sessions: sessions);
@@ -250,14 +251,21 @@ public static class AgentWindowsAuditReport
         if (firewall) names = [.. names, DcFirewallAudit.Channel];
         if (groupJson is JsonArray selected && selected.Any(entry => entry?.ToString() == DcAuditPlan.DpapiBackupKey))
             names = [.. names, DcAuditPlan.DpapiBackupKey];
+        if (groupJson is JsonArray groupsWithTemplates && groupsWithTemplates.Any(entry => entry?.ToString() == DcAuditPlan.CertificateTemplates))
+            names = [.. names, DcAuditPlan.CertificateTemplates];
         if (!isDc || !AgentDcAuditPlanService.HasSupport(value) || value["dc_settings"] is not JsonArray settings
             || settings.Count != names.Length || current is not null && expectedGroups != reportedGroups) throw Invalid();
         for (int index = 0; index < settings.Count; index++)
         {
-            if (settings[index] is not JsonObject item || !AgentDiagnosticRules.Keys(item, "name", "state", "enabled")
+            if (settings[index] is not JsonObject item
                 || AgentDiagnosticRules.Text(item["name"]) != names[index] || !BooleanOrNull(item["enabled"])) throw Invalid();
             string? state = AgentDiagnosticRules.Text(item["state"]);
             bool? enabled = item["enabled"]?.GetValue<bool>();
+            if (!AgentDiagnosticRules.Keys(item, "name", "state", "enabled")
+                && (names[index] != DcAuditPlan.CertificateTemplates || enabled is not null || state is not ("unknown" or "access_denied")
+                    || !AgentDiagnosticRules.Keys(item, "name", "state", "enabled", "step", "hresult")
+                    || !DcAuditPlan.TemplateStep(AgentDiagnosticRules.Text(item["step"]))
+                    || item["hresult"] is not JsonValue result || !result.TryGetValue<int>(out _))) throw Invalid();
             if (state is not ("ok" or "missing" or "managed_by_gpo" or "access_denied" or "unavailable" or "unknown" or "conflict" or "restored")
                 || state == "ok" && enabled != true || state == "missing" && enabled != false) throw Invalid();
         }

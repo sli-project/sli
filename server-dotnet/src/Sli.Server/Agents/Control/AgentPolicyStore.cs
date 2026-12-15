@@ -41,6 +41,8 @@ public static class AgentPolicyStore
             throw new AgentControlException("invalid_agent_collection_policy");
         if (selected.Contains(DcAuditPlan.Adws) != (value.TryGetProperty(DcAuditPlan.AdwsConsent, out var adws) && adws.GetBoolean()))
             throw new AgentControlException("invalid_agent_collection_policy");
+        if (value.TryGetProperty(DcAuditPlan.TemplateConsent, out var templates) && templates.ValueKind == JsonValueKind.True
+            && !selected.Contains(DcAuditPlan.CertificateTemplates)) throw new AgentControlException("invalid_agent_collection_policy");
         if (value.TryGetProperty(DcAuditPlan.BackupKeyConsent, out var backupKey) && backupKey.ValueKind == JsonValueKind.True
             && !selected.Contains(DcAuditPlan.DpapiBackupKey)) throw new AgentControlException("invalid_agent_collection_policy");
         if (value.TryGetProperty(AgentDcAuditPlanService.AdwsThreshold, out var limit)

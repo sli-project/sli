@@ -59,6 +59,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcAuditPlan.Adws) || agent["rights_probe"]?[DcAuditPlan.AdwsCapability]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcDpapiAudit.Group) || AgentDcAuditConsent.SupportsDpapi(agent);
+        supported &= !requested.Contains(DcAuditPlan.CertificateTemplates)
+            || agent["rights_probe"]?[DcAuditPlan.TemplateCapability]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcAuditPlan.DpapiBackupKey)
             || agent["rights_probe"]?[DcAuditPlan.BackupKeyCapability]?.GetValue<bool>() == true;
         bool firewall = requested.Any(DcFirewallAudit.Group);
@@ -108,6 +110,9 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         if (apply && unavailable) throw new AgentControlException("agent_audit_channel_unavailable", 409);
         if (apply && !ready) throw new AgentControlException("agent_audit_plan_agent_check_pending", 409);
         var change = Plan(config, control, body.GetProperty("groups"), windows);
+        if (windows.ValueKind == JsonValueKind.Object && windows.TryGetProperty(DcAuditPlan.TemplateConsent, out var templates)
+            && templates.ValueKind == JsonValueKind.True && !await CertificateAuthorityControl.SubscribedAsync(db, tx, ct))
+            throw new AgentControlException("agent_audit_plan_ca_required", 409);
         var plannedPolicy = control.DeepClone().AsObject();
         foreach (var (key, value) in change.Policy) plannedPolicy[key] = value?.DeepClone();
         var tasks = ObserveTasks(change.Groups, current ? report : null, plannedPolicy);
@@ -237,7 +242,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 if (Flag("manage_domain_root_sacl")) rows.Add(Requirement(WindowsAuditManager.DomainRootRequirement));
                 if (Flag("audit_gpo_children_sacl")) rows.Add(Setting("gpo_children_sacl"));
             }
-            if (task == DcAuditPlan.DpapiBackupKey) rows.Add(Setting(DcAuditPlan.DpapiBackupKey));
+            if (task is DcAuditPlan.DpapiBackupKey or DcAuditPlan.CertificateTemplates) rows.Add(Setting(task));
             if (task == "directory_changes" && Flag("audit_replication_rights_sacl")) rows.Add(Setting("replication_rights_sacl"));
             if (task == DcLdapAudit.Group)
             {
@@ -417,6 +422,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         if (Wants("audit_process_command_line") && !groups.Contains("processes")
             || (Wants("audit_powershell_script_block") || Wants("audit_powershell_modules")) && !groups.Contains("powershell")
             || (Wants("manage_domain_root_sacl") || Wants("audit_gpo_children_sacl")) && !hasDirectoryScope
+            || input.TryGetProperty(DcAuditPlan.TemplateConsent, out _) && !groups.Contains(DcAuditPlan.CertificateTemplates)
             || input.TryGetProperty(DcAuditPlan.BackupKeyConsent, out _) && !groups.Contains(DcAuditPlan.DpapiBackupKey)
             || Wants("audit_replication_rights_sacl") && !groups.Contains("directory_changes"))
             throw Invalid();
@@ -449,7 +455,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
     }
 
     internal static readonly string[] OptionalPlanFlags = ["audit_event_channels", "audit_powershell_script_block",
-        "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", DcAuditPlan.BackupKeyConsent, DcAuditPlan.AdwsConsent, .. DcAuthSmbSettings.Consents.Keys];
+        "audit_powershell_modules", "audit_gpo_children_sacl", "audit_replication_rights_sacl", DcAuditPlan.BackupKeyConsent, DcAuditPlan.TemplateConsent, DcAuditPlan.AdwsConsent, .. DcAuthSmbSettings.Consents.Keys];
     private static readonly string[] WindowsFlags = ["manage_windows_audit", .. OptionalPlanFlags,
         "audit_process_command_line", "manage_domain_root_sacl"];
 

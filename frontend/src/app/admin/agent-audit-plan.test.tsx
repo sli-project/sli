@@ -48,34 +48,50 @@ it("requires explicit ADWS consent before previewing 5156 and its per-DC burst t
   })));
 });
 
-it("requires a capable DC and explicit permission to audit or restore backup keys", async () => {
+it.each([
+  ["dpapi_backup_key_sacl", "dc_dpapi_backup_key_v1", "audit_dpapi_backup_key_sacl"],
+  ["certificate_templates_sacl", "dc_certificate_templates_v1", "audit_certificate_templates_sacl"],
+] as const)("requires a capable DC and explicit permission to audit or restore %s", async (group, capability, flag) => {
   const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
-  const group = "dpapi_backup_key_sacl";
   const form = (value: AgentItem) => <AgentAuditPlanControls agent={value} options={[{ group, managed_event_channels: [] }]}
     canManage timeZone="UTC" onSaved={vi.fn()}/>;
   const view = render(form(agent));
-  expect(checkbox("agents.auditPlan.dpapi_backup_key_sacl")).toHaveProperty("disabled", true);
-  const dc = { ...agent, dc_dpapi_backup_key_v1: true };
+  expect(checkbox(`agents.auditPlan.${group}`)).toHaveProperty("disabled", true);
+  const dc = { ...agent, [capability]: true };
   view.rerender(form(dc));
-  fireEvent.click(checkbox("agents.auditPlan.dpapi_backup_key_sacl"));
+  fireEvent.click(checkbox(`agents.auditPlan.${group}`));
   fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
-  const consent = checkbox("agents.auditPlan.audit_dpapi_backup_key_sacl");
+  const consent = checkbox(`agents.auditPlan.${flag}`);
   expect(consent).toHaveProperty("checked", false);
   fireEvent.click(consent);
   fireEvent.click(button("agents.auditPlan.preview"));
   await waitFor(() => expect(preview).toHaveBeenCalledWith(expect.objectContaining({
-    groups: [group], windows: { audit_dpapi_backup_key_sacl: true },
+    groups: [group], windows: { [flag]: true },
   })));
   view.unmount();
-  render(form({ ...dc, collection_policy: { ...agent.collection_policy!, audit_dpapi_backup_key_sacl: true } }));
-  fireEvent.click(checkbox("agents.auditPlan.dpapi_backup_key_sacl"));
+  render(form({ ...dc, collection_policy: { ...agent.collection_policy!, [flag]: true } }));
+  fireEvent.click(checkbox(`agents.auditPlan.${group}`));
   fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
   fireEvent.click(screen.getByRole("checkbox", { name: t("agents.auditPlan.revokeSetting",
-    { name: t("agents.auditPlan.audit_dpapi_backup_key_sacl") }) }));
+    { name: t(`agents.auditPlan.${flag}`) }) }));
   fireEvent.click(button("agents.auditPlan.preview"));
   await waitFor(() => expect(preview).toHaveBeenLastCalledWith(expect.objectContaining({
-    groups: [group], windows: { audit_dpapi_backup_key_sacl: false },
+    groups: [group], windows: { [flag]: false },
   })));
+});
+
+it("shows a template write failure and clears it after successful readback", () => {
+  const name = "certificate_templates_sacl";
+  const form = (enabled: boolean) => <AgentAuditPlanControls agent={{ ...agent, windows_audit: {
+    ...agent.windows_audit, dc_settings: [enabled ? { name, state: "ok", enabled } :
+      { name, state: "access_denied", enabled: null, step: "SACL write", hresult: -2147024891 }],
+  } }} options={[]} canManage timeZone="UTC" onSaved={vi.fn()}/>;
+  const view = render(form(false));
+  const error = t("agents.templates.write", { code: "0x80070005" });
+  expect(screen.getByText(error)).toBeTruthy();
+  view.rerender(form(true));
+  expect(screen.queryByText(error)).toBeNull();
+  expect(screen.getByText(t("agents.auditPlan.ok"))).toBeTruthy();
 });
 
 const managedOptions: AgentAuditPlanOption[] = [

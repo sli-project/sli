@@ -173,6 +173,38 @@ public sealed class AgentDcPolicyUpgradeTests
     }
 
     [Fact]
+    public void Template_changes_require_a_capable_dc_bound_consent_and_a_subscribed_ca()
+    {
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        var control = agent["collection_policy"]!.AsObject();
+        var module = agent["assigned_modules"]![0]!.AsObject();
+        var config = module["config"]!.AsObject();
+        config["allow_event_ids"] = new JsonArray(4624);
+        var groups = JsonSerializer.SerializeToElement(new[] { DcAuditPlan.CertificateTemplates });
+        var consent = JsonSerializer.SerializeToElement(new { audit_certificate_templates_sacl = true });
+        Assert.Throws<AgentControlException>(() => AgentDcAuditPlanService.Plan(config, control,
+            JsonSerializer.SerializeToElement(new[] { "directory_changes" }), consent));
+        var plan = AgentDcAuditPlanService.Plan(config, control, groups, consent);
+        Assert.Contains(DcAuditPlan.Requirements(plan.Groups), need => need.Name == "directory_service_changes" && need.Mask == 1);
+        module["config"] = plan.Config!;
+        foreach (var pair in plan.Policy) control[pair.Key] = pair.Value?.DeepClone();
+        AgentPolicy Policy(bool ca) => AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false,
+            dcAuditClientV1: true, templates: true, caSubscribed: ca), agent["id"]!.ToString(), EventCatalog.Load());
+        Assert.False(Deliver(agent).Control.AuditCertificateTemplatesSacl);
+        Assert.False(Policy(false).Control.AuditCertificateTemplatesSacl);
+        var active = Policy(true);
+        Assert.True(active.Control.AuditCertificateTemplatesSacl);
+        var live = AdDcConfig.Parse(active.AdDc, EventCatalog.Load());
+        Assert.True(live.Channels["Security"]);
+        foreach (int id in new[] { 4624, 5136, 5137, 5141 }) Assert.Contains(id, live.AllowEventIds!);
+        var revoke = AgentDcAuditPlanService.Plan(plan.Config!, control, groups,
+            JsonSerializer.SerializeToElement(new { audit_certificate_templates_sacl = false }));
+        Assert.False(revoke.Policy[DcAuditPlan.TemplateConsent]!.GetValue<bool>());
+        control[AgentDcAuditConsent.RegistrationKey] = Guid.NewGuid().ToString();
+        Assert.False(Policy(true).Control.AuditCertificateTemplatesSacl);
+    }
+
+    [Fact]
     public void Backup_key_auditing_is_explicit_and_survives_an_older_agent_check_in()
     {
         var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;

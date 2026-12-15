@@ -34,6 +34,12 @@ public static class DcAuditPlan
     public const string ScriptBlock = "powershell_script_block";
     public const string ModuleLogging = "powershell_module_logging";
     public const string GpoChildren = "gpo_children_sacl";
+    public const string CertificateTemplates = "certificate_templates_sacl";
+    public const string TemplateConsent = "audit_certificate_templates_sacl";
+    public static bool TemplateStep(string? step) => step is "journal" or "bind" or "SACL read" or "SACL write"
+        or "privilege" or "helper start" or "helper exit";
+    public const string TemplateHeader = "X-SLI-DC-Certificate-Templates";
+    public const string TemplateCapability = "dc_certificate_templates_v1";
     public const string DpapiBackupKey = "dpapi_backup_key_sacl";
     public const string BackupKeyConsent = "audit_dpapi_backup_key_sacl";
     public const string BackupKeyHeader = "X-SLI-DC-DPAPI-Backup-Key";
@@ -92,6 +98,7 @@ public static class DcAuditPlan
         [HostIntegrityAudit.Boot] = new(["Security"], [4826], []),
         [HostIntegrityAudit.Integrity] = new(["Security"], [5038], [HostIntegrityAudit.IntegrityRequirement]),
         [HostIntegrityAudit.Devices] = new(["Security"], [6423, 6424], [HostIntegrityAudit.DeviceRequirement]),
+        [CertificateTemplates] = new(["Security"], [5136, 5137, 5141], [DirectoryChanges]),
         [DpapiBackupKey] = new(["Security"], [4662], [Item("directory_service_access", "923b", 1)]),
         [Adws] = new(["Security"], [5156], [Item("filtering_platform_connection", "9226", 1)]),
         [DcDpapiAudit.Group] = new([DcDpapiAudit.Channel], DcDpapiAudit.EventIds, [Item("dpapi_activity", "922d", 3)]),

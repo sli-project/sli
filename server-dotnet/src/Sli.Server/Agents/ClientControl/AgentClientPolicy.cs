@@ -12,7 +12,7 @@ internal sealed record ClientPolicyReport(JsonObject Output, JsonObject Probe, l
 internal static class AgentClientPolicy
 {
     internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false,
-        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool backupKey = false, bool adws = false)
+        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool backupKey = false, bool adws = false, bool templates = false, bool caSubscribed = false)
     {
         dcLdapAuditClientV1 &= dcAuditClientV1;
         dcCertificatesClientV1 &= dcAuditClientV1;
@@ -24,7 +24,9 @@ internal static class AgentClientPolicy
         authSmb &= optionalLogs;
         firewall &= optionalLogs;
         authSmbManagement &= authSmb;
-        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1, optionalLogs, ntlm, authSmb, authSmbManagement, dpapi, hostIntegrity, backupKey && dcAuditClientV1, adws && dcAuditClientV1);
+        var effective = AgentDcAuditConsent.Effective(agent, dcAuditClientV1, optionalLogs, ntlm, authSmb, authSmbManagement, dpapi, hostIntegrity, backupKey && dcAuditClientV1, adws && dcAuditClientV1, templates && dcAuditClientV1);
+        // Keep the observation and rollback path when the CA subscription stops.
+        if (!caSubscribed) effective.Remove(DcAuditPlan.TemplateConsent);
         AgentWorkstationAuditConsent.Limit(effective, agent, workstationAuditClientV1, workstationAdmitted, hostIntegrity, sessions);
         var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(JsonSerializer.SerializeToElement(effective)).GetRawText())!.AsObject();
         AgentFirewallAuditConsent.RemovePrivateKeys(control);

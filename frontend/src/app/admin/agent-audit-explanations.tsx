@@ -28,6 +28,7 @@ const taskRules: Record<string, MessageKey[]> = {
   accounts: [numberedDetections[6], dsrm],
   directory_changes: [objectAudit],
   adws_connections: ["security.problems.presentation.t109.dc-adws-client.rule"],
+  certificate_templates_sacl: ["agents.auditDomainChanges"],
   dpapi_backup_key_sacl: [rule("dc-dpapi-backup-key")],
   policy_changes: [auditPolicy, rule("dc-log-cleared"), auditLoss, rule("dc-time-changed"), ...trustChanges],
   scheduled_tasks: [numberedDetections[10], taskUpdated],
@@ -36,6 +37,7 @@ const taskRules: Record<string, MessageKey[]> = {
 };
 
 const checkRules: Record<string, MessageKey[]> = {
+  certificate_templates_sacl: ["agents.auditDomainChanges"],
   dpapi_backup_key_sacl: [rule("dc-dpapi-backup-key")],
   directory_service_access: [rule("dc-dpapi-backup-key")],
   other_account_management: [dsrm],
