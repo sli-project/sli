@@ -61,7 +61,7 @@ public sealed class AdReplicationEventsPostgresTests
         await Write(3, "Security", recent, [4930], "0");
         await Write(4, "Security", recent, [4930], "0x5");
         await Write(5, "Security", recent, [4930]);
-        await Write(6, "DFS Replication", old, [4012,2213]);
+        await Write(6, "DFS Replication", old, [4012,2213,4602,4604]);
 
         async Task<JsonObject> Read(int days, int hotDays = 1, long domain = 1, int limit = 100, string? cursor = null,
             AccessDecision? access = null, string action = "view")
@@ -78,10 +78,16 @@ public sealed class AdReplicationEventsPostgresTests
         var full = await Read(30);
         var rows = Items(full);
         Assert.Equal("ok", full.Text("state"));
-        Assert.Equal(10, rows.Length);
+        Assert.Equal(12, rows.Length);
+        foreach (var id in new[] { 4602, 4604 })
+        {
+            var row = rows.Single(r => r.Int("event_id") == id);
+            Assert.Equal("information", row.Text("category"));
+            Assert.Equal(id.ToString(System.Globalization.CultureInfo.InvariantCulture), row.Text("observation"));
+        }
         Assert.Equal("4012", rows.Single(r => r.Int("event_id") == 4012).Text("observation"));
         Assert.Equal("error", rows.Single(r => r.Int("event_id") == 2213).Text("category"));
-        Assert.Equal(11L, rows.Sum(r => r.Int("occurrences")));
+        Assert.Equal(13L, rows.Sum(r => r.Int("occurrences")));
         Assert.Equal(2, rows.Single(r => r.Int("event_id") == 2087).Int("occurrences"));
         Assert.Equal("warning", rows.Single(r => r.Int("event_id") == 2088).Text("category"));
         Assert.Equal("information", rows.Single(r => r.Text("observation") == "source_changed").Text("category"));
@@ -91,8 +97,8 @@ public sealed class AdReplicationEventsPostgresTests
         Assert.True(JsonNode.DeepEquals(full, await Read(30, hotDays: 14)));
         Assert.Equal(4, Items(await Read(1)).Length);
         Assert.Empty(Items(await Read(30, domain: 99)));
-        var first = await Read(30, limit: 5);
-        var next = await Read(30, limit: 5, cursor: first.Text("next_cursor"));
+        var first = await Read(30, limit: 6);
+        var next = await Read(30, limit: 6, cursor: first.Text("next_cursor"));
         Assert.Equal(rows.Select(r => r.Text("row_id")), Items(first).Concat(Items(next)).Select(r => r.Text("row_id")));
         Assert.Null(next["next_cursor"]);
         await SetPolicy("[4624]");
@@ -115,7 +121,7 @@ public sealed class AdReplicationEventsPostgresTests
             firstRecordId: 99, hostName: "hidden.example.test");
         await ShortEventAdmissionPostgresTests.WriteAsync(fixture, oldHidden, ct);
         var ownerResult = await Read(30);
-        Assert.Equal(12L, Items(ownerResult).Sum(row => row.Int("occurrences")));
+        Assert.Equal(14L, Items(ownerResult).Sum(row => row.Int("occurrences")));
         Assert.Contains(Items(ownerResult), row => row.Text("controller") == "hidden.example.test");
 
         var thisServer = new { kind = "server", ids = new[] { dc.Item3 } };
@@ -127,7 +133,7 @@ public sealed class AdReplicationEventsPostgresTests
         Assert.Equal("partial", scoped.Text("state"));
         Assert.True(scoped["coverage"]!["scope_limited"]!.GetValue<bool>());
         Assert.False(scoped["coverage"]!["policy_incomplete"]!.GetValue<bool>());
-        Assert.Equal(11L, Items(scoped).Sum(row => row.Int("occurrences")));
+        Assert.Equal(13L, Items(scoped).Sum(row => row.Int("occurrences")));
         Assert.Equal(2L, Items(scoped).Single(row => row.Int("event_id") == 2087).Int("occurrences"));
         Assert.DoesNotContain("hidden", scoped.ToJsonString());
 

@@ -1307,6 +1307,8 @@
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.4012": "DFSR остановила репликацию устаревшей папки",
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.sysvol_stale": "DFSR остановила репликацию SYSVOL из-за устаревших данных",
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.2213": "DFSR приостановила репликацию на томе после сбоя",
+  "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.4602": "DFSR завершила начальную синхронизацию SYSVOL",
+  "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.4604": "DFSR инициализировала SYSVOL",
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.2095": "Обнаружен откат USN",
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.1988": "Устаревший объект заблокировал репликацию раздела",
   "reports.v2.ad.infrastructure.views.replication_events.columns.observation.labels.2042": "Перерыв в репликации превысил срок хранения удалённых объектов",

@@ -405,6 +405,8 @@ it("shows replication observations separately from current checks and only loads
     { row_id: "2", controller: "dc3.example.test", domain_name: "example.test", category: "warning", event_id: 2088, observation: "2088", occurrences: 1, observed_at_utc: observed },
     { row_id: "3", controller: "dc2.example.test", category: "information", event_id: 4930, observation: "source_changed", occurrences: 1, observed_at_utc: observed },
     { row_id: "4", controller: "dc2.example.test", category: "error", event_id: 4012, observation: "sysvol_stale", occurrences: 2, observed_at_utc: observed },
+    { row_id: "5", controller: "dc2.example.test", category: "information", event_id: 4602, observation: "4602", occurrences: 2, observed_at_utc: observed },
+    { row_id: "6", controller: "dc2.example.test", category: "information", event_id: 4604, observation: "4604", occurrences: 2, observed_at_utc: observed },
   ];
   vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "replication_events"
     ? { ...result([], { replication_events: params.get("period") === "30d" ? [] : observations }),
@@ -418,7 +420,8 @@ it("shows replication observations separately from current checks and only loads
   expect(screen.getByText(/^12\s506$/u)).toBeTruthy();
   expect(screen.getByText("Репликация прошла после ошибки DNS")).toBeTruthy();
   expect(screen.getByText("Изменены параметры источника репликации")).toBeTruthy();
-  expect(screen.getByText("Сведения")).toBeTruthy();
+  expect(within(screen.getByText("DFSR завершила начальную синхронизацию SYSVOL").closest("tr")!).getByText("Сведения")).toBeTruthy();
+  expect(within(screen.getByText("DFSR инициализировала SYSVOL").closest("tr")!).getByText("Сведения")).toBeTruthy();
   expect(screen.getByText(/DFSR остановила репликацию SYSVOL/)).toBeTruthy();
   expect(screen.getByText(/Сбор событий репликации может быть неполным/)).toBeTruthy();
   const table = screen.getByRole("table", { name: "Репликация" });

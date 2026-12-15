@@ -29,6 +29,8 @@ public sealed class AdDcAuditDeliveryTests
     [InlineData(2088, "Directory Service", "Microsoft-Windows-ActiveDirectory_DomainService", null, null)]
     [InlineData(4012, "DFS Replication", "DFSR", null, null)]
     [InlineData(2213, "DFS Replication", "DFSR", null, null)]
+    [InlineData(4602, "DFS Replication", "DFSR", null, null)]
+    [InlineData(4604, "DFS Replication", "DFSR", null, null)]
     [InlineData(4930, "Security", Audit, "StatusCode", "0")]
     [InlineData(104, "System", EventLog, "Channel", "Application")]
     [InlineData(104, "System", EventLog, "Channel", "Security")]
@@ -64,6 +66,13 @@ public sealed class AdDcAuditDeliveryTests
         Assert.Equal(provider, direct.Provider);
         var compact = Assert.IsType<ShortEventRow>(ShortEventRow.Create(500, 7, native, direct, 17));
         Assert.Equal(id == 4104 ? "summary" : "fact", compact.Layer);
+        if (id is 4602 or 4604)
+        {
+            var scope = new PasswordScope(Guid.Empty.ToString(), AdDcModule.ModuleId, "dc", "v1", "");
+            var observation = new DetectionRow(new DetectionRef(scope, "core_event", "500", new string('a', 64)),
+                Now, id, Source, new JsonObject()) { Channel = channel, Provider = provider };
+            Assert.Null(DcAuditEvents.Match(observation));
+        }
         if (field is not null) Assert.Equal(value, compact.Fields[field]);
         if (id == 4702) {
             Assert.Contains("ReportInventory.exe", direct.Data["TaskContentNew"]);

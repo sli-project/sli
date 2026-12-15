@@ -64,7 +64,7 @@ internal static class AgentDcAuditConsent
 
     // Agents up to the six-channel catalog reject unknown allow-list entries
     // even on disabled logs. Keep older identities (including 104 and 4702).
-    private static readonly int[] PlanIds = [1058, 1988, 2042, 2087, 2088, 2095, 2213, 4012, 4930, 6144, 6145];
+    private static readonly int[] PlanIds = [1058, 1988, 2042, 2087, 2088, 2095, 2213, 4012, 4602, 4604, 4930, 6144, 6145];
     private static readonly int[] OptionalIds = [513, 514, 515, 516, 517, 518, 519, 520, 10031, 10043, 10044];
     internal static int[] UnavailableIds(bool supportsPlan, bool optionalLogs, bool ntlm = false, bool authSmb = false) =>
         [.. supportsPlan ? [] : PlanIds, .. optionalLogs ? [] : OptionalIds,

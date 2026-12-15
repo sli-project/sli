@@ -52,7 +52,7 @@ internal static class AdReplicationEvents
         var coverage = await AdJson.ReadAsync(db, $"""
             with expected as (
                 select id, channel, case channel when 'Directory Service' then '[2095,1988,2042,2087,2088]'::jsonb
-                    when 'DFS Replication' then '[4012,2213]'::jsonb else '[4930]'::jsonb end as ids
+                    when 'DFS Replication' then '[4012,2213,4602,4604]'::jsonb else '[4930]'::jsonb end as ids
                 from unnest($1::bigint[], $2::text[]) source(id,channel)
             ), configured as (
                 select dc.id, policy.cfg
@@ -118,7 +118,7 @@ internal static class AdReplicationEvents
                 where e.domain_id=any($2) and e.time_created_utc>=$3 and e.time_created_utc<$4
                   and ((e.event_id in (2095,1988,2042,2087,2088) and e.channel='Directory Service'
                          and lower(e.provider_name)='microsoft-windows-activedirectory_domainservice')
-                    or (e.event_id in (4012,2213) and e.channel='DFS Replication' and lower(e.provider_name)='dfsr')
+                    or (e.event_id in (4012,2213,4602,4604) and e.channel='DFS Replication' and lower(e.provider_name)='dfsr')
                     or (e.event_id=4930 and e.channel='Security' and lower(e.provider_name)='microsoft-windows-security-auditing'))
             ), counted as (
                 select named_server, domain_name, controller, event_id, observation,
@@ -126,7 +126,7 @@ internal static class AdReplicationEvents
                 from observed group by named_server, domain_name, controller, event_id, observation
             )
             select domain_name, controller, event_id, observation,
-                   case when observation in ('source_changed','source_unknown') then 'information'
+                   case when event_id in (4602,4604) or observation in ('source_changed','source_unknown') then 'information'
                         when event_id=2088 then 'warning' else 'error' end as category,
                    occurrences, observed_at_utc,
                    row_number() over(order by observed_at_utc desc, domain_name, controller, named_server, event_id, observation)::text as row_id

@@ -90,7 +90,7 @@ public static class DcAuditPlan
             [Item("process_creation","922b",1), Item("process_termination","922c",1), Item("security_system_extension","9211",1)]),
         ["powershell"] = new([PowerShell], [4100,4103,4104,40961,40962,53504], []),
         ["dns"] = new([DnsServer], [4016,5504], []),
-        ["dfsr"] = new([DcCursor.DfsReplication], [2213,4012], []),
+        ["dfsr"] = new([DcCursor.DfsReplication], [2213,4012,4602,4604], []),
         ["ntlm_dc"] = new([DcCursor.Ntlm], NtlmEvents, []),
         ["authentication_policies"] = new([DcCursor.AuthenticationPolicy], AuthenticationPolicyEvents, []),
         ["smb_server_audit"] = new([DcCursor.SmbAudit], SmbAuditEvents, []),
