@@ -94,7 +94,12 @@ it("shows a template write failure and clears it after successful readback", () 
   expect(screen.getByText(t("agents.auditPlan.ok"))).toBeTruthy();
 });
 
+function channelConsent(channels: string) {
+  return screen.getByRole("checkbox", { name: `${t("agents.auditPlan.audit_event_channels")} · ${channels}` });
+}
 const managedOptions: AgentAuditPlanOption[] = [
+  { group: "directory_changes", managed_event_channels: [] },
+  { group: "scheduled_tasks", managed_event_channels: ["Microsoft-Windows-TaskScheduler/Operational"] },
   { group: "powershell", managed_event_channels: ["Microsoft-Windows-PowerShell/Operational"] },
   { group: "replication", managed_event_channels: ["Directory Service"] },
   { group: "dns", managed_event_channels: ["DNS Server"] },
@@ -178,7 +183,7 @@ describe("DC audit plans", () => {
     render(<AgentAuditPlanControls agent={agent} options={managedOptions} canManage timeZone="UTC" onSaved={vi.fn()}/>);
     fireEvent.click(checkbox("agents.auditPlan.powershell"));
     fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
-    expect(checkbox("agents.auditPlan.audit_event_channels")).toHaveProperty("checked", false);
+    expect(channelConsent("Microsoft-Windows-PowerShell/Operational")).toHaveProperty("checked", false);
     expect(screen.queryByRole("checkbox", { name: t("agents.auditPlan.manage_domain_root_sacl") })).toBeNull();
     fireEvent.click(checkbox("agents.auditPlan.audit_powershell_script_block"));
     fireEvent.click(button("agents.auditPlan.preview"));
@@ -187,11 +192,21 @@ describe("DC audit plans", () => {
     }));
     await screen.findByRole("button", { name: t("agents.auditPlan.apply") });
     fireEvent.click(button("agents.auditPlan.editPlan"));
-    fireEvent.click(checkbox("agents.auditPlan.audit_event_channels"));
+    fireEvent.click(channelConsent("Microsoft-Windows-PowerShell/Operational"));
     expect(screen.queryByRole("button", { name: t("agents.auditPlan.apply") })).toBeNull();
   });
 
-  it.each([["replication", "Directory Service"], ["dns", "DNS Server"], ["dfsr", "DFS Replication"]] as const)(
+  it("lists only the selected managed channels alongside Security-only directory changes", () => {
+    render(<AgentAuditPlanControls agent={agent} options={managedOptions} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+    fireEvent.click(checkbox("agents.auditPlan.directory_changes"));
+    fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+    expect(screen.queryByRole("checkbox", { name: name => name.startsWith(t("agents.auditPlan.audit_event_channels")) })).toBeNull();
+    fireEvent.click(checkbox("agents.auditPlan.replication"));
+    fireEvent.click(checkbox("agents.auditPlan.dfsr"));
+    expect(channelConsent("Directory Service, DFS Replication")).toBeTruthy();
+  });
+
+  it.each([["scheduled_tasks", "Microsoft-Windows-TaskScheduler/Operational"], ["replication", "Directory Service"], ["dns", "DNS Server"], ["dfsr", "DFS Replication"]] as const)(
     "uses the server's channel write options for %s with a separate consent", async (group, channel) => {
       const preview = vi.spyOn(api, "previewAgentAuditPlan").mockResolvedValue(plan);
       render(<AgentAuditPlanControls agent={agent} options={managedOptions} canManage timeZone="UTC" onSaved={vi.fn()}/>);
@@ -199,7 +214,7 @@ describe("DC audit plans", () => {
       const why = screen.getByLabelText(t("agents.auditWhy.forTask", { task: t(`agents.auditPlan.${group}`) }));
       expect(why.parentElement?.textContent).toContain(t(`agents.auditWhy.group.${group}`));
       fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
-      const consent = checkbox("agents.auditPlan.audit_event_channels");
+      const consent = channelConsent(channel);
       expect(consent).toHaveProperty("checked", false);
       expect(screen.getByText(t("agents.auditWhy.manageChannels", { channels: channel }))).toBeTruthy();
       fireEvent.click(consent);
@@ -229,7 +244,7 @@ describe("DC audit plans", () => {
     fireEvent.click(checkbox("agents.auditPlan.dns"));
     fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
     fireEvent.click(checkbox("agents.auditWhy.revokeChannels"));
-    expect(checkbox("agents.auditPlan.audit_event_channels")).toHaveProperty("disabled", true);
+    expect(channelConsent("DNS Server")).toHaveProperty("disabled", true);
     expect(screen.getByText(t("agents.auditWhy.revokeChannelsHelp", { channels: "DNS Server" }))).toBeTruthy();
     fireEvent.click(button("agents.auditPlan.preview"));
     await waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith({
@@ -242,6 +257,21 @@ const optional: AgentAuditPlanOption[] = [
   { group: "dc_laps", managed_event_channels: ["Microsoft-Windows-LAPS/Operational"] },
   { group: "dns_records", managed_event_channels: ["Microsoft-Windows-DNSServer/Audit"] },
 ];
+
+it.each([
+  ["dc_laps", "Microsoft-Windows-LAPS/Operational"],
+  ["dns_records", "Microsoft-Windows-DNSServer/Audit"],
+  ["ntlm_dc", "Microsoft-Windows-NTLM/Operational"],
+] as const)("names the optional Windows log for %s", (group, channel) => {
+  const upgraded: AgentItem = { ...agent, dc_optional_logs: true, dc_ntlm_v1: true, windows_audit: {
+    ...agent.windows_audit, dc_settings: [{ name: channel, state: "ok", enabled: true }],
+  } };
+  render(<AgentAuditPlanControls agent={upgraded} options={[{ group, managed_event_channels: [channel] }]}
+    canManage timeZone="UTC" onSaved={vi.fn()}/>);
+  fireEvent.click(checkbox(`agents.auditPlan.${group}`));
+  fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
+  expect(channelConsent(channel)).toHaveProperty("checked", false);
+});
 
 it("does not offer an optional channel to an earlier agent", () => {
   render(<AgentAuditPlanControls agent={agent} options={optional} canManage timeZone="UTC" onSaved={vi.fn()}/>);

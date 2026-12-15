@@ -300,7 +300,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
               <Checkbox aria-describedby={description} checked={changes[key] === true}
                 disabled={blocked || changes[key] === false} onChange={event => {
                 setChanges({ ...changes, [key]: event.target.checked ? true : undefined }); discard();
-              }}>{auditPlanLabel(key)}</Checkbox>
+              }}>{auditPlanLabel(key)}{key === "audit_event_channels" && ` · ${windowsChannels.join(", ")}`}</Checkbox>
               <p id={description}>{key === "audit_event_channels"
                 ? t("agents.auditWhy.manageChannels", { channels: windowsChannels.join(", ") }) : auditPlanLabel(key + "_help")}</p>
               {key === "audit_adws_connections" && changes[key] === true ? <label className="sli-ds-field">
