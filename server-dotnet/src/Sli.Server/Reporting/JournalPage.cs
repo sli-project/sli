@@ -206,15 +206,25 @@ internal static partial class JournalPage
         string focus = servicePage ? ServiceFocus(sql.Parameter(Views["authentication"]), workstation) + " and "
             : pageLogonKinds is null ? "" : $"h.event_kind=any({sql.Parameter(pageLogonKinds)}) and ";
         string countedFocus = "";
-        if (searchKinds is not null && start >= boundary)
+        bool textSummary = summaryOnly && pairActions && indexedSearch && options.View == "all";
+        bool compact = summaryOnly && (textSummary && options.Pivot == "" || searchCode is 4624 or 4672)
+            && groupRepeats && hideAccess is null && options.View == "all" && options.Finding is null
+            && !workstation && !hasDefinitionFilters && !options.SourceExport && options.SourceInstanceId is null
+            && start >= boundary && end - start <= TimeSpan.FromDays(1);
+        string domainFocus = "";
+        if ((searchKinds is not null || compact) && start >= boundary)
         {
-            string kinds = sql.Parameter(searchKinds);
-            focus += $"h.event_kind=any({kinds}) and ";
-            countedFocus = $" and c.event_kind=any({kinds})";
+            if (searchKinds is not null)
+            {
+                string kinds = sql.Parameter(searchKinds);
+                focus += $"h.event_kind=any({kinds}) and ";
+                countedFocus = $" and c.event_kind=any({kinds})";
+            }
             if (overviewDomain is not null && archivedWorkstationDomains is not null)
             {
                 // Bound the index scan without replacing the later source and ACL predicates.
-                focus += $"h.domain_id=any(array_prepend({overviewDomain}::bigint,array{archivedWorkstationDomains})) and ";
+                domainFocus = $"h.domain_id=any(array_prepend({overviewDomain}::bigint,array{archivedWorkstationDomains})) and ";
+                focus += domainFocus;
                 countedFocus += $" and c.domain_id={overviewDomain}";
             }
         }
@@ -225,6 +235,25 @@ internal static partial class JournalPage
         string dateRange = $"d.day>=({from} at time zone 'UTC')::date and d.day<=(({to}-interval '1 microsecond') at time zone 'UTC')::date and ";
         string dailyFocus = stationPage ? StationSourceFilter(options, "d", sql.Parameter, daily: true, pageLogonKinds) + " and " : "";
         if (stationPage) focus += StationSourceFilter(options, "h", sql.Parameter, daily: false) + " and ";
+        string pairWindows = "";
+        if (compact)
+        {
+            // Every possible logon pair has a 4672 or 4625 within two seconds.
+            // Include neighboring buckets so ranking never loses a competitor.
+            string OtherSide(string table) => $"""
+                select case h.event_kind when 4672 then 4624 else 4776 end as kind,
+                       date_bin(interval '2 seconds',h.time_created_utc,timestamptz 'epoch') as stamp
+                from {table} h where h.time_created_utc>={from} and h.time_created_utc<{to}
+                    and {domainFocus}h.event_kind in ({(textSummary ? "4672,4625" : "4672")})
+                """;
+            pairWindows = $"""
+                short_events_pair_windows as materialized (
+                    select distinct kind,other.stamp+step*interval '2 seconds' as stamp
+                    from ({OtherSide("event_hot")} union {OtherSide("event_cold_facts")}) other
+                    cross join generate_series(-1,1) step
+                ),
+                """;
+        }
         string hotSearch = "";
         if (indexedSearch)
         {
@@ -232,7 +261,13 @@ internal static partial class JournalPage
             if (pairActions)
             {
                 neighbors = " or h.event_kind in (4624,4625,4672,4776)";
-                if (start >= boundary)
+                if (compact)
+                    neighbors = """
+                         or h.event_kind in (4625,4672)
+                         or (h.event_kind,date_bin(interval '2 seconds',h.time_created_utc,timestamptz 'epoch'))
+                              in (select kind,stamp from short_events_pair_windows)
+                        """;
+                else if (start >= boundary)
                 {
                     // A witness can pair within two seconds, and its partner
                     // can have a competitor two seconds farther. The adjacent
@@ -280,7 +315,7 @@ internal static partial class JournalPage
         }
         // The hot copy has the same storage key as its cold fact. Bound the
         // probe to this window so PostgreSQL prunes the hot partitions.
-        if ((pageOnly || searchKinds is not null) && findingSource is null)
+        if ((pageOnly || searchKinds is not null || compact) && findingSource is null)
         {
             string duplicate = $"""
                 not exists(select 1 from event_hot hot
@@ -289,7 +324,7 @@ internal static partial class JournalPage
                 """;
             // A plain anti-join lets the planner compare the two sets once for
             // an all-hot period. In mixed windows a cold-only day always survives.
-            if (!summaryOnly || searchKinds is null || start < boundary)
+            if (!summaryOnly || searchKinds is null && !compact || start < boundary)
                 duplicate = $"(h.time_created_utc<{sourceBoundary} or {duplicate})";
             sources = sources.Select(part => part.Replace(EntityShortSql.ColdFactVisibility(sourceBoundary),
                 duplicate, StringComparison.Ordinal)).ToArray();
@@ -317,30 +352,37 @@ internal static partial class JournalPage
                          day,event_count,summary_key
                 """;
         }
-        if (validationSummary)
+        if (validationSummary || compact)
         {
-            // A rolling day can touch 145 UTC ten-minute buckets. Combine identical
-            // inputs before resolving names and addresses. Keep all origin fields
-            // for the normal server join and grant predicates below. Retained facts
-            // still use the exact hot/cold anti-join, and counted attempts keep
-            // their own row regardless of the number of attempts.
+            // A rolling day can touch 145 UTC ten-minute buckets. Combine only
+            // identical resolution inputs. Keep grant dimensions, all possible
+            // pairs, retained facts and counted attempts at their original scope.
             string bucket = $"""
                 (date_part('epoch',date_bin(interval '10 minutes',time_created_utc,timestamptz 'epoch')
                     - date_bin(interval '10 minutes',{from}::timestamptz,timestamptz 'epoch'))/600)::int
                 """;
             string mask = $"set_bit(0::bit(145),{bucket},1)";
+            string individual = compact ? $"""
+                ,event_id not in (4624,4776)
+                    {(textSummary ? "or journal_search is null or fields ? 'failed_logon_samples'" : "")}
+                    or (event_id,date_bin(interval '2 seconds',time_created_utc,timestamptz 'epoch'))
+                        in (select kind,stamp from short_events_pair_windows) as keep_event
+                """ : "";
+            // Only singletons have an (id, timestamp) that can join a pair.
             source = $"""
-                select min(id) as id,min(time_created_utc) as time_created_utc,event_id,domain_id,
-                       actor,null::text as target,source,computer,method,outcome,
-                       jsonb_build_object('Workstation',fields->>'Workstation',
-                           'SourceAddress',case when event_id=5156 then fields->>'SourceAddress' end) as fields,
-                       (method->>'$server_id')::bigint as server_id,method->>'$channel' as channel,
-                       method->>'$provider' as provider_name,null::date as day,count(*) as event_count,
+                select min(id) as id,case when count(*)=1 then min(time_created_utc) end as time_created_utc,event_id,domain_id,
+                       actor,{(compact ? "target" : "null::text as target")},source,computer,any_value(method) as method,outcome,
+                       any_value(fields) as fields,server_id,channel,provider_name,null::date as day,count(*) as event_count,
                        min(time_created_utc) as first_seen_utc,max(time_created_utc) as last_seen_utc,
-                       ''::text as summary_key,bit_or({mask}) as buckets
-                from ({sources[0]}) hot
-                group by event_id,domain_id,actor,source,computer,method,outcome,fields->>'Workstation',
-                         case when event_id=5156 then fields->>'SourceAddress' end
+                       ''::text as summary_key{(textSummary ? ",journal_search" : "")},bit_or({mask}) as buckets
+                from (select hot.*{individual} from ({sources[0]}) hot) inputs
+                group by event_id,domain_id,actor,source,computer,server_id,channel,provider_name,
+                         method->'$principals',method->'$origin'->>'plugin_id',outcome,fields->>'Workstation'
+                         {(compact ? """
+                         ,target,method->>'LogonType',fields->>'LogonType',fields->>'Status',fields->>'SubStatus',
+                         case when keep_event then id end,case when keep_event then time_created_utc end
+                         """ : "")}
+                         {(textSummary ? ",journal_search" : "")}
                 union all
                 select retained.*,{mask} as buckets
                 from ({string.Join("\nunion all\n", sources.Skip(1).Select(part => $"({part})"))}) retained
@@ -473,7 +515,7 @@ internal static partial class JournalPage
         string eventWhere = overview is null ? where : where + (where.Length == 0 ? " where " : " and ") + $"not ({fixedService})";
         string ScopedRows(string name, string rowFilter, bool resolveLocalAccount = true) => $"""
                 select {(validationPage ? "" : "event.id,event.time_created_utc,")}event.event_id,event.domain_id,event.server_id,
-                       {(validationSummary ? "event.buckets," : "")}
+                       {(validationSummary || compact ? "event.buckets," : "")}
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
                        event.day,event.event_count,{(validationPage ? "" : "event.first_seen_utc,event.last_seen_utc,")}event.summary_key,
                        event.fields ? 'failed_logon_samples' as journal_failed_logon_count,
@@ -522,8 +564,16 @@ internal static partial class JournalPage
         bool numericSummary = validationSummary || summaryOnly && pairActions && searchCode is 4624 or 4672 or 4771 &&
             options.View == "all" && options.Finding is null && !stationActivity &&
             options.Expand is null && !options.SourceExport;
-        // None of these summaries includes a 4625/4776 pair.
-        string projection = numericSummary ? $"""
+        bool keySummary = numericSummary || textSummary;
+        // Text can match either member of a 4625/4776 pair.
+        string projection = textSummary ? """
+            id,time_created_utc,event_id,domain_id,server_id,channel,provider_name,event_count,
+            journal_category,journal_result,journal_search_match,logon_session,journal_address,
+            journal_workstation,journal_server_role,auth_package,local_account_key,
+            journal_account,journal_account_sid,journal_computer,journal_logon_type,
+            journal_status,journal_substatus,journal_service_name,journal_service_change,
+            journal_process,journal_parent_process
+            """ : numericSummary ? $"""
             id,time_created_utc,event_id,domain_id,server_id,channel,({NativeSecurity}) as native_security,event_count,
             journal_category,journal_result,journal_search_match,logon_session,journal_address
             """ : "*";
@@ -534,6 +584,7 @@ internal static partial class JournalPage
                 ,journal_account,journal_account_sid,journal_computer,journal_logon_type,
                 journal_status,journal_substatus
                 """;
+        if (compact) projection += ",buckets";
         string scopedRows = validationPage ? $"""
             select member.*,resolved.*
             from short_events batch
@@ -545,10 +596,10 @@ internal static partial class JournalPage
                 member(id,time_created_utc,first_seen_utc,last_seen_utc)
             """ : ScopedRows("short_events", eventWhere, resolveLocalAccount: validationSummary || !numericSummary || start < boundary);
         string statement = $"""
-            with short_events as {(stationPage ? "materialized " : "")}({source}),
+            with {pairWindows}short_events as {(stationPage ? "materialized " : "")}({source}),
             scoped as (
                 {scopedRows}
-                {(numericSummary ? "offset 0" : "")}
+                {(keySummary ? "offset 0" : "")}
             ),
             candidates as materialized (
                 select {projection},{service} as journal_service from scoped
@@ -851,8 +902,7 @@ internal static partial class JournalPage
             string key = groupRepeats ? $"case {ValidationRepeat(summary: true)} end" : "null::text[]";
             statement += $"""
                 , visible as (
-                    select case when repeat_key is null then sum(case when id is null then 1 else event_count end)
-                                else bit_count(bit_or(buckets)) end as visible_rows
+                    select {BucketCount} as visible_rows
                     from (select id,event_count,buckets,{key} as repeat_key from candidates {categoryWhere}) keyed
                     group by repeat_key
                 )
@@ -915,15 +965,15 @@ internal static partial class JournalPage
                 ),
                 selected as ({selected})
                 """;
-            if (!numericSummary || groupRepeats)
+            if (!keySummary || groupRepeats)
                 statement += PairedActions(stationActivity, groupRepeats,
-                    options.View == "service" || options.Finding is not null && options.View == "all", numericSummary);
+                    options.View == "service" || options.Finding is not null && options.View == "all", numericSummary, textSummary, compact);
             population = "classified";
-            if (numericSummary)
+            if (keySummary)
                 // A null key is one independent action, not one shared group.
-                statement += groupRepeats ? """
+                statement += groupRepeats ? $"""
                     , visible as (
-                        select case when repeat_key is null then count(*) else 1 end as visible_rows
+                        select {(compact ? BucketCount : "case when repeat_key is null then count(*) else 1 end")} as visible_rows
                         from actions group by repeat_key
                     )
                     """ : ", visible as (select 1 from selected where not is_companion)";
@@ -1044,7 +1094,7 @@ internal static partial class JournalPage
             """ : "";
         string shape = overview is not null ? "(select count(*) from journal_overview_window) as fetched"
             : options.Overview is not null || pageOnly && options.Expand is null ? "null::bigint as filtered_count"
-            : validationSummary || numericSummary && groupRepeats ? "coalesce(sum(visible_rows),0)::bigint as filtered_count from visible"
+            : validationSummary || keySummary && groupRepeats ? "coalesce(sum(visible_rows),0)::bigint as filtered_count from visible"
             : "count(*) as filtered_count from visible";
         int limitIndex = sql.Values.Count;
         string? overviewPageLimit = null;
@@ -1132,8 +1182,11 @@ internal static partial class JournalPage
             // selectivity can leave a one-row estimate for thousands of session
             // witnesses, causing repeated full scans of the materialized pairs.
             // Restrict the planner change to this transaction's paired summary.
-            if (numericSummary && searchCode is 4624 or 4672)
+            if (textSummary || numericSummary && searchCode is 4624 or 4672)
                 await db.QueryAsync("set local enable_nestloop=off", [], ct);
+            // Hash repeat inputs instead of sorting a day's JSON payloads on disk.
+            if (compact)
+                await db.QueryAsync("set local enable_sort=off; set local enable_incremental_sort=off; set local join_collapse_limit=1", [], ct);
             meta = (await db.QueryAsync(statement, sql.Values, ct)).Single();
             rows = meta.Array("items").OfType<JsonObject>().ToArray();
         }
@@ -1688,15 +1741,20 @@ internal static partial class JournalPage
               and (privileged or same_address or first_address is not distinct from last_address)
         )
         """;
-    private static string ValidationRepeat(bool summary) => $"""
+    private const string BucketCount = """
+        case when repeat_key is null then sum(case when id is null then 1 else event_count end)
+             else bit_count(bit_or(buckets)) end
+        """;
+
+    private static string ValidationRepeat(bool summary, bool compact = false) => $"""
         when id is not null and {(summary ? "native_security" : NativeSecurity)} and event_id=4776
              and coalesce(journal_account_sid,journal_account) is not null
              and journal_workstation is not null and journal_result is not null
-        then array[{(summary ? "" : "(floor(extract(epoch from time_created_utc)/600))::text,")}domain_id::text,'4776',
+        then array[{(summary || compact ? "" : "(floor(extract(epoch from time_created_utc)/600))::text,")}domain_id::text,'4776',
              {Fold("coalesce(journal_account_sid,journal_account)")},{Fold("journal_workstation")},journal_result]
         """;
 
-    private static string PairedActions(bool workstation, bool groupRepeats, bool service, bool keysOnly)
+    private static string PairedActions(bool workstation, bool groupRepeats, bool service, bool keysOnly, bool textSummary, bool compact)
     {
         string logonRepeat = $"""
             when id is not null and {(keysOnly ? "native_security" : NativeSecurity)}
@@ -1705,7 +1763,7 @@ internal static partial class JournalPage
                  and coalesce(journal_address,pairs.companion_address) is not null
                  and journal_logon_type is not null
                  and (event_id<>4625 or journal_status is not null or journal_substatus is not null)
-                 then array[(floor(extract(epoch from time_created_utc)/600))::text,domain_id::text,
+                 then array[{(compact ? "" : "(floor(extract(epoch from time_created_utc)/600))::text,")}domain_id::text,
                       server_id::text,{Fold("journal_computer")},
                       case when pairs.privileged then 'privileged' else event_id::text end,
                       {Fold("coalesce(journal_account_sid,journal_account)")},
@@ -1719,7 +1777,7 @@ internal static partial class JournalPage
         if (keysOnly)
             return $"""
                 , actions as (
-                    select case {logonRepeat} end as repeat_key
+                    select {(compact ? "id,event_count,buckets," : "")}case {logonRepeat} end as repeat_key
                     from selected left join pairs on pairs.primary_id=selected.id and pairs.primary_time=selected.time_created_utc
                     where not selected.is_companion
                 )
@@ -1739,7 +1797,8 @@ internal static partial class JournalPage
                         {Fold("journal_computer")},{Fold("coalesce(journal_account_sid,journal_account)")},
                         {Fold("journal_process")},{Fold("journal_parent_process")}]
             """;
-        string actions = service && groupRepeats ? """
+        string actions = textSummary ? $", actions as (select {(compact ? "id,event_count,buckets," : "")}action_key as repeat_key from bucketed)"
+            : service && groupRepeats ? """
             , service_boundaries as (
                 select *,case when action_key[1]='service' and lag(action_key) over recorder is distinct from action_key
                     then 1 else 0 end as service_boundary
@@ -1767,7 +1826,7 @@ internal static partial class JournalPage
                    then array['service',domain_id::text,server_id::text,'4624',
                        {Fold("coalesce(journal_account_sid,journal_account)")},journal_address,journal_logon_type,
                        journal_result,case when pairs.privileged then 'privileged' end]
-                   {ValidationRepeat(summary: false)}
+                   {ValidationRepeat(summary: false, compact)}
                    {logonRepeat}
                        when id is not null and nullif(journal_service_name,'') is not null
                         and journal_service_change<>jsonb_build_object()::text
