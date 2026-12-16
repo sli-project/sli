@@ -189,7 +189,18 @@ public class EventQueriesTests
 
     private static XElement[] Selectors(ChannelProgress progress, IReadOnlySet<int> firewall)
     {
-        var xml = XElement.Parse(EventQueries.BuildWindows("Security", progress, Catalog, firewall));
+        static int Comparisons(string xpath) =>
+            Regex.Count(xpath, @"(?:EventID|EventRecordID|@SystemTime)\s*[!<>=]");
+
+        var query = EventQueries.BuildWindows("Security", progress, Catalog, firewall);
+        // A direct XPath is a single selector with its own native comparison limit.
+        if (query.StartsWith("*[System[", StringComparison.Ordinal))
+        {
+            Assert.InRange(Comparisons(query), 1, 20);
+            return [new XElement("Select", query)];
+        }
+
+        var xml = XElement.Parse(query);
         Assert.Equal("QueryList", xml.Name.LocalName);
         var channel = Assert.Single(xml.Elements("Query"));
         Assert.Equal("Security", channel.Attribute("Path")?.Value);
@@ -198,7 +209,7 @@ public class EventQueriesTests
         Assert.All(selectors, selector =>
         {
             Assert.Equal("Security", selector.Attribute("Path")?.Value);
-            Assert.InRange(Regex.Matches(selector.Value, @"(?:EventID|EventRecordID|@SystemTime)\s*[!<>=]").Count, 1, 16);
+            Assert.InRange(Comparisons(selector.Value), 1, 16);
         });
         return selectors;
     }

@@ -6,6 +6,7 @@ using NpgsqlTypes;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Server.Access;
+using Sli.Server.Agents.Ingress;
 using Sli.Server.Auth;
 using static Sli.Agent.Core.CertificateAuthorityAudit;
 
@@ -177,8 +178,12 @@ internal static partial class CertificateAuthorityControl
         int? age = received is null ? null : (int)Math.Clamp((AgentControlJson.Now() - received.Value).TotalSeconds, -1, int.MaxValue);
         bool fresh = age is >= 0 && age < target.Age && sample is not null && target.Blocker is null;
         var authority = sample?["authority"]?.ToString();
+        bool dc = agent["machine_role"]?.ToString() == "domain_controller";
+        var dcConfig = dc ? AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(),
+            AdDcModule.ModuleId)?["config"] as JsonObject : null;
         bool canProbe = !subscribed && !pending && target.Blocker is null;
-        bool canSubscribe = canProbe && fresh && sample?["status"]?.ToString() == "available" && Fingerprint(sample?["authority"]);
+        bool canSubscribe = canProbe && fresh && sample?["status"]?.ToString() == "available" && Fingerprint(sample?["authority"])
+            && (!dc || dcConfig?["channels"]?[Channel]?.GetValue<bool>() == true);
         bool permitted = action switch
         {
             "probe" => canProbe, "subscribe" => canSubscribe, "stop" => subscribed || pending, _ => false,
@@ -188,6 +193,7 @@ internal static partial class CertificateAuthorityControl
         {
             ["binding"] = target.Binding, ["actor"] = actor, ["action"] = action, ["generation"] = generation,
             ["permitted"] = permitted, ["probe"] = action == "subscribe" ? sample?.DeepClone() : null,
+            ["collection"] = dc && action == "subscribe" ? JsonSerializer.SerializeToNode(AgentDcAuditPlanService.CaEventIds) : null,
         });
         if (!apply)
         {
@@ -195,7 +201,9 @@ internal static partial class CertificateAuthorityControl
                 : fresh ? sample!["status"]!.ToString() : received is not null ? "stale" : subscribed ? "waiting" : "off");
             return JsonSerializer.SerializeToElement(new
             {
+                // The signed 24-hour sample is separate from the DC's continuous Security collection.
                 state, subscribed, revision, channel = Channel, provider = Provider, event_ids = new[] { 4882, 4885 },
+                collection_event_ids = dc ? AgentDcAuditPlanService.CaEventIds : new[] { 4882, 4885 },
                 window_hours = 24, limit = Limit, can_probe = canProbe, can_subscribe = canSubscribe,
                 can_stop = subscribed || pending, can_apply = permitted, plan_sha256 = digest,
                 received_at = received, age_seconds = age, fresh_seconds = fresh ? target.Age - age : null,
@@ -204,6 +212,17 @@ internal static partial class CertificateAuthorityControl
             });
         }
         if (!permitted || AgentControlJson.String(body.GetProperty("plan_sha256")) != digest) throw Conflict();
+        if (dcConfig is not null && (action == "subscribe" || action == "stop" && subscribed)
+            && AgentDcAuditPlanService.CaCollection(dcConfig, action == "subscribe") is { } config)
+        {
+            var result = await new AgentModuleAssignmentService(audit).AssignAsync(db, tx, JsonSerializer.SerializeToElement(new
+            {
+                agent_id = id, expected_revision = revision, module_id = AdDcModule.ModuleId, enabled = true, config,
+            }), actor, ct);
+            revision = result.GetProperty("policy_revision").GetInt64();
+            agent["policy_revision"] = revision;
+            target = Resolve(agent);
+        }
         await using var save = new NpgsqlCommand("""
             insert into public.sli_certificate_authority609 as s(agent_id,binding_sha256,generation,authority,probe,changed_at)
             values(@id,@binding,@generation+1,@authority,@probe,clock_timestamp())
@@ -219,6 +238,6 @@ internal static partial class CertificateAuthorityControl
         if (await save.ExecuteNonQueryAsync(ct) != 1) throw Conflict();
         await audit.AppendAsync(db, tx, "policy_update", actor, id.ToString(),
             new { kind = "certificate_authority", revision, action, generation = generation + 1 }, ct);
-        return JsonSerializer.SerializeToElement(new { status = "saved", subscribed = action == "subscribe" });
+        return JsonSerializer.SerializeToElement(new { status = "saved", subscribed = action == "subscribe", revision });
     }
 }

@@ -1179,6 +1179,154 @@
       ]
     },
     {
+      "event_id": 4870,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Сертификат отозван",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "RequestId",
+          "sources": [
+            "RequestId"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "SerialNumber",
+          "sources": [
+            "SerialNumber"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "Reason",
+          "sources": [
+            "Reason"
+          ],
+          "max_length": 256
+        }
+      ],
+      "target_fields": [
+        "SerialNumber",
+        "RequestId"
+      ],
+      "target_domain_fields": []
+    },
+    {
+      "event_id": 4882,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Изменены разрешения центра сертификации",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 4885,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Изменён фильтр аудита центра сертификации",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AuditFilter",
+          "sources": [
+            "AuditFilter"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 4886,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Получен запрос на сертификат",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "RequestId",
+          "sources": [
+            "RequestId"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "Requester",
+          "sources": [
+            "Requester"
+          ],
+          "max_length": 256
+        }
+      ],
+      "target_fields": [
+        "Requester"
+      ],
+      "target_domain_fields": []
+    },
+    {
+      "event_id": 4887,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Выдан сертификат",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "RequestId",
+          "sources": [
+            "RequestId"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "Requester",
+          "sources": [
+            "Requester"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "SerialNumber",
+          "sources": [
+            "SerialNumber"
+          ],
+          "max_length": 256
+        }
+      ],
+      "target_fields": [
+        "Requester"
+      ],
+      "target_domain_fields": []
+    },
+    {
+      "event_id": 4898,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Загружен шаблон сертификата",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "TemplateName",
+          "sources": [
+            "TemplateName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "TemplateOID",
+          "sources": [
+            "TemplateOID"
+          ],
+          "max_length": 256
+        }
+      ],
+      "target_fields": [
+        "TemplateName",
+        "TemplateOID"
+      ],
+      "target_domain_fields": []
+    },
+    {
       "event_id": 4906,
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",

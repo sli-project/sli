@@ -278,7 +278,26 @@ public sealed class CertificateAuthorityTests
         await Assert.ThrowsAsync<AgentControlException>(() => Receive(probe));
         Assert.Equal("available", (await Plan())["state"]!.ToString());
         Assert.Null((await CheckIn())[Request]);
+        int[] caIds = [4870, 4882, 4885, 4886, 4887, 4898];
+        int[] DcIds(JsonObject wire)
+        {
+            var catalog = EventCatalog.Load();
+            var policy = AgentPolicy.Parse(wire, id.ToString(), catalog);
+            var config = AdDcConfig.Parse(policy.AdDc, catalog);
+            Assert.True(config.Channels[Channel]);
+            foreach (int code in caIds) Assert.True(catalog.Contains(Channel, Provider, code));
+            Assert.NotNull(config.AllowEventIds);
+            return config.AllowEventIds.ToArray();
+        }
+        var before = dc ? DcIds(await CheckIn()) : [];
+        Assert.Empty(before.Intersect(caIds));
         await Apply("subscribe");
+        if (dc)
+        {
+            // Acknowledge the new assignment before the signed sample can be requested.
+            var assignment = await CheckIn();
+            Assert.Equal(before.Union(caIds).Order(), DcIds(assignment).Order());
+        }
         var packet = await Packet("read");
         foreach (var field in new[] { "id", "record", "at", "extra" })
         {
@@ -299,8 +318,12 @@ public sealed class CertificateAuthorityTests
             await TemplateConsent(db, audit, id, revision, true, ct);
             var next = await CheckIn();
             Assert.True(next["collection_policy"]![DcAuditPlan.TemplateConsent]?.GetValue<bool>());
+            Assert.Empty(caIds.Except(DcIds(next)));
             await Apply("stop");
-            Assert.Null((await CheckIn())["collection_policy"]![DcAuditPlan.TemplateConsent]);
+            var stopped = await CheckIn();
+            Assert.Null(stopped["collection_policy"]![DcAuditPlan.TemplateConsent]);
+            Assert.Empty(caIds.Intersect(DcIds(stopped)));
+            Assert.Empty(before.Except(DcIds(stopped)));
             await fixture.AssertNoSqlErrorsAsync(ct);
             return;
         }
