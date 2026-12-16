@@ -122,8 +122,20 @@ public sealed class AdPreviousSnapshotCacheTests
     {
         var payload = BuildUsersPayload(20);
         string text = payload.ToJsonString();
+        int textBytes = Encoding.UTF8.GetByteCount(text);
         string digest = AdJobPlugin.Digest(payload);
-        using var cache = new MemoryCache(new MemoryCacheOptions { SizeLimit = text.Length + 128, CompactionPercentage = 1.0 });
+
+        var newer = BuildUsersPayload(25, seedOffset: 1000);
+        string newerText = newer.ToJsonString();
+        int newerBytes = Encoding.UTF8.GetByteCount(newerText);
+        string newerDigest = AdJobPlugin.Digest(newer);
+
+        // Allow both domain=1 and domain=2 entries of `text` (and `newer` on its own) to fit under SizeLimit,
+        // so inserting `newer` is the deterministic trigger that exceeds SizeLimit and compacts all entries.
+        long sizeLimit = Math.Max(2L * textBytes, newerBytes) + 128;
+        Assert.True(newerBytes <= sizeLimit);
+        Assert.True(2L * textBytes + newerBytes > sizeLimit);
+        using var cache = new MemoryCache(new MemoryCacheOptions { SizeLimit = sizeLimit, CompactionPercentage = 1.0 });
 
         var first = AdV2Store.ParseAndVerifySnapshot("users_v2", 1, text, digest, validateStructure: true, out bool hit1, cache);
         Assert.False(hit1);
@@ -144,6 +156,7 @@ public sealed class AdPreviousSnapshotCacheTests
         // Domain isolation and tamper rejection.
         AdV2Store.ParseAndVerifySnapshot("users_v2", 2, text, digest, validateStructure: true, out bool domainHit, cache);
         Assert.False(domainHit);
+        Assert.Equal(2, cache.Count);
 
         string tamperedText = text.Replace("synthetic-account-1", "synthetic-tamper-1", StringComparison.Ordinal);
         Assert.Throws<InvalidDataException>(() =>
@@ -151,14 +164,11 @@ public sealed class AdPreviousSnapshotCacheTests
         Assert.Throws<InvalidDataException>(() =>
             AdV2Store.ParseAndVerifySnapshot("users_v2", 1, text, new string('0', 64), validateStructure: true, out _, cache));
 
-        // Inserting another distinct snapshot exceeds SizeLimit and evicts prior entries.
-        var newer = BuildUsersPayload(25, seedOffset: 1000);
-        string newerText = newer.ToJsonString();
-        string newerDigest = AdJobPlugin.Digest(newer);
+        // Inserting `newer` fits individually but pushes total size over SizeLimit, compacting all entries.
         AdV2Store.ParseAndVerifySnapshot("users_v2", 1, newerText, newerDigest, validateStructure: true, out bool hitNew, cache);
         Assert.False(hitNew);
 
-        Assert.True(SpinWait.SpinUntil(() => cache.Count <= 1, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => cache.Count == 0, TimeSpan.FromSeconds(5)));
         AdV2Store.ParseAndVerifySnapshot("users_v2", 1, text, digest, validateStructure: true, out bool hitAfterEvict, cache);
         Assert.False(hitAfterEvict);
     }
