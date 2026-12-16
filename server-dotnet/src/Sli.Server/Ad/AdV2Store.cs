@@ -1,4 +1,5 @@
-﻿using System.Data;
+﻿using System.Buffers;
+using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -17,7 +18,10 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
 {
     internal static JsonObject Resource(string name) => JsonNode.Parse(new StreamReader(typeof(AdV2Store).Assembly.GetManifestResourceStream("Sli.Server.Ad." + name + ".json")!).ReadToEnd())!.AsObject();
     static readonly JsonObject Messages = Resource("state-messages");
-    private static readonly MemoryCache VerifiedUsersSnapshots = new(new MemoryCacheOptions { SizeLimit = 128 });
+    internal const long VerifiedSnapshotCacheLimitBytes = 64L * 1024 * 1024;
+    private static readonly MemoryCache VerifiedSnapshots = new(new MemoryCacheOptions { SizeLimit = VerifiedSnapshotCacheLimitBytes });
+    private readonly record struct SnapshotCacheKey(string Family, long Domain, string? ExpectedDigest, string RawSha256);
+    internal static readonly AsyncLocal<Action<bool>?> SnapshotCacheObserver = new();
     public async Task<IReadOnlyList<JsonObject>> DomainsAsync(DomainGrant grant, CancellationToken ct)
     {
         await using var db = await connections.OpenAsync(ct);
@@ -119,12 +123,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             JsonObject payload;
             try
             {
-                payload = JsonNode.Parse(text)!.AsObject();
-                if (payload[family == "users_v2" ? "users" : "objects"] is not JsonArray || payload["metadata"] is not JsonObject)
-                    throw new InvalidDataException("ad_snapshot_invalid");
-                var expected = row.Text("payload_sha256");
-                if (family == "users_v2") VerifyUsersSnapshot(row.Int("domain_id"), text, payload, expected);
-                else if (AdJobPlugin.Digest(payload) != expected) throw new InvalidDataException("ad_snapshot_hash_mismatch");
+                payload = ParseAndVerifySnapshot(family, row.Int("domain_id"), text, row.Text("payload_sha256"), validateStructure: true);
             }
             catch (Exception error) when (error is InvalidDataException or System.Text.Json.JsonException or InvalidOperationException)
             {
@@ -144,14 +143,93 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         return rows;
     }
 
-    private static void VerifyUsersSnapshot(long domain, string text, JsonObject payload, string? expected)
+    internal static JsonObject ParseAndVerifySnapshot(string family, long domain, string text, string? expected,
+        bool validateStructure = false) =>
+        ParseAndVerifySnapshot(family, domain, text, expected, validateStructure, out _);
+
+    internal static JsonObject ParseAndVerifySnapshot(string family, long domain, string text, string? expected,
+        bool validateStructure, out bool cacheHit, MemoryCache? cache = null)
     {
-        // Reuse canonical verification only for the same published digest and exact
-        // stored bytes. The cache holds hashes, so requests never share mutable facts.
-        var current = (Expected: expected, Bytes: Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))));
-        if (VerifiedUsersSnapshots.TryGetValue<(string?, string)>(domain, out var verified) && verified == current) return;
-        if (AdJobPlugin.Digest(payload) != expected) throw new InvalidDataException("ad_snapshot_hash_mismatch");
-        VerifiedUsersSnapshots.Set(domain, current, new MemoryCacheEntryOptions { Size = 1 });
+        // Key by (family, domain, expected digest, exact UTF-8 payload SHA-256) so any DB tamper
+        // misses the cache and undergoes full parsing + canonical digest verification.
+        // Store an unmaterialized template and return DeepClone() so callers never share mutable state.
+        var targetCache = cache ?? VerifiedSnapshots;
+        string rawSha256 = HashUtf8Text(text, out int utf8ByteCount);
+        var key = new SnapshotCacheKey(family, domain, expected, rawSha256);
+        if (targetCache.TryGetValue<JsonObject>(key, out var cached) && cached is not null)
+        {
+            var cloned = (JsonObject)cached.DeepClone();
+            if (validateStructure) ValidateSnapshotStructure(family, cloned);
+            cacheHit = true;
+            SnapshotCacheObserver.Value?.Invoke(true);
+            return cloned;
+        }
+        cacheHit = false;
+        SnapshotCacheObserver.Value?.Invoke(false);
+        var template = JsonNode.Parse(text)!.AsObject();
+        var candidate = (JsonObject)template.DeepClone();
+        if (validateStructure) ValidateSnapshotStructure(family, candidate);
+        if (AdJobPlugin.Digest(candidate) != expected) throw new InvalidDataException("ad_snapshot_hash_mismatch");
+        targetCache.Set(key, template, new MemoryCacheEntryOptions
+        {
+            Size = Math.Max(1, utf8ByteCount),
+            SlidingExpiration = TimeSpan.FromMinutes(30)
+        });
+        return candidate;
+    }
+
+    private static void ValidateSnapshotStructure(string family, JsonObject payload)
+    {
+        if (payload[family == "users_v2" ? "users" : "objects"] is not JsonArray || payload["metadata"] is not JsonObject)
+            throw new InvalidDataException("ad_snapshot_invalid");
+    }
+
+    internal static string HashUtf8Text(string text, out int utf8ByteCount)
+    {
+        if (text.Length <= 16_384)
+        {
+            byte[] small = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetMaxByteCount(text.Length));
+            try
+            {
+                utf8ByteCount = Encoding.UTF8.GetBytes(text, small);
+                Span<byte> hash = stackalloc byte[32];
+                SHA256.HashData(small.AsSpan(0, utf8ByteCount), hash);
+                return Convert.ToHexString(hash);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(small);
+            }
+        }
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var encoder = Encoding.UTF8.GetEncoder();
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(65_536);
+        try
+        {
+            int offset = 0;
+            int total = 0;
+            while (offset < text.Length)
+            {
+                int chunkChars = Math.Min(16_384, text.Length - offset);
+                bool isLast = offset + chunkChars == text.Length;
+                encoder.Convert(text.AsSpan(offset, chunkChars), buffer, flush: isLast, out int charsUsed, out int bytesUsed, out _);
+                if (bytesUsed > 0)
+                {
+                    hasher.AppendData(buffer, 0, bytesUsed);
+                    total += bytesUsed;
+                }
+                if (charsUsed == 0) throw new InvalidOperationException("utf8_encoder_stalled");
+                offset += charsUsed;
+            }
+            utf8ByteCount = total;
+            Span<byte> digest = stackalloc byte[32];
+            hasher.GetHashAndReset(digest);
+            return Convert.ToHexString(digest);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     static async Task<JsonObject> ComputerDirectoryAttributes(NpgsqlConnection db, JsonObject source, long[] entities, CancellationToken ct)
@@ -202,7 +280,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             """,ct,source.Int("domain_id"),family,source.Text("manifest_id"),at);
         if(rows.Count==0||rows[0].Text("payload") is not {} payload)return null;
         if(!forChanges && rows[0].Text("scope")!=source.Text("scope"))return null;
-        var snapshot=JsonNode.Parse(payload)!.AsObject();if(AdJobPlugin.Digest(snapshot)!=rows[0].Text("hash"))throw new InvalidDataException("ad_snapshot_hash_mismatch");
+        var snapshot=ParseAndVerifySnapshot(family,rows[0].Int("domain_id"),payload,rows[0].Text("hash"));
         if (forChanges && (source["snapshot"] is not JsonObject current || !AdSnapshotChanges.Comparable(current, snapshot, users))) return null;
         rows[0]["snapshot"]=snapshot;rows[0]["fqdn"]=source["fqdn"]?.DeepClone();rows[0]["entity_ids"]=source["entity_ids"]?.DeepClone();return rows[0];
     }
