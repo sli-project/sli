@@ -49,6 +49,7 @@ import { GpoPolicyReport } from "../../plugins/ad/GpoPolicyReport";
 import { ComputerPanel, computerEntityHref, computerInventoryColumns, LogonComputerName } from "./ComputersPanel";
 import { DisabledAccountActivityPanel, disabledAccountColumns } from "./DisabledAccountActivityPanel";
 import { AdStateReport } from "./AdStateReport";
+import { ComputersFlagshipStrip, UsersFlagshipStrip } from "./FlagshipDirectoryStrips";
 
 type Row = Record<string, unknown>;
 type AdditionalTabs = { additionalTabs?: { key: string; label: string }[]; onAdditionalTab?: (key: string, current: URLSearchParams) => void };
@@ -982,7 +983,14 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       ? <ReportState state={branch.state} details={{ reason: branch.reason, limitations: branch.limitations }}
         detail={branchDetail} subject={view.title || definition.title} canDiagnose={access?.capabilities.includes("operations.view") ?? false} onRetry={() => void data.refetch()}/>
       : independentUsers
-      ? <DataTable key={view.key} caption={view.title ?? definition.title} columns={disabledActivity ? disabledAccountColumns(view.columns ?? [], timeZone)
+      ? <>
+        {!userHistory && rows.length > 0 ? <UsersFlagshipStrip rows={rows}
+          selectedCheck={userReview ? String(values.check ?? "") : undefined}
+          onFilterCheck={userReview ? (checkKey) => {
+            setSelected(null);
+            setValues((current) => ({ ...current, check: current.check === checkKey ? undefined : checkKey }));
+          } : undefined}/> : null}
+        <DataTable key={view.key} caption={view.title ?? definition.title} columns={disabledActivity ? disabledAccountColumns(view.columns ?? [], timeZone)
         : userHistory ? adChangeColumns((view.columns ?? []).filter((column) =>
           !["quality", "note", "evidence", "source_id"].includes(column.key)), timeZone).map((column) => column.key === "name"
             ? { ...column, render: (row: Row) => userAccountLink(row, String(column.value?.(row) ?? t("table.noValue"))) } : column)
@@ -993,11 +1001,14 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         selectedKey={selected ? String(selected[definition.row_key]) : null} columnsControlTarget={userColumnsTarget} wrapCells="words"
         emptyContent={directoryEmpty(usersEmpty)} showFooter={rows.length > 0} showEmptyColumns={disabledActivity} {...userTablePaging}
         preferenceKey={rows.length ? definition.key : undefined} density="compact" densityOptions={["compact", "comfortable"]} inlineDensity/>
+      </>
       : computerReport && view.key === "checks"
       ? computerChecks
       : fullWidthComputerDetail && computerPanel ? computerPanel
       : computersScreen
-      ? <DataTable key={view.key} caption={view.title ?? definition.title}
+      ? <>
+        {computerReport && view.key === "computers" && rows.length > 0 ? <ComputersFlagshipStrip rows={rows} onSelect={chooseComputer}/> : null}
+        <DataTable key={view.key} caption={view.title ?? definition.title}
         columns={computerTable} showFooter={rows.length > 0}
         emptyContent={directoryEmpty(computerLogons ? "reports.computers.logons_empty"
           : view.key === "changes" ? "reports.ad.computers.changes_empty" : "reports.ad.computers.inventory_empty")}
@@ -1012,6 +1023,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         pageSize={{ value: computerPageSize, options: [25, 50, 100, 200], onChange: (size) => {
           setSelected(null); setRestoredList(null); setComputerPageSize(size);
         } }}/>
+      </>
       : gpoReport && view !== mainView
       ? (first?.collections?.[view.source ?? ""]?.length
         ? <DataTable key={view.key} caption={view.title ?? definition.title} preferenceKey={`${definition.key}.${view.key}`} columns={tableColumns(view.columns ?? [], timeZone)} rows={first.collections[view.source ?? ""]} rowKey={(row) => JSON.stringify(row)}/>

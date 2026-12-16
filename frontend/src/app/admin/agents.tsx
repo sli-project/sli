@@ -4,10 +4,10 @@ import { useState, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMatch, useRouter, useRouterState } from "@tanstack/react-router";
 import { api, ApiResponseError, PASSWORD_DETECTION_DOMAIN_UNAVAILABLE, type AgentItem, type AgentEnrollmentToken, type AgentEnrollmentRejection, type AgentMachineRole } from "../../api/client";
-import { Button, DataTable, DetailDrawer, FactList, PageHeader, Select, StateView, Tabs, TabList, TabPanel, type TableColumn } from "../../design-system";
+import { Button, DataTable, DetailDrawer, FactList, FlagshipCard, PageHeader, SegmentedHealthBar, Select, StateView, Tabs, TabList, TabPanel, type TableColumn } from "../../design-system";
 import { pluralKey, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
-import { EMPTY_VALUE } from "../../shared/format";
+import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { Note } from "./gate";
 import { AgentCollectionControls } from "./agent-collection-controls";
@@ -375,11 +375,87 @@ function AgentsContent() {
     : undefined;
   const more = inventory.hasNextPage ? <Button disabled={inventory.isFetchingNextPage}
     onClick={() => { void inventory.fetchNextPage(); }}>{t(inventory.isFetchingNextPage ? "table.loadingMore" : "table.loadMore")}</Button> : null;
+  const activeCount = items.filter((item) => item.status === "active").length;
+  const silentCount = groups.silent.length;
+  const auditOffCount = groups.auditOff.length;
+  const disabledCount = groups.disabled.length;
+  const healthyAgentCount = Math.max(0, activeCount - silentCount);
+  const roleDistribution = new Map<string, number>();
+  const versionDistribution = new Map<string, number>();
+  for (const agent of items) {
+    const r = roleLabel(agent);
+    if (r && r !== EMPTY_VALUE) roleDistribution.set(r, (roleDistribution.get(r) ?? 0) + 1);
+    const v = agent.agent_version?.trim();
+    if (v) versionDistribution.set(v, (versionDistribution.get(v) ?? 0) + 1);
+  }
+  const topAgentRoles = [...roleDistribution.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
+  const maxAgentRole = Math.max(1, ...topAgentRoles.map(([, c]) => c));
+  const topAgentVersions = [...versionDistribution.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
+  const maxAgentVersion = Math.max(1, ...topAgentVersions.map(([, c]) => c));
   return <section className="sli-ds-report">
     <PageHeader title={t("agents.title")} actions={<>
       <Button onClick={() => { setEnrollment("keys"); setRegistrationView("settings"); setConsoleSession(sessionKey); }}>{t("agents.registrationSettings")}</Button>
       {addButton}
     </>}/>
+    {!inventory.isLoading && items.length > 0 ? (
+      <section className="sli-ds-flagship-grid-3" data-agents-noc-strip>
+        <FlagshipCard title={t("flagship.agents.availability")} count={`${formatNumber(healthyAgentCount)}/${formatNumber(activeCount)}`}>
+          <SegmentedHealthBar fail={silentCount} warn={auditOffCount} ok={healthyAgentCount} info={disabledCount} />
+          <div className="sli-ds-kv-grid">
+            <div className="sli-ds-kv-grid__item">
+              <span className="sli-ds-kv-grid__label">{t("agents.online")}</span>
+              <span className="sli-ds-kv-grid__val">{formatNumber(healthyAgentCount)}</span>
+            </div>
+            <div className="sli-ds-kv-grid__item">
+              <span className="sli-ds-kv-grid__label">{t("agents.quick.silent")}</span>
+              <span className="sli-ds-kv-grid__val" data-tone={silentCount > 0 ? "danger" : undefined}>{formatNumber(silentCount)}</span>
+            </div>
+            <div className="sli-ds-kv-grid__item">
+              <span className="sli-ds-kv-grid__label">{t("agents.quick.auditOff")}</span>
+              <span className="sli-ds-kv-grid__val" data-tone={auditOffCount > 0 ? "warning" : undefined}>{formatNumber(auditOffCount)}</span>
+            </div>
+            <div className="sli-ds-kv-grid__item">
+              <span className="sli-ds-kv-grid__label">{t("agents.quick.disabled")}</span>
+              <span className="sli-ds-kv-grid__val">{formatNumber(disabledCount)}</span>
+            </div>
+          </div>
+        </FlagshipCard>
+
+        <FlagshipCard title={t("flagship.agents.fleet")} count={formatNumber(items.length)}>
+          <div className="sli-ds-matrix">
+            {topAgentRoles.length > 0 ? topAgentRoles.map(([roleName, cnt]) => {
+              const pct = Math.max(8, Math.round((cnt / maxAgentRole) * 100));
+              return (
+                <div key={roleName} className="sli-ds-matrix__row" style={{ cursor: "default" }} title={roleName}>
+                  <span className="sli-ds-matrix__label">{`${roleName} · ${formatNumber(cnt)}`}</span>
+                  <div className="sli-ds-bar-track">
+                    <div className="sli-ds-bar-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                  <span className="sli-ds-matrix__num" data-tone="muted">{formatNumber(cnt)}</span>
+                </div>
+              );
+            }) : <div className="sli-ds-muted">{EMPTY_VALUE}</div>}
+          </div>
+        </FlagshipCard>
+
+        <FlagshipCard title={t("flagship.agents.versions")} count={formatNumber(versionDistribution.size)}>
+          <div className="sli-ds-matrix">
+            {topAgentVersions.length > 0 ? topAgentVersions.map(([ver, cnt]) => {
+              const pct = Math.max(8, Math.round((cnt / maxAgentVersion) * 100));
+              return (
+                <div key={ver} className="sli-ds-matrix__row" style={{ cursor: "default" }} title={ver}>
+                  <span className="sli-ds-matrix__label sli-ds-mono">{`v${ver} · ${formatNumber(cnt)}`}</span>
+                  <div className="sli-ds-bar-track">
+                    <div className="sli-ds-bar-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                  <span className="sli-ds-matrix__num" data-tone="muted">{formatNumber(cnt)}</span>
+                </div>
+              );
+            }) : <div className="sli-ds-muted">{EMPTY_VALUE}</div>}
+          </div>
+        </FlagshipCard>
+      </section>
+    ) : null}
     <FilterChips label={t("agents.title")} value={filter}
       items={quickFilters.map((key) => ({ key, label: t(`agents.quick.${key}`), count: String(key === "all" ? counts?.total ?? groups.all.length - rejections.length
         : key === "silent" ? counts ? counts.silent - pendingFromOlderRead : groups.silent.length : groups[key].length) }))}

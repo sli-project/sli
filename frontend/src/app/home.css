@@ -192,9 +192,9 @@
 
 .sli-ds-analytics-grid {
   display: grid;
-  grid-template-columns: clamp(210px, 21cqw, 286px) minmax(0, 1fr) clamp(246px, 26cqw, 390px);
+  grid-template-columns: clamp(240px, 22cqw, 310px) minmax(0, 1fr) clamp(260px, 26cqw, 400px);
   gap: 12px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .sli-ds-sev-matrix {

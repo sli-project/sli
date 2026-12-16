@@ -4,7 +4,7 @@ import { useRouter } from "@tanstack/react-router";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import {
-  Button, Chart, DataTable, DetailDrawer, FactList, FilterBar, ReportLayout, SeverityBadge,
+  Button, Chart, DataTable, DetailDrawer, FactList, FilterBar, FlagshipCard, ReportLayout, SeverityBadge,
   TabList, TabPanel, Tabs, type FilterField, type FilterValues, type PeriodValue, type TableColumn,
 } from "../../design-system";
 import { plural, t } from "../../i18n";
@@ -644,6 +644,21 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const loadFailure = journalText(values.q ? "search_failed" : "load_failed");
   const failed = data.isError && !data.isFetchNextPageError || first?.state === "error";
   const histogram = overview && first?.state !== "empty" && first?.items.length ? first.histogram : undefined;
+  const codeCounts = new Map<string, { code: string; title: string; count: number }>();
+  const hostCounts = new Map<string, number>();
+  for (const row of rows) {
+    if (row.code) {
+      const cur = codeCounts.get(row.code) ?? { code: row.code, title: row.title || row.code, count: 0 };
+      cur.count += Math.max(1, row.count);
+      codeCounts.set(row.code, cur);
+    }
+    if (row.computer && !row.multipleComputers) {
+      hostCounts.set(row.computer, (hostCounts.get(row.computer) ?? 0) + Math.max(1, row.count));
+    }
+  }
+  const topCodes = [...codeCounts.values()].sort((a, b) => b.count - a.count).slice(0, 5);
+  const topHosts = [...hostCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const showFacets = rows.length > 0 && !finding && (topCodes.length > 0 || topHosts.length > 0);
   return <Tabs items={tabs} active={active} onChange={(key) => change({ ...values, view: key })}>
     <ReportLayout title={definition.title} domain={typeof values.domain === "string" ? values.domain : undefined}
       metrics={histogram?.buckets?.length ? <Chart height={120}
@@ -690,6 +705,40 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
         {(overview || active === "authentication" || active === "failures") && !finding && windowBounds && !failed &&
           <JournalValidationEvidence domain={typeof values.domain === "string" ? values.domain : ""}
             from={windowBounds.from} to={windowBounds.to}/>}
+        {showFacets ? (
+          <section className="sli-ds-flagship-grid-2" data-journal-facets aria-label={t("flagship.journal.facets")}>
+            <FlagshipCard title={t("flagship.journal.eventIds")} count={formatNumber(codeCounts.size)}>
+              <div className="sli-ds-matrix">
+                {topCodes.map((item) => {
+                  const pressed = String(values.event_code ?? "") === item.code;
+                  return (
+                    <button key={item.code} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
+                      aria-pressed={pressed} title={item.title !== item.code ? `${item.code} — ${item.title}` : item.code}
+                      onClick={() => change({ ...values, event_code: pressed ? "" : item.code })}>
+                      <span className="sli-ds-matrix__label sli-ds-mono">{`ID ${item.code}`}</span>
+                      <span className="sli-ds-matrix__num">{formatNumber(item.count)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </FlagshipCard>
+            <FlagshipCard title={t("flagship.journal.hosts")} count={formatNumber(hostCounts.size)}>
+              <div className="sli-ds-matrix">
+                {topHosts.map(([host, cnt]) => {
+                  const pressed = String(values.computer ?? "") === host;
+                  const shortHost = host.split(".")[0];
+                  return (
+                    <button key={host} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
+                      aria-pressed={pressed} title={host}
+                      onClick={() => change({ ...values, computer: pressed ? "" : host })}>
+                      <span className="sli-ds-matrix__label">{`${shortHost} · ${formatNumber(cnt)}`}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </FlagshipCard>
+          </section>
+        ) : null}
         {content}{data.isFetchNextPageError ? <div role="alert">{loadFailure}</div> : null}
         {summaryFailed ? <div role="status">{journalText("summary_failed")} <Button onClick={() => void summary.refetch()}>{t("state.retry")}</Button></div> : null}
         {csv.data?.truncated && csv.data.input === fixedParams.toString() ? <span role="status">{journalText("export_truncated")}</span> : null}
