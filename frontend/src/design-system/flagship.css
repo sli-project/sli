@@ -5,7 +5,7 @@
 
 .sli-ds-flagship-grid {
   display: grid;
-  grid-template-columns: minmax(280px, 320px) minmax(0, 1fr) minmax(350px, 420px);
+  grid-template-columns: minmax(240px, 310px) minmax(0, 1fr) minmax(290px, 400px);
   gap: var(--sli-space-3);
   align-items: stretch;
   min-width: 0;
@@ -57,8 +57,8 @@
   display: flex;
   align-items: center;
   gap: var(--sli-space-2);
-  min-height: 36px;
-  padding: 5px var(--sli-space-3);
+  min-height: 30px;
+  padding: 4px var(--sli-space-3);
   background: var(--sli-surface-2);
   border-bottom: 1px solid var(--sli-row-separator);
 }
@@ -92,10 +92,10 @@
   font-variant-numeric: tabular-nums;
 }
 .sli-ds-card__body {
-  padding: 10px var(--sli-space-3);
+  padding: 7px var(--sli-space-3);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
   flex: 1;
   min-width: 0;
 }
@@ -152,7 +152,7 @@
 .sli-ds-matrix {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
 }
 .sli-ds-matrix__row {
@@ -161,7 +161,7 @@
   align-items: center;
   gap: var(--sli-space-2);
   width: 100%;
-  padding: 5px 8px;
+  padding: 3px 6px;
   border: 1px solid transparent;
   border-radius: var(--sli-radius-xs);
   background: transparent;
@@ -236,17 +236,17 @@
 /* AD Replication Topology */
 .sli-ds-topo {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-  gap: var(--sli-space-2);
-  padding: 10px var(--sli-space-3);
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 6px;
+  padding: 7px var(--sli-space-3);
   flex: 1;
   align-content: start;
 }
 .sli-ds-topo__node {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 11px;
+  gap: 4px;
+  padding: 6px 8px;
   background: var(--sli-bg-input);
   border: 1px solid var(--sli-border);
   border-radius: var(--sli-radius-md);
@@ -304,8 +304,8 @@
 .sli-ds-topo__foot {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
-  padding: 7px var(--sli-space-3);
+  gap: 10px;
+  padding: 4px var(--sli-space-3);
   border-top: 1px solid var(--sli-row-separator);
   background: var(--sli-surface-2);
   font-size: var(--sli-text-xs);
@@ -315,7 +315,7 @@
 /* Responsive SVG Chart Box */
 .sli-ds-svg-chart {
   width: 100%;
-  height: 118px;
+  height: 98px;
   position: relative;
 }
 .sli-ds-svg-chart svg {
@@ -413,8 +413,8 @@
 .sli-ds-kv-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 14px;
-  padding: 9px 11px;
+  gap: 5px 10px;
+  padding: 6px 9px;
   background: var(--sli-bg-input);
   border: 1px solid var(--sli-row-separator);
   border-radius: var(--sli-radius-sm);

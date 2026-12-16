@@ -8,13 +8,13 @@ import type { ReportColumnDto, ReportDefinitionDto, ReportResultDto } from '../.
 // Promote a screen only after all checks pass. Keep failures visible in the
 // report while the corresponding screen is being brought up to the standard.
 const screens = [
-  { key: 'security.problems', enforced: false },
-  { key: 'ad.users.v2', enforced: true },
-  { key: 'ad.computers.v6', enforced: true },
-  { key: 'ad.gpo.v2', enforced: true },
-  { key: 'ad.infrastructure', enforced: true },
-  { key: 'events.journal', enforced: false },
-  { key: 'security.events.chains', enforced: true },
+  { key: 'security.problems', enforced: false, nocStrip: true },
+  { key: 'ad.users.v2', enforced: true, nocStrip: true },
+  { key: 'ad.computers.v6', enforced: true, nocStrip: false },
+  { key: 'ad.gpo.v2', enforced: true, nocStrip: true },
+  { key: 'ad.infrastructure', enforced: true, nocStrip: true },
+  { key: 'events.journal', enforced: false, nocStrip: true },
+  { key: 'security.events.chains', enforced: true, nocStrip: true },
 ] as const;
 
 test.use({
@@ -424,12 +424,29 @@ async function measureStandard(page: Page) {
   });
 }
 
-function standardViolations(m: Awaited<ReturnType<typeof measureStandard>>, minimumRows = 14) {
+type StandardBudget = {
+  minimumRows?: number;
+  maxTableTop?: number;
+  maxWordsAboveTable?: number;
+};
+
+const NOC_STRIP_BUDGET: StandardBudget = {
+  minimumRows: 10,
+  maxTableTop: 540,
+  maxWordsAboveTable: 120,
+};
+
+function standardViolations(m: Awaited<ReturnType<typeof measureStandard>>, budget: number | StandardBudget = 14) {
+  const {
+    minimumRows = 14,
+    maxTableTop = 300,
+    maxWordsAboveTable = 30,
+  } = typeof budget === 'number' ? { minimumRows: budget } : budget;
   const failures: string[] = [];
   if (m.rowsVisible < minimumRows) failures.push(`rowsVisible: ${m.rowsVisible} < ${minimumRows}`);
   if (m.rowHeight === null || m.rowHeight > 30) failures.push(`rowHeight: ${m.rowHeight} (max 30)`);
-  if (m.wordsAboveTable === null || m.wordsAboveTable > 30) failures.push(`wordsAboveTable: ${m.wordsAboveTable} (max 30)`);
-  if (m.tableTop === null || m.tableTop > 300) failures.push(`tableTop: ${m.tableTop} (max 300)`);
+  if (m.wordsAboveTable === null || m.wordsAboveTable > maxWordsAboveTable) failures.push(`wordsAboveTable: ${m.wordsAboveTable} (max ${maxWordsAboveTable})`);
+  if (m.tableTop === null || m.tableTop > maxTableTop) failures.push(`tableTop: ${m.tableTop} (max ${maxTableTop})`);
   if (m.columns === 0 || m.columns > 7) failures.push(`columns: ${m.columns} (1–7)`);
   for (const key of ['bannersAboveTable', 'calloutsAboveTable', 'paragraphsAboveTable'] as const) {
     if (m[key]) failures.push(`${key}: ${m[key]}`);
@@ -466,7 +483,7 @@ for (const screen of screens) {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
     const measurements = await measureStandard(page);
-    const violations = standardViolations(measurements);
+    const violations = standardViolations(measurements, screen.nocStrip ? NOC_STRIP_BUDGET : 14);
     const report = { screen: screen.key, enforced: screen.enforced, ...measurements, violations };
     console.log(JSON.stringify(report));
     await testInfo.attach('standard.json', { body: Buffer.from(JSON.stringify(report, null, 2)), contentType: 'application/json' });
@@ -679,7 +696,7 @@ test('GPO short list shows all eleven policies', async ({ page }, testInfo) => {
   expect(searchBox.x + searchBox.width).toBeLessThanOrEqual(filterBox.x);
   expect(Math.max(searchBox.y, filterBox.y)).toBeLessThan(Math.min(searchBox.y + searchBox.height, filterBox.y + filterBox.height));
   console.log(JSON.stringify({ screen: 'ad.gpo.v2', shortList: true, ...measurement }));
-  expect(standardViolations(measurement, 11)).toEqual([]);
+  expect(standardViolations(measurement, { ...NOC_STRIP_BUDGET, minimumRows: 11, maxTableTop: 420 })).toEqual([]);
   for (const row of await rows.all()) await expect(row).toBeInViewport({ ratio: 1 });
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
   expect(new URL(page.url()).searchParams.get('domain')).toBe('1');

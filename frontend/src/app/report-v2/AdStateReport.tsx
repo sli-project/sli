@@ -231,7 +231,7 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
   }
   const dcNodes = [...dcMap.values()].sort((a, b) => b.failCount - a.failCount || a.name.localeCompare(b.name));
   const dcFailed = dcNodes.reduce((sum, dc) => sum + dc.failCount, 0);
-  const topDeviations = rows.filter((row) => group(row) === "failed").slice(0, 4);
+  const topDeviations = rows.filter((row) => group(row) === "failed").slice(0, 3);
 
   return <>
     {rows.length > 0 ? (
