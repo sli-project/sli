@@ -100,11 +100,20 @@ internal static class AdReviewChecks
             if(login.Count>0)since=AdInventoryRows.Date(login[0]["previous_login_at"]);
         }
         string family = users ? "users_v2" : "computers_v6";
+        var previousSnapshots = new Dictionary<(long Domain, string? ManifestId, string? Scope, DateTimeOffset? At), JsonObject?>();
+        async Task<JsonObject?> LoadPreviousAsync(JsonObject source, DateTimeOffset? at = null)
+        {
+            var key = (source.Int("domain_id"), source.Text("manifest_id"), source.Text("scope"), at);
+            if (previousSnapshots.TryGetValue(key, out var cached)) return cached;
+            var loaded = await AdV2Store.PreviousSnapshot(db, source, family, ct, at);
+            previousSnapshots[key] = loaded;
+            return loaded;
+        }
         var comparisons = new List<(JsonObject Source, JsonObject? Previous, JsonObject? Baseline)>(sources.Count);
         foreach (var source in sources)
         {
-            var previous = await AdV2Store.PreviousSnapshot(db, source, family, ct);
-            var baseline = since.HasValue ? await AdV2Store.PreviousSnapshot(db, source, family, ct, since) : null;
+            var previous = await LoadPreviousAsync(source);
+            var baseline = since.HasValue ? await LoadPreviousAsync(source, since) : null;
             comparisons.Add((source, previous, baseline));
         }
 
@@ -135,8 +144,8 @@ internal static class AdReviewChecks
             string collection = users ? "users" : "objects";
             bool complete=Complete(source,users);allComplete&=complete;
             domainCoverage.Add(Obj(new{domain_id=source.Int("domain_id"),domain_name=source.Text("fqdn"),state=complete?"complete":source.Text("source_state")??"not_collected",snapshot_state=source.Text("source_state")??"not_collected",observed_at_utc=source.Text("observed_at_utc")}));
-            var predecessor=accountRows||previous is null?null:await AdV2Store.PreviousSnapshot(db,previous,family,ct);
-            var baselinePredecessor=baseline is null?null:await AdV2Store.PreviousSnapshot(db,baseline,family,ct);
+            var predecessor=accountRows||previous is null?null:await LoadPreviousAsync(previous);
+            var baselinePredecessor=baseline is null?null:await LoadPreviousAsync(baseline);
             string Identity(JsonObject r)=>(r.Text("objectGuid")??r.Text("sid")??r.Text("entityId")??"").ToLowerInvariant();
             long EntityId(JsonObject r) => users ? r.Int("entityId")
                 : source["entity_ids"].Int((r.Text("objectGuid") ?? "").ToLowerInvariant());
