@@ -1839,6 +1839,184 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         }
     }
 
+    [Fact]
+    public async Task Authentication_journal_domain_slice_matches_full_report_within_read_and_time_budgets()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into domains(id,forest_id,fqdn,is_archived) values(2,1,'second.example.test',false),(3,1,'workstations.invalid',true);
+            insert into servers(id,domain_id,hostname,fqdn,role) values
+                (900002,2,'dc02','dc02.second.example.test','domain_controller'),
+                (900003,3,'ws03','ws03.workstations.invalid','workstation');
+            -- Dominate event_hot with domain 1 non-auth and service events so an unindexed
+            -- event_hot_pkey backwards scan for domain=2&view=authentication would stall.
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select 100000+n,@end-interval '24 hours'+n*interval '864 milliseconds',
+                case when n%5=0 then 4624 else 4688 end,1,'EXAMPLE\worker-'||(n%17),null,null,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$principals":{"TargetUserName":"worker","TargetDomainName":"EXAMPLE"}}',
+                '{}','{"LogonType":"5","NewProcessName":"worker.exe","ParentProcessName":"services.exe"}'
+            from generate_series(1,100000) n;
+            -- Seed domain 2 with mixed auth (paired 4624+4672, paired 4625+4776, standalone 4776/4634/4768/4769/4771,
+            -- service logons) and non-auth events (4688, 4720, 4728, 1102, 4740, 7040).
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+            select 1000000+n,@end-interval '24 hours'+n*interval '4320 milliseconds',
+                case n%10
+                    when 0 then 4624
+                    when 1 then 4672
+                    when 2 then 4625
+                    when 3 then 4776
+                    when 4 then 4634
+                    when 5 then 4768
+                    when 6 then 4769
+                    when 7 then 4771
+                    when 8 then 4688
+                    else case when n%30=9 then 4720 when n%30=19 then 4728 when n%50=29 then 1102 when n%50=39 then 4740 else 7040 end
+                end,
+                2,
+                case when n%20 in (0,1) and n%40=0 then 'NT AUTHORITY\SYSTEM' else 'SECOND\user-'||(n/10%37) end,
+                null,
+                case when n%10 in (0,2,3) then '192.0.2.'||(10+n%5) end,
+                'dc02.second.example.test',
+                jsonb_build_object('$server_id',900002,
+                    '$channel',case when n%10=9 and n%30 not in (9,19) and n%50 not in (29,39) then 'System' else 'Security' end,
+                    '$provider',case when n%10=9 and n%30 not in (9,19) and n%50 not in (29,39) then 'Service Control Manager' else 'Microsoft-Windows-Security-Auditing' end,
+                    '$principals',jsonb_build_object('TargetUserName',case when n%20 in (0,1) and n%40=0 then 'SYSTEM' else 'user-'||(n/10%37) end,
+                        'TargetDomainName',case when n%20 in (0,1) and n%40=0 then 'NT AUTHORITY' else 'SECOND' end,
+                        'SubjectUserName',case when n%20 in (0,1) and n%40=0 then 'SYSTEM' else 'user-'||(n/10%37) end,
+                        'SubjectDomainName',case when n%20 in (0,1) and n%40=0 then 'NT AUTHORITY' else 'SECOND' end,
+                        'IpAddress',case when n%10 in (0,2,3) then '192.0.2.'||(10+n%5) end,
+                        'Workstation',case when n%10=3 then 'WS-'||(n%4) end)),
+                jsonb_build_object('Status',case when n%10 in (2,3,7) then '0xc000006a' else '0x0' end),
+                jsonb_strip_nulls(jsonb_build_object(
+                    'LogonType',case when n%10 in (0,2) then case when n%40=0 then '5' else '3' end end,
+                    'TargetLogonId',case when n%10=0 then '0x'||to_hex(n/10+100) end,
+                    'SubjectLogonId',case when n%10=1 then '0x'||to_hex(n/10+100) end,
+                    'Workstation',case when n%10=3 then 'WS-'||(n%4) end,
+                    'NewProcessName',case when n%10=8 then 'app-'||(n%6)||'.exe' end,
+                    'ParentProcessName',case when n%10=8 then 'explorer.exe' end,
+                    'ServiceName',case when n%10=9 and n%30 not in (9,19) and n%50 not in (29,39) then 'SvcA' end,
+                    'State',case when n%10=9 and n%30 not in (9,19) and n%50 not in (29,39) then 'running' end))
+            from generate_series(0,19999) n;
+            -- Add archived workstation events (only sli.workstations belongs to domain 2),
+            -- retained daily/cold-fact rows outside the hot boundary, and counted failures.
+            select create_event_storage_partitions((@end at time zone 'UTC')::date-20,(@end at time zone 'UTC')::date-20);
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,target,source,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            select (@end at time zone 'UTC')::date-20,sha256(('auth-daily-'||kind)::bytea),kind,2,'SECOND\daily-user',null,'192.0.2.66','dc02.second.example.test',
+                '{"$server_id":900002,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}',
+                9,@end-interval '20 days'+interval '1 hour',@end-interval '20 days'+interval '2 hours'
+            from (values (4624),(4720),(4740)) d(kind);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            values
+                (2000010,@end-interval '19 days',4624,2,'SECOND\cold-user','192.0.2.67','dc02.second.example.test',
+                    '{"$server_id":900002,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$principals":{"TargetUserName":"cold-user","TargetDomainName":"SECOND","IpAddress":"192.0.2.67"}}',
+                    '{}','{"LogonType":"3"}'),
+                (2000011,@end-interval '19 days',4728,2,'SECOND\cold-admin',null,'dc02.second.example.test',
+                    '{"$server_id":900002,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}');
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            values
+                (2000001,@end-interval '2 minutes',4624,3,'ws-user','192.0.2.88','ws03','{"$server_id":900003,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$origin":{"plugin_id":"sli.workstations"},"$principals":{"TargetUserName":"ws-user","IpAddress":"192.0.2.88"}}','{}','{"LogonType":"2"}'),
+                (2000002,@end-interval '2 minutes',4720,3,'ws-admin',null,'ws03','{"$server_id":900003,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$origin":{"plugin_id":"sli.workstations"}}','{}','{}'),
+                (2000003,@end-interval '1 minute',4624,3,'ignored-user','192.0.2.89','ws03','{"$server_id":900003,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$origin":{"plugin_id":"sli.windows.ad-dc"},"$principals":{"TargetUserName":"ignored-user","IpAddress":"192.0.2.89"}}','{}','{"LogonType":"2"}');
+            select public.create_failed_logon_partitions535((@end at time zone 'UTC')::date-1);
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,attempts,first_at,last_at,samples)
+            values(@end-interval '2 hours',2,900002,'dc02.second.example.test',4776,'192.0.2.77',11,@end-interval '110 minutes',@end-interval '90 minutes','[]');
+            -- Link two domain 2 events to open finding 900001 for hide_open_problem_evidence parity.
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,source_sha256,evidence_role)
+            select 900001,event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,
+                sha256(event_id::text::bytea),'synthetic_witness'
+            from event_hot where event_id in (1019992,1019988);
+            """, db) { CommandTimeout = 0 })
+        {
+            seed.Parameters.AddWithValue("end", end);
+            await seed.ExecuteNonQueryAsync(ct);
+            seed.CommandText = "vacuum (analyze) event_hot";
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        var connections = new Connections(fixture);
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var reader = new EventsJournalReader(new ReportRunner(new ReportDatabase(connections)), new ReportFixture.FactsRepo(facts),
+            new SemanticDatabase(connections), null!);
+        await using var host = await ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
+        string from = Uri.EscapeDataString(end.AddDays(-1).ToString("O", CultureInfo.InvariantCulture));
+        string to = Uri.EscapeDataString(end.ToString("O", CultureInfo.InvariantCulture));
+
+        foreach (string collapse in new[] { "on", "off" })
+        foreach (string hide in new[] { "off", "on" })
+        {
+            string basePath = $"/api/v2/reports/events.journal/data?domain=2&period=custom&from={from}&to={to}&view=authentication&collapse={collapse}&hide_open_problem_evidence={hide}&limit=50";
+            async Task<JsonObject> Read(string suffix)
+            {
+                using var response = await host.Client.GetAsync(basePath + suffix, ct);
+                var body = await ReportFixture.Body(response);
+                Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+                return body;
+            }
+
+            var complete = await Read("");
+            await fixture.Pg.RestartExistingAsync(ct);
+            var rowsClock = Stopwatch.StartNew();
+            var rows = await Read("&journal_part=rows");
+            rowsClock.Stop();
+
+            await fixture.Pg.RestartExistingAsync(ct);
+            var summaryClock = Stopwatch.StartNew();
+            var summary = await Read("&journal_part=summary");
+            summaryClock.Stop();
+
+            output.WriteLine(FormattableString.Invariant(
+                $"domain=2 view=authentication collapse={collapse} hide={hide}: rows={rowsClock.Elapsed.TotalMilliseconds:F1} ms, summary={summaryClock.Elapsed.TotalMilliseconds:F1} ms"));
+
+            Assert.True(rows["journal_summary_pending"]?.GetValue<bool>() == true);
+            Assert.Null(rows["filtered_count"]);
+            Assert.Equal(50, rows["items"]!.AsArray().Count);
+            foreach (string key in new[] { "items", "has_more", "next_cursor" })
+                Assert.True(JsonNode.DeepEquals(complete[key], rows[key]), $"collapse={collapse}, hide={hide}: {key}");
+
+            Assert.Empty(summary["items"]!.AsArray());
+            Assert.Null(summary["next_cursor"]);
+            foreach (string key in new[] { "filtered_count", "journal_event_count", "journal_counts" })
+                Assert.True(JsonNode.DeepEquals(complete[key], summary[key]), $"collapse={collapse}, hide={hide}: {key}");
+
+            Assert.True(rowsClock.Elapsed < TimeSpan.FromMilliseconds(2000),
+                $"rows (collapse={collapse}, hide={hide}) took {rowsClock.Elapsed.TotalMilliseconds:F1} ms");
+            Assert.True(summaryClock.Elapsed < TimeSpan.FromMilliseconds(2000),
+                $"summary (collapse={collapse}, hide={hide}) took {summaryClock.Elapsed.TotalMilliseconds:F1} ms");
+        }
+
+        // Verify mixed hot + cold_facts + cold_daily parity for view=authentication across collapse=on/off.
+        string mixedFrom = Uri.EscapeDataString(end.AddDays(-21).ToString("O", CultureInfo.InvariantCulture));
+        foreach (string collapse in new[] { "on", "off" })
+        {
+            string mixedPath = $"/api/v2/reports/events.journal/data?domain=2&period=custom&from={mixedFrom}&to={to}&view=authentication&collapse={collapse}&hide_open_problem_evidence=off&limit=50";
+            using var fullResp = await host.Client.GetAsync(mixedPath, ct);
+            using var summaryResp = await host.Client.GetAsync(mixedPath + "&journal_part=summary", ct);
+            var fullBody = await ReportFixture.Body(fullResp);
+            var summaryBody = await ReportFixture.Body(summaryResp);
+            Assert.True(fullResp.IsSuccessStatusCode, fullBody.ToJsonString());
+            Assert.True(summaryResp.IsSuccessStatusCode, summaryBody.ToJsonString());
+            foreach (string key in new[] { "filtered_count", "journal_event_count", "journal_counts" })
+                Assert.True(JsonNode.DeepEquals(fullBody[key], summaryBody[key]), $"mixed collapse={collapse}: {key}");
+        }
+
+        // Verify the rows seek query uses the (domain_id, event_kind, time_created_utc) index.
+        await fixture.Pg.RestartExistingAsync(ct);
+        var measurements = new List<Measurement>();
+        await using var reportDb = await new ReportDatabase(connections).OpenAsync(false, ct);
+        var authRows = await ReadAsync(new MeasuredSession(reportDb, measurements),
+            Options with { View = "authentication", Domain = 2, PageOnly = true, Part = JournalPart.Rows },
+            end.AddDays(-1), end, end.AddDays(-14), ct);
+        Assert.Equal(50, authRows["items"]!.AsArray().Count);
+        var seek = Assert.Single(measurements, entry => entry.Statement == "Seek window");
+        Assert.Contains(seek.Indexes, index => index.Contains("domain_id_event_kind_time_created_utc", StringComparison.Ordinal));
+        output.WriteLine(FormattableString.Invariant($"domain=2 view=authentication Seek window: {seek.Blocks} read blocks, {seek.Milliseconds:F1} ms, indexes {string.Join(", ", seek.Indexes)}"));
+    }
+
     private void AssertJournalBudget(string label, List<JsonObject> statements, int windowRows)
     {
         var plans = statements.Select(statement => statement["Plan"]!).ToArray();
