@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
@@ -17,10 +17,13 @@ import type { PluginSettings, SettingsSchema } from "../../api/plugin-settings-t
 import type { SigmaLiveRule } from "../../api/sigma-types";
 import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
+import { navigationBeforeLoad } from "../navigation";
+import { createAdminPlaceholderRoutes } from "./navigation-pages";
 import { PluginPage } from "./plugin-page";
+import { PluginsRoute } from "./plugins";
 import { validSetting } from "./plugin-settings-model";
 
-const access = vi.hoisted(() => ({ subject: { coarse_role: "admin" }, platform_owner: true, capabilities: ["access.manage"] }));
+const access = vi.hoisted(() => ({ subject: { coarse_role: "admin" }, platform_owner: true, capabilities: ["access.manage", "operations.view"], reports: [] }));
 vi.mock("../App", () => ({ useEffectiveAccess: () => access, useTimeZone: () => ({ timeZone: "UTC" }) }));
 
 const original = () => ({ plugin_id: ad.plugin_id, schema: ad.settings, rules: ad.rules, sources: {},
@@ -111,6 +114,10 @@ beforeEach(() => {
       ...workspaceDeclarations.reports.filter(({ key }) => ["workstations.logons", "workstations.processes", "workstations.usb"].includes(key)),
       { key: "workstations.protection", title: "Защита", description: "Последний снимок Defender независимо от периода и события изменений за период.", section: "workstations", section_title: "Workstations", owner_id: "sli.workstations" },
     ] });
+    if (path === "/api/v1/semantic/sigma-rules") return json({ state: "available", sources: [{
+      installation_id: "00000000-0000-0000-0000-000000000001", plugin_id: "sli.windows.ad-dc",
+      source_instance_id: "fixture-source", source_generation: "fixture-generation", collection_scope_id: "",
+    }] });
     if (path === "/api/v1/semantic/sigma-live-rules") {
       if (sigmaReadFailed) return json({ error: "unexpected_error" }, 503);
       if (!sigmaRulesAvailable) return json({ rules: [] });
@@ -172,6 +179,30 @@ it.each(["settings", "rules", "checks"])("opens Checks from ?tab=%s", async (tab
   expect(screen.getByRole("spinbutton", { name: t("plugins.sli.ad.settings.ad.inactivity_days.label") })).toHaveProperty("value", "103");
   expect(screen.getByRole("spinbutton", { name: t("plugins.sli.ad.settings.windows_auth.distributed_min_sources.label") })).toHaveProperty("value", "8");
   expect(screen.queryByText(t("plugins.sli.ad.settings.reports.domain_fqdn.label"))).toBeNull();
+});
+
+it("follows Open from All modules through the beta guard to Sigma checks and version admission", async () => {
+  vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+  const root = createRootRoute({ beforeLoad: ({ location }) => navigationBeforeLoad(location) });
+  const router = createRouter({
+    basepath: "/app", history: createMemoryHistory({ initialEntries: ["/app/plugins"] }),
+    routeTree: root.addChildren([
+      createRoute({ getParentRoute: () => root, path: "/plugins", component: PluginsRoute }),
+      ...createAdminPlaceholderRoutes(root),
+    ]),
+  });
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OverlayProvider><RouterProvider router={router}/></OverlayProvider></QueryClientProvider>);
+  const row = await screen.findByRole("row", { name: /Sigma/ });
+  const link = within(row).getByRole("link", { name: t("plugins.open") }) as HTMLAnchorElement;
+  router.history.push(link.pathname);
+  expect(await screen.findByRole("heading", { name: "Sigma" })).toBeTruthy();
+  expect(await screen.findByRole("tab", { name: t("pluginPage.tab.checks"), selected: true })).toBeTruthy();
+  expect(await screen.findByRole("row", { name: /Создание скрытого локального пользователя/ })).toBeTruthy();
+  expect(requests.some(({ path }) => path === "/api/v1/semantic/sigma-rules")).toBe(false);
+  fireEvent.click(screen.getByRole("tab", { name: t("security.sigma.list.admission") }));
+  expect(await screen.findByLabelText(t("security.sigma.list.source"))).toBeTruthy();
+  expect(router.history.location.href).toBe("/app/admin/plugins/sli.sigma?tab=admission");
 });
 
 it("opens Sigma Checks from the old Rules link and shows what each rule detects", async () => {

@@ -21,7 +21,6 @@ describe("buildNavigation for beta", () => {
   it("keeps preview modules off both menus unless the server opts in", () => {
     const defaultPaths = items(buildNavigation(allAccess, registry)).map((item) => item.path);
     const previewPaths = items(buildNavigation(allAccess, { ...registry, modules_preview: true })).map((item) => item.path);
-    expect(defaultPaths).not.toContain("/admin/plugins/sli.sigma");
     for (const path of ["/report/file-audit.overview", "/report/workstations.overview"]) {
       expect(defaultPaths).toContain(path);
       expect(previewPaths).toContain(path);
@@ -50,6 +49,7 @@ describe("buildNavigation for beta", () => {
     expect(work[0].path).toBe("/");
     expect(admin.map((item) => item.label)).toEqual(expect.arrayContaining([...adminLabels]));
     expect(admin).toContainEqual(expect.objectContaining({ path: "/admin/plugins/sli.ad", label: "Active Directory" }));
+    expect(admin).toContainEqual(expect.objectContaining({ id: "admin-plugin-sigma", path: "/admin/plugins/sli.sigma", label: "Sigma" }));
     expect(nav.every((section) => section.groups.length && section.groups.every((group) => group.items.length))).toBe(true);
   });
 

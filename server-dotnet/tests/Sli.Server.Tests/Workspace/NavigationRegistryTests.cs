@@ -145,8 +145,7 @@ public sealed class NavigationRegistryTests
         var access = Access(["vpn.audit", "file-audit.overview", "workstations.overview"], ["operations.view", "access.manage"]);
         var defaultNavigation = Ids(WorkspaceReportCatalog.Navigation(access, Rules, States()));
         var preview = Ids(WorkspaceReportCatalog.Navigation(access, Rules, States(), preview: true));
-        Assert.DoesNotContain("admin-plugin-sigma", defaultNavigation);
-        foreach (string id in new[] { "file-audit", "workstations-overview" })
+        foreach (string id in new[] { "file-audit", "workstations-overview", "admin-plugin-sigma" })
         {
             Assert.Contains(id, defaultNavigation);
             Assert.Contains(id, preview);
@@ -299,13 +298,13 @@ public sealed class NavigationRegistryTests
         var expected = new Dictionary<string, string[]>
         {
             ["status"] = ["/admin/status"], ["base"] = ["/agents", "/access", "/notifications", "/operations", "/admin/language-time", "/admin/update"],
-            ["plugins"] = ["/admin/plugins/sli.ad", "/admin/plugins/sli.gpo", "/plugins"],
+            ["plugins"] = ["/admin/plugins/sli.ad", "/admin/plugins/sli.gpo", "/admin/plugins/sli.sigma", "/plugins"],
             ["advanced"] = ["/report-studio", "/admin/activity"]
         };
         Assert.Equal(expected.Keys, admin["groups"]!.AsArray().Select(g => S(g!["id"])));
         foreach (var group in admin["groups"]!.AsArray()) Assert.Equal(expected[S(group!["id"])], group["entries"]!.AsArray().Select(e => S(e!["path"])));
         Assert.Equal(new[] { "problems" }, Ids(Nav(Access([], []))));
-        Assert.Equal(new[] { "problems", "admin-status", "operations", "admin-plugin-ad", "admin-plugin-gpo", "plugins" },
+        Assert.Equal(new[] { "problems", "admin-status", "operations", "admin-plugin-ad", "admin-plugin-gpo", "admin-plugin-sigma", "plugins" },
             Ids(Nav(Access([], ["operations.view"]))));
     }
 

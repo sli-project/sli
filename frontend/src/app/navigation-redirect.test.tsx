@@ -41,7 +41,7 @@ describe("registry compatibility redirects", () => {
 
   it.each([
     "/report/security.rule-quality", "/investigations", "/investigations/42", "/cases",
-    "/report/ad.new-logon-pairs", "/admin/plugins/sli.sigma",
+    "/report/ad.new-logon-pairs",
     "/report-studio", "/report-editor", "/report-management", "/report-builder", "/admin/update", "/admin/activity",
     "/cases/42", "/report-management/42", "/report-editor/42", "/report-builder/42", "/report-builder/",
   ])("replaces a direct visit to hidden %s with home before loading the page", async (from) => {
@@ -64,7 +64,7 @@ describe("registry compatibility redirects", () => {
   });
 
   it.each(["/report/file-audit.overview", "/report/file-audit.permission-changes", "/report/file-audit.actions", "/admin/plugins/sli.file-audit",
-    "/report/workstations.overview", "/admin/plugins/sli.workstations"])
+    "/report/workstations.overview", "/admin/plugins/sli.workstations", "/admin/plugins/sli.sigma"])
   ("opens product module routes without preview: %s", (path) => {
     expect(navigationRedirect(path, {})).toBeNull();
     expect(previewModulePath(path)).toBe(false);
