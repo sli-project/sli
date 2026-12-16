@@ -24,7 +24,7 @@ public sealed partial class WindowsAuditApi : IBackupKeyAuditDiagnostics
                 AceQualifier.SystemAudit, 0x110, new SecurityIdentifier(WellKnownSidType.WorldSid, null),
                 ObjectAceFlags.InheritedObjectAceTypePresent, Guid.Empty, secretClass, false, null)];
         }
-        // Only used to restore legacy per-object journal entries.
+        // An inherited entry is distinct from the direct entry on an existing key.
         if (DcAuditPlan.IsBackupKeyObject(name))
             return [new CommonAce(success, AceQualifier.SystemAudit, 0x110,
                 new SecurityIdentifier(WellKnownSidType.WorldSid, null), false, null)];

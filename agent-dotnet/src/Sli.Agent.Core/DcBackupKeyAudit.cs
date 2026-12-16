@@ -32,6 +32,29 @@ public static class DcBackupKeyAudit
 
     public const string Inventory = "backup_key_guids";
 
+    // Only the consent reconciliation pass may invoke this. Inventory refreshes
+    // also run without consent and must never acquire ownership of an ACE.
+    internal static string ApplyExisting(IWindowsAuditApi api, Guid[] keys, Func<string, int, string> apply,
+        ref string step, out bool? enabled)
+    {
+        enabled = null;
+        foreach (var id in keys.Distinct())
+        {
+            step = "SACL read";
+            if (id == Guid.Empty) throw new InvalidDataException();
+            string name = $"{DcAuditPlan.DpapiBackupKey}/{id:D}";
+            var current = api.ReadDcSetting(name);
+            if (current is not (0 or 1)) throw new InvalidDataException();
+            // Use the same write-ahead journal and read-back as the container.
+            // An existing matching ACE must stay unowned, even across restarts.
+            step = "SACL write";
+            string status = apply(name, current.Value);
+            if (status != "ok") return status;
+        }
+        enabled = true;
+        return "ok";
+    }
+
     public static JsonObject? Setting(JsonObject? report) =>
         (report?["windows_audit"]?["dc_settings"] as JsonArray)?.OfType<JsonObject>()
             .FirstOrDefault(item => item["name"]?.ToString() == DcAuditPlan.DpapiBackupKey);
