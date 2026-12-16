@@ -29,6 +29,30 @@ public sealed partial class PasswordThresholdPostgresTests
         PasswordAttacks.Evaluate(NtlmScope, PasswordAttacks.Spray, new(3, 3), rows, 0,
             new Dictionary<string, PasswordAttacks.Episode>(), rows.Max(r => r.At)).ToArray();
 
+    [Theory]
+    [InlineData(12, "0xC000006A")]
+    [InlineData(10, "0xC000006A")]
+    [InlineData(10, "3221225578")]
+    [InlineData(12, "-1073741718")]
+    [InlineData(10, "-1073741724")]
+    public void Ntlm_default_window_reports_every_distinct_account_at_and_above_threshold(int count, string status)
+    {
+        var policy = new PasswordThresholdPolicy();
+        var rows = Enumerable.Range(1, count).Select(i =>
+            Validation(i, 0, $"fixture-{i}", status: status) with { At = NtlmStart.AddSeconds(i * 10) }).ToArray();
+        JsonObject[] Evaluate(DetectionRow[] input) => PasswordAttacks.Evaluate(NtlmScope, PasswordAttacks.Spray,
+            policy, input, 0, new Dictionary<string, PasswordAttacks.Episode>(), rows[^1].At).ToArray();
+
+        Assert.Empty(Evaluate(rows[..(policy.SprayAccounts - 1)]));
+        var signal = Assert.Single(Evaluate(rows));
+        var facts = PasswordAttacks.Validate(signal);
+        Assert.Equal("medium", signal.Text("effective_severity"));
+        Assert.Equal("WS-01", facts.Text("workstation"));
+        Assert.Equal(count, facts.Number("account_count"));
+        Assert.Equal(rows.Select(r => r.Get("TargetUserName")).Order(StringComparer.Ordinal),
+            facts["accounts"]!.AsArray().Select(D.Text).Order(StringComparer.Ordinal));
+    }
+
     [Fact]
     public void Ntlm_fast_spray_folds_station_and_account_and_attaches_a_correlated_address()
     {
@@ -62,7 +86,8 @@ public sealed partial class PasswordThresholdPostgresTests
     {
         Assert.Empty(Detect(Validation(1, 0, "a"), Validation(2, 1, "A"), Validation(3, 2, "a"),
             Validation(4, 3, "b", status: "0x0"), Validation(5, 4, "c", status: "0xc0000072"),
-            Validation(6, 5, "b", "-"), Validation(7, 6, "c", " ")));
+            Validation(6, 5, "b", "-"), Validation(7, 6, "c", " "),
+            Validation(8, 7, "b", status: "0x1c000006a"), Validation(9, 8, "c", status: "-5368709014")));
     }
 
     [Fact]
@@ -126,6 +151,55 @@ public sealed partial class PasswordThresholdPostgresTests
         Assert.Equal(40000, last.Number("attempts"));
         Assert.Equal(1100, last.Number("account_count"));
         output.WriteLine($"40,000 validations, 1,100 accounts in {clock.Elapsed.TotalSeconds:F3} s.");
+    }
+
+    [Theory]
+    [InlineData("0xC000006A")]
+    [InlineData("-1073741718")]
+    public async Task Ntlm_window_from_native_validations_publishes_one_workstation_problem(string status)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        var accounts = Enumerable.Range(1, 12).Select(i => $"fixture-{i}").ToArray();
+        var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: accounts.Select(_ => 4776).ToArray(), nativeAccounts: accounts,
+            nativeTimestamps: accounts.Select((_, i) => now.UtcDateTime.AddSeconds(-120 + 10 * i)
+                .ToString("yyyy-MM-ddTHH:mm:ss.ffffffZ", CultureInfo.InvariantCulture)).ToArray(),
+            nativeWorkstations: accounts.Select(_ => "WS-01").ToArray(),
+            nativeAddresses: accounts.Select(_ => "-").ToArray(), nativeCredentialStatus: status);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, packet, ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        var scope = await Scope(worker, ct);
+        await using (var read = new NpgsqlCommand("""
+            select fields::text from public.read_password_threshold_events539(
+                @scope::jsonb,'qw.password-spray',false,@start,@start,0,@now,9223372036854775807,8192)
+            """, worker))
+        {
+            read.Parameters.AddWithValue("scope", scope.Document.ToJsonString());
+            read.Parameters.AddWithValue("start", now.AddMinutes(-10));
+            read.Parameters.AddWithValue("now", now);
+            await using var reader = await read.ExecuteReaderAsync(ct);
+            int seen = 0;
+            while (await reader.ReadAsync(ct))
+            {
+                var fields = JsonNode.Parse(reader.GetString(0))!;
+                Assert.Equal("WS-01", fields.Text("Workstation"));
+                Assert.Equal(status, fields.Text("Status"));
+                Assert.Equal(accounts[seen++], fields.Text("TargetUserName"));
+            }
+            Assert.Equal(accounts.Length, seen);
+        }
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, now, ct);
+        var finding = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal("medium", finding.Severity);
+        Assert.Equal("WS-01", finding.Facts.Text("workstation"));
+        Assert.Equal(accounts.Length, finding.Facts.Number("account_count"));
+        await fixture.AssertNoSqlErrorsAsync(ct);
     }
 
     [Fact]
