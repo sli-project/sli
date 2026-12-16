@@ -3,7 +3,7 @@ import { useQueries, useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
-import { EMPTY_VALUE } from "../../shared/format";
+import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { formatDate, formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { downloadOperationsExport } from "../operations-actions";
@@ -269,10 +269,37 @@ export function SystemStatusPage() {
     </> },
     { key: "path", label: t("systemStatus.storage.path"), wrap: true, render: (row) => row.path ?? t("systemStatus.notCollected") },
     { key: "free", label: t("systemStatus.storage.free"), align: "end", render: (row) => formatByteSize(row.free_bytes) ?? t("systemStatus.notCollected") },
-    { key: "total", label: t("systemStatus.storage.total"), align: "end", render: (row) => formatByteSize(row.total_bytes) ?? t("systemStatus.notCollected") },
+    { key: "total", label: t("systemStatus.storage.total"), align: "end", render: (row) => {
+      const total = row.total_bytes;
+      const free = row.free_bytes;
+      const hasRatio = typeof total === "number" && total > 0 && typeof free === "number" && free >= 0;
+      const usedRatio = hasRatio ? Math.min(1, Math.max(0, (total - free) / total)) : null;
+      return <>
+        <div>{formatByteSize(row.total_bytes) ?? t("systemStatus.notCollected")}</div>
+        {usedRatio !== null ? (
+          <div className="sli-ds-bar-track" style={{ marginTop: 4 }} aria-hidden="true">
+            <div className="sli-ds-bar-fill"
+              data-tone={usedRatio >= 0.85 ? "danger" : usedRatio >= 0.72 ? "warning" : undefined}
+              style={{ width: `${Math.max(4, Math.round(usedRatio * 100))}%` }} />
+          </div>
+        ) : null}
+      </>;
+    } },
     { key: "forecast", label: t("systemStatus.storage.forecast"), align: "end",
       render: (row) => row.forecast_days == null ? EMPTY_VALUE : daysLabel(Number(row.forecast_days.toFixed(1))) },
   ];
+
+  const workerItems = statusServices(workers?.items ?? [], timeZone, workers?.status_problems);
+  const healthyWorkers = workerItems.filter((item) => item.healthy).length;
+  const connectedSources = sources.filter((source) => source.connected).length;
+  const primaryStorage = storageRows.find((row) => row.place === "database") ?? storageRows[0];
+  const primaryUsedPct = primaryStorage && typeof primaryStorage.total_bytes === "number" && primaryStorage.total_bytes > 0
+    && typeof primaryStorage.free_bytes === "number"
+    ? Math.min(100, Math.max(0, Math.round(((primaryStorage.total_bytes - primaryStorage.free_bytes) / primaryStorage.total_bytes) * 100)))
+    : null;
+  const certTs = workers?.server_certificate_expires_at_utc ? Date.parse(workers.server_certificate_expires_at_utc) : Number.NaN;
+  const certDays = Number.isFinite(certTs) ? Math.floor((certTs - Date.now()) / 86_400_000) : null;
+  const showTelemetryStrip = (canViewOperations && (workerItems.length > 0 || storageRows.length > 0 || certDays !== null)) || sources.length > 0;
 
   return <section className="sli-ds-report">
     <PageHeader title={t("shell.adminNav.status")} actions={<>
@@ -291,6 +318,41 @@ export function SystemStatusPage() {
       : diagnostics.isPending ? null : t("systemStatus.versionUnavailable")}/>
     {copyError ? <p role="alert">{t("systemStatus.copyFailed")}</p> : null}
     {exportError ? <p role="alert">{t("systemStatus.downloadFailed")}</p> : null}
+    {showTelemetryStrip ? (
+      <section className="sli-ds-flagship-stats" data-status-telemetry>
+        <div className="sli-ds-stat-tile">
+          <span className="sli-ds-stat-tile__label">{t("flagship.status.services")}</span>
+          <span className="sli-ds-stat-tile__val" data-tone={workerItems.length > 0 && healthyWorkers < workerItems.length ? "danger" : undefined}>
+            {workerItems.length > 0 ? `${formatNumber(healthyWorkers)} / ${formatNumber(workerItems.length)}` : EMPTY_VALUE}
+          </span>
+        </div>
+        <div className="sli-ds-stat-tile">
+          <span className="sli-ds-stat-tile__label">{t("flagship.status.agents")}</span>
+          <span className="sli-ds-stat-tile__val" data-tone={sources.length > 0 && connectedSources < sources.length ? "warning" : undefined}>
+            {sources.length > 0 ? `${formatNumber(connectedSources)} / ${formatNumber(sources.length)}` : EMPTY_VALUE}
+          </span>
+        </div>
+        <div className="sli-ds-stat-tile">
+          <span className="sli-ds-stat-tile__label">{t("flagship.status.dbDisk")}</span>
+          <span className="sli-ds-stat-tile__val" data-tone={primaryUsedPct !== null && primaryUsedPct >= 85 ? "danger" : primaryUsedPct !== null && primaryUsedPct >= 72 ? "warning" : undefined}>
+            {primaryUsedPct !== null ? `${formatNumber(primaryUsedPct)}%` : EMPTY_VALUE}
+          </span>
+          {primaryUsedPct !== null ? (
+            <div className="sli-ds-bar-track" aria-hidden="true">
+              <div className="sli-ds-bar-fill"
+                data-tone={primaryUsedPct >= 85 ? "danger" : primaryUsedPct >= 72 ? "warning" : undefined}
+                style={{ width: `${Math.max(4, primaryUsedPct)}%` }} />
+            </div>
+          ) : null}
+        </div>
+        <div className="sli-ds-stat-tile" title={certificateExpiry !== EMPTY_VALUE ? certificateExpiry : undefined}>
+          <span className="sli-ds-stat-tile__label">{t("flagship.status.cert")}</span>
+          <span className="sli-ds-stat-tile__val" data-tone={certDays !== null && certDays <= 7 ? "danger" : certDays !== null && certDays <= 30 ? "warning" : undefined}>
+            {certDays !== null ? `${formatNumber(certDays)}d` : EMPTY_VALUE}
+          </span>
+        </div>
+      </section>
+    ) : null}
     {showSteps ? <StatusArea id="status-first-run" title={t("systemStatus.firstRun")} rows={[
         { id: "controllers", name: t("systemStatus.controllers"), checked: lastCheck,
           state: connected ? t("setup.controllers.currentCount", { count: connectedControllers }) : t("systemStatus.step.agent"),

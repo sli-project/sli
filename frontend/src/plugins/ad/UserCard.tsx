@@ -39,12 +39,18 @@ export function UserPrivileges({ row, showMemberships = true }: { row: Row; show
   const groups = showMemberships ? objects(row.direct_memberships).filter((group) => !pathGroups.has(group.id)) : [];
   return <>
     {paths.length ? <Section title={cardText("privilege_path")}>
-      {paths.map((path) => <ol className="sli-ds-path" key={String(path.groupId ?? objects(path.nodes).at(-1)?.id)}>
-        <li>{userDisplayText(row.sam) ?? userDisplayText(row.display_name) ?? missing()}</li>
-        {objects(path.nodes).slice(1).map((group, index) => <li key={String(group.id)}>
-          <GroupLink group={group}/> · {cardText(index > 0 ? "nested" : path.first_relation === "primary" || path.relation === "primary" ? "primary" : "direct")}
-        </li>)}
-      </ol>)}
+      {paths.map((path) => {
+        const nodes = objects(path.nodes);
+        return <ol className="sli-ds-path sli-ds-chain" key={String(path.groupId ?? nodes.at(-1)?.id)}>
+          <li className="sli-ds-chain__node">
+            <span className="sli-ds-chain__title">{userDisplayText(row.sam) ?? userDisplayText(row.display_name) ?? missing()}</span>
+          </li>
+          {nodes.slice(1).map((group, index) => <li className="sli-ds-chain__node" data-tier0={index === nodes.length - 2 ? "true" : undefined} key={String(group.id)}>
+            <span className="sli-ds-chain__title"><GroupLink group={group}/></span>
+            <span className="sli-ds-chain__sub"> · {cardText(index > 0 ? "nested" : path.first_relation === "primary" || path.relation === "primary" ? "primary" : "direct")}</span>
+          </li>)}
+        </ol>;
+      })}
     </Section> : null}
     {groups.length ? <Section title={cardText("direct_membership")}>
       <DataTable caption={cardText("direct_membership")} rows={groups} rowKey={(group) => String(group.id)}

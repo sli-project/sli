@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQueries } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto } from "../../api/report-v2-types";
-import { DataTable, DetailDrawer, Icon, ReportLayout, SeverityBadge, TabList, Tabs, type TableColumn } from "../../design-system";
+import { DataTable, DetailDrawer, FlagshipCard, Icon, ReportLayout, SegmentedHealthBar, SeverityBadge, TabList, Tabs, type TableColumn } from "../../design-system";
 import { getLocale, plural, t, type MessageKey } from "../../i18n";
 import { formatNumber, EMPTY_VALUE } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
@@ -109,7 +109,7 @@ function valueText(item: Row): string {
 
 function ResultSign({ row }: { row: Row }) {
   const status = group(row);
-  const color = status === "failed" ? "var(--sli-danger)" : status === "passed" ? "var(--sli-success)" : "var(--sli-text-muted)";
+  const color = status === "failed" ? "var(--sli-danger-text)" : "var(--sli-text-muted)";
   const sign = { failed: "✕", passed: "✓", policy_not_defined: "–", not_evaluated: "?" }[status];
   return <span aria-hidden="true" title={outcome(row)} style={{ color }}>{sign}</span>;
 }
@@ -139,7 +139,10 @@ function CheckPanel({ row, close }: { row: Row; close: () => void }) {
     {status === "failed" && row.severity ? <SeverityBadge severity={row.severity}/> : null}
     {status === "failed" ? ([["finding", "what_found"], ["threat", "what_risk"], ["action", "what_action"]] as const).map(([field, heading]) => {
       const value = text(row[field]);
-      return value ? <section key={field} style={{ overflowWrap: "anywhere" }}><h3 style={sectionHeading}>{copy(heading)}</h3>{value}</section> : null;
+      if (!value) return null;
+      return field === "action"
+        ? <section key={field} className="sli-ds-action-box"><h3 className="sli-ds-action-box__label">{copy(heading)}</h3>{value}</section>
+        : <section key={field} style={{ overflowWrap: "anywhere" }}><h3 style={sectionHeading}>{copy(heading)}</h3>{value}</section>;
     }) : status !== "passed" ? <div>{valueText(row)}</div> : null}
     {requirement && status !== "policy_not_defined" ? <section style={{ overflowWrap: "anywhere" }}>
       <h3 style={sectionHeading}>{copy("expected")}</h3>
@@ -189,7 +192,124 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
   const start = page * pageSize;
   const pageRows = visible.slice(start, start + pageSize);
   const all = [{ value: "", label: copy("filter.all") }];
+  const totalFailed = rows.filter((row) => group(row) === "failed").length;
+  const catSummary = categories
+    .map((key) => {
+      const items = rows.filter((row) => category(row) === key);
+      return {
+        key,
+        total: items.length,
+        fail: items.filter((r) => group(r) === "failed").length,
+        ok: items.filter((r) => group(r) === "passed").length,
+        info: items.filter((r) => group(r) !== "failed" && group(r) !== "passed").length,
+      };
+    })
+    .filter((item) => item.total > 0);
+
+  const dcMap = new Map<string, { name: string; pills: { label: string; failed: boolean }[]; failCount: number }>();
+  for (const row of rows) {
+    if (row.entity_type !== "domain_controller") continue;
+    const dcName = objectName(row);
+    if (!dcName || dcName === EMPTY_VALUE) continue;
+    const entry = dcMap.get(dcName) ?? { name: dcName, pills: [], failCount: 0 };
+    const st = group(row);
+    const shortMap: Record<string, string> = {
+      "dc.dns": "DNS SRV",
+      "dc.sysvol": "SYSVOL",
+      "dc.netlogon": "NETLOGON",
+      "dc.services": "NTDS/KDC",
+      "dc.connectivity": "LDAP/TCP",
+      "dc.advertising": "AD DS",
+    };
+    const cid = String(row.control_id ?? "");
+    const pillLabel = shortMap[cid] ?? (st === "failed" ? label(row).slice(0, 22) : "");
+    if (st === "failed") entry.failCount++;
+    if (pillLabel && !entry.pills.some((p) => p.label === pillLabel) && entry.pills.length < 5) {
+      entry.pills.push({ label: pillLabel, failed: st === "failed" });
+    }
+    dcMap.set(dcName, entry);
+  }
+  const dcNodes = [...dcMap.values()].sort((a, b) => b.failCount - a.failCount || a.name.localeCompare(b.name));
+  const dcFailed = dcNodes.reduce((sum, dc) => sum + dc.failCount, 0);
+  const topDeviations = rows.filter((row) => group(row) === "failed").slice(0, 3);
+
   return <>
+    {rows.length > 0 ? (
+      <section className="sli-ds-flagship-grid" data-ad-noc-strip>
+        <FlagshipCard title={t("flagship.ad.categories")} count={t("flagship.ad.deviationsShort", { count: formatNumber(totalFailed) })}>
+          <div className="sli-ds-matrix">
+            {catSummary.map((cs) => (
+              <button key={cs.key} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--stacked"
+                aria-pressed={filterCategory === cs.key}
+                onClick={() => updateFilters({ ...filters, category: filterCategory === cs.key ? "" : cs.key })}>
+                <div className="sli-ds-matrix__row--split">
+                  <span className="sli-ds-matrix__label">{copy(`category.${cs.key}`)}</span>
+                  <span className="sli-ds-matrix__num" data-tone={cs.fail ? "danger" : "muted"}>
+                    {cs.fail ? t("flagship.ad.deviationsShort", { count: formatNumber(cs.fail) }) : t("flagship.ad.ok")}
+                    {" / "}{formatNumber(cs.total)}
+                  </span>
+                </div>
+                <SegmentedHealthBar fail={cs.fail} ok={cs.ok} info={cs.info} />
+              </button>
+            ))}
+          </div>
+        </FlagshipCard>
+
+        <section className="sli-ds-card">
+          <header className="sli-ds-card__head">
+            <h2 className="sli-ds-card__title">{t("flagship.ad.controllers")}</h2>
+            <div className="sli-ds-card__meta">
+              <span>{t("flagship.ad.controllersMeta", { count: formatNumber(dcNodes.length), failed: formatNumber(dcFailed) })}</span>
+            </div>
+          </header>
+          <div className="sli-ds-topo">
+            {dcNodes.length > 0 ? dcNodes.slice(0, 4).map((dc) => {
+              const shortDc = dc.name.split(".")[0];
+              const activeDc = query.trim().toLowerCase() === dc.name.toLowerCase();
+              return (
+                <button key={dc.name} type="button" className="sli-ds-topo__node" aria-pressed={activeDc} title={dc.name}
+                  onClick={() => updateFilters({ ...filters, query: activeDc ? "" : dc.name })}>
+                  <div className="sli-ds-topo__head">
+                    <span className="sli-ds-topo__title">
+                      <span className="sli-ds-dot-ok" data-online={dc.failCount === 0} />
+                      {shortDc}
+                    </span>
+                    <span className="sli-ds-matrix__num" data-tone={dc.failCount ? "danger" : "muted"}>
+                      {dc.failCount ? `${formatNumber(dc.failCount)} ✕` : t("flagship.ad.ok")}
+                    </span>
+                  </div>
+                  <div className="sli-ds-topo__pills">
+                    {dc.pills.map((pill) => (
+                      <span key={pill.label} className="sli-ds-topo__pill" data-tone={pill.failed ? "danger" : undefined}>
+                        {pill.label}{pill.failed ? " ✕" : " ✓"}
+                      </span>
+                    ))}
+                  </div>
+                </button>
+              );
+            }) : <div className="sli-ds-muted">{t("flagship.ad.noControllers")}</div>}
+          </div>
+          {dcNodes.length > 0 ? (
+            <div className="sli-ds-topo__foot">
+              <span>{t("flagship.ad.controllersHint")}</span>
+            </div>
+          ) : null}
+        </section>
+
+        <FlagshipCard title={t("flagship.ad.topDeviations")} count={formatNumber(totalFailed)}>
+          <div className="sli-ds-matrix">
+            {topDeviations.length > 0 ? topDeviations.map((row) => (
+              <button key={id(row)} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
+                aria-pressed={selectedId === id(row)}
+                onClick={() => open(row)}>
+                <span className="sli-ds-matrix__label">{`${label(row)} · ${objectName(row)}`}</span>
+                <span className="sli-ds-matrix__num" data-tone="danger">{`✕ ${valueText(row)}`}</span>
+              </button>
+            )) : <div className="sli-ds-muted">{t("flagship.ad.noDeviations")}</div>}
+          </div>
+        </FlagshipCard>
+      </section>
+    ) : null}
     <div className="sli-ds-table__toolbar" role="group" aria-label={copy("result")}>
       {results.map((status) => ({ status, total: count(status) }))
         .filter(({ status, total }) => status === "all" || status === result || total > 0)

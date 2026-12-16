@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
-import { Button, DataTable, DetailDrawer, FilterChip, ReportLayout, TabList, TabPanel, Tabs, type TableColumn } from "../../design-system";
+import { Button, DataTable, DetailDrawer, FilterChip, FlagshipCard, ReportLayout, SegmentedHealthBar, TabList, TabPanel, Tabs, type TableColumn } from "../../design-system";
+import { formatNumber } from "../../shared/format";
 import { Icon } from "../../design-system/Icon";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import "../../design-system/split-report.css";
@@ -213,6 +214,16 @@ function PolicyInventory({ definition, domain, initial }: { definition: GpoDefin
   const branchDenied = !viewTabs.includes(tab) || active.data?.state === "denied"
     || active.error instanceof ApiResponseError && [401, 403].includes(active.error.status);
   const searchLabel = t("reports.gpo.search_policy");
+  const mismatchCount = policies.filter((row) => hasMismatch(row)).length;
+  const unlinkedAllCount = policies.filter(isUnlinked).length;
+  const attentionAllCount = policies.filter(deviation).length;
+  const healthyGpoCount = Math.max(0, policies.length - Math.max(attentionAllCount, mismatchCount));
+  const totalLinks = policies.reduce((sum, row) => sum + (typeof row.link_count === "number" ? row.link_count : 0), 0);
+  const totalSettings = policies.reduce((sum, row) => sum + (typeof row.setting_count === "number" ? row.setting_count : 0), 0);
+  const recentPolicies = [...policies]
+    .filter((row) => row.modification_time && Number.isFinite(Date.parse(row.modification_time)))
+    .sort((a, b) => Date.parse(b.modification_time!) - Date.parse(a.modification_time!))
+    .slice(0, 4);
 
   return <Tabs active={tab} items={items} onChange={(key) => changeTab(key as InventoryTab)}>
   <ReportLayout title={caption()} domain={domain || (initial.get("scope") === "all" ? undefined : effectiveDomain || undefined)}
@@ -238,6 +249,74 @@ function PolicyInventory({ definition, domain, initial }: { definition: GpoDefin
         : tab === "changes" ? <PolicyChanges changes={(active.data?.collections?.changes ?? []) as Change[]}
           policyNames={new Map(policies.flatMap((row) => [row.id, ...(row.guid ? [row.guid] : [])].map((id) => [id, row.display_name])))}/>
         : <>
+          {policies.length > 0 ? (
+            <section className="sli-ds-flagship-grid-3" data-gpo-noc-strip>
+              <FlagshipCard title={t("flagship.gpo.health")} count={formatNumber(policies.length)}>
+                <div className="sli-ds-matrix">
+                  <button type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
+                    aria-pressed={view === "version_mismatch"}
+                    aria-label={`${t("flagship.gpo.health")}: ${t("flagship.gpo.mismatch")} (${formatNumber(mismatchCount)})`}
+                    onClick={() => { setView(view === "version_mismatch" ? "all" : "version_mismatch"); setPage(1); }}>
+                    <span className="sli-ds-matrix__label">{t("flagship.gpo.mismatch")}</span>
+                    <span className="sli-ds-matrix__num" data-tone={mismatchCount > 0 ? "danger" : "muted"}>{formatNumber(mismatchCount)}</span>
+                  </button>
+                  <button type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
+                    aria-pressed={view === "unlinked"}
+                    aria-label={`${t("flagship.gpo.health")}: ${t("flagship.gpo.unlinked")} (${formatNumber(unlinkedAllCount)})`}
+                    onClick={() => { setView(view === "unlinked" ? "all" : "unlinked"); setPage(1); }}>
+                    <span className="sli-ds-matrix__label">{t("flagship.gpo.unlinked")}</span>
+                    <span className="sli-ds-matrix__num" data-tone={unlinkedAllCount > 0 ? "warning" : "muted"}>{formatNumber(unlinkedAllCount)}</span>
+                  </button>
+                  <button type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
+                    aria-pressed={view === "attention"}
+                    aria-label={`${t("flagship.gpo.health")}: ${t("flagship.gpo.aclRisk")} (${formatNumber(attentionAllCount)})`}
+                    onClick={() => { setView(view === "attention" ? "all" : "attention"); setPage(1); }}>
+                    <span className="sli-ds-matrix__label">{t("flagship.gpo.aclRisk")}</span>
+                    <span className="sli-ds-matrix__num" data-tone={attentionAllCount > 0 ? "danger" : "muted"}>{formatNumber(attentionAllCount)}</span>
+                  </button>
+                </div>
+              </FlagshipCard>
+
+              <FlagshipCard title={t("flagship.gpo.overview")} count={formatNumber(totalLinks)}>
+                <SegmentedHealthBar fail={mismatchCount} warn={unlinkedAllCount} ok={healthyGpoCount} />
+                <div className="sli-ds-kv-grid">
+                  <div className="sli-ds-kv-grid__item">
+                    <span className="sli-ds-kv-grid__label">{t("reports.gpo.policies")}</span>
+                    <span className="sli-ds-kv-grid__val">{formatNumber(policies.length)}</span>
+                  </div>
+                  <div className="sli-ds-kv-grid__item">
+                    <span className="sli-ds-kv-grid__label">{t("reports.gpo.links")}</span>
+                    <span className="sli-ds-kv-grid__val">{formatNumber(totalLinks)}</span>
+                  </div>
+                  <div className="sli-ds-kv-grid__item">
+                    <span className="sli-ds-kv-grid__label">{t("reports.gpo.setting_count")}</span>
+                    <span className="sli-ds-kv-grid__val">{formatNumber(totalSettings)}</span>
+                  </div>
+                  <div className="sli-ds-kv-grid__item">
+                    <span className="sli-ds-kv-grid__label">{t("flagship.gpo.mismatch")}</span>
+                    <span className="sli-ds-kv-grid__val" data-tone={mismatchCount > 0 ? "danger" : undefined}>{formatNumber(mismatchCount)}</span>
+                  </div>
+                </div>
+              </FlagshipCard>
+
+              <FlagshipCard title={t("flagship.gpo.recent")} count={formatNumber(recentPolicies.length)}>
+                <div className="sli-ds-matrix">
+                  {recentPolicies.length > 0 ? recentPolicies.map((row) => {
+                    const name = boundedGpoText(row.display_name) ?? "—";
+                    const shortName = name.length > 26 ? `${name.slice(0, 25)}…` : name;
+                    const stamp = row.modification_time ? formatDateTime(row.modification_time) : "—";
+                    return (
+                      <button key={row.id} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
+                        title={name} disabled={!canOpen(row)}
+                        onClick={() => canOpen(row) && setPreviewId(row.guid ?? null)}>
+                        <span className="sli-ds-matrix__label">{`${shortName} · ${stamp}`}</span>
+                      </button>
+                    );
+                  }) : <div className="sli-ds-muted">{t("table.noValue")}</div>}
+                </div>
+              </FlagshipCard>
+            </section>
+          ) : null}
           <div ref={list}>
             <DataTable columns={columns} rows={windowRows} columnSample={rows} rowKey={(row) => row.id} caption={caption()}
               toolbar={<>

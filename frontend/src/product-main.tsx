@@ -38,6 +38,7 @@ import { legacyLogonsHref, legacySecurityEventsHref } from "./app/report-v2/lega
 import { InvestigationsRoutePage } from "./app/investigation-route";
 import "./design-system/tokens.css";
 import "./design-system/ds.css";
+import "./design-system/flagship.css";
 
 const rootRoute = createRootRoute({ component: AppShell, beforeLoad: ({ location }) => navigationBeforeLoad(location), search: { middlewares: [domainSearchMiddleware] } });
 // Retired report generations keep their URLs as redirects to the successor report.

@@ -3,8 +3,8 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import {
-  Button, Checkbox, DataTable, DetailDrawer, FactList, ReportLayout, Select, SeverityBadge, TabList, TabPanel, Tabs,
-  periodBounds, type FilterValues, type PeriodValue, type TableColumn,
+  Button, Checkbox, DataTable, DetailDrawer, FactList, FlagshipBarChart, FlagshipCard, ReportLayout, Select, SeverityBadge, TabList, TabPanel, Tabs,
+  periodBounds, type FilterValues, type PeriodValue, type StackedBarPoint, type TableColumn,
 } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { browserTimeZone, createDateTimeFormatter, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
@@ -557,6 +557,32 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     setExpanded("");
     setPosition({ query, page: to });
   };
+  const initiatorMap = new Map<string, { name: string; filter: string; domain: string; count: number; linked: number }>();
+  for (const row of rows) {
+    const actorName = row.actor || labels("initiator_not_recorded");
+    const entry = initiatorMap.get(actorName) ?? { name: actorName, filter: row.actorFilter, domain: row.domain, count: 0, linked: 0 };
+    entry.count += Math.max(1, row.count);
+    if (row.problemId) entry.linked++;
+    initiatorMap.set(actorName, entry);
+  }
+  const topInitiators = [...initiatorMap.values()].sort((a, b) => b.count - a.count).slice(0, 5);
+  const maxInit = Math.max(1, ...topInitiators.map((i) => i.count));
+  const bucketMap = new Map<string, StackedBarPoint>();
+  for (const row of [...rows].reverse()) {
+    const ts = Date.parse(row.time);
+    if (!Number.isFinite(ts)) continue;
+    const lbl = period.preset === "24h" ? clock(row.time).slice(0, 5) : date(row.time);
+    const key = period.preset === "24h" ? `${lbl.slice(0, 2)}:00` : lbl;
+    const cur = bucketMap.get(key) ?? { label: key, normal: 0, alert: 0 };
+    if (row.problemId) cur.alert++;
+    else cur.normal++;
+    bucketMap.set(key, cur);
+  }
+  const activityPoints = [...bucketMap.values()].slice(-12);
+  const linkedTotal = rows.filter((r) => Boolean(r.problemId)).length;
+  const normalTotal = rows.length - linkedTotal;
+  const categoryList = views.filter((key) => key !== "all" && (counts?.[key] ?? 0) > 0);
+
   return <Tabs items={views.filter((key) => key === "all" || key === active || counts?.[key] !== 0).map((key) => ({
     key, label: labels(key), count: counts && typeof counts[key] === "number" ? formatNumber(counts[key]) : undefined,
   }))}
@@ -609,6 +635,62 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
       </div>}
       side={chosen} sideSize="standard">
       <div className="sli-ds-report__views">
+        {rows.length > 0 ? (
+          <section className="sli-ds-flagship-grid" data-changes-intelligence>
+            <FlagshipCard title={t("flagship.changes.initiators")} count={formatNumber(initiatorMap.size)}>
+              <div className="sli-ds-matrix">
+                {topInitiators.map((item) => {
+                  const pressed = Boolean(item.filter && values.actor === item.filter);
+                  return (
+                    <button key={item.name} type="button" className="sli-ds-matrix__row"
+                      disabled={!item.filter}
+                      aria-pressed={pressed}
+                      onClick={() => {
+                        if (!item.filter) return;
+                        if (pressed) set({ ...values, actor: undefined });
+                        else pivot("actor", item.filter, item.domain);
+                      }}>
+                      <span className="sli-ds-matrix__label">
+                        {`${item.name} (${formatNumber(item.count)})`}
+                        {item.linked > 0 ? <span style={{ color: "var(--sli-severity-high-text)", marginInlineStart: 5 }}>◆{formatNumber(item.linked)}</span> : null}
+                      </span>
+                      <span className="sli-ds-bar-track">
+                        <span className="sli-ds-bar-fill" data-tone={item.linked > 0 ? "warning" : undefined}
+                          style={{ width: `${Math.max(12, Math.round((item.count / maxInit) * 100))}%` }} />
+                      </span>
+                      <span className="sli-ds-matrix__num">{`${formatNumber(item.count)} ×`}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </FlagshipCard>
+
+            <FlagshipCard title={t("flagship.changes.activity")} meta={<>
+              <span>{t("flagship.changes.linkedLegend", { count: formatNumber(linkedTotal) })}</span>
+              <span>·</span>
+              <span>{t("flagship.changes.normalLegend", { count: formatNumber(normalTotal) })}</span>
+            </>}>
+              {activityPoints.length > 0 ? (
+                <FlagshipBarChart points={activityPoints} ariaLabel={t("flagship.changes.activity")} />
+              ) : <div className="sli-ds-muted">—</div>}
+            </FlagshipCard>
+
+            <FlagshipCard title={t("flagship.changes.categories")} count={counts?.all != null ? formatNumber(counts.all) : formatNumber(rows.length)}>
+              <div className="sli-ds-matrix">
+                {(categoryList.length ? categoryList : views.slice(1)).map((key) => {
+                  const catCount = typeof counts?.[key] === "number" ? counts[key] : 0;
+                  return (
+                    <button key={key} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
+                      aria-pressed={active === key}
+                      onClick={() => set({ ...values, changes_view: active === key ? "all" : key })}>
+                      <span className="sli-ds-matrix__label">{`${labels(key)} · ${formatNumber(catCount)}`}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </FlagshipCard>
+          </section>
+        ) : null}
         {data.error && page ? <ErrorLine onRetry={() => void data.fetchNextPage()}/> : null}
         {!rows.length && (state === "ok" || page?.state === "not_collected") ? emptyTable
           : <DataTable caption={title} columns={visibleColumns} rows={rows} rowKey={(row) => row.id} wrapCells
