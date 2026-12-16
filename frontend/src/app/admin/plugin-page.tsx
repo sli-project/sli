@@ -8,6 +8,7 @@ import { EMPTY_VALUE } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { navigationRedirect, pluginOutsideBeta } from "../navigation";
 import { SigmaLiveRules } from "../sigma-live-rules";
+import { SigmaRulesPanel } from "../sigma-rules";
 import { PluginSettingsForm } from "./plugin-settings-form";
 import { PluginReadState, PluginSources } from "./plugin-sources";
 import { PluginRadiusSources } from "./plugin-radius-sources";
@@ -17,7 +18,7 @@ import { selectedDomain, withDomain } from "../domain-navigation";
 import { fileAuditHref, fileAuditShare } from "../../plugins/file-audit/report";
 import { auditStatus } from "../../plugins/file-audit/FileAuditCells";
 
-const tabIds = ["resources", "overview", "connection", "checks", "reports"] as const;
+const tabIds = ["resources", "overview", "connection", "checks", "admission", "reports"] as const;
 
 /** Mounted only after the existing administration access gate has allowed this route. */
 export function PluginPage({ pluginId, title }: { pluginId: string; title: string }) {
@@ -69,6 +70,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
         || (!sigmaPlugin && !radiusPlugin && !fileAudit && !workstationPlugin && (item?.source_count ?? item?.source_names?.length ?? 0) > 0);
       case "resources": return fileAudit;
       case "checks": return sigmaPlugin || hasChecks || settings.isError;
+      case "admission": return sigmaPlugin;
       case "reports": return hasChecks || pluginReports.length > 0 || reports.isError;
       default: return true;
     }
@@ -110,7 +112,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
       : change.error instanceof ApiResponseError && change.error.code === "plugin_revision_conflict" ? "plugins.error.revisionConflict" : "plugins.changeFailed")}</p> : null}
     {showTabs && activeTab ? <Tabs active={activeTab} onChange={(key) => {
       void navigate({ search: ((previous: Record<string, unknown>) => ({ ...previous, tab: key })) as never, replace: false });
-    }} items={availableTabs.map((key) => ({ key, label: t(`pluginPage.tab.${key}`) }))}>
+    }} items={availableTabs.map((key) => ({ key, label: t(key === "admission" ? "security.sigma.list.admission" : `pluginPage.tab.${key}`) }))}>
       <TabList label={title}/><TabPanel>
         {activeTab === "resources" ? <PluginFileResources accessRevision={access?.evaluated_at_utc} timeZone={timeZone}/> : null}
         {connection || overview ? radiusPlugin ? <PluginRadiusSources/>
@@ -123,6 +125,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
             active={settingsActive && !settings.isError} focusSetting={focusSetting}/>
         </div> : null}
         {activeTab === "checks" && sigmaPlugin ? <SigmaLiveRules/> : null}
+        {activeTab === "admission" ? <SigmaRulesPanel/> : null}
         {activeTab === "reports" ? <>
           <PluginReadState loading={reports.isLoading} error={reports.error} message={t("pluginPage.reportsFailed")} retry={() => void reports.refetch()}/>
           {!reports.isError && pluginReports.length > 0 ? <ul className="sli-ds-link-list" data-layout="rows">{pluginReports.map((report) => <li key={report.key}>
