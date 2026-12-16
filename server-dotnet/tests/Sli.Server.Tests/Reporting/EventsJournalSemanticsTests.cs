@@ -219,6 +219,26 @@ public sealed class EventsJournalSemanticsTests
         Assert.Null(EventsJournalReader.DomainChangeDomain(Access(owner), source));
     }
 
+    [Theory]
+    [InlineData(4886, "Запрошен сертификат")]
+    [InlineData(4887, "Выдан сертификат")]
+    [InlineData(4898, "Загружен шаблон сертификата")]
+    [InlineData(5137, "Создан объект каталога")]
+    [InlineData(5139, "Перемещён объект каталога")]
+    [InlineData(5141, "Удалён объект каталога")]
+    public async Task JournalResolvesDirectoryAndCertificateTitles(int eventId, string expected)
+    {
+        var fixture = new Fixture();
+        foreach (var row in new[] { fixture.Page.Rows[0], fixture.Evidence.Rows[0] })
+        {
+            row["event_id"] = eventId;
+            row["channel"] = "Security";
+        }
+        fixture.Evidence.Rows[0]["provider_name"] = "Microsoft-Windows-Security-Auditing";
+
+        Assert.Equal(expected, Row(await fixture.Query())["title_text"]!.ToString());
+    }
+
     [Fact]
     public async Task ActualJournalShows7036CatalogueTitleWithoutDisclosingEnrichmentFields()
     {
