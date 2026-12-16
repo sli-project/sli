@@ -13,7 +13,7 @@ public sealed class DcWindowsAuditTests : IDisposable
     private readonly AuditApi _api = new();
     public void Dispose() => Directory.Delete(_directory, true);
 
-    private sealed class AuditApi : IWindowsAuditApi, IBackupKeyAuditDiagnostics
+    internal sealed class AuditApi : IWindowsAuditApi, IBackupKeyAuditDiagnostics
     {
         public Dictionary<string,int> Masks { get; } = [];
         public Dictionary<string,int?> Settings { get; } = new() { [DcAuditPlan.ScriptBlock] = null };
@@ -262,8 +262,10 @@ public sealed class DcWindowsAuditTests : IDisposable
         var on = off with { AuditDpapiBackupKeySacl = true };
         const string other = "S:(AU;FA;RP;;;AU)";
         _api.Secrets[group] = other;
-        JsonObject Row(CollectionControl control) => Run(control)["dc_settings"]!.AsArray().OfType<JsonObject>()
-            .Single(item => item["name"]!.ToString() == group);
+        var manager = new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api);
+        var now = Helpers.Now;
+        JsonObject Row(CollectionControl control) => DcBackupKeyAudit.Setting(manager.Reconcile(
+            new AgentPolicy(3, control, [], new JsonObject(), null, null), now))!;
         Assert.Equal("missing", Row(off)["state"]!.ToString());
         Assert.Empty(_api.Writes);
         var empty = Row(on);
@@ -288,12 +290,16 @@ public sealed class DcWindowsAuditTests : IDisposable
         string key = $"{group}/{id:D}";
         _api.Secrets[key] = other;
         _api.Names[key] = "CN=BCKUPKEY_P Secret,CN=System,DC=example,DC=test";
+        // A cached inventory refresh between full reconciliations is read-only.
+        now = now.AddMinutes(3);
         Assert.Equal(id, Assert.Single(DcBackupKeyAudit.ReadInventory(Row(on)[DcBackupKeyAudit.Inventory])!));
         Assert.Equal([group], _api.Writes);
         const string added = "(AU;SA;WP;;;WD)";
         _api.Secrets[group] += added;
         Assert.Equal("restored", Row(off)["state"]!.ToString());
         Assert.Equal(other + added, _api.Secrets[group]);
+        Assert.Equal(other, _api.Secrets[key]);
+        _api.Secrets.Remove(key);
         _api.Secrets[group] = applied;
         Row(on);
         Row(off);

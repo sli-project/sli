@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json.Nodes;
-using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
@@ -510,19 +510,38 @@ public sealed class DcThroughputTests : IDisposable
     [Fact]
     public async Task WorkerStartsTheNextBacklogCycleWithoutTheHealthyPollDelay()
     {
+        // One full packet per cycle keeps the backlog active without timing a whole disk burst.
+        _assignment["collection_policy"]!["batch_size"] = 1;
         var runtime = Runtime(new Backlog(10000, 0));
         var logger = new RecordingLogger();
-        using var worker = new AgentWorker(runtime, logger);
+        var poll = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var worker = new AgentWorker(runtime, logger)
+        {
+            DelayAsync = (delay, token) =>
+            {
+                poll.TrySetResult(delay);
+                return Task.Delay(delay, token);
+            }
+        };
+        var elapsed = Stopwatch.StartNew();
         await worker.StartAsync(CancellationToken.None);
         try
         {
             var first = await logger.Entry.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            var second = await logger.SecondEntry.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var firstElapsed = elapsed.Elapsed;
+            var next = await Task.WhenAny(logger.SecondEntry.Task, poll.Task).WaitAsync(TimeSpan.FromSeconds(10));
+            _output.WriteLine("First cycle {0:F3} s, next cycle {1:F3} s",
+                firstElapsed.TotalSeconds, (elapsed.Elapsed - firstElapsed).TotalSeconds);
+            if (next == poll.Task)
+                Assert.Fail($"Worker scheduled a {await poll.Task} poll before the second backlog cycle completed.");
+            var second = await logger.SecondEntry.Task;
             Assert.Null(first.Exception);
             Assert.Null(second.Exception);
-            Assert.NotEmpty(_sent);
+            Assert.Equal(LogLevel.Information, first.Level);
+            Assert.Equal(LogLevel.Information, second.Level);
         }
         finally { await worker.StopAsync(CancellationToken.None); }
+        Assert.NotEmpty(_sent);
     }
 
     [Fact]

@@ -44,7 +44,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         return state;
     }
 
-    // Include legacy per-secret ownership records. Refuse a write before it can
+    // Include per-secret ownership records. Refuse a write before it can
     // outgrow the restart reader, even with an unexpectedly large directory.
     private const int MaxStateBytes = 65536;
     private void Save(JsonObject state)
@@ -149,8 +149,8 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         bool enableKeys = inspectKeys && control is { ManageWindowsAudit: true, AuditDpapiBackupKeySacl: true };
         const string container = DcAuditPlan.DpapiBackupKey;
         bool ownsContainer = state?.ContainsKey(container) == true;
-        string[] legacy = state?.Select(entry => entry.Key).Where(DcAuditPlan.IsBackupKeyObject).ToArray() ?? [];
-        bool ownsKeys = ownsContainer || legacy.Length > 0;
+        string[] ownedKeys = state?.Select(entry => entry.Key).Where(DcAuditPlan.IsBackupKeyObject).ToArray() ?? [];
+        bool ownsKeys = ownsContainer || ownedKeys.Length > 0;
         Guid[]? keys = null;
         if (inspectKeys || ownsKeys)
         {
@@ -176,17 +176,22 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                     status = enableKeys || ownsContainer ? Apply(state, container, enableKeys, current, out enabled)
                         : enabled == true ? "ok" : "missing";
                 }
+                if (enableKeys && status == "ok")
+                {
+                    status = DcBackupKeyAudit.ApplyExisting(api, keys!,
+                        (name, current) => Apply(state, name, true, current, out _), ref step, out enabled);
+                }
                 // Inventory failures must never prevent removal of our container ACE.
-                if (!enableKeys && (inspectKeys || legacy.Length > 0))
+                if (!enableKeys && (inspectKeys || ownedKeys.Length > 0))
                 {
                     step = "search";
                     keys = api.BackupKeyObjects();
                 }
-                // Keep legacy ownership until revoke. Never target a replacement by CN.
-                if (!enableKeys && legacy.Length > 0)
+                // Revoke only journaled entries. Never target a replacement by CN.
+                if (!enableKeys && ownedKeys.Length > 0)
                 {
                     var available = keys!.Select(id => $"{container}/{id:D}").ToHashSet();
-                    foreach (var name in legacy)
+                    foreach (var name in ownedKeys)
                     {
                         if (!available.Contains(name)) { status = "conflict"; continue; }
                         step = "SACL read";
