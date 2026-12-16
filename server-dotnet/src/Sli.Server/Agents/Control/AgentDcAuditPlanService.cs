@@ -309,6 +309,26 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         return revoked;
     }
 
+    internal static readonly int[] CaEventIds = [4870, 4882, 4885, 4886, 4887, 4898];
+
+    private static IEnumerable<int> DefaultIds(EventCatalog catalog, IEnumerable<string> channels) =>
+        channels.Where(name => !DcCursor.AuthSmbLog(name)).SelectMany(catalog.EventIds)
+            .Except(DcAuditPlan.ExplicitEventIds).Except(CaEventIds);
+
+    internal static JsonObject? CaCollection(JsonObject config, bool subscribe)
+    {
+        var catalog = EventCatalog.Load();
+        var effective = AdDcConfig.Parse(config, catalog);
+        var ids = effective.AllowEventIds?.ToHashSet()
+            ?? DefaultIds(catalog, effective.Channels.Where(pair => pair.Value).Select(pair => pair.Key)).ToHashSet();
+        if (subscribe) ids.UnionWith(CaEventIds);
+        else ids.ExceptWith(CaEventIds);
+        if (effective.AllowEventIds is not null && ids.SetEquals(effective.AllowEventIds)) return null;
+        var updated = config.DeepClone().AsObject();
+        updated["allow_event_ids"] = JsonSerializer.SerializeToNode(ids.Order());
+        return AgentAdDcValidator.NormalizePolicy(updated, false);
+    }
+
     internal static PlanChange Plan(JsonObject config, JsonObject control, JsonElement groupInput, JsonElement windows)
     {
         var groups = ReadGroups(groupInput);
@@ -345,8 +365,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             // An unrestricted legacy assignment still excludes every opt-in ID.
             // DPAPI can also manage a subcategory, so it is not collection-only.
             : newChannels.Except(oldChannels).Any(name => !DcCursor.AuthSmbLog(name)) || groupIds.Overlaps(DcAuditPlan.ExplicitEventIds)
-                ? oldChannels.Where(name => !DcCursor.AuthSmbLog(name)).SelectMany(catalog.EventIds)
-                    .Except(DcAuditPlan.ExplicitEventIds).Union(groupIds).ToHashSet() : null;
+                ? DefaultIds(catalog, oldChannels).Union(groupIds).ToHashSet() : null;
         if (revokeAdws) newIds?.Remove(5156);
         if (newIds is { Count: > 512 } || groupIds.Any(id => !catalog.KnownEventIds.Contains(id))) throw Invalid();
         bool idsChanged = newIds is not null && (oldIds is null || !newIds.SetEquals(oldIds));
@@ -414,7 +433,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         return new(groups, assignment, policy, collection, preview);
 
         int[] EventIds(string channel, HashSet<int>? allowed) => catalog.EventIds(channel)
-            .Where(id => DcCursor.AuthSmbLog(channel) || (allowed?.Contains(id) ?? !DcAuditPlan.ExplicitEventIds.Contains(id))).ToArray();
+            .Where(id => DcCursor.AuthSmbLog(channel) || (allowed?.Contains(id)
+                ?? (!DcAuditPlan.ExplicitEventIds.Contains(id) && !CaEventIds.Contains(id)))).ToArray();
     }
 
     private static JsonObject WindowsPolicy(JsonElement input, string[] groups, JsonObject current)
