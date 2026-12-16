@@ -161,7 +161,7 @@ public sealed class QwAndUpdatePackageRetentionPostgresTests
         long findingPendingOutbox = await InsertFindingAsync(owner, "semantic:pending-outbox", "closed", ct);
         long findingDeferredOutbox = await InsertFindingAsync(owner, "semantic:deferred-outbox", "closed", ct);
 
-        // 1 & 4: Closed finding with first_job_id (sigClosedFirstJob -> KEPT) and second signal (sigClosedExtra -> DELETED).
+        // 1 & 4: Closed finding with first_job_id (sigClosedFirstJob -> DELETED with anchor detached) and second signal (sigClosedExtra -> DELETED).
         Guid scClosed = Guid.Parse("aaaaaaaa-0001-0001-0001-000000000001");
         Guid jobClosedFirst = Guid.Parse("bbbbbbbb-0001-0001-0001-000000000001");
         Guid jobClosedExtra = Guid.Parse("bbbbbbbb-0001-0001-0001-000000000002");
@@ -181,7 +181,7 @@ public sealed class QwAndUpdatePackageRetentionPostgresTests
             Guid.Parse("aaaaaaaa-0002-0002-0002-000000000002"), OldTime,
             Guid.Parse("bbbbbbbb-0002-0002-0002-000000000002"), "completed", ct);
 
-        // 3: Terminal false_positive finding (non-first_job_id signal -> DELETED).
+        // 3: Terminal false_positive finding (both first_job_id anchor with job detached and extra signal -> DELETED).
         Guid scFp = Guid.Parse("aaaaaaaa-0003-0003-0003-000000000003");
         Guid jobFpFirst = Guid.Parse("bbbbbbbb-0003-0003-0003-000000000001");
         Guid jobFpExtra = Guid.Parse("bbbbbbbb-0003-0003-0003-000000000002");
@@ -313,17 +313,17 @@ public sealed class QwAndUpdatePackageRetentionPostgresTests
         var cycle = await lifecycle.ExpirePartitionsAsync(CycleNow, 1000, ct);
         var qw = cycle["qw_signal_retention"]!.AsObject();
         Assert.Equal("complete", qw["status"]!.GetValue<string>());
-        // Eligible: sigClosedExtra, sigUnpublished, sigFalsePositive, sigPwFrozen = 4 deleted!
-        Assert.Equal(4L, qw["deleted"]!.GetValue<long>());
+        // Eligible: sigClosedFirstJob (anchor detached), sigClosedExtra, sigUnpublished, sigFpFirst (anchor detached), sigFalsePositive, sigPwFrozen = 6 deleted!
+        Assert.Equal(6L, qw["deleted"]!.GetValue<long>());
         Assert.Equal(4L, qw["jobs_deleted"]!.GetValue<long>());
         Assert.Equal(3L, qw["results_deleted"]!.GetValue<long>());
-        Assert.Equal(3L, qw["steps_deleted"]!.GetValue<long>());
-        Assert.Equal(3L, qw["contributions_deleted"]!.GetValue<long>());
+        Assert.Equal(5L, qw["steps_deleted"]!.GetValue<long>());
+        Assert.Equal(5L, qw["contributions_deleted"]!.GetValue<long>());
 
         // Verify exact surviving signals.
         string[] expectedRemaining =
         [
-            sigClosedFirstJob, sigFpFirst, sigOpenFirst, sigOpenFinding,
+            sigOpenFirst, sigOpenFinding,
             sigRecent, sigRecentScenario, sigOutboxFirst, sigPendingOutbox,
             sigDeferredFirst, sigDeferredOutbox, sigIncompleteJob, sigAclPortion,
             sigPwOpen, sigPwBarrier
@@ -332,6 +332,19 @@ public sealed class QwAndUpdatePackageRetentionPostgresTests
         await using var remainingCmd = new NpgsqlCommand("select array_agg(signal_id order by signal_id) from public.semantic_qw_signals", owner);
         string[] actualRemaining = (string[])(await remainingCmd.ExecuteScalarAsync(ct))!;
         Assert.Equal(expectedRemaining, actualRemaining);
+
+        await using var detachedCheck = new NpgsqlCommand($"""
+            select count(*)=2
+               and bool_and(j.qw_signal_id is null and j.evaluation_status='completed'
+                            and r.job_id=p.first_job_id and p.finding_id in ({findingClosed},{findingFp}))
+            from public.semantic_finding_publications p
+            join public.semantic_risk_evaluation_results r on r.job_id=p.first_job_id
+            join public.semantic_risk_evaluation_jobs j on j.job_id=r.job_id
+            where p.first_job_id in ('{jobClosedFirst}','{jobFpFirst}')
+              and ((p.first_job_id='{jobClosedFirst}' and j.source_reference='{sigClosedFirstJob}')
+                   or (p.first_job_id='{jobFpFirst}' and j.source_reference='{sigFpFirst}'))
+            """, owner);
+        Assert.Equal(true, await detachedCheck.ExecuteScalarAsync(ct));
 
         // Repeatability: second cycle deletes 0.
         var second = (await lifecycle.ExpirePartitionsAsync(CycleNow, 1000, ct))["qw_signal_retention"]!.AsObject();

@@ -857,6 +857,8 @@
     "config/postgres_migrations/621_adws_connections.sql": "c15a3a35782d95550aeeafdd575bf01de661bf164ec41c5bc2f4529bcd1a7285",
     "config/postgres_migrations/622_workstation_protection.rollback.sql": "52b58f3a645afe16c6c7cc584bec4e120eef906a113dfc436655b8afd45bd101",
     "config/postgres_migrations/622_workstation_protection.sql": "b10da36b9968e67899808a729c1c4fed2ac96d9ddf207b99af9aadc0eb4ee834",
+    "config/postgres_migrations/623_qw_signal_prune_fixes.rollback.sql": "11196cd411453092ec578158960882efd30de808383d6a238e366949c0694baa",
+    "config/postgres_migrations/623_qw_signal_prune_fixes.sql": "287d94c19847af812747689d56419512b00ffd6f9920bf7617941d1a65aa1b38",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
