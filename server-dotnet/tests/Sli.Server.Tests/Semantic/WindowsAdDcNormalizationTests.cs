@@ -40,6 +40,24 @@ public sealed class WindowsAdDcNormalizationTests
         Assert.Equal("event.unknown", SemanticNormalization.ProjectWindows(Source(id, provider: "Unrelated-Provider")).Type);
     }
 
+    [Fact]
+    public void Credential_validation_preserves_workstation_and_status_for_reports_and_password_detection()
+    {
+        var data = new JsonObject { ["TargetUserName"] = "fixture-user", ["Workstation"] = "WS-01", ["Status"] = "0xC000006A" };
+        var facts = SemanticNormalization.ProjectWindows(Source(4776, data)).Facts;
+        Assert.Equal("WS-01", facts.Text("workstation"));
+        Assert.Equal("0xC000006A", facts.Text("result_code"));
+        Assert.Equal("failure", facts.Text("result"));
+
+        var native = NativeRow(4776, "Security", SecurityProvider, data);
+        var row = ShortEventRow.Create(1, 8, native, Direct4624Projection.Create(native));
+        Assert.NotNull(row);
+        var principals = JsonNode.Parse(row.Method)!["$principals"];
+        Assert.Equal("WS-01", principals.Text("Workstation"));
+        Assert.Equal("fixture-user", principals.Text("TargetUserName"));
+        Assert.Equal("0xC000006A", JsonNode.Parse(row.Outcome).Text("Status"));
+    }
+
     [Theory, InlineData("System", "Service Control Manager", "service.installed.fragment")]
     [InlineData("System", "Unrelated-Provider", "event.unknown")]
     [InlineData("Security", "Service Control Manager", "event.unknown")]

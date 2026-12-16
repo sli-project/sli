@@ -10,6 +10,14 @@ internal static partial class PasswordAttacks
     internal static string? Station(DetectionRow row) =>
         TargetName(row.Get("Workstation")) ?? TargetName(row.Get("WorkstationName"));
 
+    private static bool IsNtlmSprayFailure(DetectionRow row)
+    {
+        // A signed decimal NTSTATUS has the same 32 bits as its unsigned hex form.
+        var status = D.Number(row.Fields?["Status"]);
+        if (status is >= int.MinValue and < 0) status += 1L << 32;
+        return status is 0xc0000064 or 0xc000006a;
+    }
+
     private static string StationKey(long domain, string station) =>
         D.Hash(new JsonArray("ntlm", domain, UnicodeCaseFold.Fold(station)));
 
@@ -25,7 +33,7 @@ internal static partial class PasswordAttacks
         {
             var added = group.Where(r => fresh.Contains(long.Parse(r.Ref.NativeId, System.Globalization.CultureInfo.InvariantCulture))).ToArray();
             if (added.Length == 0 || group.Key.Domain <= 0) continue;
-            var failures = group.Where(r => D.Number(r.Fields?["Status"]) is 0xc0000064 or 0xc000006a).ToArray();
+            var failures = group.Where(IsNtlmSprayFailure).ToArray();
             bool ongoing = active.TryGetValue(StationKey(group.Key.Domain, group.Key.Host), out var current) &&
                 current.ClosedAt is null && added.Max(r => r.At) - current.LastFailure <= SlowWindow;
             if (ongoing)
@@ -121,7 +129,7 @@ internal static partial class PasswordAttacks
             var checks = group.Where(e => e.Row.EventId == 4776 && !(e.Row.At <= prior?.ClosedAt))
                 .OrderBy(e => e.Row.At).ThenBy(e => e.Id).ToArray();
             if (checks.Length == 0) continue;
-            var failures = checks.Where(e => D.Number(e.Row.Fields?["Status"]) is 0xc000006a or 0xc0000064).ToArray();
+            var failures = checks.Where(e => IsNtlmSprayFailure(e.Row)).ToArray();
             var episode = prior?.ClosedAt is null && checks[^1].Row.At - prior?.LastFailure <= SlowWindow ? prior : null;
             var counted = episode is null ? QualifyingFailures(failures, policy)
                 : failures.Where(e => e.New && e.Row.At >= episode.First).ToArray();
