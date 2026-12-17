@@ -4660,6 +4660,8 @@ export const en: Record<MessageKey, string> = {
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4887.summary": "The certification authority approved the request and issued a certificate.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4898.title": "Certificate template loaded",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4898.summary": "The certification authority loaded a certificate template.",
+  "events.semantic.Security:Microsoft-Windows-Security-Auditing:4662.title": "Directory object access",
+  "events.semantic.Security:Microsoft-Windows-Security-Auditing:4662.summary": "The domain controller recorded access to an Active Directory object.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:5136.title": "Directory object attribute changed",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:5136.summary": "The source records a single fragment of an AD attribute change, including GPO objects.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:5137.title": "Directory object created",

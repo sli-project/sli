@@ -30,6 +30,41 @@ public sealed class ShortEventRowTests
 
     private static ShortEventRow? Project(JsonObject row) => ShortEventRow.Create(91, 7, row, Direct4624Projection.Create(row));
 
+    [Fact]
+    public void Certificate_issue_and_revocation_keep_the_same_serial_and_distinct_details()
+    {
+        var issued = Assert.IsType<ShortEventRow>(Project(Native(4887, new()
+        {
+            ["CertificateTemplate"] = "UserAuth", ["TemplateInternalName"] = "Internal",
+            ["TemplateName"] = "Legacy", ["SerialNumber"] = "00AB12"
+        })));
+        Assert.Equal("UserAuth", issued.Fields["TemplateName"]);
+        Assert.Equal("00AB12", issued.Fields["CertificateSerialNumber"]);
+        Assert.Equal("00AB12", issued.Target);
+
+        var revoked = Assert.IsType<ShortEventRow>(Project(Native(4870, new()
+        {
+            ["SerialNumber"] = "00AB12", ["Reason"] = "1"
+        })));
+        Assert.Equal("00AB12", revoked.Fields["CertificateSerialNumber"]);
+        Assert.Equal("1", revoked.Fields["RevocationReason"]);
+        Assert.Equal("00AB12", revoked.Target);
+    }
+
+    [Theory]
+    [InlineData(4886, "TemplateInternalName", "Internal")]
+    [InlineData(4887, "TemplateName", "Legacy")]
+    [InlineData(4898, "CertificateTemplate", "UserAuth")]
+    public void Certificate_template_uses_the_first_available_name(int kind, string source, string expected)
+    {
+        var row = Assert.IsType<ShortEventRow>(Project(Native(kind, new()
+        {
+            ["TemplateName"] = "Legacy", [source] = expected
+        })));
+        Assert.Equal(expected, row.Fields["TemplateName"]);
+        Assert.Equal(expected, row.Target);
+    }
+
     [Theory]
     [InlineData(4103, "Payload")]
     [InlineData(4104, "ScriptBlockText")]
