@@ -54,9 +54,11 @@ public static class EventQueries
     {
         int index = Array.IndexOf(policy.RotationChannels, channel);
         if (index < 0) throw new AgentException("agent_workstations_channel_invalid");
-        var terms = WorkstationPolicy.FamilyEvents.SelectMany(family => family.Value
-            .Where(id => WorkstationPolicy.ChannelEvents[index].Contains(id) && policy.EventEnabled(id, family.Key)))
-            .Distinct().Select(id => new Clause($"EventID={id}")).ToArray();
+        var ids = WorkstationPolicy.FamilyEvents.SelectMany(family => family.Value
+            .Where(id => WorkstationPolicy.ChannelEvents[index].Contains(id) && policy.EventEnabled(id, family.Key)));
+        if (index == 0)
+            ids = ids.Concat(WorkstationFolderAudit.EventIds.Where(policy.FolderAuditEventEnabled));
+        var terms = ids.Distinct().Select(id => new Clause($"EventID={id}")).ToArray();
         return BuildWindows(channel, progress, terms);
     }
 
