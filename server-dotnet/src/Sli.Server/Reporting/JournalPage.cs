@@ -1789,7 +1789,8 @@ internal static partial class JournalPage
             string Latest(string table, string extra = "") => $"""
                 select max((
                     select h.time_created_utc from {table} h
-                    where h.time_created_utc>=@p0 and h.time_created_utc<@p1 {eligibility} {extra}
+                    where h.method ? '$channel'
+                      and h.time_created_utc>=@p0 and h.time_created_utc<@p1 {eligibility} {extra}
                     order by h.time_created_utc desc limit 1
                 )) as at
                 from unnest({stationChannels}::text[]) allowed(channel)

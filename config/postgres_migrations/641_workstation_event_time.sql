@@ -12,12 +12,14 @@ set local role adlog_storage_owner;
 
 -- The fleet indexes put event_kind before time. The all-events page
 -- needs ordered timestamps without constraining the event kind.
+-- Only the per-channel seek explicitly tests for the channel key. Keep
+-- these indexes out of kind-filtered plans that would scan every launch.
 create index if not exists ws_hot_latest641 on only public.event_hot
     (domain_id,(method#>>'{$origin,source_instance_id}'),(method->>'$server_id'),(method->>'$channel'),time_created_utc desc)
-    where method#>>'{$origin,plugin_id}'='sli.workstations';
+    where method#>>'{$origin,plugin_id}'='sli.workstations' and method ? '$channel';
 create index if not exists ws_cold_latest641 on only public.event_cold_facts
     (domain_id,(method#>>'{$origin,source_instance_id}'),(method->>'$server_id'),(method->>'$channel'),time_created_utc desc)
-    where method#>>'{$origin,plugin_id}'='sli.workstations';
+    where method#>>'{$origin,plugin_id}'='sli.workstations' and method ? '$channel';
 commit;
 set role adlog_storage_owner;
 -- An interrupted concurrent build may leave an invalid unattached leaf index.
