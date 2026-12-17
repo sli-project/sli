@@ -16,12 +16,22 @@ public sealed class NativeWindowsAudit : IWindowsAudit
 {
     private readonly WindowsAuditApi _api = new();
     private readonly WindowsAuditManager _manager;
-    public NativeWindowsAudit(string directory, IDurableFiles files) => _manager = new(directory, files, _api);
+    private readonly WorkstationFolderAuditManager _folderAudit;
+    public NativeWindowsAudit(string directory, IDurableFiles files)
+        : this(directory, files, new NativeFileAuditApi(), null) { }
+    internal NativeWindowsAudit(string directory, IDurableFiles files, IFileAuditApi fileApi, IWindowsAuditApi? auditApi = null)
+    {
+        _manager = new(directory, files, auditApi ?? _api);
+        _folderAudit = new(directory, files, fileApi);
+    }
     public string? ReadbackError => _api.BackupKeyError ?? _api.ReadbackError;
     public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now)
     {
         var previous = ReadbackError;
         var report = _manager.Reconcile(policy, now);
+        var folderTargets = _folderAudit.Reconcile(policy, now);
+        if (folderTargets.Count > 0 && report["windows_audit"] is JsonObject windowsAudit)
+            windowsAudit[WorkstationFolderAudit.ReportKey] = folderTargets;
         if (ReadbackError is { } error && error != previous)
         {
             try { EventLog.WriteEntry("SLIAgentNet", error, EventLogEntryType.Warning); }

@@ -35,8 +35,8 @@ beforeEach(() => {
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 function journal({
-  state = "ok", items = [exact, group], failure, pages = false, overview = false, serviceRows = false, recorders = 1,
-}: { state?: ReportResultDto["state"]; items?: Record<string, unknown>[]; failure?: "definition" | "data"; pages?: boolean; overview?: boolean; serviceRows?: boolean; recorders?: number } = {}) {
+  state = "ok", items = [exact, group], failure, pages = false, overview = false, serviceRows = false, recorders = 1, facetSummary,
+}: { state?: ReportResultDto["state"]; items?: Record<string, unknown>[]; failure?: "definition" | "data"; pages?: boolean; overview?: boolean; serviceRows?: boolean; recorders?: number; facetSummary?: Promise<Response> } = {}) {
   const requests: URL[] = [];
   const data: ReportResultDto = {
     contract_id: "sli.report-result.v2", report_key: "events.journal", state, items,
@@ -57,6 +57,13 @@ function journal({
       ] });
     const params = url.searchParams;
     const isData = url.pathname.endsWith("/data");
+    if (facetSummary && isData) {
+      switch (params.get("journal_part")) {
+        case "rows": return Response.json({ ...data, journal_summary_pending: true });
+        case "summary": return facetSummary;
+        case "overview": return Response.json({ ...data, ...await (await facetSummary).json(), items });
+      }
+    }
     const failed = failure === (isData ? "data" : "definition");
     if (url.pathname.endsWith("/export.csv")) return new Response("Event ID\r\n4625\r\n", {
       headers: { "Content-Type": "text/csv", "X-Sli-Export-Truncated": "true" },
@@ -86,6 +93,38 @@ function journal({
   </QueryClientProvider>);
   return requests;
 }
+
+const validationRows = [1, 2].map((id) => event(id, "Credential validation", { event_id: 4776, event_count: 7200 }));
+const validationSummary = {
+  contract_id: "sli.report-result.v2", report_key: "events.journal", state: "ok", items: [],
+  metrics: [], series: {}, filter_options: {}, coverage: {}, limitations: [], has_more: false,
+  journal_facets: { event_codes: { "4776": 167930 }, computers: { "dc01.example.test": 167930 } },
+};
+
+it.each(["ok", "error"])("shows dashes until the 4776 period summary resolves with %s", async (state) => {
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&period=24h&q=4776");
+  let finish!: (response: Response) => void;
+  journal({ items: validationRows, facetSummary: new Promise((resolve) => { finish = resolve; }) });
+  const cards = within(await screen.findByRole("region", { name: "Journal facets" }));
+  expect(cards.getByRole("button", { name: "ID 4776 —" })).toBeTruthy();
+  expect(cards.getByRole("button", { name: "dc01 · —" })).toBeTruthy();
+  finish(Response.json({ ...validationSummary, state }));
+  if (state === "error") await screen.findByText(/Could not count events for this period/);
+  const count = state === "ok" ? "167,930" : "—";
+  expect(await cards.findByRole("button", { name: `ID 4776 ${count}` })).toBeTruthy();
+  expect(cards.getByRole("button", { name: `dc01 · ${count}` })).toBeTruthy();
+});
+
+it("uses overview totals even for journal hosts outside the loaded page", async () => {
+  journal({ items: validationRows, facetSummary: Promise.resolve(Response.json({
+    ...validationSummary, journal_facets: { event_codes: { "4776": 167930 },
+      computers: { "dc01.example.test": 150000, "dc02.example.test": 17930 } },
+  })) });
+  const cards = within(await screen.findByRole("region", { name: "Journal facets" }));
+  expect(cards.getByRole("button", { name: "ID 4776 167,930" })).toBeTruthy();
+  expect(cards.getByRole("button", { name: "dc01 · 150,000" })).toBeTruthy();
+  expect(cards.getByRole("button", { name: "dc02 · 17,930" })).toBeTruthy();
+});
 
 it("loads 4776 diagnostics only when requested and withholds restricted counts", async () => {
   const requests = journal();

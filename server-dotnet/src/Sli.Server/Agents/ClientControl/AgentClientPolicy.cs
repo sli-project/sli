@@ -12,7 +12,7 @@ internal sealed record ClientPolicyReport(JsonObject Output, JsonObject Probe, l
 internal static class AgentClientPolicy
 {
     internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false,
-        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool backupKey = false, bool adws = false, bool templates = false, bool caSubscribed = false)
+        bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool backupKey = false, bool adws = false, bool templates = false, bool caSubscribed = false, JsonArray? folderAuditTargets = null)
     {
         dcLdapAuditClientV1 &= dcAuditClientV1;
         dcCertificatesClientV1 &= dcAuditClientV1;
@@ -105,6 +105,13 @@ internal static class AgentClientPolicy
             if (request["command"]?["action"]?.ToString() == "check" && request["config"]?["source_kind"]?.ToString() != "workstation"
                 && FileAuditResult.RetryVersion(agent, audit) is { } retryVersion)
                 result["file_audit_retry_version"] = retryVersion.ToString();
+        }
+        if (folderAuditTargets is { Count: > 0 }
+            && AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(), WorkstationsModule.ModuleId) is { } wsModule
+            && wsModule["enabled"]?.GetValue<bool>() == true
+            && wsModule["config"] is JsonObject wsConfig)
+        {
+            wsConfig["folder_audit_targets"] = folderAuditTargets.DeepClone();
         }
         return result;
     }

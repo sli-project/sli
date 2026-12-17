@@ -69,8 +69,9 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         sessions &= workstationAuditClientV1 && workstationAdmitted && agent["machine_role"]?.ToString() == "workstation"
             && agent["rights_probe"]?["windows_product_type"]?.ToString() == "WinNT"
             && await WorkstationJournalAdmission.SessionsAsync(db,tx,ct);
+        var folderAuditTargets = await WorkstationFolderAuditControl.LoadActiveTargetsAsync(db, tx, agent, ct);
         var result=AgentClientPolicy.CheckIn(agent,fileHook,dcAuditClientV1,workstationAuditClientV1,workstationAdmitted,optionalLogs,
-            dcLdapAuditClientV1,dcCertificatesClientV1,ntlm,authSmb,authSmbManagement && authSmb,dpapi,hostIntegrity,sessions,firewall,firewallPlan,backupKey,adws,templates,caSubscribed);
+            dcLdapAuditClientV1,dcCertificatesClientV1,ntlm,authSmb,authSmbManagement && authSmb,dpapi,hostIntegrity,sessions,firewall,firewallPlan,backupKey,adws,templates,caSubscribed,folderAuditTargets);
         result[AgentPolicy.ModuleReportingSupported] = true;
         if (agent["rights_probe"]?["windows_product_type"] is null) result["windows_product_type_required"] = true;
         if (agent["rights_probe"]?["windows_product_type"]?.ToString() is null or "WinNT") result["windows_product_requested"] = true;
