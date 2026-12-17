@@ -136,10 +136,11 @@ public sealed class CertificateAuthorityTests
             [new(4882, 52, to, Channel, Provider, true), new(4885, 51, from, Channel, Provider, true)];
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Optional_ca_registration_uses_signed_agent_without_enabling_file_audit(bool dc)
+    [Fact]
+    public async Task Optional_ca_registration_uses_signed_agent_without_enabling_file_audit() =>
+        await VerifyRegistrationAsync(dc: false);
+
+    internal static async Task<JsonObject> VerifyRegistrationAsync(bool dc)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -237,9 +238,9 @@ public sealed class CertificateAuthorityTests
             Assert.Equal("saved", (await Plan(action, digest))["status"]!.ToString());
             await Assert.ThrowsAsync<AgentControlException>(() => Plan(action, digest));
         }
-        async Task<JsonObject> Packet(string command, bool missing = false)
+        async Task<JsonObject> Packet(string command, bool missing = false, JsonObject? assignment = null)
         {
-            var request = Assert.IsType<JsonObject>((await CheckIn())[Request]);
+            var request = Assert.IsType<JsonObject>((assignment ?? await CheckIn())[Request]);
             Assert.Equal(command, request["command"]!.ToString());
             var stamp = Iso8601.ParseUtc(request["client_at"]!.ToString());
             return Assert.IsType<JsonObject>(Collect(request, id.ToString(), host.ToString(), revision,
@@ -298,7 +299,8 @@ public sealed class CertificateAuthorityTests
             var assignment = await CheckIn();
             Assert.Equal(before.Union(caIds).Order(), DcIds(assignment).Order());
         }
-        var packet = await Packet("read");
+        var readAssignment = await CheckIn();
+        var packet = await Packet("read", assignment: readAssignment);
         foreach (var field in new[] { "id", "record", "at", "extra" })
         {
             var bad = packet.DeepClone().AsObject();
@@ -325,7 +327,7 @@ public sealed class CertificateAuthorityTests
             Assert.Empty(caIds.Intersect(DcIds(stopped)));
             Assert.Empty(before.Except(DcIds(stopped)));
             await fixture.AssertNoSqlErrorsAsync(ct);
-            return;
+            return readAssignment;
         }
         Assert.Null((await CheckIn())[Request]);
         await PostCollectionPostgres.Sql(db, "update public.sli_certificate_authority609 set received_at=now()-interval '4 hours'", ct);
@@ -360,6 +362,7 @@ public sealed class CertificateAuthorityTests
         await fixture.Pg.ApplyFileAsync(paths[0], null, ct);
         Assert.Equal("off", (await Plan())["state"]!.ToString());
         await fixture.AssertNoSqlErrorsAsync(ct);
+        return readAssignment;
     }
 
     private static async Task TemplateConsent(NpgsqlConnection db, AgentControlAudit audit, Guid id, long revision,
