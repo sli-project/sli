@@ -19,7 +19,7 @@ public sealed partial class AgentEnrollmentService
 
     // The old plan editor was additive. A group never offered/selected is
     // different from one present in an earlier revision and then removed.
-    internal static JsonObject? UpgradeDcPolicy(JsonObject agent, IEnumerable<string> previouslySelected)
+    internal static JsonObject? UpgradeDcPolicy(JsonObject agent, IEnumerable<string> previouslySelected, bool subscribeNtlm = false)
     {
         var modules = agent["assigned_modules"]!.DeepClone().AsArray();
         var live = AgentPolicyAssignments.FindCurrent(modules, AdDcModule.ModuleId);
@@ -41,25 +41,22 @@ public sealed partial class AgentEnrollmentService
         var selected = planned ? AgentDcAuditPlanService.ReadGroups(AgentControlJson.Element(control["dc_audit_groups"]!)) : [];
         var removed = planned ? previouslySelected.Except(selected) : [];
         var core = DcAuditPlan.CoreGroups.Except(removed).ToArray();
-        var added = core.Except(selected).ToArray();
+        var added = subscribeNtlm ? [] : core.Except(selected).ToArray();
         if (core.Length == 0) return null;
-        // Reuse the additive channel/ID merge, including the unrestricted
-        // profile and the exclusions for opt-in IDs on shared channels.
-        var change = AgentDcAuditPlanService.Plan(config, control, JsonSerializer.SerializeToElement(core),
-            JsonSerializer.SerializeToElement<object?>(null));
-        var updated = change.Config;
-        // Planned filters are flat. Replace the core portion but retain only
-        // those optional IDs that the administrator already allowed.
-        if ((updated ?? config)["allow_event_ids"] is JsonArray stored)
+        JsonObject? updated;
+        if (subscribeNtlm)
         {
-            var optional = DcAuditPlan.EventIds(selected.Except(DcAuditPlan.CoreGroups));
-            var oldIds = stored.Select(node => node!.GetValue<int>()).ToHashSet();
-            var shipped = DcAuditPlan.EventIds(core).Union(oldIds.Intersect(optional)).ToHashSet();
-            if (!shipped.SetEquals(oldIds))
-            {
-                updated ??= config.DeepClone().AsObject();
-                updated["allow_event_ids"] = JsonSerializer.SerializeToNode(shipped.Order());
-            }
+            // Collection only. Never grant the Windows audit plan permission to change NTLM settings.
+            if (!NeedsNtlmSubscription(agent) || removed.Contains("ntlm_dc")) return null;
+            updated = config.DeepClone().AsObject();
+            updated["channels"]![DcCursor.Ntlm] = true;
+            if (config["allow_event_ids"] is JsonArray allowed)
+                updated["allow_event_ids"] = JsonSerializer.SerializeToNode(allowed.Select(id => id!.GetValue<int>())
+                    .Union(DcAuditPlan.NtlmAuditEvents).Order());
+        }
+        else
+        {
+            updated = UpgradeCore(config, control, core, selected);
         }
         if (added.Length == 0 && updated is null) return null;
         var id = Guid.Parse(agent["id"]!.ToString());
@@ -81,10 +78,44 @@ public sealed partial class AgentEnrollmentService
         return result;
     }
 
-    // Startup holds the registration row and the import lock. Keep the
+    internal static bool NeedsNtlmSubscription(JsonObject agent) =>
+        agent["machine_role"]?.ToString() == "domain_controller" && !AgentDcRoleConfirmation.Waiting(agent)
+        && agent["rights_probe"]?["windows_product_type"]?.ToString() == "LanmanNT"
+        && agent["collection_policy"]?["state"]?.ToString() != "drain"
+        && agent["collection_policy"]?["dc_audit_groups"] is JsonArray groups
+        && groups.Any(group => group?.ToString() == "logons")
+        && AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), AdDcModule.ModuleId)?["config"]?["channels"]
+            is JsonObject channels && !channels.ContainsKey(DcCursor.Ntlm);
+
+    private static JsonObject? UpgradeCore(JsonObject config, JsonObject control, string[] core, string[] selected)
+    {
+        // Reuse the additive channel/ID merge, including the unrestricted
+        // profile and the exclusions for opt-in IDs on shared channels.
+        var change = AgentDcAuditPlanService.Plan(config, control, JsonSerializer.SerializeToElement(core),
+            JsonSerializer.SerializeToElement<object?>(null));
+        var updated = change.Config;
+        // Planned filters are flat. Replace the core portion but retain only
+        // those optional IDs that the administrator already allowed.
+        if ((updated ?? config)["allow_event_ids"] is JsonArray stored)
+        {
+            var optional = DcAuditPlan.EventIds(selected.Except(DcAuditPlan.CoreGroups));
+            var oldIds = stored.Select(node => node!.GetValue<int>()).ToHashSet();
+            var shipped = DcAuditPlan.EventIds(core).Union(oldIds.Intersect(optional)).ToHashSet();
+            if (config["channels"]?[DcCursor.Ntlm]?.GetValue<bool>() == true)
+                shipped.UnionWith(oldIds.Intersect(DcAuditPlan.NtlmEvents));
+            if (!shipped.SetEquals(oldIds))
+            {
+                updated ??= config.DeepClone().AsObject();
+                updated["allow_event_ids"] = JsonSerializer.SerializeToNode(shipped.Order());
+            }
+        }
+        return updated;
+    }
+
+    // The caller holds the registration row and the import lock. Keep the
     // old signed assignment for in-flight packets and publish one revision.
     internal static async Task<bool> ReconcileDcPolicyAsync(NpgsqlConnection db, NpgsqlTransaction tx,
-        Guid id, CancellationToken ct)
+        Guid id, CancellationToken ct, bool subscribeNtlm = false)
     {
         await using var read = new NpgsqlCommand("""
             select to_jsonb(a), array(
@@ -108,7 +139,7 @@ public sealed partial class AgentEnrollmentService
             agent = JsonNode.Parse(row.GetString(0))!.AsObject();
             previous = row.GetFieldValue<string[]>(1);
         }
-        var updated = UpgradeDcPolicy(agent, previous);
+        var updated = UpgradeDcPolicy(agent, previous, subscribeNtlm);
         if (updated is null) return false;
         long current = agent["policy_revision"]!.GetValue<long>();
         long revision = updated["policy_revision"]!.GetValue<long>();

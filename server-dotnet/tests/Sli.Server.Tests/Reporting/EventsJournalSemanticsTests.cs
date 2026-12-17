@@ -240,6 +240,25 @@ public sealed class EventsJournalSemanticsTests
     }
 
     [Theory]
+    [InlineData("en", "NTLM validation on a domain controller")]
+    [InlineData("ru", "NTLM-проверка на контроллере домена")]
+    public async Task JournalResolvesNtlmValidationByChannelAndProvider(string language, string title)
+    {
+        var f = new Fixture(Facts(owner: false));
+        foreach (var row in new[] { f.Page.Rows[0], f.Evidence.Rows[0] })
+        {
+            row["event_id"] = 8004;
+            row["channel"] = "Microsoft-Windows-NTLM/Operational";
+        }
+        f.Evidence.Rows[0]["provider_name"] = "Microsoft-Windows-Security-Netlogon";
+        await using var host = await ReportFixture.Start(f.Facts, f.Definition, nativeReader: f.Reader);
+        host.Client.DefaultRequestHeaders.AcceptLanguage.ParseAdd(language);
+        using var response = await host.Client.GetAsync("/api/v2/reports/events.journal/data?from=2026-10-01T00:00:00Z&to=2026-10-02T00:00:00Z", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(title, Row(await ReportFixture.Body(response))["title_text"]!.ToString());
+    }
+
+    [Theory]
     [InlineData(4662, "Доступ к объекту каталога")]
     [InlineData(4870, "Отозван сертификат")]
     [InlineData(4886, "Запрошен сертификат")]
