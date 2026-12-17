@@ -27,8 +27,8 @@ public sealed partial class HomeSummaryEndpointTests
         await fixture.StartAsync(ct);
         if (securityHistory && !volume)
         {
-            var forward = await fixture.RollbackAfterAsync(635, ct);
-            await fixture.Pg.ApplyMigrationsAsync(forward, ct);
+            var rolledBack = await fixture.RollbackAfterAsync(635, ct);
+            await fixture.Pg.ApplyMigrationsAsync(rolledBack.Reverse(), ct);
         }
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var end = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
