@@ -40,7 +40,10 @@ internal static class AgentClientPolicy
         if (dcAuditClientV1) result["dc_audit_report_v1"] = true;
         if (dcAuditClientV1 && agent["machine_role"]?.ToString() is (null or "domain_controller")
             && AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), AdDcModule.ModuleId)?["enabled"]?.GetValue<bool>() == true)
+        {
             result["dc_patch_report_v1"] = true;
+            result["dc_health_report_v1"] = true;
+        }
         if (optionalLogs) result["dc_optional_logs"] = true;
         if (ntlm) result["dc_ntlm_v1"] = true;
         if (authSmb) result[DcAuditPlan.AuthSmbCapability] = true;

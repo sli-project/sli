@@ -35,6 +35,39 @@ public sealed class DirectorySnapshotReaderTests
         """;
 
     [Fact]
+    public async Task LocalHealthUsesOnlyTheLocalServerReferenceAndReportsItsOwnGuid()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var request = DirectorySnapshotReader.LocalHealthRequest(LocalDc);
+        ReplaceFunction(request, "New-Entry", RootDse.Replace("dnsHostName =", "serverName = @('CN=DC,CN=Servers'); dnsHostName ="));
+        ReplaceFunction(request, "Search-Rows", """
+            function Search-Rows($Dc,$Base,$Filter,$Names,$BaseOnly) {
+                if (-not $BaseOnly) { throw 'Unexpected directory scan' }
+                switch ($Base) {
+                    'DC=example,DC=test' { @{ objectsid='S-1-5-21-100000001-200000002-300000003' } }
+                    'CN=DC,CN=Servers' { @{ serverreference='CN=DC,DC=example,DC=test' } }
+                    'CN=DC,DC=example,DC=test' { @{ objectguid='440c6e5e-25aa-4bc0-a94c-5442eef94a11'; dnshostname='dc.example.test' } }
+                    default { throw 'Unexpected directory object' }
+                }
+            }
+            """);
+        ReplaceFunction(request, "Read-LocalHealth", """
+            function Read-LocalHealth($Checks) {
+                $Checks.services_state = 'passed'
+                $Checks.sysvol_state = 'failed'
+            }
+            """);
+        var report = await DirectorySnapshotReader.RunCollectorAsync(SnapshotPolicy.Ad, request, CancellationToken.None);
+        Assert.Equal(LocalDc, report["host"]?.ToString());
+        Assert.Equal("440c6e5e-25aa-4bc0-a94c-5442eef94a11", report["dc_id"]?.ToString());
+        Assert.Equal("S-1-5-21-100000001-200000002-300000003", report["domain_sid"]?.ToString());
+        Assert.True(Sli.Agent.Protocol.Iso8601.TryParseUtc(report["checked_at"]?.ToString(), out _));
+        Assert.Equal("passed", report["checks"]?["services_state"]?.ToString());
+        Assert.Equal("failed", report["checks"]?["sysvol_state"]?.ToString());
+        Assert.Null(report["checks"]?["netlogon_state"]);
+    }
+
+    [Fact]
     public async Task EmbeddedAdCollectorReadsPolicyAndProducesInventoryThroughTheLocalDcEndpoint()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -208,6 +241,9 @@ public sealed class DirectorySnapshotReaderTests
             """);
         var raw = await DirectorySnapshotReader.RunCollectorAsync(policy.ModuleId, request, CancellationToken.None);
         var families = AdSnapshotModule.Normalize(raw, policy, Helpers.Now);
+        var scope = families["ad_domain_health"].Data["scope"]!;
+        Assert.True(scope["dc_enumeration_complete"]!.GetValue<bool>());
+        Assert.Equal("440c6e5e-25aa-4bc0-a94c-5442eef94a11", Assert.Single(scope["expected_dc_ids"]!.AsArray())!.ToString());
         var health = families["ad_domain_health"].Data["records"]!.AsArray();
         var controller = Assert.Single(health, item => item?["attributes"]?["dns_host_name"]?.ToString() == LocalDc)!["attributes"]!;
         foreach (var (field, value) in new (string, string?)[]

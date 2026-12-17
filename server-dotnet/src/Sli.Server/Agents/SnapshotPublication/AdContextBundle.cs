@@ -79,7 +79,7 @@ public static class AdContextBundle
         string version = Text(raw["source_pack_version"]), observed = Utc(raw["observed_at_utc"]);
         Guid run = Guid.Parse(Text(raw["run_id"]));
         var domain = raw["domain"]!.AsObject(); Keys(domain, "sid dns_name"); string sid = Text(domain["sid"]);
-        var scope = raw["scope"]!.AsObject(); Keys(scope, "search_base privileged_group_sids vpn_group_sids collection_profile computer_membership_collected");
+        var scope = raw["scope"]!.AsObject(); Keys(scope, "search_base privileged_group_sids vpn_group_sids collection_profile computer_membership_collected expected_dc_ids dc_enumeration_complete");
         var normalizedScope = new JsonObject { ["search_base"] = Text(scope["search_base"]) };
         foreach (string key in new[] { "privileged_group_sids", "vpn_group_sids" }) {
             Require(!scope.ContainsKey(key) || scope[key] is JsonArray);
@@ -89,6 +89,15 @@ public static class AdContextBundle
         }
         string? profile = Optional(scope["collection_profile"], 128);
         if (profile is not null) normalizedScope["collection_profile"] = profile;
+        if (scope.ContainsKey("expected_dc_ids") || scope.ContainsKey("dc_enumeration_complete"))
+        {
+            Require(profile == "domain_health_v1" && scope["expected_dc_ids"] is JsonArray { Count: <= 64 }
+                && scope["dc_enumeration_complete"] is JsonValue flag && flag.TryGetValue<bool>(out _));
+            var ids = scope["expected_dc_ids"]!.AsArray();
+            Require(ids.All(id => Guid.TryParseExact(Text(id), "D", out var guid) && guid != Guid.Empty));
+            normalizedScope["expected_dc_ids"] = ids.DeepClone();
+            normalizedScope["dc_enumeration_complete"] = scope["dc_enumeration_complete"]!.DeepClone();
+        }
         if (scope.ContainsKey("computer_membership_collected")) {
             Require(scope["computer_membership_collected"]?.GetValueKind() is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False);
             normalizedScope["computer_membership_collected"] = scope["computer_membership_collected"]!.DeepClone();

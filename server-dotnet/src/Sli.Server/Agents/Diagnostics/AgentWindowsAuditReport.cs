@@ -34,7 +34,7 @@ public static class AgentWindowsAuditReport
     public static AgentWindowsAuditChange Prepare(JsonObject agent,JsonNode? body,DateTimeOffset now,ECDsa? key = null)
     {
         if(body is not JsonObject o || o["windows_audit"] is not JsonObject value) throw Invalid();
-        if (value.ContainsKey("dc_patch"))
+        if (value.ContainsKey("dc_patch") || value.ContainsKey("dc_health"))
         {
             if (!AgentDiagnosticRules.Keys(o, "windows_audit", "signature") || key is null
                 || !JsonRead.TryString(o["signature"], out var signature) || signature.Length > 128) throw Invalid();
@@ -48,7 +48,7 @@ public static class AgentWindowsAuditReport
         else if (!AgentDiagnosticRules.Keys(o, "windows_audit")) throw Invalid();
         if(!JsonRead.TryInteger(value["policy_revision"],out var revision)||revision<1||revision>agent["policy_revision"]!.GetValue<long>())throw Invalid();
         var requiredKeys=value.Select(p=>p.Key).Where(k=>k is not ("powershell_logging" or "checked_at"
-            or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or "dc_patch" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
+            or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or "dc_patch" or "dc_health" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
             or "workstation_audit_gpos" or FirewallAuditPlan.Observation)).ToHashSet(StringComparer.Ordinal);
         string? management=AgentDiagnosticRules.Text(value["management_state"]);
         if(!requiredKeys.SetEquals(["policy_revision","management_state","command_line_enabled","families"])
@@ -75,6 +75,20 @@ public static class AgentWindowsAuditReport
             if (!expectedFamilies.SetEquals(families.Select(p => p.Key))) throw Invalid();
         }
         bool dcAuditClientV1 = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
+        if (value.ContainsKey("dc_health") &&
+            (!dcAuditClientV1 || agent["machine_role"]?.ToString() is not (null or "domain_controller")
+             || !families.ContainsKey("domain_controller") || !AgentDcAuditPlanService.HasSupport(value)
+             || value["dc_health"] is not JsonObject health
+             || !AgentDiagnosticRules.Keys(health, "domain_sid", "dc_id", "host", "checked_at", "checks")
+             || AgentDiagnosticRules.Text(health["domain_sid"]) is not { Length: > 0 and <= 68 } sid
+             || !System.Text.RegularExpressions.Regex.IsMatch(sid, @"\AS-1-5-21-[0-9]+-[0-9]+-[0-9]+\z")
+             || AgentDiagnosticRules.Text(health["host"]) is not { Length: > 0 and <= 253 } host
+             || !System.Text.RegularExpressions.Regex.IsMatch(host, @"\A[a-zA-Z0-9][a-zA-Z0-9.-]*\z")
+             || !Guid.TryParseExact(AgentDiagnosticRules.Text(health["dc_id"]), "D", out var guid) || guid == Guid.Empty
+             || !Iso8601.TryParseUtc(AgentDiagnosticRules.Text(health["checked_at"]), out var localAt) || localAt > now
+             || health["checks"] is not JsonObject checks || !AgentDiagnosticRules.Keys(checks, "services_state", "sysvol_state", "netlogon_state")
+             || checks.Any(pair => pair.Value is not null && AgentDiagnosticRules.Text(pair.Value) is not ("passed" or "failed"))))
+            throw Invalid();
         if (value.ContainsKey("dc_patch") &&
             (!dcAuditClientV1 || agent["machine_role"]?.ToString() is not (null or "domain_controller")
              || !families.ContainsKey("domain_controller") || !AgentDcAuditPlanService.HasSupport(value)

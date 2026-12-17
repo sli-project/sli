@@ -148,10 +148,52 @@ function Collect([string]$Base, [string]$Filter, [string]$Kind, [string]$Section
     } catch { $states[$Section] = 'partial' }
 }
 
+function Test-HealthBudget {
+    return $clock.Elapsed.TotalSeconds + 6 -lt [int]$policy.capture_seconds
+}
+
+function Read-LocalHealth($Checks) {
+    $services = @{}
+    try {
+        foreach ($service in Get-Service) { $services[$service.Name] = [string]$service.Status }
+        $required = @('NTDS', 'DNS', 'Netlogon', 'KDC', 'W32Time', 'DFSR')
+        if (@($required | Where-Object { $services[$_] -ne 'Running' }).Count) { $Checks.services_state = 'failed' }
+        else { $Checks.services_state = 'passed' }
+    } catch { }
+    try {
+        $shares = @(Get-SmbShare | ForEach-Object { $_.Name })
+        $Checks.netlogon_state = if ('NETLOGON' -in $shares) { 'passed' } else { 'failed' }
+        if ('SYSVOL' -notin $shares) { $Checks.sysvol_state = 'failed'; return }
+        $netlogon = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters'
+        $ready = $netlogon.PSObject.Properties['SysVolReady']
+        if ($null -eq $ready -or $ready.Value -notin @(0, 1)) { return }
+        if ($ready.Value -eq 0) { $Checks.sysvol_state = 'failed'; return }
+        if (-not (Test-HealthBudget)) { return }
+
+        # SysVolReady is also the publication signal on legacy FRS domains.
+        if ($services['NtFrs'] -eq 'Running' -and $services['DFSR'] -ne 'Running') {
+            $Checks.sysvol_state = 'passed'
+            return
+        }
+        $folders = @(Get-CimInstance -Namespace 'root\MicrosoftDFS' -ClassName DfsrReplicatedFolderInfo -OperationTimeoutSec 2 -Filter "ReplicatedFolderName = 'SYSVOL Share'")
+        if ($folders.Count -eq 1 -and $folders[0].State -in @(0, 1, 2, 3, 4, 5)) {
+            $Checks.sysvol_state = if ($folders[0].State -eq 4) { 'passed' } else { 'failed' }
+        } elseif ($folders.Count -eq 0 -and $services['NtFrs'] -eq 'Running') {
+            $Checks.sysvol_state = 'passed'
+        }
+    } catch { }
+}
+
+$localOnly = $null -ne $policy.PSObject.Properties['local_health_only'] -and $policy.local_health_only
 $captureStage = 'ldap_root_dse'
 $root = New-Entry $server 'RootDSE'
 try {
     $root.PSBase.RefreshCache(@('defaultNamingContext', 'configurationNamingContext', 'schemaNamingContext', 'rootDomainNamingContext'))
+    if ($localOnly) {
+        $root.PSBase.RefreshCache(@('serverName', 'dnsHostName'))
+        $serverDn = [string]$root.PSBase.Properties['serverName'][0]
+        if ($root.PSBase.Properties['dnsHostName'][0] -ine $LocalHost) { throw 'agent_ad_endpoint_invalid' }
+    }
     $domainNc = [string]$root.PSBase.Properties['defaultNamingContext'][0]
     $configNc = [string]$root.PSBase.Properties['configurationNamingContext'][0]
     $schemaNc = [string]$root.PSBase.Properties['schemaNamingContext'][0]
@@ -159,6 +201,21 @@ try {
 } finally { $root.PSBase.Dispose() }
 $captureStage = 'ldap_domain'
 $domainRows = @(Search-Rows $server $domainNc '(objectClass=domainDNS)' $attributes $true)
+if ($localOnly) {
+    # Follow this DC's own server reference, without enumerating the domain.
+    $servers = @(Search-Rows $server $serverDn '(objectClass=server)' @('serverreference') $true)
+    if ($servers.Count -ne 1 -or -not $servers[0]['serverreference']) { throw 'agent_ad_endpoint_invalid' }
+    $computer = @(Search-Rows $server $servers[0]['serverreference'] '(objectClass=computer)' @('objectguid','dnshostname') $true)
+    if ($domainRows.Count -ne 1 -or -not $domainRows[0]['objectsid'] -or $computer.Count -ne 1 -or
+        -not $computer[0]['objectguid'] -or $computer[0]['dnshostname'] -ine $LocalHost) {
+        throw 'agent_ad_endpoint_invalid'
+    }
+    $checks = @{ services_state = $null; sysvol_state = $null; netlogon_state = $null }
+    Read-LocalHealth $checks
+    @{ domain_sid = $domainRows[0].objectsid; dc_id = $computer[0].objectguid; host = $LocalHost;
+       checked_at = [DateTime]::UtcNow.ToString('o'); checks = $checks } | ConvertTo-Json -Depth 3 -Compress
+    return
+}
 if ($domainRows.Count -ne 1 -or $domainRows[0]['objectsid'] -ne $policy.domain_sid) {
     $captureStage = 'domain_mismatch'
     throw 'agent_ad_domain_mismatch'
@@ -220,9 +277,14 @@ $collectHealth = 'ad_domain_health' -in $policy.families
 $collectPosture = 'ad_domain_posture' -in $policy.families
 $collectLogon = $null -ne $policy.expensive_flags.PSObject.Properties['exact_last_logon'] -and $policy.expensive_flags.exact_last_logon
 $controllers = @()
+$expectedDcIds = @()
+$dcEnumerationComplete = $false
 if ($collectHealth -or $collectPosture -or $collectLogon) {
     # Include writable and read-only DC computer accounts in the domain census.
     $controllers = @(Search-Rows $server $domainNc '(&(objectCategory=computer)(|(userAccountControl:1.2.840.113556.1.4.803:=8192)(userAccountControl:1.2.840.113556.1.4.803:=67108864)))' $attributes)
+    $expectedDcIds = @($controllers | ForEach-Object { $_['objectguid'] } | Where-Object { $_ } | Sort-Object -Unique)
+    $dcEnumerationComplete = $controllers.Count -gt 0 -and $controllers.Count -eq $expectedDcIds.Count
+    if (-not $dcEnumerationComplete) { $states['domain_health'] = 'partial' }
 }
 $dcs = @(@($controllers | ForEach-Object { $_['dnshostname'] }) + @($policy.dc) | Where-Object { $_ } | Sort-Object -Unique)
 if ($dcs.Count -gt 64) { throw 'agent_ad_dc_limit' }
@@ -245,10 +307,6 @@ foreach ($settings in @($objects | Where-Object { $_.kind -eq 'domain_controller
         }
     } catch { $states['domain_health'] = 'partial' }
 }
-function Test-HealthBudget {
-    return $clock.Elapsed.TotalSeconds + 6 -lt [int]$policy.capture_seconds
-}
-
 function Read-LdapPosture([string]$Dc) {
     $result = @{ dc = $Dc; channel_binding_status = 'unreadable' }
     $key = $null
@@ -400,38 +458,6 @@ function Read-LocalPatchLevel {
     return $patch
 }
 
-function Read-LocalHealth($Checks) {
-    $services = @{}
-    try {
-        foreach ($service in Get-Service) { $services[$service.Name] = [string]$service.Status }
-        $required = @('NTDS', 'DNS', 'Netlogon', 'KDC', 'W32Time', 'DFSR')
-        if (@($required | Where-Object { $services[$_] -ne 'Running' }).Count) { $Checks.services_state = 'failed' }
-        else { $Checks.services_state = 'passed' }
-    } catch { }
-    try {
-        $shares = @(Get-SmbShare | ForEach-Object { $_.Name })
-        $Checks.netlogon_state = if ('NETLOGON' -in $shares) { 'passed' } else { 'failed' }
-        if ('SYSVOL' -notin $shares) { $Checks.sysvol_state = 'failed'; return }
-        $netlogon = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters'
-        $ready = $netlogon.PSObject.Properties['SysVolReady']
-        if ($null -eq $ready -or $ready.Value -notin @(0, 1)) { return }
-        if ($ready.Value -eq 0) { $Checks.sysvol_state = 'failed'; return }
-        if (-not (Test-HealthBudget)) { return }
-
-        # SysVolReady is also the publication signal on legacy FRS domains.
-        if ($services['NtFrs'] -eq 'Running' -and $services['DFSR'] -ne 'Running') {
-            $Checks.sysvol_state = 'passed'
-            return
-        }
-        $folders = @(Get-CimInstance -Namespace 'root\MicrosoftDFS' -ClassName DfsrReplicatedFolderInfo -OperationTimeoutSec 2 -Filter "ReplicatedFolderName = 'SYSVOL Share'")
-        if ($folders.Count -eq 1 -and $folders[0].State -in @(0, 1, 2, 3, 4, 5)) {
-            $Checks.sysvol_state = if ($folders[0].State -eq 4) { 'passed' } else { 'failed' }
-        } elseif ($folders.Count -eq 0 -and $services['NtFrs'] -eq 'Running') {
-            $Checks.sysvol_state = 'passed'
-        }
-    } catch { }
-}
-
 function Read-ReplicationNeighbors([string]$Dc) {
     $context = [DirectoryServices.ActiveDirectory.DirectoryContext]::new(
         [DirectoryServices.ActiveDirectory.DirectoryContextType]::DirectoryServer, $Dc)
@@ -443,7 +469,10 @@ function Read-ReplicationNeighbors([string]$Dc) {
 if ($collectHealth -and (Test-HealthBudget)) { $srv = Read-DcSrvTargets } else { $srv = $null }
 foreach ($controller in $controllers) {
     $dc = [string]$controller['dnshostname']
-    if ($dc -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$') { $states['domain_health'] = 'partial'; continue }
+    if (-not $controller['objectguid'] -or $dc -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$') {
+        $states['domain_health'] = 'partial'
+        continue
+    }
     $isLocal = $dc -ieq $LocalHost
     if ($collectPosture -and $isLocal -and (Test-HealthBudget)) { $ldapPosture = Read-LdapPosture $dc }
     if (-not $collectHealth) { continue }
@@ -456,13 +485,16 @@ foreach ($controller in $controllers) {
     if (Test-HealthBudget) { $checks.advertising_state = Read-Advertising $dc }
     if (@($checks.Values | Where-Object { $null -eq $_ }).Count) { $states['domain_health'] = 'partial' }
 
+    $replicationError = 'replication_budget_exhausted'
     $linkCountBefore = $replication.Count
     if (Test-HealthBudget) {
         try {
+            $replicationError = 'replication_unavailable'
             $neighbors = @(Read-ReplicationNeighbors $dc)
+            $replicationError = if ($controllers.Count -gt 1 -and -not $neighbors.Count) { 'replication_no_neighbors' }
             if ($controllers.Count -eq 1 -and $neighbors.Count -eq 0) { $checks.replication_state = 'single_controller' }
             foreach ($neighbor in $neighbors) {
-                if ($replication.Count -ge $limit) { $states['domain_health'] = 'partial'; break }
+                if ($replication.Count -ge $limit) { $replicationError = 'replication_limit'; $states['domain_health'] = 'partial'; break }
                 $replication.Add(@{ source_dc = [string]$neighbor.SourceServer; destination_dc = $dc;
                     naming_context = [string]$neighbor.PartitionName;
                     last_replication_attempt_utc = if ($neighbor.LastReplicationAttempt.Year -gt 1601) { $neighbor.LastReplicationAttempt.ToUniversalTime().ToString('o') } else { $null };
@@ -470,7 +502,7 @@ foreach ($controller in $controllers) {
                     consecutive_failure_count = [int]$neighbor.ConsecutiveFailureCount;
                     last_replication_result = [int]$neighbor.LastReplicationResult })
             }
-        } catch { $states['domain_health'] = 'partial' }
+        } catch { $replicationError = 'replication_unavailable'; $states['domain_health'] = 'partial' }
     }
     if ($replication.Count -eq $linkCountBefore -and -not $checks.ContainsKey('replication_state')) {
         $checks.replication_state = $null
@@ -481,7 +513,7 @@ foreach ($controller in $controllers) {
     $metadata['operation_master_roles'] = @($fsmo.Keys | Where-Object { $fsmo[$_] -eq $dc } | Sort-Object)
     $patch = if ($isLocal) { Read-LocalPatchLevel }
     $dnsError = if ($checks.dns_state -eq 'failed') { $srv.failure }
-    $health.Add(@{ properties = $controller; checks = $checks; metadata = $metadata; dc_patch = $patch; dns_error = $dnsError })
+    $health.Add(@{ properties = $controller; checks = $checks; metadata = $metadata; dc_patch = $patch; dns_error = $dnsError; replication_error = $replicationError })
 }
 if ($collectPosture -and ($null -eq $ldapPosture['ldap_signing_requirement'] -or $null -eq $ldapPosture['ldap_channel_binding_requirement'])) {
     $states['domain_posture'] = 'partial'
@@ -564,4 +596,5 @@ if ($null -ne $policy.expensive_flags.PSObject.Properties['inventory'] -and $pol
 $captureStage = 'serialize'
 @{ domain = $domain; objects = @($objects.ToArray()); states = $states; surveys = @($surveys.ToArray());
    fsmo = $fsmo; optional = $optional; query_dc = $server; health = @($health.ToArray());
+   expected_dc_ids = $expectedDcIds; dc_enumeration_complete = $dcEnumerationComplete
    replication = @($replication.ToArray()); ldap_posture = $ldapPosture; schema_attributes = $schemaAttributes } | ConvertTo-Json -Depth 12 -Compress

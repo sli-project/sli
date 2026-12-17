@@ -119,7 +119,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
 
     public static void SignDcPatchReport(JsonObject body, IPacketSigner signer)
     {
-        if (body["windows_audit"] is JsonObject audit && audit.ContainsKey("dc_patch"))
+        if (body["windows_audit"] is JsonObject audit && (audit.ContainsKey("dc_patch") || audit.ContainsKey("dc_health")))
             body["signature"] = Convert.ToBase64String(signer.Sign(CanonicalJson.ToBytes(audit)));
     }
 

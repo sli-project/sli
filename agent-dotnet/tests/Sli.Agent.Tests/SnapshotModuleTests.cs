@@ -24,6 +24,31 @@ public sealed class SnapshotModuleTests : IDisposable
         : GpoSnapshotModule.Normalize(v["raw"]!.AsObject(), p, () => FamilyId);
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HealthCensusIsIndependentOfWhichControllersReturnedChecks(bool completed)
+    {
+        var scenario = Scenario("ad-full");
+        var raw = scenario["raw"]!;
+        raw["expected_dc_ids"] = new JsonArray(FamilyId.ToString(), CycleId.ToString());
+        raw["dc_enumeration_complete"] = completed;
+        raw["ldap_posture"] = new JsonObject();
+        raw["health"] = new JsonArray(new JsonObject
+        {
+            ["properties"] = new JsonObject { ["objectguid"] = FamilyId.ToString(), ["dnshostname"] = "dc.example.test" },
+            ["checks"] = new JsonObject { ["dns_state"] = "passed" },
+            ["replication_error"] = "replication_unavailable"
+        });
+        var health = Normalize(scenario, Policy())["ad_domain_health"].Data;
+        Assert.Equal(completed, health["scope"]!["dc_enumeration_complete"]!.GetValue<bool>());
+        Assert.True(JsonNode.DeepEquals(raw["expected_dc_ids"], health["scope"]!["expected_dc_ids"]));
+        var dc = Assert.Single(health["records"]!.AsArray(), r => r?["identity"]?["kind"]?.ToString() == "ad_computer")!;
+        Assert.Equal("passed", dc["attributes"]!["dns_state"]?.ToString());
+        Assert.Null(dc["attributes"]!["services_state"]);
+        Assert.Contains(dc["attributes"]!["health_error_codes"]!.AsArray(), code => code?.ToString() == "replication_unavailable");
+    }
+
+    [Theory]
     [InlineData("absent", "dns_no_records")]
     [InlineData("unreadable", "dns_name_error")]
     [InlineData("invalid_type", "dns_target_or_port_mismatch")]
