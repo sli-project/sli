@@ -51,7 +51,8 @@ internal static class HomeReviewChecks
                 // classification is normally populated later by Evaluate.
                 foreach (var row in current) row["serviceAccountType"] = AdInventoryRows.ServiceAccountType(row);
                 if (current.Any(row => row.Text("serviceAccountType") is not null || AdInventoryRows.Bool(row["enabled"]) == false))
-                    events = (await AdReviewChecks.EventsAsync(db, domains, true, ct, config, accountSources: sources)).Rows ?? [];
+                    events = (await AdReviewChecks.EventsAsync(db, domains, true, ct, config, accountSources: sources,
+                        homeAccounts: current)).Rows ?? [];
                 var settings = await AdJson.ReadAsync(db, "select value from platform_settings where key='ad.service_account_exceptions'", ct);
                 foreach (var entry in JsonNode.Parse(settings.FirstOrDefault().Text("value") ?? "[]")!.AsArray())
                 {
