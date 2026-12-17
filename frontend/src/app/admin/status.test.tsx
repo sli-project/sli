@@ -1129,11 +1129,17 @@ it.each(["en", "ru"] as const)("renders DC detection names without unresolved pa
     ].map(name => "qw." + name),
   ];
   vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent,
-    dc_detection_gaps: rules.map(rule => ({ rule, missing: [{ event_id: 5156, name: "filtering_platform_connection" }] })),
+    dc_detection_gaps: [
+      ...rules.map(rule => ({ rule, missing: [{ event_id: 5156, name: "filtering_platform_connection" }] })),
+      { rule: "qw.dcsync", missing: [{ event_id: 4662, name: "directory_changes" }] },
+      { rule: "qw.new-account-admin", missing: [{ event_id: 4720, name: "accounts" }] },
+    ],
   }]));
   renderPage();
   const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
   expect(table.getByText(locale === "en" ? /New ADWS clients/ : /Новые клиенты ADWS/)).toBeTruthy();
+  expect(table.getByText(/4662/).textContent).toContain(t("security.problems.presentation.dcsync_title"));
+  expect(table.getByText(/4720/).textContent).toContain(t("security.problems.presentation.new_admin_title"));
   const rows = table.getAllByText(/5156/);
   expect(rows).toHaveLength(rules.length);
   for (const row of rows) expect(row.textContent).not.toContain("{");

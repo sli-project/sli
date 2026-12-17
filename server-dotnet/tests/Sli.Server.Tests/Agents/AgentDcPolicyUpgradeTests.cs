@@ -242,6 +242,8 @@ public sealed class AgentDcPolicyUpgradeTests
         var delivered = dc.Channels.Where(pair => pair.Value).SelectMany(pair => catalog.EventIds(pair.Key))
             .Intersect(dc.AllowEventIds!).ToHashSet();
         var watch = inputs["qw.account-watch"];
+        Assert.Equal([4662], inputs[IdentityAttacks.DcSync]);
+        Assert.Equal([4720, 4728, 4732, 4756], inputs[IdentityAttacks.NewAdmin].Order());
         Assert.Contains(4769, watch);
         Assert.Empty(watch.Except(coreEvents.Intersect(delivered)));
         Assert.DoesNotContain(gaps, gap => gap!["rule"]!.ToString() == "qw.account-watch");
@@ -287,11 +289,16 @@ public sealed class AgentDcPolicyUpgradeTests
         string Reason(string rule) => Assert.Single(gaps, gap => gap!["rule"]!.ToString() == rule)!["missing"]![0]!["name"]!.ToString();
         Assert.Equal(DcAuditPlan.Adws, Reason("qw.dc-adws-client"));
         Assert.Equal(DcAuditPlan.DpapiBackupKey, Reason("qw.dc-dpapi-backup-key"));
+        Assert.DoesNotContain(gaps, gap => gap!["rule"]!.ToString() == IdentityAttacks.DcSync);
+        Assert.Equal("accounts", Reason(IdentityAttacks.NewAdmin));
         groups.Add(DcAuditPlan.DpapiBackupKey);
         agent["collection_policy"]![DcAuditPlan.BackupKeyConsent] = true;
         agent["windows_audit"]!["dc_settings"]!.AsArray().Add(new JsonObject {
             ["name"] = DcAuditPlan.DpapiBackupKey, ["state"] = "ok", ["enabled"] = true });
+        agent["windows_audit"]!["dc_settings"]!.AsArray().Add(new JsonObject {
+            ["name"] = DcAuditPlan.ReplicationRights, ["state"] = "missing", ["enabled"] = false });
         gaps = SetupCollectionHealth.DcDetectionGaps(agent, [], now)!;
+        Assert.Equal(DcAuditPlan.ReplicationRights, Reason(IdentityAttacks.DcSync));
         Assert.DoesNotContain(gaps, gap => gap!["rule"]!.ToString() == "qw.dc-dpapi-backup-key");
         Assert.Equal("System", Reason("qw.dc-log-cleared"));
         Assert.Equal("audit_policy_change", Reason("qw.dc-sacl-changed"));
