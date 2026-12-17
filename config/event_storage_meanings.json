@@ -1193,14 +1193,14 @@
           "max_length": 256
         },
         {
-          "name": "SerialNumber",
+          "name": "CertificateSerialNumber",
           "sources": [
             "SerialNumber"
           ],
           "max_length": 256
         },
         {
-          "name": "Reason",
+          "name": "RevocationReason",
           "sources": [
             "Reason"
           ],
@@ -1209,7 +1209,8 @@
       ],
       "target_fields": [
         "SerialNumber",
-        "RequestId"
+        "RequestId",
+        "Reason"
       ],
       "target_domain_fields": []
     },
@@ -1257,10 +1258,22 @@
             "Requester"
           ],
           "max_length": 256
+        },
+        {
+          "name": "TemplateName",
+          "sources": [
+            "CertificateTemplate",
+            "TemplateInternalName",
+            "TemplateName"
+          ],
+          "max_length": 256
         }
       ],
       "target_fields": [
-        "Requester"
+        "Requester",
+        "CertificateTemplate",
+        "TemplateInternalName",
+        "TemplateName"
       ],
       "target_domain_fields": []
     },
@@ -1286,15 +1299,28 @@
           "max_length": 256
         },
         {
-          "name": "SerialNumber",
+          "name": "CertificateSerialNumber",
           "sources": [
             "SerialNumber"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "TemplateName",
+          "sources": [
+            "CertificateTemplate",
+            "TemplateInternalName",
+            "TemplateName"
           ],
           "max_length": 256
         }
       ],
       "target_fields": [
-        "Requester"
+        "Requester",
+        "SerialNumber",
+        "CertificateTemplate",
+        "TemplateInternalName",
+        "TemplateName"
       ],
       "target_domain_fields": []
     },
@@ -1308,6 +1334,8 @@
         {
           "name": "TemplateName",
           "sources": [
+            "CertificateTemplate",
+            "TemplateInternalName",
             "TemplateName"
           ],
           "max_length": 256
@@ -1321,6 +1349,8 @@
         }
       ],
       "target_fields": [
+        "CertificateTemplate",
+        "TemplateInternalName",
         "TemplateName",
         "TemplateOID"
       ],
