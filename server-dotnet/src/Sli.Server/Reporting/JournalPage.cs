@@ -379,7 +379,7 @@ internal static partial class JournalPage
         if (hourlySingle)
         {
             pairWindows = HourRanges(from, to, $"""
-                and not exists (select from public.journal_codes625 code
+                and not exists (select from public.journal_codes629 code
                     where code.hour=ready.hour and code.bucket=slot.bucket and code.event_kind={singleKind}
                       and (not code.native or not code.usable))
                 """);
@@ -392,7 +392,7 @@ internal static partial class JournalPage
             // Leave that entire bucket to the original grouping query.
             pairWindows = HourRanges(from, to, $"""
                 and not exists (
-                    select from public.journal_codes625 code
+                    select from public.journal_codes629 code
                     left join servers recorder on recorder.id=code.server_id and recorder.domain_id=code.domain_id
                     left join domains d on d.id=code.domain_id
                     where code.hour=ready.hour and code.bucket=slot.bucket and code.event_kind=4776 and (
@@ -689,7 +689,7 @@ internal static partial class JournalPage
                 select null::bigint,4776,event.domain_id,true,event.events,'authentication',event.result,
                        null::text,null::text,null::text,event.computer,null::bit(145),event.service,
                        event.{(groupRepeats ? "groups_visible" : "events")}
-                from public.journal_codes625 event join journal_hours using(hour,bucket)
+                from public.journal_codes629 event join journal_hours using(hour,bucket)
                 join servers server on server.id=event.server_id and server.domain_id=event.domain_id
                 cross join lateral (select 'Security'::text as value) channel
                 {scope}{(scope.Length == 0 ? " where " : " and ")} event.event_kind=4776
@@ -1248,7 +1248,7 @@ internal static partial class JournalPage
                     , single_counts as (
                         select event.event_kind as event_id,event.events as event_count,event.result as journal_result,
                                event.service as action_service
-                        from public.journal_codes625 event join journal_hours using(hour,bucket)
+                        from public.journal_codes629 event join journal_hours using(hour,bucket)
                         join servers server on server.id=event.server_id and server.domain_id=event.domain_id
                         cross join lateral (select 'Security'::text as value) channel
                         {scope}{(scope.Length == 0 ? " where " : " and ")} event.event_kind={singleKind}
@@ -1997,7 +1997,7 @@ internal static partial class JournalPage
     // also keeps a completely unrefreshed period to a single range scan.
     private static string HourRanges(string from, string to, string eligible = "") => $"""
         journal_hours as materialized (
-            select ready.hour,slot.bucket from public.journal_clean_hours625 ready
+            select ready.hour,slot.bucket from public.journal_clean_hours629 ready
             cross join lateral generate_series(ready.hour,ready.hour+interval '50 minutes',interval '10 minutes') slot(bucket)
             where ready.hour>=date_trunc('hour',{from}::timestamptz,'UTC') and ready.hour<{to}
               and slot.bucket>={from} and slot.bucket<={to}::timestamptz-interval '10 minutes' {eligible}

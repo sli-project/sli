@@ -154,7 +154,7 @@ internal static partial class JournalPage
                     from exact_tail group by 1,2,3,4,5
                     union all
                     select hour,domain_id,server_id,result,workstation,events
-                    from public.journal_codes625 join journal_hours using(hour,bucket)
+                    from public.journal_codes629 join journal_hours using(hour,bucket)
                     where native and event_kind=any({logonKinds})
                 ) event
                 join servers server on server.id=event.server_id and server.domain_id=event.domain_id

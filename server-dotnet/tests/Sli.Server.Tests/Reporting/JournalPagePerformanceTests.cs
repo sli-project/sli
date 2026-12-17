@@ -273,7 +273,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         var hotScans = scans.Where(node => node["Relation Name"]!.ToString().StartsWith("event_hot_d", StringComparison.Ordinal)).ToArray();
         Assert.NotEmpty(hotScans);
         Assert.All(hotScans, node => Assert.Equal(expectedPartition, node.Text("Relation Name")));
-        Assert.Contains(scans, node => node.Text("Relation Name") == "journal_codes625");
+        Assert.Contains(scans, node => node.Text("Relation Name") == "journal_codes629");
         Assert.DoesNotContain(hotScans, node => RowsExamined(node) >= 400000);
 
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"Overview took {clock.Elapsed.TotalMilliseconds:F1} ms");
@@ -1123,7 +1123,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct);
-        var upgrade = await fixture.RollbackAfterAsync(624, ct);
+        var upgrade = await fixture.RollbackAfterAsync(627, ct);
         var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
         await using var db = await fixture.Pg.OpenAsync(ct);
         await using var seed = new NpgsqlCommand("""
@@ -1167,7 +1167,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         var rolled = await Read("summary", "&q=4776");
         var scans = plans.Statements.SelectMany(statement => PlanNodes(statement["Plan"]!))
             .Where(node => node.Number("Actual Loops") > 0).ToArray();
-        Assert.Contains(scans, node => node.Text("Relation Name") == "journal_codes625" && Number(node, "Actual Rows") > 0);
+        Assert.Contains(scans, node => node.Text("Relation Name") == "journal_codes629" && Number(node, "Actual Rows") > 0);
         Assert.DoesNotContain(scans, node => node.Text("Relation Name")?.StartsWith("event_hot_d", StringComparison.Ordinal) == true);
         foreach (string key in new[] { "filtered_count", "journal_counts", "journal_event_count", "journal_facets" })
             Assert.True(JsonNode.DeepEquals(raw[key], rolled[key]), key);

@@ -2,42 +2,42 @@ begin;
 select pg_advisory_xact_lock(hashtext('sli_journal_hourly550'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=624 and name='cold_idx_and_domain_cache')
-       or exists(select 1 from public.schema_migrations where version>=625) then
-        raise exception 'journal_codes625_preflight' using errcode='55000';
+       or not exists(select 1 from public.schema_migrations where version=627 and name='password_episode_freeze')
+       or exists(select 1 from public.schema_migrations where version>=629) then
+        raise exception 'journal_codes629_preflight' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
 
 -- Never publish transaction ids to the reader. A packet invalidates an hour
 -- in the same snapshot as its events, including late updates and deletes.
-create view public.journal_clean_hours625 as
+create view public.journal_clean_hours629 as
 select ready.hour from public.journal_hourly_ready550 ready
 where not exists (select from public.journal_hourly_dirty550 dirty where dirty.hour=ready.hour);
 
-create table public.journal_codes625(
+create table public.journal_codes629(
     hour timestamptz not null references public.journal_hourly_ready550(hour) on delete cascade,
     bucket timestamptz not null, domain_id bigint, server_id bigint, computer text, domain_label text,
     workstation boolean not null, native boolean not null,
     event_kind integer not null, result text, service boolean not null,
     events bigint not null, groups_visible bigint not null, usable boolean not null
 );
-create index journal_codes_hour625 on public.journal_codes625(hour,event_kind);
-revoke all on public.journal_clean_hours625,public.journal_codes625 from public;
-grant select on public.journal_clean_hours625,public.journal_codes625 to adlog_user;
+create index journal_codes_hour629 on public.journal_codes629(hour,event_kind);
+revoke all on public.journal_clean_hours629,public.journal_codes629 from public;
+grant select on public.journal_clean_hours629,public.journal_codes629 to adlog_user;
 
 -- Keep the existing lock, revision check, pruning and worker interface.
-alter function public.refresh_journal_hour550(timestamptz) rename to refresh_journal_outcomes625;
-revoke execute on function public.refresh_journal_outcomes625(timestamptz) from adlog_storage_lifecycle_worker;
+alter function public.refresh_journal_hour550(timestamptz) rename to refresh_journal_outcomes629;
+revoke execute on function public.refresh_journal_outcomes629(timestamptz) from adlog_storage_lifecycle_worker;
 create function public.refresh_journal_hour550(p_hour timestamptz) returns boolean
 language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
 begin
-    if not public.refresh_journal_outcomes625(p_hour) then return false; end if;
-    delete from public.journal_codes625 where hour=p_hour;
+    if not public.refresh_journal_outcomes629(p_hour) then return false; end if;
+    delete from public.journal_codes629 where hour=p_hour;
     -- Repeat keys span computers and recorders. Only combine a domain's
     -- groups when a single recorder and computer owns them. Irregular
     -- identity inputs send the hour through the full journal resolver.
-    insert into public.journal_codes625
+    insert into public.journal_codes629
     with inputs as materialized (
         select h.domain_id,(h.method->>'$server_id')::bigint as server_id,h.computer,s.role,
                coalesce(h.method#>>'{$origin,plugin_id}'='sli.workstations',false) as station,
@@ -81,7 +81,7 @@ begin
 
     -- The edge of a rolling day rarely coincides with a UTC hour. Keep
     -- the six repeat buckets of each hour separately for exact clipping.
-    insert into public.journal_codes625
+    insert into public.journal_codes629
     select p_hour,date_bin(interval '10 minutes',h.time_created_utc,timestamptz 'epoch'),
            h.domain_id,(h.method->>'$server_id')::bigint,h.computer,null,
            coalesce(h.method#>>'{$origin,plugin_id}'='sli.workstations',false),
@@ -109,6 +109,6 @@ grant execute on function public.refresh_journal_hour550(timestamptz) to adlog_s
 
 insert into public.journal_hourly_dirty550
 select hour,pg_current_xact_id() from public.journal_hourly_ready550 on conflict do nothing;
-insert into public.schema_migrations(version,name) values(625,'journal_codes');
+insert into public.schema_migrations(version,name) values(629,'journal_codes');
 reset role;
 commit;
