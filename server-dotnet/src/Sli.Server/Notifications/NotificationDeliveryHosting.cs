@@ -22,7 +22,7 @@ public sealed class NotificationDeliveryWorker(NotificationDatabase database,Smt
             await tx.CommitAsync(ct);
         }
         if(job is null)return false;
-        return job.Channel switch {"smtp"=>await smtp.ProcessClaimedAsync(job,CancellationToken.None),"telegram"=>await telegram.ProcessClaimedAsync(job,CancellationToken.None),_=>throw new InvalidOperationException("invalid_notification_channel")};
+        return job.Channel switch {"smtp"=>await smtp.ProcessClaimedAsync(job,CancellationToken.None),"telegram" or "syslog" or "webhook"=>await telegram.ProcessClaimedAsync(job,CancellationToken.None),_=>throw new InvalidOperationException("invalid_notification_channel")};
     }
 }
 public sealed record NotificationDeliveryOptions(bool Once);

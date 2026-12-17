@@ -12,7 +12,8 @@ const resultCodes = new Set(["simulated", "subscription_changed", "recipient_den
   "smtp_not_configured", "smtp_auth_failed", "smtp_rejected", "smtp_unavailable", "smtp_outcome_unknown",
   "telegram_not_configured", "telegram_auth_failed", "telegram_chat_denied", "telegram_rejected", "telegram_rate_limited", "telegram_unavailable", "telegram_outcome_unknown",
   "historical_replay", "history_import"]);
-export const resultLabel = (value: string | null) => value && resultCodes.has(value)
+export const resultLabel = (value: string | null) => value === "webhook_outcome_unknown" || value === "syslog_outcome_unknown"
+  ? t("notify.outbound.unknown") : value && resultCodes.has(value)
   ? t(`reports.v2.notifications.deliveries.columns.result_code.labels.${value}` as MessageKey) : "—";
 export const deliveryFinished = (state: string) => ["accepted", "failed", "blocked", "cancelled", "delivery_unknown", "dry_run"].includes(state);
 export function useNotificationTime() {
@@ -75,7 +76,7 @@ export function ChannelTest({ channel, enabled, subscriptions = [], destination,
   const error = mutation.error instanceof ApiResponseError && mutation.error.status === 403 ? t("notify.denied")
     : mutation.error instanceof ApiResponseError && mutation.error.status === 409 ? t("notify.conflict") : t("notify.testFailed", { channel: channelLabel });
   const send = () => {
-    if (!enabled || submitting.current || mutation.isPending || pending || (channel === "smtp" && !recipient)) return;
+    if (!enabled || submitting.current || mutation.isPending || pending || (channel !== "telegram" && !recipient)) return;
     submitting.current = true;
     if (job && deliveryFinished(item?.state ?? "")) setJob(undefined);
     mutation.mutate();
@@ -86,7 +87,7 @@ export function ChannelTest({ channel, enabled, subscriptions = [], destination,
       <Select label={t("notify.destination")} id="notify-test-recipient" value={recipient} disabled={!enabled || mutation.isPending || pending} onChange={(selectedValue) => { setSelected(selectedValue); setProblemId(crypto.randomUUID()); }}
         options={bindings.map((binding) => ({ value: binding.id, label: destination?.(binding) || "—" }))}/>
     </div> : null}
-    <Button disabled={!enabled || mutation.isPending || pending || (channel === "smtp" && !recipient)} onClick={send}>{t("notify.sendTest")}</Button>
+    <Button disabled={!enabled || mutation.isPending || pending || (channel !== "telegram" && !recipient)} onClick={send}>{t("notify.sendTest")}</Button>
     {mutation.isError ? <p role="alert">{error}</p> : null}
     {job ? result.isError ? <p role="alert">{t("notify.testResultFailed", { channel: channelLabel })} <Button onClick={() => void result.refetch()}>{t("notify.smtp.retry")}</Button></p>
       : <p role="status">{!item || !deliveryFinished(item.state) ? t("notify.telegram.waiting")

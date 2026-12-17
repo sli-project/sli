@@ -33,7 +33,8 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
     }
     public async Task<bool> ProcessClaimedAsync(NotificationJob job,CancellationToken ct)
     {
-        job=job with {Channel="telegram"};
+        bool outbound = job.Channel is "syslog" or "webhook";
+        if (!outbound) job=job with {Channel="telegram"};
         // Finish a claimed dispatch and its fenced DB transaction on shutdown.
         ct=CancellationToken.None;
         await using(var db=await database.OpenAsync(ct)) {
@@ -47,7 +48,7 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
             long owner=0;bool valid=false;
             await using(var cmd=new NpgsqlCommand("select owner_user_id,recipient_user_id,revision,enabled,channel from notification_subscriptions where id=@id for share",db,tx)) {
                 cmd.Parameters.AddWithValue("id",job.Subscription);await using var r=await cmd.ExecuteReaderAsync(ct);
-                if(await r.ReadAsync(ct)){owner=r.GetInt64(0);valid=r.GetInt64(1)==job.Recipient && r.GetInt64(2)==job.Revision && r.GetBoolean(3) && r.GetString(4)=="telegram";}
+                if(await r.ReadAsync(ct)){owner=r.GetInt64(0);valid=r.GetInt64(1)==job.Recipient && r.GetInt64(2)==job.Revision && r.GetBoolean(3) && r.GetString(4)==job.Channel && (!outbound || job.Kind is "test_problem" or "semantic_finding");}
             }
             await using(var cmd=new NpgsqlCommand("select id from notification_outbox where id=@id and state='sending' and lease_token=@token and lease_until>clock_timestamp() for update",db,tx)) {
                 cmd.Parameters.AddWithValue("id",job.Id);cmd.Parameters.AddWithValue("token",job.Lease);
@@ -75,7 +76,11 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
                 catch(Exception e) when(e is UnauthorizedAccessException or FormatException){valid=false;state="blocked";code="recipient_denied";}
                 catch(OperationCanceledException) when(ct.IsCancellationRequested){throw;}
                 catch {valid=false;state="retry";code="access_unavailable";}
-                if(valid) {
+                if (valid && outbound)
+                {
+                    (state, code) = await OutboundDelivery.DispatchAsync(db, tx, job, recipientAccess!, ct);
+                }
+                else if(valid) {
                     try {
                         bool enabled=false,cooling=false;string? secret=null,tls=null;long channelRevision=0;
                         await using(var cmd=new NpgsqlCommand("select enabled,tls_mode,secret_ref,next_delivery_at>clock_timestamp(),revision from notification_channels where kind='telegram' for update",db,tx)) {

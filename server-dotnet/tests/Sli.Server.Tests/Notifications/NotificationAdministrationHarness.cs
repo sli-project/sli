@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
@@ -63,9 +64,9 @@ internal sealed class NotificationRepositoryStub : INotificationAdministrationRe
         [{"id":"00000000-0000-0000-0000-000000000007","owner_user_id":7,"recipient_user_id":7,"channel":"telegram","enabled":true,"revision":1,"updated_at":"2026-01-01T00:00:00Z"}]
         """)!.AsArray();
     public JsonObject Channel(string kind) => new() { ["kind"] = kind, ["enabled"] = Enabled, ["revision"] = Revision,
-        ["tls_mode"] = "tls", ["secret_ref"] = NotificationInput.SecretRefs[kind], ["state"] = "not_configured", ["updated_at"] = "2026-01-01T00:00:00Z" };
+        ["tls_mode"] = "tls", ["secret_ref"] = kind switch { "syslog" => "", "webhook" => "SLI_NOTIFY_WEBHOOK_SECRET", _ => NotificationInput.SecretRefs[kind] }, ["state"] = "not_configured", ["updated_at"] = "2026-01-01T00:00:00Z" };
     private void Read(string op) { Operations.Add(op); if (Throw) throw new IOException("synthetic private diagnostic"); }
-    public Task<JsonArray> ChannelsAsync(CancellationToken ct) { Read("channels"); return Task.FromResult(new JsonArray(Channel("smtp"), Channel("telegram"))); }
+    public Task<JsonArray> ChannelsAsync(CancellationToken ct) { Read("channels"); return Task.FromResult(new JsonArray(Channel("smtp"), Channel("telegram"), Channel("syslog"), Channel("webhook"))); }
     public Task<JsonArray> SubscriptionsAsync(CancellationToken ct) { Read("subscriptions"); return Task.FromResult(Subscriptions.DeepClone().AsArray()); }
     public Task<JsonObject> WorkspaceAsync(Principal actor, NotificationWorkspaceQuery query, ProblemAccess? problems, bool configure, string language, CancellationToken ct)
     {
@@ -90,6 +91,11 @@ internal sealed class NotificationRepositoryStub : INotificationAdministrationRe
     public Task TelegramChannelAsync(Principal actor, bool enabled, string op, string phase, CancellationToken ct) { Read("telegram:" + op + ":" + phase); Enabled = enabled; Revision++; return Task.CompletedTask; }
     public Task<JsonObject?> LatestTelegramTestAsync(long user, CancellationToken ct) { Read("test:latest"); return Task.FromResult<JsonObject?>(null); }
     public Task<JsonObject> SmtpStatusAsync(Func<JsonObject, Task<JsonObject>> read, CancellationToken ct) { Read("smtp:status:locked"); return read(Channel("smtp")); }
+    public async Task SaveOutboundAsync(Principal actor, string kind, JsonObject body, Func<Task> publish, CancellationToken ct)
+    {
+        await publish();
+        Revision++;
+    }
     public async Task<long> SmtpSaveAsync(Principal actor, JsonObject metadata, Func<Task> bind, Func<long, Task> publish, CancellationToken ct)
     {
         Read("smtp:save:reserve"); if (metadata["revision"]!.GetValue<long>() != Revision) throw NotificationException.Setup("smtp_setup_conflict");
@@ -98,6 +104,17 @@ internal sealed class NotificationRepositoryStub : INotificationAdministrationRe
 }
 internal sealed class NotificationHarness : IAsyncDisposable
 {
+    public List<string> Logs { get; } = new();
+    private sealed class Capture(List<string> logs) : ILoggerProvider, ILogger
+    {
+        public ILogger CreateLogger(string categoryName) => this;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel level) => true;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        { lock (logs) logs.Add(formatter(state, exception) + exception); }
+        public void Dispose() { }
+    }
+
     public NotificationMemoryFiles Files = new(); public NotificationBotStub Bot = new(); public NotificationRepositoryStub Repository = new(); public NotificationRecipientsStub Recipients = new();
     public NotificationSetupService Service; public NotificationSetupStub Client;
     public Principal Principal = new("session", 7, "admin", "synthetic");
@@ -128,7 +145,7 @@ internal sealed class NotificationHarness : IAsyncDisposable
             var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Sli:AuthRequired"] = "true" }).Build();
             host = await new HostBuilder().ConfigureWebHost(web => web.UseTestServer().ConfigureServices(s =>
             {
-                s.AddRouting(); s.AddLogging(); s.AddSingleton<IConfiguration>(config); s.AddSingleton(new AuthRequestPolicy(config)); s.AddSingleton(new TransportGate(config));
+                s.AddRouting(); s.AddLogging(builder => builder.AddProvider(new Capture(Logs))); s.AddSingleton<IConfiguration>(config); s.AddSingleton(new AuthRequestPolicy(config)); s.AddSingleton(new TransportGate(config));
                 s.AddSingleton<IPrincipalAuthenticator>(new Auth(this)); s.AddSingleton<IAccessFactsRepository>(new Facts(this));
                 s.AddSingleton<INotificationAdministrationRepository>(Repository); s.AddSingleton<INotificationRecipientAccess>(Recipients); s.AddSingleton<INotificationSetupClient>(Client); s.AddScoped<NotificationAdministration>();
             }).Configure(app => { app.UseRouting(); app.UseEndpoints(e => { e.MapNotificationAdministration(); e.MapFallback(c => { c.Response.StatusCode = 501; return Task.CompletedTask; }); }); })).StartAsync();

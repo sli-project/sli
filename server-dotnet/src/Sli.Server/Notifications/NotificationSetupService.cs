@@ -94,7 +94,8 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
             {
                 config = JsonNode.Parse(files.Read("telegram.json"))!.AsObject();
                 if (config["base_url"] is not JsonValue value || !value.TryGetValue<string>(out _) || config["recipients"] is not JsonObject ||
-                    config.Any(p => p.Key is not ("base_url" or "recipients" or "names" or "proxy_url"))) throw new FormatException();
+                    config.Any(p => p.Key is not ("base_url" or "recipients" or "names" or "proxy_url" or "outbound")) ||
+                    config.ContainsKey("outbound") && config["outbound"] is not JsonObject) throw new FormatException();
                 if (!config.ContainsKey("names")) config["names"] = new JsonObject();
                 if (config["names"] is not JsonObject names || names.Any(p => p.Value is not JsonValue v || !v.TryGetValue<string>(out var s) || s.EnumerateRunes().Count() > 128)) throw new FormatException();
             }
@@ -165,6 +166,13 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
         long user;
         try { user = NotificationInput.Positive(body, "user_id", long.MaxValue); }
         catch { throw NotificationException.Setup("telegram_setup_failed"); }
+        if (action is "outbound_status" or "outbound_save")
+        {
+            var shared = TelegramConfig();
+            var response = OutboundSetup.Handle(shared, action, body, BaseUrl());
+            if (action == "outbound_save") WriteTelegram(shared);
+            return response;
+        }
         using var weeklyFence = native &&
             action is ("token" or "bind" or "proxy" or "weekly_binding" or "weekly_begin" or "weekly_confirm" or "weekly_revoke")
             ? files.LockWeeklyBinding(exclusive: action != "weekly_binding") : null;
