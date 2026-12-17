@@ -137,7 +137,34 @@ public sealed class AgentUpdateDatabaseTests
     }
     private sealed class FailAudit:IAgentControlAudit
     {public Task AppendAsync(NpgsqlConnection db,NpgsqlTransaction tx,string action,string actor,string target,object details,CancellationToken ct)=>throw new InvalidOperationException("synthetic update audit failure");}
-    private static CertificateRequest CaRequest(string name,ECDsa key,int path) {
+    internal static async Task<X509Certificate2> AddMemberAsync(NpgsqlConnection db, AgentIssuingCa ca, Guid wave,
+        string digest, CancellationToken ct)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        Guid agent = Guid.NewGuid(), host = Guid.NewGuid();
+        var cert = ca.Issue(new CertificateRequest($"CN={host}", key, HashAlgorithmName.SHA256), agent, host);
+        await using var seed = new NpgsqlCommand("""
+            insert into sli_agents(id,host_id,key_fingerprint) values(@id,@host,@key);
+            insert into sli_agent_certificates(agent_id,serial,fingerprint,not_before,not_after)
+                values(@id,@serial,@fp,@before,@after);
+            insert into sli_agent_update_wave_members(wave_id,agent_id,package_sha256,batch_number,state,
+                reason,reserved,issued_at,reported_at)
+                values(@wave,@id,@hash,1,'failed','agent_update_download_failed',false,now(),now())
+            """, db);
+        seed.Parameters.AddWithValue("id", agent);
+        seed.Parameters.AddWithValue("host", host);
+        seed.Parameters.AddWithValue("key", Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo())));
+        seed.Parameters.AddWithValue("serial", cert.SerialNumber.TrimStart('0').ToLowerInvariant());
+        seed.Parameters.AddWithValue("fp", Convert.ToHexStringLower(SHA256.HashData(cert.RawData)));
+        seed.Parameters.AddWithValue("before", cert.NotBefore.ToUniversalTime());
+        seed.Parameters.AddWithValue("after", cert.NotAfter.ToUniversalTime());
+        seed.Parameters.AddWithValue("wave", wave);
+        seed.Parameters.AddWithValue("hash", digest);
+        await seed.ExecuteNonQueryAsync(ct);
+        return cert;
+    }
+
+    internal static CertificateRequest CaRequest(string name,ECDsa key,int path) {
         var request=new CertificateRequest(name,key,HashAlgorithmName.SHA256);request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true,true,path,true));
         request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign|X509KeyUsageFlags.CrlSign,true));
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.2") },false));return request;
