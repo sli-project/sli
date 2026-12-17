@@ -644,20 +644,19 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const loadFailure = journalText(values.q ? "search_failed" : "load_failed");
   const failed = data.isError && !data.isFetchNextPageError || first?.state === "error";
   const histogram = overview && first?.state !== "empty" && first?.items.length ? first.histogram : undefined;
-  const codeCounts = new Map<string, { code: string; title: string; count: number }>();
-  const hostCounts = new Map<string, number>();
+  const facets = failed || first?.state === "denied" || summaryFailed ? undefined
+    : (needsSummary ? summary.data : first)?.journal_facets;
+  const codeTitles = new Map<string, string>();
+  const hosts = new Set<string>();
   for (const row of rows) {
-    if (row.code) {
-      const cur = codeCounts.get(row.code) ?? { code: row.code, title: row.title || row.code, count: 0 };
-      cur.count += Math.max(1, row.count);
-      codeCounts.set(row.code, cur);
-    }
-    if (row.computer && !row.multipleComputers) {
-      hostCounts.set(row.computer, (hostCounts.get(row.computer) ?? 0) + Math.max(1, row.count));
-    }
+    if (row.code && !codeTitles.has(row.code)) codeTitles.set(row.code, row.title || row.code);
+    if (row.computer && !row.multipleComputers) hosts.add(row.computer);
   }
-  const topCodes = [...codeCounts.values()].sort((a, b) => b.count - a.count).slice(0, 5);
-  const topHosts = [...hostCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const topFacets = (counts: Record<string, number> | undefined, labels: Iterable<string>) => counts
+    ? Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 5)
+    : Array.from(labels).slice(0, 5).map((label) => [label, undefined] as const);
+  const topCodes = topFacets(facets?.event_codes, codeTitles.keys());
+  const topHosts = topFacets(facets?.computers, hosts);
   const showFacets = rows.length > 0 && !finding && (topCodes.length > 0 || topHosts.length > 0);
   return <Tabs items={tabs} active={active} onChange={(key) => change({ ...values, view: key })}>
     <ReportLayout title={definition.title} domain={typeof values.domain === "string" ? values.domain : undefined}
@@ -707,22 +706,23 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
             from={windowBounds.from} to={windowBounds.to}/>}
         {showFacets ? (
           <section className="sli-ds-flagship-grid-2" data-journal-facets aria-label={t("flagship.journal.facets")}>
-            <FlagshipCard title={t("flagship.journal.eventIds")} count={formatNumber(codeCounts.size)}>
+            <FlagshipCard title={t("flagship.journal.eventIds")} count={facets?.event_codes ? formatNumber(Object.keys(facets.event_codes).length) : EMPTY_VALUE}>
               <div className="sli-ds-matrix">
-                {topCodes.map((item) => {
-                  const pressed = String(values.event_code ?? "") === item.code;
+                {topCodes.map(([code, count]) => {
+                  const title = codeTitles.get(code) ?? code;
+                  const pressed = String(values.event_code ?? "") === code;
                   return (
-                    <button key={item.code} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
-                      aria-pressed={pressed} title={item.title !== item.code ? `${item.code} — ${item.title}` : item.code}
-                      onClick={() => change({ ...values, event_code: pressed ? "" : item.code })}>
-                      <span className="sli-ds-matrix__label sli-ds-mono">{`ID ${item.code}`}</span>
-                      <span className="sli-ds-matrix__num">{formatNumber(item.count)}</span>
+                    <button key={code} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
+                      aria-pressed={pressed} title={title !== code ? `${code} — ${title}` : code}
+                      onClick={() => change({ ...values, event_code: pressed ? "" : code })}>
+                      <span className="sli-ds-matrix__label sli-ds-mono">{`ID ${code}`}</span>
+                      <span className="sli-ds-matrix__num">{formatNumber(count)}</span>
                     </button>
                   );
                 })}
               </div>
             </FlagshipCard>
-            <FlagshipCard title={t("flagship.journal.hosts")} count={formatNumber(hostCounts.size)}>
+            <FlagshipCard title={t("flagship.journal.hosts")} count={facets?.computers ? formatNumber(Object.keys(facets.computers).length) : EMPTY_VALUE}>
               <div className="sli-ds-matrix">
                 {topHosts.map(([host, cnt]) => {
                   const pressed = String(values.computer ?? "") === host;

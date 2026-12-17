@@ -200,6 +200,7 @@ export type ReportResultDto = {
   series: Record<string, unknown>;
   journal_counts?: Record<string, number>;
   journal_event_count?: number;
+  journal_facets?: { event_codes: Record<string, number>; computers: Record<string, number> };
   journal_summary_pending?: boolean;
   journal_change_count?: number;
   histogram?: { interval: "hour" | "day"; buckets: Array<{ at: string; success: number; failure: number }> };
