@@ -1209,6 +1209,211 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             .Sum(bucket => bucket.Number("success") + bucket.Number("failure")));
     }
 
+    [Fact]
+    public async Task Pairing_requires_unique_mutual_neighbours_and_prefers_a_known_address()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+            select 720000+n,@end-interval '30 seconds'+ms*interval '1 ms',kind,1,name,'dc01.example.test',
+                   jsonb_build_object('$server_id',900001,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                       '$principals',jsonb_build_object('TargetUserName',name,'IpAddress',address)),
+                   '{"Status":"0xc000006a"}','{}'
+            from (values
+                (1,0,4625,'exact','192.0.2.1'),(2,1,4776,'exact',null),(3,2000,4776,'exact','192.0.2.1'),
+                (4,0,4625,'conflict','192.0.2.1'),(5,1,4776,'conflict',null),(6,900,4625,'conflict','192.0.2.2'),
+                (7,0,4625,'duplicate',null),(8,0,4625,'duplicate',null),(9,1,4776,'duplicate',null),
+                (10,0,4625,'tie',null),(11,-100,4776,'tie',null),(12,100,4776,'tie',null),
+                (13,0,4625,'outside',null),(14,2001,4776,'outside',null),
+                (15,0,4625,'mutual',null),(16,1,4776,'mutual',null),(17,3,4625,'mutual',null)
+            ) samples(n,ms,kind,name,address)
+            """, db);
+        seed.Parameters.AddWithValue("end", end);
+        await seed.ExecuteNonQueryAsync(ct);
+        await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var page = await ReadAsync(session, Options with { PageOnly = true }, end.AddMinutes(-1), end, end.AddDays(-14), ct);
+        var items = page.Array("items");
+        Assert.Equal(new long[] { 720001, 720015 }, items.Where(row => row.Number("journal_source_count") == 2)
+            .Select(row => row.Number("id")).Order());
+        Assert.Equal(Enumerable.Range(1, 17).Except([3, 16]).Select(n => 720000L + n),
+            items.Select(row => row.Number("id")).Order());
+    }
+
+    [Fact]
+    public Task Mixed_day_preserves_journal_pages() => MixedDayAsync(false);
+
+    [Fact(Explicit = true)]
+    public Task Mixed_day_at_stand_volume() => MixedDayAsync(true);
+
+    private async Task MixedDayAsync(bool volume)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero).AddHours(-5).AddMinutes(24);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        int burst = volume ? 76 : 12;
+        await using var seed = new NpgsqlCommand("""
+            insert into servers(id,domain_id,hostname,fqdn,role) values (900002,1,'pc01','pc01.example.test','workstation');
+            select public.create_failed_logon_partitions535((@end at time zone 'UTC')::date);
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,finding_id,attempts,first_at,last_at,samples)
+            select date_trunc('hour',@end,'UTC'),1,900001,'dc01.example.test',4625,'192.0.2.'||n,900001,20,
+                   @end-interval '5 minutes',@end-interval '3 minutes','[]'
+            from generate_series(1,4) n;
+            insert into findings(id,fingerprint,rule_code,title,status,severity,source,evidence_count,first_seen_utc,last_seen_utc)
+            select 910000+n,'semantic:'||encode(sha256(('old-'||n)::bytea),'hex'),'synthetic-old','Old finding','new','low',
+                   'synthetic-journal',1,(@end-interval '30 days')::text,(@end-interval '2 days')::text
+            from generate_series(1,@old) n;
+            insert into semantic_security_scenarios(scenario_id,scenario_kind,result_class,identity_key,scenario_key,partition_key,
+                strict_keys_json,merge_window_seconds,title,explanation,first_seen_utc,last_seen_utc,risk_class)
+            select md5('old-scenario-'||n)::uuid,'synthetic','control_gap',sha256(('identity-'||n)::bytea),
+                sha256(('scenario-'||n)::bytea),'old-'||n,'{}',300,'Old','Synthetic',@end-interval '2 days',@end-interval '2 days','low'
+            from generate_series(1,@old) n;
+            insert into semantic_control_health_observations(observation_id,observation_key,control_id,partition_key,coverage_status,
+                reason,observed_at_utc,source_reference)
+            select md5('old-observation-'||n)::uuid,sha256(('observation-'||n)::bytea),'synthetic','old-'||n,'unknown',
+                'Old',@end-interval '2 days','old-'||n from generate_series(1,@old) n;
+            insert into semantic_risk_evaluation_jobs(job_id,policy_id,policy_version,source_kind,control_health_id,source_reference,
+                evaluation_mode,idempotency_key,evaluation_status,completed_at)
+            select md5('old-job-'||n)::uuid,'synthetic-journal',1,'control_health',md5('old-observation-'||n)::uuid,
+                (md5('old-observation-'||n)::uuid)::text,'enabled',sha256(('job-'||n)::bytea),'completed',now()
+            from generate_series(1,@old) n;
+            insert into semantic_risk_evaluation_results(job_id,scenario_id,evaluation_mode,risk_class,raw_score,display_score,
+                hard_critical,confidence,confidence_score,coverage_status,evaluation_ms)
+            select md5('old-job-'||n)::uuid,md5('old-scenario-'||n)::uuid,'enabled','low',1,1,false,'low',1,'unknown',1
+            from generate_series(1,@old) n;
+            insert into semantic_finding_publications(scenario_id,finding_id,first_job_id,finding_fingerprint,published_evidence_count)
+            select md5('old-scenario-'||n)::uuid,910000+n,md5('old-job-'||n)::uuid,'semantic:'||encode(sha256(('old-'||n)::bytea),'hex'),1
+            from generate_series(1,@old) n;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            -- 6,840 rows at volume. Mix exact timestamp duplicates with
+            -- millisecond-resolution bursts and equal-distance ties.
+            select 700000+n,@end-interval '35 minutes'-
+                   (case when n/@burst%10=0 then n else n/8*8 end)*interval '50 milliseconds',
+                   case when n%2=0 then 4625 else 4776 end,
+                   1,name,'192.0.2.10','dc01.example.test',
+                   jsonb_build_object('$server_id',900001,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                       '$principals',jsonb_build_object('TargetUserName',name,'IpAddress','192.0.2.10')),
+                   '{"Status":"0xc000006a"}','{"LogonType":"3","Workstation":"client01"}'
+            from generate_series(0,90*@burst-1) n
+            cross join lateral (select 'burst-'||(n/@burst) as name) account;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 800000+n,@end-interval '2 hours'-n*interval '10 minutes',4624,1,'dc01.example.test',
+                   '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+            from generate_series(1,130) n;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 810000+n,@end-n*interval '1 minute',4688,1,'pc01.example.test',
+                   jsonb_strip_nulls(jsonb_build_object('$server_id',900002,'$channel','Security',
+                      '$provider',case when n=1 then 'Other' end)),'{}','{}'
+            from generate_series(1,2) n;
+            """, db) { CommandTimeout = 0 };
+        seed.Parameters.AddWithValue("end", end);
+        seed.Parameters.AddWithValue("old", volume ? 617 : 3);
+        seed.Parameters.AddWithValue("burst", burst);
+        await seed.ExecuteNonQueryAsync(ct);
+        await using var host = await StartOverviewHost(SearchConnections(fixture));
+        string overview = OverviewPath(end);
+        string rows = overview.Replace("&journal_part=overview", "", StringComparison.Ordinal);
+        async Task<JsonObject> Read(string path)
+        {
+            using var response = await host.Client.GetAsync(path, ct);
+            var body = await ReportFixture.Body(response);
+            Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+            return body;
+        }
+        // Neither the native process stream nor refreshing clean hours may
+        // change any response field, including access, links and cursors.
+        async Task<List<JsonObject>> RawPages(string path)
+        {
+            var pages = new List<JsonObject>();
+            string next = path;
+            while (true)
+            {
+                var page = await Read(next);
+                pages.Add(page);
+                if (!page.Flag("has_more")) return pages;
+                Assert.InRange(pages.Count, 1, 10);
+                Assert.NotEmpty(page.Text("next_cursor"));
+                next = path + "&cursor=" + Uri.EscapeDataString(page.Text("next_cursor"));
+            }
+        }
+        var rawRows = await RawPages(rows);
+        var rawOverview = await RawPages(overview);
+
+        seed.CommandText = """
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 1000000+n,@end-interval '24 hours'+n*interval '24 hours'/@stream,4688,1,'pc01.example.test',
+                   '{"$server_id":900002,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$origin":{"plugin_id":"sli.workstations"}}',
+                   '{}','{"NewProcessName":"synthetic.exe"}'
+            from generate_series(0,@stream-1) n;
+            select public.refresh_journal_hour550(hour)
+            from (select distinct hour from public.journal_hourly_dirty550
+                  where hour<date_trunc('hour',@end,'UTC')-interval '1 hour') pending;
+            analyze event_hot;
+            analyze findings;
+            """;
+        seed.Parameters.AddWithValue("stream", volume ? 246000 : 240);
+        await seed.ExecuteNonQueryAsync(ct);
+        seed.CommandText = """
+            select count(distinct hour) from public.journal_hourly_dirty550
+            where hour>=date_trunc('hour',@end,'UTC')-interval '24 hours' and hour<@end
+            """;
+        Assert.Equal(2L, await seed.ExecuteScalarAsync(ct));
+        foreach (var (path, expected, target) in new[] { (rows, rawRows, 500), (overview, rawOverview, 800) })
+        {
+            var clock = Stopwatch.StartNew();
+            var page = await Read(path);
+            clock.Stop();
+            output.WriteLine(FormattableString.Invariant($"Journal {(path == rows ? "rows" : "overview")} {clock.Elapsed.TotalMilliseconds:F1} ms"));
+            if (volume) Assert.InRange(clock.Elapsed.TotalMilliseconds, 0, target);
+            Assert.True(page["access"]!["allowed"]!.GetValue<bool>());
+            if (path == overview)
+            {
+                var buckets = page["histogram"].Array("buckets");
+                Assert.Equal(130, buckets.Sum(bucket => bucket.Number("success")));
+                Assert.Equal(90 * burst + 83, buckets.Sum(bucket => bucket.Number("failure")));
+                var problem = Assert.Single(page.Array("items"), row => row?["journal_problem"] is not null);
+                Assert.Equal(900001, problem!["journal_problem"].Number("id"));
+                Assert.Equal(81, problem.Number("event_count"));
+            }
+            else
+            {
+                Assert.Null(page["histogram"]);
+                Assert.Contains(page.Array("items"), row => row.Number("journal_finding_id") == 900001);
+            }
+            var seen = new HashSet<long>();
+            long witnesses = 0;
+            int pages = 0;
+            while (true)
+            {
+                Assert.True(JsonNode.DeepEquals(expected[pages], page), $"Journal response changed on page {pages + 1}");
+                foreach (var item in page.Array("items"))
+                {
+                    if (item?["id"] is null) continue;
+                    long id = item.Number("id");
+                    Assert.True(seen.Add(id), $"Duplicate journal row {id}");
+                    if (id is >= 700000 and < 800000) witnesses += item.Number("journal_source_count");
+                }
+                pages++;
+                if (!page.Flag("has_more")) break;
+                Assert.InRange(pages, 1, 10);
+                page = await Read(path + "&cursor=" + Uri.EscapeDataString(page.Text("next_cursor")));
+            }
+            Assert.Equal(expected.Count, pages);
+            Assert.Equal(90 * burst, witnesses);
+            Assert.True(pages >= 3);
+            Assert.Contains(810001, seen);
+            Assert.Contains(810002, seen);
+            Assert.Equal(Enumerable.Range(800001, 130).Select(id => (long)id), seen.Where(id => id is > 800000 and < 810000).Order());
+        }
+    }
+
     [Fact(Explicit = true)]
     public async Task Stand_volume_validation_search_counts_the_entire_day()
     {
