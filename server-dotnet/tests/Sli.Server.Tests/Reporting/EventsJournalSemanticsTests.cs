@@ -132,6 +132,26 @@ public sealed class EventsJournalSemanticsTests
     static JsonObject Row(JsonObject body) => Assert.Single(body["items"]!.AsArray())!.AsObject();
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Directory_object_is_the_participant_and_keeps_the_initiator(bool collapse)
+    {
+        var fixture = new Fixture();
+        var change = O("""
+            {"id":5,"event_id":5141,"domain_id":2,"server_id":1,"channel":"Security",
+             "provider_name":"Microsoft-Windows-Security-Auditing","journal_server_role":"domain_controller",
+             "time_created_utc":"2026-10-01T12:00:00Z","actor":"operator","journal_initiator":"operator",
+             "target":"55555555-1111-4222-9000-555555555559","template_cn":"sli-test-tpl"}
+            """);
+        fixture.Page.Rows = [change];
+        fixture.Evidence.Rows = [change, new JsonObject { ["id"] = 1 }];
+        var row = Row(await fixture.Query(collapse: collapse));
+        Assert.Equal("sli-test-tpl", row["participant"]!.ToString());
+        Assert.Equal("sli-test-tpl", row["journal_account"]!.ToString());
+        Assert.Equal("operator", row["on_behalf"]!.ToString());
+    }
+
+    [Theory]
     [InlineData(true, true, 41)]
     [InlineData(true, false, 32)]
     [InlineData(false, true, null)]

@@ -567,6 +567,7 @@ internal static partial class JournalPage
                        event.fields->'failed_logon_finding_id' as journal_failed_logon_finding,
                        origin.computer as journal_computer,server.role as journal_server_role,
                        event.method->'$origin'->>'plugin_id' as journal_module_id,
+                       {Ad.DomainChangeNames.Projection},
                        case when {ServiceControl("event.channel", "event.provider_name", "event.event_id")}
                            then left(nullif(btrim(coalesce(event.fields->>'ServiceName',event.fields->>'param1')),'-'),256)
                        end as journal_service_name,
@@ -1467,6 +1468,12 @@ internal static partial class JournalPage
                     ["module_id"] = storedRow["journal_module_id"]?.DeepClone(),
                     ["server_role"] = storedRow["journal_server_role"]?.DeepClone(),
                 };
+                if (accounts && storedRow.Number("event_id") is 5136 or 5137 or 5141)
+                {
+                    item["_journal_origin"]!["directory_target"] = storedRow["target"]?.DeepClone();
+                    item["_journal_origin"]!["template_cn"] = storedRow["template_cn"]?.DeepClone();
+                    item["_journal_origin"]!["policy_guid"] = storedRow["policy_guid"]?.DeepClone();
+                }
                 if (storedRow["_journal_members"] is JsonArray members)
                     item["_journal_members"] = members.DeepClone();
                 item["journal_action"] = storedRow["journal_action"]?.DeepClone();
