@@ -166,7 +166,10 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
                 try { return await session.QueryAsync(sql, values, ct); }
                 finally
                 {
-                    string stage = sql.StartsWith("with short_events", StringComparison.Ordinal) ? "window rows"
+                    string stage = IsOverviewPage(sql) ? "overview page"
+                        : sql.StartsWith("with retained_validation", StringComparison.Ordinal) ? "validation totals"
+                        : sql.StartsWith("with short_events as not materialized", StringComparison.Ordinal) ? "overview metadata"
+                        : sql.StartsWith("with short_events", StringComparison.Ordinal) ? "window rows"
                         : sql.StartsWith("select greatest", StringComparison.Ordinal) ? "seek"
                         : sql.StartsWith("select max(time_created_utc) as window_event", StringComparison.Ordinal) ? "remaining text windows"
                         : sql.StartsWith("set local", StringComparison.Ordinal) ? "setup" : "recorder lookup";
@@ -270,7 +273,8 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         var hotScans = scans.Where(node => node["Relation Name"]!.ToString().StartsWith("event_hot_d", StringComparison.Ordinal)).ToArray();
         Assert.NotEmpty(hotScans);
         Assert.All(hotScans, node => Assert.Equal(expectedPartition, node.Text("Relation Name")));
-        Assert.Contains(hotScans, node => node.Text("Node Type") == "Index Only Scan" && RowsExamined(node) >= 400000);
+        Assert.Contains(scans, node => node.Text("Relation Name") == "journal_codes629");
+        Assert.DoesNotContain(hotScans, node => RowsExamined(node) >= 400000);
 
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"Overview took {clock.Elapsed.TotalMilliseconds:F1} ms");
 
@@ -422,10 +426,12 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         if (warm) Assert.True(times[0] <= 2 * times[1], $"First {times[0]:F1} ms, warm {times[1]:F1} ms");
     }
 
-    private static Task<ReportFixture.Host> StartOverviewHost(IPostgresConnectionFactory connections)
+    private static Task<ReportFixture.Host> StartOverviewHost(IPostgresConnectionFactory connections, ITestOutputHelper? timings = null)
     {
         var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
-        var reader = new EventsJournalReader(new ReportRunner(new ReportDatabase(connections)), new ReportFixture.FactsRepo(facts),
+        IReportDatabase reports = new ReportDatabase(connections);
+        if (timings is not null) reports = new SearchTimings(reports, timings);
+        var reader = new EventsJournalReader(new ReportRunner(reports), new ReportFixture.FactsRepo(facts),
             new SemanticDatabase(connections), null!);
         return ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
     }
@@ -1111,6 +1117,98 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         }
     }
 
+    [Fact]
+    public async Task Refreshed_hours_match_the_raw_journal_and_late_imports_are_immediately_visible()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var upgrade = await fixture.RollbackAfterAsync(627, ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            insert into servers(id,domain_id,hostname,fqdn,role) values(900001,1,'dc01','dc01.example.test','domain_controller');
+            insert into storage_v2_channel(value) values ('Security') on conflict do nothing;
+            select create_event_storage_partitions((@end at time zone 'UTC')::date-1,(@end at time zone 'UTC')::date);
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 700000+n,@end-n*interval '1 minute',4776,1,
+                   case when n%5=0 then 'machine$' when n%2=0 then 'user' else 'USER' end,
+                   'client01','dc01.example.test',
+                   '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                   jsonb_build_object('Status',case when n%3=0 then '0x0' else '0xc000006a' end),
+                   '{"Workstation":"client01"}'
+            from generate_series(1,1439) n;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 720001,time_created_utc,4720,domain_id,actor,source,computer,method,outcome,fields
+            from event_hot where event_id=700001;
+            select public.refresh_journal_hour550(@end-interval '1 hour')
+            """, db);
+        seed.Parameters.AddWithValue("end", end);
+        await seed.ExecuteNonQueryAsync(ct);
+        await fixture.Pg.ApplyMigrationsAsync(upgrade, ct);
+        var plans = new PlannedConnections(fixture);
+        await using var host = await StartOverviewHost(plans);
+        async Task<JsonObject> Read(string part, string filter = "")
+        {
+            plans.Statements.Clear();
+            using var response = await host.Client.GetAsync(OverviewPath(end, part) + filter, ct);
+            var body = await ReportFixture.Body(response);
+            Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+            return body;
+        }
+        var raw = await Read("summary", "&q=4776");
+        var single = await Read("summary", "&q=4720");
+        var overview = await Read("overview");
+        seed.CommandText = """
+            select public.refresh_journal_hour550(hour)
+            from (select distinct hour from public.journal_hourly_dirty550) pending
+            """;
+        await seed.ExecuteNonQueryAsync(ct);
+        var rolled = await Read("summary", "&q=4776");
+        var scans = plans.Statements.SelectMany(statement => PlanNodes(statement["Plan"]!))
+            .Where(node => node.Number("Actual Loops") > 0).ToArray();
+        Assert.Contains(scans, node => node.Text("Relation Name") == "journal_codes629" && Number(node, "Actual Rows") > 0);
+        Assert.DoesNotContain(scans, node => node.Text("Relation Name")?.StartsWith("event_hot_d", StringComparison.Ordinal) == true);
+        foreach (string key in new[] { "filtered_count", "journal_counts", "journal_event_count", "journal_facets" })
+            Assert.True(JsonNode.DeepEquals(raw[key], rolled[key]), key);
+        var account = await Read("summary", "&q=4720");
+        Assert.Equal(1, account.Number("journal_event_count"));
+        Assert.Equal(1, account.Number("filtered_count"));
+        Assert.True(JsonNode.DeepEquals(single["journal_counts"], account["journal_counts"]));
+        var refreshed = await Read("overview");
+        foreach (string key in new[] { "items", "histogram", "journal_change_count", "next_cursor", "has_more" })
+            Assert.True(JsonNode.DeepEquals(overview[key], refreshed[key]), key);
+        seed.CommandText = """
+            select count(*) filter (where right(actor,1)<>'$'),
+                   count(distinct (date_bin(interval '10 minutes',time_created_utc,timestamptz 'epoch'),lower(actor),outcome->>'Status'))
+                       filter (where right(actor,1)<>'$'),
+                   count(*) filter (where outcome->>'Status'='0x0'),count(*) filter (where outcome->>'Status'<>'0x0')
+            from event_hot where event_kind=4776 and time_created_utc>=@end-interval '1 day' and time_created_utc<@end
+            """;
+        await using (var scan = await seed.ExecuteReaderAsync(ct))
+        {
+            Assert.True(await scan.ReadAsync(ct));
+            Assert.Equal(scan.GetInt64(0), rolled.Number("journal_event_count"));
+            Assert.Equal(scan.GetInt64(0), rolled["journal_facets"]?["event_codes"].Number("4776"));
+            Assert.Equal(scan.GetInt64(0), rolled["journal_facets"]?["computers"].Number("dc01.example.test"));
+            Assert.Equal(scan.GetInt64(1), rolled.Number("filtered_count"));
+            var buckets = refreshed["histogram"].Array("buckets");
+            Assert.Equal(scan.GetInt64(2), buckets.Sum(bucket => bucket.Number("success")));
+            Assert.Equal(scan.GetInt64(3), buckets.Sum(bucket => bucket.Number("failure")));
+        }
+        seed.CommandText = """
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 710001,time_created_utc,event_kind,domain_id,'late',source,computer,method,outcome,fields
+            from event_hot where event_id=700003
+            """;
+        await seed.ExecuteNonQueryAsync(ct);
+        var late = await Read("summary", "&q=4776");
+        Assert.Equal(rolled.Number("journal_event_count") + 1, late.Number("journal_event_count"));
+        Assert.Equal(rolled.Number("filtered_count") + 1, late.Number("filtered_count"));
+        Assert.Equal(1440, (await Read("overview"))["histogram"].Array("buckets")
+            .Sum(bucket => bucket.Number("success") + bucket.Number("failure")));
+    }
+
     [Fact(Explicit = true)]
     public async Task Stand_volume_validation_search_counts_the_entire_day()
     {
@@ -1138,6 +1236,11 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         await seed.ExecuteNonQueryAsync(ct);
         seed.CommandText = "vacuum (analyze) event_hot";
         await seed.ExecuteNonQueryAsync(ct);
+        seed.CommandText = """
+            select public.refresh_journal_hour550(hour)
+            from (select distinct hour from public.journal_hourly_dirty550) pending
+            """;
+        await seed.ExecuteNonQueryAsync(ct);
         // Only the account, status and UTC ten-minute bucket vary in the
         // repeat key. Every validation in this fixture is a user event.
         seed.CommandText = """
@@ -1153,18 +1256,20 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         await using var host = await StartOverviewHost(connections);
         using var initial = await host.Client.GetAsync(OverviewPath(end, "rows"), ct);
         Assert.True(initial.IsSuccessStatusCode, (await ReportFixture.Body(initial)).ToJsonString());
-        async Task<(JsonObject Body, double Elapsed)> Read(string part, int limit = 50)
+        async Task<(JsonObject Body, double Elapsed)> Read(string part, int limit = 50, string filter = "&q=4776")
         {
-            string path = OverviewPath(end, part, limit: limit) + "&q=4776";
+            string path = OverviewPath(end, part, limit: limit) + filter;
             var clock = Stopwatch.StartNew();
             using var response = await host.Client.GetAsync(path, ct);
             var body = await ReportFixture.Body(response);
             clock.Stop();
-            output.WriteLine(FormattableString.Invariant($"{part} {response.StatusCode} {clock.Elapsed.TotalMilliseconds:F1} ms, events {body["journal_event_count"]}, groups {body["filtered_count"]}"));
+            output.WriteLine(FormattableString.Invariant($"{part} {filter} {response.StatusCode} {clock.Elapsed.TotalMilliseconds:F1} ms, events {body["journal_event_count"]}, groups {body["filtered_count"]}"));
             Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
             return (body, clock.Elapsed.TotalMilliseconds);
         }
-        var (page, _) = await Read("rows");
+        var (allRows, rowsMs) = await Read("rows", filter: "");
+        var (all, allMs) = await Read("overview", filter: "");
+        var (page, codeRowsMs) = await Read("rows");
         var (summary, summaryMs) = await Read("summary", 1);
         var (overview, overviewMs) = await Read("overview");
         Assert.Equal(50, page.Array("items").Count);
@@ -1177,8 +1282,37 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         Assert.Equal(summary.Number("journal_event_count"), overview.Number("journal_event_count"));
         Assert.Equal(summary.Number("journal_event_count"), overview["journal_facets"]?["event_codes"].Number("4776"));
         Assert.Equal(summary.Number("journal_event_count"), overview["journal_facets"]?["computers"].Number("dc01.example.test"));
-        Assert.True(summaryMs <= 1000, $"Summary took {summaryMs:F1} ms");
-        Assert.True(overviewMs <= 1800, $"Overview took {overviewMs:F1} ms");
+        var plans = new PlannedConnections(fixture, trace: true);
+        await using var profile = await StartOverviewHost(plans, output);
+        foreach (string part in new[] { "overview", "rows", "summary" })
+        {
+            plans.Commands.Clear();
+            plans.Statements.Clear();
+            var clock = Stopwatch.StartNew();
+            using var response = await profile.Client.GetAsync(OverviewPath(end, part) + (part == "summary" ? "&q=4776" : ""), ct);
+            response.EnsureSuccessStatusCode();
+            await ReportFixture.Body(response);
+            output.WriteLine($"{part} profiled {clock.Elapsed.TotalMilliseconds:F1} ms");
+            foreach (var command in plans.Commands)
+            {
+                string firstLine = command.Sql.Split('\n', 2)[0];
+                output.WriteLine($"  {command.Milliseconds:F2} ms {firstLine[..Math.Min(78, firstLine.Length)]}");
+            }
+            foreach (var plan in plans.Statements)
+            {
+                output.WriteLine($"  {plan["Execution Time"]} ms {plan["Plan"].Number("Shared Read Blocks")} read {plan["Plan"].Number("Shared Hit Blocks")} hit");
+                foreach (var node in PlanNodes(plan["Plan"]!).Where(n => n.Number("Actual Loops") > 0 &&
+                    (n["Relation Name"] != null || Number(n, "Actual Rows") > 1000)))
+                    output.WriteLine($"    {node["Node Type"]} {node["Relation Name"]} {node["Index Name"]} {node["Actual Rows"]} x {node["Actual Loops"]} rows {node["Shared Read Blocks"]}/{node["Shared Hit Blocks"]} blocks");
+            }
+        }
+        Assert.Equal(550000, all["histogram"].Array("buckets").Sum(bucket => bucket.Number("success") + bucket.Number("failure")));
+        Assert.True(JsonNode.DeepEquals(allRows["items"], all["items"]));
+        Assert.True(summaryMs <= 200, $"Summary took {summaryMs:F1} ms");
+        Assert.True(allMs <= 300, $"Overview took {allMs:F1} ms");
+        Assert.True(rowsMs <= 300, $"Rows took {rowsMs:F1} ms");
+        Assert.True(codeRowsMs <= 300, $"Code rows took {codeRowsMs:F1} ms");
+        Assert.True(overviewMs <= 300, $"Code overview took {overviewMs:F1} ms");
     }
 
     [Fact(Explicit = true)]
