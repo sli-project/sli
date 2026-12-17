@@ -19,8 +19,16 @@ using Sli.Server.Tests.Storage;
 
 namespace Sli.Server.Tests.Reporting;
 
-public sealed class FileAuditReportTests
+public sealed partial class FileAuditReportTests
 {
+    [Fact]
+    public Task Overview_receipts_preserve_the_page_and_do_not_walk_packet_history() =>
+        CheckOverviewReceipts(256, measure: false);
+
+    [Fact(Explicit = true)]
+    public Task Overview_receipts_on_a_long_import_history() =>
+        CheckOverviewReceipts(30_000, measure: true);
+
     [Fact]
     public void Mass_rows_merge_overlapping_rules_for_the_same_paths_and_keep_distinct_windows()
     {
