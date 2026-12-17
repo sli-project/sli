@@ -74,11 +74,17 @@ public sealed class DirectorySnapshotReaderTests
 
     [Theory]
     [InlineData("healthy", "passed", "passed", "passed", "passed", "single_controller", "require_signing", "when_supported", 0)]
-    [InlineData("deviation", "failed", "failed", "failed", "failed", null, "not_required", "never", 1)]
-    [InlineData("unavailable", null, null, null, null, null, null, null, 0)]
+    [InlineData("healthy", "passed", "passed", "passed", "passed", "single_controller", "require_signing", "always", 0)]
+    [InlineData("deviation", "failed", "failed", "failed", "failed", null, "not_required", "never", 1, "present", "dns_target_or_port_mismatch")]
+    [InlineData("unavailable", null, null, null, null, null, null, null, 0, "unreadable")]
+    [InlineData("healthy", "passed", "passed", "passed", "failed", "single_controller", "not_required", null, 0, "absent", "dns_no_records")]
+    [InlineData("healthy", "passed", "passed", "passed", "failed", "single_controller", "not_required", null, 0, "invalid_type", "dns_name_error")]
+    [InlineData("healthy", "passed", "passed", "passed", "failed", "single_controller", "not_required", null, 0, "out_of_range", "dns_target_or_port_mismatch")]
+    [InlineData("healthy", "passed", "passed", "passed", "passed", "single_controller", "not_required", null, 0, "unreadable")]
     public async Task EmbeddedAdCollectorNormalizesRecordedDcSources(
         string scenario, string? advertising, string? services, string? shares, string? dns,
-        string? replication, string? signing, string? channelBinding, int neighborCount)
+        string? replication, string? signing, string? channelBinding, int neighborCount,
+        string bindingStatus = "present", string? dnsError = null)
     {
         if (!OperatingSystem.IsWindows()) return;
         var policy = Policy();
@@ -106,15 +112,38 @@ public sealed class DirectorySnapshotReaderTests
                     }
                 }
             }
+            function Get-Item {
+                param($LiteralPath)
+                if ('{{scenario}}' -eq 'unavailable') { throw [UnauthorizedAccessException]::new() }
+                $key = [pscustomobject]@{}
+                $key | Add-Member ScriptMethod GetValueNames {
+                    if ('{{bindingStatus}}' -ne 'absent') { 'LdapEnforceChannelBinding' }
+                    'LDAPServerIntegrity'
+                }
+                $key | Add-Member ScriptMethod GetValueKind {
+                    if ('{{bindingStatus}}' -eq 'invalid_type') { return 'String' }
+                    'DWord'
+                }
+                $key | Add-Member ScriptMethod GetValue {
+                    param($name)
+                    if ($name -eq 'LDAPServerIntegrity') {
+                        if ('{{scenario}}' -eq 'healthy' -and '{{bindingStatus}}' -eq 'present') { return 2 }
+                        return 1
+                    }
+                    if ('{{bindingStatus}}' -eq 'unreadable') { throw [UnauthorizedAccessException]::new() }
+                    if ('{{bindingStatus}}' -eq 'out_of_range') { return 3 }
+                    if ('{{channelBinding}}' -eq 'always') { return 2 }
+                    if ('{{scenario}}' -eq 'healthy') { return 1 }
+                    return 0
+                }
+                $key | Add-Member ScriptMethod Dispose { }
+                $key
+            }
             function Get-ItemProperty {
                 param($LiteralPath, $Name)
                 if ('{{scenario}}' -eq 'unavailable') { throw [UnauthorizedAccessException]::new() }
                 if ($LiteralPath -eq 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion') {
                     return [pscustomobject]@{ CurrentBuild='20348'; UBR=1234; ProductName='Windows Server 2022 Standard'; EditionID='ServerStandard' }
-                }
-                if ($LiteralPath -like '*\NTDS\*') {
-                    if ('{{scenario}}' -eq 'healthy') { return [pscustomobject]@{ LDAPServerIntegrity=2; LdapEnforceChannelBinding=1 } }
-                    return [pscustomobject]@{ LDAPServerIntegrity=1; LdapEnforceChannelBinding=0 }
                 }
                 [pscustomobject]@{ SysVolReady=1 }
             }
@@ -141,8 +170,10 @@ public sealed class DirectorySnapshotReaderTests
             }
             function Resolve-DnsName {
                 if ('{{scenario}}' -eq 'unavailable') { throw [TimeoutException]::new() }
+                if ('{{dnsError}}' -eq 'dns_no_records') { Write-Error -ErrorId DNS_INFO_NO_RECORDS -Message 'No records' }
+                if ('{{dnsError}}' -eq 'dns_name_error') { Write-Error -ErrorId DNS_ERROR_RCODE_NAME_ERROR -Message 'Name error' }
                 $target = if ('{{scenario}}' -eq 'healthy') { 'dc.example.test.' } else { 'dc2.example.test.' }
-                [pscustomobject]@{ NameTarget=$target; Type='SRV'; Port=389 }
+                [pscustomobject]@{ NameTarget=$target; Type='SRV'; Port=if ('{{bindingStatus}}' -eq 'out_of_range') { 636 } else { 389 } }
             }
             """);
         ReplaceFunction(request, "Invoke-DcLocator", $$"""
@@ -184,6 +215,8 @@ public sealed class DirectorySnapshotReaderTests
             ("advertising_state", advertising), ("connectivity_state", advertising), ("services_state", services),
             ("netlogon_state", shares), ("sysvol_state", shares), ("dns_state", dns)
         }) Assert.Equal(value, controller[field]?.ToString());
+        if (dnsError is not null)
+            Assert.Contains(controller["health_error_codes"]!.AsArray(), code => code?.ToString() == dnsError);
         Assert.Equal(replication, controller["replication_state"]?.ToString());
         var patch = controller["dc_patch"]!.AsObject();
         if (scenario == "unavailable") Assert.Empty(patch);
@@ -207,6 +240,19 @@ public sealed class DirectorySnapshotReaderTests
         var domain = Assert.Single(posture, item => item?["identity"]?["kind"]?.ToString() == "domain")!["attributes"]!;
         Assert.Equal(signing, domain["ldap_signing_requirement"]?.ToString());
         Assert.Equal(channelBinding, domain["ldap_channel_binding_requirement"]?.ToString());
+        Assert.Equal(bindingStatus, raw["ldap_posture"]!["channel_binding_status"]?.ToString());
+        Assert.Equal(LocalDc, domain["ldap_policy_dc"]?.ToString());
+        if (bindingStatus != "present")
+        {
+            Assert.Equal("partial", families["ad_domain_posture"].Data["sections"]![0]!["status"]?.ToString());
+            Assert.Equal("ldap_channel_binding_" + bindingStatus, Assert.Single(domain["health_error_codes"]!.AsArray())?.ToString());
+        }
+        if (bindingStatus is "present" or "out_of_range")
+        {
+            Assert.Equal("DWord", raw["ldap_posture"]!["channel_binding_type"]?.ToString());
+            Assert.Equal(channelBinding switch { "always" => 2, "when_supported" => 1, "never" => 0, _ => 3 },
+                raw["ldap_posture"]!["channel_binding_value"]!.GetValue<int>());
+        }
     }
 
     [Theory]

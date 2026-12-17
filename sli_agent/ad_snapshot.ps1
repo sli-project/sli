@@ -250,26 +250,40 @@ function Test-HealthBudget {
 }
 
 function Read-LdapPosture([string]$Dc) {
-    $result = @{}
+    $result = @{ dc = $Dc; channel_binding_status = 'unreadable' }
+    $key = $null
     try {
-        $settings = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters'
-        $signing = $settings.PSObject.Properties['LDAPServerIntegrity']
-        $binding = $settings.PSObject.Properties['LdapEnforceChannelBinding']
-        if ($null -ne $signing -and $signing.Value -is [int]) {
-            $result.ldap_signing_requirement = switch ($signing.Value) {
-                1 { 'not_required' }
-                2 { 'require_signing' }
+        $key = Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters'
+        try {
+            $signing = $key.GetValue('LDAPServerIntegrity')
+            if ($signing -is [int]) {
+                $result.ldap_signing_requirement = switch ($signing) {
+                    1 { 'not_required' }
+                    2 { 'require_signing' }
+                }
             }
+        } catch { }
+        $name = 'LdapEnforceChannelBinding'
+        if ($name -notin $key.GetValueNames()) {
+            $result.channel_binding_status = 'absent'
+            return $result
         }
-        if ($null -ne $binding -and $binding.Value -is [int]) {
-            $result.ldap_channel_binding_requirement = switch ($binding.Value) {
-                0 { 'never' }
-                1 { 'when_supported' }
-                2 { 'always' }
-            }
+        $result.channel_binding_type = $key.GetValueKind($name).ToString()
+        if ($result.channel_binding_type -ne 'DWord') {
+            $result.channel_binding_status = 'invalid_type'
+            return $result
         }
-        $result.dc = $Dc
+        $binding = $key.GetValue($name)
+        if ($binding -isnot [int]) { return $result }
+        $result.channel_binding_value = $binding
+        if ($binding -lt 0 -or $binding -gt 2) {
+            $result.channel_binding_status = 'out_of_range'
+            return $result
+        }
+        $result.channel_binding_status = 'present'
+        $result.ldap_channel_binding_requirement = @('never', 'when_supported', 'always')[$binding]
     } catch { }
+    finally { if ($null -ne $key) { $key.Dispose() } }
     return $result
 }
 
@@ -346,11 +360,16 @@ function Read-Connectivity([string]$Dc) {
 function Read-DcSrvTargets {
     try {
         $records = @(Resolve-DnsName -DnsOnly -QuickTimeout -Name ('_ldap._tcp.dc._msdcs.' + $domainDns + '.') -Type SRV)
-        return @{ targets = @($records | Where-Object { $_.Type -eq 'SRV' -and $_.Port -eq 389 } |
+        $answers = @($records | Where-Object { $_.Type -eq 'SRV' })
+        if (-not $answers.Count) { return @{ targets = @(); failure = 'dns_no_records' } }
+        return @{ failure = 'dns_target_or_port_mismatch'; targets = @($answers | Where-Object { $_.Port -eq 389 } |
             ForEach-Object { $_.NameTarget.TrimEnd('.') }) }
     } catch {
-        if ($_.FullyQualifiedErrorId -match '^DNS_(INFO_NO_RECORDS|ERROR_RCODE_NAME_ERROR)(,|$)') {
-            return @{ targets = @() }
+        if ($_.FullyQualifiedErrorId -match '^DNS_INFO_NO_RECORDS(,|$)') {
+            return @{ targets = @(); failure = 'dns_no_records' }
+        }
+        if ($_.FullyQualifiedErrorId -match '^DNS_ERROR_RCODE_NAME_ERROR(,|$)') {
+            return @{ targets = @(); failure = 'dns_name_error' }
         }
     }
 }
@@ -461,7 +480,8 @@ foreach ($controller in $controllers) {
     if ($null -eq $metadata) { $states['domain_health'] = 'partial'; $metadata = @{} }
     $metadata['operation_master_roles'] = @($fsmo.Keys | Where-Object { $fsmo[$_] -eq $dc } | Sort-Object)
     $patch = if ($isLocal) { Read-LocalPatchLevel }
-    $health.Add(@{ properties = $controller; checks = $checks; metadata = $metadata; dc_patch = $patch })
+    $dnsError = if ($checks.dns_state -eq 'failed') { $srv.failure }
+    $health.Add(@{ properties = $controller; checks = $checks; metadata = $metadata; dc_patch = $patch; dns_error = $dnsError })
 }
 if ($collectPosture -and ($null -eq $ldapPosture['ldap_signing_requirement'] -or $null -eq $ldapPosture['ldap_channel_binding_requirement'])) {
     $states['domain_posture'] = 'partial'
