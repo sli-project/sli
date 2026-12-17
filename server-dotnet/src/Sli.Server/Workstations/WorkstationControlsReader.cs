@@ -614,8 +614,12 @@ internal static class WorkstationControlsReader
             stationById.TryGetValue(stationId, out var station);
             string? stationName = station?["display_name"]?.ToString() ?? station?["host_name"]?.ToString();
 
+            // Literal patterns only match name or location. Avoid building
+            // thousands of word-boundary regexes for obvious ASCII misses.
+            bool ascii = System.Text.Ascii.IsValid(name.AsSpan()) && System.Text.Ascii.IsValid(location.AsSpan());
             foreach (var cat in enabledCategories)
             {
+                if (ascii && !MayMatch(cat.Patterns, name, location)) continue;
                 string? matched = WorkstationUnwantedSoftwareMatcher.FindMatch(cat.Patterns, name, location, entryId);
                 if (matched is null) continue;
 
@@ -645,6 +649,19 @@ internal static class WorkstationControlsReader
             }
         }
         return hits;
+    }
+
+    private static bool MayMatch(string[] patterns, string? name, string? location)
+    {
+        foreach (var pattern in patterns)
+        {
+            var literal = pattern.AsSpan().Trim();
+            if (literal.ContainsAny('*', '?') || !System.Text.Ascii.IsValid(literal)
+                || name.AsSpan().Contains(literal, StringComparison.OrdinalIgnoreCase)
+                || location.AsSpan().Contains(literal, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static List<JsonObject> MatchProcessEvents(
@@ -725,9 +742,10 @@ internal static class WorkstationControlsReader
         return hits;
     }
 
-    internal static string EventSql { get; } = BuildEventSql();
+    internal static string EventSql { get; } = BuildEventSql(recentOnly: false);
+    internal static string RecentEventSql { get; } = BuildEventSql(recentOnly: true);
 
-    private static string BuildEventSql()
+    private static string BuildEventSql(bool recentOnly)
     {
         const string match = """
             h.domain_id = s.domain_id
@@ -742,11 +760,10 @@ internal static class WorkstationControlsReader
 
         // Walk distinct channel keys with one index seek each. Older rows can
         // lack a channel; keep them in the ranking before CanReadChannel.
-        static string Seek(string table, string range) => $$"""
+        static string Seek(string table, string range, string check = "") => $$"""
             with recursive channels(channel) as (
-                (select h.method->>'$channel' from {{table}} h
-                 where {{match}} and {{range}} and h.method->>'$channel' is not null
-                 order by 1 limit 1)
+                -- The empty key is the lower bound and can itself be present.
+                values (''::text)
                 union all
                 select n.channel from channels c cross join lateral (
                     select h.method->>'$channel' as channel from {{table}} h
@@ -757,31 +774,70 @@ internal static class WorkstationControlsReader
             select e.* from channels c
             cross join lateral (
                 select {{fields}} from {{table}} h
-                where {{match}} and {{range}} and h.method->>'$channel' = c.channel and h.event_kind = k.kind
+                where {{match}} and {{range}} {{check}} and h.method->>'$channel' = c.channel and h.event_kind = k.kind
                 order by h.time_created_utc desc, h.event_id desc limit 500
             ) e
             union all
             (select {{fields}} from {{table}} h
-             where {{match}} and {{range}} and h.method->>'$channel' is null and h.event_kind = k.kind
+             where {{match}} and {{range}} {{check}} and h.method->>'$channel' is null and h.event_kind = k.kind
              order by h.time_created_utc desc, h.event_id desc limit 500)
             """;
 
-        // Admission copies attested facts directly from INSERT ... RETURNING
-        // on event_hot (570). Expiry drops whole UTC partitions (342) and
-        // admission cannot recreate a retired day (548). In the overlap only
-        // legacy facts need an individual hot lookup on attached days.
+        // Coverage applies to every binding on the original pair of leaves.
+        // Recheck exception keys in case a later arrival supplied a hot twin.
+        const string fallback = """
+            h.time_created_utc >= greatest(@from,@boundary,d) and h.time_created_utc < least(@to,d+interval '1 day')
+            """;
+        // On dense days both global hot limits can be filled from one
+        // partition. Only accept that read if cold has no unique candidates.
+        string hotRange = recentOnly
+            ? "h.time_created_utc >= greatest(@from,@boundary,@recent) and h.time_created_utc < @to"
+            : "h.time_created_utc >= greatest(@from,@boundary) and h.time_created_utc < @to";
+        string archive = recentOnly ? "" : $$"""
+                union all
+                (select s.station_id, e.* from scopes s
+                 cross join unnest(b.kinds) k(kind)
+                 cross join lateral (
+                    ({{Seek("event_cold_facts", "@from < @boundary and h.time_created_utc >= @from and h.time_created_utc < least(@boundary,@to)")}})
+                    union all
+                    select {{fields}} from exceptions h where {{match}} and h.event_kind = k.kind
+                    union all
+                    select m.* from (select d from days where not covered) missing cross join lateral (
+                        {{Seek("event_cold_facts", fallback, "and public.ws_controls_hot635(h.event_id,h.time_created_utc) is null")}}
+                    ) m
+                 ) e
+                 order by e.time_created_utc desc, e.event_id desc limit 500)
+                """;
+        string requireCoverage = recentOnly
+            ? """
+              where not exists(select from days where not covered)
+                and not exists(select from public.ws_controls_exceptions635
+                               where time_created_utc>=@from and time_created_utc<@to)
+              """
+            : "";
         return $$"""
             with scopes as materialized (
                 select * from jsonb_to_recordset(@scopes::jsonb)
                     as s(station_id text, domain_id bigint, server_id text, source_id text)
-            ), missing_days as materialized (
-                select d from generate_series(date_trunc('day', greatest(@from, @boundary)),
+            ), days as materialized (
+                select d, coalesce(c.complete and c.hot<>0
+                    and c.hot=to_regclass('public.event_hot_d'||to_char(d,'YYYYMMDD'))
+                    and c.cold=to_regclass('public.event_cold_facts_m'||to_char(d,'YYYYMM'))
+                    and exists(select from pg_inherits where inhparent='public.event_hot'::regclass and inhrelid=c.hot)
+                    and exists(select from pg_inherits where inhparent='public.event_cold_facts'::regclass and inhrelid=c.cold),
+                    false) as covered
+                from generate_series(date_trunc('day', greatest(@from, @boundary)),
                     @to - interval '1 microsecond', interval '1 day') d
-                where not exists (
-                    select 1 from pg_inherits i
-                    where i.inhparent='public.event_hot'::regclass
-                      and i.inhrelid=to_regclass('public.event_hot_d'||to_char(d,'YYYYMMDD'))
-                )
+                left join public.ws_controls_days635 c on c.day=d::date
+            ), exceptions as materialized (
+                select f.* from days cross join public.ws_controls_exceptions635 x
+                cross join lateral (
+                    select {{fields}} from event_cold_facts h
+                    where h.time_created_utc=x.time_created_utc and h.event_id=x.event_id limit 1
+                ) f
+                where covered and x.time_created_utc >= greatest(@from,@boundary,d)
+                  and x.time_created_utc < least(@to,d+interval '1 day')
+                  and public.ws_controls_hot635(x.event_id,x.time_created_utc) is null
             ), buckets(kinds) as (values
                 (array[4624,4778,4779,5140,5145,4663,4670,6416,6423,6424,4826,5038,4020,4021,31017,5001,5007,4732,7045]),
                 (array[4688])
@@ -791,32 +847,12 @@ internal static class WorkstationControlsReader
                 (select s.station_id, e.* from scopes s
                  cross join unnest(b.kinds) k(kind)
                  cross join lateral (
-                    {{Seek("event_hot", "h.time_created_utc >= greatest(@from,@boundary) and h.time_created_utc < @to")}}
+                    {{Seek("event_hot", hotRange)}}
                  ) e
                  order by e.time_created_utc desc, e.event_id desc limit 500)
-                union all
-                (select s.station_id, e.* from scopes s
-                 cross join unnest(b.kinds) k(kind)
-                 cross join lateral (
-                    ({{Seek("event_cold_facts", "h.time_created_utc >= @from and h.time_created_utc < least(@boundary,@to)")}})
-                    union all
-                    (select {{fields}} from event_cold_facts h
-                     where {{match}} and h.event_kind = k.kind
-                       and h.time_created_utc >= greatest(@from,@boundary) and h.time_created_utc < @to
-                       and h.source_sha256 is null
-                       and not public.ws_controls_has_hot632(h.event_id,@boundary)
-                     order by h.time_created_utc desc, h.event_id desc limit 500)
-                    union all
-                    select m.* from missing_days cross join lateral (
-                        select {{fields}} from event_cold_facts h
-                        where {{match}} and h.event_kind = k.kind and h.source_sha256 is not null
-                          and h.time_created_utc >= greatest(@from,d) and h.time_created_utc < least(@to,d+interval '1 day')
-                          and not public.ws_controls_has_hot632(h.event_id,@boundary)
-                        order by h.time_created_utc desc, h.event_id desc limit 500
-                    ) m
-                 ) e
-                 order by e.time_created_utc desc, e.event_id desc limit 500)
+                {{archive}}
             ) r
+            {{requireCoverage}}
             order by r.time_created_utc desc, r.event_id desc
             """;
     }
@@ -851,21 +887,38 @@ internal static class WorkstationControlsReader
         }
         if (scopes.Count == 0) return [];
 
-        await using var cmd = new NpgsqlCommand(eventSql, db, tx);
-        cmd.Parameters.AddWithValue("scopes", NpgsqlDbType.Jsonb, scopes.ToJsonString());
-        cmd.Parameters.AddWithValue("from", from.UtcDateTime);
-        cmd.Parameters.AddWithValue("to", to.UtcDateTime);
-        cmd.Parameters.AddWithValue("boundary", boundary.UtcDateTime);
+        async Task<List<JsonObject>> Load(string sql, DateTime? recent = null)
+        {
+            await using var cmd = new NpgsqlCommand(sql, db, tx);
+            cmd.Parameters.AddWithValue("scopes", NpgsqlDbType.Jsonb, scopes.ToJsonString());
+            cmd.Parameters.AddWithValue("from", from.UtcDateTime);
+            cmd.Parameters.AddWithValue("to", to.UtcDateTime);
+            cmd.Parameters.AddWithValue("boundary", boundary.UtcDateTime);
+            if (recent.HasValue) cmd.Parameters.AddWithValue("recent", recent.Value);
+            return await Ws.Rows(cmd, ct);
+        }
+
+        // With two independent limits of 500, 1000 rows proves that
+        // earlier hot partitions cannot change either ranking. The full
+        // query uses the same repeatable-read snapshot on a short result.
+        var recent = to.UtcDateTime.AddTicks(-1).Date;
+        List<JsonObject> rows = eventSql == EventSql && from >= boundary && recent > from.UtcDateTime
+            ? await Load(RecentEventSql, recent)
+            : [];
+        if (rows.Count < 1000) rows = await Load(eventSql);
 
         var stationLookup = stations.ToDictionary(s => s.Text("station_id")!, StringComparer.Ordinal);
+        // The access snapshot and station resource are fixed for this request.
+        var channelAccess = new Dictionary<(string Station, string Channel), bool>();
         var authorized = new List<JsonObject>();
-        foreach (var row in await Ws.Rows(cmd, ct))
+        foreach (var row in rows)
         {
             string stationId = row.Text("station_id")!;
             if (!stationLookup.TryGetValue(stationId, out var station)) continue;
             string channel = row["method"]?["$channel"]?.ToString() ?? InferChannel((int)Ws.Number(row, "event_kind"));
-            if (!WorkstationWorkspaceReader.CanReadChannel(access, station, channel)) continue;
-            authorized.Add(row);
+            if (!channelAccess.TryGetValue((stationId, channel), out bool allowed))
+                channelAccess[(stationId, channel)] = allowed = WorkstationWorkspaceReader.CanReadChannel(access, station, channel);
+            if (allowed) authorized.Add(row);
         }
         return authorized;
     }
