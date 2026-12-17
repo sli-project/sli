@@ -19,12 +19,15 @@ public sealed class NativeFileAuditApi : IFileAuditApi
     private readonly WindowsAuditApi _audit = new();
     public string AuditOwnership => _audit.Ownership();
     public Dictionary<string,int> QueryMasks(IReadOnlyCollection<string> guids) => _audit.Query(guids);
-    public string Preflight(JsonArray roots) => Preflight(roots, false);
-    public string Preflight(JsonArray roots, bool describeReadErrors) => Preflight(roots, describeReadErrors, readOnlyCheck: false);
-    public string CheckPreflight(JsonArray roots, bool describeReadErrors) => Preflight(roots, describeReadErrors, readOnlyCheck: true);
+    public string? GlobalSaclState { get; private set; }
+    // The workstation folder manager uses the single-argument entry point.
+    public string Preflight(JsonArray roots) => Preflight(roots, false, allowMissing: false);
+    public string Preflight(JsonArray roots, bool describeReadErrors) => Preflight(roots, describeReadErrors, allowMissing: true);
+    public string CheckPreflight(JsonArray roots, bool describeReadErrors) => Preflight(roots, describeReadErrors);
 
-    private string Preflight(JsonArray roots, bool describeReadErrors, bool readOnlyCheck)
+    private string Preflight(JsonArray roots, bool describeReadErrors, bool allowMissing)
     {
+        GlobalSaclState = null;
         if (!_audit.IsSystem) return "system_required";
         var owner=_audit.Ownership(); if (owner is not ("ok" or "managed_by_gpo")) return owner;
         using var privilege=new WindowsAuditApi.SecurityPrivilege();
@@ -46,7 +49,7 @@ public sealed class NativeFileAuditApi : IFileAuditApi
         try
         {
             int aceCount = globalSaclRead && acl != IntPtr.Zero ? (ushort)Marshal.ReadInt16(acl, 4) : 0;
-            globalSaclBlock = GlobalFileSaclPreflight.BlockReason(globalSaclRead, aceCount, globalSaclStatus, readOnlyCheck);
+            (GlobalSaclState, globalSaclBlock) = GlobalFileSaclPreflight.Evaluate(globalSaclRead, aceCount, globalSaclStatus, allowMissing);
         }
         finally { if (globalSaclRead && acl != IntPtr.Zero) LocalFree(acl); }
         if (globalSaclBlock is not null)
@@ -474,13 +477,11 @@ internal static class GlobalFileSaclPreflight
 {
     private const uint ErrorFileNotFound = 2;
 
-    internal static string? BlockReason(bool readSucceeded, int aceCount, uint status, bool readOnlyCheck)
+    internal static (string State, string? BlockReason) Evaluate(bool readSucceeded, int aceCount, uint status, bool allowMissing = true)
     {
-        if (readSucceeded)
-            return aceCount > 0 ? "global_sacl_present" : null;
-
-        // On a clean host, an absent global File SACL can yield ERROR_FILE_NOT_FOUND.
-        // An inventory-only check may continue to the remaining policy checks.
-        return readOnlyCheck && status == ErrorFileNotFound ? null : "global_sacl_unknown";
+        // AuditQueryGlobalSacl reports ERROR_FILE_NOT_FOUND on clean file servers.
+        if (!readSucceeded)
+            return allowMissing && status == ErrorFileNotFound ? ("absent", null) : ("unknown", "global_sacl_unknown");
+        return aceCount > 0 ? ("present", "global_sacl_present") : ("absent", null);
     }
 }
