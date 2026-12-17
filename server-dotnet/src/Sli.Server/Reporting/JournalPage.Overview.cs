@@ -129,7 +129,40 @@ internal static partial class JournalPage
         string visible = $"not (({changes}) is true) and not (({problemEvidence}) is true)";
         string hotLogons = "";
         string[] chartSources = sources;
-        if (coverHotLogons)
+        if (coverHotLogons && interval == "hour" && result is null)
+        {
+            // Counted attempts and cold facts stay in journal_scope. Only
+            // native hot rows are represented by the exact hourly outcomes.
+            chartSources = sources.Where(part => !part.Contains("from event_hot h where ", StringComparison.Ordinal)).ToArray();
+            string domainFilter = domain is null ? "" : $"and event.domain_id={domain}";
+            if (archivedDomains is not null)
+                domainFilter = $"and (event.domain_id={domain} or (server.role='workstation' and event.workstation and event.domain_id=any({archivedDomains})))";
+            string tail = TailRows($"""
+                select date_trunc('hour',h.time_created_utc,'UTC') as hour,h.domain_id,
+                       (h.method->>'$server_id')::bigint as server_id,
+                       {StoredOutcome} as outcome, h.method->'$origin'->>'plugin_id'='sli.workstations' as workstation
+                from event_hot h where h.time_created_utc>={boundary} and h.time_created_utc>={from}
+                  and h.time_created_utc<{to} and h.event_kind=any({logonKinds})
+                """);
+            hotLogons = $"""
+                union all
+                select event.hour,event.outcome,event.attempts
+                from (
+                    with {HourRanges(from, to, $"and ready.hour>={boundary}")}
+                    exact_tail as ({tail})
+                    select hour,domain_id,server_id,outcome,workstation,count(*) as attempts
+                    from exact_tail group by 1,2,3,4,5
+                    union all
+                    select hour,domain_id,server_id,result,workstation,events
+                    from public.journal_codes629 join journal_hours using(hour,bucket)
+                    where native and event_kind=any({logonKinds})
+                ) event
+                join servers server on server.id=event.server_id and server.domain_id=event.domain_id
+                cross join lateral (select 'Security'::text as value) channel
+                {scope}{(scope.Length == 0 ? " where " : " and ")} event.outcome in ('success','failure') {domainFilter}
+                """;
+        }
+        else if (coverHotLogons)
         {
             string domainScope = domain is null
                 ? $"=any({sql.Parameter(origins.Select(row => row.Number("domain_id")).Distinct().ToArray())})"
@@ -171,7 +204,7 @@ internal static partial class JournalPage
                 {scope}
                 """;
         }
-        string histogramSources = string.Join("\nunion all\n", chartSources.Select(part => $"({part})"));
+        string histogramSources = chartSources.Length == 0 ? $"select * from ({sources[0]}) empty where false" : string.Join("\nunion all\n", chartSources.Select(part => $"({part})"));
         string problemScope = problemDomains is null ? "null" : sql.Parameter(problemDomains);
         string openFindings = $"""
             left join lateral (
