@@ -403,13 +403,21 @@
         }
       ]
     },
+    {"event_id":8001,"channel":"Microsoft-Windows-NTLM/Operational","provider":"Microsoft-Windows-NTLM","kind":"Исходящая проверка подлинности NTLM","layer":"fact","fields":[]},
+    {"event_id":8002,"channel":"Microsoft-Windows-NTLM/Operational","provider":"Microsoft-Windows-NTLM","kind":"Входящая проверка подлинности NTLM","layer":"fact","fields":[]},
+    {"event_id":8003,"channel":"Microsoft-Windows-NTLM/Operational","provider":"Microsoft-Windows-NTLM","kind":"Запрос проверки подлинности NTLM","layer":"fact","fields":[]},
     {
       "event_id": 8004,
       "channel": "Microsoft-Windows-NTLM/Operational",
       "provider": "Microsoft-Windows-Security-Netlogon",
-      "kind": "Запрос проверки NTLM в домене",
+      "kind": "NTLM-проверка на контроллере домена",
       "layer": "fact",
       "fields": [
+        {
+          "name": "SChannelType",
+          "sources": ["SChannelType"],
+          "max_length": 10
+        },
         {
           "name": "SChannelName",
           "sources": [

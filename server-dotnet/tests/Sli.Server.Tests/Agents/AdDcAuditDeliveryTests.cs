@@ -456,6 +456,59 @@ public sealed class AdDcAuditDeliveryTests
         Assert.Throws<ProtocolException>(() => AgentAdDcValidator.RevalidateAdmitted(Bind(first,1), first.Payload, Source));
     }
 
+    [Fact]
+    public void Ntlm_audits_are_admitted_by_provider_and_8004_preserves_the_account_and_both_hosts()
+    {
+        const string ntlm = "Microsoft-Windows-NTLM", netlogon = "Microsoft-Windows-Security-Netlogon";
+        var catalog = EventCatalog.Load();
+        var settings = new JsonObject {
+            ["source_name"] = Source, ["connect_address"] = Source,
+            ["channels"] = new JsonObject { ["Security"] = false, ["System"] = false,
+                ["Directory Service"] = false, [DcCursor.Ntlm] = true },
+            ["allow_event_ids"] = new JsonArray(8001, 8002, 8003, 8004)
+        };
+        string[] events = [
+            Native(8001, DcCursor.Ntlm, ntlm, 1, "ProcessName", "private-fixture"),
+            Native(8002, DcCursor.Ntlm, ntlm, 2, null, null),
+            Native(8003, DcCursor.Ntlm, ntlm, 3, null, null),
+            $"""
+            <Event xmlns="{Event}">
+              <System>
+                <Provider Name="{netlogon}"/><EventID>8004</EventID><Version>0</Version>
+                <TimeCreated SystemTime="2026-12-13T11:30:00Z"/><EventRecordID>4</EventRecordID>
+                <Channel>{DcCursor.Ntlm}</Channel><Computer>{Source}</Computer>
+              </System>
+              <EventData>
+                <Data Name="SChannelName">\\files.example.test</Data>
+                <Data Name="UserName">svc-backup</Data><Data Name="DomainName">EXAMPLE</Data>
+                <Data Name="WorkstationName">client</Data><Data Name="SChannelType">2</Data>
+                <Data Name="Other">private-fixture</Data>
+              </EventData>
+            </Event>
+            """,
+            Native(8004, DcCursor.Ntlm, ntlm, 5, null, null)
+        ];
+        var sample = new AdDcModule(Host, AdDcConfig.Parse(settings, catalog), new FixedSource(_ => events), catalog)
+            .Collect(null, Now).Sample!;
+        Assert.DoesNotContain("private-fixture", sample.Payload.ToJsonString());
+        var envelope = Bind(sample, 1);
+        var rows = AgentAdDcValidator.Validate(envelope, sample.Payload, AgentAdDcValidator.NormalizePolicy(settings, false), Source);
+        Assert.Equal([8001, 8002, 8003, 8004], rows.Select(row => row!["event_id"]!.GetValue<int>()));
+        var native = AgentAdDcValidator.RevalidateAdmitted(envelope, sample.Payload, Source)[3]!.AsObject();
+        var projection = Direct4624Projection.Create(native);
+        var compact = Assert.IsType<ShortEventRow>(ShortEventRow.Create(500, 7, native, projection, 17));
+        Assert.Equal("fact", compact.Layer);
+        Assert.Equal(@"EXAMPLE\svc-backup", compact.Target);
+        Assert.Equal("client", compact.Source);
+        Assert.Equal(Source, compact.Computer);
+        Assert.Equal("files.example.test", compact.Fields["SChannelName"]);
+        Assert.Equal("2", compact.Fields["SChannelType"]);
+        var method = JsonNode.Parse(compact.Method)!;
+        Assert.Equal("svc-backup", method["$principals"]!["TargetUserName"]!.ToString());
+        Assert.Equal("EXAMPLE", method["$principals"]!["TargetDomainName"]!.ToString());
+        Assert.Equal("server:files.example.test", method["$target_server"]!.ToString());
+    }
+
     [Theory]
     [InlineData(3)]
     [InlineData(6)]
@@ -478,14 +531,15 @@ public sealed class AdDcAuditDeliveryTests
             return root.ToString(SaveOptions.DisableFormatting);
         }
         const string ntlm = "Microsoft-Windows-NTLM", netlogon = "Microsoft-Windows-Security-Netlogon";
-        events.Add(Raw(8004, netlogon, 0, ("SChannelName","peer"), ("WorkstationName","claimed"), ("NegotiatedFlags","0")));
+        events.Add(Raw(8004, netlogon, 0, ("SChannelName","peer"), ("WorkstationName","claimed"), ("NegotiatedFlags","0"),
+            ("UserName","duplicate"), ("SChannelType","-1")));
         events.Add(Raw(4023, ntlm, 0, ("RemoteClientMachine","reported"), ("NegotiatedFlags","0xe2888215")));
         events.Add(Raw(4022, ntlm, 0, ("NegotiatedFlags","32768")));
         events.Add(Raw(4030, netlogon, 0, ("AccountMachine","client"), ("ServerName","target")));
         events.Add(Raw(4031, netlogon, 0, ("NegotiatedFlags","0xXYZ")));
         events.Add(Raw(4032, netlogon, 0, ("NegotiatedFlags","0"), ("NegotiatedFlags","16")));
         events.Add(Raw(4033, netlogon, 1, ("NegotiatedFlags","0"), ("AccountMachine","private-fixture")));
-        events.Add(Raw(8001, ntlm, 0));
+        events.Add(Raw(8001, netlogon, 0));
         events.Add(Raw(8004, ntlm, 0));
         events.Add(Raw(4022, netlogon, 0));
 
@@ -498,6 +552,8 @@ public sealed class AdDcAuditDeliveryTests
         Assert.Equal(7, rows.Count);
         Assert.Equal(3, (int)sample.FilteredCount);
         Assert.DoesNotContain("private-fixture", sample.Payload.ToJsonString());
+        Assert.DoesNotContain("UserName", rows[0]!.ToJsonString());
+        Assert.DoesNotContain("SChannelType", rows[0]!.ToJsonString());
         Assert.Contains("peer", rows[0]!.ToJsonString());
         Assert.Contains("claimed", rows[0]!.ToJsonString());
         Assert.Contains("0xE2888215", rows[1]!.ToJsonString());

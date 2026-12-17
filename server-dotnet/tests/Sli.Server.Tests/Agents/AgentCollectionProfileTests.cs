@@ -132,7 +132,7 @@ public sealed class AgentCollectionProfileTests
                 bool ldap = (mask & 8) != 0, certificates = (mask & 16) != 0, dpapi = (mask & 32) != 0;
                 bool integrity = plan && (mask & 64) != 0;
                 var response = AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: plan, optionalLogs: optional,
-                    dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, dpapi: dpapi, hostIntegrity: integrity);
+                    dcLdapAuditClientV1: ldap, dcCertificatesClientV1: certificates, ntlm: ntlm, ntlmAudit: true, dpapi: dpapi, hostIntegrity: integrity);
                 var policy = AgentPolicy.Parse(response, Host.ToString(), catalog);
                 Assert.Equal(plan && optional && ntlm, policy.NtlmDcLog);
                 Assert.Equal(plan && ldap, policy.DcLdapAuditReportV1);

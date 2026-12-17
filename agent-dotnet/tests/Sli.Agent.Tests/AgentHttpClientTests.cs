@@ -65,7 +65,7 @@ public class AgentHttpClientTests
         var ct = CancellationToken.None;
         string[] headers = [DcAuditPlan.SupportHeader, WorkstationAuditPlan.SupportHeader, NpsWindowsAudit.Header,
             DcAuditPlan.ChannelsHeader, DcLdapAudit.SupportHeader, DcKerberosCertificateAudit.SupportHeader, DcDpapiAudit.SupportHeader, HostIntegrityAudit.Header,
-            DcAuditPlan.NtlmHeader, DcAuditPlan.AuthSmbHeader, DcAuthSmbSettings.Header, DcFirewallAudit.Header];
+            DcAuditPlan.NtlmHeader, DcAuditPlan.NtlmAuditHeader, DcAuditPlan.AuthSmbHeader, DcAuthSmbSettings.Header, DcFirewallAudit.Header];
         using var client = Client(new StubHandler((request, _) =>
         {
             Assert.Equal(OperatingSystem.IsWindows() && request.Method == HttpMethod.Get
