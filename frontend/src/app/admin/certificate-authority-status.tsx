@@ -21,7 +21,7 @@ function valid(plan: CaResponse | undefined, revision: number): plan is CaPlan {
       (row.id === 4882 || row.id === 4885) && /^[1-9][0-9]{0,18}$/.test(row.record) && Number.isFinite(Date.parse(row.at)));
 }
 
-function Source({ agentId, revision, sessionKey, timeZone }: Props) {
+function Source({ agentId, revision, sessionKey, timeZone, onRevision }: Props & { onRevision: (revision: number) => void }) {
   const [confirm, setConfirm] = useState<{ action: CaChange; digest: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -60,9 +60,12 @@ function Source({ agentId, revision, sessionKey, timeZone }: Props) {
     try {
       if (confirm?.action === action) {
         const result = await api.applyCertificateAuthority({ ...input(action), plan_sha256: confirm.digest });
-        if (result.status !== "saved" || result.subscribed !== (action === "subscribe")) throw new Error();
+        if (result.status !== "saved" || result.subscribed !== (action === "subscribe")
+          || !("revision" in result) || typeof result.revision !== "number"
+          || !Number.isSafeInteger(result.revision) || result.revision < revision) throw new Error();
         setConfirm(undefined);
-        await current.refetch();
+        if (result.revision === revision) await current.refetch();
+        else onRevision(result.revision);
       } else {
         const preview = await api.previewCertificateAuthority(input(action));
         if (!valid(preview, revision) || !preview.can_apply || !/^[a-f0-9]{64}$/.test(preview.plan_sha256)
@@ -108,12 +111,13 @@ function Source({ agentId, revision, sessionKey, timeZone }: Props) {
 
 export function CertificateAuthorityStatus(props: Props) {
   const [open, setOpen] = useState(false);
+  const [revision, setRevision] = useState(props.revision);
   return <details onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{t("agents.ca.title")}</summary>
     {open && <div className="sli-app-control-channel">
       <p>{t("agents.ca.scope")}</p>
       <p>{t("agents.ca.codes")}</p>
-      <Source {...props}/>
+      <Source {...props} revision={revision} onRevision={setRevision}/>
     </div>}
   </details>;
 }

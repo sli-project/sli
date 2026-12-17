@@ -26,6 +26,8 @@ public static partial class SetupCollectionHealth
         yield return ("qw.kerberoasting", [4769]);
         yield return ("qw.asrep-roasting", [4768]);
         yield return ("qw.logon-fanout", [4624]);
+        yield return (IdentityAttacks.DcSync, [4662]);
+        yield return (IdentityAttacks.NewAdmin, [4720, 4728, 4732, 4756]);
         yield return ("qw.privileged-group-addition", [4720, 4728, 4732, 4756]);
         yield return ("qw.security-log-cleared", [1102, 104]);
         yield return ("qw.audit-disabled", [4719]);
@@ -105,12 +107,15 @@ public static partial class SetupCollectionHealth
                 var channel = code switch { 104 or 7036 or 7040 or 7045 => "System", 4104 => DcAuditPlan.PowerShell, _ => "Security" };
                 var group = DcAuditPlan.Groups.FirstOrDefault(pair => pair.Value.EventIds.Contains(code)
                     && pair.Value.Channels.Contains(channel)).Key;
-                if (code == 4662) group = DcAuditPlan.DpapiBackupKey;
+                // Both detections use 4662, but only backup key reads require backup key consent.
+                if (rule == DcAuditEvents.BackupKey) group = DcAuditPlan.DpapiBackupKey;
+                if (rule == IdentityAttacks.DcSync) group = "directory_changes";
                 string? reason = group is null ? "unavailable"
                     : code == 5156 && (!B(policy["manage_windows_audit"]) || !B(policy[DcAuditPlan.AdwsConsent])
                         || allowed?.Contains(code) != true || groups?.Contains(group) != true) ? group
-                    : code == 4662 && (!B(policy["manage_windows_audit"]) || !B(policy[DcAuditPlan.BackupKeyConsent])
+                    : rule == DcAuditEvents.BackupKey && (!B(policy["manage_windows_audit"]) || !B(policy[DcAuditPlan.BackupKeyConsent])
                         || failed.Contains(DcAuditPlan.DpapiBackupKey)) ? DcAuditPlan.DpapiBackupKey
+                    : rule == IdentityAttacks.DcSync && failed.Contains(DcAuditPlan.ReplicationRights) ? DcAuditPlan.ReplicationRights
                     : !channels.Contains(channel) || refused.Contains(channel) || failed.Contains(channel) ? channel
                     : allowed?.Contains(code) == false || groups?.Contains(group) == false ? group
                     : Subcategory(code) is { } name && MissingAudit(name, code) ? name : null;

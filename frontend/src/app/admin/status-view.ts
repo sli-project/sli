@@ -152,6 +152,8 @@ const detectionNames: Record<string, MessageKey> = {
   "qw.logon-fanout": "security.problems.presentation.fanout_title",
   "qw.kerberoasting": "security.problems.presentation.kerberoasting_title",
   "qw.asrep-roasting": "security.problems.presentation.asrep_title",
+  "qw.dcsync": "security.problems.presentation.dcsync_title",
+  "qw.new-account-admin": "security.problems.presentation.new_admin_title",
   "qw.privileged-group-addition": "security.problems.presentation.privilege_title",
 };
 

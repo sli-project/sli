@@ -235,7 +235,10 @@ public sealed class CertificateAuthorityTests
             Assert.Equal(403, (await Assert.ThrowsAsync<AgentControlException>(() => Plan(access: partial))).Status);
             Assert.Equal(403, (await Assert.ThrowsAsync<AgentControlException>(() => Plan(action, digest, access: partial))).Status);
             await Assert.ThrowsAsync<AgentControlException>(() => Plan(action, new string('0', 64)));
-            Assert.Equal("saved", (await Plan(action, digest))["status"]!.ToString());
+            var saved = await Plan(action, digest);
+            Assert.Equal("saved", saved["status"]!.ToString());
+            long savedRevision = saved["revision"]!.GetValue<long>();
+            Assert.Equal(savedRevision, (await Plan(expected: savedRevision))["revision"]!.GetValue<long>());
             await Assert.ThrowsAsync<AgentControlException>(() => Plan(action, digest));
         }
         async Task<JsonObject> Packet(string command, bool missing = false, JsonObject? assignment = null)

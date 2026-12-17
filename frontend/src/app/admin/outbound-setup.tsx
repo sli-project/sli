@@ -75,7 +75,7 @@ function Form({ kind, item, title, initial, subscriptions, saved, onSaved, onClo
     <Button disabled={busy} onClick={onClose}>{t("notify.cancel")}</Button>
     <Button variant="primary" disabled={busy || !dirty || !valid} onClick={confirm}>{t("notify.save")}</Button>
   </>}>
-    <div className="sli-ds-field"><label htmlFor="outbound-endpoint">{t(syslog ? "notify.outbound.host" : "notify.outbound.url")}</label>
+    <div className="sli-ds-field"><label htmlFor="outbound-endpoint">{syslog ? t("notify.outbound.host") : t("notify.outbound.url")}</label>
       <input id="outbound-endpoint" type={syslog ? "text" : "url"} disabled={busy} autoComplete="off"
         value={endpoint} maxLength={syslog ? 253 : 2048} onChange={event => setEndpoint(event.target.value)}/>
       {!syslog && endpoint && !validUrl && <span className="sli-ds-field__error" role="alert">{t("notify.outbound.https")}</span>}

@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using Sli.Agent.Core;
 using Sli.Server.Storage.Direct;
+using Sli.Server.Storage.EventReports;
 using Xunit;
 
 namespace Sli.Server.Tests.Storage;
@@ -29,6 +30,77 @@ public sealed class ShortEventRowTests
     }
 
     private static ShortEventRow? Project(JsonObject row) => ShortEventRow.Create(91, 7, row, Direct4624Projection.Create(row));
+
+    private static async Task<JsonObject> Detail(ShortEventRow row)
+    {
+        var method = JsonNode.Parse(row.Method)!;
+        var stored = EventReadService.ShortRow(new JsonObject
+        {
+            ["event_id"] = row.Kind, ["channel"] = method["$channel"]?.DeepClone(),
+            ["provider_name"] = method["$provider"]?.DeepClone(), ["computer"] = row.Computer,
+            ["fields"] = JsonSerializer.SerializeToNode(row.Fields), ["method"] = row.Method,
+            ["outcome"] = row.Outcome, ["actor"] = row.Actor, ["target"] = row.Target
+        });
+        var normalizer = new KnownBundleNormalizer(EventCardSemanticsTests.Repository(), null, null);
+        return await normalizer.ProjectAsync(stored, TestContext.Current.CancellationToken);
+    }
+
+    [Theory]
+    [InlineData(4886, "\r")]
+    [InlineData(4887, "\r\n")]
+    [InlineData(4887, "\n")]
+    public async Task Certificate_card_uses_only_the_named_attribute(int kind, string separator)
+    {
+        var row = Assert.IsType<ShortEventRow>(Project(Native(kind, new()
+        {
+            ["Attributes"] = string.Join(separator, "Other:CertificateTemplate:Wrong",
+                " CertificateTemplate: Us\ter ", "Other:private"), ["Requester"] = "alice"
+        })));
+        Assert.Equal("User", row.Fields["TemplateName"]);
+        Assert.Equal("alice", row.Target);
+        Assert.DoesNotContain("private", JsonSerializer.Serialize(row));
+        var detail = await Detail(row);
+        Assert.Equal("alice", detail["card_facts"]!["account"]!.ToString());
+        var facts = detail["semantics"]!["facts"]!.AsArray();
+        Assert.Contains(facts, f => f![0]!.ToString() == "Шаблон сертификата" && f[1]!.ToString() == "User");
+        if (kind == 4887)
+        {
+            Assert.Null(row.Fields["CertificateSerialNumber"]);
+            Assert.Contains(facts, f => f![0]!.ToString() == "Серийный номер" && f[1]!.ToString() == "—");
+        }
+    }
+
+    [Fact]
+    public void Template_attribute_is_bounded_and_does_not_match_other_keys()
+    {
+        var row = Assert.IsType<ShortEventRow>(Project(Native(4886, new()
+        {
+            ["Attributes"] = "CertificateTemplate:" + new string('a', 300)
+        })));
+        Assert.Equal(new string('a', 256), row.Fields["TemplateName"]);
+        Assert.Null(Project(Native(4887, new() { ["Attributes"] = "OtherCertificateTemplate:User" }))!.Fields["TemplateName"]);
+    }
+
+    [Theory]
+    [InlineData("SerialNumber", "Reason")]
+    [InlineData("CertificateSerialNumber", "RevocationReason")]
+    public async Task Revocation_card_keeps_the_serial_and_reason(string serial, string reason)
+    {
+        var row = Assert.IsType<ShortEventRow>(Project(Native(4870, new()
+        {
+            [serial] = "00AB12", [reason] = "1", ["SubjectUserName"] = "operator"
+        })));
+        Assert.Equal("00AB12", row.Fields["CertificateSerialNumber"]);
+        Assert.Equal("1", row.Fields["RevocationReason"]);
+        var detail = await Detail(row);
+        Assert.Null(detail["card_facts"]!["account"]);
+        Assert.Equal("operator", detail["card_facts"]!["initiator"]!.ToString());
+        var card = detail["semantics"]!;
+        Assert.Equal("Отозван сертификат", card["title"]!.ToString());
+        var facts = card["facts"]!.AsArray();
+        Assert.Contains(facts, f => f![0]!.ToString() == "Серийный номер" && f[1]!.ToString() == "00AB12");
+        Assert.Contains(facts, f => f![0]!.ToString() == "Причина отзыва" && f[1]!.ToString() == "1");
+    }
 
     [Fact]
     public void Certificate_issue_and_revocation_keep_the_same_serial_and_distinct_details()
@@ -59,7 +131,7 @@ public sealed class ShortEventRowTests
     {
         var row = Assert.IsType<ShortEventRow>(Project(Native(kind, new()
         {
-            ["TemplateName"] = "Legacy", [source] = expected
+            ["Attributes"] = "CertificateTemplate:Other", ["TemplateName"] = "Legacy", [source] = expected
         })));
         Assert.Equal(expected, row.Fields["TemplateName"]);
         Assert.Equal(expected, row.Target);
