@@ -22,11 +22,33 @@ gpg --batch --local-user "$uid" --output "$repo/Release.gpg" --armor --detach-si
 gpgv --keyring "$work/test.gpg" "$repo/InRelease"
 gpgv --keyring "$work/test.gpg" "$repo/Release.gpg" "$repo/Release"
 
-python3 -m http.server 8765 --bind 127.0.0.1 --directory "$repo" &
+# Model GitHub's release URL redirecting to a different asset origin.
+python3 - "$repo" <<'PY' &
+import functools
+import http.server
+import sys
+import threading
+import urllib.parse
+
+
+class Redirect(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        name = urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1]
+        self.send_response(302)
+        self.send_header("Location", f"http://127.0.0.1:8766/{name}?signature=test")
+        self.end_headers()
+
+
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])
+assets = http.server.ThreadingHTTPServer(("127.0.0.1", 8766), handler)
+threading.Thread(target=assets.serve_forever, daemon=True).start()
+http.server.ThreadingHTTPServer(("127.0.0.1", 8765), Redirect).serve_forever()
+PY
 server=$!
-curl --fail --silent --show-error --retry 5 --retry-connrefused \
-    http://127.0.0.1:8765/InRelease | cmp - "$repo/InRelease"
-echo 'deb [signed-by=/usr/share/keyrings/sli-test.gpg] http://127.0.0.1:8765 ./' > "$work/sli.list"
+url=http://127.0.0.1:8765/sli-project/sli/releases/download/apt
+curl --location --fail --silent --show-error --retry 5 --retry-connrefused \
+    "$url/InRelease" | cmp - "$repo/InRelease"
+echo "deb [signed-by=/usr/share/keyrings/sli-test.gpg] $url ./" > "$work/sli.list"
 client=(docker run --rm --network host -e LC_ALL=C
     -v "$work/test.gpg:/usr/share/keyrings/sli-test.gpg:ro"
     -v "$work/sli.list:/etc/apt/sources.list.d/sli.list:ro"
@@ -34,6 +56,7 @@ client=(docker run --rm --network host -e LC_ALL=C
 "${client[@]}" sh -ec '
     apt-get update --error-on=any
     apt-get install --dry-run sli
+    apt-get download sli
 '
 
 # Keep both lengths unchanged. APT can choose either representation.

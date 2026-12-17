@@ -1129,6 +1129,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 if (name == "status.json" && moduleErrors is { Count: > 0 }) status["module_errors"] = moduleErrors;
                 if (name == "status.json" && _audit?.ReadbackError is { } auditError) status["windows_audit_readback_error"] = auditError;
                 if (_fileAuditReport.Error is { } fileReportError) status["file_audit_report_error"] = fileReportError;
+                // The v1 server receipt only accepts the scope result, not a separate global SACL field.
+                if (_fileAudit?.GlobalSaclState is { } globalSacl) status["file_audit_global_sacl"] = globalSacl;
                 if (quarantine is { Count: > 0 } rejected)
                     status["file_audit_quarantine"] = new JsonObject
                     { ["count"] = rejected.Count, ["last_rejection_reason"] = rejected.Reason };

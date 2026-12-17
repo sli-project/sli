@@ -1,6 +1,7 @@
 # Run marked load and out-of-beta tests on schedule or manual dispatch.
 # Mark methods in mixed-purpose classes to keep admission and isolation checks in PR.
 load class Sli.Server.Tests.Ad.NewLogonPairsVolumeTests
+load class Sli.Server.Tests.Agents.AgentUpdateDownloadLoadTests
 load class Sli.Server.Tests.Semantic.SemanticEventIdIndexPostgresTests
 load class Sli.Server.Tests.Storage.DbLoadIndexesPostgresTests
 load class Sli.Server.Tests.Workstations.WorkstationDrainTests
