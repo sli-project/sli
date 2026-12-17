@@ -1,6 +1,7 @@
 """Native recovery-set contracts; DB/systemd operations use fakes only."""
 import json
 import os
+import stat
 import zipfile
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -29,6 +30,30 @@ def native_clickhouse_mode(monkeypatch):
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value))
+
+
+def weekly_fence(root, monkeypatch, **changes):
+    """An actual empty file with simulated Debian ownership in the private tree."""
+    import sys
+
+    directory = root / 'weekly-notifications'
+    directory.mkdir()
+    lock = directory / 'telegram-weekly.lock'
+    lock.touch()
+    metadata = dict(st_uid=0, st_gid=123, st_mode=stat.S_IFREG | 0o640, st_nlink=1, st_size=0)
+    metadata.update(changes)
+    lstat = Path.lstat
+
+    def host_metadata(path):
+        if path == directory:
+            return SimpleNamespace(st_uid=0, st_gid=123, st_mode=stat.S_IFDIR | 0o750)
+        if path == lock:
+            return SimpleNamespace(**metadata)
+        return lstat(path)
+
+    monkeypatch.setattr(Path, 'lstat', host_metadata)
+    monkeypatch.setitem(sys.modules, 'grp', SimpleNamespace(getgrnam=lambda name: SimpleNamespace(gr_gid=123)))
+    return lock
 
 
 def recovery_set(root, stamp, *, legacy_clickhouse=True):

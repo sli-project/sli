@@ -12,6 +12,19 @@ function checkLabel({ key }: DomainScoreCheck) {
   return t(`reports.v2.ad.infrastructure.controls.${key}.label`);
 }
 
+function checkResult(check: DomainScoreCheck & { reason?: string }) {
+  if (check.key === "domain.ldap_channel_binding" && check.state === "unknown") {
+    switch (check.reason) {
+      case "ldap_channel_binding_absent": return t("home.score.binding.absent");
+      case "ldap_channel_binding_unreadable": return t("home.score.binding.unreadable");
+      case "ldap_channel_binding_invalid_type": return t("home.score.binding.invalidType");
+      case "ldap_channel_binding_out_of_range": return t("home.score.binding.outOfRange");
+      case "not_received": return t("home.score.binding.notReceived");
+    }
+  }
+  return t(`home.score.check.${check.state}`);
+}
+
 function hasDomain(score: DomainScore): score is Extract<DomainScore, { domain_id: number }> {
   return "domain_id" in score;
 }
@@ -58,7 +71,7 @@ export function HomeDomainScore({ domain, zone }: { domain: string; zone: string
         {summary.controller_count === 0 && summary.sources.find(source => source.section === "domain_health")?.state === "available"
           && <p>{t("home.score.controllersMissing")}</p>}
         <ul className="sli-domain-score__checks">{summary.checks.map(check => <li key={check.key}>
-          <span>{checkLabel(check)}</span><strong data-score-state={check.state}>{t(`home.score.check.${check.state}`)}</strong>
+          <span>{checkLabel(check)}</span><strong data-score-state={check.state}>{checkResult(check)}</strong>
         </li>)}</ul>
         <a href={`/app/report/ad.infrastructure?domain=${summary.domain_id}`}>{t("reports.v2.ad.infrastructure.title")}</a>
       </div>

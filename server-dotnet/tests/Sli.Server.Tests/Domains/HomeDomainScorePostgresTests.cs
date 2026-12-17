@@ -130,6 +130,75 @@ public sealed partial class HomeSummaryEndpointTests
         var stale = await Read(scoped, "score", at: time.AddDays(3));
         Assert.Null(stale["score"]);
         Assert.All(stale["sources"]!.AsArray(), row => Assert.Equal("stale", row.Text("state")));
+
+        static JsonNode Check(JsonObject result, string key) =>
+            Assert.Single(result["checks"]!.AsArray(), row => row.Text("key") == key)!;
+
+        var labAt = time.AddHours(3);
+        await RecordScore(db, labAt, 1, null, true, true, ct, partialPosture: true, partialHealth: true,
+            bindingError: "ldap_channel_binding_absent");
+        var lab = await Read(scoped, "score", at: labAt);
+        Assert.Equal(1, lab.Number("checked_count"));
+        Assert.Null(lab["score"]);
+        Assert.All(lab["sources"]!.AsArray(), row => Assert.Equal("incomplete", row.Text("state")));
+        Assert.Equal("failed", Check(lab, "domain.ldap_signing").Text("state"));
+        Assert.Equal("ldap_channel_binding_absent", Check(lab, "domain.ldap_channel_binding").Text("reason"));
+
+        var standAt = labAt.AddHours(1);
+        foreach (string? error in new string?[] { null, "ldap_channel_binding_unreadable", "ldap_channel_binding_invalid_type",
+            "ldap_channel_binding_out_of_range", "unrecognized" })
+        {
+            await RecordScore(db, standAt, 1, null, true, false, ct, partialPosture: true, failedDns: true, bindingError: error);
+            var stand = await Read(scoped, "score", at: standAt);
+            Assert.Equal(7, stand.Number("checked_count"));
+            Assert.Null(stand["score"]);
+            Assert.Equal("incomplete", stand["sources"]![0].Text("state"));
+            Assert.Equal("failed", Check(stand, "dc.dns").Text("state"));
+            Assert.Equal("failed", Check(stand, "domain.ldap_signing").Text("state"));
+            var binding = Check(stand, "domain.ldap_channel_binding");
+            Assert.Equal("unknown", binding.Text("state"));
+            Assert.Equal(error is null or "unrecognized" ? "not_received" : error, binding.Text("reason"));
+            standAt = standAt.AddMinutes(1);
+        }
+        var expired = await Read(scoped, "score", at: standAt.AddDays(1));
+        Assert.Equal(0, expired.Number("checked_count"));
+        Assert.Null(Check(expired, "domain.ldap_channel_binding")["reason"]);
+
+        await RecordScore(db, standAt, 1, "always", false, false, ct, partialPosture: true);
+        Assert.Equal(6, (await Read(scoped, "score", at: standAt)).Number("checked_count"));
+        var completeAt = standAt.AddHours(1);
+        await RecordScore(db, completeAt, 1, "always", true, false, ct, failedDns: true);
+        var complete = await Read(scoped, "score", at: completeAt);
+        Assert.Equal(8, complete.Number("checked_count"));
+        Assert.Equal(88, complete.Number("score"));
+        Assert.Equal("failed", Check(complete, "dc.dns").Text("state"));
+
+        var partialAt = completeAt.AddHours(1);
+        await RecordScore(db, partialAt, 1, "always", true, false, ct, partialPosture: true, failedDns: true);
+        var partial = await Read(scoped, "score", at: partialAt);
+        Assert.Equal("incomplete", partial["sources"]![0].Text("state"));
+        Assert.Equal(75, partial.Number("score"));
+        Assert.Equal(75, (await Read(scoped, "score-history", at: partialAt))["points"]!.AsArray()[^1].Number("score"));
+        await ScoreSeed(db, ct, """
+            delete from ad_context_evidence where source_run_id=(select run_id from ad_context_runs
+                where domain_id=1 order by observed_at_utc desc limit 1) and locator_json->>'section'='domain_posture';
+            """);
+        var lost = await Read(scoped, "score", at: partialAt);
+        Assert.Equal(6, lost.Number("checked_count"));
+        Assert.Equal("evidence_missing", lost["sources"]![0].Text("state"));
+        Assert.Null(lost["score"]);
+
+        var pairAt = partialAt.AddHours(1);
+        await RecordScore(db, pairAt, 1, "always", true, true, ct);
+        // Both controllers were observed, but the second one cannot be reconstructed.
+        await ScoreSeed(db, ct, """
+            delete from ad_context_entity_versions
+            where entity_id=9003 and source_section='domain_health' and valid_to_utc is null;
+            """);
+        var lostController = await Read(scoped, "score", at: pairAt);
+        Assert.Equal("evidence_missing", lostController["sources"]![1].Text("state"));
+        Assert.Equal(2, lostController.Number("checked_count"));
+        Assert.Null(lostController["score"]);
     }
 
     private static CapabilityPolicy Policy(string capability, string effect, object scope) =>
@@ -153,8 +222,9 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.False(HomeDomainScore.AllowsDomain(report with { Capabilities = capabilities }, 902));
     }
 
-    private static async Task RecordScore(NpgsqlConnection db, DateTimeOffset at, long domain, string cbt,
-        bool ldapIdentified, bool secondController, CancellationToken ct)
+    private static async Task RecordScore(NpgsqlConnection db, DateTimeOffset at, long domain, string? cbt,
+        bool ldapIdentified, bool secondController, CancellationToken ct, bool partialPosture = false,
+        bool partialHealth = false, bool failedDns = false, string? bindingError = null)
     {
         var run = Guid.NewGuid();
         await using var tx = await db.BeginTransactionAsync(ct);
@@ -162,13 +232,15 @@ public sealed partial class HomeSummaryEndpointTests
             insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status,completed_at)
             values(@run,'synthetic-score','1',@domain,'full',@at,sha256(@run::text::bytea),'completed',@at);
             insert into ad_context_sections(run_id,section_name,status,record_count,duration_ms)
-            values(@run,'domain_posture','complete',1,0),(@run,'domain_health','complete',@controllers,0);
+            values(@run,'domain_posture',@posture,1,0),(@run,'domain_health',@health,@controllers,0);
             """, db, tx))
         {
             seed.Parameters.AddWithValue("run", run);
             seed.Parameters.AddWithValue("domain", domain);
             seed.Parameters.AddWithValue("at", at);
             seed.Parameters.AddWithValue("controllers", secondController ? 2 : 1);
+            seed.Parameters.AddWithValue("posture", partialPosture ? "partial" : "complete");
+            seed.Parameters.AddWithValue("health", partialHealth ? "partial" : "complete");
             await seed.ExecuteNonQueryAsync(ct);
         }
         var bundle = new JsonObject { ["source_pack_id"] = "synthetic-score" };
@@ -176,14 +248,17 @@ public sealed partial class HomeSummaryEndpointTests
             bundle, Object(new { observed_at_utc = at, section, record_key = key, attributes = fields }), ct);
         await Write(domain == 1 ? 9001 : 9004, "domain_posture", "ad:synthetic-domain:" + domain, new
         {
-            ldap_signing_requirement = "require_signing", ldap_channel_binding_requirement = cbt,
+            ldap_signing_requirement = partialPosture ? "not_required" : "require_signing", ldap_channel_binding_requirement = cbt,
+            health_error_codes = bindingError is null ? System.Array.Empty<string>() : new[] { bindingError },
             ldap_policy_dc = ldapIdentified ? "alpha.example.test" : null
         });
         var controller = new { infrastructure_role = "domain_controller", advertising_state = "passed", connectivity_state = "passed",
-            services_state = "passed", sysvol_state = "passed", netlogon_state = "passed", dns_state = "passed", dc_diagnostic_source = "windows_dc" };
+            services_state = "passed", sysvol_state = "passed", netlogon_state = "passed",
+            dns_state = failedDns ? "failed" : "passed", dc_diagnostic_source = "windows_dc" };
         string host = domain == 1 ? "alpha.example.test" : "other-dc.example.test";
         await Write(domain == 1 ? 9002 : 9005, "domain_health", "ad-infrastructure:ad_computer:" + host, controller);
-        if (secondController) await Write(9003, "domain_health", "ad-infrastructure:ad_computer:beta.example.test", controller);
+        if (secondController) await Write(9003, "domain_health", "ad-infrastructure:ad_computer:beta.example.test",
+            partialHealth ? controller with { services_state = null!, sysvol_state = null!, netlogon_state = null! } : controller);
         await tx.CommitAsync(ct);
     }
 

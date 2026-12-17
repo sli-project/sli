@@ -92,13 +92,14 @@ public sealed class EventsJournalSemanticsTests
                 ["definition_json"] = JsonSerializer.SerializeToNode(new { columns = Columns, filters = Array.Empty<object>(), sort = Array.Empty<object>(), actions = new[] { "view" } }),
                 ["fields_json"] = JsonSerializer.SerializeToNode(Columns.Select(c => new { key = c, category = Categories.GetValueOrDefault(c, "technical") }))
             }]);
-            if (sql is "set local jit=off" or "set transaction isolation level repeatable read")
+            if (sql.StartsWith("set local ", StringComparison.Ordinal) || sql == "set transaction isolation level repeatable read")
                 return Task.FromResult<IReadOnlyList<JsonObject>>([]);
             if (sql.Contains("as window_event", StringComparison.Ordinal))
                 return Task.FromResult<IReadOnlyList<JsonObject>>([new()
                 {
                     ["window_event"] = Rows.FirstOrDefault()?["time_created_utc"] is { } time
-                        && DateTimeOffset.Parse(time.ToString()) < (DateTimeOffset)values[1]!
+                        && DateTimeOffset.TryParse(time.ToString(), out var at)
+                        && at >= (DateTimeOffset)values[0]! && at < (DateTimeOffset)values[1]!
                         ? time.DeepClone() : null,
                 }]);
             Assert.Contains("from event_hot h", sql);
@@ -189,23 +190,30 @@ public sealed class EventsJournalSemanticsTests
     {
         var ct = TestContext.Current.CancellationToken;
         var fixture = new Fixture();
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Page.Rows[0]["time_created_utc"] = DateTime.UtcNow.AddHours(-1).ToString("O");
+        var started = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         fixture.Page.ReadPage = async token =>
         {
-            using var registration = token.Register(() => canceled.TrySetResult());
-            started.TrySetResult();
-            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            var read = Task.Delay(Timeout.InfiniteTimeSpan, token);
+            started.SetResult(read);
+            await read;
             return [];
         };
         await using var host = await ReportFixture.Start(fixture.Facts, fixture.Definition, nativeReader: fixture.Reader);
         using var clientAbort = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var request = host.Client.GetAsync("/api/v2/reports/events.journal/data?collapse=on&from=2026-10-01T00:00:00Z&to=2026-10-02T00:00:00Z",
+        var request = host.Client.GetAsync("/api/v2/reports/events.journal/data?collapse=on&period=2h",
             clientAbort.Token);
-        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        if (await Task.WhenAny(started.Task, request).WaitAsync(TimeSpan.FromSeconds(10), ct) == request)
+        {
+            using var response = await request;
+            Assert.Fail($"Journal request returned HTTP {(int)response.StatusCode} before the database read started.");
+        }
+        var pendingRead = await started.Task;
+        Assert.False(pendingRead.IsCompleted);
         clientAbort.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
-        await canceled.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pendingRead.WaitAsync(TimeSpan.FromSeconds(10), ct));
+        Assert.True(pendingRead.IsCanceled);
     }
 
     [Fact]
