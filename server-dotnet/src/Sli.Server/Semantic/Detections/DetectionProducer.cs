@@ -427,7 +427,11 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             : (rule == "qw.ad-preauth-disabled") == snapshot))
         {
             var definition = IdentityAttacks.PolicyDefinition(scope, rule, policy);
-            bool admitted = skipFreshKerberos && IdentityAttacks.IsRoasting(rule)
+            // These rules require an explicitly admitted execution. The default-policy
+            // function rejects unknown selectors and aborts the whole source transaction.
+            bool admitted = rule is IdentityAttacks.DcSync or IdentityAttacks.NewAdmin
+                ? (await EnabledPolicies(sql, rule, definition["source_selector"]!["execution"]!.AsObject(), ct)).Count > 0
+                : skipFreshKerberos && IdentityAttacks.IsRoasting(rule)
                 ? (await sql.Rows(LiveAdmission, ct, ("id", DetectionSignal.PolicyId(definition["source_selector"]!["execution"]!.AsObject())))).Single().Flag("enabled")
                 : await Admit(sql, definition, ct);
             if (admitted) enabled.Add(rule);
@@ -439,6 +443,16 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                 ("scope", scope.Document), ("from", fresh.AddSeconds(-policy.KerberoastSeconds)), ("through", now)), identity: true)
             : await ReadIdentity(sql, scope, ct);
         var signals = snapshot ? IdentityAttacks.EvaluateSnapshot(scope, rows, now, policy) : IdentityAttacks.Evaluate(scope, rows, now, policy);
+        bool replication = enabled.Contains(IdentityAttacks.DcSync), membership = enabled.Contains(IdentityAttacks.NewAdmin);
+        if (replication || membership)
+        {
+            var directory = await DirectorySignals(sql, scope, now, policy, replication, membership, null, ct);
+            // The same grant must not also open the generic group-addition problem.
+            var grants = directory.Where(s => s.Text("rule_id") == IdentityAttacks.NewAdmin)
+                .Select(s => D.Text(s["entity_key"])).ToHashSet();
+            signals = signals.Where(s => s.Text("rule_id") != "qw.privileged-group-addition" ||
+                !grants.Contains(D.Text(s["entity_key"]))).Concat(directory).ToArray();
+        }
         int jobs = 0;
         foreach (var signal in signals)
         {
@@ -446,7 +460,8 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             var at = D.Time(signal["occurred_at_utc"]);
             if (!enabled.Contains(rule) || kerberosLive && at < fresh || skipFreshKerberos && IdentityAttacks.IsRoasting(rule) && at >= fresh)
                 continue;
-            if (!IdentityAttacks.IsRoasting(rule) || !(kerberosLive || skipFreshKerberos))
+            if (rule is not (IdentityAttacks.DcSync or IdentityAttacks.NewAdmin) &&
+                (!IdentityAttacks.IsRoasting(rule) || !(kerberosLive || skipFreshKerberos)))
             {
                 var episode = await sql.Rows("select public.identity_attack_episode_v301(@scope::jsonb,@rule,@entity,@at,@seed) as episode", ct,
                     ("scope", scope.Document), ("rule", rule), ("entity", D.Text(signal["entity_key"])), ("at", at), ("seed", D.Text(signal["episode_key"])));
@@ -457,9 +472,71 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             jobs += await Enqueue(sql, signal, ct);
         }return jobs;
     }
+    private static async Task<IReadOnlyList<JsonObject>> DirectorySignals(IDetectionSql sql, PasswordScope scope,
+        DateTimeOffset now, IdentityAttackPolicy policy, bool replication, bool membership, long[]? refs, CancellationToken ct)
+    {
+        // The v301 window is only 20 minutes and omits replication events. Read
+        // attested DC rows with the same origin binding used for disabled logons.
+        var native = await sql.Rows("""
+            select id,event_id,time_created_utc,encode(normalized_hash,'hex') as sha256,
+                computer,channel,provider_name,event_data_json,domain_id
+            from public.semantic_event_source355
+            where source_origin-'agent_id'-'log_source_id'=@scope::jsonb
+              and channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'
+              and (@refs::bigint[] is null or id=any(@refs))
+              and time_created_utc between @start and @now
+              and (@replication and event_id=4662 and event_data_json ? 'replication_rights'
+                   or @membership and event_id in (4720,4728,4732,4756))
+              and (event_id=4720 or time_created_utc>=@since)
+            limit 10001
+            """, ct, ("scope", scope.Document), ("refs", refs), ("start", now.AddHours(-2)), ("now", now),
+            ("since", now.AddHours(-1)), ("replication", replication), ("membership", membership));
+        D.Require(native.Count <= 10000, "identity_attack_window_truncated");
+        if (native.Count == 0) return [];
+        var rows = native.Select(e => new DetectionRow(
+            new(scope, "core_event", e["id"]!.ToString(), D.Text(e["sha256"])), D.Time(e["time_created_utc"]),
+            (int)e.Number("event_id"), D.Text(e["computer"]), e["event_data_json"]!.AsObject())
+            { Channel = D.Text(e["channel"]), Provider = D.Text(e["provider_name"]) }).ToArray();
+        var domains = native.Select(e => e.Number("domain_id")).Distinct().ToArray();
+        D.Require(domains.Length == 1 && domains[0] > 0, "identity_attack_source_invalid");
+        List<JsonObject> computers = [];
+        if (rows.Any(r => r.EventId == 4662))
+        {
+            var directory = new PasswordScope(scope.InstallationId, "sli.ad-snapshot", $"domain:{domains[0]}", "directory-v1", "");
+            computers = await sql.Rows("""
+                with admitted as materialized (
+                    select @scope::jsonb as scope where public.finding_evidence_scope_allowed(
+                        (@scope::jsonb->>'installation_id')::uuid,'sli.ad-snapshot',@scope::jsonb->>'source_instance_id',
+                        'directory-v1','','ad_directory_observation'))
+                select jsonb_build_object('identity',jsonb_build_object('kind','ad_computer',
+                    'object_sid',r.attributes_json#>'{identity,object_sid}'),
+                    'attributes',jsonb_build_object('sam_account_name',r.attributes_json#>'{attributes,sam_account_name}',
+                        'user_account_control',r.attributes_json#>'{attributes,user_account_control}',
+                        'primary_group_id',r.attributes_json#>'{attributes,primary_group_id}')) as attributes_json
+                from admitted a
+                cross join lateral public.read_identity_attack_snapshot_v301(a.scope,null) r
+                where r.attributes_json#>>'{identity,kind}'='ad_computer'
+                  and (lower(r.attributes_json#>>'{attributes,sam_account_name}')=any(@names)
+                       or r.attributes_json#>>'{identity,object_sid}'=any(@sids))
+                """, ct, ("scope", directory.Document),
+                ("names", rows.Where(r => r.EventId == 4662).Select(r => r.Get("SubjectUserName").ToLowerInvariant()).Distinct().ToArray()),
+                ("sids", rows.Where(r => r.EventId == 4662).Select(r => r.Get("SubjectUserSid").ToUpperInvariant()).Distinct().ToArray()));
+        }
+        return IdentityAttacks.EvaluateDirectory(scope, rows, now, computers.Select(c => c["attributes_json"]!.AsObject()), policy);
+    }
+
     internal static async Task VerifyIdentity(IDetectionSql sql,JsonObject signal,CancellationToken ct)
     {
-        var policy=IdentityAttacks.Validate(signal);var refs=signal["evidence_refs"]!.AsArray().Select(DetectionRef.Read).ToArray();var scope=refs[0].Scope;var rows=await ReadIdentity(sql,scope,ct,refs.Select(r=>long.Parse(r.NativeId)).ToArray());
+        var policy=IdentityAttacks.Validate(signal);var refs=signal["evidence_refs"]!.AsArray().Select(DetectionRef.Read).ToArray();var scope=refs[0].Scope;
+        string rule = D.Text(signal["rule_id"]);
+        if (rule is IdentityAttacks.DcSync or IdentityAttacks.NewAdmin)
+        {
+            var rebuilt = await DirectorySignals(sql, scope, D.Time(signal["received_at_utc"]), policy,
+                rule == IdentityAttacks.DcSync, rule == IdentityAttacks.NewAdmin, refs.Select(r => long.Parse(r.NativeId)).ToArray(), ct);
+            D.Require(rebuilt.Count == 1 && JsonNode.DeepEquals(rebuilt[0], signal), "identity_attack_native_proof_invalid");
+            return;
+        }
+        var rows=await ReadIdentity(sql,scope,ct,refs.Select(r=>long.Parse(r.NativeId)).ToArray());
         var candidates=scope.PluginId=="sli.ad-snapshot"?IdentityAttacks.EvaluateSnapshot(scope,rows,D.Time(signal["occurred_at_utc"]),policy):IdentityAttacks.Evaluate(scope,rows,D.Time(signal["occurred_at_utc"]),policy);
         var matching=candidates.FirstOrDefault(s=>new[]{"rule_id","entity_key","evidence_refs","identity_context","occurred_at_utc","severity_reasons"}.All(key=>JsonNode.DeepEquals(s[key],signal[key])));D.Require(matching!=null,"identity_attack_native_proof_invalid");
         if(!JsonNode.DeepEquals(matching!["episode_key"],signal["episode_key"])){
@@ -674,6 +751,8 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
         ) as enabled
         """;
     private static Task<List<JsonObject>> EnabledPolicies(IDetectionSql sql, JsonObject signal, CancellationToken ct) =>
+        EnabledPolicies(sql, D.Text(signal["rule_id"]), DetectionSignal.Execution(signal), ct);
+    private static Task<List<JsonObject>> EnabledPolicies(IDetectionSql sql, string rule, JsonObject execution, CancellationToken ct) =>
         sql.Rows("""
             select p.policy_id,p.policy_version,encode(p.definition_sha256,'hex') as policy_sha256
             from public.semantic_risk_policy_subscriptions s join public.semantic_risk_policies p
@@ -683,7 +762,7 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
               and p.policy_version=1 and p.definition_json#>'{source_selector,execution}'=@execution::jsonb
               and exists(select 1 from public.semantic_policy_admission a where a.policy_id=p.policy_id and a.policy_version=p.policy_version and a.enabled is true)
             order by p.policy_id,p.policy_version
-            """,ct,("rule",D.Text(signal["rule_id"])),("execution",DetectionSignal.Execution(signal)));
+            """,ct,("rule",rule),("execution",execution));
 
     private static (Guid Id,string Hash) RiskJobIdentity(JsonObject policy, string source)
     {

@@ -15,9 +15,12 @@ public sealed record IdentityAttackPolicy(int KerberoastServices=5,int Kerberoas
     }
 }
 
-public static class IdentityAttacks
+public static partial class IdentityAttacks
 {
-    public static readonly IReadOnlyDictionary<string,string> Rules=new Dictionary<string,string>{["qw.kerberoasting"]="kerberoasting",["qw.asrep-roasting"]="asrep",["qw.ad-preauth-disabled"]="preauth",["qw.logon-fanout"]="fanout",["qw.privileged-group-addition"]="privilege"};
+    public static readonly IReadOnlyDictionary<string,string> Rules=new Dictionary<string,string>{
+        ["qw.kerberoasting"]="kerberoasting",["qw.asrep-roasting"]="asrep",["qw.ad-preauth-disabled"]="preauth",
+        ["qw.logon-fanout"]="fanout",["qw.privileged-group-addition"]="privilege",
+        [DcSync]="dcsync", [NewAdmin]="new_admin"};
     internal static bool IsRoasting(string rule) => rule is "qw.kerberoasting" or "qw.asrep-roasting";
     private static bool Match(string s,string pattern)=>Regex.IsMatch(s,"\\A(?:"+pattern+")\\z",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
     private static string Text(string s)=>s.Length<=512?UnicodeCaseFold.TrimAndFold(s):"";
@@ -30,7 +33,8 @@ public static class IdentityAttacks
     {
         var ordered=rows.OrderBy(r=>r.At).ThenBy(r=>long.Parse(r.Ref.NativeId)).ToArray();
         // A scenario spans at most one UTC day. Publication links each day's evidence to the open account problem.
-        JsonNode seed = rule == "qw.ad-preauth-disabled" ? entity.DeepClone() : IsRoasting(rule)
+        JsonNode seed = rule == DcSync ? JsonValue.Create(ordered[0].At.ToUnixTimeSeconds() / 3600)! :
+            rule == "qw.ad-preauth-disabled" ? entity.DeepClone() : IsRoasting(rule)
             ? JsonValue.Create(ordered[^1].At.UtcDateTime.Date.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture))!
             : JsonValue.Create(long.Parse(ordered[0].Ref.NativeId))!;
         return DetectionSignal.Create(rule,"threshold",D.Text(Execution(scope,rule,policy)["rule_sha256"]),D.Hash(entity),D.Hash(new JsonArray(JsonValue.Create(rule),entity.DeepClone(),seed)),ordered.Select(r=>r.Ref),ordered[^1].At,now,rule=="qw.ad-preauth-disabled"?"medium":"high","identity_context",new(){["version"]=1,["policy"]=policy.Document,["count"]=count??ordered.Length},reasons,ordered.Length);
@@ -105,6 +109,9 @@ public static class IdentityAttacks
     }
     public static JsonObject PolicyDefinition(PasswordScope scope,string rule,IdentityAttackPolicy? policy=null)
     {
-        bool snapshot=rule=="qw.ad-preauth-disabled";string prefix="security.problems.presentation."+Rules[rule];return new(){["type"]="scenario_policy",["source_selector"]=new JsonObject{["rule_id"]=rule,["execution"]=Execution(scope,rule,policy)},["scenario_kind"]=rule,["result_class"]="security_incident",["merge_window_seconds"]=600,["title"]=DetectionMessages.Text(prefix+"_title"),["explanation"]=DetectionMessages.Text(prefix+"_what"),["risk"]=new JsonObject{["class"]=snapshot?"medium":"high",["raw_score"]=snapshot?"25":"60",["display_points"]=snapshot?25:60,["rationale"]=DetectionMessages.Text(prefix+"_why")}};
+        bool snapshot=rule=="qw.ad-preauth-disabled";string prefix="security.problems.presentation."+Rules[rule];
+        var definition = new JsonObject {["type"]="scenario_policy",["source_selector"]=new JsonObject{["rule_id"]=rule,["execution"]=Execution(scope,rule,policy)},["scenario_kind"]=rule,["result_class"]="security_incident",["merge_window_seconds"]=rule is DcSync or NewAdmin ? 3600 : 600,["title"]=DetectionMessages.Text(prefix+"_title"),["explanation"]=DetectionMessages.Text(prefix+"_what"),["risk"]=new JsonObject{["class"]=snapshot?"medium":"high",["raw_score"]=snapshot?"25":"60",["display_points"]=snapshot?25:60,["rationale"]=DetectionMessages.Text(prefix+"_why")}};
+        if (rule == NewAdmin) definition["expected_evidence_count"] = 2;
+        return definition;
     }
 }

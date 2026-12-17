@@ -110,7 +110,8 @@ public static class ProblemPresentation
         "semantic.qw.account-decoy" => "account_decoy_used", "semantic.qw.file-decoy" => "file_decoy_touched",
         "semantic.qw.file-acl-broad-write" => "file_acl_broad_write", "" => null, var rule => rule };
 
-    internal static bool CatalogDetection(string rule) => rule is "semantic.qw.privileged-group-addition" or "semantic.qw.security-log-cleared" or "semantic.qw.audit-disabled";
+    internal static bool CatalogDetection(string rule) => rule is "semantic.qw.privileged-group-addition" or "semantic.qw.security-log-cleared" or "semantic.qw.audit-disabled"
+        or "semantic.qw.dcsync" or "semantic.qw.new-account-admin";
     private static bool IsAddressGroup(JsonNode? facts) =>
         ProblemJson.Bool(facts?["source_attack"]) || ProblemJson.Bool(facts?["guess_address_group"]);
 
@@ -231,6 +232,11 @@ public static class ProblemPresentation
                 parameters["actor"] = facts is null ? Name(finding["identity_context"]?["actor"]?["label"] ?? finding["actor"]) : Name(facts["actor"]);
                 parameters["member"] = Name(facts?["member"]) ?? Name(facts?["member_dn_label"]);
                 parameters["group"] = Name(facts?["group"]);
+                if (finding.Text("rule_code") == "semantic.qw.new-account-admin") {
+                    parameters["creator"] = Name(facts?["creator"]);
+                    parameters["created"] = facts?["created"]?.DeepClone();
+                }
+                if (finding.Text("rule_code") == "semantic.qw.dcsync") parameters["rights"] = Name(facts?["rights"]);
                 parameters["category"] = Name(facts?["category"]);
                 string category = ProblemJson.Text(facts?["category_id"]);
                 string categoryCode = "security.problems.presentation.audit_category." + category;
@@ -397,7 +403,8 @@ public static class ProblemPresentation
                 tail = "_campaign" + (ProblemJson.Bool(finding["presentation_facts"]?["password_success"]) ? "_success_what" : "_what");
             code = "security.problems.presentation." + key + tail;
         }
-        if (suffix == "next" && (CatalogDetection(rule) || rule == "semantic.qw.agent-tamper") &&
+        if (suffix == "next" && rule is not ("semantic.qw.dcsync" or "semantic.qw.new-account-admin") &&
+            (CatalogDetection(rule) || rule == "semantic.qw.agent-tamper") &&
             (parameters["actor"] is null || rule == "semantic.qw.privileged-group-addition" && parameters["member"] is null))
             code += "_without_names";
         if (suffix == "what" && parameters["actor"] is not null &&
@@ -420,7 +427,7 @@ public static class ProblemPresentation
         var message = Message(code, language, parameters);
         if (queueTitle && threshold && suffix == "title" && parameters["attempts"] is { } total)
             message["text"] = $"{message["text"]} · {PasswordQuantity("attempt", total, language, groupDigits: true)}";
-        if (suffix == "what" && CatalogDetection(rule)) {
+        if (suffix == "what" && CatalogDetection(rule) && rule is not ("semantic.qw.dcsync" or "semantic.qw.new-account-admin")) {
             bool english = DomainHttp.SelectEnglish(language);
             var catalog = english ? En.Value : Ru.Value;
             string template = catalog[code];
@@ -567,6 +574,11 @@ public static class ProblemPresentation
                 if (access.Fields("technical", "raw_evidence")) Add("command", Name(facts?["command"]));
                 Add("actor", actor ?? (identity ? "—" : null));
                 break;
+            case "semantic.qw.dcsync":
+                Add("actor", actor);
+                Add("computer", computer);
+                break;
+            case "semantic.qw.new-account-admin":
             case "semantic.qw.privileged-group-addition":
                 string? member = Name(facts?["member"]) ?? Name(parameters["member"]);
                 Add("member", member);

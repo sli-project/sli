@@ -94,6 +94,8 @@ public class DetectionProducerTests
     }
     internal sealed class Sql:IDetectionSql
     {
+        internal List<DetectionRow> DirectoryEvents = [];
+        internal List<JsonObject> Computers = [];
         internal JsonObject? ImportProgress;
         internal List<JsonObject> Native=[];internal readonly List<string> Queries=[];internal readonly Dictionary<string,JsonObject> Signals=[];internal readonly Dictionary<string,Guid> Jobs=[];internal readonly Dictionary<string,JsonObject> Policies=[];internal readonly List<JsonObject> Episodes=[];internal readonly HashSet<string> Seen=[];internal bool Enabled=true,Resolve=true;internal JsonObject? SnapshotRun;internal List<JsonObject> Entities=[],Relations=[];
         public Task<List<JsonObject>> Rows(string query,CancellationToken ct,params (string,object?)[] args)
@@ -102,6 +104,16 @@ public class DetectionProducerTests
             if(query.Contains("to_regprocedure('public.semantic_import_progress320()')",StringComparison.Ordinal))rows=[new(){["ready"]=ImportProgress is not null}];
             else if(query.Contains("select public.semantic_import_progress320()",StringComparison.Ordinal))rows=[new(){["progress"]=ImportProgress?.DeepClone()}];
             else if(query.Contains("ensure_default_qw_policy",StringComparison.Ordinal)){var def=JsonNode.Parse((string)p["definition"]!)!.AsObject();Policies[(string)p["id"]!]=def;rows=[new(){["enabled"]=Enabled}];}
+            else if(query.Contains("semantic_event_source355",StringComparison.Ordinal)){
+                var ids = (long[]?)p["refs"];
+                rows = DirectoryEvents.Where(e => ids == null || ids.Contains(long.Parse(e.Ref.NativeId))).Select(e => new JsonObject {
+                    ["id"]=long.Parse(e.Ref.NativeId),["event_id"]=e.EventId,["time_created_utc"]=D.Stamp(e.At),
+                    ["sha256"]=e.Ref.Sha256,["computer"]=e.Host,["channel"]=e.Channel,["provider_name"]=e.Provider,
+                    ["event_data_json"]=e.Fields!.DeepClone(),["domain_id"]=1
+                }).ToList();
+            }
+            else if(query.Contains("read_identity_attack_snapshot_v301",StringComparison.Ordinal) && !p.ContainsKey("refs"))
+                rows=Computers.Select(c=>new JsonObject{["attributes_json"]=c.DeepClone()}).ToList();
             else if(query.Contains("read_identity_attack_",StringComparison.Ordinal)){var ids=(long[]?)p["refs"];rows=Native.Where(r=>ids==null||ids.Contains(r["source_event_id"]!.GetValue<long>())).ToList();}
             else if(query.Contains("identity_attack_episode_known",StringComparison.Ordinal))rows=[new(){["known"]=true}];
             else if(query.Contains("identity_attack_episode_v301",StringComparison.Ordinal))rows=[new(){["episode"]=(string)p["seed"]!}];

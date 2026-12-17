@@ -56,14 +56,26 @@ public sealed partial class ProblemRepository
     internal const string DetectionPresentationSql = """
         select distinct on(e.finding_id) e.finding_id,e.event_id,e.time_created_utc,e.hostname,
             e.subject_user_name,e.subject_domain_name,e.target_user_name,
+            c.fields->>'replication_rights' as replication_rights,
+            creation.account,creation.creator,creation.created,
             c.fields->>'task_command' as task_command,
             c.fields->>'MemberName' as membership_member_name,e.membership_member_sid,
             jsonb_build_object('audit_subcategory_guid',c.fields->>'SubcategoryGuid',
                 'audit_category_id',c.fields->>'CategoryId') as facts_json
         from finding_event_details337 e join finding_event_copies337 c
             on (c.finding_id,c.time_created_utc,c.event_id,c.evidence_role)=(e.finding_id,e.time_created_utc,e.event_db_id,e.evidence_role)
+        left join lateral (
+            select a.target_user_name as account,a.time_created_utc as created,
+                concat_ws('\',nullif(a.subject_domain_name,'-'),a.subject_user_name) as creator
+            from finding_event_details337 a
+            where e.event_id in (4728,4732,4756) and a.finding_id=e.finding_id and a.event_id=4720
+                and a.channel='Security' and a.identity_provider='Microsoft-Windows-Security-Auditing'
+                and a.target_user_sid=e.membership_member_sid and a.domain_id=e.domain_id
+                and a.time_created_utc between e.time_created_utc-interval '1 hour' and e.time_created_utc
+            order by a.time_created_utc desc,a.event_db_id desc limit 1
+        ) creation on true
         where e.finding_id=any(@ids) and (
-            e.event_id in(4728,4732,4756,4719,4698) and e.channel='Security' and e.identity_provider='Microsoft-Windows-Security-Auditing'
+            e.event_id in(4662,4728,4732,4756,4719,4698) and e.channel='Security' and e.identity_provider='Microsoft-Windows-Security-Auditing'
             or e.event_id=1102 and e.channel='Security' and e.identity_provider='Microsoft-Windows-Eventlog'
             or e.event_id=104 and e.channel='System' and e.identity_provider='Microsoft-Windows-Eventlog'
                 and lower(c.fields->>'Channel')='security')
@@ -74,7 +86,8 @@ public sealed partial class ProblemRepository
         foreach (var row in rows.Where(r => HasDetectionFacts(ProblemJson.Text(r["rule_code"])))) {
             string rule = ProblemJson.Text(row["rule_code"]);
             var witness = observations.FirstOrDefault(e => ProblemJson.Long(e["finding_id"]) == ProblemJson.Long(row["id"]) &&
-                (rule == "semantic.qw.privileged-group-addition" ? ProblemJson.Long(e["event_id"]) is 4728 or 4732 or 4756 :
+                (rule == "semantic.qw.dcsync" ? ProblemJson.Long(e["event_id"]) == 4662 :
+                 rule is "semantic.qw.privileged-group-addition" or "semantic.qw.new-account-admin" ? ProblemJson.Long(e["event_id"]) is 4728 or 4732 or 4756 :
                  rule == "semantic.security.dc_scheduled_task_created" ? ProblemJson.Long(e["event_id"]) == 4698 :
                  rule is "semantic.qw.audit-disabled" or "semantic.security.audit_controls_changed" ? ProblemJson.Long(e["event_id"]) == 4719 : ProblemJson.Long(e["event_id"]) is 1102 or 104));
             if (witness is null) continue;
@@ -84,6 +97,14 @@ public sealed partial class ProblemRepository
             facts["actor"] = actor is null ? null : domain is null ? actor : domain + "\\" + actor;
             facts["computer"] = Clean(witness["hostname"]);
             facts["time"] = witness["time_created_utc"]?.DeepClone();
+            if (rule == "semantic.qw.dcsync")
+                facts["rights"] = Semantic.Detections.IdentityAttacks.ReplicationRights(ProblemJson.Text(witness["replication_rights"]));
+            if (rule == "semantic.qw.new-account-admin") {
+                facts["member"] = Clean(witness["account"]) ?? Clean(witness["membership_member_sid"]);
+                facts["group"] = Clean(witness["target_user_name"]);
+                facts["creator"] = Clean(witness["creator"]);
+                facts["created"] = witness["created"]?.DeepClone();
+            }
             if (rule == "semantic.qw.privileged-group-addition") {
                 string? member = Clean(witness["membership_member_name"]);
                 bool distinguishedName = member?.Contains('=') == true;
