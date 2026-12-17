@@ -1376,9 +1376,15 @@ internal static partial class JournalPage
         JsonObject[] rows;
         JsonObject? overviewNext = null;
         if (pageOnly)
+        {
+            // A dense logon window can have hundreds of pairs despite a one-row
+            // estimate. Avoid rescanning both pairs and hidden evidence per event.
+            if (pairActions && hideOpenIds is not null && !stationPage && options.View is "authentication" or "failures")
+                await db.QueryAsync("set local enable_nestloop=off", [], ct);
             rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, boundary, cursorTime, options, stationPage, pairActions,
                 pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, countedFailures,
                 indexedSearch ? search : "", ct);
+        }
         else if (overview is not null)
         {
             // Preserve the ordered source reads used by the page limits.
@@ -1804,6 +1810,12 @@ internal static partial class JournalPage
             var bucketStart = expand.HasValue ? newestBucket
                 : search.Length > 0 && !seekText && searchKinds is null ? newestBucket.AddMinutes(-50)
                 : stationPage || options.View == "service" ? newestBucket.AddMinutes(-20) : newestBucket;
+            // A logon at the start of a bucket can pair into the preceding one.
+            // Read that whole bucket once instead of fetching its edge and then
+            // seeking and projecting the same witnesses again to fill the page.
+            if (logonKinds is not null && !stationPage && options.Finding is null && bucketStart == newestBucket
+                && stamp - newestBucket < pairingMargin && newestBucket > start)
+                bucketStart -= bucket;
             if (bounds["oldest_event"] is { } oldest)
             {
                 var time = DateTimeOffset.Parse(oldest.ToString(), CultureInfo.InvariantCulture).ToUniversalTime();
