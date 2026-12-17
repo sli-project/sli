@@ -1664,9 +1664,7 @@ internal static partial class JournalPage
         }
         var filters = new List<string>();
         string? selectedDomain = null, archivedWorkstationDomains = null;
-        if (stationPage)
-            filters.Add(StationSourceFilter(options, "h", Value, daily: false));
-        else if (options.Domain is { } domain)
+        if (!stationPage && options.Domain is { } domain)
         {
             selectedDomain = Value(domain);
             if (options.ServerId is null && options.Finding is null)
@@ -1685,6 +1683,14 @@ internal static partial class JournalPage
                 : hotSeekKinds.Contains(eventCode) ? [eventCode] : [];
         if (hotSeekKinds is { Length: 0 }) return [];
         string? seekKinds = hotSeekKinds is null ? null : Value(hotSeekKinds);
+        string? stationChannels = null;
+        if (stationPage)
+        {
+            if (seekKinds is null && options.View == "all" && expand is null && search.Length == 0
+                && options.StationProgram is null && options.WorkstationFailures is null)
+                stationChannels = Value(options.StationPageChannels);
+            filters.Add(StationSourceFilter(options, "h", Value, daily: false, perChannel: stationChannels is not null));
+        }
         if (seekKinds is not null) filters.Add($"h.event_kind=any({seekKinds})");
         if (expand.HasValue) filters.Add($"h.event_id={Value(expand.Value)}");
         if (options.View == "service") filters.Add(ServiceFocus(Value(Views["authentication"]), options.SourcePlugin == "sli.workstations"));
@@ -1775,6 +1781,24 @@ internal static partial class JournalPage
                     and time_created_utc>=@p0 and time_created_utc<@p1 {eligibility}
                     order by time_created_utc desc limit 1){countedSeek}) as window_event
             """;
+        if (stationChannels is not null)
+        {
+            // With no event kind, seek one timestamp per authorized channel.
+            // Keep the original lower bound for partition pruning at plan time.
+            // The hot timestamp is only known at execution time.
+            string Latest(string table, string extra = "") => $"""
+                select max((
+                    select h.time_created_utc from {table} h
+                    where h.time_created_utc>=@p0 and h.time_created_utc<@p1 {eligibility} {extra}
+                    order by h.time_created_utc desc limit 1
+                )) as at
+                from unnest({stationChannels}::text[]) allowed(channel)
+                """;
+            seek = $"""
+                select greatest(hot.at,({Latest("event_cold_facts", "and h.time_created_utc>=coalesce(hot.at,@p0)")}){dailySeek}) as window_event
+                from ({Latest("event_hot")} offset 0) hot
+                """;
+        }
         if (seekLimit is not null)
         {
             // After service exclusion, a handful of events can span many
@@ -1883,7 +1907,8 @@ internal static partial class JournalPage
         return rows.ToArray();
     }
 
-    private static string StationSourceFilter(JournalOptions options, string alias, Func<object?, string> value, bool daily, long[]? kinds = null)
+    private static string StationSourceFilter(JournalOptions options, string alias, Func<object?, string> value, bool daily,
+        long[]? kinds = null, bool perChannel = false)
     {
         if (daily && (options.StationProgram is { Length: > 0 } || options.WorkstationFailures is { SummaryKeys.Length: 0 }))
             return "false";
@@ -1892,7 +1917,7 @@ internal static partial class JournalPage
             and {{alias}}.method->>'$server_id'={{value(options.ServerId!.Value.ToString(CultureInfo.InvariantCulture))}}
             and {{alias}}.method#>>'{$origin,source_instance_id}'={{value(options.SourceInstanceId)}}
             and {{alias}}.method#>>'{$origin,plugin_id}'='sli.workstations'
-            and {{alias}}.method->>'$channel'=any({{value(options.StationPageChannels)}})
+            and {{alias}}.method->>'$channel'={{(perChannel ? "allowed.channel" : $"any({value(options.StationPageChannels)})")}}
             """;
         if (options.StationProgram is { Length: > 0 } program)
             return filter + $$"""
