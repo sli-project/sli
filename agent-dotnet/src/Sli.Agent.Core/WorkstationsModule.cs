@@ -49,10 +49,18 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
 
     public bool FamilyEnabled(string name) => Value["families"]?[name]?.GetValue<bool>() ?? true;
 
+    public IReadOnlyList<WorkstationFolderAuditTarget> FolderAuditTargets { get; init; } = [];
+    public bool HasValidFolderAuditTargets => FolderAuditTargets.Any(target =>
+        WorkstationFolderAudit.HasAnyAuditFlag(target) && WorkstationFolderAudit.TryValidatePath(target.Path, out _, out _));
+    public bool FolderAuditEventEnabled(int id) => WorkstationFolderAudit.EventIds.Contains(id)
+        && HasValidFolderAuditTargets
+        && (Value["deny_event_ids"] is not JsonArray deny || !deny.Any(item => item!.GetValue<int>() == id));
+
     public bool ChannelEnabled(int index)
     {
         // The Defender packet carries the current protection state as well as log events.
         if (index == DefenderChannelIndex && FamilyEnabled("protection")) return true;
+        if (index == 0 && WorkstationFolderAudit.EventIds.Any(FolderAuditEventEnabled)) return true;
         return FamilyEvents.Any(family => family.Value.Any(id => ChannelEvents[index].Contains(id) && EventEnabled(id, family.Key)));
     }
 
@@ -79,9 +87,13 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
         try
         {
             var allowed = new[] { "policy_revision", "allow_event_ids", "deny_event_ids", "allow_process_paths", "deny_process_paths", "rate_limits",
-                "rate_window_seconds", "batch_size", "channel_generations", "families", "family_filters", "protected_services", WorkstationFirewall.Extension };
+                "rate_window_seconds", "batch_size", "channel_generations", "families", "family_filters", "protected_services", WorkstationFirewall.Extension,
+                WorkstationFolderAudit.ReportKey };
             if (value.Any(item => !allowed.Contains(item.Key))) throw new InvalidOperationException();
             var config = (JsonObject)value.DeepClone();
+            var folderAuditTargets = config.ContainsKey(WorkstationFolderAudit.ReportKey)
+                ? WorkstationFolderAudit.ParseTargets(config[WorkstationFolderAudit.ReportKey])
+                : [];
             if (config.ContainsKey(WorkstationFirewall.Extension)
                 && config[WorkstationFirewall.Extension]?.GetValue<bool>() != true) throw new InvalidOperationException();
             var channels = Rotation(config);
@@ -115,7 +127,10 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
                 || !JsonRead.TryInteger(item.Value, out var limit) || limit < 0 || limit > 1000000)) throw new InvalidOperationException();
             rates["4104"] = Math.Min(long.Parse(rates["4104"]?.ToJsonString() ?? "10", CultureInfo.InvariantCulture), 10L);
             if (!config.ContainsKey("rate_limits")) config["rate_limits"] = rates;
-            var policy = new WorkstationPolicy(config, Number("batch_size", 32, 128), Number("rate_window_seconds", 60, 86400));
+            var policy = new WorkstationPolicy(config, Number("batch_size", 32, 128), Number("rate_window_seconds", 60, 86400))
+            {
+                FolderAuditTargets = folderAuditTargets,
+            };
             if (policy.FirewallEventEnabled(5157))
                 rates[WorkstationFirewall.BlockEventKey] = Math.Min(long.Parse(rates[WorkstationFirewall.BlockEventKey]?.ToJsonString()
                     ?? WorkstationFirewall.DefaultBlocksPerWindow.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture), WorkstationFirewall.DefaultBlocksPerWindow);
@@ -145,7 +160,7 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
 /// <summary>Port of sli_agent/workstations.py. Every cursor and rate count is committed inside the signed packet.</summary>
 public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, IEventLogSource source,
     Func<JsonObject>? protectionReader = null, bool includeProcessCommandLine = false, bool collectExecutableEvidence = false,
-    WorkstationSigma? sigma = null)
+    WorkstationSigma? sigma = null, int folderAuditRateLimit = WorkstationFolderAudit.DefaultEventsPerMinute)
 {
     public const string ModuleId = "sli.workstations";
     public const string ModuleVersion = "1.1.0";
@@ -168,6 +183,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         var rotation = policy.RotationChannels;
         var before = captured?.CursorAfter ?? Cursor.Start("bookmark");
         var state = new JsonObject { ["next"] = 0, ["channels"] = new JsonObject(), ["rate"] = new JsonObject { ["window"] = null, ["counts"] = new JsonObject() } };
+        var folderRate = new JsonObject { ["window"] = null, ["counts"] = new JsonObject() };
         if (captured is not null)
         {
             try
@@ -175,6 +191,15 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                 if (captured.Generation != hostId || before.Strategy != "bookmark") throw InvalidCursor();
                 state = JsonNode.Parse(before.Token)!.AsObject();
                 rotation = policy.CursorChannels(state);
+                if (state.ContainsKey("folder_rate"))
+                {
+                    if (state["folder_rate"] is not JsonObject fr || !JsonRead.HasExactly(fr, "window", "counts")
+                        || fr["window"] is not null && !JsonRead.TryInteger(fr["window"], out _)
+                        || fr["counts"] is not JsonObject fCounts || fCounts.Count > WorkstationFolderAudit.MaxTargets
+                        || fCounts.Any(item => !JsonRead.TryInteger(item.Value, out var n) || n < 0)) throw InvalidCursor();
+                    folderRate = (JsonObject)fr.DeepClone();
+                    state.Remove("folder_rate");
+                }
                 if (!JsonRead.HasExactly(state, "next", "channels", "rate") || !JsonRead.TryInteger(state["next"], out var next) || next < 0 || next >= rotation.Length
                     || state["channels"] is not JsonObject saved || saved.Any(item => !rotation.Contains(item.Key))
                     || state["rate"] is not JsonObject rateState || !JsonRead.HasExactly(rateState, "window", "counts")
@@ -212,6 +237,16 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         var rates = policy.Value["rate_limits"] as JsonObject ?? new JsonObject();
         var countsNow = rate["counts"]!.AsObject();
         foreach (var name in countsNow.Select(item => item.Key).Where(name => !rates.ContainsKey(name)).ToArray()) countsNow.Remove(name);
+        var folderWindow = now.ToUnixTimeSeconds() / 60;
+        if (folderRate["window"] is null || folderWindow > folderRate["window"]!.GetValue<long>())
+        {
+            folderRate["window"] = folderWindow;
+            folderRate["counts"] = new JsonObject();
+        }
+        var folderCounts = folderRate["counts"]!.AsObject();
+        var activeTargetIds = policy.FolderAuditTargets.Select(t => t.TargetId).ToHashSet(StringComparer.Ordinal);
+        foreach (var key in folderCounts.Select(item => item.Key).Where(key => !activeTargetIds.Contains(key)).ToArray()) folderCounts.Remove(key);
+        var deleteHandles = new Dictionary<(string Sid, string ProcessId, string HandleId), string>();
         SourceBatch batch;
         string? error = null;
         try { batch = source.Read(channel, new ChannelProgress(afterId, progress["bookmark"]!.GetValue<string>(), generation,
@@ -269,7 +304,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             System.Xml.Linq.XNamespace ns = "http://schemas.microsoft.com/win/2004/08/events/event";
             foreach (var field in root.Descendants(ns + "EventData").Elements(ns + "Data"))
                 if (field.Attribute("Name")?.Value is { Length: > 0 } name && !data.TryAdd(name, field.Value)) throw new AgentException("agent_workstations_duplicate_event_field");
-            var allowed = Allowed(row, data, index);
+            var (allowed, folderTargetId) = EvaluateRow(row, data, index, deleteHandles);
             if (allowed && row["event_id"] is JsonValue code && code.TryGetValue<int>(out int eventId)
                 && (HostIntegrityAudit.EventIds.Contains(eventId) || WorkstationSessions.EventIds.Contains(eventId)))
             {
@@ -286,7 +321,8 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                 else row = EventXml.Parse(minimized, hostId, "localhost", channel);
             }
             var eventKey = row["event_id"]?.ToJsonString() ?? "None";
-            var limited = allowed && rates[eventKey] is not null && (countsNow[eventKey]?.GetValue<long>() ?? 0) >= rates[eventKey]!.GetValue<long>();
+            var limited = allowed && (rates[eventKey] is not null && (countsNow[eventKey]?.GetValue<long>() ?? 0) >= rates[eventKey]!.GetValue<long>()
+                || folderTargetId is not null && (folderCounts[folderTargetId]?.GetValue<long>() ?? 0) >= folderAuditRateLimit);
             if (allowed && !limited)
             {
                 string? complete = eventKey == "4688" && processFields is not null ? WorkstationSigma.Slot(root)?.Value : null;
@@ -329,6 +365,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                         .SingleOrDefault(field => field.Attribute("Name")?.Value == "NewProcessName") is { HasElements: false })
                     signatureCandidates.Add(((long)id, process, row));
                 if (rates[eventKey] is not null) countsNow[eventKey] = (countsNow[eventKey]?.GetValue<long>() ?? 0) + 1;
+                if (folderTargetId is not null) folderCounts[folderTargetId] = (folderCounts[folderTargetId]?.GetValue<long>() ?? 0) + 1;
             }
             else if (limited) dropped[eventKey] = (dropped[eventKey]?.GetValue<long>() ?? 0) + 1;
             else filtered++;
@@ -336,6 +373,8 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         }
         channels[channel] = progress.DeepClone();
         state["next"] = (index + 1) % rotation.Length;
+        if (policy.HasValidFolderAuditTargets && folderCounts.Count > 0)
+            state["folder_rate"] = folderRate;
         var lost = dropped.Sum(item => item.Value!.GetValue<long>());
         var context = new JsonObject
         {
@@ -379,6 +418,21 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             ModuleVersion: policy.UsesFirewallWire ? WorkstationFirewall.ModuleVersion : ModuleVersion, PolicyRevision: policy.Revision,
             ContinuityState: gap || lost > 0 ? "gap" : filtered > 0 ? "filtered" : "not_proven", FilteredCount: filtered, LostCount: gap ? null : lost),
             error is null && (full || batch.Rows.Count == policy.BatchSize) ? channel : null);
+    }
+
+    private (bool Allowed, string? FolderTargetId) EvaluateRow(JsonObject row, Dictionary<string, string?> data, int index,
+        Dictionary<(string Sid, string ProcessId, string HandleId), string> deleteHandles)
+    {
+        if (!JsonRead.TryInteger(row["event_id"], out var id) || id < 0 || id > 65535)
+            return (false, null);
+        if (index == 0 && WorkstationFolderAudit.EventIds.Contains((int)id))
+        {
+            if (!string.Equals(row["provider_name"]?.GetValue<string>(), WorkstationPolicy.Providers[0], StringComparison.OrdinalIgnoreCase)
+                || !policy.FolderAuditEventEnabled((int)id))
+                return (false, null);
+            return WorkstationFolderAudit.MatchEvent(row, data, policy.FolderAuditTargets, deleteHandles);
+        }
+        return (Allowed(row, data, index), null);
     }
 
     private bool Allowed(JsonObject row, Dictionary<string, string?> data, int index)

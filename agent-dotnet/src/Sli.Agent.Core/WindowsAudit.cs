@@ -195,10 +195,14 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             firewallObservations = DcFirewallAudit.Observe(policy.AdDc).Where(row => firewall.All(item => item.Guid != row.Guid)).ToArray();
             required["domain_controller"] = [.. firewall, .. firewallObservations];
         }
+        var folderAuditMask = policy.AdDc is null && ws is not null ? WorkstationFolderAudit.RequiredFileSystemAuditMask(ws.FolderAuditTargets) : 0;
+        var manageFolderAudit = folderAuditMask > 0 && policy.Control.State == "active";
         var manageAudit = policy.Control.ManageWindowsAudit || workstationTargets.Length > 0;
         var controlled = workstationProfile is not null ? workstationTargets.Length > 0 : manageAudit;
         var needed = auditTargets.GroupBy(value => value.Guid).ToDictionary(group => group.Key, group => group.Aggregate(0, (mask, item) => mask | item.Mask));
         foreach (var pair in policy.FileAuditMasks) needed[pair.Key] = needed.GetValueOrDefault(pair.Key) | pair.Value;
+        if (manageFolderAudit)
+            needed[WorkstationFolderAudit.FileSystemAuditGuid] = needed.GetValueOrDefault(WorkstationFolderAudit.FileSystemAuditGuid) | folderAuditMask;
         var readGuids = required.Values.SelectMany(value => value).Select(item => item.Guid).Union(needed.Keys).ToArray();
         var actual = new Dictionary<string, int>();
         var ownership = "unknown";
@@ -254,7 +258,9 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                     // Switching management off still restores the recorded original masks.
                     if (profile is not null && policy.Control.ManageWindowsAudit && !needed.ContainsKey(pair.Key)
                         && pair.Key != DcFirewallAudit.RejectedConnections.Guid) continue;
-                    if (workstationTargets.Length > 0 && !needed.ContainsKey(pair.Key) && unavailable?.Contains(pair.Key) != true) continue;
+                    if (workstationTargets.Length > 0 && !needed.ContainsKey(pair.Key) && unavailable?.Contains(pair.Key) != true
+                        && pair.Key != WorkstationFolderAudit.FileSystemAuditGuid) continue;
+                    if (pair.Key == WorkstationFolderAudit.FileSystemAuditGuid && folderAuditMask > 0 && policy.Control.State != "active") continue;
                     var spec = pair.Value!.AsObject();
                     var previous = spec["previous"]!.GetValue<int>();
                     var applied = spec["applied"]!.GetValue<int>();
@@ -269,7 +275,8 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                         spec["applied"] = applied;
                     }
                     var phase = spec["phase"]!.GetValue<string>();
-                    var target = previous | (manageAudit ? needed.GetValueOrDefault(pair.Key) : policy.FileAuditMasks.GetValueOrDefault(pair.Key));
+                    var target = previous | (manageAudit || pair.Key == WorkstationFolderAudit.FileSystemAuditGuid && manageFolderAudit
+                        ? needed.GetValueOrDefault(pair.Key) : policy.FileAuditMasks.GetValueOrDefault(pair.Key));
                     var current = actual[pair.Key];
                     if (policyGuids.Contains(pair.Key) || phase == "conflict" || phase == "confirmed" && current != applied || current != previous && current != applied && !(phase == "restoring" && current == target))
                     {
@@ -287,11 +294,13 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                 if (conflict && !scopedAudit) { Save(state); ownership = "managed_by_gpo"; management = "blocked"; }
                 else
                 {
-                    if (manageAudit)
+                    if (manageAudit || manageFolderAudit)
                         foreach (var pair in needed)
                         {
+                            if (!manageAudit && pair.Key != WorkstationFolderAudit.FileSystemAuditGuid) continue;
                             if (policyGuids.Contains(pair.Key) || saved[pair.Key]?["phase"]?.ToString() == "conflict") continue;
-                            if (policy.FileAuditMasks.ContainsKey(pair.Key) && !policy.FileAuditManage && !auditTargets.Any(v => v.Guid == pair.Key)) continue;
+                            if (policy.FileAuditMasks.ContainsKey(pair.Key) && !policy.FileAuditManage && !auditTargets.Any(v => v.Guid == pair.Key)
+                                && !(pair.Key == WorkstationFolderAudit.FileSystemAuditGuid && manageFolderAudit)) continue;
                             if (saved[pair.Key]?["phase"]?.GetValue<string>() == "restoring") continue;
                             var previous = saved[pair.Key]?["previous"]?.GetValue<int>() ?? actual[pair.Key];
                             var target = previous | pair.Value;
