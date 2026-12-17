@@ -24,6 +24,39 @@ public sealed class SnapshotModuleTests : IDisposable
         : GpoSnapshotModule.Normalize(v["raw"]!.AsObject(), p, () => FamilyId);
 
     [Theory]
+    [InlineData("absent", "dns_no_records")]
+    [InlineData("unreadable", "dns_name_error")]
+    [InlineData("invalid_type", "dns_target_or_port_mismatch")]
+    [InlineData("out_of_range", "dns_state_failed")]
+    public void PartialPostureKeepsSigningAndSpecificDiagnosticCodes(string status, string dnsError)
+    {
+        var scenario = Scenario("ad-full");
+        var raw = scenario["raw"]!;
+        raw["ldap_posture"] = new JsonObject
+        {
+            ["dc"] = "dc.example.test", ["ldap_signing_requirement"] = "not_required",
+            ["channel_binding_status"] = status
+        };
+        raw["health"] = new JsonArray(new JsonObject
+        {
+            ["properties"] = new JsonObject { ["objectguid"] = FamilyId.ToString(), ["dnshostname"] = "dc.example.test" },
+            ["checks"] = new JsonObject { ["dns_state"] = "failed" },
+            ["dns_error"] = dnsError == "dns_state_failed" ? "unexpected detail" : dnsError
+        });
+        var families = Normalize(scenario, Policy());
+        var posture = families["ad_domain_posture"].Data;
+        var domain = Assert.Single(posture["records"]!.AsArray(), r => r?["identity"]?["kind"]?.ToString() == "domain")!["attributes"]!;
+        Assert.Equal("partial", posture["sections"]![0]!["status"]?.ToString());
+        Assert.Equal("not_required", domain["ldap_signing_requirement"]?.ToString());
+        Assert.Null(domain["ldap_channel_binding_requirement"]);
+        Assert.Equal("ldap_channel_binding_" + status, Assert.Single(domain["health_error_codes"]!.AsArray())?.ToString());
+        var dc = Assert.Single(families["ad_domain_health"].Data["records"]!.AsArray(),
+            r => r?["identity"]?["kind"]?.ToString() == "ad_computer")!["attributes"]!;
+        Assert.Equal("failed", dc["dns_state"]?.ToString());
+        Assert.Equal(dnsError, Assert.Single(dc["health_error_codes"]!.AsArray())?.ToString());
+    }
+
+    [Theory]
     [MemberData(nameof(Scenarios))]
     public void SnapshotFamiliesAndEveryFragmentMatchPython(string name)
     {

@@ -65,6 +65,13 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
                 foreach (var field in new[] { "ldap_signing_requirement", "ldap_channel_binding_requirement" })
                     attrs[field] = windowsDiagnostics ? Copy(raw["ldap_posture"]?[field]) : JsonValue.Create("not_collected");
                 if (raw["ldap_posture"]?["dc"] is { } policyDc) attrs["ldap_policy_dc"] = Copy(policyDc);
+                var bindingStatus = Text(raw["ldap_posture"]?["channel_binding_status"]);
+                if (bindingStatus is "absent" or "unreadable" or "invalid_type" or "out_of_range")
+                {
+                    attrs["ldap_channel_binding_requirement"] = null;
+                    attrs["health_error_codes"] = new JsonArray("ldap_channel_binding_" + bindingStatus);
+                    if (states[section] == "complete") states[section] = "partial";
+                }
             }
             else if (kind == "security_principal") attrs["infrastructure_role"] = classes.Contains("organizationalUnit") ? "organizational_unit" : classes.Contains("site") ? "site" : "security_principal";
             else if (kind == "domain_controller")
@@ -107,7 +114,12 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
             if (item.AsObject().ContainsKey("dc_patch")) attrs["dc_patch"] = Copy(item["dc_patch"]);
             if (item["checks"] is JsonObject checks && checks.ContainsKey("replication_state"))
                 attrs["replication_state"] = Copy(checks["replication_state"]);
-            attrs["health_error_codes"] = Array((item["checks"]?.AsObject() ?? []).Where(p => Checks.Contains(p.Key) && Text(p.Value) is "failed" or "timeout" or "unavailable" or "not_collected").Select(p => p.Key + "_" + Text(p.Value)));
+            var dnsError = Text(item["dns_error"]);
+            attrs["health_error_codes"] = Array((item["checks"]?.AsObject() ?? [])
+                .Where(p => Checks.Contains(p.Key) && Text(p.Value) is "failed" or "timeout" or "unavailable" or "not_collected")
+                .Select(p => p.Key == "dns_state" && Text(p.Value) == "failed"
+                    && dnsError is "dns_no_records" or "dns_name_error" or "dns_target_or_port_mismatch"
+                    ? dnsError : p.Key + "_" + Text(p.Value)));
             var hostname = Text(props["dnshostname"], Text(props["name"]));
             records["domain_health"].Add(Entity("ad-infrastructure:ad_computer:" + hostname.ToLowerInvariant(), "domain_health", "ad_computer", Guid.Parse(Text(props["objectguid"])).ToString(), props["objectsid"], attrs));
         }

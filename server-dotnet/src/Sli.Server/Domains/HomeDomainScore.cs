@@ -39,8 +39,8 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
                 domain_id = domain.Id, domain_name = domain.Name, score = result.Score, checked_count = result.Checks.Count(c => c.State != "unknown"),
                 expected_count = CheckIds.Length, observed_at = result.ObservedAt, ldap_controller = result.LdapController,
                 controller_count = result.Controllers.Length,
-                sources = result.Sources.Select(s => new { section = s.Section, state = s.State }),
-                checks = result.Checks.Select(c => new { key = c.Key, state = c.State }) });
+                sources = result.Sources.Select(s => new { section = s.Section, state = s.State == "partial" ? "incomplete" : s.State }),
+                checks = result.Checks.Select(CheckJson) });
         }
 
         return Object(new { state = "available", method = "ad-controls-v1", domain_id = domain.Id,
@@ -79,7 +79,9 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
             issues = points.Select(p => p.Issue).Append(edgesCovered ? null : "window_gap").Where(issue => issue is not null).Distinct() });
     }
 
-    private static object CheckJson(Check check) => new { key = check.Key, state = check.State };
+    private static object CheckJson(Check check) => check.Reason is null
+        ? new { key = check.Key, state = check.State }
+        : new { key = check.Key, state = check.State, reason = check.Reason };
     private static object? Observation(TimelinePoint? point) => point is null ? null : new { at = point.At, score = point.Score };
 
     private sealed record TimelinePoint(DateTimeOffset At, int? Score, bool Connected, Check[]? ChangedChecks, string? Issue);
@@ -104,7 +106,7 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
     }
 
     private sealed record Source(string Section, string State);
-    private sealed record Check(string Key, string State);
+    private sealed record Check(string Key, string State, string? Reason = null);
     private sealed record Point(DateTimeOffset At, DateTimeOffset? ObservedAt, string? LdapController, long[] Controllers,
         Source[] Sources, Check[] Checks, int? Score);
 
@@ -115,28 +117,35 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
         string State(JsonObject? row)
         {
             if (row.Stamp("observed_at") is not { } observed) return "missing";
-            if (row.Text("run_status") != "completed" || row.Text("section_status") != "complete") return "incomplete";
+            bool partialPosture = row.Text("section") == "domain_posture" && row.Text("section_status") == "partial";
+            if (row.Text("run_status") != "completed" || (!partialPosture && row.Text("section_status") != "complete")) return "incomplete";
             if (at - observed > TimeSpan.FromDays(1)) return "stale";
             if (row.Number("evidence_count") != row.Number("record_count") || row.Boolean("versions_unavailable") == true)
                 return "evidence_missing";
-            return "available";
+            return partialPosture ? "partial" : "available";
         }
 
-        JsonObject[] Entities(string section) => sources.Any(s => s.Section == section && s.State == "available")
+        JsonObject[] Entities(string section) => sources.Any(s => s.Section == section && s.State is "available" or "partial")
             ? (bySection[section]["entities"] as JsonArray ?? []).OfType<JsonObject>().ToArray() : [];
 
         var posture = Entities("domain_posture");
         var health = Entities("domain_health");
-        string? ldapController = posture.Length == 1
-            ? JsonNode.Parse(posture[0].Text("record")!)?["attributes"].Text("ldap_policy_dc")?.Trim() : null;
+        var domain = posture.Length == 1 ? JsonNode.Parse(posture[0].Text("record")!)?["attributes"] : null;
+        string? ldapController = domain.Text("ldap_policy_dc")?.Trim();
         var controllers = health.Select(row => row.Number("entity_id")).Order().ToArray();
         var controls = AdInfrastructure.Compose([.. posture, .. health], new JsonObject());
         var checks = CheckIds.Select((id, index) =>
         {
             int expected = index < 2 ? string.IsNullOrWhiteSpace(ldapController) ? 0 : 1 : controllers.Length;
             var states = controls.Where(row => row.Text("control_id") == id).Select(row => row.Text("qualification")).ToArray();
-            return new Check(id, expected == 0 || states.Length != expected || states.Any(state => state is not ("passed" or "failed"))
-                ? "unknown" : states.Contains("failed") ? "failed" : "passed");
+            var state = expected == 0 || states.Length != expected || states.Any(state => state is not ("passed" or "failed"))
+                ? "unknown" : states.Contains("failed") ? "failed" : "passed";
+            if (id != "domain.ldap_channel_binding" || expected == 0 || state != "unknown") return new Check(id, state);
+            var errors = domain?["health_error_codes"] as JsonArray;
+            string? reason = errors?.Select(error => error?.ToString()).FirstOrDefault(code => code is
+                "ldap_channel_binding_absent" or "ldap_channel_binding_unreadable" or
+                "ldap_channel_binding_invalid_type" or "ldap_channel_binding_out_of_range");
+            return new Check(id, state, reason ?? "not_received");
         }).ToArray();
         int? score = checks.All(check => check.State != "unknown")
             ? (int)Math.Round(100.0 * checks.Count(check => check.State == "passed") / CheckIds.Length, MidpointRounding.AwayFromZero) : null;
@@ -162,14 +171,16 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
                 order by r.observed_at_utc desc,r.created_at desc,r.run_id desc limit 1
             ) r on true
         ), selected_runs as materialized (
-            select distinct run_id,section from inputs where status='completed' and section_status='complete'
+            select distinct run_id,section,observed_at_utc from inputs where status='completed'
+              and (section_status='complete' or (section='domain_posture' and section_status='partial'))
               and observed_at_utc>=at-interval '24 hours'
         ), evidence as materialized (
             select picked.run_id,picked.section,count(e.id) as evidence_count,
                 count(e.id) filter (where e.evidence_type='entity_observation'
                     and starts_with(e.locator_json->>'record_key','ad-infrastructure:ad_computer:')) as controller_evidence_count
             from selected_runs picked left join public.ad_context_evidence e on e.source_run_id=picked.run_id
-              and e.locator_json->>'section'=picked.section group by picked.run_id,picked.section
+              and e.locator_json->>'section'=picked.section and e.observed_at_utc=picked.observed_at_utc
+            group by picked.run_id,picked.section
         ), versions as materialized (
             select entity.id,kind.value as entity_type,entity.display_name,v.attributes_json,v.source_section,
                 v.id as version_id,v.source_run_id,v.valid_from_utc,v.valid_to_utc,v.last_observed_at_utc
@@ -188,6 +199,8 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
             from selected_runs picked join versions v on picked.section=v.source_section
             join public.ad_context_evidence e on e.evidence_key='adctx:'||picked.run_id::text||':'||(v.attributes_json->>'record_key')
               and e.source_run_id=picked.run_id and e.evidence_type='entity_observation'
+              and e.locator_json->>'section'=picked.section and e.observed_at_utc=picked.observed_at_utc
+              and e.locator_json->>'record_key'=v.attributes_json->>'record_key'
             where v.valid_from_utc<=e.observed_at_utc and v.last_observed_at_utc>=e.observed_at_utc
               and (v.valid_to_utc is null or v.valid_to_utc>e.observed_at_utc or v.source_run_id=picked.run_id)
             order by picked.run_id,picked.section,v.id,(v.source_run_id=picked.run_id) desc,v.valid_from_utc desc,v.version_id desc
