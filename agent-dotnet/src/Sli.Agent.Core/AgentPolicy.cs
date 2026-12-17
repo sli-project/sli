@@ -124,6 +124,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public bool AuthSmbManagement { get; init; }
     public bool OptionalDcLogs { get; init; }
     public bool DcLdapAuditReportV1 { get; init; }
+    public bool DcPatchReportV1 { get; init; }
     public static string AgentVersion { get; } = typeof(AgentPolicy).Assembly.GetName().Version!.ToString(3);
     public IReadOnlyDictionary<string,int> FileAuditMasks { get; init; } = new Dictionary<string,int>();
     public bool FileAuditManage { get; init; }
@@ -242,6 +243,8 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             HostIntegrityReport = body[HostIntegrityAudit.CapabilityKey] is JsonValue integrityFlag && integrityFlag.TryGetValue<bool>(out var integrity) && integrity,
             NpsAuditReportV1 = supportsNpsAudit, NpsAuditManage = manageNpsAudit,
             DcLdapAuditReportV1 = supportsLdapAudit,
+            DcPatchReportV1 = supportsDcAudit && body["dc_patch_report_v1"] is JsonValue patch
+                && patch.TryGetValue<bool>(out var supportsPatch) && supportsPatch,
             Snapshots = snapshots, FileAudit = fileAudit, FileAuditRequest = fileRequest, UnsupportedModules = unsupported,
             FileAuditActivity = body["file_audit_activity"] is JsonValue activity
                 && activity.TryGetValue<bool>(out var enabledActivity) && enabledActivity,

@@ -158,7 +158,7 @@ public sealed class DirectoryDetectionTests
         using var environment = new SemanticProducerPostgresTests.Admission();
         environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(PostCollectionPostgres.Repository(), "config/plugin_packages/v3"));
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: upgrade ? 629 : null);
+        await fixture.StartAsync(ct, throughVersion: upgrade ? 632 : null);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await using var runtime = PasswordThresholdPostgresTests.Runtime(fixture);
         await using var worker = await runtime.OpenAsync(ct);
@@ -200,7 +200,7 @@ public sealed class DirectoryDetectionTests
         }
         if (upgrade)
         {
-            string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/631_directory_defaults.sql");
+            string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/633_directory_defaults.sql");
             await fixture.Pg.ApplyFileAsync(migration, null, ct);
             await using (var first = await worker.BeginTransactionAsync(ct))
             {
@@ -211,7 +211,7 @@ public sealed class DirectoryDetectionTests
                     Assert.Equal(!disabled, await DetectionProducer.Admit(sql, IdentityAttacks.PolicyDefinition(scope, rule), ct));
                 await first.CommitAsync(ct);
             }
-            await fixture.RollbackAfterAsync(629, ct);
+            await fixture.RollbackAfterAsync(632, ct);
             await using var checkOff = new NpgsqlCommand("""
                 select bool_and(not enabled) from semantic_policy_admission
                 where policy_id like 'default:qw.dcsync:%' or policy_id like 'default:qw.new-account-admin:%'

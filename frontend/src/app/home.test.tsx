@@ -15,6 +15,7 @@ import reports from "../../../server-dotnet/src/Sli.Server/Reporting/V2/report-d
 import { SidebarCountsContext, type SidebarCounts } from "./sidebar-counts";
 import { HomeWeeklyReview as WeeklyReview } from "./report-v2/HomeWeeklyReview";
 import * as shell from "./App";
+import { AccessRequestContext } from "./access-request-state";
 
 vi.mock("../design-system/Chart", async (importOriginal) => ({
   ...await importOriginal<typeof import("../design-system/Chart")>(),
@@ -93,6 +94,24 @@ beforeEach(() => {
   vi.spyOn(api, "reportV2Data").mockResolvedValue(queue);
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+it("requests context once when the queue mounts before shell access resolves", async () => {
+  const access = shell.useEffectiveAccess();
+  const client = new QueryClient();
+  const page = (isFetching: boolean) => <QueryClientProvider client={client}><OverlayProvider>
+    <AccessRequestContext.Provider value={{ isFetching, error: null, retry: vi.fn() }}>
+      <ProblemsQueue definition={definition} initialSearch={period} startScreen/>
+    </AccessRequestContext.Provider>
+  </OverlayProvider></QueryClientProvider>;
+  vi.mocked(shell.useEffectiveAccess).mockReturnValue(undefined);
+  const view = render(page(true));
+  await waitFor(() => expect(api.reportV2Data).toHaveBeenCalled());
+  vi.mocked(shell.useEffectiveAccess).mockReturnValue(access);
+  view.rerender(page(false));
+  await screen.findByText("Change 1");
+  expect(api.homePeriod).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(api.homePeriod).mock.calls[0][0].get("section")).toBe("context");
+});
 
 function show(search = period, onCounts: (value: SidebarCounts) => void = () => {}, report = definition) {
   window.history.replaceState(null, "", "/app/" + search);

@@ -119,7 +119,8 @@ internal static class WorkstationControlsReader
         DateTimeOffset to,
         DateTimeOffset boundary,
         DateTimeOffset now,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? eventSql = null)
     {
         var scope = WorkstationAgentScope.Build(facts, access, reportKey: WorkstationWorkspaceReader.Key, workspace: true);
         bool hasHardware = await TableExistsAsync(db, tx, "public.workstation_hardware_latest465", ct);
@@ -161,7 +162,7 @@ internal static class WorkstationControlsReader
             ? await LoadHardwareChangesAsync(db, tx, stations, from, to, ct)
             : [];
 
-        var events = await LoadWorkstationEventsAsync(db, tx, access, stations, from, to, boundary, ct);
+        var events = await LoadWorkstationEventsAsync(db, tx, access, stations, from, to, boundary, eventSql ?? EventSql, ct);
 
         // Software matching across fleet
         var softwareHits = hasSoftware && categories.Count > 0
@@ -668,6 +669,9 @@ internal static class WorkstationControlsReader
             .GroupBy(e => (e.Text("station_key")!, e.Text("category_id")!))
             .ToDictionary(g => g.Key, g => g.ToList());
 
+        // Events are newest first. Identical launches cannot add another hit,
+        // but a signed launch must not mask an older unsigned one.
+        var checkedPaths = new HashSet<(string Station, string Path, bool Signed)>();
         var seen = new HashSet<(string Station, string Category, string Path)>();
         var hits = new List<JsonObject>();
 
@@ -679,11 +683,13 @@ internal static class WorkstationControlsReader
             string? path = fields?.Text("NewProcessName");
             if (string.IsNullOrWhiteSpace(path)) continue;
             string? sig = fields?.Text("ProcessSignatureStatus");
+            bool signed = string.Equals(sig, "signed", StringComparison.OrdinalIgnoreCase);
+            if (!checkedPaths.Add((stationId, path, signed))) continue;
             string fileName = Path.GetFileName(path);
 
             foreach (var cat in enabledCategories)
             {
-                if (cat.Id == "unsigned_user" && string.Equals(sig, "signed", StringComparison.OrdinalIgnoreCase))
+                if (cat.Id == "unsigned_user" && signed)
                     continue;
                 string? matched = WorkstationUnwantedSoftwareMatcher.FindMatch(cat.Patterns, fileName, path);
                 if (matched is null) continue;
@@ -719,6 +725,102 @@ internal static class WorkstationControlsReader
         return hits;
     }
 
+    internal static string EventSql { get; } = BuildEventSql();
+
+    private static string BuildEventSql()
+    {
+        const string match = """
+            h.domain_id = s.domain_id
+            and h.method#>>'{$origin,source_instance_id}' = s.source_id
+            and h.method->>'$server_id' = s.server_id
+            and h.method#>>'{$origin,plugin_id}' = 'sli.workstations'
+            """;
+        const string fields = """
+            h.event_id, h.time_created_utc, h.event_kind, h.domain_id,
+            h.actor, h.target, h.source, h.method, h.outcome, h.fields
+            """;
+
+        // Walk distinct channel keys with one index seek each. Older rows can
+        // lack a channel; keep them in the ranking before CanReadChannel.
+        static string Seek(string table, string range) => $$"""
+            with recursive channels(channel) as (
+                (select h.method->>'$channel' from {{table}} h
+                 where {{match}} and {{range}} and h.method->>'$channel' is not null
+                 order by 1 limit 1)
+                union all
+                select n.channel from channels c cross join lateral (
+                    select h.method->>'$channel' as channel from {{table}} h
+                    where {{match}} and {{range}} and h.method->>'$channel' > c.channel
+                    order by 1 limit 1
+                ) n
+            )
+            select e.* from channels c
+            cross join lateral (
+                select {{fields}} from {{table}} h
+                where {{match}} and {{range}} and h.method->>'$channel' = c.channel and h.event_kind = k.kind
+                order by h.time_created_utc desc, h.event_id desc limit 500
+            ) e
+            union all
+            (select {{fields}} from {{table}} h
+             where {{match}} and {{range}} and h.method->>'$channel' is null and h.event_kind = k.kind
+             order by h.time_created_utc desc, h.event_id desc limit 500)
+            """;
+
+        // Admission copies attested facts directly from INSERT ... RETURNING
+        // on event_hot (570). Expiry drops whole UTC partitions (342) and
+        // admission cannot recreate a retired day (548). In the overlap only
+        // legacy facts need an individual hot lookup on attached days.
+        return $$"""
+            with scopes as materialized (
+                select * from jsonb_to_recordset(@scopes::jsonb)
+                    as s(station_id text, domain_id bigint, server_id text, source_id text)
+            ), missing_days as materialized (
+                select d from generate_series(date_trunc('day', greatest(@from, @boundary)),
+                    @to - interval '1 microsecond', interval '1 day') d
+                where not exists (
+                    select 1 from pg_inherits i
+                    where i.inhparent='public.event_hot'::regclass
+                      and i.inhrelid=to_regclass('public.event_hot_d'||to_char(d,'YYYYMMDD'))
+                )
+            ), buckets(kinds) as (values
+                (array[4624,4778,4779,5140,5145,4663,4670,6416,6423,6424,4826,5038,4020,4021,31017,5001,5007,4732,7045]),
+                (array[4688])
+            )
+            select to_jsonb(r)::text from buckets b
+            cross join lateral (
+                (select s.station_id, e.* from scopes s
+                 cross join unnest(b.kinds) k(kind)
+                 cross join lateral (
+                    {{Seek("event_hot", "h.time_created_utc >= greatest(@from,@boundary) and h.time_created_utc < @to")}}
+                 ) e
+                 order by e.time_created_utc desc, e.event_id desc limit 500)
+                union all
+                (select s.station_id, e.* from scopes s
+                 cross join unnest(b.kinds) k(kind)
+                 cross join lateral (
+                    ({{Seek("event_cold_facts", "h.time_created_utc >= @from and h.time_created_utc < least(@boundary,@to)")}})
+                    union all
+                    (select {{fields}} from event_cold_facts h
+                     where {{match}} and h.event_kind = k.kind
+                       and h.time_created_utc >= greatest(@from,@boundary) and h.time_created_utc < @to
+                       and h.source_sha256 is null
+                       and not public.ws_controls_has_hot632(h.event_id,@boundary)
+                     order by h.time_created_utc desc, h.event_id desc limit 500)
+                    union all
+                    select m.* from missing_days cross join lateral (
+                        select {{fields}} from event_cold_facts h
+                        where {{match}} and h.event_kind = k.kind and h.source_sha256 is not null
+                          and h.time_created_utc >= greatest(@from,d) and h.time_created_utc < least(@to,d+interval '1 day')
+                          and not public.ws_controls_has_hot632(h.event_id,@boundary)
+                        order by h.time_created_utc desc, h.event_id desc limit 500
+                    ) m
+                 ) e
+                 order by e.time_created_utc desc, e.event_id desc limit 500)
+            ) r
+            order by r.time_created_utc desc, r.event_id desc
+            """;
+    }
+
     private static async Task<List<JsonObject>> LoadWorkstationEventsAsync(
         NpgsqlConnection db,
         NpgsqlTransaction tx,
@@ -727,6 +829,7 @@ internal static class WorkstationControlsReader
         DateTimeOffset from,
         DateTimeOffset to,
         DateTimeOffset boundary,
+        string eventSql,
         CancellationToken ct)
     {
         var scopes = new JsonArray();
@@ -748,43 +851,7 @@ internal static class WorkstationControlsReader
         }
         if (scopes.Count == 0) return [];
 
-        static string EventQuery(string table, string kindsPredicate, bool cold) => $$"""
-            select s.station_id, h.event_id, h.time_created_utc, h.event_kind, h.domain_id,
-                   h.actor, h.target, h.source, h.method, h.outcome, h.fields
-            from scopes s
-            join {{table}} h
-              on h.domain_id = s.domain_id
-             and h.method->>'$server_id' = s.server_id
-             and h.method#>>'{$origin,source_instance_id}' = s.source_id
-             and h.method#>>'{$origin,plugin_id}' = 'sli.workstations'
-            where {{kindsPredicate}}
-              and h.time_created_utc >= @from and h.time_created_utc < @to
-              {{(cold ? "and (h.time_created_utc < @boundary or not exists (select 1 from event_hot hot where hot.event_id = h.event_id and hot.time_created_utc >= @boundary))" : "and h.time_created_utc >= @boundary")}}
-            order by h.time_created_utc desc, h.event_id desc
-            limit 500
-            """;
-
-        const string primaryKinds = "h.event_kind in (4624,4778,4779,5140,5145,4663,4670,6416,6423,6424,4826,5038,4020,4021,31017,5001,5007,4732,7045)";
-        const string processKinds = "h.event_kind = 4688";
-
-        string sql = $$"""
-            with scopes as materialized (
-                select * from jsonb_to_recordset(@scopes::jsonb)
-                    as s(station_id text, domain_id bigint, server_id text, source_id text)
-            ), combined as (
-                ({{EventQuery("event_hot", primaryKinds, cold: false)}})
-                union all
-                ({{EventQuery("event_cold_facts", primaryKinds, cold: true)}})
-                union all
-                ({{EventQuery("event_hot", processKinds, cold: false)}})
-                union all
-                ({{EventQuery("event_cold_facts", processKinds, cold: true)}})
-            )
-            select to_jsonb(c)::text from combined c
-            order by c.time_created_utc desc, c.event_id desc
-            """;
-
-        await using var cmd = new NpgsqlCommand(sql, db, tx);
+        await using var cmd = new NpgsqlCommand(eventSql, db, tx);
         cmd.Parameters.AddWithValue("scopes", NpgsqlDbType.Jsonb, scopes.ToJsonString());
         cmd.Parameters.AddWithValue("from", from.UtcDateTime);
         cmd.Parameters.AddWithValue("to", to.UtcDateTime);

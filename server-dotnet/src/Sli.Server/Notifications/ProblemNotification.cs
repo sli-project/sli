@@ -20,7 +20,7 @@ internal static class ProblemNotification
         DateTimeOffset.TryParse(previousActivity, System.Globalization.CultureInfo.InvariantCulture,
             System.Globalization.DateTimeStyles.AssumeUniversal, out var last) && activity - last >= ResumptionInterval;
 
-    private static int Rank(string severity) => severity switch
+    internal static int Rank(string severity) => severity switch
     {
         "critical" => 4, "high" => 3, "medium" => 2, "low" => 1, _ => 0
     };

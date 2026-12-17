@@ -45,6 +45,13 @@ internal static class NotificationAlert
             return NotificationMessage.Format(job, baseUrl, JsonNode.Parse(raw)!.AsObject(), null, language);
         }
 
+        var (finding, zone, resumed) = await LoadAsync(db, tx, job, access, ct);
+        return NotificationMessage.Format(job with { Resumed = resumed }, baseUrl, finding, access, language, zone);
+    }
+
+    internal static async Task<(JsonObject Finding, TimeZoneInfo? Zone, bool Resumed)> LoadAsync(
+        NpgsqlConnection db, NpgsqlTransaction tx, NotificationJob job, ProblemAccess? access, CancellationToken ct)
+    {
         await using var command = new NpgsqlCommand("""
             with alert as materialized (
                 select public.notification_alert_finding(@job,@lease) as finding
@@ -125,6 +132,6 @@ internal static class NotificationAlert
             domain.Parameters.AddWithValue("domains", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint, (object?)domains ?? DBNull.Value);
             if (await domain.ExecuteScalarAsync(ct) is not true) throw new UnauthorizedAccessException();
         }
-        return NotificationMessage.Format(job, baseUrl, finding, access, language, zone);
+        return (finding, zone, job.Resumed);
     }
 }

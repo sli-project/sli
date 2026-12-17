@@ -402,6 +402,7 @@ it("clears the prior fleet failure while a retry is awaiting the server", async 
     ? Promise.resolve(new Response(JSON.stringify({ error: "report_read_timeout" }), { status: 503 }))
     : respond(input, options));
   void client.refetchQueries({ queryKey: [WORKSTATIONS_KEY] });
+  await screen.findByText(t("reports.states.error.text"));
   const retry = await screen.findByRole("button", { name: t("state.retry") });
 
   let release!: () => void;

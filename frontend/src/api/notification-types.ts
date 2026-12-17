@@ -1,5 +1,10 @@
 /** Value-free N01–N08 registry and N10 presentation API. */
-export type NotificationKind = "smtp" | "telegram";
+export type OutboundKind = "syslog" | "webhook";
+export type NotificationKind = "smtp" | "telegram" | OutboundKind;
+export type OutboundStatus = { host: string; port: number } | { url: string; secret_set: boolean };
+export type OutboundSave = { revision: number; enabled: boolean; minimum_severity: NotificationSeverity } & (
+  { host: string; port: number; tls_mode: "tls" | "udp" } | { url: string; secret: string; clear_secret: boolean }
+);
 export type NotificationSeverity = "low" | "medium" | "high" | "critical";
 export type NotificationRuleKind = "semantic_finding" | "system_status";
 export type TelegramSetupErrorCode = "telegram_setup_invalid_proxy" | "telegram_setup_invalid_token" | "telegram_setup_network" | "telegram_setup_tls"
@@ -11,7 +16,7 @@ export type TelegramSetup = {
   job_id?: string; state?: string; test_state?: string | null; test_job_id?: string | null;
 };
 export type NotificationChannel = {
-  kind: NotificationKind; enabled: boolean; tls_mode: "starttls" | "tls";
+  kind: NotificationKind; enabled: boolean; tls_mode: "starttls" | "tls" | "udp";
   minimum_severity?: NotificationSeverity;
   secret_ref: string; state: string; revision: number; updated_at: string;
   last_accepted_at: string | null; last_attempt_at: string | null; last_result_code: string | null; secret_status: string | null;

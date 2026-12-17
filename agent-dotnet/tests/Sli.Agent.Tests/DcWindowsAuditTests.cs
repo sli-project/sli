@@ -37,6 +37,8 @@ public sealed class DcWindowsAuditTests : IDisposable
         public string AuditOwner { get; set; } = "ok";
         public Dictionary<string, string> Policies { get; } = [];
         public string Scope { get; set; } = "fixture";
+        public (int Build, int Ubr)? Patch { get; set; }
+        public (int Build, int Ubr)? ReadDcPatch() => Patch;
         public string DcSettingIdentity(string name) => Scope;
         public bool IsSystem { get; set; } = true;
         public bool IgnoreWrites { get; set; }
@@ -69,6 +71,22 @@ public sealed class DcWindowsAuditTests : IDisposable
                 Secrets[name] = WindowsAuditApi.WithDirectoryMask(name, sddl, value!.Value, SecretClass);
             else Settings[name] = value;
         }
+    }
+
+    [Fact]
+    public void Non_publishing_dc_reports_local_build_only_when_requested_and_measured()
+    {
+        var policy = new AgentPolicy(3, Profile("logons"), [], new JsonObject(), null, null)
+            { DcAuditReportV1 = true, DcPatchReportV1 = true };
+        Assert.Empty(policy.Snapshots);
+        var manager = new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api);
+        _api.Patch = (20348, 587);
+        var report = manager.Reconcile(policy, Helpers.Now)["windows_audit"]!;
+        Assert.Equal(20348, report["dc_patch"]!["build"]!.GetValue<int>());
+        Assert.Equal(587, report["dc_patch"]!["ubr"]!.GetValue<int>());
+        Assert.Null(manager.Reconcile(policy with { DcPatchReportV1 = false }, Helpers.Now.AddMinutes(3))["windows_audit"]!["dc_patch"]);
+        _api.Patch = null;
+        Assert.Null(manager.Reconcile(policy, Helpers.Now.AddMinutes(4))["windows_audit"]!["dc_patch"]);
     }
 
     [Theory]

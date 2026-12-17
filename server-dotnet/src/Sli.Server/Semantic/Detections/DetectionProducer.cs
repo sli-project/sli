@@ -423,9 +423,9 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
         bool kerberosLive = false, bool skipFreshKerberos = false)
     {
         var scope=PasswordScope.Read(source["scope"]);bool snapshot=scope.PluginId=="sli.ad-snapshot";var policy=new IdentityAttackPolicy();var enabled=new HashSet<string>();
-        // Migration 631 extends the policy allowlist. Earlier schemas reject these rules and abort the transaction.
+        // Migration 633 extends the policy allowlist. Earlier schemas reject these rules and abort the transaction.
         bool directoryDefaults = !snapshot && !kerberosLive && (await sql.Rows("""
-            select exists(select 1 from public.schema_migrations where version=631 and name='directory_defaults') as directory_defaults
+            select exists(select 1 from public.schema_migrations where version=633 and name='directory_defaults') as directory_defaults
             """, ct)).Single().Flag("directory_defaults");
         foreach (var rule in IdentityAttacks.Rules.Keys.Where(rule => kerberosLive ? IdentityAttacks.IsRoasting(rule)
             : (rule == "qw.ad-preauth-disabled") == snapshot))

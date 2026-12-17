@@ -375,6 +375,7 @@ internal sealed class AdSecurityQuery
                     case when event.event_id=5136 and event.method ? '$certificate_template' then (event.fields-'AttributeValue')::text
                          else event.fields::text end as compact_fields,
                     {CertificateTemplateChange.Projection},
+                    {DomainChangeNames.Projection},
                     coalesce(event.fields->>'CallerComputerName',event.fields->>'CallerComputer') as caller_computer,
                     coalesce(event.method->'$principals'->>'IpAddress', event.method->'$principals'->>'ClientAddress',
                              event.method->'$principals'->>'SourceNetworkAddress',event.source) as source_ip,

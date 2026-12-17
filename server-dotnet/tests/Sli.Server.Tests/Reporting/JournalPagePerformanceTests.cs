@@ -1145,7 +1145,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             """, db);
         seed.Parameters.AddWithValue("end", end);
         await seed.ExecuteNonQueryAsync(ct);
-        await fixture.Pg.ApplyMigrationsAsync(rolledBack.Reverse(), ct);
+        await fixture.Pg.ApplyMigrationsAsync(rolledBack.Reverse().ToArray(), ct);
         var plans = new PlannedConnections(fixture);
         await using var host = await StartOverviewHost(plans);
         async Task<JsonObject> Read(string part, string filter = "")
