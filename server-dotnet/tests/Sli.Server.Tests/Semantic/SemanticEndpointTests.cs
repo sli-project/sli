@@ -56,6 +56,7 @@ public sealed partial class SemanticEndpointTests
         public JsonElement[] Policies = [];
         public readonly Dictionary<long, long> EventServers = new();
         public JsonArray? PreflightEvidence;
+        public bool EmptySigmaSources;
         public Task<ISemanticSession> OpenAsync(bool write, CancellationToken ct) { Opened++; Write = write; return Task.FromResult<ISemanticSession>(this); }
         public Task CommitAsync(CancellationToken ct) { Committed++; return Task.CompletedTask; }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -63,6 +64,7 @@ public sealed partial class SemanticEndpointTests
         {
             Queries.Add(sql);
             Calls.Add((sql, values));
+            if (EmptySigmaSources && sql.Contains("attack_source_scopes")) return Task.FromResult(new JsonArray());
             if (sql.Contains("from runtime_worker_heartbeats")) return Task.FromResult(Heartbeat is null ? new JsonArray() : new JsonArray(Heartbeat.DeepClone()));
             JsonArray Rows(string json) => JsonNode.Parse(json)!.AsArray();
             if (sql.StartsWith("with audit as") && FailAudit) throw new InvalidOperationException("synthetic_audit_failure");
@@ -117,6 +119,24 @@ public sealed partial class SemanticEndpointTests
         }).Configure(app => { app.UseRouting(); app.UseEndpoints(routes => routes.MapSemantic()); })).StartAsync(TestContext.Current.CancellationToken);
     }
     private static HttpRequestMessage Request(string method, string path, string? body) => new(new HttpMethod(method), path) { Content = body is null ? null : new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+    [Theory]
+    [InlineData(true, "available", null)]
+    [InlineData(false, "unavailable", "source_unavailable_or_denied")]
+    public async Task Empty_sigma_sources_respect_access(bool owner, string state, string? reason)
+    {
+        var db = new Database { EmptySigmaSources = true };
+        using var host = await Host(db, owner);
+        using var client = host.GetTestClient();
+        var ct = TestContext.Current.CancellationToken;
+        using var response = await client.GetAsync("/api/v1/semantic/sigma-rules", ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var result = JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))!.AsObject();
+        Assert.Equal(state, result["state"]!.GetValue<string>());
+        Assert.True(result.ContainsKey("reason"));
+        Assert.Equal(reason, result["reason"]?.GetValue<string>());
+        Assert.Empty(result["sources"]!.AsArray());
+    }
+
     [Theory] [MemberData(nameof(Routes))]
     public async Task Every_route_dispatches_successfully_without_501(string method, string path, string? body, string field)
     {
