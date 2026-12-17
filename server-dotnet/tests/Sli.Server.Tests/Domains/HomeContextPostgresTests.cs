@@ -20,11 +20,16 @@ public sealed partial class HomeSummaryEndpointTests
     [Fact(Explicit = true)]
     public Task Context_at_stand_volume() => ContextAsync(true);
 
-    private static async Task ContextAsync(bool volume)
+    private static async Task ContextAsync(bool volume, bool securityHistory = false)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct);
+        if (securityHistory && !volume)
+        {
+            var rolledBack = await fixture.RollbackAfterAsync(635, ct);
+            await fixture.Pg.ApplyMigrationsAsync(rolledBack.Reverse(), ct);
+        }
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var end = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         int accounts = volume ? 168 : 6;
@@ -34,6 +39,7 @@ public sealed partial class HomeSummaryEndpointTests
             users = Enumerable.Range(1, accounts).Select(n => new {
                 entityId = n, domainId = 1, sid = "S-1-5-21-100000001-200000002-300000003-" + (1000 + n),
                 samAccountName = "synthetic-" + n, enabled = n != 4, doesNotRequirePreAuth = n <= 5,
+                servicePrincipalNames = securityHistory && n == 6 ? new[] { "HTTP/service.example.test" } : Array.Empty<string>(),
                 passwordNeverExpires = n == 3, lockedOut = n == 2, memberships = new { status = "observed" }
             })
         });
@@ -48,30 +54,30 @@ public sealed partial class HomeSummaryEndpointTests
                 values(901,'home-test','synthetic-unusable','admin',@end-interval '3 hours');
             insert into findings(id,fingerprint,rule_code,title,status,severity,source,evidence_count,first_seen_utc,last_seen_utc,created_at)
                 select n,'semantic:'||encode(sha256(n::text::bytea),'hex'),'semantic.qw.privileged-group-addition','Synthetic finding','new','high',
-                       'synthetic-home',1,@end::text,@end::text,@end-interval '1 hour' from generate_series(1,60) n;
+                       'synthetic-home',1,@end::text,@end::text,@end-interval '1 hour' from generate_series(1,@findings) n;
             insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields,source_sha256,evidence_role)
             select n,600000+n,@end-interval '1 hour',4625,1,'synthetic-actor','dc01.example.test',
                 '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
-                '{}','{}',sha256(n::text::bytea),'primary' from generate_series(1,60) n;
+                '{}','{}',sha256(n::text::bytea),'primary' from generate_series(1,@findings) n;
             insert into semantic_security_scenarios(scenario_id,scenario_kind,result_class,identity_key,scenario_key,partition_key,strict_keys_json,merge_window_seconds,title,explanation,first_seen_utc,last_seen_utc,risk_class)
             select md5('load-scenario-'||n)::uuid,'synthetic','control_gap',sha256(('load-identity-'||n)::bytea),
                 sha256(('load-scenario-'||n)::bytea),'synthetic','{}',300,'Synthetic scenario','Synthetic load',@end,@end,'low'
-            from generate_series(1,60) n;
+            from generate_series(1,@findings) n;
             insert into semantic_risk_policies(policy_id,policy_version,source_kind,lifecycle_status,definition_json,definition_sha256)
             values('synthetic-load',1,'control_health','disabled','{}',sha256('{}'::bytea));
             insert into semantic_control_health_observations(observation_id,observation_key,control_id,partition_key,coverage_status,reason,observed_at_utc,source_reference)
             select md5('load-observation-'||n)::uuid,sha256(('load-observation-'||n)::bytea),'synthetic','synthetic','unknown','Synthetic load',@end,'synthetic-'||n
-            from generate_series(1,60) n;
+            from generate_series(1,@findings) n;
             insert into semantic_risk_evaluation_jobs(job_id,policy_id,policy_version,source_kind,control_health_id,source_reference,evaluation_mode,idempotency_key,evaluation_status,completed_at)
             select md5('load-evaluation-'||n)::uuid,'synthetic-load',1,'control_health',md5('load-observation-'||n)::uuid,
                 md5('load-observation-'||n)::uuid::text,'enabled',sha256(('load-evaluation-'||n)::bytea),'completed',@end
-            from generate_series(1,60) n;
+            from generate_series(1,@findings) n;
             insert into semantic_risk_evaluation_results(job_id,scenario_id,evaluation_mode,risk_class,raw_score,display_score,hard_critical,confidence,confidence_score,coverage_status,evaluation_ms)
             select md5('load-evaluation-'||n)::uuid,md5('load-scenario-'||n)::uuid,'enabled','low',1,1,false,'low',1,'unknown',1
-            from generate_series(1,60) n;
+            from generate_series(1,@findings) n;
             insert into semantic_finding_publications(scenario_id,finding_id,first_job_id,finding_fingerprint,published_evidence_count)
             select md5('load-scenario-'||n)::uuid,n,md5('load-evaluation-'||n)::uuid,'semantic:'||encode(sha256(n::text::bytea),'hex'),1
-            from generate_series(1,60) n;
+            from generate_series(1,@findings) n;
             insert into users_report_v2_snapshots(snapshot_id,domain_id,contract_id,scope_json,scope_sha256,bucket_start_utc,
                 captured_at_utc,source_observed_at_utc,source_state,user_count,payload_json,payload_sha256)
             values(901,1,'sli.users-report.v2','{}',sha256('{}'::bytea),date_trunc('day',@end),@end,@end,'complete',@count,@snapshot::jsonb,@hash);
@@ -113,7 +119,8 @@ public sealed partial class HomeSummaryEndpointTests
         seed.Parameters.AddWithValue("hash", Convert.FromHexString(AdJobPlugin.Digest(snapshot)));
         seed.Parameters.AddWithValue("end", end);
         seed.Parameters.AddWithValue("changes", volume ? 3000 : 3);
-        seed.Parameters.AddWithValue("events", volume ? 552000 : 60);
+        seed.Parameters.AddWithValue("events", securityHistory ? 0 : volume ? 552000 : 60);
+        seed.Parameters.AddWithValue("findings", securityHistory ? 884 : 60);
         await seed.ExecuteNonQueryAsync(ct);
 
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -130,11 +137,17 @@ public sealed partial class HomeSummaryEndpointTests
         }).ToArray());
         HomeSummaryService Service(IPostgresConnectionFactory db, bool original) =>
             new(reports, new DomainRepository(db), new HomeSummaryReaders(new HomeSummaryRepository(db), connections: original ? null : db),
-                new GpoReadStore(db, config), config, ad: new AdV2Store(db, config), changes: new AdReportStore(db, null!, config));
+                new GpoReadStore(db, config), config, logger: securityHistory && volume ? new ContextTimings() : null,
+                ad: new AdV2Store(db, config), changes: new AdReportStore(db, null!, config));
         var connections = new PostgresConnectionFactory(config);
         var service = Service(connections, false);
         var original = Service(connections, true);
         Task<JsonObject> Read(HomeSummaryService home) => home.BuildAsync(new("session", 901, "admin"), query, ct);
+        if (securityHistory)
+        {
+            await CheckSecurityContext(owner, connections, volume, end, () => Read(original), () => Read(service), ct);
+            return;
+        }
         var baseline = await Read(original);
         var actual = await Read(service);
         var output = TestContext.Current.TestOutputHelper!;

@@ -329,7 +329,49 @@ internal static class AdReviewChecks
         string? sid=raw.Text(users?"sid":"sid"),guid=raw.Text("objectGuid");
         return events.Related(raw,domain);
     }
-    internal static async Task<(List<JsonObject>? Rows,bool Truncated)> EventsAsync(NpgsqlConnection db,long[] domains,bool users,CancellationToken ct,IConfiguration? config=null,List<JsonObject>? accountSources=null,long entityFilter=0, string[]? reviewLogonSids=null)
+    // Home evaluates only the latest lifecycle transition, any later logon
+    // and any interactive service logon. Keep the full account review window.
+    private static async Task<List<JsonObject>> HomeEventsAsync(NpgsqlConnection db, long[] domains, JsonObject[] users,
+        AdPeriod period, IConfiguration? config, CancellationToken ct)
+    {
+        string[] Sids(Func<JsonObject, bool> include) => users.Where(include).Select(row => row.Text("sid")?.ToLowerInvariant())
+            .OfType<string>().Distinct().ToArray();
+        var disabled = Sids(row => AdInventoryRows.Bool(row["enabled"]) == false);
+        const string scope = "and h.domain_id=any($4)";
+        const string window = " from account_events where time_created_utc>=$2 and time_created_utc<$3";
+        List<JsonObject> events = [];
+        if (disabled.Length > 0)
+        {
+            var source = AdAccountEvents.Source(config, scope: scope,
+                filter: $"and lower(btrim(h.target,{AdAccountEvents.Whitespace}))=any($5)");
+            events = await AdJson.ReadAsync(db, source + $"""
+                select distinct on (domain_id,lower(btrim(target_user_sid,{AdAccountEvents.Whitespace})))
+                    domain_id,target_user_sid,membership_member_sid,event_id,id,time_created_utc
+                {window}
+                order by domain_id,lower(btrim(target_user_sid,{AdAccountEvents.Whitespace})),
+                         time_created_utc desc,id desc nulls last,summary_key desc
+                """, ct, new[] { 4722, 4725 }, period.Start, period.End, domains, disabled);
+        }
+        var logons = Sids(row => row.Text("serviceAccountType") is not null)
+            .Concat(events.Where(row => row.Int("event_id") == 4725).Select(row => row.Text("target_user_sid")?.ToLowerInvariant())
+                .OfType<string>()).Distinct().ToArray();
+        if (logons.Length > 0)
+        {
+            var source = AdAccountEvents.Source(config, scope: scope,
+                filter: $"and {AdAccountEvents.LogonFilter} and lower({AdAccountEvents.ExactSid})=any($5)");
+            events.AddRange(await AdJson.ReadAsync(db, source + $"""
+                select distinct on (domain_id,lower(btrim(target_user_sid,{AdAccountEvents.Whitespace})),
+                                    (btrim(logon_type,{AdAccountEvents.Whitespace}) in ('2','10')))
+                    domain_id,target_user_sid,event_id,time_created_utc,day,last_seen_utc,logon_type
+                {window}
+                order by domain_id,lower(btrim(target_user_sid,{AdAccountEvents.Whitespace})),
+                         (btrim(logon_type,{AdAccountEvents.Whitespace}) in ('2','10')),last_seen_utc desc
+                """, ct, new[] { 4624 }, period.Start, period.End, domains, logons));
+        }
+        return events;
+    }
+
+    internal static async Task<(List<JsonObject>? Rows,bool Truncated)> EventsAsync(NpgsqlConnection db,long[] domains,bool users,CancellationToken ct,IConfiguration? config=null,List<JsonObject>? accountSources=null,long entityFilter=0, string[]? reviewLogonSids=null, JsonObject[]? homeAccounts=null)
     {
         var lifecycleSids = accountSources is not null && entityFilter > 0
             ? accountSources.SelectMany(source => (source["snapshot"]?["users"] as JsonArray ?? []))
@@ -345,6 +387,8 @@ internal static class AdReviewChecks
                 : [4720,4722,4723,4724,4725,4728,4732,4738,4741,4742,4756,5136];
             var now = DateTimeOffset.UtcNow;
             var period = new AdPeriod(now.AddDays(-365), now);
+            if (homeAccounts is not null)
+                return (await HomeEventsAsync(db, domains, homeAccounts, period, config, ct), false);
             var events = await AdAccountEvents.ReadAsync(db, domains, codes, period, ct, config, lifecycleSids: lifecycleSids);
             if (accountSources is not null)
             {

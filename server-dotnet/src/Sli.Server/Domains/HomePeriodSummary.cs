@@ -21,6 +21,31 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
     private sealed record WeakSpot(string Key, string? Label, string? Name, string? Expected, string? Actual,
         DateTimeOffset? At, string? Href, string? LabelKey = null);
 
+    // Validate publication once for the changed IDs. External witnesses still
+    // require the exact domain check, even with a matching core projection.
+    internal static readonly string ContextDelta = $$"""
+        with candidates as materialized (
+            select findings.id,findings.rule_code,findings.created_at,findings.closed_at::timestamptz as closed_at
+            {{HomeSummarySql.Population}}
+            where ((findings.created_at>=@since and findings.created_at<@now)
+                or (findings.closed_at::timestamptz>=@since and findings.closed_at::timestamptz<@now))
+              and not ({{ProblemRepository.Accepted}})
+        ), published as materialized (
+            select finding_id from public.home_published_findings424(array(select id from candidates))
+        )
+        select count(*) filter (where findings.created_at>=@since and findings.created_at<@now) as new_count,
+               count(*) filter (where findings.closed_at>=@since and findings.closed_at<@now) as closed_count
+        from candidates findings
+        join published on published.finding_id=findings.id
+        left join problem_queue_evidence443 witnesses on witnesses.finding_id=findings.id
+        left join problem_queue_external443 external_evidence on external_evidence.finding_id=findings.id
+        where (findings.rule_code<>'semantic.qw.file-acl-broad-write' or semantic_finding_in_domains_v265(findings.id,null))
+          and not ({{ProblemRepository.Suppressed}})
+          and case when external_evidence.finding_id is not null or findings.rule_code='semantic.qw.file-acl-broad-write'
+                   then semantic_finding_in_domains_v265(findings.id,@ids)
+                   else cardinality(witnesses.domain_ids)>0 and witnesses.domain_ids <@ @ids::bigint[] end
+        """;
+
     internal async Task<JsonObject> Build(IReadOnlyList<HomeReport> reports, IReadOnlyList<DomainItem> domains,
         Principal principal, HomeSummaryQuery query, CancellationToken ct)
     {
@@ -86,9 +111,9 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         var deltaTask = includeContext ? ReadSignInDelta() : Task.FromResult<JsonObject?>(null);
         var controllerTask = ReadBlock("controllers", openQueue || dcIds.Length == 0 ? Task.FromResult<IReadOnlyList<JsonObject>>([])
             : reads.Read(HomePeriodSql.Controllers, ct, ("ids", dcIds), ("to", window.To)));
-        var passwordTask = ReadBlock("changes", !includeContext || dcIds.Length == 0 || !infrastructure!.Fields(dcIds, "technical") ? Task.FromResult<IReadOnlyList<JsonObject>>([])
+        var passwordTask = ReadBlock("password-policy", !includeContext || dcIds.Length == 0 || !infrastructure!.Fields(dcIds, "technical") ? Task.FromResult<IReadOnlyList<JsonObject>>([])
             : reads.Read(HomePeriodSql.PasswordPolicyChanges, ct, [.. windowArgs, ("ids", dcIds)]));
-        var gpoTask = ReadBlock("changes", !includeContext || policyIds.Length == 0 || gpo is null || !policies!.Fields(policyIds, "technical", "identity_basic") ? Task.FromResult<IEnumerable<JsonObject>>([]) : ReadGpo());
+        var gpoTask = ReadBlock("gpo-history", !includeContext || policyIds.Length == 0 || gpo is null || !policies!.Fields(policyIds, "technical", "identity_basic") ? Task.FromResult<IEnumerable<JsonObject>>([]) : ReadGpo());
         var activityTask = ReadBlock("activity", !openQueue && eventScope is { } activityScope ? ReadActivity(activityScope) : Task.FromResult<IReadOnlyList<JsonObject>>([]));
         long? domainChangeCount = null;
         bool domainChangesUnconfirmed = false;
@@ -281,8 +306,9 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             var operators = (await operatorTask)?.SingleOrDefault();
             var since = operators.Stamp("previous_login_at");
             if (since is null || since >= query.Now) return null;
-            var signInSql = operators.Boolean("has_domain_projection") == true
-                ? HomePeriodSql.SincePreviousLoginProjected : HomePeriodSql.SincePreviousLogin;
+            var signInSql = operators.Boolean("has_domain_projection") != true
+                ? HomePeriodSql.SincePreviousLogin
+                : query.Section == "context" ? ContextDelta : HomePeriodSql.SincePreviousLoginProjected;
             var rows = await ReadBlock("sign-in", reads.Read(signInSql, ct, ("ids", queueIds),
                 ("since", since.Value), ("now", query.Now)));
             if (rows?.SingleOrDefault() is not { } row) return null;
@@ -374,11 +400,17 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
 
         async Task<T?> ReadBlock<T>(string block, Task<T> read) where T : class
         {
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
             try { return await read; }
             catch (Exception error) when (!ct.IsCancellationRequested && error is (Npgsql.NpgsqlException or TimeoutException or GpoSourceException))
             {
                 logger?.LogWarning("Home block read failed for {Block} ({ErrorType})", block, error.GetType().Name);
                 return null;
+            }
+            finally
+            {
+                logger?.LogDebug("Home block {Block} took {ElapsedMs:F2} ms", block,
+                    System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             }
         }
 
