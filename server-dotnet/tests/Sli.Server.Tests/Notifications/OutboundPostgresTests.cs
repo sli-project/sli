@@ -30,12 +30,12 @@ public sealed class OutboundPostgresTests
     }
 
     [Fact]
-    public async Task UpgradeFrom625RollsBackAndClaimsOnlyEligibleProblems()
+    public async Task UpgradeFrom627RollsBackAndClaimsOnlyEligibleProblems()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 625);
-        string path = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/626_outbound_notifications.sql");
+        await fixture.StartAsync(ct, throughVersion: 627);
+        string path = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/630_outbound_notifications.sql");
         await fixture.Pg.ApplyFileAsync(path, null, ct);
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), null, ct);
         await fixture.Pg.ApplyFileAsync(path, null, ct);

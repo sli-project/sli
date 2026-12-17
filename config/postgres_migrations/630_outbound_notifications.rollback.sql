@@ -1,16 +1,16 @@
 begin;
-select pg_advisory_xact_lock(hashtext('sli_outbound_notifications626'));
+select pg_advisory_xact_lock(hashtext('sli_outbound_notifications630'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=626 and name='outbound_notifications')
-       or exists(select 1 from public.schema_migrations where version>626)
+       or not exists(select 1 from public.schema_migrations where version=630 and name='outbound_notifications')
+       or exists(select 1 from public.schema_migrations where version>630)
        or exists(select 1 from public.notification_subscriptions where channel in ('syslog','webhook'))
        or exists(select 1 from public.notification_channels where kind in ('syslog','webhook') and revision<>1) then
-        raise exception 'outbound_notifications626_rollback_unsafe' using errcode='55000';
+        raise exception 'outbound_notifications630_rollback_unsafe' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
-drop index public.notification_outbound_recipient626;
+drop index public.notification_outbound_recipient630;
 delete from public.notification_channels where kind in ('syslog','webhook');
 alter table public.notification_channels
     drop constraint notification_channels_kind_check,
@@ -43,9 +43,9 @@ do $$ declare original text; patched text; fn regprocedure; begin
     loop
         original:=pg_get_functiondef(fn);
         patched:=replace(original,'channel in (''smtp'',''telegram'',''syslog'',''webhook'')','channel in (''smtp'',''telegram'')');
-        if patched=original then raise exception 'outbound_notifications626_claim_shape'; end if;
+        if patched=original then raise exception 'outbound_notifications630_claim_shape'; end if;
         execute patched;
     end loop;
 end $$;
-delete from public.schema_migrations where version=626;
+delete from public.schema_migrations where version=630;
 commit;

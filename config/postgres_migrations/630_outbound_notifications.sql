@@ -1,10 +1,10 @@
 begin;
-select pg_advisory_xact_lock(hashtext('sli_outbound_notifications626'));
+select pg_advisory_xact_lock(hashtext('sli_outbound_notifications630'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=625 and name='workstations_v2_controls')
-       or exists(select 1 from public.schema_migrations where version>=626) then
-        raise exception 'outbound_notifications626_preflight' using errcode='55000';
+       or not exists(select 1 from public.schema_migrations where version=627 and name='password_episode_freeze')
+       or exists(select 1 from public.schema_migrations where version>=630) then
+        raise exception 'outbound_notifications630_preflight' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
@@ -20,7 +20,7 @@ alter table public.notification_channels
         or (kind='webhook' and tls_mode='tls' and secret_ref='SLI_NOTIFY_WEBHOOK_SECRET'));
 insert into public.notification_channels(kind,tls_mode,secret_ref) values
     ('syslog','tls',''), ('webhook','tls','SLI_NOTIFY_WEBHOOK_SECRET');
-create unique index notification_outbound_recipient626 on public.notification_subscriptions(channel)
+create unique index notification_outbound_recipient630 on public.notification_subscriptions(channel)
     where channel in ('syslog','webhook') and enabled;
 alter table public.notification_outbox drop constraint notification_outbox_provider_acceptance_check,
     add constraint notification_outbox_provider_acceptance_check
@@ -45,9 +45,9 @@ do $$ declare original text; patched text; fn regprocedure; begin
     loop
         original:=pg_get_functiondef(fn);
         patched:=replace(original,'channel in (''smtp'',''telegram'')','channel in (''smtp'',''telegram'',''syslog'',''webhook'')');
-        if patched=original then raise exception 'outbound_notifications626_claim_shape'; end if;
+        if patched=original then raise exception 'outbound_notifications630_claim_shape'; end if;
         execute patched;
     end loop;
 end $$;
-insert into public.schema_migrations(version,name) values(626,'outbound_notifications');
+insert into public.schema_migrations(version,name) values(630,'outbound_notifications');
 commit;
