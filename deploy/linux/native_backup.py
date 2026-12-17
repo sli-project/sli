@@ -280,13 +280,55 @@ def copy_file(source, destination):
         os.close(parent)
 
 
-def excluded_secret_names():
-    """Live secrets that a backup or checkpoint never carries and a restore never touches."""
+def managed_secret_paths():
+    """Return the capture/rollback inventory and conflicts without opening live files."""
     from deploy.linux import native_install as install
+    from deploy.linux.sli_core.ad_credential_secrets import MASTER_KEY_REF, MASTER_KEY_SPEC
 
-    inventory = json.loads(install.trusted(Path(__file__).with_name('secrets-manifest.json')))
-    return frozenset(name for name, spec in inventory['secrets'].items()
-                     if spec['group'] == 'offline' or spec.get('backup') == 'exclude')
+    specs = json.loads(install.trusted(Path(__file__).with_name('secrets-manifest.json')))['secrets']
+    require(specs.get(MASTER_KEY_REF) == MASTER_KEY_SPEC, 'native_backup_inventory_invalid')
+    managed = {name: spec for name, spec in specs.items()
+               if spec['group'] != 'offline' and spec.get('backup') != 'exclude'}
+    require(all(name.isidentifier() for name in managed))
+    root = CONFIG / 'secrets'
+    require(not root.is_symlink() and root.is_dir(), 'native_backup_inventory_invalid')
+    sources, unexpected = {}, set()
+    for path in root.iterdir():
+        if path.name in specs and path.name not in managed:
+            continue
+        if path.name in {'notifications', 'weekly-notifications'}:
+            require(not path.is_symlink() and path.is_dir(), 'native_backup_inventory_invalid')
+            if path.name == 'weekly-notifications':
+                # Weekly bindings are local state, never imported from a backup.
+                validate_weekly_lock(path)
+                continue
+            allowed = {'telegram.json', 'smtp.json', 'smtp.ready', 'notification_telegram_token', 'notification_smtp_password'}
+            for child in path.iterdir():
+                name = 'notifications/' + child.name
+                if child.name in allowed:
+                    sources[name] = child
+                else:
+                    unexpected.add(name)
+        elif path.name in managed:
+            sources[path.name] = path
+        elif path.is_symlink() or not path.is_dir():
+            unexpected.add(path.name)
+    return managed, sources, unexpected
+
+
+def validate_weekly_lock(directory):
+    """The publication fence must keep its inode. Never read, copy or replace it."""
+    try:
+        info = (directory / 'telegram-weekly.lock').lstat()
+    except FileNotFoundError:
+        return
+    import grp
+
+    parent = directory.lstat()
+    require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and not parent.st_mode & 0o022
+            and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0
+            and info.st_uid == 0 and info.st_gid == parent.st_gid == grp.getgrnam('sli-secrets').gr_gid
+            and stat.S_IMODE(info.st_mode) == 0o640, 'native_backup_inventory_invalid')
 
 
 def secret_sources():
@@ -299,36 +341,20 @@ def secret_sources():
     switching = install.OFFLINE_CA_DIRECTORY / TLS_SWITCH_PENDING
     require(not switching.exists() and not switching.is_symlink(), 'native_tls_rollover_in_progress')
 
-    inventory = json.loads(install.trusted(Path(__file__).with_name('secrets-manifest.json')))
-    from deploy.linux.sli_core.ad_credential_secrets import MASTER_KEY_REF, MASTER_KEY_SPEC
-    require(inventory['secrets'].get(MASTER_KEY_REF) == MASTER_KEY_SPEC, 'native_backup_inventory_invalid')
+    managed, sources, unexpected = managed_secret_paths()
+    require(not any(name.startswith('notifications/') for name in unexpected), 'native_backup_inventory_invalid')
     config = json.loads(install.trusted(CONFIG / 'runtime.json'))
-    sources = {}
-    for name, spec in inventory['secrets'].items():
-        if spec['group'] == 'offline' or spec.get('backup') == 'exclude':
-            continue
-        require(name.isidentifier())
-        source = CONFIG / 'secrets' / name
-        if source.exists() or source.is_symlink():
-            install.trusted(source)
-            sources[name] = source
-        else:
+    for name, spec in managed.items():
+        if name not in sources:
             # Notification credentials are imported only when configured. Their
             # absence is valid on a fresh native host; existing ones still pass
             # the same trust checks and are included in the companion.
             require(name in {'history_password', 'warm_password', 'tls_ca_next'} or spec['group'] == 'notifications'
                     or spec['group'] == 'agents' and not config.get('agents', False),
                     'native_backup_secret_missing')
-    # Setup owns a bounded private directory; config, SMTP marker and password
-    # must travel together. Never recursively import arbitrary secret material.
-    notifications = CONFIG / 'secrets/notifications'
-    if notifications.exists() or notifications.is_symlink():
-        require(not notifications.is_symlink() and notifications.is_dir(), 'native_backup_inventory_invalid')
-        allowed = {'telegram.json', 'smtp.json', 'smtp.ready', 'notification_telegram_token', 'notification_smtp_password'}
-        for path in notifications.iterdir():
-            require(path.name in allowed, 'native_backup_inventory_invalid')
-            install.trusted(path)
-            sources['notifications/' + path.name] = path
+    for path in sources.values():
+        install.trusted(path)
+        require(path.lstat().st_nlink == 1, 'native_backup_inventory_invalid')
     return sources
 
 

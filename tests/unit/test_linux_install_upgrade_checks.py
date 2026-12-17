@@ -22,7 +22,7 @@ from deploy.linux import backup, native_backup as native, native_install as inst
 from deploy.linux import native_host as host, native_runtime as runtime
 from deploy.linux import native_upgrade as upgrade, restore_existing, update_checkpoint
 from deploy.linux import native_pg_inventory, native_pg_migrate
-from tests.unit.test_linux_native_backup import recovery_set
+from tests.unit.test_linux_native_backup import recovery_set, weekly_fence
 from tests.unit.test_linux_native_pg_migrate import postgres as postgres, s5_release as s5_release
 from tests.unit.test_linux_native_pg_migrate import private_postgres
 from scripts.maintenance import existing_postgres_bootstrap as bootstrap
@@ -401,6 +401,13 @@ def test_apt_candidate_migrates_and_reconfigures_without_manual_steps(runtime_ho
     transaction = system.root / "transactions" / ("a" * 32)
     checkpoint = transaction / "checkpoints/20261116T010000.000000Z"
     checkpoint.mkdir(parents=True)
+    for scope in ("secrets", "postgresql"):
+        (checkpoint / "companion" / scope).mkdir(parents=True)
+    (system.root / "etc/sli/secrets").mkdir(exist_ok=True)
+    pg_config = system.root / "etc/postgresql/18/sli"
+    pg_config.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(upgrade, "POSTGRES_CONFIG", pg_config)
+    monkeypatch.setattr(upgrade, "migration_state", lambda *args: None)
     (checkpoint / "manifest.json").write_text('{"consistency_point":{"writers_fenced":true}}')
     monkeypatch.setattr(install, "trusted", lambda path: path.read_bytes())
     checkpoint_digest = upgrade.digest(checkpoint / "manifest.json")
@@ -527,8 +534,8 @@ def test_apt_candidate_migrates_and_reconfigures_without_manual_steps(runtime_ho
     assert json.loads(actual) == manifest["migration_ledger"]
 
 
-@pytest.mark.parametrize("tampered", [False, True])
-def test_s5_restore(tmp_path, monkeypatch, tampered):
+@pytest.mark.parametrize("scenario", ["normal", "tampered", "interrupted", "unexpected"])
+def test_s5_restore(tmp_path, monkeypatch, scenario):
     """Use native_backup's actual manifest/hash reader and the actual file restore.
 
     Database tools and POSIX snapshot/ownership calls are OS doubles. No daemon,
@@ -543,6 +550,7 @@ def test_s5_restore(tmp_path, monkeypatch, tampered):
         path.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(install, "trusted", lambda path: path.read_bytes())
     checkpoint = recovery_set(transaction / "checkpoints", "20261116T010000.000000Z", legacy_clickhouse=False)
+    monkeypatch.setattr(install, "trusted_path", lambda path: path)
     manifest = json.loads((checkpoint / "manifest.json").read_text())
     manifest["consistency_point"] = {"writers_fenced": True}
     (checkpoint / "companion/secrets").mkdir()
@@ -551,6 +559,8 @@ def test_s5_restore(tmp_path, monkeypatch, tampered):
     credential = secrets.token_urlsafe(32)
     for path in (config / "secrets/runtime_password", checkpoint / "companion/secrets/runtime_password"):
         path.write_text(credential)
+    lock = weekly_fence(config / "secrets", monkeypatch)
+    inode = lock.stat().st_ino
     manifest["content_checksums"] = backup.content_inventory(checkpoint)
     (checkpoint / "manifest.json").write_text(json.dumps(manifest))
     (transaction / "file-metadata.json").write_text("{}")
@@ -609,7 +619,7 @@ def test_s5_restore(tmp_path, monkeypatch, tampered):
 
     monkeypatch.setattr(restore_existing, "restore_components", restore_database)
     journal = upgrade.Journal(transaction)
-    if tampered:
+    if scenario == "tampered":
         (checkpoint / "data" / checkpoint.name / "postgres/toc.dat").write_bytes(b"tampered")
         with pytest.raises(RuntimeError, match="native_backup_hash_mismatch"):
             upgrade.restore_checkpoint(journal)
@@ -617,8 +627,29 @@ def test_s5_restore(tmp_path, monkeypatch, tampered):
         assert (data / "evidence/item").read_bytes() == b"candidate-file"
         assert not journal.value.get("checkpoint_restored")
         assert not commands
+    elif scenario == "unexpected":
+        (config / "secrets/notifications").mkdir()
+        (config / "secrets/notifications/smtp.ready").write_bytes(b"synthetic")
+        with pytest.raises(RuntimeError, match="native_upgrade_configuration_inventory_changed"):
+            upgrade.restore_checkpoint(journal)
+        assert not commands and not upgrade.Journal(transaction).value.get("restore_databases_stopped")
+        assert pg_page.read_bytes() == b"candidate-database"
     else:
+        if scenario == "interrupted":
+            def interrupt(argv, **kwargs):
+                assert argv == ["systemctl", "stop", *runtime.DATABASES]
+                raise KeyboardInterrupt
+
+            with monkeypatch.context() as first:
+                first.setattr(install, "command", interrupt)
+                with pytest.raises(KeyboardInterrupt):
+                    upgrade.restore_checkpoint(journal)
+            journal = upgrade.Journal(transaction)
+            assert journal.value["restore_databases_stopped"] is True
+            monkeypatch.setattr(upgrade, "fence", lambda: pytest.fail("database still stopped"))
+            monkeypatch.setattr(upgrade, "stop_application", lambda: commands.append("fenced"))
         upgrade.restore_checkpoint(journal)
+        assert "restore_databases_stopped" not in upgrade.Journal(transaction).value
         assert pg_page.read_bytes() == b"synthetic"
         assert (data / "evidence/item").read_bytes() == b"synthetic"
         assert not (data / "candidate-only").exists()
@@ -627,6 +658,7 @@ def test_s5_restore(tmp_path, monkeypatch, tampered):
         assert journal.value["checkpoint_restored"] is True
         assert ["systemctl", "start", "sli-postgresql.service"] in commands
         assert not any("clickhouse" in str(command) for command in commands)
+    assert lock.stat().st_ino == inode and lock.stat().st_size == 0
     assert all(path.read_bytes() == content for path, content in retained.items())
     assert (transaction / "journal.json").exists()
 

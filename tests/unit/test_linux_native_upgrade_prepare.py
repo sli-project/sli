@@ -14,6 +14,7 @@ from deploy.linux import backup, native_backup as native, native_install as inst
 from deploy.linux import native_package, native_preinstall as preinstall, native_runtime as runtime, native_upgrade as upgrade
 from deploy.linux import native_remove as removal
 from deploy.linux import native_host as host, native_pg_migrate, operation_wait
+from tests.unit.test_linux_native_backup import weekly_fence
 
 VERSION = '2.0-1~deb13'
 TX = 'a' * 32
@@ -23,6 +24,7 @@ FENCE = upgrade.fence
 STOP_APPLICATION = upgrade.stop_application
 PAUSE_ADMINISTRATION = upgrade.pause_administration
 WAIT_HEALTH = install.wait_health
+MIGRATION_STATE = upgrade.migration_state
 
 
 def make_integrity_receipt(journal):
@@ -636,6 +638,8 @@ def preparation(tmp_path, monkeypatch):
         events.append('capture')
         checkpoint = path / 'checkpoint'
         atomic(checkpoint / 'manifest.json', {'consistency_point': {'writers_fenced': True}})
+        for scope in ('secrets', 'postgresql'):
+            (checkpoint / 'companion' / scope).mkdir(parents=True)
         return checkpoint
 
     def drill(path, root, *, prune_sets, upgrade_checkpoint):
@@ -1049,6 +1053,12 @@ def reuse_transaction(preparation, tmp_path, monkeypatch):
     monkeypatch.setattr(upgrade, 'preflight', lambda **kw: (current[0], tmp_path / 'recovery/old'))
     monkeypatch.setattr(upgrade, 'validate_reuse_receipt', lambda root: preparation.events.append('receipt'))
     monkeypatch.setattr(upgrade, 'migration_required', lambda *a: True)
+    monkeypatch.setattr(native, 'CONFIG', tmp_path / 'config')
+    monkeypatch.setattr(install, 'OFFLINE_CA_DIRECTORY', tmp_path / 'offline')
+    monkeypatch.setattr(upgrade, 'POSTGRES_CONFIG', tmp_path / 'postgresql')
+    (native.CONFIG / 'secrets').mkdir(parents=True)
+    upgrade.POSTGRES_CONFIG.mkdir()
+    monkeypatch.setattr(upgrade, 'migration_state', lambda *args: None)
     monkeypatch.setattr(native_pg_migrate, 'migrate', lambda root: preparation.events.append(['migrate', str(root)]))
     monkeypatch.setattr(upgrade, 'check_reused_databases', lambda release: preparation.events.append('new-ready'))
     monkeypatch.setattr(runtime, 'stop_writers', lambda: preparation.events.append('stop-writers'))
@@ -1071,6 +1081,148 @@ def reuse_transaction(preparation, tmp_path, monkeypatch):
     (tmp_path / 'recovery/old/units').mkdir()
     monkeypatch.setattr(upgrade, 'UNITS', units)
     return preparation
+
+
+@pytest.fixture
+def weekly_checkpoint(reuse_transaction, monkeypatch, tmp_path):
+    from deploy.linux.sli_core.ad_credential_secrets import MASTER_KEY_REF, MASTER_KEY_SPEC
+
+    root = native.CONFIG / 'secrets'
+    lock = weekly_fence(root, monkeypatch)
+    foreign = root / 'unmanaged'
+    foreign.mkdir()
+    (foreign / 'local-only').write_bytes(b'local')
+    (native.CONFIG / 'runtime.json').write_text('{}')
+    (root / 'runtime_password').write_bytes(b'synthetic')
+    manifest = {'secrets': {MASTER_KEY_REF: MASTER_KEY_SPEC, 'runtime_password': {'group': 'core'}}}
+
+    def trusted(path):
+        assert path != lock and not path.is_relative_to(foreign)
+        if path.name == 'secrets-manifest.json':
+            return json.dumps(manifest).encode()
+        return path.read_bytes()
+
+    def capture(path, **kwargs):
+        checkpoint = path / 'checkpoint'
+        checkpoint.mkdir()
+        native.companion(checkpoint / 'companion')
+        (checkpoint / 'manifest.json').write_text(json.dumps({
+            'consistency_point': {'writers_fenced': True}, 'content_checksums': backup.content_inventory(checkpoint)}))
+        return checkpoint
+
+    monkeypatch.setattr(install, 'trusted', trusted)
+    monkeypatch.setattr(native, 'ensure_directory', upgrade.ensure_directory)
+    monkeypatch.setattr(native, 'copy_private', lambda source, dest: dest.mkdir())
+    monkeypatch.setattr(native, 'command', lambda argv: b'fixture')
+    monkeypatch.setattr(native, 'capture_locked', capture)
+    monkeypatch.setattr(install, 'wait_health', lambda **kwargs: None)
+    upgrade.prepare_package(VERSION)
+    journal = upgrade.package_transaction(VERSION)
+    companion = upgrade.checkpoint_root(journal) / journal.value['checkpoint'] / 'companion'
+    assert set(backup.content_inventory(companion / 'secrets')) == {'runtime_password'}
+    return lock, reuse_transaction.events
+
+
+@pytest.mark.parametrize('change', [
+    {'st_uid': 1}, {'st_gid': 1}, {'st_mode': stat.S_IFREG | 0o644},
+    {'st_mode': stat.S_IFLNK | 0o640}, {'st_nlink': 2}, {'st_size': 1},
+])
+def test_unsafe_weekly_lock_blocks_capture_and_rollback(reuse_transaction, monkeypatch, change):
+    weekly_fence(native.CONFIG / 'secrets', monkeypatch, **change)
+    with pytest.raises(RuntimeError, match='native_backup_inventory_invalid'):
+        native.secret_sources()
+    with pytest.raises(RuntimeError, match='native_backup_inventory_invalid'):
+        native.managed_secret_paths()
+
+
+@pytest.mark.parametrize('missing', [True, False])
+def test_configuration_conflict_before_sql_returns_previous_services(weekly_checkpoint, missing, capsys):
+    lock, events = weekly_checkpoint
+    root = lock.parent.parent
+    if missing:
+        (root / 'runtime_password').unlink()
+    else:
+        (root / 'notifications').mkdir()
+        (root / 'notifications/private-name').write_text('private-value')
+    with pytest.raises(RuntimeError, match='native_upgrade_configuration_inventory_changed'):
+        upgrade.configure_package('new', VERSION)
+    journal = upgrade.package_transaction(VERSION)
+    result = json.loads((journal.path / 'result.json').read_text())
+    assert result['services_restored'] and result['accepted_release'] == 'old'
+    assert result['reason_code'] == 'native_upgrade_configuration_inventory_changed'
+    assert f'Missing {int(missing)}, unexpected {int(not missing)}' in result['message']
+    detail = result['failure_detail']
+    assert detail['phase'] == 'checkpoint_verified' and detail['category'] == 'secrets'
+    assert (detail['missing_count'], detail['unexpected_count']) == ((1, 0) if missing else (0, 1))
+    diagnostic = json.dumps([result, journal.value]) + capsys.readouterr().err
+    assert all(word not in diagnostic for word in ('runtime_password', 'private-name', 'private-value'))
+    assert not any(isinstance(item, list) and 'migrate' in item for item in events)
+    assert ['systemctl', 'stop', *runtime.DATABASES] not in events and 'restore-checkpoint' not in events
+
+
+@pytest.mark.parametrize('fault', [None, 'checksum', 'missing-row', 'schema', 'unavailable', 'busy', 'candidate'])
+def test_atomic_failure_requires_unchanged_database(weekly_checkpoint, monkeypatch, tmp_path, fault):
+    import tempfile
+
+    lock, events = weekly_checkpoint
+    inode = lock.stat().st_ino
+    rows = [(1, 'base', 'a' * 64), (2, 'second', 'b' * 64)]
+    expected = [dict(zip(('version', 'name', 'sha256'), row)) for row in rows]
+    inventory = install.inventory
+
+    def release(name):
+        root, manifest, digest = inventory(name)
+        return root, dict(manifest, migration_ledger=expected), digest
+
+    def query(sql):
+        if 'pg_try_advisory_lock' in sql:
+            return SimpleNamespace(fetchone=lambda: (not ('sql' in events and fault == 'busy'),))
+        if 'pg_export_snapshot' in sql:
+            return SimpleNamespace(fetchone=lambda: ('snapshot', 42))
+        if 'schema_migrations' in sql:
+            return SimpleNamespace(fetchall=lambda: rows)
+
+    def dump(argv, *args, **kwargs):
+        assert '--schema-only' in argv and '--snapshot=snapshot' in argv
+        if 'sql' in events and fault == 'unavailable':
+            raise OSError('synthetic')
+        path = Path(next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--file=')))
+        path.write_bytes(b'changed' if 'sql' in events and fault == 'schema' else b'original')
+
+    def fail(root):
+        events.append('sql')
+        if fault == 'checksum':
+            rows[0] = (1, 'base', 'c' * 64)
+        if fault == 'missing-row':
+            rows.pop(0)
+        raise RuntimeError('native_pg_migration_failed')
+
+    if fault == 'candidate':
+        journal = upgrade.package_transaction(VERSION)
+        journal.value['candidate_writes_possible'] = True
+        journal.write()
+    monkeypatch.setattr(install, 'inventory', release)
+    monkeypatch.setattr(install, 'trusted_path', lambda path: path)
+    monkeypatch.setattr(upgrade, 'migration_state', MIGRATION_STATE)
+    monkeypatch.setattr(backup, 'pg_passfile', lambda: nullcontext(None))
+    monkeypatch.setattr(backup, 'pg_connect', lambda _: nullcontext(SimpleNamespace(execute=query, commit=lambda: None)))
+    monkeypatch.setattr(backup, 'helper_temporary_directory', lambda **kw: tempfile.TemporaryDirectory(dir=tmp_path))
+    monkeypatch.setattr(backup, 'pg_tool', dump)
+    monkeypatch.setattr(native_pg_migrate, 'migrate', fail)
+    with pytest.raises(RuntimeError, match='native_pg_migration_failed'):
+        upgrade.configure_package('new', VERSION)
+    journal = upgrade.package_transaction(VERSION)
+    assert journal.value['status'] == 'rolled_back' and journal.value['services_restored']
+    assert journal.value['accepted_release'] == 'old' and 'switch-new' not in events
+    assert events.index('sql') < events.index('switch-old') < events.index('acceptance')
+    assert ['systemctl', 'enable', '--now', 'sli.target'] in events
+    assert lock.stat().st_ino == inode
+    if fault is None:
+        assert journal.value['migration_rolled_back'] and not journal.value['schema_changed']
+        assert 'restore-checkpoint' not in events and ['systemctl', 'stop', *runtime.DATABASES] not in events
+        assert upgrade.checkpoint_receipt(journal)['terminal']
+    else:
+        assert 'restore-checkpoint' in events
 
 
 @pytest.fixture

@@ -120,10 +120,13 @@ internal static partial class JournalPage
             and ({outcome}) in ('success','failure')
             and case when event.id is null then (event.fields->>'failed_logon_finding_id')::bigint=any({problemIds})
               else exists (
-                select 1 from finding_event_copies337 copy
-                where copy.event_id=event.id and copy.time_created_utc=event.time_created_utc
-                  and copy.event_kind=any({logonKinds}) and copy.finding_id=any({problemIds})
-                limit 1
+                -- Probe the event index once, even with hundreds of open findings.
+                select 1 from (
+                    select copy.finding_id from finding_event_copies337 copy
+                    where copy.event_id=event.id and copy.time_created_utc=event.time_created_utc
+                      and copy.event_kind=any({logonKinds})
+                    offset 0
+                ) witness where witness.finding_id=any({problemIds})
             ) end
             """;
         string visible = $"not (({changes}) is true) and not (({problemEvidence}) is true)";
@@ -311,19 +314,22 @@ internal static partial class JournalPage
 
     // Pairing changes the number of visible rows. Reuse the ordered source rows
     // while choosing the prefix and then trim any groups crossing its cursor.
-    private static string OverviewPagingSql(string inputs, string page, string take, string budget) => $"""
+    private static string OverviewPagingSql(string inputs, string page, string take, string budget, string start) => $"""
         {inputs},
         journal_overview_size as (select count(*) as available from journal_overview_candidates),
         journal_overview_steps(fetch_count, floor_row, cursor_row, items, done, needs_more_candidates) as (
-            select {take}::integer, null::jsonb, null::jsonb, '[]'::jsonb, false, false
+            select {start}::integer, null::jsonb, null::jsonb, '[]'::jsonb, false, false
             union all
-            select case when progress.refill then case when edge.item_count=0 then step.fetch_count*2
-                       else greatest(step.fetch_count+1,((step.fetch_count::bigint*{take}+edge.item_count-1)/edge.item_count)::integer) end
+            -- Allow for a sparser tail behind the initial ungrouped items.
+            -- Grow at least twice, or take 1.5 times the observed estimate.
+            select case when page.refill then
+                       least(2147483647, greatest(2::bigint*step.fetch_count,
+                           (step.fetch_count::bigint*{take}*3+2*page.item_count-1)/nullif(2*page.item_count,0)))::integer
                        else step.fetch_count end,
-                   case when progress.trim then edge.anchor else step.floor_row end,
-                   case when edge.item_count>={take} then edge.anchor else step.cursor_row end,
+                   case when page.trim then page.anchor else step.floor_row end,
+                   case when page.item_count>={take} then page.anchor else step.cursor_row end,
                    page.items,
-                   not (progress.trim or progress.refill),
+                   input.needs_more or not (page.trim or page.refill),
                    input.needs_more
             from journal_overview_steps step
             cross join journal_overview_size size
@@ -333,16 +339,9 @@ internal static partial class JournalPage
             left join lateral (
                 select * from ({page}) result where not input.needs_more
             ) page on true
-            cross join lateral (
-                select jsonb_array_length(page.items) as item_count, page.items->({take}-2) as anchor
-            ) edge
-            cross join lateral (
-                select (edge.item_count>={take} and page.crosses_page) is true as trim,
-                       (edge.item_count<{take} and step.cursor_row is null and page.fetched=step.fetch_count) is true as refill
-            ) progress
             where not step.done
         )
-        select items,cursor_row,needs_more_candidates from journal_overview_steps where done
+        select items,cursor_row,needs_more_candidates,fetch_count from journal_overview_steps where done
         """;
 
     private static string OverviewPageSql(string after, string limit, string memberLookup) => $"""
@@ -391,8 +390,8 @@ internal static partial class JournalPage
             """;
     }
 
-    private static string OverviewResultSql(bool includeMembers) => $"""
-        select meta.*, (select coalesce(jsonb_agg(items.payload order by items.time_created_utc desc,items.row_id desc,items.summary_key desc),'[]'::jsonb)
+    private static string OverviewResultSql(bool includeMembers, string take) => $"""
+        select meta.*,progress.*,case when progress.trim or progress.refill then null else (select coalesce(jsonb_agg(items.payload order by items.time_created_utc desc,items.row_id desc,items.summary_key desc),'[]'::jsonb)
         from (
             select page.time_created_utc,coalesce(page.id,0) as row_id,page.summary_key,to_jsonb(page)
                 {(includeMembers ? "||jsonb_build_object('_journal_members',page_members.members)" : "")} as payload
@@ -400,6 +399,12 @@ internal static partial class JournalPage
             union all
             select problem.time_created_utc,0,problem.summary_key,problem.payload
             from page_keys key join journal_overview_problems problem using(summary_key) where key.problem
-        ) items) as items from meta
+        ) items) end as items
+        from meta
+        cross join lateral (
+            select meta.item_count>={take} and meta.crosses_page as trim,
+                   meta.item_count<{take} and step.cursor_row is null and meta.fetched=step.fetch_count
+                       and step.fetch_count<2147483647 as refill
+        ) progress
         """;
 }

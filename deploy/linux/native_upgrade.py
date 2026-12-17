@@ -77,6 +77,8 @@ FAILURE_MESSAGES = {
     'native_upgrade_ch_busy': 'ClickHouse still has an active query or mutation.',
     'native_upgrade_checkpoint_storage_invalid': 'The checkpoint storage path is invalid.',
     'native_upgrade_checkpoint_mismatch': 'The checkpoint manifest does not match the transaction.',
+    'native_upgrade_configuration_inventory_changed': 'Configuration files differ from the checkpoint / Состав файлов конфигурации отличается от контрольной копии.',
+    'native_backup_inventory_invalid': 'The protected configuration inventory is unsafe / Небезопасный состав или права файлов конфигурации.',
     'native_upgrade_checkpoint_unverified': 'Checkpoint verification is missing or does not match this transaction / Проверка контрольной копии не подтверждена или не соответствует транзакции.',
     'native_upgrade_fence_failed': 'Application fencing failed before the checkpoint; the previous release was retained.',
     'native_upgrade_checkpoint_failed': 'Checkpoint preparation failed; the previous release was retained.',
@@ -128,6 +130,15 @@ class ServiceFailure(RuntimeError):
     def __init__(self, code, returncode):
         super().__init__(code)
         self.returncode = returncode
+
+
+class ConfigurationInventoryChanged(RuntimeError):
+    def __init__(self, category, captured, live, unexpected):
+        super().__init__('native_upgrade_configuration_inventory_changed')
+        self.detail = {'category': category,
+                       'checkpoint_count': len(captured), 'live_count': len(live) + len(unexpected),
+                       'missing_count': len(captured - live), 'unexpected_count': len(live - captured) + len(unexpected)}
+        self.detail['error'] = failure_message(str(self), self.detail)
 
 
 class DatabaseBusy(RuntimeError):
@@ -225,7 +236,7 @@ def recover_service_failure(unit, transaction):
         elif value['status'] == 'rolled_back':
             finish_rollback(journal)
         elif value['status'] in {'migrating', 'candidate_testing', 'recovering'}:
-            if value['status'] == 'migrating' and value['step'] == 'before':
+            if value['status'] == 'migrating' and value['step'] == 'before' and not value.get('migration_rolled_back'):
                 value['schema_changed'] = True  # Never replay uncertain SQL.
                 journal.write()
             try:
@@ -244,15 +255,20 @@ def failure_code(error):
     return code if code in FAILURE_MESSAGES else 'native_upgrade_failed'
 
 
-def failure_message(code):
-    return FAILURE_MESSAGES.get(code, 'The native upgrade could not be completed; inspect its transaction result.')
+def failure_message(code, detail=None):
+    message = FAILURE_MESSAGES.get(code, 'The native upgrade could not be completed; inspect its transaction result.')
+    if code == 'native_upgrade_configuration_inventory_changed' and detail:
+        missing, extra = detail.get('missing_count'), detail.get('unexpected_count')
+        if type(missing) is int and type(extra) is int:
+            message += f' Missing {missing}, unexpected {extra} / Отсутствует {missing}, лишних {extra}.'
+    return message
 
 
 def record_failure(journal, error, *, recovery=False):
     from deploy.linux.native_install import UnitCommandFailure
 
     code = failure_code(error)
-    detail = (error.detail if isinstance(error, (UnitCommandFailure, DatabaseBusy)) else
+    detail = (error.detail if isinstance(error, (UnitCommandFailure, DatabaseBusy, ConfigurationInventoryChanged)) else
               {'error': failure_message(code) if code != 'native_upgrade_failed' else type(error).__name__})
     prefix = 'recovery_failure' if recovery else 'failure'
     if not recovery and 'activation_stage' in journal.value:
@@ -662,7 +678,7 @@ def finished_transaction(journal):
 
 
 def cleanup_checkpoints():
-    """Collect terminal transaction sets, retaining the latest accepted commit.
+    """Retain the latest commit and the latest proven SQL rollback until superseded.
 
     The canonical operation lock serializes this with capture, restore and APT.
     Unknown entries and unreadable journals prevent collection: they may identify
@@ -691,9 +707,12 @@ def cleanup_checkpoints():
                 # An undated accepted commit must not lose its recovery set.
                 require(stamps, 'native_upgrade_checkpoint_storage_invalid')
                 commits.append((min(stamps), journal.path.name))
-        latest = max(commits)[1] if commits else None
+        latest = max(commits) if commits else ('', None)
+        rollbacks = [(journal.value['created_at_utc'], journal.path.name) for journal in finished
+                     if journal.value.get('migration_rolled_back') and journal.value['status'] == 'rolled_back']
+        retained = {latest[1], max(rollbacks + [latest])[1]}
         for journal in finished:
-            if journal.path.name != latest:
+            if journal.path.name not in retained:
                 root = checkpoint_root(journal)
                 if root.exists():
                     remove_tree(root)
@@ -1392,6 +1411,50 @@ def wait_restore_databases():
         raise
 
 
+def check_configuration(companion, *, include_secrets=True):
+    """Validate the entire write set before migration or a database stop."""
+    from deploy.linux import backup, native_backup as native
+
+    files = []
+    for category in (('secrets', 'postgresql') if include_secrets else ('postgresql',)):
+        source = companion / category
+        captured = set(backup.content_inventory(source, exclude_manifest=False))
+        if category == 'secrets':
+            _, targets, unexpected = native.managed_secret_paths()
+        else:
+            targets = {name: POSTGRES_CONFIG / name for name in
+                       backup.content_inventory(POSTGRES_CONFIG, exclude_manifest=False)}
+            unexpected = set()
+        live = set(targets)
+        if captured != live or unexpected:
+            raise ConfigurationInventoryChanged(category, captured, live, unexpected)
+        files.extend((source / name, target) for name, target in targets.items())
+    captured = {name for name in ('runtime.json', 'site.toml') if (companion / name).exists()}
+    live = {name for name in captured if (native.CONFIG / name).exists()}
+    if captured != live:
+        raise ConfigurationInventoryChanged('configuration', captured, live, set())
+    files.extend((companion / name, native.CONFIG / name) for name in captured)
+    for _, target in files:
+        check_configuration_target(target)
+    return files
+
+
+def check_configuration_target(target):
+    from deploy.linux import native_install as install
+
+    if not target.is_relative_to(POSTGRES_CONFIG):
+        install.trusted_path(target)
+        require(target.lstat().st_nlink == 1, 'native_backup_inventory_invalid')
+        return
+    import pwd
+    import stat
+
+    info = target.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and target.resolve(strict=True) == target
+            and info.st_uid in {0, pwd.getpwnam('postgres').pw_uid}
+            and not info.st_mode & 0o022, 'native_upgrade_postgres_configuration_untrusted')
+
+
 def restore_checkpoint(journal, *, committed_source=None):
     """Replay a fenced set for automatic recovery or a separate operator intent."""
     from deploy.linux import backup, native_backup as native, native_install as install
@@ -1421,49 +1484,24 @@ def restore_checkpoint(journal, *, committed_source=None):
                 'native_upgrade_checkpoint_mismatch')
         manifest, data, data_manifest = native.verify(private, checkpoint.name)
         require(manifest['consistency_point']['writers_fenced'] is True)
+        companion = private / 'companion'
+        files = check_configuration(companion, include_secrets=committed_source is None)
         # Configuration has not changed contract during a SQL-only upgrade.
         # Rewrite captured bytes in place, preserving service ownership/modes.
         # Durable before the stop: a retry after a crash must not wait for the database.
         journal.value['restore_databases_stopped'] = True
         journal.write()
         install.command(['systemctl', 'stop', *runtime.DATABASES])
-        companion = private / 'companion'
-        configuration = [(companion / 'postgresql', POSTGRES_CONFIG)]
-        if committed_source is None:
-            configuration.insert(0, (companion / 'secrets', native.CONFIG / 'secrets'))
-        else:
+        if committed_source is not None:
             from deploy.linux.native_restore import restore_credentials, secret_material
 
             config = json.loads((companion / 'runtime.json').read_bytes())
             restore_credentials(secret_material(companion, config), config)
-        # The checkpoint restores exactly its own secret files. Secrets that no
-        # backup carries (the local AD master key) stay in place, unread and unchanged.
-        excluded = native.excluded_secret_names()
-        for source, destination in configuration:
-            ignore = excluded if destination == native.CONFIG / 'secrets' else frozenset()
-            source_files = set(backup.content_inventory(source, exclude_manifest=False))
-            target_files = set(backup.content_inventory(destination, exclude_manifest=False, ignore=ignore))
-            require(source_files == target_files and not {name.split('/')[0] for name in source_files} & ignore,
-                    'native_upgrade_configuration_inventory_changed')
-            for path in source.rglob('*'):
-                if path.is_file():
-                    target = destination / path.relative_to(source)
-                    if destination == POSTGRES_CONFIG:
-                        import pwd
-
-                        info = target.lstat()
-                        require(target.resolve(strict=True) == target and info.st_uid in {0, pwd.getpwnam('postgres').pw_uid}
-                                and not info.st_mode & 0o022, 'native_upgrade_postgres_configuration_untrusted')
-                    else:
-                        install.trusted(target)
-                    target.write_bytes(path.read_bytes())
-            sync_tree(destination)
-        for name in ('runtime.json', 'site.toml'):
-            if (companion / name).exists():
-                target = native.CONFIG / name
-                install.trusted(target)
-                target.write_bytes((companion / name).read_bytes())
-                sync_tree(target)
+        # Recheck trust at write time. Do not even open excluded files for fsync.
+        for source, target in files:
+            check_configuration_target(target)
+            target.write_bytes(source.read_bytes())
+            sync_tree(target)
         install.command(['systemctl', 'start', *runtime.DATABASES])
         wait_restore_databases()
         journal.value.pop('restore_databases_stopped', None)
@@ -1614,8 +1652,8 @@ def publish(journal, status, *, terminal=True, reason_code=None, **values):
 
     if reason_code or 'failure_reason_code' in journal.value:
         code = reason_code or journal.value['failure_reason_code']
-        values.update(reason_code=code, message=failure_message(code))
-    for name in ('failure_detail', 'recovery_failure_detail'):
+        values.update(reason_code=code, message=failure_message(code, journal.value.get('failure_detail')))
+    for name in ('failure_detail', 'recovery_failure_detail', 'recovery_failure_reason_code'):
         if name in journal.value:
             values[name] = journal.value[name]
     if journal.value.get('operation_durations'):
@@ -1718,6 +1756,42 @@ def refresh_server_certificate():
         print(install.TLS_ROLLOVER_NOTICE, flush=True)
 
 
+def migration_state(old, previous, restrict_key):
+    """Bind a full schema dump and verified ledger to one read-only snapshot."""
+    from deploy.linux import backup, native_backup as native, native_pg_inventory, operation_wait
+
+    try:
+        with native.environment(native.settings()), backup.pg_passfile() as passfile, backup.pg_connect(passfile) as db:
+            # Acquire the migrator's session lock BEFORE taking the snapshot.
+            # A disconnected psql may still have a backend finishing its batch.
+            if db.execute("SELECT pg_try_advisory_lock(hashtext('sli_linux_stand_migrate'))").fetchone()[0] is not True:
+                return None
+            db.commit()
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            snapshot, database = db.execute(
+                "SELECT pg_export_snapshot(), oid FROM pg_database WHERE datname = current_database()").fetchone()
+            ledger = native_pg_inventory.read_ledger(db)
+            if not ledger:
+                return None
+            proof = native_pg_inventory.verify_ledger(ledger, previous['migration_ledger'], root=old)
+            with backup.helper_temporary_directory(prefix='sli-upgrade-schema-') as work:
+                schema = Path(work) / 'schema.sql'
+                # PG18 normally randomizes the plain dump's psql restriction key.
+                # Use one fresh key for both dumps, never a package constant.
+                backup.pg_tool(['pg_dump', '--no-password', *backup.postgres_target().arguments(),
+                                '--dbname=sli', '--schema-only', f'--snapshot={snapshot}',
+                                f'--restrict-key={restrict_key}', f'--file={schema}'], passfile,
+                               watch=operation_wait.Watch('postgres_dump', minimum=backup.TIMEOUT),
+                               progress=lambda: operation_wait.file_bytes(schema))
+                if not schema.stat().st_size:
+                    return None
+                return database, proof['ledger_sha256'], digest(schema, progress=True)
+    except operation_wait.OperationTimeout:
+        raise
+    except Exception:  # Optional proof unavailable. Never expose SQL, paths or server diagnostics.
+        return None
+
+
 def activate(journal, candidate):
     from deploy.linux import native_install as install, native_runtime as runtime
 
@@ -1734,15 +1808,29 @@ def activate(journal, candidate):
     prepared = journal.value['status'] == 'checkpoint_verified'
     if prepared:
         fence()
+        check_configuration(checkpoint / 'companion')
         # Persist the actual unpacked release before the first irreversible intent.
         journal.value.update(activation_release=root.name, schema_changed=migrating)
         journal.write()
         journal.transition('migrating')
         if migrating:
+            import secrets
             from deploy.linux.native_pg_migrate import migrate
 
+            restrict_key = secrets.token_hex(32)
+            before = migration_state(old, previous, restrict_key)
             migration_started = time.monotonic()
-            migrate(root)
+            try:
+                migrate(root)
+            except RuntimeError as error:
+                # A successful atomic batch must extend the full ledger. Only
+                # this synchronous failure can prove rollback before any switch.
+                if (failure_code(error) == 'native_pg_migration_failed' and before is not None
+                        and not journal.value.get('candidate_writes_possible')
+                        and migration_state(old, previous, restrict_key) == before):
+                    journal.value.update(schema_changed=False, migration_rolled_back=True)
+                raise
+            journal.value['migration_committed'] = True
             journal.value.setdefault('operation_durations', {})['migration_seconds'] = time.monotonic() - migration_started
         journal.complete()
     if journal.value['status'] == 'migrating':
@@ -1980,14 +2068,12 @@ def _configure_package(journal, release):
 
     value = journal.value
     remember_backup_schedule(journal)
-    if value['status'] == 'migrating' and value['step'] == 'before':
-        # SQL files own their transaction boundaries. An absent durable
-        # completion cannot distinguish a fully applied file from a
-        # partial non-atomic one. Never replay either on uncertain data.
+    if value['status'] == 'migrating' and value['step'] == 'before' and not value.get('migration_rolled_back'):
+        # An interrupted batch has no synchronous rollback proof. Never replay it.
         value.update(schema_changed=True, failure_reason_code='native_upgrade_migration_interrupted')
         journal.write()
         recover_compatible(journal)
-    elif value['status'] == 'recovering' or value.get('recovery_in_progress'):
+    elif value['status'] == 'recovering' or value.get('recovery_in_progress') or value.get('migration_rolled_back'):
         recover_compatible(journal)
     elif value['status'] == 'committed':
         finish_committed(journal, install.inventory(value.get('accepted_release', release)))
@@ -2271,7 +2357,8 @@ def main(argv=None):
             message = FAILURE_MESSAGES.get(code, 'Could not check upgrade prerequisites before APT / Не удалось проверить условия обновления до запуска APT.')
             print(f'{message} (reason_code={code})', file=sys.stderr)
             return 1
-        print(f'Upgrade failed: {failure_message(code)} (reason_code={code})', file=sys.stderr)
+        detail = error.detail if isinstance(error, ConfigurationInventoryChanged) else None
+        print(f'Upgrade failed: {failure_message(code, detail)} (reason_code={code})', file=sys.stderr)
         version = args.arguments[-1]
         if args.action == 'reuse-existing' and code != 'native_root_required':
             try:

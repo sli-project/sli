@@ -154,6 +154,19 @@ def test_checkpoint_cleanup_keeps_only_latest_accepted_success(cleanup_host):
     assert latest.exists()
 
 
+def test_checkpoint_cleanup_keeps_proven_sql_rollback_until_next_commit(cleanup_host):
+    accepted = journal('a' * 32, 'committed', accepted='2026-12-16T00:00:00+00:00')
+    rollback = journal('b' * 32, 'rolled_back')
+    failed = upgrade.Journal(upgrade.TRANSACTIONS / rollback.name)
+    failed.value.update(migration_rolled_back=True, created_at_utc='2026-12-17T00:00:00+00:00')
+    failed.write()
+    upgrade.cleanup_checkpoints()
+    assert accepted.exists() and rollback.exists()
+    newer = journal('c' * 32, 'committed', accepted='2026-12-18T00:00:00+00:00')
+    upgrade.cleanup_checkpoints()
+    assert newer.exists() and not accepted.exists() and not rollback.exists()
+
+
 def test_committed_without_restored_services_keeps_its_checkpoint(cleanup_host):
     pending = journal('a' * 32, 'committed', restored=False, accepted='2026-10-30T00:00:00+00:00')
     journal('b' * 32, 'committed', accepted='2026-10-31T00:00:00+00:00')

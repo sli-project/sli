@@ -1080,3 +1080,20 @@ def test_unsupported_transaction_control_is_refused(body):
 
     with pytest.raises(ValueError, match="^native_pg_migration_sql_unsupported$"):
         subject.transactional_sql(body)
+
+
+def test_no_migration_commits_inside_a_do_block():
+    # 17.12: migration 635 committed inside DO; the native upgrade runs every migration in one fenced
+    # transaction, so the stand upgrade failed with «invalid transaction termination» and rolled back.
+    root = Path(__file__).resolve().parents[2] / "config" / "postgres_migrations"
+    block = re.compile(r"\bdo\s+(\$[A-Za-z_0-9]*\$)(.*?)\1", re.IGNORECASE | re.DOTALL)
+    control = re.compile(r"(?<![A-Za-z_0-9'\"])(commit|rollback)\s*(and\s+(no\s+)?chain\s*)?;", re.IGNORECASE)
+    offenders = []
+    for path in sorted(root.glob("*.sql")):
+        if path.name.endswith(".rollback.sql"):
+            continue
+        for match in block.finditer(path.read_text(encoding="utf-8")):
+            body = re.sub(r"--[^\n]*|'(?:''|[^'])*'", "", match.group(2))
+            if control.search(body):
+                offenders.append(path.name)
+    assert offenders == []

@@ -636,6 +636,12 @@ def test_sync_tree_fsyncs_files_and_directories(tmp_path, monkeypatch):
 @pytest.fixture
 def activation(operation, monkeypatch, tmp_path):
     upgrade.prepare('apt-intent', TX)
+    monkeypatch.setattr(upgrade, 'migration_state', lambda *args: None)
+    monkeypatch.setattr(native, 'CONFIG', tmp_path / 'configuration')
+    monkeypatch.setattr(upgrade, 'POSTGRES_CONFIG', tmp_path / 'pg-config')
+    for category, directory in [('secrets', native.CONFIG / 'secrets'), ('postgresql', upgrade.POSTGRES_CONFIG)]:
+        directory.mkdir(parents=True)
+        (operation.captured[0] / 'companion' / category).mkdir(parents=True)
     journal = upgrade.Journal(operation.path)
     journal.value.update(target_version='2.0-1~deb13', previous_version='1.0-1~deb13')
     journal.write()
@@ -1551,10 +1557,11 @@ def checkpoint_restore(activation, monkeypatch, tmp_path):
     config = tmp_path / 'config'
     pg = tmp_path / 'postgresql'
     for name, destination in [('secrets', config / 'secrets'), ('clickhouse', config / 'clickhouse'), ('postgresql', pg)]:
-        (companion / name).mkdir(parents=True)
-        (companion / name / 'probe').write_text('old-config')
+        (companion / name).mkdir(parents=True, exist_ok=True)
+        filename = 'runtime_password' if name == 'secrets' else 'probe'
+        (companion / name / filename).write_text('old-config')
         destination.mkdir(parents=True)
-        (destination / 'probe').write_text('candidate-config')
+        (destination / filename).write_text('candidate-config')
     monkeypatch.setattr(native, 'DATA', data_root)
     monkeypatch.setattr(native, 'STATE', state)
     monkeypatch.setattr(native, 'CONFIG', config)
@@ -1593,7 +1600,7 @@ def test_checkpoint_restores_postgres_files_and_protected_state(checkpoint_resto
     assert (data_root / 'evidence/probe').read_text() == 'accepted'
     assert not (data_root / 'candidate-only').exists()
     assert (data_root / 'state/installed.json').read_text() == 'old-state'
-    assert (config / 'secrets/probe').read_text() == 'old-config'
+    assert (config / 'secrets/runtime_password').read_text() == 'old-config'
     assert ('restore', ('postgres',), {'replace_existing': True}) in a.operation.events
     assert not any(isinstance(e, tuple) and 'DROP DATABASE' in str(e) for e in a.operation.events)
     assert a.journal.value['checkpoint_restored'] is True and a.operation.path.exists()
@@ -1606,7 +1613,7 @@ def test_rollback_keeps_local_ad_key_that_checkpoints_never_carry(checkpoint_res
     local_key.chmod(0o600)
     before = (local_key.read_bytes(), local_key.stat().st_mode, local_key.stat().st_mtime_ns)
     upgrade.restore_checkpoint(a.journal)
-    assert (config / 'secrets/probe').read_text() == 'old-config'
+    assert (config / 'secrets/runtime_password').read_text() == 'old-config'
     assert (local_key.read_bytes(), local_key.stat().st_mode, local_key.stat().st_mtime_ns) == before
     assert a.journal.value['checkpoint_restored'] is True
 
@@ -1624,6 +1631,8 @@ def test_other_unexpected_live_secret_still_blocks_restore(checkpoint_restore):
     (config / 'secrets/stray').write_bytes(b'synthetic')
     with pytest.raises(RuntimeError, match='native_upgrade_configuration_inventory_changed'):
         upgrade.restore_checkpoint(a.journal)
+    assert ['systemctl', 'stop', *runtime.DATABASES] not in a.operation.events
+    assert 'restore_databases_stopped' not in upgrade.Journal(a.operation.path).value
 
 
 def test_interrupted_restore_with_database_stopped_resumes_without_waiting(checkpoint_restore, monkeypatch):
@@ -1650,7 +1659,7 @@ def test_interrupted_restore_with_database_stopped_resumes_without_waiting(check
     upgrade.restore_checkpoint(upgrade.Journal(a.operation.path))
     assert 'stop-application' in a.operation.events
     assert ['systemctl', 'start', *runtime.DATABASES] in commands
-    assert (config / 'secrets/probe').read_text() == 'old-config'
+    assert (config / 'secrets/runtime_password').read_text() == 'old-config'
     assert (data_root / 'evidence/probe').read_text() == 'accepted'
     value = upgrade.Journal(a.operation.path).value
     assert value['checkpoint_restored'] is True and 'restore_databases_stopped' not in value
@@ -1691,7 +1700,7 @@ def test_integrity_checkpoint_restores_without_full_drill_receipt(checkpoint_res
     else:
         upgrade.restore_checkpoint(a.journal)
         assert (data_root / 'evidence/probe').read_text() == 'accepted'
-        assert (config / 'secrets/probe').read_text() == 'old-config'
+        assert (config / 'secrets/runtime_password').read_text() == 'old-config'
         assert a.journal.value['checkpoint_restored'] is True
 
 
