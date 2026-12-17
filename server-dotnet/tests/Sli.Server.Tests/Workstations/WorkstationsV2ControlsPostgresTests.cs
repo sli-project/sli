@@ -1,0 +1,476 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Npgsql;
+using NpgsqlTypes;
+using Sli.Agent.Core;
+using Sli.Server.Access;
+using Sli.Server.Agents;
+using Sli.Server.Agents.ClientControl;
+using Sli.Server.Agents.Control;
+using Sli.Server.Infrastructure;
+using Sli.Server.Tests.Agents;
+using Sli.Server.Tests.Reporting;
+using Sli.Server.Workstations;
+using Xunit;
+using AgentIdentity = Sli.Server.Agents.AgentIdentity;
+
+namespace Sli.Server.Tests.Workstations;
+
+public sealed class WorkstationsV2ControlsPostgresTests
+{
+    private const string ControlsRoute = "/api/v2/reports/workstations.overview/controls";
+    private const string CategoriesRoute = "/api/v2/reports/workstations.overview/unwanted-software/categories";
+    private const string ExceptionsRoute = "/api/v2/reports/workstations.overview/unwanted-software/exceptions";
+    private const string FolderAuditsRoute = "/api/v2/reports/workstations.overview/folder-audits";
+
+    private sealed class Connections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
+    {
+        public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");
+    }
+
+    private static AccessFacts AdminFacts(string role = "admin")
+    {
+        var baseFacts = WorkstationWorkspaceTests.AuthorizedFacts();
+        return baseFacts with { Role = role };
+    }
+
+    private static StringContent JsonBody(object value) =>
+        new(JsonSerializer.Serialize(value), Encoding.UTF8, "application/json");
+
+    [Fact]
+    public async Task Migration_625_seeds_seven_categories_and_survives_rollback_and_reapply()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 625);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+
+        async Task AssertSchemaAndGrantsAsync(bool expectedPresent)
+        {
+            await using var check = new NpgsqlCommand("""
+                select to_regclass('public.workstation_unwanted_software_categories625') is not null
+                   and to_regclass('public.workstation_unwanted_software_exceptions625') is not null
+                   and to_regclass('public.workstation_folder_audit_targets625') is not null
+                """, db);
+            Assert.Equal(expectedPresent, await check.ExecuteScalarAsync(ct));
+
+            if (!expectedPresent) return;
+
+            await using var grants = new NpgsqlCommand("""
+                select bool_and(
+                    has_table_privilege('adlog_user', t, 'SELECT')
+                    and has_table_privilege('adlog_user', t, 'INSERT')
+                    and has_table_privilege('adlog_user', t, 'UPDATE')
+                    and has_table_privilege('adlog_user', t, 'DELETE'))
+                from unnest(array[
+                    'public.workstation_unwanted_software_categories625',
+                    'public.workstation_unwanted_software_exceptions625',
+                    'public.workstation_folder_audit_targets625'
+                ]) as t
+                """, db);
+            Assert.Equal(true, await grants.ExecuteScalarAsync(ct));
+
+            await using var catCount = new NpgsqlCommand("""
+                select array_agg(category_id order by sort_order)
+                from public.workstation_unwanted_software_categories625
+                """, db);
+            var ids = (string[])(await catCount.ExecuteScalarAsync(ct))!;
+            Assert.Equal(["rmm", "tunnels", "offensive", "ai", "cloud", "p2p", "unsigned_user"], ids);
+        }
+
+        await AssertSchemaAndGrantsAsync(true);
+
+        string migration = MigrationDirectory.Read(625).Single(m => m.Version == 625).Path;
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+
+        await using (var ver = new NpgsqlCommand("select max(version) from public.schema_migrations", db))
+            Assert.Equal(624, Convert.ToInt32(await ver.ExecuteScalarAsync(ct)));
+        await AssertSchemaAndGrantsAsync(false);
+
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await using (var ver = new NpgsqlCommand("select max(version) from public.schema_migrations", db))
+            Assert.Equal(625, Convert.ToInt32(await ver.ExecuteScalarAsync(ct)));
+        await AssertSchemaAndGrantsAsync(true);
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Theory]
+    [InlineData(@"C:\")]
+    [InlineData(@"C:\Windows\System32")]
+    [InlineData(@"C:\Program Files\App")]
+    [InlineData(@"C:\Program Files (x86)\App")]
+    [InlineData(@"C:\ProgramData\Vendor")]
+    [InlineData(@"C:\System Volume Information\Logs")]
+    [InlineData(@"C:\$Recycle.Bin\S-1-5-21")]
+    [InlineData(@"\\server\share")]
+    [InlineData(@"C:\Finance\..\Windows")]
+    [InlineData(@"C:\Finance\.\Bank")]
+    [InlineData(@"C:\Users")]
+    [InlineData(@"C:\Users\alice")]
+    [InlineData(@"C:\Finance\*")]
+    [InlineData(@"C:/Finance/Bank")]
+    public void Path_validator_rejects_unsafe_or_system_paths(string rawPath)
+    {
+        var ex = Assert.Throws<WorkstationException>(() => WorkstationFolderAuditPathValidator.ValidateAndNormalize(rawPath));
+        Assert.Equal(400, ex.Status);
+    }
+
+    [Theory]
+    [InlineData(@"C:\Finance\Bank", @"C:\Finance\Bank")]
+    [InlineData(@"c:\Finance\Bank\", @"C:\Finance\Bank")]
+    [InlineData(@"C:\Users\alice\Documents\", @"C:\Users\alice\Documents")]
+    public void Path_validator_accepts_and_normalizes_safe_paths(string rawPath, string expected)
+    {
+        string normalized = WorkstationFolderAuditPathValidator.ValidateAndNormalize(rawPath);
+        Assert.Equal(expected, normalized);
+    }
+
+    [Fact]
+    public void Unwanted_software_matcher_detects_shadow_ai_and_avoids_false_positives()
+    {
+        string[] aiPatterns = ["ChatGPT Desktop", "Claude Desktop", "Ollama", "LM Studio", "Cursor", "Windsurf", "Jan", "GPT4All", "DeepSeek Desktop"];
+        Assert.Equal("Ollama", WorkstationUnwantedSoftwareMatcher.FindMatch(aiPatterns, "Ollama 0.4.1", @"C:\Users\alice\AppData\Local\Programs\Ollama\ollama.exe"));
+        Assert.Equal("ChatGPT Desktop", WorkstationUnwantedSoftwareMatcher.FindMatch(aiPatterns, "ChatGPT Desktop", @"C:\Program Files\ChatGPT\ChatGPT.exe"));
+        Assert.Equal("Cursor", WorkstationUnwantedSoftwareMatcher.FindMatch(aiPatterns, "Cursor", @"C:\Users\alice\AppData\Local\Programs\cursor\Cursor.exe"));
+        Assert.Equal("Jan", WorkstationUnwantedSoftwareMatcher.FindMatch(aiPatterns, "Jan", @"C:\Users\alice\AppData\Local\Jan\Jan.exe"));
+        Assert.Null(WorkstationUnwantedSoftwareMatcher.FindMatch(aiPatterns, "Trojan Remover", @"C:\Program Files\TrojanRemover\tr.exe"));
+
+        string[] unsignedPatterns = [@"*\AppData\*", @"*\Temp\*.exe"];
+        Assert.Equal(@"*\AppData\*", WorkstationUnwantedSoftwareMatcher.FindMatch(unsignedPatterns, "tool.exe", @"C:\Users\alice\AppData\Roaming\tool\tool.exe"));
+        Assert.Equal(@"*\Temp\*.exe", WorkstationUnwantedSoftwareMatcher.FindMatch(unsignedPatterns, "drop.exe", @"C:\Users\alice\Temp\drop.exe"));
+    }
+
+    [Fact]
+    public async Task Controls_api_enforces_rbac_folder_limits_policy_delivery_and_aggregates_posture()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+
+        var agentId = Guid.Parse("62500000-0000-4000-8000-000000000001");
+        var sourceId = Guid.Parse("62500000-0000-4000-8000-000000000002");
+        const string hostName = "ws2-finance-01.example.test";
+        const string userSid = "S-1-5-21-100000001-200000002-300000003-1055";
+        var now = DateTimeOffset.UtcNow;
+        var wsPolicy = AgentModuleAssignmentRules.NormalizeWorkstation(new JsonObject { ["policy_revision"] = "1" }, true);
+
+        long domainId = (long)(await Ws.Scalar(owner, "select id from public.domains where fqdn='example.test'", ct))!;
+        long serverId = (long)(await Ws.Scalar(owner,
+            "insert into public.servers(domain_id,hostname,fqdn,role) values(@p0,@p1,@p1,'workstation') returning id",
+            ct, domainId, hostName))!;
+
+        await using (var seed = new NpgsqlCommand("""
+            update public.plugin_installations_v1
+            set desired_activation='enabled_manual', component_runtime='running'
+            where plugin_id='sli.workstations';
+
+            insert into public.sli_agents(id, host_id, key_fingerprint, registration_host_name, machine_role, status,
+                policy_revision, applied_policy_revision, applied_collection_state, assigned_modules, last_seen,
+                rights_probe, windows_audit)
+            values(@agent, @source, repeat('a',64), @host, 'workstation', 'active',
+                1, 1, 'active',
+                jsonb_build_array(jsonb_build_object('module_id','sli.workstations','enabled',true,'config',@ws_policy)),
+                @now,
+                '{"windows_product_type":"WinNT","agent_version":"2.4.0","workstation_audit_client_v1":true}'::jsonb,
+                jsonb_build_object('policy_revision',1,'management_state','applied','command_line_enabled',true,
+                    'firewall_audit',jsonb_build_object('checks',jsonb_build_array(
+                        jsonb_build_object('name','mpssvc_rule_level_policy_change','mask',3,'state','applied','owned',true)
+                    ))));
+
+            select public.set_workstation_journal_grant412(@agent, true);
+
+            insert into public.workstation_hardware_latest465(server_id, domain_id, source_id, observed_at, digest, inventory)
+            values(@server, @domain, @source, @now, repeat('b',64), jsonb_build_object(
+                'computer', jsonb_build_array(jsonb_build_object('id','computer','manufacturer','Dell','model','Latitude 7440','serial','SN123')),
+                'security', jsonb_build_array(jsonb_build_object('id','security','secure_boot',true,'tpm_enabled',true,'tpm_version','2.0')),
+                'volume', jsonb_build_array(jsonb_build_object('id',repeat('c',64),'mount','C:','bitlocker','on','system',true))
+            ));
+
+            insert into public.workstation_hardware_changes465(server_id, domain_id, source_id, observed_at, packet_id, ordinal, change)
+            values(@server, @domain, @source, @now - interval '1 hour', @hw_packet, 0,
+                '{"section":"disk","component_id":"disk-1","component":"NVMe SSD","kind":"added","severity":"medium"}'::jsonb);
+
+            insert into public.sli_workstation_defender597(agent_id, binding_sha256, enabled, generation, challenge, changed_at, received_at, observation)
+            values(@agent, repeat('d',64), true, 1, gen_random_uuid(), @now - interval '10 minutes', @now - interval '2 minutes',
+                jsonb_build_object('observed_at', @now_iso, 'engine_version', '1.1.24090.11',
+                    'snapshot', jsonb_build_object('state','available','components', jsonb_build_object(
+                        'antivirus_enabled',true,'real_time_protection_enabled',true,'behavior_monitor_enabled',true,
+                        'ioav_protection_enabled',true,'nis_enabled',true,'tamper_protected',false
+                    ))));
+
+            insert into public.sli_workstation_app_control604(agent_id, log_key, binding_sha256, generation, subscribed, event_ids, changed_at, received_at, observation)
+            values(@agent, 'script', repeat('e',64), 1, true, array[4104], @now - interval '10 minutes', @now - interval '2 minutes', '{"count":1}'::jsonb);
+
+            insert into public.workstation_software_checks566(server_id, domain_id, source_id, checked_at, received_at)
+            values(@server, @domain, @source, @now - interval '5 minutes', @now - interval '4 minutes');
+
+            insert into public.workstation_software_scopes566(server_id, domain_id, source_id, scope, status, attempted_at, successful_at)
+            values(@server, @domain, @source, 'user:' || @user_sid, 'complete', @now - interval '5 minutes', @now - interval '4 minutes');
+
+            insert into public.workstation_software_entries566(server_id, domain_id, source_id, scope, entry_id, entry)
+            values
+                (@server, @domain, @source, 'user:' || @user_sid, 'ollama-1', '{"name":"Ollama","version":"0.4.1","publisher":"Ollama","location":"C:\\Program Files\\Ollama\\ollama.exe"}'::jsonb),
+                (@server, @domain, @source, 'user:' || @user_sid, 'cursor-1', '{"name":"Cursor","version":"0.42.0","publisher":"Anysphere","location":"C:\\Program Files\\Cursor\\cursor.exe"}'::jsonb),
+                (@server, @domain, @source, 'user:' || @user_sid, 'appdata-1', '{"name":"helper.exe","version":"1.0.0","publisher":"","location":"C:\\Users\\alice\\AppData\\Roaming\\helper\\helper.exe"}'::jsonb);
+
+            insert into public.storage_v2_entity_type(value) values('ad_user'),('ad_group') on conflict(value) do nothing;
+            insert into public.entities_v2(id, entity_type_id, natural_key, display_name, domain_id, first_seen_utc, last_seen_utc, source_core_sha256)
+            select 62501, t.id, 'alice.admin', 'Alice Admin', @domain, @now, @now, sha256('alice'::bytea)
+            from public.storage_v2_entity_type t where t.value='ad_user';
+            insert into public.entities_v2(id, entity_type_id, natural_key, display_name, domain_id, first_seen_utc, last_seen_utc, source_core_sha256)
+            select 62502, t.id, 'domain-admins', 'Domain Admins', @domain, @now, @now, sha256('da'::bytea)
+            from public.storage_v2_entity_type t where t.value='ad_group';
+
+            insert into public.ad_context_runs(run_id, source_pack_id, source_pack_version, domain_id, mode, observed_at_utc, bundle_sha256, status, completed_at)
+            values('62500000-0000-4000-8000-000000000099', 'sli.ad', '1', @domain, 'full', @now, sha256('bundle'::bytea), 'completed', @now);
+
+            insert into public.ad_context_entity_aliases(entity_id, domain_id, alias_type, alias_value, normalized_value, first_seen_utc, last_seen_utc, source_run_id)
+            values(62501, @domain, 'object_sid', @user_sid, lower(@user_sid), @now, @now, '62500000-0000-4000-8000-000000000099');
+
+            insert into public.ad_context_entity_versions(entity_id, source_section, valid_from_utc, last_observed_at_utc, content_sha256, attributes_json, source_run_id)
+            values(62501, 'directory_accounts', @now, @now, sha256('alice-v'::bytea),
+                '{"identity":{"kind":"ad_user"},"attributes":{"enabled":true,"sam_account_name":"alice.admin"}}'::jsonb,
+                '62500000-0000-4000-8000-000000000099');
+
+            insert into public.ad_context_relation_versions(relation_key, source_entity_id, target_entity_id, domain_id, relation_kind, source_section, valid_from_utc, last_observed_at_utc, content_sha256, attributes_json, source_run_id)
+            values('member_of:62501:62502', 62501, 62502, @domain, 'member_of', 'privileged_membership', @now, @now, sha256('rel'::bytea), '{}'::jsonb, '62500000-0000-4000-8000-000000000099');
+            """, owner))
+        {
+            seed.Parameters.AddWithValue("agent", agentId);
+            seed.Parameters.AddWithValue("source", sourceId);
+            seed.Parameters.AddWithValue("host", hostName);
+            seed.Parameters.AddWithValue("ws_policy", NpgsqlDbType.Jsonb, wsPolicy.ToJsonString());
+            seed.Parameters.AddWithValue("now", now.UtcDateTime);
+            seed.Parameters.AddWithValue("now_iso", now.UtcDateTime.ToString("O"));
+            seed.Parameters.AddWithValue("server", serverId);
+            seed.Parameters.AddWithValue("domain", domainId);
+            seed.Parameters.AddWithValue("hw_packet", Guid.NewGuid());
+            seed.Parameters.AddWithValue("user_sid", userSid);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        // Seed retained individual facts in event_cold_facts (direct event_hot SQL inserts strip $origin in the admission trigger).
+        var hotMethodSecurity = new JsonObject
+        {
+            ["$server_id"] = serverId.ToString(),
+            ["$channel"] = "Security",
+            ["$provider"] = "Microsoft-Windows-Security-Auditing",
+            ["$origin"] = new JsonObject { ["plugin_id"] = "sli.workstations", ["source_instance_id"] = sourceId.ToString("D") },
+            ["$principals"] = new JsonObject { ["TargetUserName"] = "alice.admin", ["TargetUserSid"] = userSid, ["IpAddress"] = "10.10.1.50" },
+        }.ToJsonString();
+        var hotMethodDefender = new JsonObject
+        {
+            ["$server_id"] = serverId.ToString(),
+            ["$channel"] = WorkstationDefender.Channel,
+            ["$provider"] = WorkstationDefender.Provider,
+            ["$origin"] = new JsonObject { ["plugin_id"] = "sli.workstations", ["source_instance_id"] = sourceId.ToString("D") },
+        }.ToJsonString();
+        var hotMethodSystem = new JsonObject
+        {
+            ["$server_id"] = serverId.ToString(),
+            ["$channel"] = "System",
+            ["$provider"] = "Service Control Manager",
+            ["$origin"] = new JsonObject { ["plugin_id"] = "sli.workstations", ["source_instance_id"] = sourceId.ToString("D") },
+        }.ToJsonString();
+
+        await using (var insertEvents = new NpgsqlCommand("""
+            select create_event_storage_partitions((@t1 - interval '1 day')::date, @t7::date);
+            insert into public.event_cold_facts(event_id, time_created_utc, event_kind, domain_id, computer, actor, target, source, method, outcome, fields)
+            values
+                (625001, @t1, 4624, @domain, @host, 'alice.admin', 'alice.admin', '10.10.1.50', @sec::jsonb, '{"LogonType":"10"}'::jsonb, jsonb_build_object('LogonType','10','TargetUserSid',@sid)),
+                (625002, @t2, 4688, @domain, @host, 'alice.admin', null, null, @sec::jsonb, '{}'::jsonb, '{"NewProcessName":"C:\\Windows\\System32\\wsmprovhost.exe","ProcessSignatureStatus":"signed"}'::jsonb),
+                (625003, @t3, 4663, @domain, @host, 'alice.admin', 'C:\Finance\Bank\ledger.xlsx', null, @sec::jsonb, '{"Status":"0x0"}'::jsonb, '{"ObjectName":"C:\\Finance\\Bank\\ledger.xlsx","AccessMask":"0x2","ProcessName":"C:\\Windows\\explorer.exe"}'::jsonb),
+                (625004, @t4, 6416, @domain, @host, null, 'USBSTOR\\DISK', null, @sec::jsonb, '{}'::jsonb, '{"DeviceId":"USBSTOR\\DISK\\123","DeviceDescription":"SanDisk Ultra","ClassName":"DiskDrive","ClassId":"{4d36e967}"}'::jsonb),
+                (625005, @t5, 4826, @domain, @host, 'SYSTEM', null, null, @sec::jsonb, '{}'::jsonb, '{"LoadOptions":"TESTSIGNING"}'::jsonb),
+                (625006, @t6, 5001, @domain, @host, 'alice.admin', null, null, @def::jsonb, '{}'::jsonb, '{}'::jsonb),
+                (625007, @t7, 7045, @domain, @host, 'SYSTEM', 'AnyDeskSvc', null, @sys::jsonb, '{}'::jsonb, '{"ServiceName":"AnyDeskSvc"}'::jsonb);
+            """, owner))
+        {
+            insertEvents.Parameters.AddWithValue("domain", domainId);
+            insertEvents.Parameters.AddWithValue("host", hostName);
+            insertEvents.Parameters.AddWithValue("sec", hotMethodSecurity);
+            insertEvents.Parameters.AddWithValue("def", hotMethodDefender);
+            insertEvents.Parameters.AddWithValue("sys", hotMethodSystem);
+            insertEvents.Parameters.AddWithValue("sid", userSid);
+            for (int i = 1; i <= 7; i++)
+                insertEvents.Parameters.AddWithValue($"t{i}", now.AddMinutes(-10 + i).UtcDateTime);
+            await insertEvents.ExecuteNonQueryAsync(ct);
+        }
+
+        await using var host = await ReportFixture.Start(AdminFacts("viewer"), workstationRoutes: true, connections: new Connections(fixture));
+        string stationKey = agentId.ToString("D");
+
+        // 1. Reader (viewer) gets 403 on all mutations
+        Assert.Equal(HttpStatusCode.Forbidden, (await host.Client.PutAsync($"{CategoriesRoute}/ai",
+            JsonBody(new { enabled = true, severity = "critical", patterns = new[] { "Ollama" } }), ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await host.Client.PostAsync(ExceptionsRoute,
+            JsonBody(new { station_key = stationKey, category_id = "ai", pattern = "Cursor", reason = "test" }), ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await host.Client.PostAsync(FolderAuditsRoute,
+            JsonBody(new { station_key = stationKey, local_path = @"C:\Finance\Bank" }), ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await host.Client.DeleteAsync($"{ExceptionsRoute}/{Guid.NewGuid():D}", ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await host.Client.DeleteAsync($"{FolderAuditsRoute}/{Guid.NewGuid():D}", ct)).StatusCode);
+
+        // 2. Switch to admin -> mutations succeed
+        host.Auth.Role = "admin";
+        host.Facts.Value = AdminFacts("admin");
+
+        // Reject unsafe path via HTTP 400
+        using var badPathResp = await host.Client.PostAsync(FolderAuditsRoute,
+            JsonBody(new { station_key = stationKey, local_path = @"C:\Windows\System32" }), ct);
+        Assert.Equal(HttpStatusCode.BadRequest, badPathResp.StatusCode);
+        Assert.Equal("folder_audit_path_system_forbidden", (await ReportFixture.Body(badPathResp)).Text("error"));
+
+        // Add primary folder audit target
+        using var createFolderResp = await host.Client.PostAsync(FolderAuditsRoute,
+            JsonBody(new { station_key = stationKey, local_path = @"C:\Finance\Bank\", recursive = true, audit_read = true, audit_write_delete = true, audit_permissions = true, audit_denials = true }), ct);
+        Assert.Equal(HttpStatusCode.Created, createFolderResp.StatusCode);
+        var createdFolder = await ReportFixture.Body(createFolderResp);
+        string primaryTargetId = createdFolder.Text("target_id")!;
+        Assert.Equal(@"C:\Finance\Bank", createdFolder.Text("local_path"));
+
+        // Verify AgentClientControlService / AgentClientPolicy.CheckIn delivers folder_audit_targets
+        async Task<JsonObject?> CheckInWorkstationConfigAsync()
+        {
+            await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
+            await using var tx = await db.BeginTransactionAsync(ct);
+            var control = new AgentClientControlService(new AgentControlAudit(), TimeProvider.System);
+            var wire = await control.CheckInAsync(db, tx, new AgentIdentity(agentId, sourceId, new string('a', 64), "active"), ct,
+                workstationAuditClientV1: true);
+            await tx.CommitAsync(ct);
+            return wire["assigned_modules"]!.AsArray().OfType<JsonObject>()
+                .Single(m => m.Text("module_id") == WorkstationsModule.ModuleId)["config"] as JsonObject;
+        }
+
+        var configWithTarget = await CheckInWorkstationConfigAsync();
+        var deliveredTargets = Assert.IsType<JsonArray>(configWithTarget?["folder_audit_targets"]);
+        var delivered = Assert.Single(deliveredTargets)!.AsObject();
+        Assert.Equal(primaryTargetId, delivered.Text("target_id"));
+        Assert.Equal(@"C:\Finance\Bank", delivered.Text("path"));
+        Assert.True(delivered["recursive"]!.GetValue<bool>());
+        Assert.True(delivered["audit_read"]!.GetValue<bool>());
+        Assert.True(delivered["audit_write_delete"]!.GetValue<bool>());
+        Assert.True(delivered["audit_permissions"]!.GetValue<bool>());
+        Assert.True(delivered["audit_denials"]!.GetValue<bool>());
+
+        // Also test direct AgentClientPolicy.CheckIn injection
+        await using (var db = await fixture.Pg.OpenAsync(ct, "adlog_user"))
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            var rawAgent = JsonNode.Parse((string)(await Ws.Scalar(db, "select to_jsonb(a)::text from sli_agents a where id=@p0", ct, agentId))!)!.AsObject();
+            var directWire = AgentClientPolicy.CheckIn(rawAgent, false, folderAuditTargets: deliveredTargets);
+            var directWs = directWire["assigned_modules"]!.AsArray().OfType<JsonObject>()
+                .Single(m => m.Text("module_id") == WorkstationsModule.ModuleId)["config"]!["folder_audit_targets"]!.AsArray();
+            Assert.Single(directWs);
+        }
+
+        // Enforce 16-target limit per station (already have 1, add 15 more -> 17th fails with 400)
+        var extraTargetIds = new List<string>();
+        for (int i = 2; i <= 16; i++)
+        {
+            using var r = await host.Client.PostAsync(FolderAuditsRoute,
+                JsonBody(new { station_key = stationKey, local_path = $@"C:\Data\Share{i}" }), ct);
+            Assert.Equal(HttpStatusCode.Created, r.StatusCode);
+            extraTargetIds.Add((await ReportFixture.Body(r)).Text("target_id")!);
+        }
+        using var overLimitResp = await host.Client.PostAsync(FolderAuditsRoute,
+            JsonBody(new { station_key = stationKey, local_path = @"C:\Data\Share17" }), ct);
+        Assert.Equal(HttpStatusCode.BadRequest, overLimitResp.StatusCode);
+        Assert.Equal("folder_audit_target_limit_exceeded", (await ReportFixture.Body(overLimitResp)).Text("error"));
+
+        // Add exception for Cursor in AI category, then update AI category severity
+        using var addExResp = await host.Client.PostAsync(ExceptionsRoute,
+            JsonBody(new { station_key = stationKey, category_id = "ai", pattern = "Cursor", reason = "Approved engineering IDE" }), ct);
+        Assert.Equal(HttpStatusCode.Created, addExResp.StatusCode);
+        string exceptionId = (await ReportFixture.Body(addExResp)).Text("exception_id")!;
+
+        using var updateCatResp = await host.Client.PutAsync($"{CategoriesRoute}/ai",
+            JsonBody(new { enabled = true, severity = "critical", patterns = new[] { "ChatGPT Desktop", "Ollama", "Cursor" } }), ct);
+        Assert.Equal(HttpStatusCode.OK, updateCatResp.StatusCode);
+        Assert.Equal("critical", (await ReportFixture.Body(updateCatResp)).Text("severity"));
+
+        // 3. Call unified GET /controls and verify every section
+        using var getResp = await host.Client.GetAsync($"{ControlsRoute}?domain={domainId}&period=24h", ct);
+        string getRaw = await getResp.Content.ReadAsStringAsync(ct);
+        Assert.True(getResp.StatusCode == HttpStatusCode.OK, getRaw);
+        var controls = JsonNode.Parse(getRaw)!.AsObject();
+        Assert.Equal("ok", controls.Text("state"));
+
+        var posture = Assert.Single(controls["fleet_posture"]!.AsArray())!.AsObject();
+        Assert.Equal("ok", posture.Text("bl"));
+        Assert.Equal("degraded", posture.Text("df")); // tamper_protected = false
+        Assert.Equal("ok", posture.Text("sb"));
+        Assert.Equal("ok", posture.Text("fw"));
+        Assert.Equal("ok", posture.Text("ac"));
+        Assert.False(posture["defender_flags"]!["tamper_protected"]!.GetValue<bool>());
+        Assert.True(posture["defender_flags"]!["real_time_protection_enabled"]!.GetValue<bool>());
+        Assert.Single(posture["bitlocker_volumes"]!.AsArray());
+        Assert.Equal("alice.admin", posture["ad_privileged_user"]!.Text("sam_account_name"));
+        Assert.Contains("Domain Admins", posture["ad_privileged_user"]!["groups"]!.AsArray().Select(g => g!.GetValue<string>()));
+        Assert.Equal(16, posture.Number("audited_folders_count"));
+        Assert.Equal(2, posture.Number("unwanted_software_count")); // Ollama (ai) + helper.exe (unsigned_user); Cursor excepted!
+        Assert.Equal("2.4.0", posture.Text("agent_version"));
+        Assert.Equal("applied", posture.Text("audit_status"));
+        Assert.False(posture["gpo_conflict"]!.GetValue<bool>());
+        Assert.True(posture["remote_sessions_active"]!.GetValue<int>() >= 2, controls.ToJsonString()); // 4624 T10 + wsmprovhost
+
+        var sessions = controls["remote_sessions"]!.AsArray().OfType<JsonObject>().ToArray();
+        Assert.Contains(sessions, s => s.Text("kind") == "rdp" && s.Number("event_id") == 4624);
+        Assert.Contains(sessions, s => s.Text("kind") == "winrm" && s.Number("event_id") == 4688);
+
+        var software = controls["fleet_software"]!.AsArray().OfType<JsonObject>().ToArray();
+        Assert.Contains(software, s => s.Text("name") == "Ollama" && s["excepted"]!.GetValue<bool>() == false && s.Text("severity") == "critical");
+        Assert.Contains(software, s => s.Text("name") == "Cursor" && s["excepted"]!.GetValue<bool>() == true);
+
+        var categories = controls["unwanted_categories"]!.AsArray().OfType<JsonObject>().ToArray();
+        Assert.Equal(7, categories.Length);
+        var aiCat = categories.Single(c => c.Text("category_id") == "ai");
+        Assert.Equal(1, aiCat.Number("hit_count"));
+        var unsignedCat = categories.Single(c => c.Text("category_id") == "unsigned_user");
+        Assert.Equal(1, unsignedCat.Number("hit_count"));
+
+        var folderAudits = controls["folder_audits"]!.AsObject();
+        Assert.Equal(16, folderAudits["targets"]!.AsArray().Count);
+        var matched4663 = Assert.Single(folderAudits["events"]!.AsArray())!.AsObject();
+        Assert.Equal(4663, matched4663.Number("event_kind"));
+        Assert.Equal(primaryTargetId, matched4663.Text("target_id"));
+
+        var hwUsb = controls["hardware_usb"]!.AsObject();
+        Assert.Single(hwUsb["hardware_changes"]!.AsArray());
+        Assert.Single(hwUsb["usb_events"]!.AsArray());
+
+        var signals = controls["promoted_signals"]!.AsArray().OfType<JsonObject>().ToArray();
+        Assert.Equal(10, signals.Length);
+        Assert.All(signals, sig => Assert.False(string.IsNullOrWhiteSpace(sig.Text("powershell_command"))));
+        Assert.Equal(1, signals.Single(s => s.Text("signal_key") == "boot_config_changed").Number("count"));
+        Assert.Equal(1, signals.Single(s => s.Text("signal_key") == "defender_tampered").Number("count"));
+        Assert.Equal(1, signals.Single(s => s.Text("signal_key") == "service_installed").Number("count"));
+
+        // 4. Delete exception & revoke all folder audit targets -> verify removal from CheckIn policy + audit log
+        Assert.Equal(HttpStatusCode.OK, (await host.Client.DeleteAsync($"{ExceptionsRoute}/{exceptionId}", ct)).StatusCode);
+        string[] allTargets = [primaryTargetId, .. extraTargetIds];
+        foreach (string id in allTargets)
+            Assert.Equal(HttpStatusCode.OK, (await host.Client.DeleteAsync($"{FolderAuditsRoute}/{id}", ct)).StatusCode);
+
+        var configAfterRevoke = await CheckInWorkstationConfigAsync();
+        Assert.False(configAfterRevoke?.ContainsKey("folder_audit_targets") == true);
+
+        await using (var auditCheck = new NpgsqlCommand("""
+            select count(distinct action) from public.access_audit_v4
+            where action in (
+                'workstation_unwanted_category_updated',
+                'workstation_unwanted_exception_created',
+                'workstation_unwanted_exception_deleted',
+                'workstation_folder_audit_created',
+                'workstation_folder_audit_revoked'
+            )
+            """, owner))
+        {
+            Assert.Equal(5L, await auditCheck.ExecuteScalarAsync(ct));
+        }
+
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+}

@@ -692,6 +692,27 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             new { reviewed = true });
         if (softwareReview?["review_state"]?.GetValue<string>() != "reviewed") failures.Add("The software change was not marked reviewed");
 
+        var categoryUpdated = await Check(
+            "/api/v2/reports/workstations.overview/unwanted-software/categories/ai",
+            new { enabled = true, severity = "critical", patterns = new[] { "ChatGPT Desktop", "Ollama", "Cursor" } },
+            method: "PUT");
+        if (categoryUpdated?["severity"]?.GetValue<string>() != "critical") failures.Add("Unwanted category update did not persist");
+        var exceptionCreated = await Check(
+            "/api/v2/reports/workstations.overview/unwanted-software/exceptions",
+            new { station_key = softwareAgent.ToString("D"), category_id = "ai", pattern = "Cursor", reason = "Synthetic dev IDE" },
+            expected: 201);
+        string? exceptionId = exceptionCreated?["exception_id"]?.GetValue<string>();
+        if (string.IsNullOrEmpty(exceptionId)) failures.Add("Unwanted exception creation did not return exception_id");
+        else await Check($"/api/v2/reports/workstations.overview/unwanted-software/exceptions/{exceptionId}", null, method: "DELETE");
+
+        var folderAuditCreated = await Check(
+            "/api/v2/reports/workstations.overview/folder-audits",
+            new { station_key = softwareAgent.ToString("D"), local_path = @"C:\Finance\Bank", recursive = true, audit_read = false, audit_write_delete = true, audit_permissions = true, audit_denials = true },
+            expected: 201);
+        string? targetId = folderAuditCreated?["target_id"]?.GetValue<string>();
+        if (string.IsNullOrEmpty(targetId)) failures.Add("Folder audit creation did not return target_id");
+        else await Check($"/api/v2/reports/workstations.overview/folder-audits/{targetId}", null, method: "DELETE");
+
         // The admitted workstation above has the canonical journal grant.
         // Model its latest authenticated observation and exercise the write as adlog_user.
         await using (var observeWs = new NpgsqlCommand("""
