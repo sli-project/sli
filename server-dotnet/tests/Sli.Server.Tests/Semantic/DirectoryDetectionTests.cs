@@ -102,12 +102,11 @@ public sealed class DirectoryDetectionTests
     [Theory]
     [InlineData(IdentityAttacks.NewAdmin)]
     [InlineData(IdentityAttacks.DcSync)]
-    public async Task AdmittedRuleQueuesOneHighProblemAndRechecksNativeEvidence(string rule)
+    public async Task DefaultRuleQueuesOneHighProblemAndRechecksNativeEvidence(string rule)
     {
         var ct = TestContext.Current.CancellationToken;
         var sql = new DetectionProducerTests.Sql();
         var definition = IdentityAttacks.PolicyDefinition(Scope, rule);
-        sql.Policies[DetectionSignal.PolicyId(IdentityAttacks.Execution(Scope, rule))] = definition;
         sql.DirectoryEvents = rule == IdentityAttacks.NewAdmin ? [Create(), Grant(10)] : [Replication("reader", All)];
         if (rule == IdentityAttacks.NewAdmin) sql.Native.AddRange(sql.DirectoryEvents.Select(e => DetectionTests.Native(e)));
         var source = new JsonObject { ["scope"] = Scope.Document };
@@ -149,14 +148,17 @@ public sealed class DirectoryDetectionTests
         }
     }
 
-    [Fact]
-    public async Task AdmittedDirectoryRulesPublishOneHighFindingEachFromShortEvents()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task DirectoryDefaultsPublishOneHighFindingEachUnlessDisabled(bool upgrade, bool disabled)
     {
         var ct = TestContext.Current.CancellationToken;
         using var environment = new SemanticProducerPostgresTests.Admission();
         environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(PostCollectionPostgres.Repository(), "config/plugin_packages/v3"));
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
+        await fixture.StartAsync(ct, throughVersion: upgrade ? 627 : null);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await using var runtime = PasswordThresholdPostgresTests.Runtime(fixture);
         await using var worker = await runtime.OpenAsync(ct);
@@ -175,12 +177,13 @@ public sealed class DirectoryDetectionTests
             ["SubjectUserName"] = "operator" });
         await Import(3, 4662, 1, "directory", new() { ["SubjectUserName"] = "reader", ["SubjectUserSid"] = Domain + "1100",
             ["Properties"] = "{" + All + "}", ["AccessMask"] = "0x100" });
-        await using (var tx = await worker.BeginTransactionAsync(ct))
+        if (disabled)
         {
-            var sql = new DetectionSql(worker, tx);
+            await using var lookup = await worker.BeginTransactionAsync(ct);
+            var sql = new DetectionSql(worker, lookup);
             var source = Assert.Single(await sql.Rows("select source from public.default_detection_sources()", ct))["source"]!.AsObject();
             var scope = PasswordScope.Read(source["scope"]);
-            // The test owner explicitly admits both policies. The worker has no admission write access.
+            await lookup.CommitAsync(ct);
             await using (var setup = await owner.BeginTransactionAsync(ct))
             {
                 var session = new SemanticSession(owner, setup);
@@ -190,9 +193,44 @@ public sealed class DirectoryDetectionTests
                     await SemanticPolicyRepository.RegisterAsync(session, new() { ["policy_id"] = id, ["policy_version"] = 1,
                         ["source_kind"] = "qw_signal", ["definition_json"] = IdentityAttacks.PolicyDefinition(scope, rule) }, ct);
                     await session.QueryAsync("update semantic_risk_policies set lifecycle_status='shadow' where policy_id=$1", ct, id);
-                    await session.QueryAsync("insert into semantic_policy_admission(policy_id,policy_version,enabled,updated_by) values ($1,1,true,'synthetic')", ct, id);
+                    await session.QueryAsync("insert into semantic_policy_admission(policy_id,policy_version,enabled,updated_by) values ($1,1,false,'synthetic')", ct, id);
                 }
                 await setup.CommitAsync(ct);
+            }
+        }
+        if (upgrade)
+        {
+            string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/628_directory_defaults.sql");
+            await fixture.Pg.ApplyFileAsync(migration, null, ct);
+            await using (var first = await worker.BeginTransactionAsync(ct))
+            {
+                var sql = new DetectionSql(worker, first);
+                var source = Assert.Single(await sql.Rows("select source from public.default_detection_sources()", ct))["source"]!.AsObject();
+                var scope = PasswordScope.Read(source["scope"]);
+                foreach (string rule in new[] { IdentityAttacks.DcSync, IdentityAttacks.NewAdmin })
+                    Assert.Equal(!disabled, await DetectionProducer.Admit(sql, IdentityAttacks.PolicyDefinition(scope, rule), ct));
+                await first.CommitAsync(ct);
+            }
+            await fixture.RollbackAfterAsync(627, ct);
+            await using var checkOff = new NpgsqlCommand("""
+                select bool_and(not enabled) from semantic_policy_admission
+                where policy_id like 'default:qw.dcsync:%' or policy_id like 'default:qw.new-account-admin:%'
+                   or policy_id in ('synthetic-qw.dcsync','synthetic-qw.new-account-admin')
+                """, owner);
+            Assert.Equal(true, await checkOff.ExecuteScalarAsync(ct));
+            await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        }
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            var sql = new DetectionSql(worker, tx);
+            var source = Assert.Single(await sql.Rows("select source from public.default_detection_sources()", ct))["source"]!.AsObject();
+            if (disabled)
+            {
+                var scope = PasswordScope.Read(source["scope"]);
+                foreach (string rule in new[] { IdentityAttacks.DcSync, IdentityAttacks.NewAdmin })
+                    Assert.False(await DetectionProducer.Admit(sql, IdentityAttacks.PolicyDefinition(scope, rule), ct));
+                await tx.CommitAsync(ct);
+                return;
             }
             Assert.Equal(2, await DetectionProducer.RunIdentity(sql, source, now, ct));
             Assert.Equal(2, await DetectionProducer.RunIdentity(sql, source, now.AddSeconds(1), ct));
