@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Sli.Server.Ad;
+using Sli.Server.Tests.Agents;
 using Xunit;
 
 namespace Sli.Server.Tests.Ad;
@@ -153,6 +154,64 @@ public sealed class AdInventoryTests
             Assert.Contains("nltest /dsregdns", localized.Text("action")!);
             Assert.Equal(english ? "Not in DNS" : "Нет записи в DNS", localized.Text("actual_text"));
         }
+    }
+
+    [Fact]
+    public async Task Dc_security_updates_use_current_reports_only_for_the_registered_controller()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(canonicalSchema: true);
+        await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            create table servers(id bigint, domain_id bigint, role text, is_active boolean, hostname text, fqdn text);
+            create table sli_agent_audit(id bigint, target text, action text, actor text, details jsonb);
+            create table sli_agent_module_bindings(agent_id uuid, source_instance_id text, module_id text, source_name text, policy_revision text);
+            create table sli_agents(id uuid, host_id uuid, source_host_id uuid, machine_role text, status text, rights_probe jsonb,
+                assigned_modules jsonb, policy_revision bigint, applied_policy_revision bigint, collection_policy jsonb, windows_audit jsonb);
+            insert into servers select n, 1, 'domain_controller', true, 'DC0'||n, 'dc0'||n||'.example.test' from generate_series(1,3) n;
+            insert into sli_agents
+                select gen_random_uuid(), gen_random_uuid(), null, 'domain_controller', 'active', '{}',
+                    '[{"module_id":"sli.windows.ad-dc","enabled":true,"config":{}}]', 3, 3, '{}',
+                    jsonb_build_object('dc_audit_support','v1','policy_revision',3,'checked_at',now(),'reported_at',now(),
+                        'dc_patch',jsonb_build_object('build',20348,'ubr',ubr))
+                from (values (5870),(587)) as patches(ubr);
+            insert into sli_agent_module_bindings
+                select id, host_id::text, 'sli.windows.ad-dc', case when windows_audit#>>'{dc_patch,ubr}'='587' then 'DC02' else 'DC01' end, '1'
+                from sli_agents;
+            update sli_agents set machine_role=null where windows_audit#>>'{dc_patch,ubr}'='587';
+            """, ct);
+        JsonObject[] Controllers() => Enumerable.Range(1, 3).Select(id => HealthEntity(id, "ad_computer", $"dc0{id}.example.test",
+            new() { ["infrastructure_role"] = "domain_controller", ["dns_host_name"] = $"DC0{id}.example.test",
+                ["dc_patch"] = id == 1 ? new JsonObject { ["build"] = 20348, ["ubr"] = 587 } : null })).ToArray();
+        async Task<List<JsonObject>> Controls()
+        {
+            var rows = Controllers();
+            foreach (var row in rows) row["observed_at_utc"] = AdJson.Iso(DateTimeOffset.UtcNow.AddHours(-3));
+            await DcPatchLevel.AddReportsAsync(db, rows, [1], ct);
+            return AdInfrastructure.Compose(rows, new() { ["view"] = "domain_controllers" });
+        }
+        var controls = await Controls();
+        Assert.Equal("passed", Assert.Single(controls, r => r.Int("entity_id") == 1).Text("qualification"));
+        var problem = Assert.Single(controls, r => r.Text("severity") == "high");
+        Assert.Equal("dc02.example.test", problem.Text("entity_name"));
+        Assert.Equal("failed", problem.Text("qualification"));
+        Assert.Equal("20348.587", problem.Text("actual_text"));
+        Assert.Contains("KB5131090", problem.Text("expected_condition"));
+        Assert.Equal("not_evaluated", Assert.Single(controls, r => r.Int("entity_id") == 3).Text("qualification"));
+
+        // A short source name shared by two domains cannot identify a controller.
+        await PostCollectionPostgres.Sql(db, """
+            insert into servers values (4,2,'domain_controller',true,'DC02','dc02.other.example.test');
+            """, ct);
+        Assert.Equal("not_evaluated", Assert.Single(await Controls(), r => r.Int("entity_id") == 2).Text("qualification"));
+        await PostCollectionPostgres.Sql(db, """
+            delete from servers where id=4;
+            update sli_agents set windows_audit=jsonb_set(windows_audit,'{checked_at}',to_jsonb(now()-interval '2 hours'));
+            """, ct);
+        var stale = await Controls();
+        Assert.Equal("failed", Assert.Single(stale, r => r.Int("entity_id") == 1).Text("qualification"));
+        Assert.Equal("not_evaluated", Assert.Single(stale, r => r.Int("entity_id") == 2).Text("qualification"));
     }
 
     [Theory]

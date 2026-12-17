@@ -1,11 +1,13 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Xml.Linq;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Sli.Agent.Core;
 using Sli.Server.Access;
 using Sli.Server.Ad;
 using Sli.Server.Reporting.V2;
+using Sli.Server.Semantic;
 using Sli.Server.Storage.Direct;
 using Sli.Server.Storage.EventReports;
 using Sli.Server.Tests.Agents;
@@ -20,24 +22,113 @@ public sealed partial class DomainChangesColdFactsTests
 
     private static ShortEventRow TemplateEvent(string objectClass = "pKICertificateTemplate",
         string correlation = TemplateOperation, string operation = "%%14675", string sid = Actor,
-        string provider = "Microsoft-Windows-Security-Auditing")
+        string provider = "Microsoft-Windows-Security-Auditing", int code = 5136, string? dn = null,
+        string? display = null, string guid = TemplateGuid)
     {
         XNamespace ns = EventXml.Namespace;
         var data = new Dictionary<string, string>
         {
-            ["SubjectUserSid"] = sid, ["ObjectGUID"] = "{" + TemplateGuid + "}",
-            ["ObjectDN"] = "CN=private-template,CN=Configuration,DC=example,DC=test", ["ObjectClass"] = objectClass,
-            ["AttributeLDAPDisplayName"] = "pKIExtendedKeyUsage", ["AttributeValue"] = "private-attribute",
+            ["SubjectUserSid"] = sid, ["ObjectGUID"] = "{" + guid + "}",
+            ["ObjectDN"] = dn ?? "CN=private-template,CN=Configuration,DC=example,DC=test", ["ObjectClass"] = objectClass,
+            ["AttributeLDAPDisplayName"] = display is null ? "pKIExtendedKeyUsage" : "displayName",
+            ["AttributeValue"] = display ?? "private-attribute",
             ["OpCorrelationID"] = correlation, ["OperationType"] = operation,
         };
         var xml = new XElement(ns + "Event", new XElement(ns + "System",
             new XElement(ns + "Provider", new XAttribute("Name", provider)),
-            new XElement(ns + "EventID", 5136), new XElement(ns + "EventRecordID", 1),
+            new XElement(ns + "EventID", code), new XElement(ns + "EventRecordID", 1),
             new XElement(ns + "TimeCreated", new XAttribute("SystemTime", AdJson.Iso(Period.Start))),
             new XElement(ns + "Channel", "Security"), new XElement(ns + "Computer", "dc01.example.test")),
             new XElement(ns + "EventData", data.Select(p => new XElement(ns + "Data", new XAttribute("Name", p.Key), p.Value))));
         var native = EventXml.Parse(xml.ToString(), "dc01.example.test", "dc01.example.test", "Security");
         return ShortEventRow.Create(7500, 7, native, Direct4624Projection.Create(native), 1)!;
+    }
+
+    [Fact]
+    public void Template_names_are_bounded_escaped_text_and_do_not_retain_other_attributes()
+    {
+        var row = TemplateEvent(dn: @"CN=Test\, Lab\2B<C>,CN=Certificate Templates,DC=example,DC=test");
+        var method = JsonNode.Parse(row.Method)!;
+        Assert.Equal("Test, Lab+<C>", method["$template_cn"]!.ToString());
+        Assert.DoesNotContain("<C>", row.Method);
+        Assert.DoesNotContain("private-attribute", JsonSerializer.Serialize(row));
+        Assert.DoesNotContain("Certificate Templates", row.Method);
+        var name = TemplateEvent(display: "A\r\n\u202e" + new string('b', 600));
+        Assert.Equal("A" + new string('b', 511), JsonNode.Parse(name.Method)!["$template_display"]!.ToString());
+        Assert.Null(name.Fields["AttributeValue"]);
+    }
+
+    private static async Task CheckDirectoryNamesAsync(NpgsqlConnection db, AdReportStore store, Connections connections,
+        AccessDecision restricted, CancellationToken ct)
+    {
+        const string template = "CN=sli-test-tpl,CN=Certificate Templates,CN=Public Key Services,CN=Services,CN=Configuration,DC=example,DC=test";
+        const string policy = "11111111-1111-4222-9000-555555555551";
+        const string objectId = "22222222-1111-4222-9000-555555555552";
+        const string dn = "CN={" + policy + "},CN=Policies,CN=System,DC=example,DC=test";
+        var start = EventReadService.ShortBoundary(null).AddDays(-2);
+        ShortEventRow Change(long id, int code, bool gpo = false, string? display = null) =>
+            TemplateEvent(gpo ? "groupPolicyContainer" : "pKICertificateTemplate", code: code, dn: gpo ? dn : template,
+                guid: gpo ? objectId : TemplateGuid, operation: "%%14674", display: display)
+                with { EventId = id, Time = start.UtcDateTime.AddSeconds(id - 7600) };
+        var created = Change(7601, 5137);
+        var deleted = Change(7606, 5141, true);
+        await SeedCompact(db, [created, Change(7602, 5136), Change(7603, 5141), Change(7604, 5137, true), deleted], ct);
+        await PostCollectionPostgres.Sql(db, """
+            create table gpo_report_v2_source_snapshots(domain_id bigint,import_status text,collection_status text,
+                schema_version text,source_completed_at_utc timestamptz,source_run_id uuid,payload_json jsonb);
+            """, ct);
+        async Task<JsonObject> TargetOf(long id, bool snapshot = true, AccessDecision? viewer = null)
+        {
+            var request = Request(filters: new JsonObject { ["changes_view"] = "all", ["event_db_id"] = id })
+                with { Period = new(start.AddSeconds(id-7600), start.AddSeconds(id-7599)), IncludeChangeGpoNames = snapshot, SecurityAccess = viewer };
+            var result = await store.ReadAsync(request, false, ct);
+            return Assert.Single(result["items"]!.AsArray())!["affected_account"]!.AsObject();
+        }
+        foreach (long id in new long[] { 7601, 7602, 7603 })
+            Assert.Equal("sli-test-tpl", AdJson.Text(await TargetOf(id), "display_name"));
+        var unknown = await TargetOf(7604);
+        Assert.Null(unknown["display_name"]);
+        Assert.Equal("{" + objectId + "}", AdJson.Text(unknown, "name"));
+        await AdJson.ReadAsync(db, """
+            insert into gpo_report_v2_source_snapshots
+            select d,'completed','complete','sli.ad-gpo.snapshot/1.0',now()+n*interval '1 second',gen_random_uuid(),body::jsonb
+            from (values (7,0,$1),(7,1,'{"gpos":[]}'),(8,2,$2)) v(d,n,body)
+            """, ct, JsonSerializer.Serialize(new { gpos = new[] { new { guid = policy, display_name = "Snapshot GPO" } } }),
+            JsonSerializer.Serialize(new { gpos = new[] { new { guid = policy, display_name = "Other domain" } } }));
+        Assert.Equal("Snapshot GPO", AdJson.Text(await TargetOf(7606), "display_name"));
+        Assert.Null((await TargetOf(7606, false))["display_name"]);
+        await SeedCompact(db, [Change(7600, 5136, display: "Template display"), Change(7605, 5136, true, "sli-test-5141")], ct);
+        await PostCollectionPostgres.Sql(db, "delete from event_hot where event_id between 7600 and 7606", ct);
+        foreach (long id in new long[] { 7601, 7602, 7603 })
+            Assert.Equal("Template display", AdJson.Text(await TargetOf(id), "display_name"));
+        foreach (long id in new long[] { 7604, 7605, 7606 })
+            Assert.Equal("sli-test-5141", AdJson.Text(await TargetOf(id), "display_name"));
+
+        var facts = Reporting.EventsJournalSemanticsTests.Facts();
+        var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+        using var services = new ServiceCollection().AddSingleton<ISemanticDatabase>(new SemanticDatabase(connections)).BuildServiceProvider();
+        JsonObject Card(ShortEventRow row) => EventDetailProjection.Normalize(EventReadService.ShortRow(AdJson.Obj(new
+        {
+            id = row.EventId, event_id = row.Kind, domain_id = 7, server_id = 1, channel = "Security",
+            provider_name = AdReportStore.SecurityProvider, time_created_utc = AdJson.Iso(start), actor = "operator",
+            target = row.Target, method = row.Method, fields = row.Fields
+        })), []);
+        var cards = new[] { Card(created), Card(deleted) };
+        await EventReadEndpoints.AddDirectoryNamesAsync(services, access, cards, ct);
+        Assert.Equal("Template display", AdJson.Text(cards[0]["card_facts"], "account"));
+        Assert.Equal("sli-test-5141", AdJson.Text(cards[1]["card_facts"], "account"));
+        Assert.Equal("operator", AdJson.Text(cards[1]["card_facts"], "initiator"));
+
+        // A pre-upgrade policy fact retains displayName only in the compact fields.
+        await PostCollectionPostgres.Sql(db, """
+            update event_cold_facts set method=method #- '{$gpo,display_name}' where event_id=7605;
+            """, ct);
+        Assert.Equal("sli-test-5141", AdJson.Text(await TargetOf(7606), "display_name"));
+        await PostCollectionPostgres.Sql(db, """
+            update event_cold_facts set method=jsonb_set(method,'{$server_id}','5') where event_id in (7600,7605);
+            """, ct);
+        Assert.Equal("sli-test-tpl", AdJson.Text(await TargetOf(7603, false, restricted), "display_name"));
+        Assert.Null((await TargetOf(7606, false, restricted))["display_name"]);
     }
 
     [Fact]
@@ -87,13 +178,15 @@ public sealed partial class DomainChangesColdFactsTests
         {
             ["ObjectDN"] = "private-dn", ["ObjectName"] = "private-name", ["AttributeValue"] = "private-value"
         };
-        Assert.Null(CertificateTemplateIdentity.Project(root, "Security", provider, data));
+        Assert.Null(CertificateTemplateIdentity.Project(root, 5136, "Security", provider, data, out var cn, out var display));
+        Assert.Null(cn);
+        Assert.Null(display);
         Assert.Empty(data);
     }
 
     // Reuse the isolated compact-store fixture. Simulate only the source
     // dimensions stamped by packet admission, without reading event bodies.
-    private static async Task CheckTemplatesAsync(NpgsqlConnection db, AdReportStore store, CancellationToken ct)
+    private static async Task CheckTemplatesAsync(NpgsqlConnection db, AdReportStore store, Connections connections, CancellationToken ct)
     {
         var boundary = EventReadService.ShortBoundary(null);
         var window = new AdPeriod(boundary.AddSeconds(-1), boundary.AddSeconds(1));
@@ -209,5 +302,6 @@ public sealed partial class DomainChangesColdFactsTests
         var restricted = Assert.Single(await Items(request with { SecurityAccess = access }));
         Assert.Equal("removed", AdJson.Text(restricted!["change"], "operation"));
         Assert.Null(restricted["side_events"]);
+        await CheckDirectoryNamesAsync(db, store, connections, access, ct);
     }
 }

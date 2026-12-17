@@ -44,12 +44,13 @@ public sealed class AgentDiagnosticsService(AgentLifecycleService lifecycle,IAge
         await audit.AppendAsync(db,tx,"removal_result","agent:"+agent.Id,agent.Id.ToString(),new{command_id=result.CommandId,state=result.State,reason=result.Reason},ct);
         return new JsonObject{["state"]=result.State};
     }
-    public async Task<JsonObject> WindowsAuditAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity agent,JsonNode? body,CancellationToken ct)
+    public async Task<JsonObject> WindowsAuditAsync(NpgsqlConnection db,NpgsqlTransaction tx,AgentIdentity agent,JsonNode? body,CancellationToken ct,
+        System.Security.Cryptography.ECDsa? key = null)
     {
         JsonObject stored;
         await using(var q=new NpgsqlCommand("select to_jsonb(a)::text from sli_agents a where id=@id",db,tx))
         {q.Parameters.AddWithValue("id",agent.Id);stored=JsonNode.Parse((string?)await q.ExecuteScalarAsync(ct)??throw new InvalidOperationException("agent_identity_unavailable"))!.AsObject();}
-        var change=AgentWindowsAuditReport.Prepare(stored,body,clock.GetUtcNow());
+        var change=AgentWindowsAuditReport.Prepare(stored,body,clock.GetUtcNow(),key);
         if(change.Write)
         {
             var now = clock.GetUtcNow();

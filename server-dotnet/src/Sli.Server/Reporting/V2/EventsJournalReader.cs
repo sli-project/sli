@@ -65,6 +65,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
         var titles = new Dictionary<(string Key, long EventId, string Channel), JsonObject>();
         var localizedTitles = new Dictionary<(long EventId, string Channel, string Provider, string Module), JsonObject?>();
         var exactAccess = new HashSet<long>();
+        var directoryEvents = new List<(JsonObject Source, JsonObject Item)>();
         var evidence = new Dictionary<JsonObject, HashSet<long>>(ReferenceEqualityComparer.Instance);
         var exactScopes = new Dictionary<(long Domain, long Server, string Channel), bool>();
         bool CanReadExact(long domain, long server, string channel)
@@ -181,6 +182,8 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                 if (exact)
                 {
                     ids.Add(id);
+                    if (origin["template_cn"] is not null || origin["policy_guid"] is not null)
+                        directoryEvents.Add((origin, row));
                     if (DomainChangeDomain(c.Access, origin) is { } changeDomain
                         && !(AdSecurity.IsDirectoryChange(identity.EventId)
                             && Guid.TryParse(row.Text("target"), out var target)
@@ -212,11 +215,30 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
             try
             {
                 await using var db = await database.OpenAsync(false, ct);
-                var sources = await db.QueryAsync("with short_events as ("+EntityShortSql.Source("$3")+") select e.id,e.event_id,e.server_id,e.domain_id,e.channel,e.provider_name,e.method->'$origin'->>'plugin_id' as module_id,e.day,e.summary_key "+EventReadService.ShortJoins+" where s.id is not null and (e.id=any($1) or (e.day::text || ':' || e.summary_key)=any($4)) limit $2", ct, ids, identities.Count, runner.ShortRetentionBoundary, groups);
-                foreach (var source in sources.OfType<JsonObject>()) AdmitTitle(source);
+                var sources = await db.QueryAsync($"""
+                    with short_events as ({EntityShortSql.Source("$3")})
+                    select e.id,e.event_id,e.server_id,e.domain_id,e.channel,e.provider_name,
+                        e.method->'$origin'->>'plugin_id' as module_id,e.day,e.summary_key,e.target as directory_target,
+                        {DomainChangeNames.Projection.Replace("event.", "e.")}
+                    {EventReadService.ShortJoins}
+                    where s.id is not null and (e.id=any($1) or (e.day::text || ':' || e.summary_key)=any($4)) limit $2
+                    """, ct, ids, identities.Count, runner.ShortRetentionBoundary, groups);
+                foreach (var source in sources.OfType<JsonObject>())
+                {
+                    AdmitTitle(source);
+                    if ((source["template_cn"] is not null || source["policy_guid"] is not null)
+                        && Integer(source["id"], out var eventId) && exactAccess.Contains(eventId))
+                        foreach (var item in rows.Where(r => r.Number("id") == eventId && r.ContainsKey("target_user_name")))
+                            directoryEvents.Add((source, item));
+                }
             }
             catch (Npgsql.PostgresException e) when (e.SqlState == "57014") { }
             catch (TimeoutException) { }
+        }
+        foreach (var (item, name) in await DomainChangeNames.EventNamesAsync(database, c.Access, directoryEvents, ct))
+        {
+            item["target_user_name"] = name;
+            item["journal_account"] = name;
         }
         foreach (var row in rows)
         {

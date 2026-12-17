@@ -22,6 +22,7 @@ public interface IWindowsAuditApi
     Guid[] BackupKeyObjects() => throw new NotSupportedException();
     int? ReadDcSetting(string name) => throw new NotSupportedException();
     DcLdapAudit.RegistryObservation ReadLdapAudit() => new(null, null, null);
+    (int Build, int Ubr)? ReadDcPatch() => null;
     string DcSettingIdentity(string name) => name;
     string DcSettingOwnership(string name) => "unknown";
     void SetDcSetting(string name, int? expected, int? value) => throw new NotSupportedException();
@@ -108,6 +109,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     private JsonObject? _cached;
     private long _revision;
     private bool _ldapSupported, _hostIntegrityReport, _sessionReport, _firewallReport, _firewallPlanReport;
+    private bool _patchSupported;
     private string? _firewallRegistration;
     private string[]? _firewallSelection;
     private DateTimeOffset _checkedAt, _verifyUntil;
@@ -115,15 +117,22 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     private bool _templateConsent;
     private bool _optionalLogs, _ntlm, _authSmb, _authSmbManagement;
 
+    public static void SignDcPatchReport(JsonObject body, IPacketSigner signer)
+    {
+        if (body["windows_audit"] is JsonObject audit && audit.ContainsKey("dc_patch"))
+            body["signature"] = Convert.ToBase64String(signer.Sign(CanonicalJson.ToBytes(audit)));
+    }
+
     public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now)
     {
         // Restart, changed assignment and command always force a fresh native read.
         // Brief readback checks also catch the next group-policy refresh after an apply.
         var cacheable = policy.AdDc is not null && policy.FileAuditMasks.Count == 0;
         var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1 || policy.AuthSmbDcLogs || policy.HostIntegrityReport
-            || policy.SessionReport || policy.FirewallAudit || policy.FirewallAuditPlanSupported
+            || policy.SessionReport || policy.FirewallAudit || policy.FirewallAuditPlanSupported || policy.DcPatchReportV1
             ? TimeSpan.FromMinutes(10) : TimeSpan.FromDays(1);
         if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _authSmb == policy.AuthSmbDcLogs && _authSmbManagement == policy.AuthSmbManagement && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1 && _hostIntegrityReport == policy.HostIntegrityReport && _sessionReport == policy.SessionReport
+            && _patchSupported == policy.DcPatchReportV1
             && _firewallReport == policy.FirewallAudit && _firewallPlanReport == policy.FirewallAuditPlanSupported
             && _backupKeyConsent == policy.Control.AuditDpapiBackupKeySacl
             && _templateConsent == policy.Control.AuditCertificateTemplatesSacl
@@ -154,6 +163,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         _cached = report["windows_audit"]?["management_state"]?.ToString() == "unknown" ? null : (JsonObject)report.DeepClone();
         _revision = policy.Revision; _checkedAt = now;
         _ldapSupported = policy.DcLdapAuditReportV1;
+        _patchSupported = policy.DcPatchReportV1;
         _hostIntegrityReport = policy.HostIntegrityReport;
         _sessionReport = policy.SessionReport;
         _firewallReport = policy.FirewallAudit;
@@ -441,6 +451,8 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             if (profile is not null)
                 report["dc_audit_groups"] = new JsonArray(profile.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray());
             report["dc_settings"] = settings.Rows;
+            if (policy.DcPatchReportV1 && api.ReadDcPatch() is { } patch)
+                report["dc_patch"] = new JsonObject { ["build"] = patch.Build, ["ubr"] = patch.Ubr };
             if (policy.DcLdapAuditReportV1)
             {
                 var ldap = api.ReadLdapAudit();

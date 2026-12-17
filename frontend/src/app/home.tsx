@@ -8,6 +8,7 @@ import { getLocale, plural, t, type MessageKey } from "../i18n";
 import { formatDateTime } from "../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../shared/format";
 import { useEffectiveAccess } from "./App";
+import { useAccessRequest } from "./access-request-state";
 import { firstAdAgentHref } from "./first-ad-source";
 import "./home.css";
 
@@ -191,10 +192,12 @@ function Changes({ data, zone, pending, fetching, retry }: {
 
 export function useHomeContext(params: URLSearchParams | null, enabled: boolean) {
   const access = useEffectiveAccess();
+  // The queue definition can arrive before the shell resolves the initial access key.
+  const waitingForAccess = useAccessRequest()?.isFetching && !access;
   const context = useQuery({
     queryKey: ["home", "context", getLocale(), access, params?.toString()],
     queryFn: () => api.homePeriod(params!),
-    staleTime: 30_000, retry: false, enabled: enabled && params !== null,
+    staleTime: 30_000, retry: false, enabled: enabled && params !== null && !waitingForAccess,
   });
   const canRegister = enabled && !access?.preview
     && (access?.platform_owner || access?.capabilities.includes("access.manage"));
@@ -207,7 +210,7 @@ export function useHomeContext(params: URLSearchParams | null, enabled: boolean)
     context,
     onboarding: needsController && <p>{t("systemStatus.step.agent")} → <a href={firstAdAgentHref}>{t("agents.addComputer")}</a></p>,
     refresh: () => {
-      if (params !== null) void context.refetch();
+      if (params !== null && !waitingForAccess) void context.refetch();
       if (canRegister) void setup.refetch();
     },
   };

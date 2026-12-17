@@ -94,8 +94,10 @@ public sealed partial class AdDcImportPerformanceTests
             Assert.IsType<long>(await command.ExecuteScalarAsync(ct));
         }
         var now = DateTimeOffset.UtcNow;
+        // The queue groups guesses by source address. Keep the first 199 open
+        // accounts distinct and reuse addresses for the closed history.
         var attempts = Enumerable.Range(1, VolumeAccounts).Select(n => new VolumeEvent(4625,
-            now.AddHours(-1).AddSeconds(n), VolumeAccount(n), $"192.0.2.{n % 78 + 1}", AccountId: n));
+            now.AddHours(-1).AddSeconds(n), VolumeAccount(n), $"192.0.2.{(n - 1) % 254 + 1}", AccountId: n));
         foreach (var packet in attempts.Chunk(128))
             await ingest.WriteAsync(packet, "Security", ct);
 
@@ -338,8 +340,7 @@ public sealed partial class AdDcImportPerformanceTests
     {
         // The gate installs 543 independently to measure its backfill. Apply
         // the following migrations before measuring the current journal.
-        foreach (var migration in MigrationDirectory.Read(544).Where(item => item.Version <= 550))
-            await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
+        await fixture.Pg.ApplyMigrationsAsync(MigrationDirectory.Read(544).Select(item => item.Path), ct);
         await using (var db = await fixture.Pg.OpenAsync(ct))
             await PostCollectionPostgres.Sql(db, """
                 select public.refresh_journal_hour550(hour)

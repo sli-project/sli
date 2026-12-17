@@ -318,7 +318,7 @@ public static class AdSecurity
                 if ((source.Text("directory_object") ?? source.Text("directory_target")) is {} objectName)
                     item["affected_account"] = Obj(new { state = "observed", name = objectName });
             }
-            await DomainChangeNames.AddAsync(db, request.Domain, items, request.IncludeChangeSnapshotValues, request.IncludeChangeGpoNames, ct);
+            await DomainChangeNames.AddAsync(db, request, items, sourceById, ct);
             if (request.IncludeChangeSnapshotValues)
                 await DomainChangeSnapshotValues.AddAsync(db, request.Domain, items, ct);
         }
