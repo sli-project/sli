@@ -304,9 +304,9 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
         if (processHot)
             await PruneHotProcessingAsync(db, hotCutoff, result, progress,
                 processingBudget - System.Diagnostics.Stopwatch.GetElapsedTime(started), ct);
-        await PruneQwSignalsAsync(db, hotCutoff, result, progress,
-            processingBudget - System.Diagnostics.Stopwatch.GetElapsedTime(started), ct);
         await PrunePasswordEpisodesAsync(db, hotCutoff, result,
+            processingBudget - System.Diagnostics.Stopwatch.GetElapsedTime(started), ct);
+        await PruneQwSignalsAsync(db, hotCutoff, result, progress,
             processingBudget - System.Diagnostics.Stopwatch.GetElapsedTime(started), ct);
         await PruneAgentUpdatePackagesAsync(db, result, ct);
         return result;

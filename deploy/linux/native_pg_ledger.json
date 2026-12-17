@@ -865,6 +865,8 @@
     "config/postgres_migrations/625_workstations_v2_controls.sql": "0b8f605126e0b720248f16b0e2ba26a29228ada0c08484120743a5b20329e0dd",
     "config/postgres_migrations/626_outbound_notifications.rollback.sql": "ec8339b356420310f1280cb2e0c9e5b6fb33b92c7544c39808c94e98bffdd988",
     "config/postgres_migrations/626_outbound_notifications.sql": "fa8b96b303188a111e1f5b6f8756eebd44faa568fd961ea6399109d605286a64",
+    "config/postgres_migrations/627_password_episode_freeze.rollback.sql": "9121f53287d52bbe31d2d7ae90d1f0efb6b9d9d8f5a1a5d38b2131c4b654c208",
+    "config/postgres_migrations/627_password_episode_freeze.sql": "a7ad7836301d7aa9d1d857bc5d5864fbf992cf56f2c9061da460b5be28bfffec",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
