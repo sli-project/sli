@@ -4907,6 +4907,8 @@ export const en: Record<MessageKey, string> = {
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:6145.summary": "Windows encountered a security policy processing error. When GPOList contains several policies, the event does not identify the cause.",
   "events.semantic.System:Microsoft-Windows-GroupPolicy:1058.title": "Group Policy file could not be read",
   "events.semantic.System:Microsoft-Windows-GroupPolicy:1058.summary": "Windows could not read a Group Policy file. Check the reported path and error code for the affected computer.",
+  "events.semantic.Security:Microsoft-Windows-Security-Auditing:4870.title": "Certificate revoked",
+  "events.semantic.Security:Microsoft-Windows-Security-Auditing:4870.summary": "The certification authority revoked a certificate.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4886.title": "Certificate requested",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4886.summary": "The certification authority received a certificate request.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4887.title": "Certificate issued",

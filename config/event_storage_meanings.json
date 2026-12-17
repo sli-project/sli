@@ -1182,7 +1182,7 @@
       "event_id": 4870,
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",
-      "kind": "Сертификат отозван",
+      "kind": "Отозван сертификат",
       "layer": "fact",
       "fields": [
         {
@@ -1195,22 +1195,24 @@
         {
           "name": "CertificateSerialNumber",
           "sources": [
-            "SerialNumber"
+            "SerialNumber",
+            "CertificateSerialNumber"
           ],
           "max_length": 256
         },
         {
           "name": "RevocationReason",
           "sources": [
-            "Reason"
+            "Reason",
+            "RevocationReason"
           ],
           "max_length": 256
         }
       ],
       "target_fields": [
         "SerialNumber",
-        "RequestId",
-        "Reason"
+        "CertificateSerialNumber",
+        "RequestId"
       ],
       "target_domain_fields": []
     },

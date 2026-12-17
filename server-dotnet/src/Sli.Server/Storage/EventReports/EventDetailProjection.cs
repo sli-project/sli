@@ -59,6 +59,9 @@ internal static class EventDetailProjection
         string? target = Account("target", "Target");
         string? actor = Account("subject", "Subject");
         string? account = security && code is ("4624" or "4625" or "4740" or "4776") ? target : target ?? actor;
+        // A CA target can be a serial, request number or template, not a principal.
+        if (security && code is ("4870" or "4886" or "4887"))
+            account = code == "4870" ? null : Get(data["Requester"], retained["Requester"]);
         bool membership = security && code is ("4728" or "4729" or "4732" or "4733" or "4756" or "4757");
         if (membership)
         {

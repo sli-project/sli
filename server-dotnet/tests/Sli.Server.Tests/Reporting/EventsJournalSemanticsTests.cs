@@ -221,6 +221,7 @@ public sealed class EventsJournalSemanticsTests
 
     [Theory]
     [InlineData(4662, "Доступ к объекту каталога")]
+    [InlineData(4870, "Отозван сертификат")]
     [InlineData(4886, "Запрошен сертификат")]
     [InlineData(4887, "Выдан сертификат")]
     [InlineData(4898, "Загружен шаблон сертификата")]
