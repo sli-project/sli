@@ -74,32 +74,98 @@ internal static partial class WorkstationActivityReader
         """;
     }
 
+    // Paging follows grouping. All failures and interactive successes
+    // contribute to totals or notable facts. Other successes only resolve SIDs
+    // (including on other tabs), with the earliest spelling winning in Rank.
+    private static string DetailLogons(string source, string accountColumns, string details,
+        string pairSql, string duplicate) => $$"""
+        with {{source}}
+        logon_keys as materialized (
+            select event.id,nullif(summary_key,'') as summary_key,event_id,
+                provider_name,first_seen_utc,last_seen_utc,event_count,kind.logon_type,shown.visible,
+                {{accountColumns}},details.*
+            from source event
+            cross join lateral (
+                select coalesce(outcome->>'LogonType',method->>'LogonType',fields->>'LogonType') as logon_type
+                offset 0
+            ) kind
+            cross join lateral (
+                select event_id=4625 or coalesce(btrim(kind.logon_type,
+                    U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000')
+                    in ('2','10','11','12'),false) as visible
+                offset 0
+            ) shown
+            cross join lateral (
+                select nullif({{Present("event.actor")}},'S-1-0-0') as reported_actor,
+                    nullif({{Principal("TargetUserSid")}},'S-1-0-0') as target_sid
+                offset 0
+            ) identity_key
+            cross join lateral (
+                select coalesce(target_sid,case when reported_actor ~* '^S-1-' then reported_actor end) as account_sid
+                offset 0
+            ) sid
+            cross join lateral (
+                select sid.account_sid,
+                    case when shown.visible or sid.account_sid is not null then
+                        coalesce({{Principal("TargetUserName")}},
+                            case when strpos(event.target,chr(92))>0 or strpos(event.target,'@')>0 then btrim(event.target) end,
+                            case when reported_actor !~* '^S-1-' then reported_actor end) end as account_name,
+                    case when shown.visible or sid.account_sid is not null then
+                        {{Principal("TargetDomainName")}} end as account_domain
+                offset 0
+            ) p
+            left join lateral (
+                select {{details}}
+                where shown.visible
+                offset 0
+            ) details on true
+        ), first_names as (
+            select provider_name,account_sid,account,min(first_seen_utc) as first_seen_utc
+            from logon_keys
+            where not visible and account_sid is not null and account is not null
+            group by provider_name,account_sid,account
+        ), observations as materialized (
+            select @p0->>'station_key' as station_key,'Security'::text as channel,k.*
+            from logon_keys k where visible or (provider_name,account_sid,account,first_seen_utc) in
+                (select provider_name,account_sid,account,first_seen_utc from first_names)
+            union all
+            -- Preserve HasObservations even for a period of anonymous network logons.
+            (select @p0->>'station_key','Security',k.* from logon_keys k
+             where not visible and (account_sid is null or account is null or provider_name is null) limit 1)
+        ){{pairSql}}
+        select station_key,id,summary_key,event_id,channel,provider_name,first_seen_utc,last_seen_utc,event_count,
+            null::text as path,null::text as program_key,null::text as signature_status,null::text as drive_type,
+            null::text as name,account,account_sid,null::text as process_user,failure_source,logon_type,
+            null::text as device_id,null::text as device_class,null::text as group_sid,null::text as target_domain,
+            source_workstation,status,substatus,{{duplicate}} as linked_logon_duplicate
+        from observations o
+        """;
+
     private const string ProgramRawStart = """
         greatest(date_trunc('day',@p1 at time zone 'UTC')-interval '1 day',
                  date_trunc('day',@p2 at time zone 'UTC')-interval '30 days')
         """;
 
-    private static string DetailProgramCoverage(string hot, string cold, Func<string, string> groupLaunches)
+    private static string DetailProgramCoverage(string hot, string cold, string scope, Func<string, string> groupLaunches)
     {
         // Full covered days use their summaries. A rolling window can cut
         // through a covered day, so probe just the requested portion at
         // either edge. An over-budget probe contributes stored variants.
-        string raw = $$"""
-            select station_key,identities,id,first_seen_utc,actor,method,fields from (
-                select page.*,count(*) over () as page_count from (
-                    ({{hot}} and not d.cold
-                        and h.time_created_utc>=greatest(@p3,({{ProgramRawStart}}) at time zone 'UTC')
-                        and h.time_created_utc<@p2
-                        and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
-                        order by h.time_created_utc,h.event_id limit d.probe_limit+1)
-                    union all
-                    ({{cold}} and d.cold
-                        and h.time_created_utc>=({{ProgramRawStart}}) at time zone 'UTC' and h.time_created_utc<@p2
-                        and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
-                        order by h.time_created_utc,h.event_id limit d.probe_limit+1)
-                ) page
-            ) bounded where page_count<=d.probe_limit
+        string Raw(string columns, string tail) => $$"""
+            (select {{columns}} {{hot}} and not d.cold
+                and h.time_created_utc>=greatest(@p3,({{ProgramRawStart}}) at time zone 'UTC')
+                and h.time_created_utc<@p2
+                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at {{tail}})
+            union all
+            (select {{columns}} {{cold}} and d.cold
+                and h.time_created_utc>=({{ProgramRawStart}}) at time zone 'UTC' and h.time_created_utc<@p2
+                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at {{tail}})
             """;
+        // Keep the probe on the station/time index instead of walking the
+        // program bucket index and fetching heap pages in executable order.
+        string probe = Raw("h.time_created_utc,h.event_id",
+            "order by h.time_created_utc,h.event_id offset d.probe_limit limit 1");
+        string raw = Raw(scope + "h.event_id as id,h.time_created_utc as first_seen_utc,h.actor,h.method,h.fields", "");
         return $$"""
         program_summaries as materialized (
             select s.day,s.first_at,s.last_at,s.variants
@@ -122,8 +188,13 @@ internal static partial class WorkstationActivityReader
               and (c.day is null
                 or exists (select 1 from program_summaries s where s.day=d::date
                     and (s.first_at<@p1 and s.last_at>=@p1 or s.last_at>=@p2)))
+        ), within_budget as materialized (
+            -- Only the existence of the next key matters. Both scans use the
+            -- same snapshot, so an admitted day can be grouped without a sort.
+            select d.* from raw_program_days d
+            where not exists ({{probe}})
         ), raw_program_groups as materialized (
-            select d.day,d.clipped_summary,launches.* from raw_program_days d cross join lateral (
+            select d.day,d.clipped_summary,launches.* from within_budget d cross join lateral (
                 {{groupLaunches(raw)}}
             ) launches
         ), raw_program_complete as (
@@ -135,17 +206,7 @@ internal static partial class WorkstationActivityReader
     private static string DetailProgramActivity(string programFields) => $$"""
         select @p0->>'station_key',(@p0->'channels'->>'Security')::boolean,
             id,4688,'Security','Microsoft-Windows-Security-Auditing',first_at,last_at,launch_count,''::text,
-            dimensions->>'actor',null::text,null::text,'{}'::jsonb,'{}'::jsonb,
-            jsonb_build_object(
-                'NewProcessName',dimensions->>'path',
-                'ProcessSignatureStatus',dimensions->>'signature',
-                'ProcessDriveType',dimensions->>'drive',
-                'TargetUserName',dimensions->>'target_name',
-                'TargetDomainName',dimensions->>'target_domain',
-                'TargetUserSid',dimensions->>'target_sid',
-                'SubjectUserName',dimensions->>'subject_name',
-                'SubjectDomainName',dimensions->>'subject_domain',
-                'SubjectUserSid',dimensions->>'subject_sid')
+            dimensions->>'actor',null::text,null::text,'{}'::jsonb,'{}'::jsonb,dimensions
         from (
             select dimensions,min(id) as id,min(first_at) as first_at,max(last_at) as last_at,sum(launch_count)::bigint as launch_count
             from (
