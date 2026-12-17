@@ -365,29 +365,49 @@ def test_workflow_limits_apt_publication_to_main_and_scopes_the_signing_secret()
     workflow = yaml.load(source, Loader=yaml.BaseLoader)
     trigger = workflow['on']
     assert set(trigger) == {'workflow_dispatch'}
-    assert trigger['workflow_dispatch']['inputs']['commit']['required'] == 'false'
+    inputs = trigger['workflow_dispatch']['inputs']
+    assert set(inputs) == {'tag'}
+    assert inputs['tag']['required'] == 'true' and inputs['tag']['type'] == 'string'
     assert workflow['permissions'] == {'contents': 'read'}
     jobs = workflow['jobs']
     assert all(job['if'] == MAIN_ONLY for job in jobs.values())
-    assert jobs['build']['with']['commit'] == '${{ inputs.commit || github.sha }}'
+    assert all('permissions' not in job and 'environment' not in job for job in jobs.values())
+    assert all('secrets' not in job for job in jobs.values())
+
+    resolve = jobs['resolve']
+    release = next(step for step in resolve['steps'] if step.get('id') == 'release')
+    assert release['env']['TAG'] == '${{ inputs.tag }}'
+    assert 'set -euo pipefail' in release['run']
+    assert 'gh release view "$TAG"' in release['run']
+    assert '.tagName == $tag and .isDraft == false' in release['run']
+    assert 'commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")' in release['run']
+    assert 'git merge-base --is-ancestor "$commit" "$GITHUB_SHA"' in release['run']
+    assert 'echo "commit=$commit" >> "$GITHUB_OUTPUT"' in release['run']
+    assert resolve['outputs']['commit'] == '${{ steps.release.outputs.commit }}'
+    assert jobs['build']['needs'] == 'resolve'
+    assert jobs['build']['with'] == {'commit': '${{ needs.resolve.outputs.commit }}', 'upload_artifact': 'true'}
     archive = yaml.load((WORKFLOWS / 'beta-kit.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
     assert jobs['build']['uses'] == archive['jobs']['build']['uses']
-    assert jobs['publish']['environment'] == 'apt-publish'
-    assert jobs['publish']['needs'] == 'build' and jobs['deploy']['needs'] == 'publish'
-    assert jobs['deploy']['permissions'] == {'pages': 'write', 'id-token': 'write'}
-    assert all('permissions' not in job for name, job in jobs.items() if name != 'deploy')
-    assert all('secrets' not in job for job in jobs.values())
-    secret = '${{ secrets.SLI_APT_SIGNING_KEY }}'
-    assert source.count(secret) == 1
-    assert any(step.get('env', {}).get('SLI_APT_SIGNING_KEY') == secret for step in jobs['publish']['steps'])
-    assert any(step.get('uses', '').startswith('actions/upload-pages-artifact@') for step in jobs['publish']['steps'])
-    assert any(step.get('uses', '').startswith('actions/deploy-pages@') for step in jobs['deploy']['steps'])
+
+    # Only the release owner signs the unsigned repository, outside Actions.
+    repository = jobs['repository']
+    assert repository['needs'] == 'build'
+    download, upload = (step for step in repository['steps']
+                        if step.get('uses', '').startswith(('actions/download-artifact@', 'actions/upload-artifact@')))
+    assert download['uses'].startswith('actions/download-artifact@')
+    assert download['with']['name'] == 'sli-debian-beta-kit-${{ needs.build.outputs.commit }}'
+    assert upload['uses'].startswith('actions/upload-artifact@')
+    assert upload['with']['name'] == 'apt-repo-unsigned'
+    assert upload['with']['if-no-files-found'] == 'error'
 
     shared = (WORKFLOWS / Path(jobs['build']['uses']).name).read_text(encoding='utf-8')
     for content in [source, shared]:
-        for job in yaml.load(content, Loader=yaml.BaseLoader)['jobs'].values():
+        definition = yaml.load(content, Loader=yaml.BaseLoader)
+        assert not re.search(r'\bsecrets\b|SLI_APT_SIGNING_KEY', json.dumps(definition), flags=re.I)
+        for job in definition['jobs'].values():
             for step in job.get('steps', []):
                 if 'uses' in step:
                     action = step['uses']
+                    assert not action.startswith(('actions/upload-pages-artifact@', 'actions/deploy-pages@'))
                     assert re.fullmatch(r'actions/[a-z-]+@[0-9a-f]{40}', action)
                     assert re.search(rf'^\s*(?:- )?uses: {re.escape(action)} # v[\d.]+$', content, flags=re.M)
