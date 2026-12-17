@@ -93,8 +93,9 @@ where i.inhparent='public.event_cold_facts'::regclass and c.relname ~ '^event_co
 on conflict do nothing;
 commit;
 
--- Keyset batches commit exception keys and the cursor together. Re-running
--- after interruption resumes at the first uncommitted key. No fact rewrites.
+-- Keyset batches record exception keys and the cursor together. No COMMIT in
+-- the DO body: the native upgrade runs every migration in one fenced
+-- transaction, where COMMIT fails. No fact rewrites.
 set role adlog_storage_owner;
 do $backfill$
 declare
@@ -126,7 +127,6 @@ begin
         else
             update public.ws_controls_days635 set complete=true where day=work.day;
         end if;
-        commit;
     end loop;
 end $backfill$;
 reset role;
