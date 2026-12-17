@@ -19,7 +19,7 @@ public static class DcOptionalEvent
         string? expected = (channel, id) switch {
             (DcCursor.Laps, 10031 or 10043 or 10044) => "Microsoft-Windows-LAPS",
             (DcCursor.DnsAudit, >= 513 and <= 520) => "Microsoft-Windows-DNSServer",
-            (DcCursor.Ntlm, 4022 or 4023) => "Microsoft-Windows-NTLM",
+            (DcCursor.Ntlm, 4022 or 4023 or 8001 or 8002 or 8003) => "Microsoft-Windows-NTLM",
             (DcCursor.Ntlm, 8004 or >= 4030 and <= 4033) => "Microsoft-Windows-Security-Netlogon",
             (DcCursor.AuthenticationPolicy, 105 or 106 or 305 or 306) => "Microsoft-Windows-Kerberos-Key-Distribution-Center",
             (DcCursor.SmbAudit, 3000 or 3021 or 3024 or 3025 or 3026 or 3027) => "Microsoft-Windows-SMBServer",
@@ -59,8 +59,18 @@ public static class DcOptionalEvent
                             && value.Any(char.IsAsciiLetterOrDigit) && value != "Null")
                             fields.Add(new XElement(ns + "Data", new XAttribute("Name", name), value));
                     }
-                    if (id == 8004) { Host("SChannelName"); Host("WorkstationName"); }
-                    else
+                    if (id == 8004)
+                    {
+                        Host("SChannelName");
+                        Host("WorkstationName");
+                        foreach (string key in new[] { "UserName", "DomainName" })
+                            if (Single(key) is { Length: > 0 and <= 256 } value && value is not ("-" or "Null")
+                                && !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl))
+                                fields.Add(new XElement(ns + "Data", new XAttribute("Name", key), value));
+                        if (uint.TryParse(Single("SChannelType"), NumberStyles.None, CultureInfo.InvariantCulture, out uint typeCode))
+                            fields.Add(new XElement(ns + "Data", new XAttribute("Name", "SChannelType"), typeCode));
+                    }
+                    else if (id < 8001)
                     {
                         if (id is 4022 or 4023) Host("RemoteClientMachine");
                         else { Host("AccountMachine"); Host("ServerName"); }

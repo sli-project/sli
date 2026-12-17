@@ -21,6 +21,7 @@ public static class DcAuditPlan
     public const string AuthSmbHeader = "X-SLI-DC-Auth-Smb-Audit";
     public const string AuthSmbCapability = "dc_auth_smb_v1";
     public const string NtlmHeader = "X-SLI-DC-NTLM";
+    public const string NtlmAuditHeader = "X-SLI-DC-NTLM-8001-8004";
     public const string ChannelsHeader = "X-SLI-DC-Optional-Logs";
     public const string PowerShell = "Microsoft-Windows-PowerShell/Operational";
     public const string Scheduler = "Microsoft-Windows-TaskScheduler/Operational";
@@ -57,7 +58,8 @@ public static class DcAuditPlan
     public static readonly int[] SmbAuditEvents = [3000, 3021, 3024, 3025, 3026, 3027];
     // 106 is also a supported Task Scheduler ID in earlier catalogs.
     public static readonly int[] AuthSmbNewIds = [105, 305, 306, .. SmbAuditEvents];
-    public static readonly int[] NtlmEvents = [4022, 4023, 4030, 4031, 4032, 4033, 8004];
+    public static readonly int[] NtlmAuditEvents = [8001, 8002, 8003, 8004];
+    public static readonly int[] NtlmEvents = [4022, 4023, 4030, 4031, 4032, 4033, .. NtlmAuditEvents];
 
     private static AuditRequirement Item(string name, string suffix, int mask, int[]? detections = null, bool changes = false)
         => new(name, $"0cce{suffix}-69ae-11d9-bed3-505054503030", mask, detections, changes);
