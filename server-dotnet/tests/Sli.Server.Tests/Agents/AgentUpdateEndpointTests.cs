@@ -24,6 +24,14 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 namespace Sli.Server.Tests.Agents;
+
+public sealed class AgentUpdateDownloadLoadTests(ITestOutputHelper output)
+{
+    [Fact(Explicit = true)]
+    public Task ConcurrentStandSizeDownloads() =>
+        AgentUpdateEndpointTests.DownloadsAsync(output, 30_715_904, measure: true);
+}
+
 public sealed class AgentUpdateEndpointTests(ITestOutputHelper output)
 {
     private sealed class Timings<T>(ITestOutputHelper output) : ILogger<T>
@@ -49,13 +57,10 @@ public sealed class AgentUpdateEndpointTests(ITestOutputHelper output)
         }
     }
 
-    [Fact(Explicit = true)]
-    public Task ConcurrentStandSizeDownloads() => DownloadsAsync(30_715_904, true);
-
     [Fact]
-    public Task ConcurrentDownloads() => DownloadsAsync(256 * 1024, false);
+    public Task ConcurrentDownloads() => DownloadsAsync(output, 256 * 1024, measure: false);
 
-    private async Task DownloadsAsync(int size, bool measure)
+    internal static async Task DownloadsAsync(ITestOutputHelper output, int size, bool measure)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
