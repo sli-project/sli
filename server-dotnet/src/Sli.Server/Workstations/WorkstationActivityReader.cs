@@ -201,7 +201,7 @@ internal static partial class WorkstationActivityReader
         if (!highOnly && !logonsOnly && detailPart is null)
             sourceSql += "\nunion all\n" + Source(groupLaunches ? historySelection + " and h.event_kind=6416" : historySelection,
                 daily: false, history: true);
-        string programKey = dailyPrograms ? "encode(public.workstation_program_key562(fields->>'NewProcessName'),'hex')"
+        string programKey = dailyPrograms ? "encode(public.workstation_program_key562(fields->>'path'),'hex')"
             : WorkstationActivity.ProgramKeySql("btrim(fields->>'NewProcessName')");
         string currentProgramKey = dailyPrograms ? "encode(public.workstation_program_key562(path),'hex')"
             : WorkstationActivity.ProgramKeySql("path");
@@ -251,11 +251,7 @@ internal static partial class WorkstationActivityReader
             """ : "select * from source";
 
         const string validPath = "nullif(nullif(btrim(h.fields->>'NewProcessName'),'-'),'') is not null";
-        string ProgramFacts(string table) => $$"""
-            select {{ScopeColumns("h")}}h.event_id as id,h.time_created_utc as first_seen_utc,
-                h.actor,h.method,h.fields
-            from {{table}} h {{BoundScope("h")}} {{process}}
-            """;
+        string ProgramFacts(string table) => $"from {table} h {BoundScope("h")} {process}";
         string FirstLaunch(string match)
         {
             // LIMIT goes inside each storage branch so its ordered index
@@ -294,14 +290,15 @@ internal static partial class WorkstationActivityReader
             )
             """ : "";
 
-        static string Present(string value) => $"nullif(nullif(nullif(btrim({value}),''),'-'),'—')";
-        static string Principal(string field) =>
-            $"coalesce({Present($"event.method#>>'{{$principals,{field}}}'")},{Present($"event.fields->>'{field}'")}," +
-            $"{Present($"event.method->>'{field}'")})";
+        // Raw and stored day variants already share the normalized dimensions
+        // from workstation_program_dimensions562. Read them directly.
+        string AccountField(string field, string dimension) =>
+            dailyPrograms ? Present($"event.fields->>'{dimension}'") : Principal(field);
         // First-launch lookup includes history before the report period.
         string fleetScope = highOnly ? ScopeRows + "," + FleetColdDays("@p3") + "," : "";
         if (dailyPrograms)
-            fleetScope += DetailProgramCoverage(ProgramFacts("event_hot"), ProgramFacts("event_cold_facts"), LaunchGroups) + ",";
+            fleetScope += DetailProgramCoverage(ProgramFacts("event_hot"), ProgramFacts("event_cold_facts"),
+                ScopeColumns("h"), LaunchGroups) + ",";
         else if (detailPart is not null && detailRecentColdFacts)
             fleetScope += (detailColdDays is not null
                 ? DetailColdDays
@@ -368,33 +365,44 @@ internal static partial class WorkstationActivityReader
                 from ({{sourceSql}}) scoped
             ),
             """;
-        string sql = $$"""
+        const string accountColumns = """
+            case when event.identities then coalesce(
+                case when p.account_name is not null and p.account_domain is not null
+                          and strpos(p.account_name,chr(92))=0 and strpos(p.account_name,'@')=0
+                     then left(p.account_domain||chr(92)||p.account_name,256) else p.account_name end,
+                p.account_sid) end as account,
+            case when event.identities then p.account_sid end as account_sid
+            """;
+        string failureSource = $$"""
+            coalesce({{Principal("IpAddress")}},{{Principal("ClientAddress")}},{{Principal("SourceNetworkAddress")}},
+                     {{Principal("WorkstationName")}},{{Principal("Workstation")}},nullif(nullif(event.source,'-'),''))
+            """;
+        string sql = detailPart == "logons"
+            ? DetailLogons(fleetScope + sourceCte, accountColumns,
+                $"case when event.identities then {failureSource} end as failure_source{logonFields}{pairFields}",
+                pairSql, duplicate)
+            : $$"""
             with {{fleetScope}} {{sourceCte}}
             activity_source({{ActivityColumns}}) as ({{activitySource}}){{programHistory}},
             observations as materialized (
                 select event.station_key,event.id,nullif(summary_key,'') as summary_key,event_id,event.channel,provider_name,first_seen_utc,last_seen_utc,event_count,
-                       case event_id when 4688 then nullif(btrim(fields->>'NewProcessName'),'-')
+                       case event_id when 4688 then nullif(btrim(fields->>'{{(dailyPrograms ? "path" : "NewProcessName")}}'),'-')
                                      when 7045 then nullif(btrim(coalesce(fields->>'ImagePath',fields->>'ServiceFileName')),'-') end as path,
                        case when event_id=4688 and first_seen_utc<@p1 then lower({{programKey}}) end as program_key,
-                       fields->>'ProcessSignatureStatus' as signature_status,
-                       case when event_id=1117 then fields->>'ActionFailed' else fields->>'ProcessDriveType' end as drive_type,
+                       fields->>'{{(dailyPrograms ? "signature" : "ProcessSignatureStatus")}}' as signature_status,
+                       case when event_id=1117 then fields->>'ActionFailed'
+                            else fields->>'{{(dailyPrograms ? "drive" : "ProcessDriveType")}}' end as drive_type,
                        case event_id when 6416 then fields->>'DeviceDescription'
                                      when 7045 then coalesce(fields->>'ServiceName',target)
                                      when 4732 then case when event.identities then coalesce(fields->>'MemberName',fields->>'MemberSid') end
                                      else coalesce(fields->>'ThreatName',fields->>'SourceFile') end as name,
-                       case when event.identities then coalesce(
-                           case when p.account_name is not null and p.account_domain is not null
-                                     and strpos(p.account_name,chr(92))=0 and strpos(p.account_name,'@')=0
-                                then left(p.account_domain||chr(92)||p.account_name,256) else p.account_name end,
-                           p.account_sid) end as account,
-                       case when event.identities then p.account_sid end as account_sid,
+                       {{accountColumns}},
                        case when event.identities and event_id=4688 and subject_name is not null then
                            case when subject_domain is not null and strpos(subject_name,chr(92))=0 and strpos(subject_name,'@')=0
                                 then left(subject_domain||chr(92)||subject_name,256) else subject_name end
                        end as process_user,
                        case when event.identities and event_id in (4624,4625) then
-                          coalesce({{Principal("IpAddress")}},{{Principal("ClientAddress")}},{{Principal("SourceNetworkAddress")}},
-                                   {{Principal("WorkstationName")}},{{Principal("Workstation")}},nullif(nullif(event.source,'-'),''))
+                          {{failureSource}}
                        end as failure_source,
                        coalesce(outcome->>'LogonType',method->>'LogonType',fields->>'LogonType') as logon_type,
                        fields->>'DeviceId' as device_id,coalesce(fields->>'ClassName',fields->>'ClassId') as device_class,
@@ -402,11 +410,12 @@ internal static partial class WorkstationActivityReader
                        method#>>'{$principals,TargetDomainName}' as target_domain{{logonFields}}{{pairFields}}
                 from (select * from activity_source{{(historyPrograms ? " union all select * from launch_history" : "")}}) event
                 cross join lateral (
-                    select {{Principal("TargetUserName")}} as target_name, {{Principal("SubjectUserName")}} as subject_name,
-                        {{Principal("SubjectDomainName")}} as subject_domain,
-                        {{Principal("TargetDomainName")}} as account_target_domain,
-                        nullif({{Principal("TargetUserSid")}},'S-1-0-0') as target_sid,
-                        nullif({{Principal("SubjectUserSid")}},'S-1-0-0') as subject_sid,
+                    select {{AccountField("TargetUserName","target_name")}} as target_name,
+                        {{AccountField("SubjectUserName","subject_name")}} as subject_name,
+                        {{AccountField("SubjectDomainName","subject_domain")}} as subject_domain,
+                        {{AccountField("TargetDomainName","target_domain")}} as account_target_domain,
+                        nullif({{AccountField("TargetUserSid","target_sid")}},'S-1-0-0') as target_sid,
+                        nullif({{AccountField("SubjectUserSid","subject_sid")}},'S-1-0-0') as subject_sid,
                         nullif({{Present("event.actor")}},'S-1-0-0') as reported_actor,
                         case when strpos(event.target,chr(92))>0 or strpos(event.target,'@')>0
                             then btrim(event.target) end as legacy_account_target
@@ -453,6 +462,12 @@ internal static partial class WorkstationActivityReader
                 histories.TryAdd(row.station_key, []);
         return histories;
     }
+
+    private static string Present(string value) => $"nullif(nullif(nullif(btrim({value}),''),'-'),'—')";
+
+    private static string Principal(string field) =>
+        $"coalesce({Present($"event.method#>>'{{$principals,{field}}}'")},{Present($"event.fields->>'{field}'")}," +
+        $"{Present($"event.method->>'{field}'")})";
 
     private static StationObservation Observation(NpgsqlDataReader row, int sourceWorkstation, int status, int substatus,
         int linkedDuplicate) =>
