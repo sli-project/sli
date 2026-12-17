@@ -978,6 +978,37 @@ public sealed class PolicyCycleTests : IDisposable
         new(HttpStatusCode.OK) { Content = new StringContent("""{"status":"accepted"}""") };
 
     [Fact]
+    public async Task FileAuditReportsAbsentGlobalSaclLocallyAndVerifiesTheFolderForCapture()
+    {
+        _fileSource = new FileSource();
+        _assignment["file_audit"] = FileAuditManagerTests.Request();
+        _assignment["collection_policy"]!["manage_windows_audit"] = true;
+        _assignment["assigned_modules"] = new JsonArray(new JsonObject
+        {
+            ["module_id"] = FileAuditModule.ModuleId, ["enabled"] = false, ["config"] = FileAuditManagerTests.Config()
+        });
+        _fileApi = new FileAuditManagerTests.FakeFileApi(Path.Combine(_options.StateDir, "file-audit"))
+            { GlobalQuery = (false, 0, 2) };
+        var receipt = new TaskCompletionSource<JsonNode>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _fileAuditReport = (body, _) =>
+        {
+            receipt.TrySetResult(body);
+            return Task.FromResult(AcceptedFileAuditReport());
+        };
+        using var test = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Assert.Null((await Runtime().RunCycleAsync(test.Token)).ErrorCode);
+        var status = JsonNode.Parse(File.ReadAllText(Path.Combine(_options.StateDir, "status.json")))!;
+        Assert.Equal("absent", status["file_audit_global_sacl"]!.ToString());
+        var report = await receipt.Task.WaitAsync(test.Token);
+        Assert.Equal("verified", report["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("ok", report["scopes"]![0]!["reason_code"]!.ToString());
+
+        _assignment["policy_revision"] = 2;
+        _assignment["assigned_modules"]![0]!["enabled"] = true;
+        Assert.True((await Runtime().RunCycleAsync(test.Token)).Captured > 0);
+    }
+
+    [Fact]
     public async Task FileAuditReportDelayAndRejectionDoNotBlockSignedAdCaptureAndDelivery()
     {
         using var test = new CancellationTokenSource(TimeSpan.FromSeconds(10));

@@ -270,19 +270,51 @@ public sealed class FileAuditManagerTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, 0, 2, true, null)]
-    [InlineData(false, 0, 2, false, "global_sacl_unknown")]
-    [InlineData(true, 0, 0, true, null)]
-    [InlineData(true, 0, 0, false, null)]
-    [InlineData(true, 1, 0, true, "global_sacl_present")]
-    [InlineData(true, 1, 0, false, "global_sacl_present")]
-    [InlineData(false, 0, 5, true, "global_sacl_unknown")]
-    [InlineData(false, 0, 87, true, "global_sacl_unknown")]
-    [InlineData(false, 0, 0, true, "global_sacl_unknown")]
-    public void GlobalFileSaclReadKeepsInventoryAndPolicyChangesSeparate(
-        bool readSucceeded, int aceCount, int status, bool readOnlyCheck, string? reason)
+    [InlineData(true, 1, 0, "present", "global_sacl_present")]
+    [InlineData(false, 0, 5, "unknown", "global_sacl_unknown")]
+    [InlineData(false, 0, 87, "unknown", "global_sacl_unknown")]
+    [InlineData(false, 0, 0, "unknown", "global_sacl_unknown")]
+    public void ForeignOrUnreadableGlobalSaclBlocksApplyWithoutTakingOwnership(
+        bool readSucceeded, int aceCount, int status, string state, string reason)
     {
-        Assert.Equal(reason, GlobalFileSaclPreflight.BlockReason(readSucceeded, aceCount, (uint)status, readOnlyCheck));
+        var api = new FakeFileApi(_dir) { GlobalQuery = (readSucceeded, aceCount, (uint)status) };
+        var manager = new FileAuditManager(_dir, _files, api);
+        var report = manager.Reconcile(Policy(Request()), new FakeAudit(), Helpers.Now).Report!;
+        var scope = Assert.Single(report["scopes"]!.AsArray())!;
+        Assert.Equal(state, manager.GlobalSaclState);
+        Assert.Equal("blocked", scope["state"]!.ToString());
+        Assert.Equal(reason, scope["reason_code"]!.ToString());
+        Assert.False(report["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal(0, api.Writes);
+    }
+
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 0)]
+    public void AbsentGlobalSaclAllowsOnlyTheAgentsFolderAceToBeAddedAndRestored(bool readSucceeded, int status)
+    {
+        var api = new FakeFileApi(_dir) { GlobalQuery = (readSucceeded, 0, (uint)status) };
+        api.Object.Row["sacl"] = "S:foreign";
+        var original = api.Object.Describe();
+        var manager = new FileAuditManager(_dir, _files, api);
+        var result = manager.Reconcile(Policy(Request()), new FakeAudit(), Helpers.Now);
+        var report = result.Report!;
+        Assert.Equal("absent", manager.GlobalSaclState);
+        Assert.Equal("applied", result.Audit!["windows_audit"]!["management_state"]!.ToString());
+        Assert.Equal("verified", report["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("ok", report["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.True(report["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal("S:foreign-plus", api.Object.Row["sacl"]!.ToString());
+        Assert.Equal(1, api.Writes);
+        manager.Acknowledge(report);
+
+        var restarted = new FileAuditManager(_dir, _files, api);
+        var restored = restarted.Reconcile(Policy(Request("restore", "two")), new FakeAudit(), Helpers.Now).Report!;
+        Assert.Equal("absent", restarted.GlobalSaclState);
+        Assert.Equal("verified", restored["scopes"]![0]!["state"]!.ToString());
+        Assert.False(restored["ownership_remaining"]!.GetValue<bool>());
+        Assert.True(JsonNode.DeepEquals(original, api.Object.Row));
+        Assert.Equal(2, api.Writes);
     }
 
     [Theory]
@@ -572,6 +604,8 @@ public sealed class FileAuditManagerTests : IDisposable
         public bool ForeignReadback { get; set; }
         public bool FailAfterWrite { get; set; }
         public string Owner { get; set; } = "ok";
+        public (bool Succeeded, int AceCount, uint Status)? GlobalQuery { get; set; }
+        public string? GlobalSaclState { get; private set; }
         public string AuditOwner { get; set; } = "ok";
         public string AuditOwnership => AuditOwner;
         public bool ChangeDacl { get; set; }
@@ -591,6 +625,12 @@ public sealed class FileAuditManagerTests : IDisposable
         {
             if (FailedRead == "native_unavailable") throw new EntryPointNotFoundException();
             if (FailedRead == "preflight_privilege_missing") throw new FileAuditNativeReadException("agent_audit_privilege_unavailable", 1300);
+            if (GlobalQuery is { } query)
+            {
+                var result = GlobalFileSaclPreflight.Evaluate(query.Succeeded, query.AceCount, query.Status);
+                GlobalSaclState = result.State;
+                if (result.BlockReason is not null) return result.BlockReason;
+            }
             return Owner;
         }
         public int CheckPreflightCalls { get; private set; }
@@ -634,7 +674,7 @@ public sealed class FileAuditManagerTests : IDisposable
                 api.FailRead("acl");
                 return (JsonObject)Row.DeepClone();
             }
-            public string Plan(JsonArray aces) => Row["sacl"]!.ToString() == "S:foreign" ? "S:foreign-plus" : "S:exact-inheritance";
+            public string Plan(JsonArray aces) => Row["sacl"]!.ToString() is "S:foreign" or "S:foreign-plus" ? "S:foreign-plus" : "S:exact-inheritance";
             public string ExpectedSacl(string value) => value == "S:old" ? value : "S:exact-inheritance";
             public void SetSacl(string value)
             {

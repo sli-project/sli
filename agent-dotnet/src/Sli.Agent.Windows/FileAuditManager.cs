@@ -19,6 +19,7 @@ public interface IFileAuditObject : IDisposable
 public interface IFileAuditApi
 {
     string AuditOwnership => "unknown";
+    string? GlobalSaclState => null;
     string Preflight(JsonArray roots);
     string Preflight(JsonArray roots, bool describeReadErrors) => Preflight(roots);
     string CheckPreflight(JsonArray roots, bool describeReadErrors) => Preflight(roots, describeReadErrors);
@@ -32,6 +33,7 @@ public sealed record FileAuditReconcileResult(JsonObject? Audit, JsonObject? Rep
 /// <summary>Durable ownership and inventory. Every mutation has a saved intent and exact native readback.</summary>
 public sealed class FileAuditManager(string directory, IDurableFiles files, IFileAuditApi api, Func<TimeSpan>? clock = null)
 {
+    public string? GlobalSaclState { get; private set; }
     private string StatePath => Path.Combine(directory,"state.json");
     private static string Hash(JsonNode value) => Convert.ToHexStringLower(SHA256.HashData(CanonicalJson.ToBytes(value)));
     private static string Text(JsonNode node,string name) => node[name]!.GetValue<string>();
@@ -95,7 +97,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var parsed = policy.FileAuditRequest is null ? null : FileAuditPolicy.ParseRequest(policy.FileAuditRequest);
         Dictionary<string,int> OwnedMasks() => state["masks"]!.AsObject().ToDictionary(x => x.Key,x => x.Value!.GetValue<int>());
         JsonObject? Shared(bool manage = false) => audit?.Reconcile(policy with { FileAuditMasks=OwnedMasks(),FileAuditManage=manage },now);
-        if (parsed is null) return new(Shared(),null);
+        if (parsed is null) { GlobalSaclState = null; return new(Shared(),null); }
         var config = FileAuditPolicy.Parse(parsed["config"]!.AsObject()); var cmd = parsed["command"]!.AsObject();
         var key = Text(cmd,"command_id"); var action = Text(cmd,"action");
         var walks = state["walks"]!.AsObject();
@@ -148,7 +150,10 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         Exception? applyLocalGroupError = null;
         try
         {
-            reason = action == "check" ? api.CheckPreflight(selected, describeReads) : api.Preflight(selected, describeReads);
+            GlobalSaclState = null;
+            reason = action == "check" ? api.CheckPreflight(selected, describeReads)
+                : config.Workstation ? api.Preflight(selected) : api.Preflight(selected, describeReads);
+            if (!config.Workstation) GlobalSaclState = api.GlobalSaclState;
             if (action == "check" && reason == "native_unavailable")
                 preflightFailure = reason;
             else if (describeReads && reason is ("unknown" or "global_sacl_unknown"))
