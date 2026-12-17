@@ -1,109 +1,86 @@
-name: Publish SLI APT repository
+name: apt-repo
 
 on:
   workflow_dispatch:
     inputs:
-      commit:
-        description: 'Full SHA on main (default is the dispatched main commit)'
-        required: false
+      tag:
+        description: Public SLI release tag
+        required: true
         type: string
-      initialize:
-        description: 'Allow publication when the APT repository has never been published'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
-concurrency:
-  group: sli-apt-pages
-  cancel-in-progress: false
-
 jobs:
-  build:
+  resolve:
     if: github.ref == 'refs/heads/main'
-    uses: ./.github/workflows/beta-kit-build.yml
-    with:
-      commit: ${{ inputs.commit || github.sha }}
-      upload_artifact: true
-
-  publish:
-    if: github.ref == 'refs/heads/main'
-    needs: build
     runs-on: ubuntu-latest
-    environment: apt-publish
     outputs:
-      artifact_name: ${{ steps.artifact.outputs.name }}
+      commit: ${{ steps.release.outputs.commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
+      - id: release
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ && "$TAG" != apt ]]
+          gh release view "$TAG" --json tagName,isDraft --repo "$GITHUB_REPOSITORY" |
+            jq -e --arg tag "$TAG" '.tagName == $tag and .isDraft == false'
+          commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    if: github.ref == 'refs/heads/main'
+    needs: resolve
+    uses: ./.github/workflows/beta-kit-build.yml
+    with:
+      commit: ${{ needs.resolve.outputs.commit }}
+      upload_artifact: true
+
+  repository:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: sli-debian-beta-kit-${{ needs.build.outputs.commit }}
           path: ${{ runner.temp }}/sli-beta-kit
-      - name: Extract packages and locate the selected commit's pins
-        shell: bash
-        env:
-          KIT_COMMIT: ${{ needs.build.outputs.commit }}
+      - name: Index the verified kit and its dependencies
         run: |
           set -euo pipefail
-          [[ "$KIT_COMMIT" =~ ^[a-f0-9]{40}$ ]]
-          git show "$KIT_COMMIT:deploy/linux/native_pins.json" > "$RUNNER_TEMP/sli-apt-pins.json"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils
           cd "$RUNNER_TEMP/sli-beta-kit"
           sha256sum sli-debian-beta-kit.tar.gz | cmp - SHA256SUMS
-          mkdir "$RUNNER_TEMP/sli-apt-debs"
-          tar -xzf sli-debian-beta-kit.tar.gz -C "$RUNNER_TEMP/sli-apt-debs" \
-            --strip-components=1 --wildcards --no-wildcards-match-slash -- \
-            'sli-debian-beta-kit/*.deb'
-      - name: Sign the APT repository
-        shell: bash
-        env:
-          SLI_APT_SIGNING_KEY: ${{ secrets.SLI_APT_SIGNING_KEY }}
-          APT_INITIALIZE: ${{ inputs.initialize }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$SLI_APT_SIGNING_KEY" ]]; then
-            echo "::error::The apt-publish environment requires SLI_APT_SIGNING_KEY"
-            exit 1
-          fi
-          key=$(mktemp "$RUNNER_TEMP/sli-apt-signing.XXXXXXXX")
-          trap 'rm -f -- "$key"' EXIT
-          printf '%s\n' "$SLI_APT_SIGNING_KEY" > "$key"
-          unset SLI_APT_SIGNING_KEY
-          initialize=()
-          if [[ "$APT_INITIALIZE" == true ]]; then
-            initialize+=(--initialize)
-          fi
-          printf 'SLI APT package sizes (bytes)\n\n```\n' >> "$GITHUB_STEP_SUMMARY"
-          python3 -m deploy.linux.build_apt_repo \
-            --debs "$RUNNER_TEMP/sli-apt-debs" \
-            --pins "$RUNNER_TEMP/sli-apt-pins.json" --previous-url https://sli-project.github.io/sli \
-            --output "$RUNNER_TEMP/sli-apt-site" --signing-key "$key" "${initialize[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
-          printf '```\n' >> "$GITHUB_STEP_SUMMARY"
-      - name: Name the Pages artifact
-        id: artifact
-        shell: bash
-        run: printf 'name=github-pages-apt-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+          mkdir debs
+          tar -xzf sli-debian-beta-kit.tar.gz -C debs --strip-components=1 \
+            --wildcards --no-wildcards-match-slash -- 'sli-debian-beta-kit/*.deb'
+          # Keep asset names URL-safe before apt-ftparchive records them.
+          for file in debs/*.deb; do
+            name=$(basename "$file" | tr '+~' '_-')
+            if [[ "$file" != "debs/$name" ]]; then
+              [[ ! -e "debs/$name" ]]
+              mv -- "$file" "debs/$name"
+            fi
+          done
+          bash "$GITHUB_WORKSPACE/deploy/apt/build-repo.sh" debs repo
+          bash "$GITHUB_WORKSPACE/deploy/apt/test-build-repo.sh" repo
+          grep -qx 'Package: sli' repo/Packages
+          cp "$GITHUB_WORKSPACE/deploy/apt/sli-archive-keyring.gpg" repo/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ steps.artifact.outputs.name }}
-          path: ${{ runner.temp }}/sli-apt-site
-
-  deploy:
-    if: github.ref == 'refs/heads/main'
-    needs: publish
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
-        with:
-          artifact_name: ${{ needs.publish.outputs.artifact_name }}
+          name: apt-repo-unsigned
+          path: ${{ runner.temp }}/sli-beta-kit/repo/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7

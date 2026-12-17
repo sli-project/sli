@@ -8,13 +8,13 @@
 
 ## Установка из подписанного APT-репозитория
 
-Для Debian 13 amd64 скачайте [sli-archive-keyring.gpg](../../deploy/apt/sli-archive-keyring.gpg). Перед установкой проверьте отпечаток ключа командой `gpg --show-keys --fingerprint sli-archive-keyring.gpg`. Продолжайте только при совпадении с `6DD39ED72726D68B5078C223EDD1447F0481C4B4`.
+Для Debian 13 amd64 скачайте [sli-archive-keyring.gpg](https://github.com/sli-project/sli/releases/download/apt/sli-archive-keyring.gpg). Перед установкой проверьте отпечаток ключа командой `gpg --show-keys --fingerprint sli-archive-keyring.gpg`. Продолжайте только при совпадении с `6DD39ED72726D68B5078C223EDD1447F0481C4B4`.
 
-Когда проект объявит адрес репозитория, подставьте его вместо `<REPO_URL>`. Выполните команды из каталога загрузки.
+Выполните команды из каталога загрузки.
 
 ```sh
 sudo install -m 0644 sli-archive-keyring.gpg /usr/share/keyrings/sli-archive-keyring.gpg
-echo "deb [signed-by=/usr/share/keyrings/sli-archive-keyring.gpg] <REPO_URL> ./" | sudo tee /etc/apt/sources.list.d/sli.list
+echo "deb [signed-by=/usr/share/keyrings/sli-archive-keyring.gpg] https://github.com/sli-project/sli/releases/download/apt ./" | sudo tee /etc/apt/sources.list.d/sli.list
 sudo apt update && sudo apt install sli
 ```
 
