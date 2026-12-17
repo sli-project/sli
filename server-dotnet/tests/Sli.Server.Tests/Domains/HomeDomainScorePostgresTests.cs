@@ -199,6 +199,56 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.Equal("evidence_missing", lostController["sources"]![1].Text("state"));
         Assert.Equal(2, lostController.Number("checked_count"));
         Assert.Null(lostController["score"]);
+
+        await ScoreSeed(db, ct, """
+            update domains set domain_sid='S-1-5-21-100000001-200000002-300000003' where id=1;
+            insert into servers(domain_id,hostname,fqdn,role) values(1,'beta','beta.example.test','domain_controller');
+            insert into sli_agents(id,host_id,key_fingerprint,assigned_modules,policy_revision,applied_policy_revision,machine_role)
+            values('00000000-0000-0000-0000-000000000093','00000000-0000-0000-0000-000000000094',repeat('a',64),
+                '[{"module_id":"sli.windows.ad-dc","enabled":true,"config":{"policy_revision":"1"}}]',1,1,'domain_controller');
+            insert into sli_agent_module_bindings(agent_id,module_id,source_instance_id,source_name,channel,module_version,policy_revision)
+            values('00000000-0000-0000-0000-000000000093','sli.windows.ad-dc','00000000-0000-0000-0000-000000000094',
+                'beta.example.test','ad-dc','1.0.0','1');
+            """);
+        var snapshot = pairAt.AddHours(1);
+        async Task<JsonObject> Collect(int? ageMinutes, bool failedDns = false, bool second = true, bool enumerated = true,
+            string host = "beta.example.test", string dcId = BetaGuid)
+        {
+            snapshot = snapshot.AddMinutes(1);
+            await RecordScore(db, snapshot, 1, "always", true, second, ct, partialHealth: true, failedDns: failedDns,
+                census: enumerated, local: ageMinutes is null ? null : Object(new
+                {
+                    domain_sid = ScoreSid, dc_id = dcId, host, checked_at = snapshot.AddMinutes(-ageMinutes.Value),
+                    checks = new { services_state = "passed", sysvol_state = "passed", netlogon_state = "passed" }
+                }));
+            return await Read(scoped, "score", at: snapshot);
+        }
+        var absent = await Collect(null);
+        Assert.Equal(5, absent.Number("checked_count"));
+        Assert.Equal("passed", Check(absent, "dc.dns").Text("state"));
+        Assert.Null(absent["score"]);
+        Assert.Null((await Collect(1, second: false))["score"]);
+        Assert.Null((await Collect(1, enumerated: false))["score"]);
+        Assert.Null((await Collect(1, host: "alpha.example.test"))["score"]);
+        Assert.Null((await Collect(1, dcId: AlphaGuid))["score"]);
+        Assert.Null((await Collect(16))["score"]);
+        Assert.Null((await Collect(-1))["score"]);
+        var both = await Collect(2);
+        Assert.Equal(8, both.Number("checked_count"));
+        Assert.Equal(100, both.Number("score"));
+        Assert.Equal("incomplete", both["sources"]![1].Text("state"));
+        Assert.Null((await Read(scoped, "score", at: snapshot.AddDays(1).AddMinutes(-1)))["score"]);
+        var dns = await Collect(2, failedDns: true);
+        Assert.Equal(8, dns.Number("checked_count"));
+        Assert.Equal("failed", Check(dns, "dc.dns").Text("state"));
+        Assert.Equal(88, dns.Number("score"));
+        Assert.Equal(88, (await Read(scoped, "score-history", at: snapshot))["points"]!.AsArray()[^1].Number("score"));
+        await ScoreSeed(db, ct, """
+            update ad_context_evidence set integrity_sha256=sha256('changed'::bytea)
+            where source_run_id=(select run_id from ad_context_runs where domain_id=1 order by observed_at_utc desc limit 1)
+              and locator_json->>'record_key'='ad-infrastructure:ad_computer:beta.example.test';
+            """);
+        Assert.Null((await Read(scoped, "score", at: snapshot))["score"]);
     }
 
     private static CapabilityPolicy Policy(string capability, string effect, object scope) =>
@@ -222,9 +272,13 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.False(HomeDomainScore.AllowsDomain(report with { Capabilities = capabilities }, 902));
     }
 
+    private const string ScoreSid = "S-1-5-21-100000001-200000002-300000003";
+    private const string AlphaGuid = "00000000-0000-0000-0000-000000000091";
+    private const string BetaGuid = "00000000-0000-0000-0000-000000000092";
+
     private static async Task RecordScore(NpgsqlConnection db, DateTimeOffset at, long domain, string? cbt,
         bool ldapIdentified, bool secondController, CancellationToken ct, bool partialPosture = false,
-        bool partialHealth = false, bool failedDns = false, string? bindingError = null)
+        bool partialHealth = false, bool failedDns = false, string? bindingError = null, bool? census = null, JsonObject? local = null)
     {
         var run = Guid.NewGuid();
         await using var tx = await db.BeginTransactionAsync(ct);
@@ -256,6 +310,56 @@ public sealed partial class HomeSummaryEndpointTests
             services_state = "passed", sysvol_state = "passed", netlogon_state = "passed",
             dns_state = failedDns ? "failed" : "passed", dc_diagnostic_source = "windows_dc" };
         string host = domain == 1 ? "alpha.example.test" : "other-dc.example.test";
+        if (census is not null)
+        {
+            var audit = Object(new { policy_revision = 1, dc_health = local });
+            if (audit["dc_health"] is JsonObject sample)
+            {
+                await AdContextStore.Execute(db, tx, "set local role adlog_user", ct);
+                await AdPublicationPreparation.BindLocalHealthAsync(db, tx, Guid.Parse("00000000-0000-0000-0000-000000000093"),
+                    new JsonObject(), audit, sample, ct);
+                await AdContextStore.Execute(db, tx, "reset role", ct);
+            }
+            var scope = Object(new { search_base = "DC=example,DC=test", collection_profile = "domain_health_v1",
+                expected_dc_ids = new[] { AlphaGuid, BetaGuid }, dc_enumeration_complete = census });
+            await using var prepare = new NpgsqlCommand("""
+                update sli_agents set windows_audit=@audit::jsonb where id='00000000-0000-0000-0000-000000000093';
+                update ad_context_runs set scope_json=@scope::jsonb where run_id=@run;
+                """, db, tx);
+            prepare.Parameters.AddWithValue("run", run);
+            prepare.Parameters.AddWithValue("scope", scope.ToJsonString());
+            prepare.Parameters.AddWithValue("audit", audit.ToJsonString());
+            await prepare.ExecuteNonQueryAsync(ct);
+            bundle["domain"] = Object(new { sid = ScoreSid, dns_name = "example.test" });
+            bundle["schema_version"] = "ad-context-bundle/v1";
+            bundle["source_pack_id"] = "sli.windows.ad-context";
+            bundle["source_pack_version"] = "0.9.0";
+            bundle["run_id"] = run.ToString();
+            bundle["mode"] = "full";
+            bundle["sections"] = new JsonArray(Object(new { name = "domain_health", status = "partial",
+                error_code = "collection_incomplete", record_count = secondController ? 2 : 1 }));
+            bundle["scope"] = scope;
+            bundle["observed_at_utc"] = AdContextBundle.Utc(JsonValue.Create(at.ToString("O")));
+            JsonObject Dc(string guid, string name, bool remote) => Object(new
+            {
+                record_type = "entity", identity = new { kind = "ad_computer", domain_sid = ScoreSid, object_guid = guid }, section = "domain_health",
+                record_key = "ad-infrastructure:ad_computer:" + name, observed_at_utc = bundle["observed_at_utc"]!.ToString(),
+                attributes = new { controller.infrastructure_role, controller.advertising_state, controller.connectivity_state,
+                    controller.dc_diagnostic_source, dns_host_name = name, dns_state = remote ? controller.dns_state : "passed",
+                    services_state = remote ? null : "passed", sysvol_state = remote ? null : "passed", netlogon_state = remote ? null : "passed" }
+            });
+            var records = new JsonArray(Dc(AlphaGuid, host, false));
+            if (secondController) records.Add(Dc(BetaGuid, "beta.example.test", true));
+            bundle["records"] = records;
+            bundle = AdContextBundle.Normalize(bundle);
+            await AdContextStore.Execute(db, tx, "set local role adlog_context_worker", ct);
+            await AdPublicationPreparation.JoinLocalHealthAsync(db, tx, bundle, domain, ct);
+            await AdContextStore.Execute(db, tx, "reset role", ct);
+            foreach (var dc in bundle["records"]!.AsArray().OfType<JsonObject>())
+                await GpoEntityObservation.WriteAsync(db, tx, dc["identity"].Text("object_guid") == AlphaGuid ? 9002 : 9003, run, bundle, dc, ct);
+            await tx.CommitAsync(ct);
+            return;
+        }
         await Write(domain == 1 ? 9002 : 9005, "domain_health", "ad-infrastructure:ad_computer:" + host, controller);
         if (secondController) await Write(9003, "domain_health", "ad-infrastructure:ad_computer:beta.example.test",
             partialHealth ? controller with { services_state = null!, sysvol_state = null!, netlogon_state = null! } : controller);

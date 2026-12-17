@@ -53,6 +53,8 @@ public sealed class AgentDiagnosticsService(AgentLifecycleService lifecycle,IAge
         var change=AgentWindowsAuditReport.Prepare(stored,body,clock.GetUtcNow(),key);
         if(change.Write)
         {
+            if (change.State["dc_health"] is JsonObject health)
+                await SnapshotPublication.AdPublicationPreparation.BindLocalHealthAsync(db, tx, agent.Id, stored, change.State, health, ct);
             var now = clock.GetUtcNow();
             bool verified = stored["rights_probe"]?[AgentDcRoleConfirmation.Pending]?.ToString() == "report"
                 && stored["machine_role"]?.ToString() == "domain_controller"

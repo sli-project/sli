@@ -75,6 +75,16 @@ public sealed class DirectorySnapshotReader : IDirectorySnapshotReader
         return await RunCollectorAsync(policy.ModuleId, request, cancellationToken).ConfigureAwait(false);
     }
 
+    internal static JsonObject LocalHealthRequest(string fqdn) => new()
+    {
+        ["collector"] = Resource("ad_snapshot.ps1"), ["local_dc"] = fqdn, ["local_host"] = fqdn,
+        ["policy"] = new JsonObject
+        {
+            ["local_health_only"] = true, ["capture_seconds"] = 30, ["max_objects"] = 1,
+            ["dc"] = new JsonArray(), ["ldap_attributes"] = new JsonArray("objectsid")
+        }
+    };
+
     internal static async Task<JsonObject> RunCollectorAsync(string module, JsonObject input, CancellationToken cancellationToken)
     {
         const string bootstrap = """

@@ -355,6 +355,11 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             // A DC audit command result must not wait for the event backlog.
             if (policy.AdDc is not null && auditReport is not null)
             {
+                if (state == "active" && OperatingSystem.IsWindows() && assignment["dc_health_report_v1"]?.GetValue<bool>() == true
+                    && auditReport["windows_audit"] is JsonObject dcAudit && dcAudit["dc_audit_support"]?.ToString() == "v1"
+                    && dcAudit["families"]?["domain_controller"] is JsonObject
+                    && _snapshots.LocalHealth(clock.GetUtcNow(), cancellationToken) is { } localHealth)
+                    dcAudit["dc_health"] = localHealth;
                 WindowsAuditManager.SignDcPatchReport(auditReport, _identity.Signer);
                 await http.PostAsync("/api/v1/agent/windows-audit-report", auditReport, cancellationToken).ConfigureAwait(false);
             }

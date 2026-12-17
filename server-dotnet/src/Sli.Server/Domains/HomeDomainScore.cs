@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Sli.Server.Access;
 using Sli.Server.Ad;
 using Sli.Server.Agents.Ingress;
+using Sli.Server.Agents.SnapshotPublication;
 using static Sli.Server.Domains.HomeJson;
 
 namespace Sli.Server.Domains;
@@ -110,19 +111,42 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
     private sealed record Point(DateTimeOffset At, DateTimeOffset? ObservedAt, string? LdapController, long[] Controllers,
         Source[] Sources, Check[] Checks, int? Score);
 
+    private static bool ConfirmedControllers(JsonObject row)
+    {
+        if (row.Boolean("dc_enumeration_complete") != true || row["expected_dc_ids"] is not JsonArray { Count: > 0 and <= 64 } expected
+            || row["entities"] is not JsonArray entities || expected.Count != entities.Count) return false;
+        var stamp = Agents.SnapshotPublication.AdContextBundle.Utc(row["observed_at"]);
+        var missing = new HashSet<Guid>();
+        var controllers = new HashSet<long>();
+        foreach (var id in expected)
+            if (!Guid.TryParseExact(id?.ToString(), "D", out var guid) || guid == Guid.Empty || !missing.Add(guid)) return false;
+        foreach (var entity in entities)
+        {
+            if (!controllers.Add(entity.Number("entity_id")) || entity.Text("record") is not { } json || JsonNode.Parse(json) is not JsonObject record
+                || !Guid.TryParseExact(record["identity"].Text("object_guid"), "D", out var guid) || !missing.Remove(guid)
+                || record["attributes"].Text("dc_diagnostic_source") != "windows_dc") return false;
+            // Unchanged versions retain their original timestamp. Reconstruct the record hashed for this run.
+            record["observed_at_utc"] = stamp;
+            if (Convert.ToHexStringLower(GpoIdentityWriter.Hash(record, false)) != entity.Text("integrity")) return false;
+        }
+        return missing.Count == 0;
+    }
+
     private static Point Evaluate(DateTimeOffset at, IEnumerable<JsonObject> rows)
     {
         var bySection = rows.ToDictionary(row => row.Text("section")!);
         var sources = Sections.Select(section => new Source(section, State(bySection.GetValueOrDefault(section)))).ToArray();
         string State(JsonObject? row)
         {
-            if (row.Stamp("observed_at") is not { } observed) return "missing";
-            bool partialPosture = row.Text("section") == "domain_posture" && row.Text("section_status") == "partial";
-            if (row.Text("run_status") != "completed" || (!partialPosture && row.Text("section_status") != "complete")) return "incomplete";
+            if (row is null || row.Stamp("observed_at") is not { } observed) return "missing";
+            bool partial = row.Text("section_status") == "partial";
+            if (row.Text("run_status") != "completed" || (!partial && row.Text("section_status") != "complete")) return "incomplete";
             if (at - observed > TimeSpan.FromDays(1)) return "stale";
             if (row.Number("evidence_count") != row.Number("record_count") || row.Boolean("versions_unavailable") == true)
                 return "evidence_missing";
-            return partialPosture ? "partial" : "available";
+            if (row.Text("section") == "domain_health" && (partial || row["dc_enumeration_complete"] is not null || row["expected_dc_ids"] is not null)
+                && !ConfirmedControllers(row)) return "incomplete";
+            return partial ? "partial" : "available";
         }
 
         JsonObject[] Entities(string section) => sources.Any(s => s.Section == section && s.State is "available" or "partial")
@@ -133,6 +157,18 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
         var domain = posture.Length == 1 ? JsonNode.Parse(posture[0].Text("record")!)?["attributes"] : null;
         string? ldapController = domain.Text("ldap_policy_dc")?.Trim();
         var controllers = health.Select(row => row.Number("entity_id")).Order().ToArray();
+        foreach (var entity in health)
+        {
+            var record = JsonNode.Parse(entity.Text("record")!)!;
+            var attrs = record["attributes"]!.AsObject();
+            bool expired = attrs.ContainsKey("dc_local_checked_at") && (attrs.Stamp("dc_local_checked_at") is not { } local
+                || local > entity.Stamp("observed_at_utc") || at - local > TimeSpan.FromDays(1));
+            if (expired)
+            {
+                foreach (var field in new[] { "services_state", "sysvol_state", "netlogon_state" }) attrs[field] = null;
+                entity["record"] = record.ToJsonString();
+            }
+        }
         var controls = AdInfrastructure.Compose([.. posture, .. health], new JsonObject());
         var checks = CheckIds.Select((id, index) =>
         {
@@ -162,17 +198,17 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
             order by date_trunc('day',r.observed_at_utc,{{(weekly ? "@zone" : "'UTC'")}}),r.observed_at_utc desc
             """ : "select @to::timestamptz as at")}}}
         ), inputs as materialized (
-            select point.at,expected.section,r.run_id,r.observed_at_utc,r.status,r.section_status,r.record_count
+            select point.at,expected.section,r.run_id,r.observed_at_utc,r.status,r.section_status,r.record_count,r.scope_json
             from points point cross join unnest(@sections::text[]) expected(section)
             left join lateral (
-                select r.run_id,r.observed_at_utc,r.status,s.status as section_status,s.record_count
+                select r.run_id,r.observed_at_utc,r.status,s.status as section_status,s.record_count,r.scope_json
                 from public.ad_context_runs r join public.ad_context_sections s using(run_id)
                 where r.domain_id=@domain and r.observed_at_utc<=point.at and s.section_name=expected.section
                 order by r.observed_at_utc desc,r.created_at desc,r.run_id desc limit 1
             ) r on true
         ), selected_runs as materialized (
             select distinct run_id,section,observed_at_utc from inputs where status='completed'
-              and (section_status='complete' or (section='domain_posture' and section_status='partial'))
+              and section_status in ('complete','partial')
               and observed_at_utc>=at-interval '24 hours'
         ), evidence as materialized (
             select picked.run_id,picked.section,count(e.id) as evidence_count,
@@ -183,7 +219,7 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
             group by picked.run_id,picked.section
         ), versions as materialized (
             select entity.id,kind.value as entity_type,entity.display_name,v.attributes_json,v.source_section,
-                v.id as version_id,v.source_run_id,v.valid_from_utc,v.valid_to_utc,v.last_observed_at_utc
+                v.source_run_id,v.valid_from_utc,v.valid_to_utc,v.last_observed_at_utc
             from public.storage_v2_entity_type kind
             join public.entities_v2 entity on entity.domain_id=@domain and entity.entity_type_id=kind.id
             join public.ad_context_entity_versions v on v.entity_id=entity.id
@@ -194,8 +230,8 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
               and (v.valid_to_utc is null or v.valid_to_utc>={{{(weekly ? "@from-interval '24 hours'" : history ? "@to-interval '31 days'" : "@to-interval '24 hours'")}}})
               and exists(select 1 from selected_runs picked where picked.section=v.source_section)
         ), observations as materialized (
-            select distinct on (picked.run_id,picked.section,v.id) picked.run_id,picked.section,
-                v.id,v.entity_type,v.display_name,v.attributes_json,e.observed_at_utc as observed_at
+            select picked.run_id,picked.section,
+                v.id,v.entity_type,v.display_name,v.attributes_json,e.observed_at_utc as observed_at,encode(e.integrity_sha256,'hex') as integrity
             from selected_runs picked join versions v on picked.section=v.source_section
             join public.ad_context_evidence e on e.evidence_key='adctx:'||picked.run_id::text||':'||(v.attributes_json->>'record_key')
               and e.source_run_id=picked.run_id and e.evidence_type='entity_observation'
@@ -203,15 +239,16 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
               and e.locator_json->>'record_key'=v.attributes_json->>'record_key'
             where v.valid_from_utc<=e.observed_at_utc and v.last_observed_at_utc>=e.observed_at_utc
               and (v.valid_to_utc is null or v.valid_to_utc>e.observed_at_utc or v.source_run_id=picked.run_id)
-            order by picked.run_id,picked.section,v.id,(v.source_run_id=picked.run_id) desc,v.valid_from_utc desc,v.version_id desc
         ), records as (
-            select run_id,section,count(*) as entity_count,jsonb_agg(jsonb_build_object('entity_id',id,'entity_type',entity_type,'display_name',display_name,
-                'domain_id',@domain,'source_section',section,'observed_at_utc',observed_at,'record',attributes_json::text) order by id) as entities
+            select run_id,section,count(*) as entity_count,count(distinct id) as unique_count,jsonb_agg(jsonb_build_object('entity_id',id,'entity_type',entity_type,'display_name',display_name,
+                'domain_id',@domain,'source_section',section,'observed_at_utc',observed_at,'record',attributes_json::text,'integrity',integrity) order by id) as entities
             from observations group by run_id,section
         )
         select input.at,input.section,input.observed_at_utc as observed_at,input.status as run_status,input.section_status,input.record_count,
+            input.scope_json->'expected_dc_ids' as expected_dc_ids,input.scope_json->'dc_enumeration_complete' as dc_enumeration_complete,
             evidence.evidence_count,records.entities,
-            input.section='domain_health' and evidence.controller_evidence_count<>coalesce(records.entity_count,0) as versions_unavailable
+            input.section='domain_health' and (evidence.controller_evidence_count<>coalesce(records.entity_count,0)
+                or records.entity_count<>records.unique_count) as versions_unavailable
         from inputs input left join evidence using(run_id,section) left join records using(run_id,section)
         order by input.at,input.section
         """;

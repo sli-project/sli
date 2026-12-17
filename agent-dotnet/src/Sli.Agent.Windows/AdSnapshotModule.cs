@@ -120,6 +120,9 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
                 .Select(p => p.Key == "dns_state" && Text(p.Value) == "failed"
                     && dnsError is "dns_no_records" or "dns_name_error" or "dns_target_or_port_mismatch"
                     ? dnsError : p.Key + "_" + Text(p.Value)));
+            if (Text(item["replication_error"]) is "replication_budget_exhausted" or "replication_no_neighbors"
+                or "replication_unavailable" or "replication_limit")
+                attrs["health_error_codes"]!.AsArray().Add(Copy(item["replication_error"]));
             var hostname = Text(props["dnshostname"], Text(props["name"]));
             records["domain_health"].Add(Entity("ad-infrastructure:ad_computer:" + hostname.ToLowerInvariant(), "domain_health", "ad_computer", Guid.Parse(Text(props["objectguid"])).ToString(), props["objectsid"], attrs));
         }
@@ -240,6 +243,12 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
                 if (scope[scopeKey]!.AsArray().Count == 0 && refs[section].Count > 0) { states[section] = "failed"; records[section] = []; }
             }
             if (family == "ad_context_base") scope["computer_membership_collected"] = states["directory_group_graph"] == "complete";
+            if (family == "ad_domain_health" && raw.ContainsKey("dc_enumeration_complete"))
+            {
+                scope["expected_dc_ids"] = Array(Rows(raw["expected_dc_ids"]).Select(id => Guid.Parse(Text(id)).ToString("D")));
+                scope["dc_enumeration_complete"] = Flag(raw["dc_enumeration_complete"]);
+                if (!Flag(scope["dc_enumeration_complete"]) && states["domain_health"] == "complete") states["domain_health"] = "partial";
+            }
             var familyRecords = Array(sections.SelectMany(s => records[s]));
             var sectionRows = new JsonArray(sections.Select(s => (JsonNode)new JsonObject { ["name"] = s, ["status"] = states[s], ["record_count"] = records[s].Count, ["duration_ms"] = 0,
                 ["error_code"] = states[s] == "complete" ? null : states[s] == "skipped" ? "not_collected" : "collection_incomplete" }).ToArray());

@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net.NetworkInformation;
+using System.Text.Json.Nodes;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 
@@ -14,6 +16,46 @@ public sealed class SnapshotCapture(string root, IDurableFiles files, IDirectory
         public bool Disabled { get; set; }
     }
     private Job? _job;
+    private Task<JsonObject?>? _localRead;
+    private CancellationTokenSource? _localStop;
+    private DateTimeOffset _nextLocalRead;
+    private JsonObject? _localHealth;
+
+    // Independent of the coordinator assignment. Never block event delivery on local ADSI or DFSR.
+    public JsonObject? LocalHealth(DateTimeOffset now, CancellationToken ct)
+    {
+        if (_localRead is { IsCompleted: true })
+        {
+            _localHealth = _localStop!.IsCancellationRequested ? null : _localRead.GetAwaiter().GetResult();
+            _localRead = null;
+            _localStop.Dispose();
+            _localStop = null;
+        }
+        if (_localRead is null && now >= _nextLocalRead)
+        {
+            _localStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _localStop.CancelAfter(TimeSpan.FromSeconds(30));
+            _nextLocalRead = now.AddMinutes(5);
+            _localRead = ReadLocalAsync(_localStop.Token);
+        }
+        return _localHealth?.DeepClone().AsObject();
+    }
+
+    private static async Task<JsonObject?> ReadLocalAsync(CancellationToken ct)
+    {
+        try
+        {
+            var host = IPGlobalProperties.GetIPGlobalProperties();
+            var request = DirectorySnapshotReader.LocalHealthRequest($"{host.HostName}.{host.DomainName}");
+            return await DirectorySnapshotReader.RunCollectorAsync(SnapshotPolicy.Ad, request, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is AgentException or IOException or OperationCanceledException
+            or System.ComponentModel.Win32Exception or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     private readonly Dictionary<string, DateTimeOffset> _retry = [];
     private readonly Dictionary<string, SnapshotStream> _streams = [];
     private readonly Dictionary<string, SnapshotFailure> _failures = [];
@@ -84,6 +126,9 @@ public sealed class SnapshotCapture(string root, IDurableFiles files, IDirectory
     public void Cancel(bool clearFailures = false)
     {
         if (clearFailures) _failures.Clear();
+        _localStop?.Cancel();
+        _localHealth = null;
+        _nextLocalRead = default;
         if (_job is { } job) Stop(job);
     }
 
@@ -95,6 +140,7 @@ public sealed class SnapshotCapture(string root, IDurableFiles files, IDirectory
     public void Dispose()
     {
         Cancel();
+        _localStop?.Dispose();
         if (_job is { } job)
         {
             // Observe failure and release the CTS after the reader has terminated, without blocking service shutdown.

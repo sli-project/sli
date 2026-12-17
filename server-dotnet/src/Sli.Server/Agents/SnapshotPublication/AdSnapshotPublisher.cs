@@ -28,6 +28,8 @@ public static class AdSnapshotPublisher
             await using (var c = Command(db, tx, "select pg_advisory_xact_lock(hashtext('sli_agent_ad_snapshot'),hashtext(@sid))", ("sid", transport.DomainSid))) await c.ExecuteNonQueryAsync(ct);
             await using (var c = Command(db, tx, "select id from domains where domain_sid=@sid and lower(fqdn)=@dns for update", ("sid", transport.DomainSid), ("dns", domainDns)))
                 domain = Convert.ToInt64(await c.ExecuteScalarAsync(ct) ?? throw new ProtocolException("agent_ad_domain_not_bound"));
+            if (prepared.Bundles.TryGetValue("ad_domain_health", out var health))
+                await AdPublicationPreparation.JoinLocalHealthAsync(db, tx, health, domain, ct);
             stage = "directory_import";
             foreach (var bundle in prepared.Bundles.Values) await ImportAsync(db, tx, domain, bundle, ct);
             var ids = new Dictionary<string, long>();
