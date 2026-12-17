@@ -33,6 +33,13 @@ internal sealed record Direct4624Projection(string IdentityHash, int EventKind, 
         var items = DirectNativeEvent.Data(row).Where(x=>x.Value is not null).ToDictionary(x=>x.Key,x=>x.Value is JsonValue v && v.TryGetValue<string>(out var text)?text:x.Value!.ToJsonString(),StringComparer.Ordinal);
         if (DcLdapAudit.Matches(kind, channel, provider) || DcKerberosCertificateAudit.Matches(kind, channel, provider))
             items.Clear();
+        if (kind == 8004 && channel == DcCursor.Ntlm && provider == "Microsoft-Windows-Security-Netlogon")
+        {
+            // Use the same account dimensions as credential validation. The DC is the recorder.
+            if (items.Remove("UserName", out var account)) items["TargetUserName"] = account;
+            if (items.Remove("DomainName", out var domain)) items["TargetDomainName"] = domain;
+            if (items.TryGetValue("SChannelName", out var peer)) items["TargetServerName"] = peer;
+        }
         string? logonType=items.GetValueOrDefault("LogonType");
         // event_facts_for_event.pick: missing values are null, strings are
         // stripped and limited in Unicode code points, never rejected globally.

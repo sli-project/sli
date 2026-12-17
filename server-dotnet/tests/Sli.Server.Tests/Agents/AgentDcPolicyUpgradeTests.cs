@@ -29,6 +29,38 @@ public sealed class AgentDcPolicyUpgradeTests
         AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true), agent["id"]!.ToString(), EventCatalog.Load());
 
     [Fact]
+    public void CheckIn_subscribes_confirmed_controllers_once_without_changing_windows_consent()
+    {
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        Assert.False(AgentEnrollmentService.NeedsNtlmSubscription(agent));
+        agent["rights_probe"] = new JsonObject { ["windows_product_type"] = "LanmanNT" };
+        Assert.Null(AgentEnrollmentService.UpgradeDcPolicy(agent, ["ntlm_dc"], subscribeNtlm: true));
+        var updated = AgentEnrollmentService.UpgradeDcPolicy(agent, [], subscribeNtlm: true)!;
+        Assert.True(JsonNode.DeepEquals(agent["collection_policy"], updated["collection_policy"]));
+        Assert.Null(AgentEnrollmentService.UpgradeDcPolicy(updated, [], subscribeNtlm: true));
+        Assert.Null(AgentEnrollmentService.UpgradeDcPolicy(updated, []));
+        var catalog = EventCatalog.Load();
+        AdDcConfig Read(bool current)
+        {
+            var response = AgentClientPolicy.CheckIn(updated, false, dcAuditClientV1: true, optionalLogs: true,
+                ntlm: true, ntlmAudit: current);
+            var policy = AgentPolicy.Parse(response, updated["id"]!.ToString(), catalog);
+            return AdDcConfig.Parse(policy.AdDc, catalog);
+        }
+        var legacy = Read(false);
+        Assert.True(legacy.Channels[DcCursor.Ntlm]);
+        Assert.Contains(8004, legacy.AllowEventIds!);
+        Assert.Empty(legacy.AllowEventIds!.Intersect([8001, 8002, 8003]));
+        var current = Read(true);
+        Assert.True(current.Channels[DcCursor.Ntlm]);
+        Assert.Equal("saved", current.ChannelGenerations["Security"]);
+        Assert.Empty(new[] { 4776, 8001, 8002, 8003, 8004 }.Except(current.AllowEventIds!));
+        Assert.DoesNotContain(4022, current.AllowEventIds!);
+        agent["assigned_modules"]![0]!["config"]!["channels"]![DcCursor.Ntlm] = false;
+        Assert.Null(AgentEnrollmentService.UpgradeDcPolicy(agent, [], subscribeNtlm: true));
+    }
+
+    [Fact]
     public async Task Startup_upgrades_revision_six_once_and_retains_signed_history()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -89,6 +121,27 @@ public sealed class AgentDcPolicyUpgradeTests
         Assert.False(dc.Channels[DcAuditPlan.DnsServer]);
         Assert.Empty(dc.AllowEventIds!.Intersect(DcAuditPlan.ExplicitEventIds));
         Assert.Empty(new[] { 4907, 4616, 4906, 4704, 4705, 4912, 4794, 104, 5136, 5137, 5141, 1104 }.Except(dc.AllowEventIds!));
+        await row.DisposeAsync();
+
+        await using var check = await db.BeginTransactionAsync(ct);
+        await using var confirm = new NpgsqlCommand("""
+            update sli_agents set rights_probe=rights_probe || '{"windows_product_type":"LanmanNT"}'::jsonb where id=@id
+            """, db, check);
+        confirm.Parameters.AddWithValue("id", id);
+        await confirm.ExecuteNonQueryAsync(ct);
+        var service = new AgentClientControlService(new AgentControlAudit(), TimeProvider.System);
+        var identity = new Sli.Server.Agents.AgentIdentity(id, id, id.ToString("N") + id.ToString("N"), "active");
+        foreach (bool capable in new[] { false, true, true })
+        {
+            var wire = await service.CheckInAsync(db, check, identity, ct, dcAuditClientV1: true,
+                optionalLogs: true, ntlm: capable, ntlmAudit: capable);
+            var delivered = AgentPolicy.Parse(wire, id.ToString(), EventCatalog.Load());
+            Assert.Equal(capable ? 8 : 7, delivered.Revision);
+            var subscription = AdDcConfig.Parse(delivered.AdDc, EventCatalog.Load());
+            Assert.Equal(capable, subscription.Channels.GetValueOrDefault(DcCursor.Ntlm));
+            Assert.All(DcAuditPlan.NtlmAuditEvents, code => Assert.Equal(capable, subscription.AllowEventIds!.Contains(code)));
+        }
+        await check.CommitAsync(ct);
     }
 
     [Fact]

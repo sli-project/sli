@@ -49,7 +49,8 @@ internal static class DirectNpsEntities
         if(service is not null && channel=="System" && kind is 7035 or 7036 or 7040 or 7045)entities.Add(new("service","service:"+UnicodeLower.Lower(service),service,"target",true,false,new JsonObject{["risk_tier"]="contextual"}));
         string? task=Clean(Pick("TaskName","TaskNamePath"));if(task is not null)entities.Add(new("scheduled_task","task:"+UnicodeLower.Lower(task),task,"target",true,false,new JsonObject{["risk_tier"]="contextual"}));
         string? target=Clean(Pick("TargetServerName","ServiceName"));
-        if(target is not null and not ("-" or "localhost") && channel=="Security" && kind is 4648 or 4769) {
+        if(target is not null and not ("-" or "localhost") && (channel=="Security" && kind is 4648 or 4769
+            || channel==Sli.Agent.Core.DcCursor.Ntlm && kind==8004)) {
             var lower=UnicodeLower.Lower(target);
             entities.Add(new("asset","server:"+lower,target,"target",true,false,new JsonObject{["risk_tier"]=lower.StartsWith("dc",StringComparison.Ordinal)||lower.Contains("domain controller",StringComparison.Ordinal)?"critical":"normal"}));
         }
