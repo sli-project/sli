@@ -423,15 +423,16 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
         bool kerberosLive = false, bool skipFreshKerberos = false)
     {
         var scope=PasswordScope.Read(source["scope"]);bool snapshot=scope.PluginId=="sli.ad-snapshot";var policy=new IdentityAttackPolicy();var enabled=new HashSet<string>();
+        // Migration 633 extends the policy allowlist. Earlier schemas reject these rules and abort the transaction.
+        bool directoryDefaults = !snapshot && !kerberosLive && (await sql.Rows("""
+            select exists(select 1 from public.schema_migrations where version=633 and name='directory_defaults') as directory_defaults
+            """, ct)).Single().Flag("directory_defaults");
         foreach (var rule in IdentityAttacks.Rules.Keys.Where(rule => kerberosLive ? IdentityAttacks.IsRoasting(rule)
             : (rule == "qw.ad-preauth-disabled") == snapshot))
         {
+            if (!directoryDefaults && rule is IdentityAttacks.DcSync or IdentityAttacks.NewAdmin) continue;
             var definition = IdentityAttacks.PolicyDefinition(scope, rule, policy);
-            // These rules require an explicitly admitted execution. The default-policy
-            // function rejects unknown selectors and aborts the whole source transaction.
-            bool admitted = rule is IdentityAttacks.DcSync or IdentityAttacks.NewAdmin
-                ? (await EnabledPolicies(sql, rule, definition["source_selector"]!["execution"]!.AsObject(), ct)).Count > 0
-                : skipFreshKerberos && IdentityAttacks.IsRoasting(rule)
+            bool admitted = skipFreshKerberos && IdentityAttacks.IsRoasting(rule)
                 ? (await sql.Rows(LiveAdmission, ct, ("id", DetectionSignal.PolicyId(definition["source_selector"]!["execution"]!.AsObject())))).Single().Flag("enabled")
                 : await Admit(sql, definition, ct);
             if (admitted) enabled.Add(rule);

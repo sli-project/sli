@@ -102,6 +102,7 @@ public class DetectionProducerTests
         {
             ct.ThrowIfCancellationRequested();Queries.Add(query);var p=args.ToDictionary(a=>a.Item1,a=>a.Item2);List<JsonObject> rows=[];
             if(query.Contains("to_regprocedure('public.semantic_import_progress320()')",StringComparison.Ordinal))rows=[new(){["ready"]=ImportProgress is not null}];
+            else if(query.Contains("as directory_defaults",StringComparison.Ordinal))rows=[new(){["directory_defaults"]=true}];
             else if(query.Contains("select public.semantic_import_progress320()",StringComparison.Ordinal))rows=[new(){["progress"]=ImportProgress?.DeepClone()}];
             else if(query.Contains("ensure_default_qw_policy",StringComparison.Ordinal)){var def=JsonNode.Parse((string)p["definition"]!)!.AsObject();Policies[(string)p["id"]!]=def;rows=[new(){["enabled"]=Enabled}];}
             else if(query.Contains("semantic_event_source355",StringComparison.Ordinal)){
