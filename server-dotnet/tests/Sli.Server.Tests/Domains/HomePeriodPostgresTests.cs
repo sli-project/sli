@@ -4,8 +4,12 @@ using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using Sli.Server.Access;
+using AdJson = Sli.Server.Ad.AdJson;
+using AdReportStore = Sli.Server.Ad.AdReportStore;
+using Sli.Server.Entities;
 using Sli.Server.Auth;
 using Sli.Server.Domains;
 using GpoJson = Sli.Server.Gpo.GpoJson;
@@ -22,6 +26,208 @@ namespace Sli.Server.Tests.Domains;
 
 public sealed partial class HomeSummaryEndpointTests
 {
+    [Fact]
+    public Task Context_preserves_security_clocks_and_scoped_checks() => ContextAsync(false, securityHistory: true);
+
+    [Fact(Explicit = true)]
+    public Task Context_with_fourteen_security_partitions() => ContextAsync(true, securityHistory: true);
+
+    private sealed class ContextTimings : ILogger<HomeSummaryService>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel level) => true;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception? error, Func<TState, Exception?, string> format)
+            => TestContext.Current.TestOutputHelper!.WriteLine(format(state, error));
+    }
+
+    private static async Task CheckSecurityContext(NpgsqlConnection db, IPostgresConnectionFactory connections,
+        bool volume, DateTimeOffset end, Func<Task<JsonObject>> reference, Func<Task<JsonObject>> read, CancellationToken ct)
+    {
+        var output = TestContext.Current.TestOutputHelper!;
+        var boundary = new DateTimeOffset(end.UtcDateTime.Date, TimeSpan.Zero).AddDays(-14);
+        await using var seed = new NpgsqlCommand("""
+            insert into sli_agents(id,host_id,key_fingerprint,registration_host_name,assigned_modules)
+            values(gen_random_uuid(),gen_random_uuid(),repeat('a',64),'dc01.example.test','[{"module_id":"sli.windows.ad-dc","enabled":true}]');
+            insert into domains(id,forest_id,fqdn) select 2,forest_id,'other.example.test' from domains where id=1;
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields,source_sha256,evidence_role)
+            values(1,998001,@end,4625,2,'dc02','{}','{}','{}',sha256('other'::bytea),'primary');
+            insert into finding_evidence_refs(finding_id,installation_id,plugin_id,source_instance_id,source_generation,collection_scope_id,storage_kind,native_id,sha256)
+            values(2,gen_random_uuid(),'sli.file-audit','test-source','gen-1','root-1','file_audit_observation',repeat('1',64),repeat('f',64));
+            insert into semantic_suppressions(semantic_type,scope_kind,scope_value,kind,finding_id,responsible_user_id,reason,created_at,expires_at,created_by)
+            values('semantic.qw.privileged-group-addition','finding','3','risk_acceptance',3,901,'Synthetic acceptance',now(),now()+interval '1 day','synthetic');
+            select create_event_storage_partitions(@boundary::date,@end::date);
+            select create_event_storage_partitions((@boundary-interval '1 day')::date,(@boundary-interval '1 day')::date);
+            select create_event_storage_partitions((@boundary-interval '1 month')::date,(@boundary-interval '1 month')::date);
+            select create_failed_logon_partitions535(@end::date);
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            select day::date,sha256(n::text::bytea),4776,1,'dc01','{"$server_id":900001,"$channel":"Security"}','{}',7,day,day+n*interval '1 millisecond'
+            from (values (@boundary-interval '1 day'),(@boundary-interval '1 month'),(@boundary)) days(day)
+            cross join generate_series(1,@groups) n;
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,target,actor,computer,method,outcome,fields)
+            select n,at_utc,kind,1,@disabled,sid,'dc01',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","LogonType":"2"}','{}','{}'
+            from (values (-1,@boundary-interval '1 month',4725,null),(-2,@boundary-interval '10 hours',4624,@disabled),
+                (-3,@boundary-interval '9 hours',4624,@service),(-4,@boundary+interval '1 hour',4776,null),
+                (1,@end+interval '1 minute',4776,null)) f(n,at_utc,kind,sid);
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,attempts,first_at,last_at,samples)
+            values(date_trunc('hour',@end),1,900001,'dc01',4625,'192.0.2.1',4,@end,@end,'[]');
+            """, db) { CommandTimeout = 0 };
+        seed.Parameters.AddWithValue("end", end);
+        seed.Parameters.AddWithValue("boundary", boundary);
+        seed.Parameters.AddWithValue("groups", volume ? 60000 : 128);
+        seed.Parameters.AddWithValue("disabled", "S-1-5-21-100000001-200000002-300000003-1004");
+        seed.Parameters.AddWithValue("service", "S-1-5-21-100000001-200000002-300000003-1006");
+        await seed.ExecuteNonQueryAsync(ct);
+
+        if (volume)
+        {
+            // The clean install preallocates a month ahead. This fixture
+            // covers fourteen complete UTC days and the current partial day.
+            await using var days = new NpgsqlCommand("""
+                do $$ declare child regclass; begin
+                    for child in select inhrelid::regclass from pg_inherits
+                        where inhparent='event_hot'::regclass and inhrelid::regclass::text >
+                            'event_hot_d'||to_char(current_date,'YYYYMMDD')
+                    loop
+                        execute format('alter table event_hot detach partition %s',child);
+                    end loop;
+                end $$;
+                """, db) { CommandTimeout = 0 };
+            await days.ExecuteNonQueryAsync(ct);
+        }
+
+        // Stage high-volume days before ATTACH, so PostgreSQL builds the
+        // installed indexes in bulk. Only non-change events use this path.
+        int perDay = volume ? 600000 : 256;
+        for (int day = 0; day < 14; day++)
+        {
+            var start = boundary.AddDays(day);
+            string table = volume ? "fixture_hot_" + start.ToString("yyyyMMdd", CultureInfo.InvariantCulture) : "event_hot";
+            string stage = volume ? $"""
+                alter table event_hot detach partition event_hot_d{start.ToString("yyyyMMdd", CultureInfo.InvariantCulture)};
+                create unlogged table {table} (like event_hot including defaults including generated including constraints);
+                """ : "";
+            string attach = volume ? $"""
+                alter table event_hot attach partition {table} for values from ('{HomeWindow.Iso(start)}') to ('{HomeWindow.Iso(start.AddDays(1))}');
+                """ : "";
+            await using var fill = new NpgsqlCommand($$"""
+                {{stage}}
+                insert into {{table}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select @offset+n,@day+(n-1)*interval '24 hours'/@rows,4776,1,'dc01',
+                    '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+                from generate_series(1,@rows) n;
+                {{attach}}
+                """, db) { CommandTimeout = 0 };
+            fill.Parameters.AddWithValue("offset", day * perDay);
+            fill.Parameters.AddWithValue("day", start);
+            fill.Parameters.AddWithValue("rows", perDay);
+            await fill.ExecuteNonQueryAsync(ct);
+            if (volume) output.WriteLine($"Loaded Security day {day + 1}");
+        }
+        await using (var analyze = new NpgsqlCommand("analyze event_hot; analyze event_cold_daily; analyze event_cold_facts", db) { CommandTimeout = 0 })
+            await analyze.ExecuteNonQueryAsync(ct);
+
+        await using var reader = await connections.OpenAsync(ct);
+        var oldSql = $"""
+            select server_id,max(last_seen_utc) as last_security_event_utc from (
+                select server_id,last_seen_utc from ({EntityShortSql.Source("$3::timestamptz")}) e
+                where domain_id=$1 and server_id=any($2) and channel='Security'
+                union all select server_id,last_at from failed_logon_counts where domain_id=$1 and server_id=any($2)
+            ) clocks group by server_id
+            """;
+        var sql = AdReportStore.SecurityClocksSql(true);
+        Task<List<JsonObject>> Clocks(string statement) =>
+            AdJson.ReadAsync(reader, statement, ct, 1L, new long[] { 900001 }, boundary);
+        var timer = Stopwatch.StartNew();
+        var before = Assert.Single(await Clocks(oldSql));
+        output.WriteLine($"Original clock {timer.Elapsed.TotalMilliseconds:F2} ms");
+        timer.Restart();
+        var after = Assert.Single(await Clocks(sql));
+        output.WriteLine($"Indexed clock {timer.Elapsed.TotalMilliseconds:F2} ms");
+        Assert.True(JsonNode.DeepEquals(before, after));
+        Assert.Equal(end, after.Stamp("last_security_event_utc"));
+        var coverage = await AdReportStore.DomainChangesCollectionAsync(reader, 1, null, ct);
+        Assert.Equal(end, Assert.Single(coverage["controllers"]!.AsArray()).Stamp("last_security_event_utc"));
+        var plan = Assert.Single(await Clocks("explain (analyze,buffers,timing off,format json) " + sql));
+        var explain = JsonNode.Parse(plan["QUERY PLAN"]!.ToString())![0]!;
+        var root = explain["Plan"]!;
+        output.WriteLine($"Clock planning {explain["Planning Time"]} ms, execution {explain["Execution Time"]} ms, buffers {root["Shared Hit Blocks"]} hits, {root["Shared Read Blocks"]} reads");
+        Assert.True(root.Number("Shared Hit Blocks") + root.Number("Shared Read Blocks") < 500, root.ToJsonString());
+        static IEnumerable<JsonNode> Nodes(JsonNode node)
+        {
+            yield return node;
+            foreach (var child in node["Plans"]?.AsArray().OfType<JsonNode>() ?? [])
+                foreach (var descendant in Nodes(child)) yield return descendant;
+        }
+        Assert.DoesNotContain(Nodes(root), node => node["Relation Name"] is not null &&
+            node.Number("Actual Rows") + node.Number("Rows Removed by Filter") >= perDay);
+
+        var args = new Dictionary<string, object?> { ["ids"] = new long[] { 1 }, ["since"] = end.AddHours(-3), ["now"] = end };
+        var repository = new HomeSummaryRepository(connections);
+        var scalar = Assert.Single(await repository.ReadAsync(HomePeriodSql.SincePreviousLoginProjected, args, ct));
+        Assert.True(JsonNode.DeepEquals(scalar, Assert.Single(await repository.ReadAsync(HomePeriodSummary.ContextDelta, args, ct))));
+        Assert.InRange(scalar.Number("new_count"), 880, 882);
+
+        async Task Compare(string state)
+        {
+            var baseline = await reference();
+            var warm = await read();
+            Assert.True(JsonNode.DeepEquals(baseline, warm), $"Before {baseline}\nAfter {warm}");
+            Assert.Equal(state, warm["changes"].Text("state"));
+            Assert.Empty(warm["weak_spots"]!["failed"]!.AsArray());
+            Assert.Contains(warm["weak_spots"]!["items"]!.AsArray(), item => item.Text("id")!.Contains("disabled_logon", StringComparison.Ordinal));
+            Assert.Contains(warm["weak_spots"]!["items"]!.AsArray(), item => item.Text("id")!.Contains("service_interactive_logon", StringComparison.Ordinal));
+            Assert.Equal(scalar.Number("new_count"), warm["since_previous_login"].Number("new_count"));
+            if (!volume) return;
+            for (int i = 0; i < 3; i++)
+            {
+                timer.Restart();
+                var result = await read();
+                timer.Stop();
+                output.WriteLine($"{state} context {timer.Elapsed.TotalMilliseconds:F2} ms");
+                Assert.True(JsonNode.DeepEquals(baseline, result));
+                Assert.True(timer.Elapsed <= TimeSpan.FromSeconds(1), timer.Elapsed.ToString());
+            }
+        }
+        await Compare("not_collected");
+        await using var change = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,computer,method,outcome,fields)
+            values(9999999,@end-interval '20 minutes',4720,1,'test-admin','test-user','dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}')
+            """, db);
+        change.Parameters.AddWithValue("end", end);
+        await change.ExecuteNonQueryAsync(ct);
+        await Compare("available");
+        if (volume) return;
+
+        // Give each source its own controller so a newer failure cannot
+        // conceal a missing clock, a moved boundary or a shadowed fact.
+        await using var sources = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            values(70001,@cut,4776,1,'hot','{"$server_id":11,"$channel":"Security"}','{}','{}'),
+                  (70002,@cut,4776,2,'other','{"$server_id":14,"$channel":"Security"}','{}','{}'),
+                  (70003,@cut,4776,1,'quiet','{"$server_id":14,"$channel":"System"}','{}','{}'),
+                  (70004,@cut-interval '1 hour',4776,1,'quiet','{"$server_id":14,"$channel":"Security"}','{}','{}');
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            values(70001,@cut+interval '4 hours',4776,1,'late','{"$server_id":12,"$channel":"Security"}','{}','{}'),
+                  (70005,@cut+interval '2 hours',4776,1,'late','{"$server_id":12,"$channel":"Security"}','{}','{}'),
+                  (70001,@cut-interval '3 hours',4776,1,'cold','{"$server_id":15,"$channel":"Security"}','{}','{}');
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            select stamp::date,sha256('daily'::bytea),4776,1,'daily','{"$server_id":13,"$channel":"Security"}','{}',3,
+                stamp-interval '1 hour',stamp
+            from (values (@cut-interval '2 hours'),(@cut+interval '2 hours')) d(stamp)
+            """, db);
+        sources.Parameters.AddWithValue("cut", boundary);
+        await sources.ExecuteNonQueryAsync(ct);
+        var clocks = (await AdJson.ReadAsync(reader, AdReportStore.SecurityClocksSql(false), ct,
+            1L, new long[] { 11, 12, 13, 14, 15 }, boundary)).ToDictionary(row => row.Number("server_id"));
+        Assert.Equal(boundary, clocks[11].Stamp("last_security_event_utc"));
+        Assert.Equal(boundary.AddHours(2), clocks[12].Stamp("last_security_event_utc"));
+        Assert.Equal(boundary.AddHours(-2), clocks[13].Stamp("last_security_event_utc"));
+        Assert.Null(clocks[14]["last_security_event_utc"]);
+        Assert.Equal(boundary.AddHours(-3), clocks[15].Stamp("last_security_event_utc"));
+    }
+
     [Theory]
     [InlineData("en", "Password guessing against an account · Failed attempts: 18")]
     [InlineData("ru", "Подбор пароля к учётной записи · Неудачные попытки: 18")]

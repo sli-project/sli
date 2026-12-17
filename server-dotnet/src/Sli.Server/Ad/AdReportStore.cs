@@ -2,7 +2,6 @@ using System.Data;
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Access;
-using Sli.Server.Entities;
 using Sli.Server.Infrastructure;
 using Sli.Server.Storage.EventReports;
 using static Sli.Server.Ad.AdJson;
@@ -138,6 +137,34 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
         return rows[0]["delivering"]!.GetValue<bool>();
     }
 
+    // Probe each controller independently, including quiet ones. The daily
+    // constraint keeps last_seen_utc within day, so the newest day wins.
+    internal static string SecurityClocksSql(bool countedFailures) => $"""
+        select dc.server_id, greatest(
+            (select h.time_created_utc from event_hot h
+             where h.domain_id=$1 and (h.method->>'$server_id')::bigint=dc.server_id
+               and h.method->>'$channel'='Security' and h.time_created_utc>=$3
+             order by h.time_created_utc desc limit 1),
+            (select d.last_seen_utc from event_cold_daily d
+             where d.domain_id=$1 and (d.method->>'$server_id')::bigint=dc.server_id
+               and d.method->>'$channel'='Security' and d.day<($3::timestamptz at time zone 'UTC')::date
+             order by d.day desc,d.last_seen_utc desc limit 1),
+            (select h.time_created_utc from event_cold_facts h
+             where h.domain_id=$1 and (h.method->>'$server_id')::bigint=dc.server_id
+               and h.method->>'$channel'='Security'
+               -- Keep the hot duplicate check correlated. A hashed NOT EXISTS
+               -- under OR can build a set of every retained event ID.
+               and (h.time_created_utc<$3 or (select 1 from event_hot hot
+                    where hot.event_id=h.event_id and hot.time_created_utc>=$3 limit 1) is null)
+             order by h.time_created_utc desc limit 1)
+            {(countedFailures ? """
+            ,(select c.last_at from public.failed_logon_counts c
+              where c.domain_id=$1 and c.server_id=dc.server_id order by c.last_at desc limit 1)
+            """ : "")}
+        ) as last_security_event_utc
+        from unnest($2::bigint[]) dc(server_id)
+        """;
+
     internal static async Task<JsonObject> DomainChangesCollectionAsync(NpgsqlConnection db, long domain, IConfiguration? config, CancellationToken ct)
     {
         var registrations = await AdJson.ReadAsync(db, $"""
@@ -166,24 +193,9 @@ public sealed class AdReportStore(IPostgresConnectionFactory connections,IEventR
         if (controllers.Length > 0)
         {
             var ids = controllers.Select(row => row.Int("server_id")).ToArray();
-            var source = $"""
-                select event.server_id, event.last_seen_utc
-                from ({EntityShortSql.Source("$3::timestamptz")}) event
-                where event.domain_id=$1 and event.server_id=any($2) and event.channel='Security'
-                """;
             var countedFailures = await AdJson.ReadAsync(db, "select to_regclass('public.failed_logon_counts') is not null as present", ct);
-            if (countedFailures[0]["present"]!.GetValue<bool>())
-                source += """
-
-                    union all
-                    select server_id, last_at from public.failed_logon_counts
-                    where domain_id=$1 and server_id=any($2)
-                    """;
-            var clocks = await AdJson.ReadAsync(db, $"""
-                select event.server_id, max(event.last_seen_utc) as last_security_event_utc
-                from ({source}) event
-                group by event.server_id
-                """, ct, domain, ids, EventReadService.ShortBoundary(config).UtcDateTime);
+            var clocks = await AdJson.ReadAsync(db, SecurityClocksSql(countedFailures[0]["present"]!.GetValue<bool>()),
+                ct, domain, ids, EventReadService.ShortBoundary(config).UtcDateTime);
             var lastEvents = clocks.ToDictionary(row => row.Int("server_id"));
             foreach (var controller in controllers)
             {
