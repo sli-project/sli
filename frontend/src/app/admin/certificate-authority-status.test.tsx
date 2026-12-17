@@ -35,12 +35,16 @@ describe("CA header diagnostics", () => {
   it.each(["ru", "en"] as const)("previews both steps, allows cancellation and explicitly stops (%s)", async locale => {
     setLocale(locale);
     let current = plan;
-    const preview = vi.spyOn(api, "previewCertificateAuthority").mockImplementation(async input =>
-      ({ ...current, can_apply: input.action !== "inspect" }));
+    const preview = vi.spyOn(api, "previewCertificateAuthority").mockImplementation(async input => {
+      if (input.expected_revision !== current.revision) throw new Error("409");
+      return { ...current, can_apply: input.action !== "inspect" };
+    });
     const apply = vi.spyOn(api, "applyCertificateAuthority").mockImplementation(async input => {
+      if (input.expected_revision !== current.revision) throw new Error("409");
       current = input.action === "probe" ? { ...plan, ...observed, state: "available", can_subscribe: true }
-        : input.action === "subscribe" ? { ...plan, state: "waiting", can_probe: false, subscribed: true, can_stop: true } : plan;
-      return { status: "saved", subscribed: current.subscribed };
+        : input.action === "subscribe" ? { ...plan, revision: 7, state: "waiting", can_probe: false, subscribed: true, can_stop: true }
+        : { ...plan, revision: 8 };
+      return { status: "saved", subscribed: current.subscribed, revision: current.revision };
     });
     mount();
     await screen.findByText(t("agents.ca.off"));
@@ -60,11 +64,14 @@ describe("CA header diagnostics", () => {
       await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
       fireEvent.click(button);
       await screen.findByText(t(help));
-      expect(preview).toHaveBeenCalledWith({ ...request, action });
+      const expected = { ...request, expected_revision: current.revision, action };
+      expect(preview).toHaveBeenCalledWith(expected);
       fireEvent.click(screen.getByText(t(save)));
-      await waitFor(() => expect(apply).toHaveBeenCalledWith({ ...request, action, plan_sha256: plan.plan_sha256 }));
+      await waitFor(() => expect(apply).toHaveBeenCalledWith({ ...expected, plan_sha256: plan.plan_sha256 }));
     }
     await screen.findByText(t("agents.ca.off"));
+    expect(preview).toHaveBeenLastCalledWith({ ...request, expected_revision: 8, action: "inspect" });
+    expect(screen.queryByRole("alert")).toBeNull();
     expect(apply).toHaveBeenCalledTimes(3);
   });
 

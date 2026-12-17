@@ -167,6 +167,8 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         if (rights.Length > 0) data["$replication_rights"] = string.Join(',', rights);
         if (meaning.Fields.Any(f => f.Sources.Any(s => s.StartsWith("$task_", StringComparison.Ordinal))))
             TaskFields(data);
+        if (meaning.EventId is 4870 or 4886 or 4887)
+            CertificateFields(data, meaning);
         string? Pick(IEnumerable<string> keys, int length) => keys.Select(k => Bound(data.GetValueOrDefault(k), length))
             .FirstOrDefault(value => value is not null);
         string? Account(string[] keys, string[] domainKeys)
@@ -255,6 +257,30 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         // surrogate pair; host text stays data and is never interpreted here.
         string result = string.Concat(value.EnumerateRunes().Where(r => r.Value != 0).Take(length).Select(r => r.ToString()));
         return result.Length == 0 ? null : result;
+    }
+
+    private static void CertificateFields(Dictionary<string, string> data, EventStorageDefinition meaning)
+    {
+        static string Clean(string text) => string.Concat(text.Where(c => !char.IsControl(c)));
+
+        foreach (var field in meaning.Fields)
+        {
+            foreach (string source in field.Sources)
+                if (data.TryGetValue(source, out var raw)) data[source] = Clean(raw);
+
+            if (field.Name != "TemplateName" || field.Sources.Any(key => Bound(data.GetValueOrDefault(key), field.MaxLength) is not null)
+                || !data.TryGetValue("Attributes", out var attributes)) continue;
+
+            const string prefix = "CertificateTemplate:";
+            foreach (var line in attributes.AsSpan().EnumerateLines())
+            {
+                var attribute = line.TrimStart();
+                if (!attribute.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    || Bound(Clean(attribute[prefix.Length..].ToString()), field.MaxLength) is not { } name) continue;
+                data[field.Name] = name;
+                break;
+            }
+        }
     }
 
     private static void TaskFields(Dictionary<string, string> data)
