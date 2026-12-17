@@ -1123,7 +1123,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct);
-        var upgrade = await fixture.RollbackAfterAsync(627, ct);
+        var rolledBack = await fixture.RollbackAfterAsync(627, ct);
         var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
         await using var db = await fixture.Pg.OpenAsync(ct);
         await using var seed = new NpgsqlCommand("""
@@ -1145,7 +1145,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             """, db);
         seed.Parameters.AddWithValue("end", end);
         await seed.ExecuteNonQueryAsync(ct);
-        await fixture.Pg.ApplyMigrationsAsync(upgrade, ct);
+        await fixture.Pg.ApplyMigrationsAsync(rolledBack.Reverse(), ct);
         var plans = new PlannedConnections(fixture);
         await using var host = await StartOverviewHost(plans);
         async Task<JsonObject> Read(string part, string filter = "")
