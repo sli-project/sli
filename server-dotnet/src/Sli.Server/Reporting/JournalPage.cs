@@ -1927,25 +1927,22 @@ internal static partial class JournalPage
     private static string ServiceControl(string channel, string provider, string eventCode, bool workstation = false) =>
         $"({channel}='System' and {provider}='Service Control Manager' and {eventCode} in ({(workstation ? "7035,7036" : ServiceControlCodes)}))";
 
+    // This is a candidate filter. Check all principal markers in one pass instead
+    // of expanding every logon into rows. The scoped journal_service expression
+    // still classifies the resolved account and rejects substring matches.
     private static string ServiceFocus(string authentication, bool workstation) => $$"""
         ((h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
               and (h.event_kind in (4688,4625,4672,4776)
                 or (h.event_kind=4624 and nullif(h.fields->>'TargetLogonId','') not in ('-','0x0'))
                 or (h.event_kind=any({{authentication}}) and (
                     coalesce(h.outcome->>'LogonType',h.method->>'LogonType',h.fields->>'LogonType')='5'
-                    or lower(h.method#>>'{$principals,TargetDomainName}')='nt virtual machine'
-                    or lower(h.method#>>'{$principals,SubjectDomainName}')='nt virtual machine'
-                    or exists (
-                        select 1 from unnest(array[h.actor,h.target,
-                            h.method#>>'{$principals,TargetUserName}',h.method#>>'{$principals,SubjectUserName}',
-                            h.method#>>'{$principals,TargetUserSid}',h.method#>>'{$principals,TargetSid}',
-                            h.method#>>'{$principals,SubjectUserSid}']) principal(value)
-                        where right(split_part(btrim(value),'@',1),1)='$'
-                            or btrim(value) in ('S-1-5-18','S-1-5-19','S-1-5-20')
-                            or starts_with(btrim(value),'S-1-5-83-')
-                            or starts_with(lower(btrim(value)),'nt virtual machine'||chr(92))
-                            or lower(btrim(value)) in ('system','система','nt authority'||chr(92)||'system','nt authority'||chr(92)||'система')
-                    )
+                    or lower(concat_ws(chr(10),h.actor,h.target,
+                        h.method#>>'{$principals,TargetDomainName}',h.method#>>'{$principals,SubjectDomainName}',
+                        h.method#>>'{$principals,TargetUserName}',h.method#>>'{$principals,SubjectUserName}',
+                        h.method#>>'{$principals,TargetUserSid}',h.method#>>'{$principals,TargetSid}',
+                        h.method#>>'{$principals,SubjectUserSid}'))
+                        like any(array['%$%','%s-1-5-18%','%s-1-5-19%','%s-1-5-20%','%s-1-5-83-%',
+                                       '%nt virtual machine%','%system%','%система%'])
                 ))))
          or {{ServiceControl("h.method->>'$channel'", "h.method->>'$provider'", "h.event_kind", workstation)}}
          or lower(h.method->>'$channel') like '%taskscheduler%')

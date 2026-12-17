@@ -1,0 +1,49 @@
+name: Test signed flat APT repository
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/apt/**'
+      - '.github/workflows/apt-flat-test.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref_type == 'branch'
+    uses: ./.github/workflows/beta-kit-build.yml
+    with:
+      commit: ${{ github.sha }}
+      branch_build: ${{ github.ref != 'refs/heads/main' }}
+      upload_artifact: true
+
+  apt-test:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: sli-debian-beta-kit-${{ needs.build.outputs.commit }}
+          path: ${{ runner.temp }}/sli-beta-kit
+      - name: Build the flat repository from the verified Debian kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils gnupg
+          cd "$RUNNER_TEMP/sli-beta-kit"
+          sha256sum sli-debian-beta-kit.tar.gz | cmp - SHA256SUMS
+          mkdir debs
+          tar -xzf sli-debian-beta-kit.tar.gz -C debs --strip-components=1 \
+            --wildcards --no-wildcards-match-slash -- 'sli-debian-beta-kit/*.deb'
+          bash "$GITHUB_WORKSPACE/deploy/apt/build-repo.sh" debs repo
+          bash "$GITHUB_WORKSPACE/deploy/apt/test-build-repo.sh" repo
+      - name: Resolve sli on Debian 13 and reject tampered indexes
+        shell: bash
+        run: bash deploy/apt/test-apt.sh "$RUNNER_TEMP/sli-beta-kit/repo"
