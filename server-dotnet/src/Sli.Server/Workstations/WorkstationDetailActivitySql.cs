@@ -148,24 +148,20 @@ internal static partial class WorkstationActivityReader
 
     private static string DetailProgramCoverage(string hot, string cold, string scope, Func<string, string> groupLaunches)
     {
-        // Full covered days use their summaries. A rolling window can cut
-        // through a covered day, so probe just the requested portion at
-        // either edge. An over-budget probe contributes stored variants.
-        string Raw(string columns, string tail) => $$"""
+        // Read uncovered days and clipped edges in station/time index order.
+        // Only one storage branch applies per day. One extra launch signals overflow.
+        string columns = scope + "h.event_id as id,h.time_created_utc as first_seen_utc,h.actor,h.method,h.fields";
+        const string readLimit = "order by h.time_created_utc,h.event_id limit d.probe_limit+1";
+        string raw = $$"""
             (select {{columns}} {{hot}} and not d.cold
                 and h.time_created_utc>=greatest(@p3,({{ProgramRawStart}}) at time zone 'UTC')
                 and h.time_created_utc<@p2
-                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at {{tail}})
+                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at {{readLimit}})
             union all
             (select {{columns}} {{cold}} and d.cold
                 and h.time_created_utc>=({{ProgramRawStart}}) at time zone 'UTC' and h.time_created_utc<@p2
-                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at {{tail}})
+                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at {{readLimit}})
             """;
-        // Keep the probe on the station/time index instead of walking the
-        // program bucket index and fetching heap pages in executable order.
-        string probe = Raw("h.time_created_utc,h.event_id",
-            "order by h.time_created_utc,h.event_id offset d.probe_limit limit 1");
-        string raw = Raw(scope + "h.event_id as id,h.time_created_utc as first_seen_utc,h.actor,h.method,h.fields", "");
         return $$"""
         program_summaries as materialized (
             select s.day,s.first_at,s.last_at,s.variants
@@ -188,14 +184,14 @@ internal static partial class WorkstationActivityReader
               and (c.day is null
                 or exists (select 1 from program_summaries s where s.day=d::date
                     and (s.first_at<@p1 and s.last_at>=@p1 or s.last_at>=@p2)))
-        ), within_budget as materialized (
-            -- Only the existence of the next key matters. Both scans use the
-            -- same snapshot, so an admitted day can be grouped without a sort.
-            select d.* from raw_program_days d
-            where not exists ({{probe}})
         ), raw_program_groups as materialized (
-            select d.day,d.clipped_summary,launches.* from within_budget d cross join lateral (
-                {{groupLaunches(raw)}}
+            select d.day,d.clipped_summary,launches.* from raw_program_days d cross join lateral (
+                -- Reuse the compact groups to detect overflow. Never replace
+                -- stored variants with a truncated day's counts.
+                with grouped as materialized (
+                    {{groupLaunches(raw)}}
+                )
+                select * from grouped where (select sum(event_count) from grouped)<=d.probe_limit
             ) launches
         ), raw_program_complete as (
             select distinct day,clipped_summary from raw_program_groups
