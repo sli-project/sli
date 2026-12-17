@@ -1,7 +1,8 @@
 ﻿# Run on the release owner's Windows PC. Gpg4win handles pinentry.
 param(
     [Parameter(Mandatory, Position = 0, ParameterSetName = 'Local')][string]$OutDir,
-    [Parameter(Mandatory, ParameterSetName = 'GitHub')][ValidatePattern('^[1-9][0-9]*$')][string]$Run
+    [Parameter(Mandatory, ParameterSetName = 'GitHub')][ValidatePattern('^[1-9][0-9]*$')][string]$Run,
+    [Parameter(ParameterSetName = 'GitHub')][ValidateNotNullOrEmpty()][string]$Prefetched
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,9 +39,13 @@ try {
         if ($LASTEXITCODE -ne 0 -or $info.path -cne '.github/workflows/apt-repo.yml' -or
             $info.event -cne 'workflow_dispatch' -or $info.head_branch -cne 'main' -or
             $info.conclusion -cne 'success') { throw 'Expected a successful apt-repo run on main' }
-        $download = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
-        $OutDir = $download.FullName
-        Invoke-ReleaseCommand @('run', 'download', $Run, '--name', 'apt-repo-unsigned', '--dir', $OutDir)
+        if ($Prefetched) {
+            $OutDir = $Prefetched
+        } else {
+            $download = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
+            $OutDir = $download.FullName
+            Invoke-ReleaseCommand @('run', 'download', $Run, '--name', 'apt-repo-unsigned', '--dir', $OutDir)
+        }
     }
     $directory = (Get-Item -LiteralPath $OutDir).FullName
     $release = Join-Path $directory 'Release'
@@ -59,6 +64,11 @@ try {
     $keyring = Join-Path $PSScriptRoot 'sli-archive-keyring.gpg'
     if ($Run) {
         $keyring = Join-Path $directory 'sli-archive-keyring.gpg'
+        if (!(Test-Path -LiteralPath $keyring -PathType Leaf)) { throw 'Missing archive keyring' }
+        $runFile = Join-Path $directory '.apt-run'
+        if ((Test-Path -LiteralPath $runFile) -and [IO.File]::ReadAllText($runFile).Trim() -cne $Run) {
+            throw 'Different artifact run'
+        }
         $metadata = [IO.File]::ReadAllText($release)
         foreach ($index in 'Packages', 'Packages.gz') {
             $pattern = '(?m)^ ([a-f0-9]{64}) +([0-9]+) ' + [regex]::Escape($index) + '$'
@@ -77,6 +87,9 @@ try {
             $name
         }
         if (!($debs -clike 'sli_*.deb')) { throw 'Missing sli package' }
+        foreach ($package in Get-ChildItem -LiteralPath $directory -Filter '*.deb' -File -Force) {
+            if ($debs -cnotcontains $package.Name) { throw 'Unindexed package' }
+        }
     }
     if (!(Test-Path -LiteralPath $keyring)) {
         # The standalone copy sits beside the owner's ASCII public key.
