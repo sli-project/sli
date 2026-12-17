@@ -861,6 +861,8 @@
     "config/postgres_migrations/623_qw_signal_prune_fixes.sql": "287d94c19847af812747689d56419512b00ffd6f9920bf7617941d1a65aa1b38",
     "config/postgres_migrations/624_cold_idx_and_domain_cache.rollback.sql": "0f0b15db3793251e7eb9fdd4964fd21a7087c26b351f63642a090d5f15f5a893",
     "config/postgres_migrations/624_cold_idx_and_domain_cache.sql": "daba202756259f2d9758ad93a22fd30f271b6d8f4dced5250821443690fb0f76",
+    "config/postgres_migrations/625_workstations_v2_controls.rollback.sql": "2240b3535b1a0948d08bd8563b478b01f04f4b5ebe286619cbf017404cc53d8d",
+    "config/postgres_migrations/625_workstations_v2_controls.sql": "0b8f605126e0b720248f16b0e2ba26a29228ada0c08484120743a5b20329e0dd",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
