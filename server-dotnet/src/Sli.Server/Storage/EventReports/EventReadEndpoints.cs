@@ -3,6 +3,7 @@ using System.Globalization;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using Sli.Server.Access;
+using Sli.Server.Ad;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Domains;
@@ -106,6 +107,7 @@ public static class EventReadEndpoints
             // Do not allow an adapter to release an ID outside the admitted request.
             if(rows.Keys.Any(id=>!permitted.Contains(id))) throw new InvalidDataException("unauthorized_hydration_result");
             foreach(var (id,row) in rows) row["event_db_id"]=id;
+            await AddDirectoryNamesAsync(services, access, rows.Values, ct);
             if(batch)
                 await DomainHttp.WriteAsync(context,new {api_version="v1",items=ids.Where(rows.ContainsKey).Select(id=>rows[id]).ToArray(),requested_event_db_ids=ids,missing_event_db_ids=ids.Where(id=>!rows.ContainsKey(id)).ToArray(),limit=100},200,ct);
             else if(rows.TryGetValue(ids[0],out var item))
@@ -125,6 +127,33 @@ public static class EventReadEndpoints
         catch(EventReadConfigurationException error) { await DomainHttp.WriteAsync(context,new {error=error.Message,state="unavailable"},503,ct); }
         catch(Exception error) { if(context.Response.HasStarted) throw; await AuthResponse.UnexpectedAsync(context,error,ct,login:false); }
     }
+    internal static async Task AddDirectoryNamesAsync(IServiceProvider services, AccessDecision access, IEnumerable<JsonObject> rows, CancellationToken ct)
+    {
+        var events = new List<(JsonObject Source, JsonObject Item)>();
+        foreach (var row in rows)
+        {
+            if (AdJson.Int(row, "event_id") is not (5136 or 5137 or 5141) || row["card_facts"] is not JsonObject facts
+                || row["channel"]?.ToString() != "Security" || row["provider_name"]?.ToString() != AdReportStore.SecurityProvider) continue;
+            var method = EventDetailProjection.ParseObject(row["method"]);
+            var policy = method["$gpo"]?["ids"]?[0];
+            if (policy is null && method["$template_cn"] is null && method["$certificate_template"] is null
+                && !string.Equals(row["event_data"]?["ObjectClass"]?.ToString(), "pKICertificateTemplate", StringComparison.OrdinalIgnoreCase)) continue;
+            events.Add((new JsonObject
+            {
+                ["domain_id"] = row["domain_id"]?.DeepClone(), ["server_id"] = row["server_id"]?.DeepClone(),
+                ["directory_target"] = row["target"]?.DeepClone(), ["policy_guid"] = policy?.DeepClone(),
+                ["template_cn"] = policy is null ? method["$template_cn"]?.ToString() ?? "" : null
+            }, facts));
+        }
+        if (events.Count == 0) return;
+        var database = services.GetRequiredService<ISemanticDatabase>();
+        foreach (var (facts, name) in await DomainChangeNames.EventNamesAsync(database, access, events, ct))
+        {
+            facts["initiator"] ??= facts["account"]?.DeepClone();
+            facts["account"] = name;
+        }
+    }
+
     private static async Task LinkJournalProblemAsync(IServiceProvider services, AccessDecision access, long id, JsonObject item, CancellationToken ct)
     {
         long[]? domains;

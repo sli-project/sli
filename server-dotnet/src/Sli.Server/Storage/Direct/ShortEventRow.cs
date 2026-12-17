@@ -94,7 +94,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         data.Remove("$user_id");
         if (!ldap && !certificates && !dpapi && !integrity && !session && !firewall && row["user_id"] is JsonValue user && user.TryGetValue<string>(out var userId)) data["$user_id"] = userId;
         JsonObject? policy = null;
-        string? template = null;
+        string? template = null, templateCn = null, templateDisplay = null;
         string? machine = null;
         data.Remove("$dfsr_sysvol");
         // UserData wraps named values in a provider namespace; the old generic
@@ -132,8 +132,9 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
                     || e.Value.TrimEnd('\\').EndsWith(@"\SYSVOL_DFSR\domain", StringComparison.OrdinalIgnoreCase)))
                     data["$dfsr_sysvol"] = "true";
             }
-            if (!workstation && projection.EventKind == 5136)
-                template = CertificateTemplateIdentity.Project(root, projection.Channel, projection.Provider, data);
+            if (!workstation && projection.EventKind is 5136 or 5137 or 5141)
+                template = CertificateTemplateIdentity.Project(root, projection.EventKind, projection.Channel,
+                    projection.Provider, data, out templateCn, out templateDisplay);
             if (projection.EventKind == 104 && projection.Channel.Equals("System", StringComparison.OrdinalIgnoreCase) &&
                 projection.Provider.Equals("Microsoft-Windows-Eventlog", StringComparison.OrdinalIgnoreCase))
             {
@@ -211,6 +212,8 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         method["$machine_name"] = machine;
         if (policy is not null) method["$gpo"] = policy;
         if (template is not null) method["$certificate_template"] = template;
+        if (templateCn is not null) method["$template_cn"] = templateCn;
+        if (templateDisplay is not null) method["$template_display"] = templateDisplay;
         // A destination computer is an entity of 4648/4769 too. Daily groups
         // discard fields, so keep its admitted identity among the dimensions.
         var destination = projection.Entities.FirstOrDefault(e => e.Type=="asset" && e.Role=="target");
