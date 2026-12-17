@@ -503,7 +503,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
         var result = ReportResult.Create(c.Definition.Key, state, new JsonArray(rows.Select(r => (JsonNode?)r.DeepClone()).ToArray()), raw["coverage"] as JsonObject,
             limitations: new JsonArray(new JsonObject { ["code"] = "no_risk_in_slice", ["text"] = "Оценка риска не входит в этот срез. Название показывается только при точном совпадении источника и разрешённом доступе к доказательству; неизвестный участник не восстанавливается." }));
         result["has_more"] = raw["has_more"]?.DeepClone() ?? JsonValue.Create(false); result["next_cursor"] = raw["next_cursor"]?.DeepClone();
-        foreach (string field in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_summary_pending", "journal_change_count", "histogram" })
+        foreach (string field in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_facets", "journal_summary_pending", "journal_change_count", "histogram" })
             if (raw[field] is { } value) result[field] = value.DeepClone();
         result["window"] = new JsonObject { ["from_utc"] = c.Params["period"]!["from_utc"]!.DeepClone(), ["to_utc_exclusive"] = c.Params["period"]!["to_utc"]!.DeepClone() };
         return result;

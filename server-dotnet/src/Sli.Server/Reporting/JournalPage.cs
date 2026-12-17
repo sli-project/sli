@@ -66,8 +66,6 @@ internal static partial class JournalPage
         bool groupRepeats = canGroup && options.Before is null
             && (options.Collapse || options.Expand.HasValue && !options.IncludePeriodMetadata);
         bool pairActions = groupRepeats || canGroup && options.Before is null && options.IncludePeriodMetadata;
-        sql.Definition(Dataset, definition, 90);
-        bool hasDefinitionFilters = sql.Predicates.Count != 0;
         var filters = new Dictionary<string, string>();
         string search = query.GetValueOrDefault("q", "").Trim();
         // A validation code names the validation itself, even when a failed
@@ -79,6 +77,29 @@ internal static partial class JournalPage
             options = options with { EventCode = searchCode };
             search = "";
         }
+        var start = DateTimeOffset.Parse(query["time_from"], CultureInfo.InvariantCulture).ToUniversalTime();
+        var end = DateTimeOffset.Parse(query["time_to"], CultureInfo.InvariantCulture).ToUniversalTime();
+        bool validationCode = options.EventCode == 4776 && search.Length == 0;
+        // A filtered overview needs both a cursor page and period totals. Keep
+        // the original scope parameters for both reads in the same session.
+        if (options.Part == JournalPart.Overview && options.Overview is null && validationCode && pairActions
+            && options.View == "all" && options.Finding is null && options.HideOpenEvidenceFor is null
+            && start >= boundary && end - start <= TimeSpan.FromDays(1))
+        {
+            var pageSql = new ReportQuery();
+            pageSql.Values.AddRange(sql.Values);
+            pageSql.Predicates.AddRange(sql.Predicates);
+            var page = await ReadAsync(db, pageSql, scope, definition, fields, query,
+                options with { Part = JournalPart.Rows, PageOnly = true }, limit, boundary, ct);
+            var totals = await ReadAsync(db, sql, scope, definition, fields, query,
+                options with { Part = JournalPart.Summary, PageOnly = false }, limit, boundary, ct);
+            page.Remove("journal_summary_pending");
+            foreach (string key in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_facets" })
+                if (totals[key] is { } value) page[key] = value.DeepClone();
+            return page;
+        }
+        sql.Definition(Dataset, definition, 90);
+        bool hasDefinitionFilters = sql.Predicates.Count != 0;
         string server = query.GetValueOrDefault("server", "");
         if (technical && server.Length > 0) filters["server"] = server;
         if (security && query.TryGetValue("view", out var oldView) && oldView is "attention" or "tasks" && options.View == oldView) filters["view"] = oldView;
@@ -132,7 +153,6 @@ internal static partial class JournalPage
                 ? "event.event_id=4625 and event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'"
                   + $" and (event.id=any({sql.Parameter(failures.EventIds)}) or event.summary_key=any({sql.Parameter(failures.SummaryKeys)}))"
                 : "false");
-        bool validationCode = options.EventCode == 4776 && search.Length == 0;
         long[]? searchKinds = security && (validationCode ? options.EventCode : searchCode) is { } eventId ? eventId switch
         {
             4624 or 4672 => [4624, 4672],
@@ -180,8 +200,6 @@ internal static partial class JournalPage
             if (!pairActions) sql.Predicates.Add(searchMatch);
         }
 
-        var start = DateTimeOffset.Parse(query["time_from"], CultureInfo.InvariantCulture).ToUniversalTime();
-        var end = DateTimeOffset.Parse(query["time_to"], CultureInfo.InvariantCulture).ToUniversalTime();
         bool stationPage = stationActivity && options.StationPageChannels is not null;
         var overview = security && technical ? options.Overview : null;
         bool pageOnly = options.Overview is null && options.PageOnly && options.Before is null && (stationPage || options.Finding is not null || start >= boundary);
@@ -528,9 +546,20 @@ internal static partial class JournalPage
         // window. Plan that read before joining the journal projections.
         // Fixed service events cannot appear in the overview or pair with its logons.
         string eventWhere = overview is null ? where : where + (where.Length == 0 ? " where " : " and ") + $"not ({fixedService})";
-        string ScopedRows(string name, string rowFilter, bool resolveLocalAccount = true) => $"""
+        string workstationName = accounts ? "coalesce(source_fields.workstation,case when address.value is null then left(nullif(nullif(nullif(btrim(event.source),''),'-'),'—'),256) end)" : "null::text";
+        string ScopedRows(string name, string rowFilter, bool resolveLocalAccount = true) => validationSummary ? $"""
+                select event.id,event.event_id,event.domain_id,event.channel,event.provider_name,event.event_count,event.buckets,
+                       origin.computer as journal_computer,coalesce(local_account.display_name,subjects.account) as journal_account,
+                       subjects.account_sid as journal_account_sid,{workstationName} as journal_workstation,
+                       {category} as journal_category,{outcome} as journal_result,null::text as journal_logon_type
+                {ScopedSource(name)}
+                cross join lateral (select coalesce(nullif(event.computer,''),server.hostname) as computer) origin
+                {SubjectJoin(accounts, workstation, true)}
+                {ConnectionJoin(accounts, stationDetails, resolveLocalAccount, true)}
+                {rowFilter}
+            """ : $"""
                 select {(validationPage ? "" : "event.id,event.time_created_utc,")}event.event_id,event.domain_id,event.server_id,
-                       {(validationSummary || compact && groupRepeats ? "event.buckets," : "")}
+                       {(compact && groupRepeats ? "event.buckets," : "")}
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
                        event.day,event.event_count,{(validationPage ? "" : "event.first_seen_utc,event.last_seen_utc,")}event.summary_key,
                        event.fields ? 'failed_logon_samples' as journal_failed_logon_count,
@@ -556,7 +585,7 @@ internal static partial class JournalPage
                        nullif(nullif(lower(btrim(coalesce(event.outcome->>'Status',event.fields->>'Status'))),''),'-') as journal_status,
                        nullif(nullif(lower(btrim(coalesce(event.outcome->>'SubStatus',event.fields->>'SubStatus'))),''),'-') as journal_substatus,
                        address.value as journal_address,
-                       {(accounts ? "coalesce(source_fields.workstation,case when address.value is null then left(nullif(nullif(nullif(btrim(event.source),''),'-'),'—'),256) end)" : "null::text")} as journal_workstation,
+                       {workstationName} as journal_workstation,
                        coalesce(event.outcome->>'LogonType',event.method->>'LogonType',event.fields->>'LogonType') as journal_logon_type,
                        lower(coalesce(event.method->>'AuthenticationPackageName',event.fields->>'AuthenticationPackageName')) as auth_package,
                        nullif(ltrim(lower(substring(case event.event_id
@@ -595,7 +624,10 @@ internal static partial class JournalPage
         if (authSummary)
             projection += ",journal_workstation,journal_server_role,auth_package,local_account_key";
         if (validationSummary)
-            projection += ",journal_account,journal_account_sid,journal_workstation,buckets";
+            projection = $"""
+                id,event_id,domain_id,({NativeSecurity}) as native_security,event_count,journal_category,journal_result,
+                journal_account,journal_account_sid,journal_workstation,journal_computer,buckets
+                """;
         else if (numericSummary && groupRepeats)
             projection += """
                 ,journal_account,journal_account_sid,journal_computer,journal_logon_type,
@@ -1232,6 +1264,12 @@ internal static partial class JournalPage
             )
             {memberLookup}
             """;
+        string computers = validationSummary ? $"""
+            ,(select jsonb_agg(jsonb_build_array(journal_computer,n)) from (
+                select journal_computer,sum(event_count) as n from candidates {categoryWhere}
+                group by journal_computer
+            ) hosts) as computers
+            """ : "";
         statement += $"""
             , shape as (
                 select {shape}
@@ -1239,7 +1277,7 @@ internal static partial class JournalPage
             meta as (
                 select shape.*,
                        {eventCount} as journal_event_count,
-                       {counts} as journal_counts
+                       {counts} as journal_counts{computers}
                 from shape {(includeTotals ? "cross join totals" : "")}
             )
             """;
@@ -1288,7 +1326,11 @@ internal static partial class JournalPage
             if (textSummary || authSummary || numericSummary && searchCode is 4624 or 4672)
                 await db.QueryAsync("set local enable_nestloop=off", [], ct);
             // Hash repeat inputs instead of sorting a day's JSON payloads on disk.
-            if (compact)
+            // A validation day can also have thousands of distinct principals.
+            // Keep the partial hashes in memory and join the domain once.
+            if (validationSummary)
+                await db.QueryAsync("set local work_mem='16MB'; set local enable_sort=off; set local enable_incremental_sort=off; set local enable_nestloop=off", [], ct);
+            else if (compact)
                 await db.QueryAsync("set local enable_sort=off; set local enable_incremental_sort=off; set local join_collapse_limit=1", [], ct);
             meta = (await db.QueryAsync(statement, sql.Values, ct)).Single();
             rows = meta.Array("items").OfType<JsonObject>().ToArray();
@@ -1463,6 +1505,18 @@ internal static partial class JournalPage
             ["journal_change_count"] = overviewMetadata?["journal_change_count"]?.DeepClone(),
             ["histogram"] = overviewMetadata?["histogram"]?.DeepClone(),
         };
+        if (validationSummary)
+        {
+            var hosts = new JsonObject();
+            foreach (var entry in meta.Array("computers").OfType<JsonArray>())
+                if (EventDetailProjection.DisplayName(entry[0]?.ToString()) is { } host)
+                    hosts[host] = hosts.Number(host) + entry[1]!.GetValue<long>();
+            response["journal_facets"] = new JsonObject
+            {
+                ["event_codes"] = new JsonObject { ["4776"] = meta["journal_event_count"]?.DeepClone() },
+                ["computers"] = hosts,
+            };
+        }
         if (options.Overview is null) response["filtered_count"] = meta["filtered_count"]?.DeepClone();
         if (linksResolved) response["_journal_links_resolved"] = true;
         return response;
@@ -1972,8 +2026,8 @@ internal static partial class JournalPage
             and pg_input_is_valid({{value}},'inet') then {{value}}::inet end
         """;
 
-    private static string ConnectionJoin(bool accounts, bool stationDetails, bool resolveLocalAccount) =>
-        LocalAccountJoin(accounts && resolveLocalAccount) + "\n" + (accounts ? $"""
+    private static string ConnectionJoin(bool accounts, bool stationDetails, bool resolveLocalAccount, bool validationSummary = false) =>
+        LocalAccountJoin(accounts && resolveLocalAccount, validationSummary) + "\n" + (accounts ? $"""
         {AddressInputs}
         cross join lateral (
             {(stationDetails ? $"""
@@ -1981,7 +2035,7 @@ internal static partial class JournalPage
                     case when canonical.ip is null then {AddressText(ValidatedAddress("btrim(event.fields->>'IpAddress')"))} end as recorded
                 from (select {ValidatedAddress("inputs.ip")} as ip offset 0) canonical offset 0
                 """ : $"""
-                select {AddressValue("inputs.ip", "inputs.client", "inputs.network", StoredAddressFallback)} as value offset 0
+                select {AddressValue("inputs.ip", "inputs.client", "inputs.network", StoredAddressFallback)} as value {(validationSummary ? "" : "offset 0")}
                 """)}
         ) address
         """ : """
@@ -1989,14 +2043,16 @@ internal static partial class JournalPage
         cross join lateral (select null::text as value) address
         """);
 
-    private static string LocalAccountJoin(bool accounts) => !accounts ? """
+    private static string LocalAccountJoin(bool accounts, bool validationSummary = false) => !accounts ? """
         cross join lateral (select null::text as name,null::text as display_name) local_account
-        """ : """
+        """ : $"""
         left join domains dc_domain on server.role='domain_controller' and dc_domain.id=server.domain_id
         cross join lateral (
             select case when dc_domain.id is not null and native.native_code in (4625,4776)
-                        and subjects.account !~* '^S-1-[0-9]+(-[0-9]+)+$'
-                        then nullif(btrim(split_part(regexp_replace(subjects.account,'^.*'||chr(92)||chr(92),''),'@',1)),'') end as name
+                        and (lower(left(subjects.account,4))<>'s-1-' or subjects.account !~* '^S-1-[0-9]+(-[0-9]+)+$')
+                        then nullif(btrim(split_part(case when strpos(subjects.account,chr(92))=0 then subjects.account
+                             else regexp_replace(subjects.account,'^.*'||chr(92)||chr(92),'') end,'@',1)),'') end as name
+            {(validationSummary ? "offset 0" : "")}
         ) local_name
         cross join lateral (
             select local_name.name,left(coalesce(nullif(dc_domain.netbios_name,''),dc_domain.fqdn)||chr(92)||local_name.name,256) as display_name
@@ -2032,7 +2088,7 @@ internal static partial class JournalPage
         regexp_replace(host({value}),'^::ffff:([0-9.]+)$','\1')
         """;
 
-    private static string SubjectJoin(bool accounts, bool workstation)
+    private static string SubjectJoin(bool accounts, bool workstation, bool validationSummary = false)
     {
         if (!accounts) return "cross join lateral (select null::text as account,null::text as initiator,null::text as account_sid) subjects";
 
@@ -2052,6 +2108,28 @@ internal static partial class JournalPage
         string target = $"nullif({Clean("event.target")},'S-1-0-0')";
         string subjectSid = Field("SubjectUserSid");
         string targetSid = $"coalesce({Field("TargetUserSid")},{Field("TargetSid")})";
+        // Delay formatting names until needed. For 4776 the actor takes
+        // precedence and only a recorded SID requires a name comparison.
+        string cleanedActor = $"case when lower({actor}) not in (lower(origin.computer),split_part(lower(origin.computer),'.',1)) then {actor} end";
+        if (validationSummary)
+            return $"""
+                cross join lateral (select {cleanedActor} as actor, nullif({targetSid},'S-1-0-0') as target_sid,
+                    case when event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'
+                        then event.event_id end as native_code offset 0) native
+                cross join lateral (
+                    select case when native.native_code=4776 then
+                        case when native.actor is null or native.actor=native.target_sid then coalesce({Principal("Target")},native.actor)
+                             else native.actor end
+                        else coalesce({Principal("Target")},
+                            case when lower({target}) not in (lower(origin.computer),split_part(lower(origin.computer),'.',1)) then {target} end,
+                            {Principal("Subject")},native.actor) end as account,
+                        null::text as initiator,
+                        case when native.native_code is null then native.target_sid
+                             when native.target_sid is not null and lower(native.actor)=lower({Principal("Target")}) then native.target_sid
+                             when lower(left(native.actor,4))='s-1-' and native.actor ~* '^S-1-[0-9]+(-[0-9]+)+$' then native.actor end as account_sid
+                    offset 0
+                ) subjects
+                """;
         string processAccount = workstation ? """
             when 4688 then coalesce(principals.target_name,principals.target_sid,principals.subject_name,principals.subject_sid,
                 principals.actor)
@@ -2065,7 +2143,7 @@ internal static partial class JournalPage
         return $"""
             cross join lateral (select {Principal("Target")} as target_name,{Principal("Subject")} as subject_name,
                 nullif({targetSid},'S-1-0-0') as target_sid,nullif({subjectSid},'S-1-0-0') as subject_sid,
-                case when lower({actor}) not in (lower(origin.computer),split_part(lower(origin.computer),'.',1)) then {actor} end as actor,
+                {cleanedActor} as actor,
                 case when lower({target}) not in (lower(origin.computer),split_part(lower(origin.computer),'.',1)) then {target} end as target
                 offset 0
             ) principals
