@@ -13,6 +13,9 @@ import {
   Icon,
   ReportLayout,
   StateView,
+  TabList,
+  TabPanel,
+  Tabs,
   type FilterField,
   type FilterValues,
   type ResultState,
@@ -239,7 +242,7 @@ export function WorkstationsReport({
     staleTime: 30_000,
   });
 
-  const controls = controlsQuery.data ?? null;
+  const controls = controlsQuery.isError ? null : controlsQuery.data ?? null;
 
   const denied =
     !allowed ||
@@ -749,9 +752,32 @@ export function WorkstationsReport({
                 onClearSwCategory={() => setSwCategoryFilter("all")}
                 onResetAll={resetAllCrossFilters}
               />
-            ) : null}
+            ) : (
+              <Tabs
+                items={(["fleet", "threats", "software", "hwusb", "controls"] as const).map((key) => ({
+                  key, label: t(`workstations.flagship.tab.${key}`),
+                }))}
+                active={activeTab}
+                onChange={(key) => {
+                  setExpandedFleetId(null);
+                  setActiveTab(key as MainTabId);
+                }}
+              >
+                <TabList label={t("workstations.flagship.tabs_aria")} />
+                <TabPanel>
+                  {controlsQuery.isFetching ? (
+                    <StateView state="loading" skeleton="metrics" />
+                  ) : (
+                    <div className="sli-workstations__local-state" role="alert">
+                      {t("workstations.flagship.controls_load_error")}{" "}
+                      <Button onClick={() => void controlsQuery.refetch()}>{t("state.retry")}</Button>
+                    </div>
+                  )}
+                </TabPanel>
+              </Tabs>
+            )}
 
-            {activeTab === "fleet" || !controls ? (
+            {activeTab === "fleet" ? (
               <div ref={list} className="sli-workstations__fleet">
                 <DataTable
                   caption={t("workstations.overview.stations")}
@@ -892,7 +918,7 @@ export function WorkstationsReport({
                   }}
                 />
               </div>
-            ) : activeTab === "threats" ? (
+            ) : !controls ? null : activeTab === "threats" ? (
               <WorkstationThreatsTab
                 controls={controls}
                 mode={threatMode}

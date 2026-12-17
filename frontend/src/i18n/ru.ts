@@ -1826,6 +1826,7 @@ export const ru = {
   "workstations.flagship.noc.audited_folders": "Папки на аудите на станциях",
   "workstations.flagship.noc.folders_badge": "{folders} папок · {events} соб.",
   "workstations.flagship.tabs_aria": "Разделы модуля рабочих станций",
+  "workstations.flagship.controls_load_error": "Не загрузились данные контроля станций",
   "workstations.flagship.tab.fleet": "Парк станций",
   "workstations.flagship.tab.threats": "Угрозы и сеансы",
   "workstations.flagship.tab.software": "ПО парка и Shadow IT",

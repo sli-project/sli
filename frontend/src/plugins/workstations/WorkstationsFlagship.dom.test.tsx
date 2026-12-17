@@ -472,11 +472,13 @@ function makeControlsFixture(): WorkstationControlsDto {
 
 let client: QueryClient;
 let controlsState: WorkstationControlsDto;
+let controlsTimeout: boolean;
 let isAdmin: boolean;
 let calls: Array<{ method: string; path: string; body?: unknown }>;
 
 beforeEach(() => {
   controlsState = makeControlsFixture();
+  controlsTimeout = false;
   isAdmin = true;
   calls = [];
   localStorage.clear();
@@ -524,6 +526,7 @@ beforeEach(() => {
       }
 
       if (url.pathname === `/api/v2/reports/${WORKSTATIONS_KEY}/controls`) {
+        if (controlsTimeout) return Response.json({ error: "report_read_timeout" }, { status: 503 });
         return Response.json(controlsState);
       }
 
@@ -634,6 +637,25 @@ function mount() {
 }
 
 describe("Workstations Flagship 5-tab workspace", () => {
+  it("keeps the selected section through a controls timeout and retry", async () => {
+    setLocale("en");
+    controlsTimeout = true;
+    mount();
+    const message = t("workstations.flagship.controls_load_error");
+    expect(await screen.findByText(message)).toBeTruthy();
+    const tabs = screen.getByRole("tablist", { name: t("workstations.flagship.tabs_aria") });
+    for (const key of ["fleet", "threats", "software", "hwusb", "controls"] as const) {
+      fireEvent.click(within(tabs).getByRole("tab", { name: t(`workstations.flagship.tab.${key}`) }));
+      expect(within(screen.getByRole("tabpanel")).getByText(message)).toBeTruthy();
+    }
+    expect(screen.queryByRole("table", { name: t("workstations.overview.stations") })).toBeNull();
+    controlsTimeout = false;
+    fireEvent.click(screen.getByRole("button", { name: t("state.retry") }));
+    expect(await screen.findByText(t("workstations.flagship.noc.posture_title"))).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /Controls & Collection/, selected: true })).toBeTruthy();
+    expect(screen.queryByText(message)).toBeNull();
+  });
+
   it("renders NOC strip, 5 main tabs, posture glyphs, inline expand, and cross-filtering in EN", async () => {
     setLocale("en");
     mount();
