@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
+using Sli.Agent.Service;
+using Sli.Agent.Tests.Support;
 using Sli.Agent.Windows;
 using Xunit;
 using static Sli.Agent.Core.CertificateAuthorityAudit;
@@ -78,6 +80,51 @@ public sealed class CertificateAuthorityAuditTests
         Assert.True(key.VerifyData(CanonicalJson.ToBytes(report), Convert.FromBase64String(packet["signature"]!.ToString()),
             HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
         return report["observation"]!.AsObject();
+    }
+
+    [Theory]
+    [InlineData("LanmanNT", AdDcModule.ModuleId, "probe", true)]
+    [InlineData("LanmanNT", AdDcModule.ModuleId, "read", true)]
+    [InlineData("LanmanNT", AdDcModule.ModuleId, null, false)]
+    [InlineData("LanmanNT", AdDcModule.ModuleId, "read", false, "paused")]
+    [InlineData("LanmanNT", AdDcModule.ModuleId, "read", false, "active", 121)]
+    [InlineData("ServerNT", null, "read", true)]
+    [InlineData("WinNT", WorkstationsModule.ModuleId, "read", false)]
+    [InlineData("WinNT", null, "read", false)]
+    [InlineData("WinNT", AdDcModule.ModuleId, "read", false)]
+    [InlineData("LanmanNT", null, "read", false)]
+    [InlineData("ServerNT", AdDcModule.ModuleId, "read", false)]
+    [InlineData("ServerNT", WorkstationsModule.ModuleId, "read", false)]
+    public void Runtime_opens_the_CA_journal_only_for_matching_server_assignments(
+        string product, string? module, string? command, bool expected, string state = "active", int elapsedSeconds = 0)
+    {
+        var assignment = PolicyCycleTests.Assignment(state);
+        assignment["agent_id"] = Agent;
+        assignment["policy_revision"] = 7;
+        if (command is not null) assignment[Request] = Input(command);
+        if (module is null) assignment["assigned_modules"] = new JsonArray();
+        if (module == AdDcModule.ModuleId)
+            assignment["assigned_modules"] = new JsonArray(new JsonObject
+            {
+                ["module_id"] = module, ["enabled"] = true,
+                ["config"] = new JsonObject { ["source_name"] = "dc.example.test", ["connect_address"] = "dc.example.test" },
+            });
+        var policy = AgentPolicy.Parse(assignment, Agent, EventCatalog.Load());
+        using var ca = new TestAuthority(Now);
+        using var identity = new AgentIdentity(Agent, ca.Root, Helpers.NewKey(), "");
+        var clock = new TestClock { Now = Now };
+        using var runtime = new AgentRuntime(Microsoft.Extensions.Options.Options.Create(new AgentOptions()), clock);
+        var journal = new Journal();
+        long started = clock.GetTimestamp() - elapsedSeconds * clock.TimestampFrequency;
+        var packet = runtime.CollectCertificateAuthority(policy, assignment, () => product,
+            identity, Host, Now.AddSeconds(-2), started, journal);
+
+        Assert.Equal(expected, journal.Checks > 0);
+        Assert.Equal(expected && command == "read" ? 1 : 0, journal.Reads);
+        if (!expected) { Assert.Null(packet); return; }
+        var report = Assert.IsType<JsonObject>(packet![Report]);
+        Assert.True(JsonNode.DeepEquals(assignment[Request], report["request"]));
+        Assert.Equal(command == "read" ? "read" : "available", report["observation"]!["status"]!.ToString());
     }
 
     [Fact]

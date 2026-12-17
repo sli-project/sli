@@ -24,6 +24,41 @@ namespace Sli.Server.Tests.Agents;
 public sealed class AgentDcAuditPlanIntegrationTests
 {
     [Fact]
+    public async Task Subscribed_DC_receives_a_CA_read_request_and_collects_all_six_Security_events()
+    {
+        var assignment = await CertificateAuthorityTests.VerifyRegistrationAsync(dc: true);
+        var request = Assert.IsType<JsonObject>(assignment[CertificateAuthorityAudit.Request]);
+        Assert.Equal("read", request["command"]!.ToString());
+        var catalog = EventCatalog.Load();
+        var policy = AgentPolicy.Parse(assignment, request["agent_id"]!.ToString(), catalog);
+        Assert.Equal(policy.Revision, request["revision"]!.GetValue<long>());
+        var config = AdDcConfig.Parse(policy.AdDc, catalog);
+        int[] ids = [4870, 4882, 4885, 4886, 4887, 4898];
+        Assert.True(config.Channels[CertificateAuthorityAudit.Channel]);
+        Assert.Empty(ids.Except(Assert.IsAssignableFrom<IEnumerable<int>>(config.AllowEventIds)));
+
+        // The signed diagnostic sample is narrower than the continuous DC Security stream.
+        var module = new AdDcModule(request["source_id"]!.ToString(), config, new CaSecurityLog(ids), catalog);
+        var sample = module.Collect(null, DateTimeOffset.UtcNow, CertificateAuthorityAudit.Channel).Sample;
+        Assert.NotNull(sample);
+        Assert.Equal(ids, sample.Payload["records"]!.AsArray().Select(row => row!["payload"]!["event_id"]!.GetValue<int>()));
+    }
+
+    private sealed class CaSecurityLog(int[] ids) : IEventLogSource
+    {
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit)
+        {
+            Assert.Equal("Security", channel);
+            return new(ids.Take(limit).Select((id, index) => new EventRow($"""
+                <Event xmlns="{EventXml.Namespace}"><System><Provider Name="Microsoft-Windows-Security-Auditing"/>
+                <EventID>{id}</EventID><EventRecordID>{index + 1}</EventRecordID><Channel>Security</Channel>
+                <Computer>ca-fixture.example.test</Computer><TimeCreated SystemTime="{DateTimeOffset.UtcNow:O}"/>
+                </System></Event>
+                """, $"b{index + 1}")).ToArray());
+        }
+    }
+
+    [Fact]
     public void Template_readback_accepts_only_known_steps_and_tracks_the_applied_entry()
     {
         var id = Guid.NewGuid().ToString();
