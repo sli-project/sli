@@ -1,0 +1,3 @@
+*.asc -text
+*.gpg binary
+*.sh text eol=lf
