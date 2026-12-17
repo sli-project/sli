@@ -8,7 +8,7 @@ import { EMPTY_VALUE } from "../../shared/format";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { navigationRedirect, pluginOutsideBeta } from "../navigation";
 import { SigmaLiveRules } from "../sigma-live-rules";
-import { SigmaRulesPanel } from "../sigma-rules";
+import { SigmaAdmissionPanel, useSigmaSources } from "../sigma-rules";
 import { PluginSettingsForm } from "./plugin-settings-form";
 import { PluginReadState, PluginSources } from "./plugin-sources";
 import { PluginRadiusSources } from "./plugin-radius-sources";
@@ -42,6 +42,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const reports = useQuery({ queryKey: ["report-v2", "catalog"], queryFn: api.reportsV2Catalog, enabled: !!item, staleTime: 30_000, retry: false });
   const outsideBeta = !!plugins.data && !plugins.isError && pluginOutsideBeta(pluginId, item, reports.data?.navigation?.modules_preview);
   const showTabs = !!item && !outsideBeta;
+  const sigma = useSigmaSources(showTabs && sigmaPlugin);
   const settings = useQuery({ queryKey: ["plugin-settings", pluginId], queryFn: () => api.pluginSettings(pluginId), enabled: showTabs });
   const setup = useAgentSetup(Boolean(item && (access?.platform_owner || access?.capabilities.includes("access.manage"))));
   const canEdit = !!access && (access.platform_owner === true || access.subject.coarse_role === "admin");
@@ -70,7 +71,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
         || (!sigmaPlugin && !radiusPlugin && !fileAudit && !workstationPlugin && (item?.source_count ?? item?.source_names?.length ?? 0) > 0);
       case "resources": return fileAudit;
       case "checks": return sigmaPlugin || hasChecks || settings.isError;
-      case "admission": return sigmaPlugin;
+      case "admission": return sigma?.sources.isSuccess && sigma.sources.data.state === "available" && sigma.sources.data.sources.length > 0;
       case "reports": return hasChecks || pluginReports.length > 0 || reports.isError;
       default: return true;
     }
@@ -110,7 +111,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
     {plugins.data && !plugins.isError && !item && !outsideBeta ? <p role="status">{t("plugins.error.notFound")}</p> : null}
     {change.error ? <p role="alert">{t(change.error instanceof ApiResponseError && change.error.code === "plugin_not_configured" ? "plugins.error.notConfigured"
       : change.error instanceof ApiResponseError && change.error.code === "plugin_revision_conflict" ? "plugins.error.revisionConflict" : "plugins.changeFailed")}</p> : null}
-    {showTabs && activeTab ? <Tabs active={activeTab} onChange={(key) => {
+    {showTabs && sigmaPlugin && availableTabs.length === 1 ? <SigmaLiveRules/> : showTabs && activeTab ? <Tabs active={activeTab} onChange={(key) => {
       void navigate({ search: ((previous: Record<string, unknown>) => ({ ...previous, tab: key })) as never, replace: false });
     }} items={availableTabs.map((key) => ({ key, label: t(key === "admission" ? "security.sigma.list.admission" : `pluginPage.tab.${key}`) }))}>
       <TabList label={title}/><TabPanel>
@@ -125,7 +126,7 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
             active={settingsActive && !settings.isError} focusSetting={focusSetting}/>
         </div> : null}
         {activeTab === "checks" && sigmaPlugin ? <SigmaLiveRules/> : null}
-        {activeTab === "admission" ? <SigmaRulesPanel/> : null}
+        {activeTab === "admission" && sigma ? <SigmaAdmissionPanel {...sigma}/> : null}
         {activeTab === "reports" ? <>
           <PluginReadState loading={reports.isLoading} error={reports.error} message={t("pluginPage.reportsFailed")} retry={() => void reports.refetch()}/>
           {!reports.isError && pluginReports.length > 0 ? <ul className="sli-ds-link-list" data-layout="rows">{pluginReports.map((report) => <li key={report.key}>

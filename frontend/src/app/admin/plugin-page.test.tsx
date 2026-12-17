@@ -33,6 +33,7 @@ let requests: Array<{ path: string; method: string; body?: { key: string; value:
 let rejectKey = "";
 let denySettings = false;
 let sigmaEnabled = true;
+let hasSigmaSource = true;
 let sigmaRulesAvailable = true;
 let sigmaReadFailed = false;
 let sigmaMatches = 4;
@@ -56,7 +57,7 @@ beforeEach(() => {
   settings = original(); requests = []; rejectKey = ""; denySettings = false; radiusSources = []; sigmaEnabled = true;
   pluginStates = {}; setupSources = []; agentCollection = undefined;
   setupDomains = [{ fqdn: "example.test" }]; workingTimeSet = true;
-  sigmaRulesAvailable = true; sigmaReadFailed = false; sigmaMatches = 4;
+  hasSigmaSource = true; sigmaRulesAvailable = true; sigmaReadFailed = false; sigmaMatches = 4;
   sigmaRule = { rule_id: "7b449a5e-1db5-4dd0-a2dc-4e3a67282538", title: "Hidden Local User Creation" };
   access.subject.coarse_role = "admin"; access.platform_owner = true;
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
@@ -114,10 +115,10 @@ beforeEach(() => {
       ...workspaceDeclarations.reports.filter(({ key }) => ["workstations.logons", "workstations.processes", "workstations.usb"].includes(key)),
       { key: "workstations.protection", title: "Защита", description: "Последний снимок Defender независимо от периода и события изменений за период.", section: "workstations", section_title: "Workstations", owner_id: "sli.workstations" },
     ] });
-    if (path === "/api/v1/semantic/sigma-rules") return json({ state: "available", sources: [{
+    if (path === "/api/v1/semantic/sigma-rules") return json({ state: "available", sources: hasSigmaSource ? [{
       installation_id: "00000000-0000-0000-0000-000000000001", plugin_id: "sli.windows.ad-dc",
       source_instance_id: "fixture-source", source_generation: "fixture-generation", collection_scope_id: "",
-    }] });
+    }] : [] });
     if (path === "/api/v1/semantic/sigma-live-rules") {
       if (sigmaReadFailed) return json({ error: "unexpected_error" }, 503);
       if (!sigmaRulesAvailable) return json({ rules: [] });
@@ -199,10 +200,20 @@ it("follows Open from All modules through the beta guard to Sigma checks and ver
   expect(await screen.findByRole("heading", { name: "Sigma" })).toBeTruthy();
   expect(await screen.findByRole("tab", { name: t("pluginPage.tab.checks"), selected: true })).toBeTruthy();
   expect(await screen.findByRole("row", { name: /Создание скрытого локального пользователя/ })).toBeTruthy();
-  expect(requests.some(({ path }) => path === "/api/v1/semantic/sigma-rules")).toBe(false);
   fireEvent.click(screen.getByRole("tab", { name: t("security.sigma.list.admission") }));
   expect(await screen.findByLabelText(t("security.sigma.list.source"))).toBeTruthy();
+  expect(requests.filter(({ path }) => path === "/api/v1/semantic/sigma-rules")).toHaveLength(1);
   expect(router.history.location.href).toBe("/app/admin/plugins/sli.sigma?tab=admission");
+});
+
+it.each(["", "?tab=admission"])("shows only live checks without Sigma sources (%s)", async (search) => {
+  hasSigmaSource = false;
+  mount("sli.sigma", search);
+  expect(await screen.findByRole("row", { name: /Создание скрытого локального пользователя/ })).toBeTruthy();
+  expect(requests.some(({ path }) => path === "/api/v1/semantic/sigma-rules")).toBe(true);
+  expect(screen.queryByRole("tablist")).toBeNull();
+  expect(screen.queryByText(t("security.sigma.list.admission"))).toBeNull();
+  expect(screen.queryByText(t("state.unavailable.title"))).toBeNull();
 });
 
 it("opens Sigma Checks from the old Rules link and shows what each rule detects", async () => {
