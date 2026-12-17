@@ -18,17 +18,30 @@ namespace Sli.Server.Tests.Workstations;
 public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
 {
     private const string Route = "/api/v2/reports/workstations.overview";
-    private sealed class Connections(SqlPostgresFixture fixture, ITestOutputHelper output, bool captureBindings = false) : IPostgresConnectionFactory
+    private sealed class Connections(SqlPostgresFixture fixture, ITestOutputHelper output, bool captureBindings = false,
+        NpgsqlDataSource? pool = null, Guid? ownerId = null) : IPostgresConnectionFactory
     {
+        internal bool CapturePlans { get; set; } = true;
         internal List<JsonNode> Plans { get; } = [];
         internal List<(string Tab, double Bind, string Sql, string Parameters)> Planning { get; } = [];
         internal int Statements { get; private set; }
 
         public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
         {
-            var db = await fixture.Pg.OpenAsync(ct, includeErrorDetail: captureBindings);
+            var db = pool is null ? await fixture.Pg.OpenAsync(ct, includeErrorDetail: captureBindings)
+                : await pool.OpenConnectionAsync(ct);
             try
             {
+                if (pool is not null)
+                {
+                    Assert.Equal(ownerId, Assert.IsType<Guid>(await Ws.Scalar(db, "select id from sli_p04_test_owner", ct)));
+                    await Ws.Exec(db, "set work_mem='8MB'", ct);
+                }
+                if (!CapturePlans)
+                {
+                    await Ws.Exec(db, "set session authorization adlog_user", ct);
+                    return db;
+                }
                 await Ws.Exec(db, """
                     load 'auto_explain';
                     set auto_explain.log_format='json';
@@ -93,6 +106,145 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
             if (sql.Contains("h.event_kind in (1102,4719,4720,4732,7045)", StringComparison.Ordinal)) return "Important";
             return string.Join(' ', sql.Trim().Split('\n')[0].Split(' ', StringSplitOptions.RemoveEmptyEntries)).TrimEnd('\r');
         }
+    }
+
+    [Fact]
+    public async Task Activity_groups_match_the_combined_reader_with_network_logon_names()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 1);
+        await Ws.Exec(owner, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 65000000+n,e.time_created_utc+n*interval '10 milliseconds',4624,e.domain_id,e.computer,
+                e.method-'$principals','{}',jsonb_strip_nulls(jsonb_build_object(
+                    'LogonType',case when n<=2 then '10' when n=3 then ' 11 ' else '3' end,
+                    'TargetLogonId',n::text,'TargetUserName',case when n>3 then 'operator' end,
+                    'TargetDomainName','EXAMPLE','TargetUserSid','S-1-5-21-100000001-200000002-300000003-1120'))
+            from event_cold_facts e cross join generate_series(1,80) n where e.event_id=@p0
+            """, ct, NativeWorkstationsReportFixture.ExactEvent + 1);
+        string query = "?period=custom&from=" + Uri.EscapeDataString(sample.Text("from_utc")!)
+            + "&to=" + Uri.EscapeDataString(sample.Text("to_utc")!);
+        var context = WorkstationWorkspaceTests.Context(query);
+        var boundary = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-15), TimeSpan.Zero);
+        await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        await using var tx = await db.BeginTransactionAsync(ct);
+        await Ws.Exec(db, "set local work_mem='8MB'; set local jit=off; set local constraint_exclusion=off", ct);
+        var combined = await WorkstationActivityReader.ReadAsync(db, context, sample, boundary, ct);
+        var detail = await WorkstationActivityReader.ReadDetailAsync(db, context, sample, boundary, (_, read) => read(), ct);
+        Assert.Contains(detail.Logons, row => row.Account == @"EXAMPLE\operator" && row.Type == "10" && row.Count == 1);
+        Assert.True(JsonNode.DeepEquals(combined.ToJson(), detail.ToJson()));
+    }
+
+    [Fact(Explicit = true)]
+    public async Task Activity_with_logon_peaks_and_nine_uncovered_program_days()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 1);
+        var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        var from = to.AddDays(-9);
+        int[] logons = [1480, 1480, 1480, 1480, 6714, 9926, 1480, 1480, 1480];
+        string key = FormattableString.Invariant($"{sample.Number("domain_id")}:{sample.Number("server_id")}:{sample.Text("source_instance_id")}");
+        for (int day = 0; day < logons.Length; day++)
+        {
+            var start = from.AddDays(day);
+            string lower = start.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            string upper = start.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            string table = $"ws_peak_{day}";
+            // Two interactive tokens per day, ten failures on the last day. The network
+            // logons supply the only name for the SID on the interactive events.
+            await Ws.Exec(owner, $$"""
+                select create_event_storage_partitions('{{lower}}','{{lower}}');
+                drop table event_hot_d{{lower.Replace("-", "", StringComparison.Ordinal)}};
+                create table {{table}} (like event_hot including defaults including constraints);
+                insert into {{table}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select 60000000+@p0*30000+n,@p1+n*interval '0.5 seconds',
+                    case when n>@p2 then 4688 when @p0=8 and n between 3 and 12 then 4625 else 4624 end,
+                    @p3,@p4,jsonb_build_object('$server_id',@p5::bigint,'$channel','Security',
+                        '$provider','Microsoft-Windows-Security-Auditing',
+                        '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p6::text)),
+                    '{}',case when n>@p2 then jsonb_build_object(
+                        'NewProcessName','C:/Tools/app-'||(n%428)||'.exe','ProcessSignatureStatus','signed',
+                        'SubjectUserName','user-'||(@p0%6),'CommandLine',repeat('x',640))
+                    else jsonb_strip_nulls(jsonb_build_object('LogonType',case when n<=2 then '10' else '3' end,
+                        'TargetLogonId',n::text,'TargetLinkedLogonId',case when n<=2 then (3-n)::text end,
+                        'TargetUserSid','S-1-5-21-100000001-200000002-300000003-1120',
+                        'TargetUserName',case when n>12 then 'operator' end,'TargetDomainName','EXAMPLE',
+                        'IpAddress','192.0.2.51','WorkstationName','EXAMPLE-CLIENT','Status','0xc000006d')) end
+                from generate_series(1,@p2+10001) n;
+                alter table {{table}} owner to adlog_storage_owner;
+                alter table event_hot attach partition {{table}} for values from ('{{lower}} 00:00:00+00') to ('{{upper}} 00:00:00+00');
+                analyze {{table}};
+                insert into workstation_program_daily562
+                select @p7,'{{lower}}',workstation_program_key562(path),workstation_program_bucket492(path),
+                    first_at,last_at,launch_count,jsonb_build_array(jsonb_build_object(
+                        'id',id,'first_at',first_at,'last_at',last_at,'launch_count',launch_count,
+                        'dimensions',jsonb_build_object('path',path,'subject_name',username,'signature','signed')))
+                from (select fields->>'NewProcessName' as path,fields->>'SubjectUserName' as username,
+                    min(event_id) as id,min(time_created_utc) as first_at,max(time_created_utc) as last_at,count(*) as launch_count
+                    from {{table}} where event_kind=4688 group by 1,2) variants;
+                """, ct, day, start, logons[day], sample.Number("domain_id"), sample.Text("host_name"),
+                sample.Number("server_id"), sample.Text("source_instance_id"), key);
+        }
+        await Ws.Exec(owner, """
+            insert into workstation_program_daily562
+            select station_key,day-2,program_key,bucket,first_at-interval '2 days',last_at-interval '2 days',launch_count,
+                jsonb_set(jsonb_set(variants,'{0,first_at}',to_jsonb(first_at-interval '2 days')),
+                    '{0,last_at}',to_jsonb(last_at-interval '2 days'))
+            from workstation_program_daily562 where day=(@p0 at time zone 'UTC')::date;
+            analyze event_hot;
+            analyze workstation_program_daily562;
+            """, ct, from);
+        Assert.Equal(0L, await Ws.Scalar(owner, "select count(*) from workstation_program_coverage562", ct));
+
+        await using var pool = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(fixture.Pg.ConnectionString)
+            { Pooling = true, MaxPoolSize = 1 }.ConnectionString);
+        var ownerId = Assert.IsType<Guid>(await Ws.Scalar(owner, "select id from sli_p04_test_owner", ct));
+        var connections = new Connections(fixture, output, pool: pool, ownerId: ownerId);
+        var definitions = new ReportDefinitionRegistry();
+        var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts());
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["Sli:Storage:HotRetentionDays"] = "15" }).Build();
+        var runner = new ReportRunner(new ReportDatabase(connections), settings);
+        var database = new SemanticDatabase(connections);
+        var journal = new EventsJournalReader(runner, facts, database, new BuiltinReportExports(runner, facts, null!, database));
+        var reader = new WorkstationWorkspaceReader(connections, facts, journal, definitions);
+        await using var host = await ReportFixture.Start(facts.Value, definitions.Get("workstations.overview"),
+            nativeReader: reader, workstationRoutes: true);
+        string url = Route + "/rows/" + sample.Text("station_id") + "/detail?detail_part=activity&period=custom"
+            + "&from=" + Uri.EscapeDataString(from.ToString("O")) + "&to=" + Uri.EscapeDataString(to.ToString("O"));
+        async Task<JsonNode> Read(string paging)
+        {
+            using var response = await host.Client.GetAsync(url + paging, ct);
+            var body = await ReportFixture.Body(response);
+            Assert.Equal("ok", body.Text("state"));
+            Assert.Null(body["detail"]!["failed_parts"]);
+            return body["detail"]!;
+        }
+
+        var full = (await Read(""))["activity"]!;
+        connections.CapturePlans = false;
+        var clock = Stopwatch.StartNew();
+        var page = await Read("&activity_page=0&activity_limit=50");
+        clock.Stop();
+        output.WriteLine($"Activity with peaks: {clock.Elapsed.TotalMilliseconds:F0} ms.");
+        var programs = full["programs"]!.AsArray();
+        Assert.Equal(90009L, programs.Sum(row => row.Number("count")));
+        Assert.All(programs, row => Assert.True(Ws.Time(row.Text("first")) < from));
+        var paired = Assert.Single(full["logons"]!.AsArray(), row => row.Text("type") == "10");
+        Assert.Equal(@"EXAMPLE\operator", paired.Text("account"));
+        Assert.Equal(9L, paired.Number("count"));
+        Assert.Equal(10L, full["logons"]!.AsArray().Sum(row => row.Number("failures")));
+        Assert.Equal(programs.Count, page["activity_totals"].Number("programs"));
+        full["programs"] = Ws.Array(programs.OfType<JsonObject>().Take(50));
+        Assert.True(JsonNode.DeepEquals(full, page["activity"]));
+        Assert.All(connections.Plans, plan => Assert.Equal(0L, plan["Plan"].Number("Temp Written Blocks")));
+        Assert.True(clock.Elapsed.TotalMilliseconds <= 1500, $"Activity took {clock.Elapsed.TotalMilliseconds:F0} ms.");
     }
 
     [Fact(Explicit = true)]
@@ -265,6 +417,8 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         Assert.DoesNotContain(await ReadPrograms(7, "before backfill", to),
             row => row.Text("name")?.StartsWith("volume-", StringComparison.Ordinal) == true);
         var incompletePlan = connections.Plans.Last(plan => plan.Text("Query Text")!.Contains("raw_program_groups", StringComparison.Ordinal));
+        Assert.DoesNotContain(Nodes(incompletePlan["Plan"]!), node => node.Text("Node Type") == "WindowAgg"
+            && node["Actual Rows"]?.GetValue<double>() > 10000);
         Assert.Contains(Nodes(incompletePlan["Plan"]!), node => node.Number("Actual Loops") > 0
             && node.Text("Node Type") == "Index Scan"
             && node.Text("Relation Name")?.StartsWith("event_hot_d", StringComparison.Ordinal) == true);
