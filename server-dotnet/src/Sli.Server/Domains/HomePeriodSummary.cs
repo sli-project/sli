@@ -310,7 +310,9 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 .Concat(report.Key == "ad.users.v2" ? AdV2Endpoints.Strings(definition?["param_fields"]?["account_rows"]) : []))) return [];
             var parameters = tab == "controls" ? new JsonObject { ["qualification"] = "failed" } : new JsonObject();
             var request = new AdV2Request(report.Key, "view", null, ids, parameters, tab, null, false, 200, null, query.TimeZone);
-            var data = await ReadBlock(report.Key, ad.ReadAsync(request, Fields, ct));
+            var data = await ReadBlock(report.Key, query.Section == "context" && tab == "checks" && ad is AdV2Store && reads.Connections is { } db
+                ? HomeReviewChecks.ReadAsync(db, request, configuration, ct)
+                : ad.ReadAsync(request, Fields, ct));
             if (!report.Available() || data.Text("state") == "denied") return [];
             if (data is null || data.Text("state") is "error" or "unavailable") return null;
             bool english = DomainHttp.SelectEnglish(query.Language);

@@ -1,12 +1,15 @@
 using System.Text.Json.Nodes;
 using Sli.Server.Access;
+using Sli.Server.Infrastructure;
 using static Sli.Server.Domains.HomeJson;
 
 namespace Sli.Server.Domains;
 
-public sealed class HomeSummaryReaders(IHomeSummaryRepository repository, Sli.Server.Agents.Registry.AgentLinkHistory? links = null)
+public sealed class HomeSummaryReaders(IHomeSummaryRepository repository, Sli.Server.Agents.Registry.AgentLinkHistory? links = null,
+    IPostgresConnectionFactory? connections = null)
 {
     internal Sli.Server.Agents.Registry.AgentLinkHistory? Links => links;
+    internal IPostgresConnectionFactory? Connections => connections;
     // This reader is request-scoped. The aggregate home summary is followed by
     // per-domain summaries; reuse complete inventory reads for those subsets.
     private readonly List<(string Sql, string? Sections, long[] Ids, IReadOnlyList<JsonObject> Rows)> inventory = [];
