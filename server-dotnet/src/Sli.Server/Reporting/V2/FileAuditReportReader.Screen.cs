@@ -205,18 +205,8 @@ public sealed partial class FileAuditReportReader
         ) server where server.domain_id=$2
         """;
 
-    private static async Task ResourceAuditAsync(ISemanticSession session, ReportQueryContext context, JsonArray rows, CancellationToken ct)
-    {
-        if (rows.Count == 0) return;
-        var receipts = await session.QueryAsync("""
-            select root->>'id' as id, accepted.received_at, agent.current_version, agent.check_version,
-                   agent.check_revision, agent.check_state, agent.check_receipt,
-                   case when registered.id is null then 'agent_unavailable' end as audit_issue
-            from jsonb_array_elements($1::jsonb) as r(root)
-            left join public.sli_agents registered on registered.id=(root->>'agent_id')::uuid
-                and registered.status='active'
-                and coalesce(registered.source_host_id,registered.host_id)::text=root->>'source_instance_id'
-            left join lateral (
+    // Older installations can still serve the report during a schema upgrade.
+    private const string HistoricalReceiptSql = """
                 select receipt.received_at
                 from public.sli_agent_receipts receipt
                 join public.sli_agent_packet_inbox inbox using(packet_id)
@@ -235,6 +225,44 @@ public sealed partial class FileAuditReportReader
                           and c->>'collection_scope_id'=root->>'collection_scope_id'
                           and c->>'path'=root->>'path' and c->>'share_name'=root->>'share_name'))
                 order by receipt.sequence desc limit 1
+            """;
+
+    private const string RootReceiptSql = """
+                select candidate.received_at
+                from (
+                    select p.sequence,p.received_at
+                    from public.file_audit_root_receipts638 p
+                    where p.agent_id=registered.id and p.source_instance_id=root->>'source_instance_id'
+                      and p.collection_scope_id=root->>'collection_scope_id' and p.root_path=lower(root->>'path')
+                    union all
+                    select receipt.sequence,receipt.received_at
+                    from public.sli_agent_receipts receipt
+                    join public.sli_agent_packet_inbox inbox using(packet_id)
+                    where receipt.packet_id=case when registered.file_audit#>>'{last_event,packet_id}'
+                            ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                        then (registered.file_audit#>>'{last_event,packet_id}')::uuid end
+                      and receipt.agent_id=registered.id and receipt.module_id='sli.file-audit'
+                      and receipt.envelope->>'source_instance_id'=root->>'source_instance_id'
+                      and inbox.imported_at is not null
+                      and registered.file_audit#>>'{last_event,collection_scope_id}'=root->>'collection_scope_id'
+                      and exists (select 1 from jsonb_array_elements(registered.file_audit#>'{request,config,roots}') c
+                          where c->>'collection_scope_id'=root->>'collection_scope_id'
+                            and c->>'path'=root->>'path' and c->>'share_name'=root->>'share_name')
+                ) candidate
+                where root->>'catalog_configured' is distinct from 'false'
+                order by candidate.sequence desc limit 1
+            """;
+
+    internal static string ResourceAuditSql(bool rootReceipts) => $$"""
+            select root->>'id' as id, accepted.received_at, agent.current_version, agent.check_version,
+                   agent.check_revision, agent.check_state, agent.check_receipt,
+                   case when registered.id is null then 'agent_unavailable' end as audit_issue
+            from jsonb_array_elements($1::jsonb) as r(root)
+            left join public.sli_agents registered on registered.id=(root->>'agent_id')::uuid
+                and registered.status='active'
+                and coalesce(registered.source_host_id,registered.host_id)::text=root->>'source_instance_id'
+            left join lateral (
+            {{(rootReceipts ? RootReceiptSql : HistoricalReceiptSql)}}
             ) accepted on true
             left join lateral (
                 select a.rights_probe->>'agent_version' as current_version, scope->>'agent_version' as check_version,
@@ -261,7 +289,13 @@ public sealed partial class FileAuditReportReader
                     a.file_audit#>>'{request,command,command_id}'=root#>>'{audit_receipt,command_id}'
                     and scope->>'receipt_id'=root#>>'{audit_receipt,receipt_id}'))
             ) agent on true
-            """, ct, rows);
+            """;
+
+    private static async Task ResourceAuditAsync(ISemanticSession session, ReportQueryContext context, JsonArray rows,
+        bool rootReceipts, CancellationToken ct)
+    {
+        if (rows.Count == 0) return;
+        var receipts = await session.QueryAsync(ResourceAuditSql(rootReceipts), ct, rows);
         var byId = receipts.OfType<JsonObject>().ToDictionary(row => Text(row, "id")!);
         var capabilities = context.Access.Capabilities;
         bool manageAudit = context.Action == "view" && (capabilities.IsOwner || capabilities.Decide("access.manage").Allowed);
