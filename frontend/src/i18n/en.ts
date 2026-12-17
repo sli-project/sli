@@ -1830,6 +1830,7 @@ export const en: Record<MessageKey, string> = {
   "workstations.flagship.noc.audited_folders": "Audited folders on workstations",
   "workstations.flagship.noc.folders_badge": "{folders} folders · {events} events",
   "workstations.flagship.tabs_aria": "Workstations workspace sections",
+  "workstations.flagship.controls_load_error": "Workstation control data failed to load",
   "workstations.flagship.tab.fleet": "Workstations",
   "workstations.flagship.tab.threats": "Threats & Sessions",
   "workstations.flagship.tab.software": "Fleet Software & Shadow IT",
