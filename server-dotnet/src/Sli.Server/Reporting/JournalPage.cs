@@ -233,14 +233,15 @@ internal static partial class JournalPage
         string focus = servicePage ? ServiceFocus(sql.Parameter(Views["authentication"]), workstation) + " and "
             : pageLogonKinds is not null ? $"h.event_kind=any({sql.Parameter(pageLogonKinds)}) and "
             : authKinds is not null ? $"h.event_kind=any({authKinds}) and " : "";
-        // Totals still include the service facet. Only prune plain row reads.
-        bool excludeProcesses = (pageOnly || overview is not null) && security && technical
+        bool unfilteredPage = (pageOnly || overview is not null) && security && technical
             && options.View == "all" && search.Length == 0 && options.Finding is null
             && options.Expand is null && options.Before is null && !options.SourceExport
             && options.ServerId is null && options.SourcePlugin is null && options.SourceInstanceId is null
             && options.SourceIp is null && options.Computer is null && options.EventCode is null
-            && options.Result.Length == 0 && options.Pivot.Length == 0 && hideAccess is null
+            && options.Result.Length == 0 && options.Pivot.Length == 0
             && !hasDefinitionFilters && filters.Count == 0;
+        // Keep the full input for evidence checks and the service facet in totals.
+        bool excludeProcesses = unfilteredPage && hideAccess is null;
         if (excludeProcesses) focus += ExcludeProcessCreation + " and ";
         string countedFocus = "";
         bool textSummary = summaryOnly && pairActions && indexedSearch && options.View == "all";
@@ -1403,9 +1404,10 @@ internal static partial class JournalPage
         JsonObject? overviewNext = null;
         if (pageOnly)
         {
-            // A dense logon window can have hundreds of pairs despite a one-row
-            // estimate. Avoid rescanning both pairs and hidden evidence per event.
-            if (pairActions && (excludeProcesses || hideOpenIds is not null && !stationPage && options.View is "authentication" or "failures"))
+            // PostgreSQL can estimate one pair key for thousands of logons.
+            // Avoid rescanning pair_keys and choices for every witness even
+            // when the page must retain process events for evidence checks.
+            if (pairActions && (unfilteredPage || hideOpenIds is not null && !stationPage && options.View is "authentication" or "failures"))
                 await db.QueryAsync("set local enable_nestloop=off" + (excludeProcesses ? "; set local work_mem='16MB'" : ""), [], ct);
             rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, boundary, cursorTime, options, stationPage, pairActions,
                 pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, countedFailures,
