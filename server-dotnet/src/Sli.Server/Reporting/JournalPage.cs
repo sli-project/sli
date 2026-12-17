@@ -864,7 +864,8 @@ internal static partial class JournalPage
             overviewStartIndex = sql.Values.Count;
             overviewStart = sql.Parameter(limit + 1);
             overviewBudgetIndex = sql.Values.Count;
-            overviewBudget = sql.Parameter(Math.Max(128, (limit + 1) * 3)) + "::integer";
+            // Keep two doublings of the initial prefix in the same ordered read.
+            overviewBudget = sql.Parameter(Math.Max(128, (limit + 1) * 4)) + "::integer";
             var slices = overviewSources.Select(part =>
             {
                 bool exact = part.Contains(" h where ", StringComparison.Ordinal);
@@ -1413,9 +1414,12 @@ internal static partial class JournalPage
         else if (overview is not null)
         {
             // Preserve the ordered source reads used by the page limits.
-            await db.QueryAsync("set local join_collapse_limit=1" + (batchPage ? "; set local enable_nestloop=off; set local work_mem='16MB'" : ""), [], ct);
+            await db.QueryAsync("set local join_collapse_limit=1", [], ct);
             string pageStatement = OverviewPagingSql(overviewInputs, statement, overviewPageLimit!, overviewBudget, overviewStart);
             meta = (await db.QueryAsync(pageStatement, sql.Values, ct)).Single();
+            // Only a refill needs the larger hash joins for long bursts of repeated events.
+            if (batchPage && meta.Flag("needs_more_candidates"))
+                await db.QueryAsync("set local enable_nestloop=off; set local work_mem='16MB'", [], ct);
             while (meta.Flag("needs_more_candidates"))
             {
                 int budget = (int)sql.Values[overviewBudgetIndex]!;
