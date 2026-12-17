@@ -58,8 +58,10 @@ public sealed partial class HomeSummaryEndpointTests
             await PostCollectionPostgres.Sql(db, "alter system set shared_preload_libraries='pg_stat_statements'", ct);
             await PostCollectionPostgres.Sql(db, "alter system set pg_stat_statements.save=off", ct);
         }
-        var migration = MigrationDirectory.Read(424).Single(item => item.Version == 424).Path;
-        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        // Upgrade the populated tables through the DC patch reader's dependency
+        // on sli_agents.machine_role, keeping the bulk load before the new indexes.
+        var migrations = MigrationDirectory.Read(424).Where(item => item.Version <= 450);
+        await fixture.Pg.ApplyMigrationsAsync(migrations.Select(item => item.Path), ct);
 
         // Restart only this fixture after the bulk load and ANALYZE. PostgreSQL
         // shared buffers are cold. The host filesystem cache may retain pages.
@@ -133,6 +135,7 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.Equal(10, payload["changes"]!["items"]!.AsArray().Count);
         Assert.Contains(payload["changes"]!["items"]!.AsArray(), row => HomeJson.Text(row, "kind") == "gpo");
         Assert.Empty(payload["weak_spots"]!["failed"]!.AsArray());
+        Assert.Contains(payload["weak_spots"]!["items"]!.AsArray(), row => HomeJson.Text(row, "report") == "ad.infrastructure");
         Assert.Contains(payload["weak_spots"]!["items"]!.AsArray(), row => HomeJson.Text(row, "report") == "ad.gpo.v2");
         Assert.Equal(1, HomeJson.Number(payload["since_previous_login"], "closed_count"));
         Assert.Empty(overBudget);
@@ -162,7 +165,7 @@ public sealed partial class HomeSummaryEndpointTests
                   and idx.indrelid=to_regclass('event_hot_d'||to_char(current_date+32,'YYYYMMDD')))
             """, stats);
         Assert.Equal(true, await attached.ExecuteScalarAsync(ct));
-        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await fixture.RollbackAfterAsync(423, ct);
     }
 
     private static string HomeStatement(string sql)
