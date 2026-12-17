@@ -405,6 +405,42 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.clearAllMocks(); });
 
+it.each(["en", "ru"] as const)("saves syslog and webhook channels and keeps the secret out of the form (%s)", async locale => {
+  setLocale(locale);
+  const data = fixture();
+  for (const kind of ["syslog", "webhook"] as const)
+    data.channels.push({ ...data.channels[0], kind, enabled: false, tls_mode: "tls", minimum_severity: "low", state: "not_configured" });
+  mock.list.mockResolvedValue(data);
+  vi.spyOn(api, "outboundStatus").mockImplementation(async kind =>
+    kind === "syslog" ? { host: "", port: 6514 } : { url: "", secret_set: false });
+  const save = vi.spyOn(api, "outboundSave").mockResolvedValue({ revision: 4 });
+  mount();
+  fireEvent.click(await screen.findByText("Syslog"));
+  const host = await screen.findByLabelText(t("notify.outbound.host"));
+  fireEvent.change(host, { target: { value: "logs.example.test" } });
+  expect(screen.getByLabelText(t("notify.smtp.port"))).toHaveProperty("value", "6514");
+  await chooseOption(screen.getByLabelText(t("notify.outbound.transport"), { selector: "button" }), "udp");
+  await chooseOption(screen.getByLabelText(t("notify.severityFrom"), { selector: "button" }), "high");
+  fireEvent.click(screen.getByRole("checkbox", { name: t("notify.enabled") }));
+  fireEvent.click(screen.getByRole("button", { name: t("notify.save") }));
+  await waitFor(() => expect(save).toHaveBeenCalledWith("syslog", { revision: 3, enabled: true, minimum_severity: "high",
+    host: "logs.example.test", port: 514, tls_mode: "udp" }));
+  fireEvent.click(screen.getByRole("button", { name: t("notify.cancel") }));
+  fireEvent.click(await screen.findByText(t("reports.v2.notifications.channels.columns.kind.labels.webhook")));
+  const url = await screen.findByLabelText(t("notify.outbound.url"));
+  fireEvent.change(url, { target: { value: "http://example.test/hook" } });
+  expect(screen.getByRole("button", { name: t("notify.save") })).toHaveProperty("disabled", true);
+  fireEvent.change(url, { target: { value: "https://example.test/hook" } });
+  const secret = screen.getByLabelText(t("notify.outbound.secret"));
+  fireEvent.change(secret, { target: { value: "synthetic-only" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: t("notify.enabled") }));
+  fireEvent.click(screen.getByRole("button", { name: t("notify.save") }));
+  await waitFor(() => expect(save).toHaveBeenCalledWith("webhook", { revision: 3, enabled: true, minimum_severity: "low",
+    url: "https://example.test/hook", secret: "synthetic-only", clear_secret: false }));
+  expect(secret).toHaveProperty("value", "");
+  expect(screen.getByRole("button", { name: t("notify.sendTest") })).toBeTruthy();
+});
+
 it.each(["ru", "en"] as const)("shows email configuration before the first delivery (%s)", async (locale) => {
   setLocale(locale); mount();
   expect(await screen.findByText(t("notify.configured"))).toBeTruthy();

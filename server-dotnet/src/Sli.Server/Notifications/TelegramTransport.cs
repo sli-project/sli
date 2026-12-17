@@ -71,7 +71,8 @@ public static class TelegramSettingsReader
         using var doc=JsonDocument.Parse(raw);var root=doc.RootElement;
         if(root.ValueKind!=JsonValueKind.Object)throw new FormatException();
         var keys=root.EnumerateObject().Select(x=>x.Name).ToHashSet(StringComparer.Ordinal);
-        if(!keys.IsSubsetOf(["base_url","recipients","names","proxy_url"]) || !keys.Contains("base_url") || !keys.Contains("recipients"))throw new FormatException();
+        if(!keys.IsSubsetOf(["base_url","recipients","names","proxy_url","outbound"]) || !keys.Contains("base_url") || !keys.Contains("recipients"))throw new FormatException();
+        if(root.TryGetProperty("outbound", out var outbound) && outbound.ValueKind != JsonValueKind.Object)throw new FormatException();
         string url=root.GetProperty("base_url").GetString() ?? throw new FormatException();
         if(url.Length is 0 or >1024 || url.Any(c=>c<33 || c==127) || !Uri.TryCreate(url,UriKind.Absolute,out var uri) || uri.Scheme!="https" || string.IsNullOrEmpty(uri.Host) || uri.UserInfo.Length>0 || uri.Query.Length>0 || uri.Fragment.Length>0)throw new FormatException();
         var recipients=root.GetProperty("recipients");

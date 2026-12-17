@@ -30,6 +30,8 @@ public static class NotificationAdministrationEndpoints
         routes.MapPost(Channels + "/{kind}", HandleAsync);
         foreach (var action in new[] { "status", "save" }) routes.MapPost(Channels + "/smtp/setup/" + action, HandleAsync);
         foreach (var action in new[] { "status", "token", "proxy", "chats", "bind", "test" }) routes.MapPost(Channels + "/telegram/setup/" + action, HandleAsync);
+        foreach (var kind in new[] { "syslog", "webhook" })
+            foreach (var action in new[] { "status", "save" }) routes.MapPost($"{Channels}/{kind}/setup/{action}", HandleAsync);
         routes.MapGet(Subscriptions, HandleAsync); routes.MapPost(Subscriptions, HandleAsync);
         routes.MapPost(Subscriptions + "/{id}/test", HandleAsync);
         // A malformed subscription UUID has the same 400 as the reference, while
@@ -93,12 +95,16 @@ public static class NotificationAdministrationEndpoints
             }
             else
             {
-                bool setupRoute = path.StartsWith(Channels + "/smtp/setup/", StringComparison.Ordinal) || path.StartsWith(Channels + "/telegram/setup/", StringComparison.Ordinal);
+                bool outbound = path.StartsWith(Channels + "/syslog/setup/", StringComparison.Ordinal) ||
+                    path.StartsWith(Channels + "/webhook/setup/", StringComparison.Ordinal);
+                bool setupRoute = outbound || path.StartsWith(Channels + "/smtp/setup/", StringComparison.Ordinal) || path.StartsWith(Channels + "/telegram/setup/", StringComparison.Ordinal);
                 if (setupRoute && (principal.Type != "session" || principal.Id <= 0) || !channel && !path.EndsWith("/test", StringComparison.Ordinal) && principal.Type != "session")
                     throw new NotificationException(denied, 403);
                 using var document = await AuthJsonBody.ReadAsync(context, ct);
                 var body = PythonJson.FromElement(document.RootElement)!.AsObject();
-                if (path.StartsWith(Channels + "/smtp/setup/", StringComparison.Ordinal)) result = await services.GetRequiredService<NotificationAdministration>().SmtpAsync(principal, path.Split('/')[^1], body, ct);
+                if (outbound) result = await OutboundSetup.AdminAsync(repository, services.GetRequiredService<INotificationSetupClient>(),
+                    principal, path.Split('/')[^3], path.Split('/')[^1], body, ct);
+                else if (path.StartsWith(Channels + "/smtp/setup/", StringComparison.Ordinal)) result = await services.GetRequiredService<NotificationAdministration>().SmtpAsync(principal, path.Split('/')[^1], body, ct);
                 else if (path.StartsWith(Channels + "/telegram/setup/", StringComparison.Ordinal)) result = await services.GetRequiredService<NotificationAdministration>().TelegramAsync(principal, path.Split('/')[^1], body, ct);
                 else if (channel)
                 {
