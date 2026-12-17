@@ -106,7 +106,11 @@ internal static class EventCardSemantics
             }
             Fact("Сервер",Or(item["server"],Or(item["computer"],"Не удалось определить"))); labels.Add("facts.server");
             string outcome=values.GetValueOrDefault("result",""); if(outcome.Length==0) outcome=Text(card["result"]).Trim();
-            if(outcome.Length>0) { Fact("Результат",outcome); labels.Add("facts.result"); }
+            if(outcome.Length>0)
+            {
+                Fact(Or(card["result_label"],"Результат"),outcome);
+                labels.Add(card["result_label"] is null ? "facts.result" : Code("result_label"));
+            }
             var checks=Strings(card["checks"]).Where(s=>s.Trim().Length>0).ToArray();
             if(checks.Length==0) checks=[Or(entry!["fix"],"Открыть технические данные и сообщение Windows.")];
             result=new JsonObject { ["known"]=true,["has_card"]=hasCard,["severity"]=severity,["tier"]=tier,["title"]=action,["title_code"]=Code("title"),["summary_code"]=Code(ruleIndex.HasValue && assessment.Length>0 ? "summary.rule."+ruleIndex.Value : "summary"),["risk_class"]=riskClass,["facts"]=facts,["fact_label_codes"]=Array(labels),["summary"]=assessment.Length>0 ? assessment : Or(card["purpose"],Or(entry!["why"],"Событие расшифровано локальным каталогом.")),["checks"]=Array(checks),["check_codes"]=Array(Enumerable.Range(0,checks.Length).Select(i=>Code("checks."+i))),["related_event_ids"]=card["related_event_ids"]?.DeepClone() ?? new JsonArray(),["technical_reason"]=technical };

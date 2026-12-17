@@ -4903,6 +4903,8 @@ export const ru = {
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:6145.summary": "Windows сообщила об ошибке при обработке параметров безопасности. При нескольких политиках в списке событие само по себе не определяет виновника.",
   "events.semantic.System:Microsoft-Windows-GroupPolicy:1058.title": "Не удалось прочитать файл групповой политики",
   "events.semantic.System:Microsoft-Windows-GroupPolicy:1058.summary": "Служба групповой политики не смогла прочитать файл. Обработка политики на этом компьютере могла прерваться.",
+  "events.semantic.Security:Microsoft-Windows-Security-Auditing:4870.title": "Отозван сертификат",
+  "events.semantic.Security:Microsoft-Windows-Security-Auditing:4870.summary": "Центр сертификации отозвал сертификат.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4886.title": "Запрошен сертификат",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4886.summary": "Центр сертификации получил запрос на сертификат.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4887.title": "Выдан сертификат",

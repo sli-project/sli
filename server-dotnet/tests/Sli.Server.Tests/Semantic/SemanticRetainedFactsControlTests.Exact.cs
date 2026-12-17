@@ -11,7 +11,8 @@ public sealed partial class SemanticRetainedFactsControlTests
 
     // Independent SHA-256 reference over sorted, compact UTF-8 JSON. Hash each LF-normalized
     // source-pack manifest first, then each referenced catalog, both groups in ordinal path order.
-    private const string CurrentRulesFingerprint = "8176e171c36dd439f1b8e04fd33f5821d8b358b30f9cf184f791b59475fd67fb";
+    private const string CurrentRulesFingerprint = "ab134942bbadf92e799bb8624421ef7739f8361937ac42bf3f4e22a490c9250f";
+    private const string BeforeEvent4870Fingerprint = "8176e171c36dd439f1b8e04fd33f5821d8b358b30f9cf184f791b59475fd67fb";
     private const string BeforeEvent4662Fingerprint = "a0f861cda7f402f4b15bc4e2cbc1e3ec0480e14aeeae53878dc94801355909cb";
     private const string BeforeAdCsAndDirectoryChangesFingerprint = "3f2fa8677022dd18600d77996c72b75d29784cdb5ad82e5f1cddc34cb44e528a";
     private const string PreviousExactRulesFingerprint = "372cfddbaad63511295eee3f7b76a81ea12e0dc15bb54b6bb6a011876b28adbc";
@@ -37,7 +38,8 @@ public sealed partial class SemanticRetainedFactsControlTests
         Assert.Equal("842718a615f6ada7acf392be70b181853332414b90cee17749569ac5eede499a", SelectionFingerprint(5000, true));
         using var f = new Fixture();
         Assert.Equal(CurrentRulesFingerprint, fingerprint);
-        Assert.Equal("25937891c24e1481e806920592cf10ea1a23e381ede5df438aa03768e76df87b", SemanticRetainedControl.ExactDigest([7, 8], fingerprint, f.IdentityValue));
+        Assert.Equal("b1e1617fe6df7bf0a0d11842a9d034d2fc2724dc13890db935009d734e4f15cf", SemanticRetainedControl.ExactDigest([7, 8], fingerprint, f.IdentityValue));
+        Assert.Equal("25937891c24e1481e806920592cf10ea1a23e381ede5df438aa03768e76df87b", SemanticRetainedControl.ExactDigest([7, 8], BeforeEvent4870Fingerprint, f.IdentityValue));
         Assert.Equal("7888118f95ac8a21502fecd7afb7a2137dc5e96558a421b9d3231a11eb59dfb9", SemanticRetainedControl.ExactDigest([7, 8], BeforeEvent4662Fingerprint, f.IdentityValue));
         Assert.Equal("14b315325bf08f8d4397be6552c6aedf0a964b52e3c1164c64851f9dec13c36a", SemanticRetainedControl.ExactDigest([7, 8], BeforeAdCsAndDirectoryChangesFingerprint, f.IdentityValue));
         Assert.Equal("bf95dbe23a1c5bc56e875577324a4701d5339a7782731533f631fbba685f78ab", SemanticRetainedControl.ExactDigest([7, 8], PreviousExactRulesFingerprint, f.IdentityValue));
@@ -87,6 +89,7 @@ public sealed partial class SemanticRetainedFactsControlTests
     }
 
     [Theory]
+    [InlineData(BeforeEvent4870Fingerprint)]
     [InlineData(BeforeEvent4662Fingerprint)]
     [InlineData(BeforeAdCsAndDirectoryChangesFingerprint)]
     [InlineData(PreviousExactRulesFingerprint)]
