@@ -1,0 +1,174 @@
+import { Button } from "../../design-system";
+import { getLocale, t } from "../../i18n";
+import { formatNumber } from "../../shared/format";
+import type {
+  MainTabId,
+  PostureKey,
+  SeverityLevel,
+  SignalCategory,
+  UnwantedCategory,
+  WorkstationControlsDto,
+} from "./controls-types";
+
+export interface WorkstationTabsBarProps {
+  activeTab: MainTabId;
+  onSelectTab: (tab: MainTabId) => void;
+  fleetCount: number;
+  controls: WorkstationControlsDto | null;
+  postureFilter: PostureKey | null;
+  signalCatFilter: SignalCategory | null;
+  severityFilter: SeverityLevel | null;
+  privRiskOnly: boolean;
+  swCategoryFilter: string;
+  categories: UnwantedCategory[];
+  onClearPosture: () => void;
+  onClearSignalCat: () => void;
+  onClearSeverity: () => void;
+  onClearPrivRisk: () => void;
+  onClearSwCategory: () => void;
+  onResetAll: () => void;
+}
+
+export function WorkstationTabsBar({
+  activeTab,
+  onSelectTab,
+  fleetCount,
+  controls,
+  postureFilter,
+  signalCatFilter,
+  severityFilter,
+  privRiskOnly,
+  swCategoryFilter,
+  categories,
+  onClearPosture,
+  onClearSignalCat,
+  onClearSeverity,
+  onClearPrivRisk,
+  onClearSwCategory,
+  onResetAll,
+}: WorkstationTabsBarProps) {
+  const locale = getLocale();
+  const sigCount = controls?.posture_summary.promoted_signals_count ?? 0;
+  const activeRemote = controls?.posture_summary.remote_sessions_active ?? 0;
+  const unwantedCount = controls?.posture_summary.unwanted_software_hits ?? 0;
+  const hwUsbCount = controls
+    ? controls.hardware_usb.hardware_changes.length + controls.hardware_usb.usb_events.length
+    : 0;
+  const folderCount = controls?.folder_audits.targets.length ?? 0;
+
+  const tabs: Array<{ id: MainTabId; label: string; count: string; risk?: boolean }> = [
+    { id: "fleet", label: t("workstations.flagship.tab.fleet"), count: formatNumber(fleetCount) },
+    {
+      id: "threats",
+      label: t("workstations.flagship.tab.threats"),
+      count: `${formatNumber(sigCount)} · ${formatNumber(activeRemote)}`,
+      risk: sigCount > 0 || activeRemote > 0,
+    },
+    {
+      id: "software",
+      label: t("workstations.flagship.tab.software"),
+      count: formatNumber(unwantedCount),
+      risk: unwantedCount > 0,
+    },
+    { id: "hwusb", label: t("workstations.flagship.tab.hwusb"), count: formatNumber(hwUsbCount) },
+    { id: "controls", label: t("workstations.flagship.tab.controls"), count: formatNumber(folderCount) },
+  ];
+
+  const postureNames: Record<PostureKey, string> = {
+    bitlocker: t("workstations.flagship.noc.bitlocker"),
+    defender: t("workstations.flagship.noc.defender"),
+    secureboot: t("workstations.flagship.noc.secureboot"),
+    firewall: t("workstations.flagship.noc.firewall"),
+    appcontrol: t("workstations.flagship.noc.appcontrol"),
+  };
+
+  const signalNames: Record<SignalCategory, string> = {
+    defender: t("workstations.flagship.threats.cat_defender"),
+    exec: t("workstations.flagship.threats.cat_exec"),
+    network: t("workstations.flagship.threats.cat_network"),
+    device: t("workstations.flagship.threats.cat_device"),
+  };
+
+  const chips: Array<{ key: string; label: string; onClear: () => void }> = [];
+  if (postureFilter) {
+    chips.push({
+      key: "posture",
+      label: t("workstations.flagship.chip.posture", { name: postureNames[postureFilter] }),
+      onClear: onClearPosture,
+    });
+  }
+  if (signalCatFilter) {
+    chips.push({
+      key: "signal",
+      label: t("workstations.flagship.chip.signal_cat", { name: signalNames[signalCatFilter] }),
+      onClear: onClearSignalCat,
+    });
+  }
+  if (severityFilter) {
+    chips.push({
+      key: "severity",
+      label: t("workstations.flagship.chip.severity", { name: t(`shell.severity.${severityFilter}`) }),
+      onClear: onClearSeverity,
+    });
+  }
+  if (privRiskOnly) {
+    chips.push({
+      key: "priv",
+      label: t("workstations.flagship.chip.priv_risk"),
+      onClear: onClearPrivRisk,
+    });
+  }
+  if (swCategoryFilter !== "all") {
+    const cat = categories.find((c) => c.category_id === swCategoryFilter);
+    if (cat) {
+      chips.push({
+        key: "swcat",
+        label: t("workstations.flagship.chip.sw_cat", {
+          name: locale === "en" ? cat.display_name_en : cat.display_name_ru,
+        }),
+        onClear: onClearSwCategory,
+      });
+    }
+  }
+
+  return (
+    <div className="sli-ws-tabs-bar">
+      <div className="sli-ds-tabs sli-ws-main-tabs" role="tablist" aria-label={t("workstations.flagship.tabs_aria")}>
+        {tabs.map((tab) => {
+          const selected = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              className="sli-ds-chip sli-ws-main-tab"
+              onClick={() => onSelectTab(tab.id)}
+            >
+              <span>{tab.label}</span>
+              <span className="sli-ws-tab-count" data-risk={tab.risk || undefined}>
+                {tab.count}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {chips.length > 0 ? (
+        <div className="sli-ws-filter-chips">
+          {chips.map((chip) => (
+            <span key={chip.key} className="sli-ws-active-chip">
+              <span>{chip.label}</span>
+              <button type="button" aria-label={t("workstations.flagship.remove_filter")} onClick={chip.onClear}>
+                ×
+              </button>
+            </span>
+          ))}
+          <Button variant="ghost" onClick={onResetAll}>
+            {t("workstations.flagship.reset_filters")}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
