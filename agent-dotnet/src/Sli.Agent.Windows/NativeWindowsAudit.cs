@@ -307,6 +307,25 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
 
     private static RegistryKey Machine() => RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
 
+    public (int Build, int Ubr)? ReadDcPatch()
+    {
+        const string path = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        try
+        {
+            using var root = Machine();
+            using var key = root.OpenSubKey(path);
+            if (key?.GetValue("CurrentBuild") is string { Length: >= 1 and <= 6 } text
+                && text[0] != '0' && text.All(char.IsAsciiDigit)
+                && ReadDword(path, "UBR") is int ubr && ubr >= 0)
+                return (int.Parse(text, System.Globalization.CultureInfo.InvariantCulture), ubr);
+        }
+        catch (Exception failure) when (failure is System.Security.SecurityException or UnauthorizedAccessException or IOException or AgentException)
+        {
+            // A missing registry observation must not block the rest of the signed report.
+        }
+        return null;
+    }
+
     public DcLdapAudit.RegistryObservation ReadLdapAudit()
     {
         const string ntds = @"SYSTEM\CurrentControlSet\Services\NTDS\";

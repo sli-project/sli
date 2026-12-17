@@ -550,6 +550,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             where e.domain_id=any($1) and v.valid_to_utc is null and v.source_section in ('domain_posture','domain_health')
             and r.status='completed' and entity_v2_is_active(e.id) order by e.id limit 5001
             """, ct, request.Domains);
+        await DcPatchLevel.AddReportsAsync(db, rows, request.Domains, ct);
         if(request.QualifyNames)foreach(var row in rows)row["display_name"]=row.Text("domain_name")+"\\"+row.Text("display_name");
         var setting = (await AdJson.ReadAsync(db, "select value from platform_settings where key=$1", ct,
             InstallationSettings.AdPasswordMaxAgeKey)).SingleOrDefault();

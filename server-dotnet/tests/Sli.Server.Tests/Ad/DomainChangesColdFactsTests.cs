@@ -615,7 +615,7 @@ public sealed partial class DomainChangesColdFactsTests
         Assert.Equal(5L, AdJson.Int(distinct, "filtered_count"));
         Assert.Equal(5L, AdJson.Int(distinct["change_counts"], "all"));
 
-        await CheckTemplatesAsync(db, current, ct);
+        await CheckTemplatesAsync(db, current, connections, ct);
 
         // Record the S2 admission boundary without weakening it for this reader.
         // A separately numbered migration is required before API-role rollout.

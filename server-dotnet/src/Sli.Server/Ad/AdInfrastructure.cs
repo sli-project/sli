@@ -287,6 +287,7 @@ internal static class AdInfrastructure
                 }
                 row["row_id"] = entity.Int("entity_id").ToString(CultureInfo.InvariantCulture) + ":" + template.Text("control_id");
                 foreach (string key in new[] { "entity_id", "domain_id", "domain_name", "source_section", "observed_at_utc" }) row[key] = entity[key]?.DeepClone();
+                if (field == "dc_patch" && entity["dc_patch_checked_at"] is { } checkedAt) row["observed_at_utc"] = checkedAt.DeepClone();
                 row["entity_type"] = kind; row["entity_name"] = entity["display_name"]?.DeepClone();
                 if (dcHost is not null)
                 {

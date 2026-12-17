@@ -89,9 +89,15 @@ public static class AgentDiagnosticsEndpoints
                     using var key = peer!.GetECDsaPublicKey();
                     output = await WorkstationDefenderControl.ReceiveAsync(db,tx,agent.Id,observation,key,ct);
                 }
-                else output=route.EndsWith("/uninstall",StringComparison.Ordinal)?await diagnostics.LocalUninstallAsync(db,tx,agent,ct)
-                    :route.EndsWith("/removal-result",StringComparison.Ordinal)?await diagnostics.RemovalResultAsync(db,tx,agent,body,ct)
-                    :await diagnostics.WindowsAuditAsync(db,tx,agent,body,ct);
+                else if (route.EndsWith("/uninstall", StringComparison.Ordinal))
+                    output = await diagnostics.LocalUninstallAsync(db, tx, agent, ct);
+                else if (route.EndsWith("/removal-result", StringComparison.Ordinal))
+                    output = await diagnostics.RemovalResultAsync(db, tx, agent, body, ct);
+                else
+                {
+                    using var key = peer!.GetECDsaPublicKey();
+                    output = await diagnostics.WindowsAuditAsync(db, tx, agent, body, ct, key);
+                }
             }
             await tx.CommitAsync(ct);await DomainHttp.WriteAsync(context,output,200,ct);
         }

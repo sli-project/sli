@@ -47,6 +47,7 @@ public interface INotificationAdministrationRepository
     Task<JsonObject?> LatestTelegramTestAsync(long user, CancellationToken ct);
     Task<JsonArray> DiscoveredTelegramChatsAsync(string generation, CancellationToken ct);
     Task<JsonObject> SmtpStatusAsync(Func<JsonObject, Task<JsonObject>> read, CancellationToken ct);
+    Task SaveOutboundAsync(Principal actor, string kind, JsonObject body, Func<Task> publish, CancellationToken ct);
     Task<long> SmtpSaveAsync(Principal actor, JsonObject metadata, Func<Task> bindSelf, Func<long, Task> publish, CancellationToken ct);
 }
 
@@ -185,6 +186,8 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
             " from notification_subscriptions where id=@id and revision=@revision for update",
             ct, ("id", key), ("revision", revision))).FirstOrDefault()?.AsObject();
         if (id is not null && prior is null) throw new NotificationException("notification_subscription_conflict", 409);
+        if (prior?["channel"]?.GetValue<string>() is "syslog" or "webhook")
+            throw new NotificationException("invalid_notification_request");
         string kind = body["object_kind"]?.GetValue<string>() ?? prior?["object_kind"]?.GetValue<string>() ?? "semantic_finding";
         if (kind == "system_status" && body.ContainsKey("minimum_severity"))
             throw new NotificationException("invalid_notification_request");
@@ -301,6 +304,42 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
             return await read(row);
         }
         finally { await Execute(db, null, "select pg_advisory_unlock_shared(hashtext('sli_smtp_setup'))", CancellationToken.None); }
+    }
+
+    public async Task SaveOutboundAsync(Principal actor, string kind, JsonObject body, Func<Task> publish, CancellationToken ct)
+    {
+        bool enabled = NotificationInput.Boolean(body, "enabled");
+        if (enabled) await recipients.RequireAsync(actor.Id, ct);
+        await using var db = await database.OpenAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        // Fence old jobs before changing destinations. Each installation has one binding per receiver.
+        await Execute(db, tx, "select pg_advisory_xact_lock(hashtext(@kind))", ct, ("kind", "notification_" + kind));
+        await Execute(db, tx, """
+            update notification_subscriptions set enabled=false,revision=revision+1,updated_at=clock_timestamp()
+            where channel=@kind and enabled
+            """, ct, ("kind", kind));
+        if (enabled)
+        {
+            await Execute(db, tx, """
+                with existing as (
+                    update notification_subscriptions set enabled=true,revision=revision+1,updated_at=clock_timestamp()
+                    where id=(select id from notification_subscriptions where channel=@kind and owner_user_id=@user
+                        and recipient_user_id=@user and object_kind='semantic_finding' order by id limit 1) returning id
+                )
+                insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                select gen_random_uuid(),@user,@user,@kind,true where not exists(select from existing)
+                """, ct, ("kind", kind), ("user", actor.Id));
+        }
+        _ = await Mutate(db, tx, """
+            update notification_channels set enabled=@enabled,tls_mode=@mode,minimum_severity=@minimum,
+                revision=revision+1,updated_at=clock_timestamp() where kind=@kind and revision=@revision returning kind
+            """, ct, ("kind", kind), ("revision", NotificationInput.Positive(body, "revision")), ("enabled", enabled),
+            ("mode", kind == "syslog" ? NotificationInput.Text(body, "tls_mode") : "tls"),
+            ("minimum", NotificationInput.Text(body, "minimum_severity")))
+            ?? throw new NotificationException("notification_channel_revision_conflict", 409);
+        await SetupAudit(db, tx, actor, kind, "save", "completed", ct);
+        await publish();
+        await tx.CommitAsync(ct);
     }
 
     public async Task<long> SmtpSaveAsync(Principal actor, JsonObject metadata, Func<Task> bindSelf, Func<long, Task> publish, CancellationToken ct)

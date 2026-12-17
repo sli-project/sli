@@ -571,6 +571,19 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         await Check(channels + "/telegram/setup/chats", new { });
         await Check(channels + "/telegram/setup/bind", new { choice = "synthetic" });
         await Check(channels + "/telegram/setup/test", new { });
+        await Check(channels + "/syslog/setup/save", new {
+            host = "logs.example.test", port = 6514, tls_mode = "tls", minimum_severity = "high", enabled = true, revision = 1,
+        });
+        var syslog = await Check(channels + "/syslog/setup/status", new { revision = 2 });
+        Assert.Equal("logs.example.test", syslog?["host"]?.GetValue<string>());
+        await Check(channels + "/webhook/setup/save", new {
+            url = "https://example.test/hook", secret = "synthetic-test-only", clear_secret = false,
+            minimum_severity = "critical", enabled = true, revision = 1,
+        });
+        var webhook = await Check(channels + "/webhook/setup/status", new { revision = 2 });
+        Assert.Equal("https://example.test/hook", webhook?["url"]?.GetValue<string>());
+        Assert.True(webhook!["secret_set"]!.GetValue<bool>());
+        Assert.False(webhook.AsObject().ContainsKey("secret"));
         var subscription = await Check("/api/v1/notification-subscriptions", new { recipient_user_id = 2, channel = "smtp", enabled = true });
         string subscriptionId = subscription?["item"]?["id"]?.ToString() ?? agent;
         await Check("/api/v1/notification-subscriptions/" + subscriptionId, new { recipient_user_id = 2, channel = "smtp", enabled = true, revision = 1 });
@@ -904,6 +917,7 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
     {
         private static readonly string TelegramGeneration = new('a', 64);
         internal const string WeeklyCode = "001122334455";
+        private readonly JsonObject outbound = new();
         private Guid? weeklyBinding;
         private bool weeklyChallenge;
 
@@ -912,6 +926,7 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             "proxy" => new JsonObject { ["previous_proxy_url"] = "", ["proxy_url"] = values["proxy_url"]!.DeepClone() },
             "smtp_status" => new JsonObject { ["host"] = "mail.example.test", ["port"] = 587, ["username"] = "fixture", ["sender"] = "sender@example.test", ["recipients"] = new JsonObject { ["1"] = "recipient@example.test" }, ["secret_set"] = true, ["needs_save"] = false },
             "smtp_save" => new JsonObject { ["secret_set"] = true, ["needs_save"] = false },
+            "outbound_save" or "outbound_status" => OutboundSetup.Handle(outbound, action, values, "https://example.test"),
             "chat_generation" => new JsonObject { ["generation"] = TelegramGeneration },
             "chats" when values["generation"]?.GetValue<string>() == TelegramGeneration && values["observations"] is JsonArray
                 => new JsonObject { ["chats"] = new JsonArray(new JsonObject { ["choice"] = "synthetic", ["name"] = "Synthetic" }) },

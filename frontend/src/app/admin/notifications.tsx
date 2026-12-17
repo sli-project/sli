@@ -10,6 +10,7 @@ import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
 import { useEffectiveAccess } from "../App";
+import { OutboundPanel } from "./outbound-setup";
 import { SmtpSetupPanel, smtpStatusValid } from "./smtp-setup";
 import { TelegramSetupPanel, telegramStatusOptions, telegramStatusView, telegramDestination } from "./telegram-setup";
 import { resultLabel } from "./channel-test";
@@ -70,6 +71,7 @@ export function NotificationsPage() {
     enabled: !!data?.can_configure && effectiveAccess?.subject.id == null,
   });
   const bootstrapUserId = (bootstrap.data?.principal as { id?: number | null } | null | undefined)?.id ?? undefined;
+  const outbound = data?.channels.find((item) => item.kind === editing?.kind && (item.kind === "syslog" || item.kind === "webhook"));
   const smtpItem = data?.channels.find((item) => item.kind === "smtp");
   const smtp = useQuery({ queryKey: ["smtp-setup", smtpItem?.revision], queryFn: api.smtpSetupStatus,
     enabled: !!data?.can_configure, retry: false, refetchOnWindowFocus: false });
@@ -120,7 +122,10 @@ export function NotificationsPage() {
           </>
             : tab === "rules" ? <>
               <ProblemAutoCloseSetting/>
-              <NotificationRules data={data} destination={destination} onEdit={setBinding} onSave={refresh}/>
+              <NotificationRules data={data} destination={destination} onEdit={(item) => {
+                if (item.channel === "syslog" || item.channel === "webhook") setEditing({ kind: item.channel });
+                else setBinding(item);
+              }} onSave={refresh}/>
               {data.can_configure && <Button onClick={() => setWeekly(true)}>{t("notify.weeklyTelegram.title")}</Button>}
             </>
               : <NotificationJournal data={data} items={items} days={days} channel={channel} status={status} setDays={setDays} setChannel={setChannel} setStatus={setStatus}
@@ -129,6 +134,9 @@ export function NotificationsPage() {
         </TabPanel>
       </Tabs>
       {weekly && data.can_configure && <WeeklyTelegramPanel subscriptions={data.subscriptions} onClose={() => setWeekly(false)}/>}
+      {outbound && (outbound.kind === "syslog" || outbound.kind === "webhook") && data.can_configure &&
+        <OutboundPanel item={outbound} kind={outbound.kind} subscriptions={data.subscriptions}
+          onClose={() => setEditing(null)} onRefresh={refresh}/>}
       {editing?.kind === "telegram" && data.channels.find((item) => item.kind === "telegram") ? <TelegramSetupPanel item={data.channels.find((item) => item.kind === "telegram")!}
         canConfigure={data.can_configure} onClose={() => setEditing(null)} onRefresh={refresh}/>
         : editing?.kind === "smtp" && smtpItem ? <SmtpSetupPanel item={smtpItem} subscriptions={data.subscriptions} canConfigure={data.can_configure}
@@ -223,17 +231,19 @@ function NotificationRules({ data, destination, onEdit, onSave }: { data: Notifi
       </>,
     });
   };
-  return data.subscriptions.length ? <div className="sli-ds-report__views"><DataTable columns={[
+  const rules = data.subscriptions.filter((item) => item.enabled || (item.channel !== "syslog" && item.channel !== "webhook"));
+  return rules.length ? <div className="sli-ds-report__views"><DataTable columns={[
     { key: "what", label: t("notify.what"), render: (item) => ruleLabel(item.object_kind) },
     { key: "severity", label: t("notify.severityFrom"), render: (item) => item.object_kind === "system_status" ? "—"
       : severityLabel(data.channels.find((entry) => entry.kind === item.channel)?.minimum_severity ?? "low") },
     { key: "channel", label: t("notify.channel"), render: (item) => kindLabel(item.channel) },
-    { key: "destination", label: t("notify.destination"), render: destination },
-    { key: "enabled", label: t("notify.enabled"), render: (item) => <Checkbox role="switch"
+    { key: "destination", label: t("notify.destination"), render: (item) => item.channel === "syslog" || item.channel === "webhook" ? "—" : destination(item) },
+    { key: "enabled", label: t("notify.enabled"), render: (item) => item.channel === "syslog" || item.channel === "webhook"
+      ? <Button disabled={!data.can_configure} onClick={() => onEdit(item)}>{t("notify.edit")}</Button> : <Checkbox role="switch"
       aria-label={`${t("notify.enabled")} · ${ruleName(item)} · ${destination(item)}`}
       checked={item.enabled} disabled={!data.can_configure || toggle.isPending}
       onClick={(event) => event.stopPropagation()} onChange={() => change(item)}/> },
-  ]} rows={data.subscriptions} rowKey={(item) => item.id} caption={t("notify.rules")} onRowClick={onEdit}/>
+  ]} rows={rules} rowKey={(item) => item.id} caption={t("notify.rules")} onRowClick={onEdit}/>
     {toggle.isError ? <div role="alert">{ruleSaveError(toggle.error)}</div> : null}</div>
     : <p role="status">{t("notify.emptyRules")}</p>;
 }
@@ -338,7 +348,8 @@ function NotificationJournal({ data, items, days, channel, status, setDays, setC
       <div className="sli-ds-field"><label htmlFor="notify-period">{t("notify.period")}</label><Select label={t("notify.period")} id="notify-period" value={days} onChange={(selectedValue) => setDays(Number(selectedValue))}
         options={[{ value: "1", label: t("notify.day") }, { value: "7", label: t("notify.week") }, { value: "30", label: t("notify.month") }]}/></div>
       <div className="sli-ds-field"><label htmlFor="notify-channel">{t("notify.channel")}</label><Select label={t("notify.channel")} id="notify-channel" value={channel} onChange={(selectedValue) => setChannel(selectedValue)}
-        options={[{ value: "", label: t("notify.all") }, { value: "smtp", label: kindLabel("smtp") }, { value: "telegram", label: kindLabel("telegram") }]}/></div>
+        options={[{ value: "", label: t("notify.all") }, { value: "smtp", label: kindLabel("smtp") }, { value: "telegram", label: kindLabel("telegram") },
+          { value: "syslog", label: kindLabel("syslog") }, { value: "webhook", label: kindLabel("webhook") }]}/></div>
       <Checkbox checked={collapse} onChange={(event) => setCollapse(event.target.checked)}>{t("journal.collapse")}</Checkbox>
       {filters.map(({ key, label }) => <Button key={key} className="sli-ds-chip" aria-pressed={status === key} onClick={() => setStatus(key)}>{t(label)} {known(data.counts[key || "total"])}</Button>)}
     </div>

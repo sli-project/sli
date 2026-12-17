@@ -2615,6 +2615,10 @@ export const api = {
   decoyTouches: (params: URLSearchParams) => request<import("./decoy-types").DecoyTouches>(`/api/v1/decoys?${params}`),
   saveDecoy: (id: string | null, body: import("./decoy-types").DecoyInput) => requestMutation(`/api/v1/decoys${id ? `/${encodeURIComponent(id)}` : ""}`, "POST", body),
   notificationWorkspace: (params: URLSearchParams) => request<import("./notification-types").NotificationWorkspace>(`/api/v1/notification-channels/workspace?${params}`),
+  outboundStatus: (kind: import("./notification-types").OutboundKind, revision: number) =>
+    requestMutation<import("./notification-types").OutboundStatus>('/api/v1/notification-channels/' + kind + '/setup/status', "POST", { revision }),
+  outboundSave: (kind: import("./notification-types").OutboundKind, body: import("./notification-types").OutboundSave) =>
+    requestMutation<{ revision: number }>('/api/v1/notification-channels/' + kind + '/setup/save', "POST", body),
   smtpSetupStatus: () => requestMutation<import("./notification-types").SmtpSetup>("/api/v1/notification-channels/smtp/setup/status", "POST", {}),
   smtpSetupSave: (body: import("./notification-types").SmtpSetupSave) => requestMutation<import("./notification-types").SmtpSetupResult>("/api/v1/notification-channels/smtp/setup/save", "POST", body),
   telegramSetup: (action: "status" | "token" | "proxy" | "chats" | "bind" | "test", body: Record<string, string | boolean> = {}) => requestMutation<import("./notification-types").TelegramSetup>(`/api/v1/notification-channels/telegram/setup/${action}`, "POST", body),

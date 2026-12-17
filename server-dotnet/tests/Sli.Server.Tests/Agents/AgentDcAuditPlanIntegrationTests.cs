@@ -12,6 +12,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Sli.Agent.Core;
+using Sli.Agent.Protocol;
 using Sli.Server.Agents.ClientControl;
 using Sli.Server.Agents.Control;
 using Sli.Server.Agents.Diagnostics;
@@ -23,6 +24,48 @@ namespace Sli.Server.Tests.Agents;
 
 public sealed class AgentDcAuditPlanIntegrationTests
 {
+    [Theory]
+    [InlineData("domain_controller")]
+    [InlineData(null)]
+    public void Dc_patch_requires_a_signed_local_build_and_revision(string? role)
+    {
+        var now = DateTimeOffset.Parse("2026-12-15T00:00:00Z");
+        var id = Guid.NewGuid().ToString();
+        var agent = JsonSerializer.SerializeToNode(new {
+            id, machine_role = role, policy_revision = 3L, collection_policy = new { },
+            rights_probe = new { dc_audit_client_v1 = true },
+            assigned_modules = new[] { new { module_id = AdDcModule.ModuleId, enabled = true,
+                config = new { source_name = "dc02.example.test", connect_address = "localhost",
+                    channels = DcCursor.Channels.ToDictionary(name => name, _ => true), allow_event_ids = new[] { 4624 } } } }
+        })!.AsObject();
+        var assignment = AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true);
+        var policy = AgentPolicy.Parse(assignment, id, EventCatalog.Load());
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var signer = new EcdsaPacketSigner(key);
+            var api = new ObservedWindows { Patch = (20348, 587) };
+            var report = new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api).Reconcile(policy, now);
+            WindowsAuditManager.PrepareDirectorySettingsForV1(report["windows_audit"]!["dc_settings"]!.AsArray());
+            Assert.Throws<AgentControlException>(() => AgentWindowsAuditReport.Prepare(agent, report, now, key));
+            WindowsAuditManager.SignDcPatchReport(report, signer);
+            var saved = AgentWindowsAuditReport.Prepare(agent, report, now, key).State;
+            Assert.Equal(587, saved["dc_patch"]!["ubr"]!.GetValue<int>());
+            var patch = report["windows_audit"]!["dc_patch"]!;
+            patch["ubr"] = 5870;
+            Assert.Throws<AgentControlException>(() => AgentWindowsAuditReport.Prepare(agent, report, now, key));
+            foreach (var invalid in new[] { """{"build":20348}""", """{"build":"20348","ubr":0}""",
+                """{"build":20348,"ubr":-1}""", """{"build":20348,"ubr":0,"target":"dc01"}""" })
+            {
+                report["windows_audit"]!["dc_patch"] = JsonNode.Parse(invalid);
+                WindowsAuditManager.SignDcPatchReport(report, signer);
+                Assert.Throws<AgentControlException>(() => AgentWindowsAuditReport.Prepare(agent, report, now, key));
+            }
+        }
+        finally { directory.Delete(true); }
+    }
+
     [Fact]
     public async Task Subscribed_DC_receives_a_CA_read_request_and_collects_all_six_Security_events()
     {
@@ -920,6 +963,8 @@ public sealed class AgentDcAuditPlanIntegrationTests
 
     private sealed class ObservedWindows : IWindowsAuditApi
     {
+        public (int Build, int Ubr)? Patch { get; set; }
+        public (int Build, int Ubr)? ReadDcPatch() => Patch;
         public Guid[] Keys { get; set; } = [];
         public Guid[] BackupKeyObjects() => Keys;
         private readonly Dictionary<string, int> masks = [];

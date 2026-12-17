@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Sli.Agent.Core;
@@ -30,12 +31,24 @@ public static class AgentWindowsAuditReport
         }
         return result;
     }
-    public static AgentWindowsAuditChange Prepare(JsonObject agent,JsonNode? body,DateTimeOffset now)
+    public static AgentWindowsAuditChange Prepare(JsonObject agent,JsonNode? body,DateTimeOffset now,ECDsa? key = null)
     {
-        if(body is not JsonObject o||!AgentDiagnosticRules.Keys(o,"windows_audit")||o["windows_audit"] is not JsonObject value)throw Invalid();
+        if(body is not JsonObject o || o["windows_audit"] is not JsonObject value) throw Invalid();
+        if (value.ContainsKey("dc_patch"))
+        {
+            if (!AgentDiagnosticRules.Keys(o, "windows_audit", "signature") || key is null
+                || !JsonRead.TryString(o["signature"], out var signature) || signature.Length > 128) throw Invalid();
+            try
+            {
+                if (!key.VerifyData(CanonicalJson.ToBytes(value), Convert.FromBase64String(signature),
+                    HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)) throw Invalid();
+            }
+            catch (Exception e) when (e is FormatException or CryptographicException or ProtocolException) { throw Invalid(); }
+        }
+        else if (!AgentDiagnosticRules.Keys(o, "windows_audit")) throw Invalid();
         if(!JsonRead.TryInteger(value["policy_revision"],out var revision)||revision<1||revision>agent["policy_revision"]!.GetValue<long>())throw Invalid();
         var requiredKeys=value.Select(p=>p.Key).Where(k=>k is not ("powershell_logging" or "checked_at"
-            or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
+            or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or "dc_patch" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
             or "workstation_audit_gpos" or FirewallAuditPlan.Observation)).ToHashSet(StringComparer.Ordinal);
         string? management=AgentDiagnosticRules.Text(value["management_state"]);
         if(!requiredKeys.SetEquals(["policy_revision","management_state","command_line_enabled","families"])
@@ -62,6 +75,12 @@ public static class AgentWindowsAuditReport
             if (!expectedFamilies.SetEquals(families.Select(p => p.Key))) throw Invalid();
         }
         bool dcAuditClientV1 = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
+        if (value.ContainsKey("dc_patch") &&
+            (!dcAuditClientV1 || agent["machine_role"]?.ToString() is not (null or "domain_controller")
+             || !families.ContainsKey("domain_controller") || !AgentDcAuditPlanService.HasSupport(value)
+             || value["dc_patch"] is not JsonObject patch || !AgentDiagnosticRules.Keys(patch, "build", "ubr")
+             || patch["build"] is not JsonValue build || !build.TryGetValue<int>(out var b) || b is < 1 or > 999999
+             || patch["ubr"] is not JsonValue ubr || !ubr.TryGetValue<int>(out var u) || u < 0)) throw Invalid();
         if (value.ContainsKey(DcLdapAudit.ReportKey) &&
             (agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() != true || !families.ContainsKey("domain_controller")
              || !AgentDcAuditPlanService.HasSupport(value) || value[DcLdapAudit.ReportKey] is not JsonObject ldap

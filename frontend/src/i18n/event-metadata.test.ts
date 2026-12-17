@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { en } from "./en";
 import { ru } from "./ru";
-import { eventSemanticText, relationConfidenceText, relationReasonText } from "./event-metadata";
+import { eventFacts, eventSemanticText, relationConfidenceText, relationReasonText } from "./event-metadata";
 import { localeRuntime, setLocale } from "./index";
 
 beforeEach(() => { vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale("en"); });
@@ -41,13 +41,29 @@ it("translates DC catalog title/summary codes, including contextual assessments"
 });
 
 it.each([
+  [4662, "Directory object accessed", "Доступ к объекту каталога"],
   [4688, "Process created", "Запущен процесс"],
+  [4870, "Certificate revoked", "Отозван сертификат"],
   [6416, "External device observed", "Подключено внешнее устройство"],
 ])("shows event %i with a localized journal title", (eventId, english, russian) => {
   const code = `Security:Microsoft-Windows-Security-Auditing:${eventId}.title`;
   expect(eventSemanticText(code, "Server title")).toBe(english);
   setLocale("ru");
   expect(eventSemanticText(code, "Server title")).toBe(russian);
+});
+
+it.each([
+  [4870, "object_label", "Certificate serial number", "Серийный номер"],
+  [4870, "result_label", "Revocation reason", "Причина отзыва"],
+  [4886, "object_label", "Certificate template", "Шаблон сертификата"],
+  [4887, "object_label", "Certificate template", "Шаблон сертификата"],
+  [4887, "result_label", "Certificate serial number", "Серийный номер"],
+] as const)("localizes the CA card for %i (%s) without changing the value", (id, field, english, russian) => {
+  const code = `Security:Microsoft-Windows-Security-Auditing:${id}.${field}`;
+  const card = { facts: [[russian, "value"]] as [string, string][], fact_label_codes: [code] };
+  expect(eventFacts(card)).toEqual([[english, "value"]]);
+  setLocale("ru");
+  expect(eventFacts(card)).toEqual([[russian, "value"]]);
 });
 
 it.each([

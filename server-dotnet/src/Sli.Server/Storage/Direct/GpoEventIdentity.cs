@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Xml.Linq;
 using Sli.Agent.Core;
+using Sli.Server.Ad;
 
 namespace Sli.Server.Storage.Direct;
 
@@ -36,7 +37,15 @@ internal static class GpoEventIdentity
             bool actor = ValidText(Single("SubjectUserName")) && ValidText(Single("SubjectDomainName"))
                 && Single("SubjectUserSid") is { Length: <= 184 } sid && sid.StartsWith("S-1-", StringComparison.Ordinal)
                 && sid != "S-1-0-0" && sid[4..].Split('-').All(p => p.Length > 0 && p.All(char.IsAsciiDigit));
-            return new JsonObject { ["ids"] = new JsonArray(guid.ToString("D")), ["domain"] = dns, ["actor"] = actor };
+            var policy = new JsonObject { ["ids"] = new JsonArray(guid.ToString("D")), ["domain"] = dns, ["actor"] = actor };
+            if (id == 5136)
+            {
+                // Explicit null distinguishes ambiguous native input from older compact rows.
+                policy["display_name"] = Guid.TryParse(Single("ObjectGUID"), out var objectId) && objectId != Guid.Empty
+                    && string.Equals(Single("AttributeLDAPDisplayName"), "displayName", StringComparison.OrdinalIgnoreCase)
+                    ? DomainChangeNames.DisplayText(Single("AttributeValue")) : null;
+            }
+            return policy;
         }
         if (id == 1058)
         {

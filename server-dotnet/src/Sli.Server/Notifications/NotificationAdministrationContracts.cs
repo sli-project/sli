@@ -114,7 +114,7 @@ public sealed record NotificationWorkspaceQuery(int Days, string? Channel, strin
         if (!Integer(First("days") ?? "7", out var parsedDays) || parsedDays != 1 && parsedDays != 7 && parsedDays != 30) throw new NotificationException("invalid_notification_request");
         int days = (int)parsedDays;
         var channel = First("channel"); var status = First("status"); long? finding = null;
-        if (channel is not (null or "smtp" or "telegram") || status is not null && !States.ContainsKey(status)) throw new NotificationException("invalid_notification_request");
+        if (channel is not (null or "smtp" or "telegram" or "syslog" or "webhook") || status is not null && !States.ContainsKey(status)) throw new NotificationException("invalid_notification_request");
         if (First("finding_id") is { } value)
         {
             if (!Integer(value, out var id) || id <= 0 || id > long.MaxValue) throw new NotificationException("invalid_notification_request");
