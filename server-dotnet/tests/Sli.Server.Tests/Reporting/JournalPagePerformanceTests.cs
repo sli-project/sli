@@ -430,11 +430,11 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         return ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
     }
 
-    private static string OverviewPath(DateTimeOffset end, string part = "overview", string collapse = "on")
+    private static string OverviewPath(DateTimeOffset end, string part = "overview", string collapse = "on", int limit = 50)
     {
         string from = Uri.EscapeDataString(end.AddDays(-1).ToString("O", CultureInfo.InvariantCulture));
         string to = Uri.EscapeDataString(end.ToString("O", CultureInfo.InvariantCulture));
-        return $"/api/v2/reports/events.journal/data?domain=1&period=custom&from={from}&to={to}&view=all&collapse={collapse}&limit=50&journal_part={part}";
+        return $"/api/v2/reports/events.journal/data?domain=1&period=custom&from={from}&to={to}&view=all&collapse={collapse}&limit={limit}&journal_part={part}";
     }
 
     [Fact]
@@ -1031,6 +1031,12 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             Assert.Equal(1, summary["journal_counts"].Number("service"));
             Assert.Equal(collapse == "on" ? 7 : 9, summary.Number("filtered_count"));
             Assert.Equal(page.Array("items").Count, summary.Number("filtered_count"));
+            Assert.Equal(page.Array("items").Sum(item => item.Number("event_count")), summary.Number("journal_event_count"));
+            var overview = await Read("q=4776", "overview", collapse);
+            Assert.True(JsonNode.DeepEquals(page["items"], overview["items"]));
+            Assert.Equal(summary.Number("filtered_count"), overview.Number("filtered_count"));
+            Assert.Equal(25, overview["journal_facets"]?["event_codes"].Number("4776"));
+            Assert.Equal(25, overview["journal_facets"]?["computers"].Number("dc01.example.test"));
             Assert.Equal(collapse == "on" ? 3 : 1, page.Array("items")[0].Number("event_count"));
             Assert.Equal(710001, page.Array("items")[0].Number("id"));
         }
@@ -1103,6 +1109,76 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
                 }
             }
         }
+    }
+
+    [Fact(Explicit = true)]
+    public async Task Stand_volume_validation_search_counts_the_entire_day()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero).AddHours(-5).AddMinutes(3);
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            insert into servers(id,domain_id,hostname,fqdn,role) values (900001,1,'dc01','dc01.example.test','domain_controller');
+            insert into storage_v2_channel(value) values ('Security') on conflict do nothing;
+            select create_event_storage_partitions((@end at time zone 'UTC')::date-1,(@end at time zone 'UTC')::date);
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 1000000+n,@end-interval '24 hours'+n*interval '24 hours'/550000,
+                   case when n%55<17 then 4776 when n%2=0 then 4624 else 4625 end,
+                   1,account,'client01','dc01.example.test',
+                   jsonb_build_object('$server_id',900001,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                       '$principals',jsonb_build_object('TargetUserName',account),'IpPort',n%65000),
+                   jsonb_build_object('Status',case when n%5=0 then '0x0' else '0xc000006a' end),
+                   '{"Workstation":"client01","LogonType":"3"}'
+            from generate_series(0,549999) n
+            cross join lateral (select 'account-'||((n/55*17+n%55)/2%10000) as account) names
+            """, db) { CommandTimeout = 0 };
+        seed.Parameters.AddWithValue("end", end);
+        await seed.ExecuteNonQueryAsync(ct);
+        seed.CommandText = "vacuum (analyze) event_hot";
+        await seed.ExecuteNonQueryAsync(ct);
+        // Only the account, status and UTC ten-minute bucket vary in the
+        // repeat key. Every validation in this fixture is a user event.
+        seed.CommandText = """
+            select count(*),count(distinct (date_bin(interval '10 minutes',time_created_utc,timestamptz 'epoch'),
+                   actor,outcome->>'Status'))
+            from event_hot where event_kind=4776 and time_created_utc>=@end-interval '1 day' and time_created_utc<@end
+            """;
+        await using var expected = await seed.ExecuteReaderAsync(ct);
+        Assert.True(await expected.ReadAsync(ct));
+        long events = expected.GetInt64(0), groups = expected.GetInt64(1);
+        Assert.Equal(170000, events);
+        var connections = SearchConnections(fixture);
+        await using var host = await StartOverviewHost(connections);
+        using var initial = await host.Client.GetAsync(OverviewPath(end, "rows"), ct);
+        Assert.True(initial.IsSuccessStatusCode, (await ReportFixture.Body(initial)).ToJsonString());
+        async Task<(JsonObject Body, double Elapsed)> Read(string part, int limit = 50)
+        {
+            string path = OverviewPath(end, part, limit: limit) + "&q=4776";
+            var clock = Stopwatch.StartNew();
+            using var response = await host.Client.GetAsync(path, ct);
+            var body = await ReportFixture.Body(response);
+            clock.Stop();
+            output.WriteLine(FormattableString.Invariant($"{part} {response.StatusCode} {clock.Elapsed.TotalMilliseconds:F1} ms, events {body["journal_event_count"]}, groups {body["filtered_count"]}"));
+            Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+            return (body, clock.Elapsed.TotalMilliseconds);
+        }
+        var (page, _) = await Read("rows");
+        var (summary, summaryMs) = await Read("summary", 1);
+        var (overview, overviewMs) = await Read("overview");
+        Assert.Equal(50, page.Array("items").Count);
+        Assert.True(page.Flag("has_more"));
+        Assert.All(page.Array("items"), row => Assert.Equal(4776, row.Number("event_id")));
+        Assert.Equal(events, summary.Number("journal_event_count"));
+        Assert.Equal(groups, summary.Number("filtered_count"));
+        Assert.True(JsonNode.DeepEquals(page["items"], overview["items"]));
+        Assert.Equal(groups, overview.Number("filtered_count"));
+        Assert.Equal(summary.Number("journal_event_count"), overview.Number("journal_event_count"));
+        Assert.Equal(summary.Number("journal_event_count"), overview["journal_facets"]?["event_codes"].Number("4776"));
+        Assert.Equal(summary.Number("journal_event_count"), overview["journal_facets"]?["computers"].Number("dc01.example.test"));
+        Assert.True(summaryMs <= 1000, $"Summary took {summaryMs:F1} ms");
+        Assert.True(overviewMs <= 1800, $"Overview took {overviewMs:F1} ms");
     }
 
     [Fact(Explicit = true)]
