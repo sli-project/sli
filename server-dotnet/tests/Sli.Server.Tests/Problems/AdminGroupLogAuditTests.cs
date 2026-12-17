@@ -189,7 +189,7 @@ public sealed class AdminGroupLogAuditTests
             create table finding_event_copies337(finding_id bigint,event_id bigint,time_created_utc timestamptz,evidence_role text,fields jsonb);
             create table finding_event_details337(finding_id bigint,event_db_id bigint,event_id int,time_created_utc timestamptz,
                 hostname text,subject_user_name text,subject_domain_name text,target_user_name text,membership_member_sid text,
-                channel text,identity_provider text,evidence_role text);
+                channel text,identity_provider text,evidence_role text,target_user_sid text,domain_id bigint);
             """,Ct);
         async Task Add(long finding,DetectionRow ev,JsonObject signal) {
             await using var cmd=new NpgsqlCommand("""
