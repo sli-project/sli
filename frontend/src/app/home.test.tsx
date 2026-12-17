@@ -195,6 +195,30 @@ it("loads the sole domain's score after the queue and history only on disclosure
   expect(screen.getByText(t("home.score.ldap", { controller: "dc.example.test" }))).toBeTruthy();
 });
 
+it.each([
+  ["ldap_channel_binding_absent", "absent"],
+  ["ldap_channel_binding_unreadable", "unreadable"],
+  ["ldap_channel_binding_invalid_type", "invalidType"],
+  ["ldap_channel_binding_out_of_range", "outOfRange"],
+  ["not_received", "notReceived"],
+] as const)("explains %s only in the unknown channel binding check", async (reason, phrase) => {
+  const binding = { key: "domain.ldap_channel_binding", state: "unknown", reason } as const;
+  vi.mocked(api.homeDomainScore).mockResolvedValue({ state: "incomplete", domain_id: 7, domain_name: "example.test",
+    score: null, checked_count: 7, expected_count: 8, observed_at: example.to, controller_count: 1,
+    ldap_controller: "dc.example.test", sources: [{ section: "domain_posture", state: "incomplete" }],
+    checks: [{ key: "domain.ldap_signing", state: "failed" }, binding] });
+  vi.mocked(api.homeDomainScoreHistory).mockResolvedValue({ state: "available", domain_id: 7, points: [] });
+  show("?scope=all");
+  const disclosure = (await screen.findByText(t("home.score.coverage", { checked: 7, total: 8 }))).closest("details")!;
+  const message = t(`home.score.binding.${phrase}`);
+  expect(within(disclosure).queryByText(message)).toBeNull();
+  disclosure.open = true;
+  fireEvent(disclosure, new Event("toggle"));
+  const result = await within(disclosure).findByText(message);
+  expect(result.closest("li")?.textContent).toContain(t("reports.v2.ad.infrastructure.controls.domain.ldap_channel_binding.label"));
+  expect(within(disclosure).getByText(t("home.score.check.failed"))).toBeTruthy();
+});
+
 const weekly = {
   state: "available", domain_id: 7, domain_name: "example.test", time_zone: "UTC",
   period: { from_utc: "2026-11-14T00:00:00Z", to_utc: "2026-11-21T00:00:00Z" }, generated_at: example.updated_at, can_print: true,
