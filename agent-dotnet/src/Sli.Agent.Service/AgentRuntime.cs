@@ -396,22 +396,17 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
             if (policy.AdDc is null && auditReport is not null) await http.PostAsync("/api/v1/agent/windows-audit-report", auditReport, cancellationToken).ConfigureAwait(false);
             if (fileResult?.Report is { } fileReport)
                 _fileAuditReport.Start(fileReport, http, fileAuditReadDiagnostics, cancellationToken);
-            if (state == "active" && OperatingSystem.IsWindows() && policy.AdDc is null && policy.Workstations is null
-                && assignment[CertificateAuthorityAudit.Request] is JsonObject caRequest)
+            if (OperatingSystem.IsWindows() && assignment.ContainsKey(CertificateAuthorityAudit.Request))
             {
                 try
                 {
-                    if (enrolled.ReadWindowsProductType() == "ServerNT" && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2))
+                    var sample = CollectCertificateAuthority(policy, assignment, enrolled.ReadWindowsProductType,
+                        _identity, sourceHostId, identityClock, identityStarted);
+                    if (sample is not null && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2))
                     {
-                        var sample = CertificateAuthorityAudit.Collect(caRequest, _identity.AgentId, sourceHostId, policy.Revision,
-                            identityClock, clock.GetUtcNow(), _identity.Signer,
-                            new CertificateAuthorityJournal(enrolled.ReadWindowsProductType, sourceHostId));
-                        if (sample is not null && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2))
-                        {
-                            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                            timeout.CancelAfter(TimeSpan.FromSeconds(2));
-                            await http.PostAsync("/api/v1/agent/windows-audit-report", sample, timeout.Token).ConfigureAwait(false);
-                        }
+                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                        await http.PostAsync("/api/v1/agent/windows-audit-report", sample, timeout.Token).ConfigureAwait(false);
                     }
                 }
                 catch (Exception) when (!cancellationToken.IsCancellationRequested) { error ??= "certificate_authority_unavailable"; }
@@ -852,6 +847,22 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         _hardwareCancellation = null;
         _hardwareRead = null;
         _nextHardwareRead = null;
+    }
+
+    internal JsonObject? CollectCertificateAuthority(AgentPolicy policy, JsonObject assignment, Func<string?> productType,
+        AgentIdentity identity, string sourceHostId, DateTimeOffset identityClock, long identityStarted,
+        CertificateAuthorityAudit.IJournal? journal = null)
+    {
+        if (policy.Control.State != "active" || policy.Workstations is not null
+            || assignment[CertificateAuthorityAudit.Request] is not JsonObject request
+            || productType() != (policy.AdDc is null ? "ServerNT" : "LanmanNT")
+            || clock.GetElapsedTime(identityStarted) > TimeSpan.FromMinutes(2))
+            return null;
+        if (journal is null && OperatingSystem.IsWindows())
+            journal = new CertificateAuthorityJournal(productType, sourceHostId);
+        if (journal is null) return null;
+        return CertificateAuthorityAudit.Collect(request, identity.AgentId, sourceHostId, policy.Revision,
+            identityClock, clock.GetUtcNow(), identity.Signer, journal);
     }
 
     private static bool SoftwareAssigned(AgentPolicy policy, JsonObject assignment) =>
