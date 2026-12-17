@@ -4656,6 +4656,8 @@ export const ru = {
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4887.summary": "Центр сертификации одобрил запрос и выдал сертификат.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4898.title": "Загружен шаблон сертификата",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:4898.summary": "Центр сертификации загрузил шаблон сертификата.",
+  "events.semantic.Security:Microsoft-Windows-Security-Auditing:4662.title": "Доступ к объекту каталога",
+  "events.semantic.Security:Microsoft-Windows-Security-Auditing:4662.summary": "Контроллер домена зарегистрировал обращение к объекту Active Directory.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:5136.title": "Изменён атрибут объекта каталога",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:5136.summary": "Источник фиксирует отдельный фрагмент изменения атрибута AD, включая объекты GPO.",
   "events.semantic.Security:Microsoft-Windows-Security-Auditing:5137.title": "Создан объект каталога",

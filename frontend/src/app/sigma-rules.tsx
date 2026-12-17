@@ -82,19 +82,31 @@ function RuleDetails({ row, scope, busy, operations, submit }: { row: SigmaRuleL
   </details>;
 }
 
-/** Existing Sigma tab: metadata and TEST/live/admission are independent facts. */
-export function SigmaRulesPanel() {
+export function useSigmaSources(enabled = true) {
   const client = useQueryClient();
   const access = useEffectiveAccess();
   const actor = access ? JSON.stringify([access.subject.type, access.subject.id, access.subject.username]) : "unavailable";
-  const ledger = useMemo(() => sessionLedger(client, actor), [client, actor]);
+  const ledger = useMemo(() => enabled ? sessionLedger(client, actor) : undefined, [client, actor, enabled]);
+  const sources = useQuery({ queryKey: ["sigma-sources", ledger?.epoch], queryFn: () => api.sigmaRules(),
+    enabled, retry: false, refetchOnWindowFocus: false });
+  return ledger && { ledger, sources };
+}
+
+export function SigmaRulesPanel() {
+  const session = useSigmaSources();
+  return session && <SigmaAdmissionPanel {...session}/>;
+}
+
+/** Existing Sigma tab: metadata and TEST/live/admission are independent facts. */
+export function SigmaAdmissionPanel({ ledger, sources }: NonNullable<ReturnType<typeof useSigmaSources>>) {
+  const client = useQueryClient();
+  const access = useEffectiveAccess();
   useSyncExternalStore((listener) => { ledger.listeners.add(listener); return () => { ledger.listeners.delete(listener); }; }, () => ledger.revision);
   const live = () => client.getQueryData(ledgerKey) === ledger;
   const operations = { current: ledger.operations };
   const changed = () => { if (live()) { ledger.revision++; ledger.listeners.forEach((listener) => listener()); } };
   const [selected, setSelected] = useState("");
   const [technical, setTechnical] = useState(false);
-  const sources = useQuery({ queryKey: ["sigma-sources", ledger.epoch], queryFn: () => api.sigmaRules(), retry: false, refetchOnWindowFocus: false });
   const visible = !sources.isError && sources.data?.state === "available" ? sources.data.sources : [];
   const scope = visible.find((item) => JSON.stringify(item) === selected);
   const query = useQuery({ queryKey: ["sigma-rules", ledger.epoch, scope], queryFn: () => api.sigmaRules(scope!),

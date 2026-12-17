@@ -101,6 +101,7 @@ public sealed class SigmaProjection(ISemanticDatabase database)
             {
                 var sources = await session.QueryAsync("select installation_id,plugin_id,source_instance_id,source_generation,collection_scope_id,resources from sli_sigma.attack_source_scopes order by installation_id,plugin_id,source_instance_id,source_generation,collection_scope_id limit 201", ct);
                 if (sources.Count > 200) return Unavailable("projection_limit");
+                if (sources.Count == 0) return result;
                 var visible = new JsonArray(); foreach (var row in sources.Where(x => Authorized(access, x?["resources"]))) { var item = new JsonObject(); foreach (string key in scopeKeys) item[key] = row![key].Copy(); visible.Add(item); }
                 result["sources"] = visible; return visible.Count == 0 ? Unavailable("source_unavailable_or_denied") : result;
             }
