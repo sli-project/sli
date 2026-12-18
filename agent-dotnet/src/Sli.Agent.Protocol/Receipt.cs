@@ -56,6 +56,15 @@ public static class Receipt
     public static bool IsFileAuditSequenceGap(Envelope envelope, JsonNode? node) =>
         envelope.ModuleId == "sli.file-audit" && IsRefusal(envelope, node, "agent_sequence_gap", "retry_later");
 
+    public static string? FileAuditRestampRevision(Envelope envelope, JsonNode? node) =>
+        envelope.ModuleId == "sli.file-audit" && IsRefusal(envelope, node, FileAuditInvalid)
+        && FileAuditRejectionReason(node) == FileAuditRevisionMismatch
+        && node!["transport_advanced"] is JsonValue flag && flag.TryGetValue<bool>(out var advanced) && !advanced
+        && JsonRead.TryString(node["policy_revision"], out var revision) && revision.Length is > 0 and <= 16
+        && revision[0] != '0' && revision.All(char.IsAsciiDigit) && long.TryParse(revision, out var current)
+        && current <= 9007199254740991 && long.TryParse(envelope.PolicyRevision, out var previous) && current > previous
+            ? revision : null;
+
     public static Guid? FileAuditResendToken(Envelope envelope, JsonNode? node) =>
         IsFileAuditSequenceGap(envelope, node) && node!["resend"] is JsonObject resend
         && JsonRead.TryInteger(resend["from_sequence"], out var from) && from > 0 && from < envelope.Sequence

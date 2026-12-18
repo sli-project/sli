@@ -524,9 +524,10 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
     {
         var previous = Text(saved,"previous");
         var actual = Text(row,"sacl");
-        // SetSacl writes an empty ACL for an absent SACL. Windows can retain the
-        // auto-inherited flag even after the last ACE has been removed.
-        return actual == previous || previous == "" && actual is ("S:" or "S:AI")
+        // Windows can return either an empty or a null SACL after removing the last ACE.
+        // Only the auto-inherited flag may differ. Never normalize a protected ACL or any ACE.
+        static bool Empty(string value) => value is "" or "S:" or "S:AI" or "S:NO_ACCESS_CONTROL" or "S:AINO_ACCESS_CONTROL";
+        return actual == previous || Empty(previous) && Empty(actual)
             && row["sacl_protected"]?.GetValue<bool>() == false;
     }
 

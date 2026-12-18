@@ -169,7 +169,14 @@ public class FileAuditConsumerDatabaseTests
     }
 
     [Fact]
-    public async Task Gap_marked_file_audit_packet_recovers_the_stream_and_imports_native_actions()
+    public Task Gap_marked_file_audit_packet_recovers_the_stream_and_imports_native_actions() =>
+        VerifyFileStreamAsync(superseded: false);
+
+    [Fact]
+    public Task Superseded_empty_packet_and_queued_events_resume_under_the_verified_revision() =>
+        VerifyFileStreamAsync(superseded: true);
+
+    private static async Task VerifyFileStreamAsync(bool superseded)
     {
         const string source = "files.example.test";
         var ct = TestContext.Current.CancellationToken;
@@ -215,7 +222,7 @@ public class FileAuditConsumerDatabaseTests
             await tx.CommitAsync(ct);
         }
 
-        SignedPacket Packet(int sequence, int before, int after, DateTimeOffset observed, string continuity = "not_proven", string revision = "2")
+        Sample Capture(int before, int after, DateTimeOffset observed, string continuity, string revision)
         {
             Cursor Bookmark(int record) => new("bookmark", new JsonObject
             {
@@ -243,33 +250,27 @@ public class FileAuditConsumerDatabaseTests
             var body = CollectionPacket.Make(source, "Security", generation,
                 new JsonObject { ["after_record_id"] = before, ["last_record_id"] = after },
                 records, "not_proven", context, observed);
-            var sample = new Sample(FileAuditPolicy.ModuleId, generation, "Security", generation,
+            return new Sample(FileAuditPolicy.ModuleId, generation, "Security", generation,
                 Bookmark(before), Bookmark(after), body, PolicyRevision: revision, ContinuityState: continuity, LostCount: 0);
-            return Packets.Make(signer, Agent.ToString("D"), sequence, sample, observed);
         }
+        SignedPacket Packet(int sequence, int before, int after, DateTimeOffset observed, string continuity = "not_proven", string revision = "2") =>
+            Packets.Make(signer, Agent.ToString("D"), sequence, Capture(before, after, observed, continuity, revision), observed);
 
-        var tip = Packet(1968, 100, 100, now.AddDays(-5)).Envelope;
+        var previous = Packet(superseded ? 3 : 1968, 100, 100, now.AddDays(-5), revision: superseded ? "1" : "2");
+        var tip = previous.Envelope;
         await using (var seed = new NpgsqlCommand("""
             insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt)
-              values(@agent,'sli.file-audit',1968,@packet,@hash,@envelope,@receipt)
+              values(@agent,'sli.file-audit',@sequence,@packet,@hash,@envelope,@receipt)
             """, owner))
         {
             seed.Parameters.AddWithValue("agent", Agent);
+            seed.Parameters.AddWithValue("sequence", tip.Sequence);
             seed.Parameters.AddWithValue("packet", Guid.Parse(tip.PacketId));
             seed.Parameters.AddWithValue("hash", Packets.Digest(tip.ToJson()));
             seed.Parameters.AddWithValue("envelope", NpgsqlDbType.Jsonb, tip.ToJson().ToJsonString());
             seed.Parameters.AddWithValue("receipt", NpgsqlDbType.Jsonb, AgentReceipt.Make(tip, "committed", null, now.AddDays(-5)).ToJsonString());
             await seed.ExecuteNonQueryAsync(ct);
         }
-        var earlier = Packet(1993, 124, 124, now.AddDays(-4));
-        await using (var tx = await app.BeginTransactionAsync(ct))
-        {
-            var observation = await new AgentSequenceRecovery(app, tx).ObserveAsync(
-                identity, earlier.Envelope, tip.ToJson(), now.AddDays(-4), false, ct);
-            Assert.NotNull(observation.Observation);
-            await tx.CommitAsync(ct);
-        }
-
         async Task<JsonObject> Send(SignedPacket packet, string? recovery = Receipt.FileAuditRecoverySupported, bool commit = true)
         {
             await using var tx = await app.BeginTransactionAsync(ct);
@@ -281,8 +282,57 @@ public class FileAuditConsumerDatabaseTests
             return result;
         }
 
+        if (superseded)
+        {
+            Assert.Equal("duplicate", Receipt.Status(await Send(previous)));
+            using var queue = new Sli.Agent.Core.FilePacketQueue(Path.Combine(fixture.Pg.Root, "spool"),
+                new Sli.Agent.Core.PhysicalDurableFiles(), 10000000, 86400);
+            SignedPacket Enqueue(int first, int last, string revision) => queue.Capture(signer, Agent.ToString("D"),
+                Capture(first, last, now, "not_proven", revision), now);
+            for (int i = 0; i < 3; i++)
+            {
+                var acked = Enqueue(100, 100, "1");
+                Assert.True(queue.Acknowledge(acked, AgentReceipt.Make(acked.Envelope, "committed", null, now)));
+            }
+            var empty = Enqueue(100, 100, "1");
+            var oldEvents = Enqueue(100, 101, "1");
+            var events = Enqueue(101, 108, "2");
+            foreach (var original in new[] { empty, oldEvents, events })
+            {
+                var packet = original;
+                var receipt = await Send(packet);
+                if (packet != events)
+                {
+                    Assert.Equal("2", Receipt.FileAuditRestampRevision(packet.Envelope, receipt));
+                    Assert.False(queue.Acknowledge(packet, receipt));
+                    packet = Assert.IsType<SignedPacket>(queue.RestampFileAudit(packet, receipt, signer));
+                    Assert.True(JsonNode.DeepEquals(original.Payload["records"], packet.Payload["records"]));
+                    receipt = await Send(packet);
+                }
+                Assert.True(Receipt.IsDeliveryProof(packet.Envelope, receipt), receipt.ToJsonString());
+                Assert.True(queue.Acknowledge(packet, receipt));
+                await using var tx = await app.BeginTransactionAsync(ct);
+                var step = await AgentWorkstationInboxConsumer.ProcessNextAsync(app, tx, null, ct);
+                Assert.Equal(Guid.Parse(packet.Envelope.PacketId), step.PacketId);
+                Assert.True(step.Imported, step.PendingReason);
+                await tx.CommitAsync(ct);
+            }
+            Assert.Empty(queue.Pending());
+            Assert.Equal(8, await Number(owner, "select count(*) from sli_plugin_file_audit.observations where event_id=4663", ct));
+            Assert.Equal(8, await Number(owner, "select count(*) from sli_plugin_file_audit.actions where operation='write'", ct));
+            return;
+        }
+        var earlier = Packet(1993, 124, 124, now.AddDays(-4));
+        await using (var tx = await app.BeginTransactionAsync(ct))
+        {
+            var observation = await new AgentSequenceRecovery(app, tx).ObserveAsync(
+                identity, earlier.Envelope, tip.ToJson(), now.AddDays(-4), false, ct);
+            Assert.NotNull(observation.Observation);
+            await tx.CommitAsync(ct);
+        }
         var stale = await Send(Packet(1969, 100, 101, now, revision: "1"));
-        Assert.Equal("retry_later", Receipt.Status(stale));
+        Assert.Equal("rejected", Receipt.Status(stale));
+        Assert.Equal("2", stale["policy_revision"]!.ToString());
         Assert.Equal(Receipt.FileAuditRevisionMismatch, stale["error_reason"]!.ToString());
         Assert.False(stale["transport_advanced"]!.GetValue<bool>());
         var gap = Packet(2073, 204, 206, now, "gap");
@@ -1259,7 +1309,8 @@ public class FileAuditConsumerDatabaseTests
             Assert.False(await AgentPolicyAssignments.FilePermissionsAllowedAsync(app,tx,Agent,"1",true,ct));
             Assert.True(await AgentPolicyAssignments.FilePermissionsAllowedAsync(app,tx,Agent,null,true,ct));
             var stalePacket=await service.ReceiveAsync(app,tx,identity,cert,Signed(body,"1"),ct);
-            Assert.Equal("retry_later",stalePacket["status"]!.ToString());
+            Assert.Equal("rejected",stalePacket["status"]!.ToString());
+            Assert.Equal("2",stalePacket["policy_revision"]!.ToString());
             Assert.Equal(Receipt.FileAuditRevisionMismatch,stalePacket["error_reason"]!.ToString());
             var raw=AgentFileAuditValidatorTests.ActionPacket().Packet;
             Assert.Equal("agent_file_audit_packet_invalid",(await service.ReceiveAsync(app,tx,identity,cert,Signed(raw,"2"),ct))["error_code"]!.ToString());

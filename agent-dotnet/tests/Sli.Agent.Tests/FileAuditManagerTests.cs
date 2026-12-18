@@ -490,6 +490,110 @@ public sealed class FileAuditManagerTests : IDisposable
         Assert.Equal("S:old", api.Object.Row["sacl"]!.ToString());
     }
 
+    [Fact]
+    public async Task RoundSixDcLifecycleDeliversRestoresAndRecoversThePreviousConflict()
+    {
+        var audit = AuditForFilePolicy(out var windows);
+        var api = new FakeFileApi(_dir) { Windows = windows, GlobalQuery = (true, 0, 0), EmptyReadback = "S:AINO_ACCESS_CONTROL" };
+        api.Object.Row["sacl"] = "";
+        var policy = Policy(null);
+        string[] groups = ["logons", "policy_changes"];
+        var dc = policy with { AdDc = new JsonObject(), Control = policy.Control with { DcAuditGroups = groups } };
+        foreach (var item in DcAuditPlan.Requirements(groups)) windows.Values[item.Guid] = item.Mask;
+        var masks = FileAuditPolicy.Parse(Config()).RequiredMasks();
+        foreach (var (guid, mask) in masks)
+            windows.Values[guid] = guid[..8] is "0cce9215" or "0cce922f" ? mask : 0;
+        var before = new Dictionary<string,int>(windows.Values);
+        JsonObject Run(string action, int revision, int minute)
+        {
+            var request = Request(action, $"command-{revision}");
+            request["config"]!["policy_revision"] = revision.ToString();
+            request["command"]!["policy_revision"] = revision.ToString();
+            var manager = new FileAuditManager(_dir, _files, api);
+            var report = manager.Reconcile(dc with { Revision = revision, FileAuditRequest = request },
+                audit, Helpers.Now.AddMinutes(minute)).Report!;
+            manager.Acknowledge(report);
+            return report;
+        }
+        using var key = Helpers.NewKey();
+        var signer = Helpers.Signer(key);
+        using var queue = Helpers.Queue(Path.Combine(_dir, "spool"));
+        SignedPacket Capture(string revision, params EventRow[] rows)
+        {
+            var config = Config();
+            config["policy_revision"] = revision;
+            var module = new FileAuditModule(Helpers.HostId, FileAuditPolicy.Parse(config),
+                new FileAuditTests.RowsSource(rows), (_, _) => { });
+            var sample = module.Collect(queue.Captured(FileAuditPolicy.ModuleId), Helpers.Now);
+            return queue.Capture(signer, Helpers.AgentId, sample, Helpers.Now);
+        }
+        for (int i = 0; i < 3; i++)
+        {
+            var packet = Capture("18");
+            Assert.True(queue.Acknowledge(packet, Helpers.Receipt(packet)));
+        }
+        var stale = Capture("18");
+        Assert.Equal(4, stale.Envelope.Sequence);
+        Assert.Empty(stale.Payload["records"]!.AsArray());
+        var received = new List<int>();
+        var server = new FakeServer { Override = (packet, attempt) =>
+        {
+            PacketVerifier.Verify(packet.ToJson(), key);
+            if (packet.Envelope.PolicyRevision != "23")
+            {
+                var refusal = Helpers.ExpiredReceipt(packet);
+                refusal["error_code"] = Receipt.FileAuditInvalid;
+                refusal["transport_advanced"] = false;
+                refusal["error_reason"] = attempt == 1 ? Receipt.FileAuditActivityUnavailable : Receipt.FileAuditRevisionMismatch;
+                if (attempt == 1) refusal["status"] = "retry_later";
+                else refusal["policy_revision"] = "23";
+                return refusal;
+            }
+            Assert.Equal("23", packet.Payload["context"]!["policy_revision"]!.ToString());
+            received.AddRange(packet.Payload["records"]!.AsArray().Select(r => r!["payload"]!["event_id"]!.GetValue<int>()));
+            return null;
+        }};
+        var delivery = new PacketDelivery(queue, server, signer);
+        Assert.False((await delivery.DeliverOnceAsync()).Success);
+        Assert.Equal("verified", Run("apply", 23, 0)["scopes"]![0]!["state"]!.ToString());
+        Assert.All(masks, pair => Assert.Equal(pair.Value, windows.Values[pair.Key]));
+        Capture("23");
+        int[] ids = [4663, 4663, 4670, 4663, 4670, 4663, 4660];
+        int[] records = [96146, 96148, 96149, 96152, 96153, 96155, 96156];
+        var events = Capture("23", ids.Select((id, i) => FileAuditTests.NativeRow(records[i], id,
+            id == 4660 ? "" : @"C:\synthetic\note.txt", 10 + i)).ToArray());
+        Assert.Equal(6, events.Envelope.Sequence);
+        Assert.Equal(7, events.Envelope.RecordCount);
+        await delivery.DeliverOnceAsync();
+        await delivery.DeliverOnceAsync();
+        var failures = new List<string>();
+        if (!received.SequenceEqual(ids) || queue.Pending().Count != 0) failures.Add($"delivery: {received.Count}/7");
+
+        // Fork at unassign so the recovery check also runs after a successful clean rollback.
+        var statePath = Path.Combine(_dir, "state.json");
+        var auditPath = Path.Combine(_dir, "windows-audit", "state.json");
+        var applied = _files.ReadAll(statePath)!;
+        var journal = _files.ReadAll(auditPath)!;
+        var restored = Run("restore", 24, 6);
+        if (restored["scopes"]![0]!["reason_code"]!.ToString() != "ok" || restored["ownership_remaining"]!.GetValue<bool>()
+            || before.Any(pair => windows.Values[pair.Key] != pair.Value) || api.Object.Row["sacl"]!.ToString() != api.EmptyReadback)
+            failures.Add($"rollback: {restored["scopes"]![0]!["reason_code"]}");
+
+        _files.WriteAtomic(statePath, applied);
+        _files.WriteAtomic(auditPath, journal);
+        foreach (var (guid, mask) in masks) windows.Values[guid] = mask;
+        api.Object.Row["sacl"] = "S:foreign";
+        Assert.Equal("restore_conflict", Run("restore", 24, 7)["scopes"]![0]!["reason_code"]!.ToString());
+        foreach (var pair in before) windows.Values[pair.Key] = pair.Value;
+        api.Object.Row["sacl"] = api.EmptyReadback;
+        var writes = (api.Writes, windows.Writes);
+        var healed = Run("restore", 24, 8);
+        if (healed["recovered_object_id"]?.ToString() != "1:2:3" || healed["ownership_remaining"]!.GetValue<bool>()
+            || healed["scopes"]![0]!["reason_code"]!.ToString() != "ok" || writes != (api.Writes, windows.Writes))
+            failures.Add($"self-heal: {healed["scopes"]![0]!["reason_code"]}");
+        Assert.True(failures.Count == 0, string.Join(", ", failures));
+    }
+
     [Theory]
     [InlineData("S:AI", 0)]
     [InlineData("S:", 3)]
