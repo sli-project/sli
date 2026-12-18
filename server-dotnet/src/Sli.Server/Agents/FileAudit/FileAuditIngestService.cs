@@ -41,10 +41,7 @@ internal sealed class FileAuditIngestService
             string commandId = previous["command_id"]!.GetValue<string>();
             if (report["command_id"]?.ToString() != commandId)
                 throw new AgentControlException("file_audit_result_invalid");
-            await using var old = new NpgsqlCommand("select sli_plugin_file_audit.audit_request(@agent,@command)::text", db, tx);
-            old.Parameters.AddWithValue("agent", identity.Id);
-            old.Parameters.AddWithValue("command", commandId);
-            request = await old.ExecuteScalarAsync(ct) is string retained ? JsonNode.Parse(retained) : null;
+            request = await ReadRequestAsync(db, tx, identity.Id, commandId, ct);
             retired = true;
         }
         if (!retired && await ReadSupersededPermissionsRequestAsync(db, tx, identity.Id, state, request, report, revision, ct)
@@ -72,7 +69,7 @@ internal sealed class FileAuditIngestService
         using var lease=admit();
         if(!FileAuditResult.Valid(report,config,command)) throw new AgentControlException("file_audit_result_invalid");
         // Let the agent clear its pending report without changing the current command or its evidence.
-        if(retired) return new JsonObject { ["status"]="accepted" };
+        if(retired) return new JsonObject { ["status"]="accepted", ["superseded"]=true };
         var observation=(JsonObject)report.DeepClone();
         var receipts = observation["scopes"]!.AsArray().OfType<JsonObject>().ToArray();
         var roots = config["roots"]!.AsArray().OfType<JsonObject>()
@@ -176,18 +173,45 @@ internal sealed class FileAuditIngestService
                 && JsonNode.DeepEquals(previous["read_error"], receipt["read_error"]));
     }
 
+    private static async Task<JsonObject?> ReadRequestAsync(NpgsqlConnection db, NpgsqlTransaction tx, Guid agent,
+        string id, CancellationToken ct)
+    {
+        await using var read = new NpgsqlCommand("select sli_plugin_file_audit.audit_request(@agent,@command)::text", db, tx);
+        read.Parameters.AddWithValue("agent", agent);
+        read.Parameters.AddWithValue("command", id);
+        return await read.ExecuteScalarAsync(ct) is string value ? JsonNode.Parse(value) as JsonObject : null;
+    }
+
     private static async Task<JsonObject?> ReadSupersededPermissionsRequestAsync(NpgsqlConnection db, NpgsqlTransaction tx,
         Guid agent, JsonObject state, JsonNode? current, JsonObject report, string revision, CancellationToken ct)
     {
         if (current?["command"] is not JsonObject command
-            || command["action"]?.ToString() is not ("check" or "restore")
-            || state["may_own_audit"]?.GetValue<bool>() != true
-            || !JsonRead.TryString(state["permissions_restore_scope"], out var scope)
-            || state["permissions_restore_origin"] is not JsonObject origin
-            || !long.TryParse(origin["policy_revision"]?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var originalRevision)
+            || (current["config"]?["source_kind"]?.ToString() ?? "server") != "server"
             || !long.TryParse(command["policy_revision"]?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var currentRevision)
             || !long.TryParse(revision, NumberStyles.None, CultureInfo.InvariantCulture, out var receivedRevision)
-            || receivedRevision < originalRevision || receivedRevision >= currentRevision)
+            || receivedRevision <= 0 || receivedRevision >= currentRevision)
+            return null;
+        if (!JsonRead.TryString(report["command_id"], out var id) || id.Length is < 1 or > 128)
+            throw new AgentControlException("file_audit_result_invalid");
+
+        // A lost acknowledgement can outlive the entire assignment, including its root.
+        // Validate against this agent's original request, never against the new folder.
+        var retained = await ReadRequestAsync(db, tx, agent, id, ct);
+        if (retained?["config"] is not JsonObject config || (config["source_kind"]?.ToString() ?? "server") != "server"
+            || retained["command"]?["policy_revision"]?.ToString() != revision)
+            throw new AgentControlException("file_audit_result_invalid");
+        // A rollback can outlive its assignment. Standalone checks are current-revision only.
+        bool isRestore = retained["command"]?["action"]?.ToString() == "restore";
+        if (state["permissions_restore_origin"] is not JsonObject origin)
+            return isRestore ? retained : null;
+        if (!long.TryParse(origin["policy_revision"]?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var originalRevision))
+            return null;
+        if (receivedRevision < originalRevision || isRestore)
+            return retained;
+
+        if (command["action"]?.ToString() is not ("check" or "restore")
+            || state["may_own_audit"]?.GetValue<bool>() != true
+            || !JsonRead.TryString(state["permissions_restore_scope"], out var scope))
             return null;
 
         // Only the original apply and checks issued under it can precede this restore.
@@ -195,20 +219,10 @@ internal sealed class FileAuditIngestService
         bool originalApply = receivedRevision == originalRevision;
         string action = originalApply ? "apply" : "check";
         if (!JsonNode.DeepEquals(command["collection_scope_ids"], allowedScopes)
-            || !JsonRead.TryString(report["command_id"], out var id) || report["action"]?.ToString() != action
-            || originalApply && origin["command_id"]?.ToString() != id)
-            throw new AgentControlException("file_audit_result_invalid");
-
-        await using var read = new NpgsqlCommand("select sli_plugin_file_audit.audit_request(@agent,@command)::text", db, tx);
-        read.Parameters.AddWithValue("agent", agent);
-        read.Parameters.AddWithValue("command", id);
-        var value = await read.ExecuteScalarAsync(ct) as string;
-        var retained = value is null ? null : JsonNode.Parse(value) as JsonObject;
-        if (retained?["command"]?["action"]?.ToString() != action
-            || retained["command"]?["policy_revision"]?.ToString() != revision
+            || originalApply && origin["command_id"]?.ToString() != id
+            || retained["command"]?["action"]?.ToString() != action
             || !JsonNode.DeepEquals(retained["command"]?["collection_scope_ids"], allowedScopes)
-            || !JsonNode.DeepEquals(retained["config"]?["roots"], current["config"]?["roots"])
-            || (retained["config"]?["source_kind"]?.ToString() ?? "server") != "server")
+            || !JsonNode.DeepEquals(config["roots"], current["config"]?["roots"]))
             throw new AgentControlException("file_audit_result_invalid");
         return retained;
     }

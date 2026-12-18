@@ -18,6 +18,7 @@ using Npgsql;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents.Consumer;
+using Sli.Server.Agents.FileAudit;
 using Sli.Server.Auth.Lifecycle.Security;
 using Sli.Server.Infrastructure;
 using Sli.Server.Tests.Semantic;
@@ -39,7 +40,7 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 414);
+        await fixture.StartAsync(ct, throughVersion: 457);
         using var environment = new SemanticProducerPostgresTests.Admission(mode: null);
         environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "post-collection.lock"));
         environment.Set("SLI_PLUGIN_RUNTIME_DIR", null);
@@ -60,7 +61,7 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
         await AdDcImportPerformanceTests.SeedAsync(owner, fixture.Pg.Root, peer, ct,
             Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo())));
         await using (var manage = new NpgsqlCommand("""
-            update public.sli_agents set collection_policy=jsonb_set(collection_policy,'{manage_windows_audit}','true')
+            update public.sli_agents set policy_revision=6, collection_policy=jsonb_set(collection_policy,'{manage_windows_audit}','true')
             where id=@agent
             """, owner))
         {
@@ -272,7 +273,7 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
         var lastCheck = await Queue("check", "synthetic-later-check",
             long.Parse(nextCheck["policy_revision"]!.ToString(), CultureInfo.InvariantCulture));
         var nextRestore = await Queue("restore", "synthetic-next-restore",
-            long.Parse(lastCheck["policy_revision"]!.ToString(), CultureInfo.InvariantCulture));
+            long.Parse(lastCheck["policy_revision"]!.ToString(), CultureInfo.InvariantCulture), removeAssignment: true);
         var lateApply = Report(policy, reapplied, now.AddSeconds(3));
         var lateCheck = Report(policy, nextCheck, now.AddSeconds(4));
         var unrelated = (JsonObject)lateCheck.DeepClone();
@@ -294,7 +295,8 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
         Assert.True(adReceipt["status"]!.ToString() == "committed", adReceipt.ToJsonString());
         var adImport = await consumer.RunOnceAsync(1, ct);
         Assert.True(adImport.Imported == 1, string.Join(", ", adImport.PendingReasons));
-        await Confirm(Report(policy, nextRestore, now.AddSeconds(5)));
+        var oldRollback = Report(policy, nextRestore, now.AddSeconds(5));
+        await Confirm(oldRollback);
 
         var final = await agent.GetFromJsonAsync<JsonObject>(AgentIdentity, ct);
         Assert.True(JsonNode.DeepEquals(adAssignment, final!["assigned_modules"]!.AsArray().Single(
@@ -312,6 +314,90 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
         receipt.Parameters.AddWithValue("ad_packet", Guid.Parse(adReceipt["packet_id"]!.ToString()));
         receipt.Parameters.AddWithValue("agent", agentId);
         Assert.Equal(true, await receipt.ExecuteScalarAsync(ct));
+
+        await VerifySupersededRollback(admin, agent, owner, oldRollback, ct);
+    }
+
+    private static async Task VerifySupersededRollback(HttpClient admin, HttpClient agent, NpgsqlConnection owner,
+        JsonObject oldRollback, CancellationToken ct)
+    {
+        Assert.Equal("14", oldRollback["policy_revision"]!.ToString());
+        var agentId = AdDcImportPerformanceTests.Agent;
+        var source = AdDcImportPerformanceTests.Host.ToString("D");
+        var scope = FileAuditCatalog.ScopeId(source, "Projects", @"C:\Projects");
+        var statusPath = Control + "?agent_id=" + agentId;
+        await using (var catalog = new NpgsqlCommand("""
+            update public.sli_file_audit_smb_catalog set supported_until=now()+interval '15 minutes',
+                cached_at=now(), cached_shares='[{"Name":"Projects","Path":"C:\\Projects"}]'
+            where agent_id=@agent and source_id=@source
+            """, owner))
+        {
+            catalog.Parameters.AddWithValue("agent", agentId);
+            catalog.Parameters.AddWithValue("source", source);
+            Assert.Equal(1, await catalog.ExecuteNonQueryAsync(ct));
+        }
+
+        async Task<JsonObject> Change(string action, int revision)
+        {
+            using var response = await Post(admin, Control, new JsonObject {
+                ["agent_id"] = agentId.ToString(), ["source_instance_id"] = source, ["action"] = action,
+                ["expected_revision"] = revision - 1, ["collection_scope_ids"] = new JsonArray(scope)
+            }, ct);
+            var queued = await Read(response, HttpStatusCode.OK, ct);
+            var identity = await agent.GetFromJsonAsync<JsonObject>(AgentIdentity, ct);
+            var request = identity!["file_audit"]!;
+            Assert.Equal(queued["command_id"]!.ToString(), request["command"]!["command_id"]!.ToString());
+            if (action == "restore")
+                Assert.DoesNotContain(identity["assigned_modules"]!.AsArray(), m => m?["module_id"]?.ToString() == "sli.file-audit");
+            return Report(FileAuditPolicy.Parse(request["config"]!.AsObject()), request["command"]!.AsObject(),
+                Iso8601.Truncate(DateTimeOffset.UtcNow));
+        }
+
+        async Task ConfirmCurrent(JsonObject report)
+        {
+            using var response = await Post(agent, AgentReport, report, ct);
+            Assert.Equal("accepted", (await Read(response, HttpStatusCode.OK, ct))["status"]!.ToString());
+            var status = await admin.GetFromJsonAsync<JsonObject>(statusPath, ct);
+            Assert.Equal(report["command_id"]!.ToString(), status!["command"]!["command_id"]!.ToString());
+            Assert.Equal("verified", status["scopes"]![scope]!["state"]!.ToString());
+            Assert.Equal(report["ownership_remaining"]!.GetValue<bool>(), status["may_own_audit"]!.GetValue<bool>());
+        }
+
+        await Change("apply", 15);
+        var apply = await Change("apply", 16);
+        using (var retry = await Post(agent, AgentReport, oldRollback, ct))
+            Assert.True((await Read(retry, HttpStatusCode.OK, ct))["superseded"]!.GetValue<bool>());
+        var rollback = await Change("restore", 17);
+        var before = await admin.GetFromJsonAsync<JsonObject>(statusPath, ct);
+        Assert.Equal("pending", before!["state"]!.ToString());
+        Assert.True(before["may_own_audit"]!.GetValue<bool>());
+        var forged = oldRollback.DeepClone().AsObject();
+        forged["scopes"]![0]!["collection_scope_id"] = scope;
+        using (var refused = await Post(agent, AgentReport, forged, ct))
+            Assert.Equal("file_audit_result_invalid", (await Read(refused, HttpStatusCode.BadRequest, ct))["error"]!.ToString());
+        var unknown = oldRollback.DeepClone().AsObject();
+        unknown["command_id"] = "synthetic-unknown-restore";
+        using (var refused = await Post(agent, AgentReport, unknown, ct))
+            Assert.Equal("file_audit_result_invalid", (await Read(refused, HttpStatusCode.BadRequest, ct))["error"]!.ToString());
+        foreach (var late in new[] { oldRollback, apply })
+        {
+            using var response = await Post(agent, AgentReport, late, ct);
+            var ack = await Read(response, HttpStatusCode.OK, ct);
+            Assert.Equal("accepted", ack["status"]!.ToString());
+            Assert.True(ack["superseded"]!.GetValue<bool>());
+        }
+        Assert.True(JsonNode.DeepEquals(before, await admin.GetFromJsonAsync<JsonObject>(statusPath, ct)));
+        await using var evidence = new NpgsqlCommand("""
+            select not exists(select 1 from sli_plugin_file_audit.audit_receipts where agent_id=@agent
+                              and command_id in (@apply,@rollback))
+            """, owner);
+        evidence.Parameters.AddWithValue("agent", agentId);
+        evidence.Parameters.AddWithValue("apply", apply["command_id"]!.ToString());
+        evidence.Parameters.AddWithValue("rollback", rollback["command_id"]!.ToString());
+        Assert.Equal(true, await evidence.ExecuteScalarAsync(ct));
+        await ConfirmCurrent(rollback);
+        await ConfirmCurrent(rollback);
+        await ConfirmCurrent(await Change("apply", 18));
     }
 
     private static async Task<HttpResponseMessage> Post(HttpClient client, string path, JsonObject body, CancellationToken ct)
@@ -333,16 +419,18 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
         var commandId = command["command_id"]!.ToString();
         var revision = command["policy_revision"]!.ToString();
         var action = command["action"]!.ToString();
+        var root = policy.Roots[0]!;
+        var scope = root["collection_scope_id"]!.ToString();
         var masks = new JsonObject(policy.RequiredMasks().Select(mask =>
             new KeyValuePair<string, JsonNode?>(mask.Key, JsonValue.Create(mask.Value))));
         var snapshot = new JsonObject {
-            ["contract_id"] = "sli.file-audit.inventory.v1", ["collection_scope_id"] = Scope,
+            ["contract_id"] = "sli.file-audit.inventory.v1", ["collection_scope_id"] = scope,
             ["policy_revision"] = revision, ["observed_at_utc"] = time,
             ["scan_id"] = AuthAudit.Uuid5(commandId + time).ToString(), ["page_number"] = 0,
             ["has_more"] = false, ["completeness"] = "complete", ["unread_objects"] = 0,
-            ["share"] = new JsonObject { ["name"] = "Files", ["path"] = @"C:\Files", ["dacl"] = "", ["complete"] = true },
+            ["share"] = new JsonObject { ["name"] = root["share_name"]!.DeepClone(), ["path"] = root["path"]!.DeepClone(), ["dacl"] = "", ["complete"] = true },
             ["local_groups"] = new JsonObject { ["complete"] = true, ["groups"] = new JsonArray() },
-            ["objects"] = new JsonArray(new JsonObject { ["path"] = @"C:\Files", ["object_id"] = "fixture",
+            ["objects"] = new JsonArray(new JsonObject { ["path"] = root["path"]!.DeepClone(), ["object_id"] = "fixture",
                 ["object_type"] = "directory", ["owner_sid"] = "S-1-5-18", ["dacl"] = "", ["sacl"] = "",
                 ["sacl_protected"] = false, ["sacl_missing"] = false })
         };
@@ -354,7 +442,7 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
             ["action"] = action, ["policy_revision"] = revision, ["observed_at_utc"] = time,
             ["ownership_remaining"] = action == "apply",
             ["snapshots"] = new JsonArray(snapshot),
-            ["scopes"] = new JsonArray(new JsonObject { ["collection_scope_id"] = Scope, ["state"] = "verified",
+            ["scopes"] = new JsonArray(new JsonObject { ["collection_scope_id"] = scope, ["state"] = "verified",
                 ["reason_code"] = "ok", ["required_masks"] = masks, ["actual_masks"] = masks.DeepClone() })
         };
     }
