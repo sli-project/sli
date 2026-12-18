@@ -15,7 +15,7 @@ public sealed record CollectResult(Sample? Sample, string? CatchUpChannel);
 /// The shared event meanings table bounds collection; a signed assignment may narrow it further.
 /// </summary>
 public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource source, EventCatalog catalog,
-    IReadOnlySet<Guid>? backupKeys = null)
+    IReadOnlySet<Guid>? backupKeys = null, Func<IReadOnlySet<Guid>?>? lapsSchema = null)
 {
     public const string ModuleId = "sli.windows.ad-dc";
     public const string PackId = "sli.windows.ad-dc";
@@ -96,6 +96,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
 
         var records = new List<PacketRecord>();
         var matchedKeys = new HashSet<Guid>();
+        var matchedAttributes = new HashSet<Guid>();
         var recordBytes = 2; // Canonical array brackets; add each record and its comma once.
         long filtered = 0;
         var payloadFull = false;
@@ -178,7 +179,8 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             if (channel == DcFirewallAudit.Channel && Config.AllowEventIds is null) allowed = false;
             bool ldap = code is int ldapId && DcLdapAudit.Matches(ldapId, channel, provider);
             bool certificates = code is int certificateId && DcKerberosCertificateAudit.Matches(certificateId, channel, provider);
-            if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed, backupKeys, out var matchedKey))
+            if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed, backupKeys, out var matchedKey,
+                code == 4662 ? lapsSchema?.Invoke() : null, out var matchedAttribute))
             {
                 if (ldap)
                     parsed = EventXml.Parse(DcLdapAudit.Minimize(native), Config.SourceName, Config.ConnectAddress, channel);
@@ -217,6 +219,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                     payloadFull = true;
                     break;
                 }
+                if (matchedAttribute is Guid attribute) matchedAttributes.Add(attribute);
                 if (matchedKey is Guid accepted) matchedKeys.Add(accepted);
                 records.Add(new PacketRecord("event_xml", recordId, parsed));
                 recordBytes += addedBytes;
@@ -266,6 +269,8 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 ["channel_generations"] = settings["channel_generations"]!.DeepClone(),
             },
         };
+        // At most two schema GUIDs, within the reserved packet overhead.
+        if (matchedAttributes.Count > 0) context["ad_dc"]![DcLapsAudit.Inventory] = DcBackupKeyAudit.Report(matchedAttributes);
         if (matchedKeys.Count > 0) context["ad_dc"]![DcBackupKeyAudit.Inventory] = DcBackupKeyAudit.Report(matchedKeys);
         if (batch.BookmarkRecovered) context["ad_dc"]!["bookmark_recovered"] = true;
         if (oversized.Count > 0) context["ad_dc"]!["oversized_records"] = oversized;
