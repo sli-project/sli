@@ -195,6 +195,13 @@ internal sealed class PostCollectionPostgres(bool canonicalSchema = false, strin
             {
                 await writer.WriteLineAsync(resetSession);
                 await writer.WriteLineAsync(@"\echo " + Path.GetFileName(path));
+                // Run the same bootstrap-owner handoff as both Linux migration runners.
+                if (Path.GetFileName(path) is "542_journal_search.sql" or "640_home_security_clocks.sql"
+                    or "651_failed_logon_partition_owner.sql")
+                {
+                    string preflight = Path.Combine(Repository(), "config/postgres_baseline/failed_logon_partition_owners.sql");
+                    await writer.WriteLineAsync((await File.ReadAllTextAsync(preflight, ct)).Replace("\r\n", "\n"));
+                }
                 string sql = (await File.ReadAllTextAsync(path, ct)).Replace("\r\n", "\n");
                 await writer.WriteLineAsync(sql.AsMemory(), ct);
             }
