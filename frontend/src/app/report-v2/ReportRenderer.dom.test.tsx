@@ -99,12 +99,16 @@ it.each(["list", "drawer"] as const)("resolves a problem from the legacy %s in t
   await waitFor(() => expect(screen.queryByText(problem.title_text)).toBeNull());
 });
 
-it.each(["ru", "en"] as const)("renders the AD infrastructure list with a compact snapshot note (%s)", async (locale) => {
+it.each([
+  ["en", "partial"], ["en", "stale"],
+  ["ru", "partial"], ["ru", "stale"],
+] as const)("shows the AD data time without a status note (%s, %s)", async (locale, state) => {
   setLocale(locale);
   const raw = { ...definition, ...adDefinitions["ad.infrastructure"].declaration } as unknown as ReportDefinitionDto;
   const requirement = locale === "ru" ? "Код = 0" : "Code = 0";
   const basis = { title: "Synthetic check reference", url: "https://example.test/check", excerpt: "A successful check returns zero." };
-  const body = page({ report_key: raw.key, state: "partial", coverage: { completeness: "not_proven" },
+  const observedAt = "2026-12-18T09:20:00.000Z";
+  const body = page({ report_key: raw.key, state, coverage: { completeness: "not_proven", observed_at_utc: observedAt },
     items: [
       { id: 1, label: "Synthetic missing check", entity_name: "dc01.example.test", entity_type: "domain_controller", actual_value: "not_collected", actual_text: "Данные не собраны", qualification: "not_evaluated" },
       { id: 2, label: "Synthetic successful check", entity_name: "dc01.example.test", actual_value: 0, actual_text: "0", expected_condition: requirement, qualification: "passed", basis },
@@ -143,9 +147,11 @@ it.each(["ru", "en"] as const)("renders the AD infrastructure list with a compac
   expect(within(panel).getByText(requirement)).toBeTruthy();
   expect(within(panel).getByRole("link", { name: basis.title }).getAttribute("href")).toBe(basis.url);
   expect(table.querySelector("details, tr[data-detail]")).toBeNull();
-  const note = screen.getByText(t("reports.ad.state.coverage.partial"));
-  expect(note.closest("header")).toBeTruthy();
-  expect(note.getAttribute("title")).toBe(t("reports.ad.state.coverage.partial.description"));
+  const header = container.querySelector("header")!;
+  const time = within(header).getByText(locale === "ru" ? /^Данные на / : /^Data as of /);
+  expect(time.getAttribute("datetime")).toBe(observedAt);
+  expect(header.textContent).not.toMatch(/Incomplete data|Data is stale|Неполные данные|Данные устарели/);
+  expect(header.querySelector(".sli-ds-header__snapshot-status")).toBeNull();
   expect(container.querySelector(".sli-ds-state--banner, .sli-ds-callout, .sli-ds-badge, .sli-ds-metrics")).toBeNull();
   for (const text of ["Synthetic zero metric", "Synthetic unknown metric", "Synthetic passed metric", "Synthetic limitation", t("reports.passport.more")]) expect(screen.queryByText(text)).toBeNull();
   expect(screen.queryByRole("group", { name: t("reports.renderer.quick_scenarios") })).toBeNull();

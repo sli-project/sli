@@ -497,9 +497,6 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
     ];
   }
   const resultState = current.data?.state;
-  const snapshotStatus = active.key === "controls" && (resultState === "partial" || resultState === "stale")
-    ? { label: copy(`coverage.${resultState}`), description: copy(`coverage.${resultState}.description`) }
-    : undefined;
   const observedAt = typeof current.data?.coverage.observed_at_utc === "string" ? current.data.coverage.observed_at_utc : undefined;
   const confirmed = resultState === "ok" || resultState === "empty";
   const collectionTab = active.key === "spn_collisions" || active.key === "semantic" || history;
@@ -530,7 +527,6 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
         } : undefined,
         refreshing: current.isFetching,
         dataAsOf: !failed ? observedAt : undefined,
-        snapshotStatus: failed ? undefined : snapshotStatus,
       }}
       actions={!ldapAudit && !dpapi && definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`}
         aria-label={exportLabel} title={exportLabel} download><Icon name="download"/>CSV</a> : null}>
