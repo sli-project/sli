@@ -1,5 +1,7 @@
-The live starter set in starter/ contains unmodified SigmaHQ rules from the
+The starter set (including the opt-in pilot) in starter/ contains unmodified SigmaHQ rules from the
 pinned commit 7d8b152a5fc062ebd309f62ae4d8276aca2786af.
+Source: https://github.com/SigmaHQ/sigma/tree/7d8b152a5fc062ebd309f62ae4d8276af
+Per-rule source links and SHA-256 digests are recorded in lock.json.
 Copyright belongs to the authors named in the corresponding YAML.
 Detection Rule License 1.1 (DRL-1.1), see licenses/DRL-1.1.txt.
 

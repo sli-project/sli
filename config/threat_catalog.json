@@ -4865,5 +4865,538 @@
       "en": "Host process name only. No check for authorization.",
       "ru": "Видно имя процесса. Правомерность доступа не проверяется."
     }
+  },
+  {
+    "id": "sigma-public-rdp",
+    "area": "logons",
+    "title_en": "RDP Logon from a Public IP Address",
+    "title_ru": "Вход по RDP с публичного IP-адреса",
+    "attack": [
+      "T1133",
+      "T1078",
+      "T1110"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "259a9cdf-c4dd-4fa2-b243-2269e5ab18a2"
+      ],
+      "events": [
+        4624
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "RDP Logon from a Public IP Address",
+      "ru": "Вход по RDP с публичного IP-адреса"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-local-rdp",
+    "area": "logons",
+    "title_en": "RDP Logon from the Same Computer",
+    "title_ru": "Вход по RDP с того же компьютера",
+    "attack": [
+      "T1021.001"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "51e33403-2a37-4d66-a574-1fda1782cc31"
+      ],
+      "events": [
+        4624
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "RDP Logon from the Same Computer",
+      "ru": "Вход по RDP с того же компьютера"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-admin-rdp",
+    "area": "logons",
+    "title_en": "RDP Logon with an Account Starting with Admin",
+    "title_ru": "Вход по RDP под именем с префиксом Admin",
+    "attack": [
+      "T1078.001",
+      "T1078.002",
+      "T1078.003"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "0f63e1ef-1eb9-4226-9d54-8927ca08520a"
+      ],
+      "events": [
+        4624
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "RDP Logon with an Account Starting with Admin",
+      "ru": "Вход по RDP под именем с префиксом Admin"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-anonymous-account",
+    "area": "accounts",
+    "title_en": "New Account Named Like ANONYMOUS LOGON",
+    "title_ru": "Создание учётной записи с именем, похожим на ANONYMOUS LOGON",
+    "attack": [
+      "T1136.001",
+      "T1136.002"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "1bbf25b9-8038-4154-a50b-118f2a32be27"
+      ],
+      "events": [
+        4720
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "New Account Named Like ANONYMOUS LOGON",
+      "ru": "Создание учётной записи с именем, похожим на ANONYMOUS LOGON"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-kapeka-task",
+    "area": "dc",
+    "title_en": "Scheduled Task with Signs of Kapeka",
+    "title_ru": "Создание задания с признаками Kapeka",
+    "attack": [
+      "T1053.005"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "6c130acd-0adb-4545-bcc4-2e85d0883c9a"
+      ],
+      "events": [
+        4698
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Scheduled Task with Signs of Kapeka",
+      "ru": "Создание задания с признаками Kapeka"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-smb-exec",
+    "area": "endpoints",
+    "title_en": "Service Installation with Signs of smbexec.py",
+    "title_ru": "Установка службы с признаками smbexec.py",
+    "attack": [
+      "T1021.002",
+      "T1569.002"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "52a85084-6989-40c3-8f32-091e12e13f09"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Service Installation with Signs of smbexec.py",
+      "ru": "Установка службы с признаками smbexec.py"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-krb-relay-up",
+    "area": "endpoints",
+    "title_en": "KrbRelayUp Service Installation on a Domain Controller",
+    "title_ru": "Установка службы KrbRelayUp на контроллере",
+    "attack": [
+      "T1543"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "e97d9903-53b2-41fc-8cb9-889ed4093e80"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "KrbRelayUp Service Installation on a Domain Controller",
+      "ru": "Установка службы KrbRelayUp на контроллере"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-credential-service",
+    "area": "endpoints",
+    "title_en": "Service Linked to Credential Dumping Tools",
+    "title_ru": "Установка службы с признаками извлечения паролей",
+    "attack": [
+      "T1003.001",
+      "T1003.002",
+      "T1003.004",
+      "T1003.005",
+      "T1003.006",
+      "T1569.002"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "4976aa50-8f41-45c6-8b15-ab3fc10e79ed"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Service Linked to Credential Dumping Tools",
+      "ru": "Установка службы с признаками извлечения паролей"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-powershell-service",
+    "area": "endpoints",
+    "title_en": "PowerShell Installed as a Service",
+    "title_ru": "Установка службы с запуском PowerShell",
+    "attack": [
+      "T1569.002"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "a2e5019d-a658-4c6a-92bf-7197b54e2cae"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "PowerShell Installed as a Service",
+      "ru": "Установка службы с запуском PowerShell"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-cs-exec",
+    "area": "endpoints",
+    "title_en": "CSExec Service Installation",
+    "title_ru": "Установка службы CSExec",
+    "attack": [
+      "T1569.002"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "a27e5fa9-c35e-4e3d-b7e0-1ce2af66ad12"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "CSExec Service Installation",
+      "ru": "Установка службы CSExec"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-sliver-service",
+    "area": "endpoints",
+    "title_en": "Service Installation with Signs of Sliver",
+    "title_ru": "Установка службы с признаками Sliver",
+    "attack": [
+      "T1543.003",
+      "T1569.002"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "31c51af6-e7aa-4da7-84d4-8f32cc580af2"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Service Installation with Signs of Sliver",
+      "ru": "Установка службы с признаками Sliver"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-rt-core",
+    "area": "endpoints",
+    "title_en": "RTCore64 Driver Service Installation",
+    "title_ru": "Установка службы драйвера RTCore64",
+    "attack": [],
+    "how_sli_sees_it": {
+      "sigma": [
+        "91c49341-e2ef-40c0-ac45-49ec5c3fe26c"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "RTCore64 Driver Service Installation",
+      "ru": "Установка службы драйвера RTCore64"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-service-folder",
+    "area": "endpoints",
+    "title_en": "Service Installed from an Unusual Location",
+    "title_ru": "Установка службы из нетипичной папки",
+    "attack": [
+      "T1543.003"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "5e993621-67d4-488a-b9ae-b420d08b96cb"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Service Installed from an Unusual Location",
+      "ru": "Установка службы из нетипичной папки"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-service-script",
+    "area": "endpoints",
+    "title_en": "Service Installed with a Suspicious Script Command",
+    "title_ru": "Установка службы с подозрительной командой запуска скрипта",
+    "attack": [
+      "T1543.003"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "70f00d10-60b2-4f34-b9a0-dc3df3fe762a"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Service Installed with a Suspicious Script Command",
+      "ru": "Установка службы с подозрительной командой запуска скрипта"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-ad-replication",
+    "area": "directory",
+    "title_en": "PowerShell Request to Replicate All AD Accounts",
+    "title_ru": "Запрос репликации всех учётных записей AD через PowerShell",
+    "attack": [
+      "T1003.006"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "060c3ef1-fd0a-4091-bf46-e7d625f60b73"
+      ],
+      "events": [
+        4104
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "PowerShell Request to Replicate All AD Accounts",
+      "ru": "Запрос репликации всех учётных записей AD через PowerShell"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-invoke-mimikatz",
+    "area": "endpoints",
+    "title_en": "Signs of Mimikatz in PowerShell",
+    "title_ru": "Признаки Mimikatz в PowerShell",
+    "attack": [
+      "T1003"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "189e3b02-82b2-4b90-9662-411eb64486d4"
+      ],
+      "events": [
+        4104
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Signs of Mimikatz in PowerShell",
+      "ru": "Признаки Mimikatz в PowerShell"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-amsi-bypass",
+    "area": "endpoints",
+    "title_en": "Signs of an AMSI Bypass in PowerShell",
+    "title_ru": "Признаки обхода AMSI в PowerShell",
+    "attack": [
+      "T1685"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "e0d6c087-2d1c-47fd-8799-3904103c5a98"
+      ],
+      "events": [
+        4104
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Signs of an AMSI Bypass in PowerShell",
+      "ru": "Признаки обхода AMSI в PowerShell"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-delegation-search",
+    "area": "tickets",
+    "title_en": "PowerShell Search for AD Delegation Settings",
+    "title_ru": "Поиск параметров делегирования AD через PowerShell",
+    "attack": [
+      "T1018",
+      "T1558",
+      "T1589.002"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "cdfa73b6-3c9d-4bb8-97f8-ddbd8921f5c5"
+      ],
+      "events": [
+        4104
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "PowerShell Search for AD Delegation Settings",
+      "ru": "Поиск параметров делегирования AD через PowerShell"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-shadow-deletion",
+    "area": "endpoints",
+    "title_en": "PowerShell Command to Delete Shadow Copies",
+    "title_ru": "Команда удаления теневых копий в PowerShell",
+    "attack": [
+      "T1490"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "c1337eb8-921a-4b59-855b-4ba188ddcc42"
+      ],
+      "events": [
+        4104
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "PowerShell Command to Delete Shadow Copies",
+      "ru": "Команда удаления теневых копий в PowerShell"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-defender-exclusions",
+    "area": "endpoints",
+    "title_en": "PowerShell Command to Add Defender Exclusions",
+    "title_ru": "Команда добавления исключений Defender в PowerShell",
+    "attack": [
+      "T1685",
+      "T1059"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "c1344fa2-323b-4d2e-9176-84b4d4821c88"
+      ],
+      "events": [
+        4104
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "PowerShell Command to Add Defender Exclusions",
+      "ru": "Команда добавления исключений Defender в PowerShell"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   }
 ]
