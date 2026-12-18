@@ -3,7 +3,7 @@
 | Status | Threats |
 | --- | ---: |
 | Verified in the lab | 7 |
-| In product, unverified | 133 |
+| In product, unverified | 153 |
 | Partial | 26 |
 | Not covered | 20 |
 
@@ -28,6 +28,9 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Activity by a watched account | Activity of an account under watch<br>`qw.account-watch`<br>Events 4624, 4625, 4768, 4769, 4771, 4776, 4634, 4647, 4648, 4672, 4740, 4767, 4770, 4720, 4722, 4725, 4726, 4738, 4781, 4723, 4724, 4728, 4732, 4756, 4729, 4733, 4757 | DC Security | In product, unverified | — |
 | Repeated NPS denials | NPS denial threshold<br>`qw.nps-denials`<br>Events 6273 | NPS Security | Partial | Requires an NPS source and threshold rule outside the beta scope. |
 | User signs in on a new computer | New user–computer pairs<br>`ad.new-logon-pairs`<br>Events 4624 | DC Security | In product, unverified | — |
+| RDP Logon from a Public IP Address<br>T1133, T1078, T1110 | RDP Logon from a Public IP Address<br>Sigma `259a9cdf-c4dd-4fa2-b243-2269e5ab18a2`<br>Events 4624 | DC Security | In product, unverified | — |
+| RDP Logon from the Same Computer<br>T1021.001 | RDP Logon from the Same Computer<br>Sigma `51e33403-2a37-4d66-a574-1fda1782cc31`<br>Events 4624 | DC Security | In product, unverified | — |
+| RDP Logon with an Account Starting with Admin<br>T1078.001, T1078.002, T1078.003 | RDP Logon with an Account Starting with Admin<br>Sigma `0f63e1ef-1eb9-4226-9d54-8927ca08520a`<br>Events 4624 | DC Security | In product, unverified | — |
 
 ## Kerberos, NTLM and delegation
 
@@ -47,6 +50,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Unconstrained delegation abuse | Unconstrained delegation<br>`computers.unconstrained_delegation`, `ad_hardening.unconstrained`, `computer.unconstrained_delegation`<br>`userAccountControl` | AD snapshot | Partial | Checks delegation settings only. No detection of their misuse. |
 | Constrained delegation abuse | Review delegation to sensitive services<br>`ad_hardening.constrained`<br>`msDS-AllowedToDelegateTo` | AD snapshot | Partial | Checks delegation settings only. No detection of their misuse. |
 | Resource-based delegation abuse (RBCD) | Delegation to this computer<br>`computers.rbcd`<br>`msDS-AllowedToActOnBehalfOfOtherIdentity` | AD snapshot | Partial | Checks delegation settings only. No detection of their misuse. |
+| PowerShell Search for AD Delegation Settings<br>T1018, T1558, T1589.002 | PowerShell Search for AD Delegation Settings<br>Sigma `cdfa73b6-3c9d-4bb8-97f8-ddbd8921f5c5`<br>Events 4104 | Other DC logs | In product, unverified | — |
 
 ## Replication, backdoors and privileges
 
@@ -67,6 +71,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | LAPS password read<br>T1552 | — | DC Security | Not covered | LAPS checks cover deployment and expiry only. |
 | Account password reset attempt<br>T1098 | Domain changes<br>`security.events.chains`<br>Events 4724 | DC Security | In product, unverified | — |
 | Account deleted<br>T1531 | Domain changes<br>`security.events.chains`<br>Events 4726 | DC Security | In product, unverified | — |
+| PowerShell Request to Replicate All AD Accounts<br>T1003.006 | PowerShell Request to Replicate All AD Accounts<br>Sigma `060c3ef1-fd0a-4091-bf46-e7d625f60b73`<br>Events 4104 | Other DC logs | In product, unverified | — |
 
 ## Active Directory Certificate Services
 
@@ -112,6 +117,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Object auditing changed<br>T1685 | Object audit settings changed<br>`qw.dc-sacl-changed`<br>Events 4907 | DC Security | In product, unverified | — |
 | Per-user auditing changed<br>T1685 | Per-user audit policy changed<br>`qw.dc-user-audit-changed`<br>Events 4912 | DC Security | In product, unverified | — |
 | System time changed | System clock changed<br>`qw.dc-time-changed`<br>Events 4616 | DC Security | In product, unverified | — |
+| Scheduled Task with Signs of Kapeka<br>T1053.005 | Scheduled Task with Signs of Kapeka<br>Sigma `6c130acd-0adb-4545-bcc4-2e85d0883c9a`<br>Events 4698 | DC Security | In product, unverified | — |
 
 ## Exploits and weak settings
 
@@ -184,6 +190,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Password expired | Expired password<br>`user.password_expired`<br>`msDS-UserPasswordExpiryTimeComputed` | AD snapshot | In product, unverified | — |
 | DES-only encryption or sensitive delegation and password flags | Account flags<br>`user.sensitive_uac_flag`<br>`userAccountControl` | AD snapshot | In product, unverified | — |
 | Duplicate service names | SPN collisions<br>`ad.infrastructure`<br>`servicePrincipalName` | AD snapshot | In product, unverified | — |
+| New Account Named Like ANONYMOUS LOGON<br>T1136.001, T1136.002 | New Account Named Like ANONYMOUS LOGON<br>Sigma `1bbf25b9-8038-4154-a50b-118f2a32be27`<br>Events 4720 | DC Security | In product, unverified | — |
 
 ## File servers and recovery
 
@@ -239,5 +246,18 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Remote share access<br>T1021.002 | Remote sessions<br>`workstations.overview`<br>Events 5140, 5145 | Workstation | Partial | Sessions or process names are visible. No check for authorization. |
 | Remote administration tools<br>T1219 | Remote sessions<br>`workstations.overview`<br>Events 4688 | Workstation | Partial | Sessions or process names are visible. No check for authorization. |
 | Remote management via WinRM<br>T1021.006 | Remote sessions<br>`workstations.overview`<br>Events 4688 | Workstation | Partial | Host process name only. No check for authorization. |
+| Service Installation with Signs of smbexec.py<br>T1021.002, T1569.002 | Service Installation with Signs of smbexec.py<br>Sigma `52a85084-6989-40c3-8f32-091e12e13f09`<br>Events 7045 | Other DC logs | In product, unverified | — |
+| KrbRelayUp Service Installation on a Domain Controller<br>T1543 | KrbRelayUp Service Installation on a Domain Controller<br>Sigma `e97d9903-53b2-41fc-8cb9-889ed4093e80`<br>Events 7045 | Other DC logs | In product, unverified | — |
+| Service Linked to Credential Dumping Tools<br>T1003.001, T1003.002, T1003.004, T1003.005, T1003.006, T1569.002 | Service Linked to Credential Dumping Tools<br>Sigma `4976aa50-8f41-45c6-8b15-ab3fc10e79ed`<br>Events 7045 | Other DC logs | In product, unverified | — |
+| PowerShell Installed as a Service<br>T1569.002 | PowerShell Installed as a Service<br>Sigma `a2e5019d-a658-4c6a-92bf-7197b54e2cae`<br>Events 7045 | Other DC logs | In product, unverified | — |
+| CSExec Service Installation<br>T1569.002 | CSExec Service Installation<br>Sigma `a27e5fa9-c35e-4e3d-b7e0-1ce2af66ad12`<br>Events 7045 | Other DC logs | In product, unverified | — |
+| Service Installation with Signs of Sliver<br>T1543.003, T1569.002 | Service Installation with Signs of Sliver<br>Sigma `31c51af6-e7aa-4da7-84d4-8f32cc580af2`<br>Events 7045 | Other DC logs | In product, unverified | — |
+| RTCore64 Driver Service Installation | RTCore64 Driver Service Installation<br>Sigma `91c49341-e2ef-40c0-ac45-49ec5c3fe26c`<br>Events 7045 | Other DC logs | In product, unverified | — |
+| Service Installed from an Unusual Location<br>T1543.003 | Service Installed from an Unusual Location<br>Sigma `5e993621-67d4-488a-b9ae-b420d08b96cb`<br>Events 7045 | Other DC logs | In product, unverified | — |
+| Service Installed with a Suspicious Script Command<br>T1543.003 | Service Installed with a Suspicious Script Command<br>Sigma `70f00d10-60b2-4f34-b9a0-dc3df3fe762a`<br>Events 7045 | Other DC logs | In product, unverified | — |
+| Signs of Mimikatz in PowerShell<br>T1003 | Signs of Mimikatz in PowerShell<br>Sigma `189e3b02-82b2-4b90-9662-411eb64486d4`<br>Events 4104 | Other DC logs | In product, unverified | — |
+| Signs of an AMSI Bypass in PowerShell<br>T1685 | Signs of an AMSI Bypass in PowerShell<br>Sigma `e0d6c087-2d1c-47fd-8799-3904103c5a98`<br>Events 4104 | Other DC logs | In product, unverified | — |
+| PowerShell Command to Delete Shadow Copies<br>T1490 | PowerShell Command to Delete Shadow Copies<br>Sigma `c1337eb8-921a-4b59-855b-4ba188ddcc42`<br>Events 4104 | Other DC logs | In product, unverified | — |
+| PowerShell Command to Add Defender Exclusions<br>T1685, T1059 | PowerShell Command to Add Defender Exclusions<br>Sigma `c1344fa2-323b-4d2e-9176-84b4d4821c88`<br>Events 4104 | Other DC logs | In product, unverified | — |
 
 Generated from [config/threat_catalog.json](../config/threat_catalog.json) · `python tools/threat_catalog.py`

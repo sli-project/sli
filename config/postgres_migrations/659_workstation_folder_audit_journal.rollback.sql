@@ -5,8 +5,8 @@ select pg_advisory_xact_lock(hashtext('sli_workstation_folder_audit_journal656')
 do $preflight$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
        or not pg_has_role(session_user,'adlog_user','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=656 and name='workstation_folder_audit_journal')
-       or exists(select 1 from public.schema_migrations where version>656)
+       or not exists(select 1 from public.schema_migrations where version=659 and name='workstation_folder_audit_journal')
+       or exists(select 1 from public.schema_migrations where version>659)
        or to_regprocedure('public.workstation_folder_audit_active656(uuid,text,text)') is null then
         raise exception 'workstation_folder_audit_journal656_rollback_preflight' using errcode='55000';
     end if;
@@ -38,5 +38,5 @@ end $proof$;
 
 drop function public.workstation_folder_audit_active656(uuid,text,text);
 reset role;
-delete from public.schema_migrations where version=656;
+delete from public.schema_migrations where version=659;
 commit;

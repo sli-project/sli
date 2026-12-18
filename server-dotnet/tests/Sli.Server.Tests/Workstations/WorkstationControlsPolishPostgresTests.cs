@@ -43,14 +43,14 @@ public sealed class WorkstationControlsPolishPostgresTests
         json is null ? [] : JsonNode.Parse(json)!.AsArray().Select(x => x!.GetValue<string>()).ToArray();
 
     [Fact]
-    public async Task Migrations_655_and_656_apply_rollback_and_reapply_cleanly()
+    public async Task Migrations_658_and_659_apply_rollback_and_reapply_cleanly()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 654);
+        await fixture.StartAsync(ct, throughVersion: 657);
 
-        string m655 = MigrationDirectory.Read(655).Single(m => m.Version == 655).Path;
-        string m656 = MigrationDirectory.Read(655).Single(m => m.Version == 656).Path;
+        string m658 = MigrationDirectory.Read(658).Single(m => m.Version == 658).Path;
+        string m659 = MigrationDirectory.Read(658).Single(m => m.Version == 659).Path;
         await using var owner = await fixture.Pg.OpenAsync(ct);
 
         await Ws.Exec(owner,
@@ -59,7 +59,7 @@ public sealed class WorkstationControlsPolishPostgresTests
         string? remoteBefore = (string?)await Ws.Scalar(owner,
             "select patterns::text from public.workstation_unwanted_software_categories625 where category_id='remote'", ct);
 
-        await fixture.Pg.ApplyFileAsync(m655, null, ct);
+        await fixture.Pg.ApplyFileAsync(m658, null, ct);
 
         Assert.Contains("ChatGPT", ParsePatterns((string?)await Ws.Scalar(owner,
             "select patterns::text from public.workstation_unwanted_software_categories625 where category_id='ai'", ct)));
@@ -74,7 +74,7 @@ public sealed class WorkstationControlsPolishPostgresTests
         Assert.Equal(remoteBefore, (string?)await Ws.Scalar(owner,
             "select patterns::text from public.workstation_unwanted_software_categories625 where category_id='remote'", ct));
 
-        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(m655, ".rollback.sql"), null, ct);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(m658, ".rollback.sql"), null, ct);
         Assert.DoesNotContain("ChatGPT", ParsePatterns((string?)await Ws.Scalar(owner,
             "select patterns::text from public.workstation_unwanted_software_categories625 where category_id='ai'", ct)));
         Assert.DoesNotContain("Telegram Desktop", ParsePatterns((string?)await Ws.Scalar(owner,
@@ -84,17 +84,17 @@ public sealed class WorkstationControlsPolishPostgresTests
         Assert.DoesNotContain("uTorrent", ParsePatterns((string?)await Ws.Scalar(owner,
             "select patterns::text from public.workstation_unwanted_software_categories625 where category_id='p2p'", ct)));
 
-        await fixture.Pg.ApplyFileAsync(m655, null, ct);
+        await fixture.Pg.ApplyFileAsync(m658, null, ct);
         Assert.Contains("uTorrent", ParsePatterns((string?)await Ws.Scalar(owner,
             "select patterns::text from public.workstation_unwanted_software_categories625 where category_id='p2p'", ct)));
 
         Assert.Equal(false, await Ws.Scalar(owner,
             "select to_regprocedure('public.workstation_folder_audit_active656(uuid,text,text)') is not null", ct));
-        await fixture.Pg.ApplyFileAsync(m656, null, ct);
+        await fixture.Pg.ApplyFileAsync(m659, null, ct);
         Assert.Equal(true, await Ws.Scalar(owner,
             "select to_regprocedure('public.workstation_folder_audit_active656(uuid,text,text)') is not null", ct));
 
-        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(m656, ".rollback.sql"), null, ct);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(m659, ".rollback.sql"), null, ct);
         Assert.Equal(false, await Ws.Scalar(owner,
             "select to_regprocedure('public.workstation_folder_audit_active656(uuid,text,text)') is not null", ct));
         Assert.Equal("1f325d849c53f1e0118979c2d4ca8acb", await Ws.Scalar(owner, """
@@ -103,7 +103,7 @@ public sealed class WorkstationControlsPolishPostgresTests
             where oid = to_regprocedure('public.workstation_journal_proof412(uuid,integer,bigint,timestamptz,integer,bigint,text,jsonb)')
             """, ct));
 
-        await fixture.Pg.ApplyFileAsync(m656, null, ct);
+        await fixture.Pg.ApplyFileAsync(m659, null, ct);
         Assert.Equal(true, await Ws.Scalar(owner,
             "select to_regprocedure('public.workstation_folder_audit_active656(uuid,text,text)') is not null", ct));
         await fixture.AssertNoSqlErrorsAsync(ct);

@@ -5,8 +5,8 @@ select pg_advisory_xact_lock(hashtext('sli_workstation_folder_audit_journal656')
 do $preflight$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
        or not pg_has_role(session_user,'adlog_user','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=655 and name='workstations_v2_pattern_aliases')
-       or exists(select 1 from public.schema_migrations where version>=656)
+       or not exists(select 1 from public.schema_migrations where version=658 and name='workstations_v2_pattern_aliases')
+       or exists(select 1 from public.schema_migrations where version>=659)
        or to_regclass('public.workstation_folder_audit_targets625') is null
        or to_regprocedure('public.workstation_folder_audit_active656(uuid,text,text)') is not null
        or not exists(select 1 from pg_proc p
@@ -111,5 +111,5 @@ begin
 end $proof$;
 
 reset role;
-insert into public.schema_migrations(version,name) values(656,'workstation_folder_audit_journal');
+insert into public.schema_migrations(version,name) values(659,'workstation_folder_audit_journal');
 commit;

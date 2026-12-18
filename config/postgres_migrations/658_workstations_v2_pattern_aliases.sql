@@ -5,8 +5,8 @@ select pg_advisory_xact_lock(hashtext('sli_workstations_v2_pattern_aliases655'))
 do $preflight$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
        or not pg_has_role(session_user,'adlog_user','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=654 and name='journal_buckets')
-       or exists(select 1 from public.schema_migrations where version>=655)
+       or not exists(select 1 from public.schema_migrations where version=657 and name='sigma_pilot')
+       or exists(select 1 from public.schema_migrations where version>=658)
        or to_regclass('public.workstation_unwanted_software_categories625') is null then
         raise exception 'workstations_v2_pattern_aliases655_preflight' using errcode='55000';
     end if;
@@ -39,5 +39,5 @@ where c.category_id = v.category_id
   and c.updated_by = 'migration:625';
 
 reset role;
-insert into public.schema_migrations(version,name) values(655,'workstations_v2_pattern_aliases');
+insert into public.schema_migrations(version,name) values(658,'workstations_v2_pattern_aliases');
 commit;
