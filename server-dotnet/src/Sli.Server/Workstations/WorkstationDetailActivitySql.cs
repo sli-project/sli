@@ -1,5 +1,4 @@
 using Npgsql;
-using NpgsqlTypes;
 
 namespace Sli.Server.Workstations;
 
@@ -8,46 +7,49 @@ internal static partial class WorkstationActivityReader
     private static async Task<DateOnly[]> ReadDetailColdDaysAsync(
         NpgsqlConnection db, DateTimeOffset boundary, DateTimeOffset to, CancellationToken ct)
     {
-        // Each probe binds scalar UTC day bounds directly so PostgreSQL prunes
-        // event_hot partitions at plan time without expanding every child.
-        int count = (int)Math.Ceiling((to - boundary).TotalDays);
-        if (count <= 0) return [];
+        if (to <= boundary) return [];
+        // Cold facts are partitioned by month. Only plan probes against
+        // the much wider hot index set for days that have a cold copy.
         var days = new List<DateOnly>();
-        if (count <= 31)
+        const string sql = """
+            with detail_cold_probes(day) as (
+                select d::date
+                from generate_series(date_trunc('day',@p0 at time zone 'UTC'),
+                    date_trunc('day',@p1 at time zone 'UTC'),interval '1 day') d
+                where exists (
+                    select 1 from event_cold_facts c
+                    where c.time_created_utc>=@p0 and c.time_created_utc<@p1
+                      and c.time_created_utc>=d at time zone 'UTC'
+                      and c.time_created_utc<(d+interval '1 day') at time zone 'UTC'
+                    offset 0)
+            ) select day from detail_cold_probes
+            """;
+        await using (var cmd = Ws.Command(db, sql, boundary, to))
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct)) days.Add(reader.GetFieldValue<DateOnly>(0));
+        if (days.Count == 0) return [];
+
+        await using var batch = new NpgsqlBatch(db) { Timeout = 0 };
+        foreach (var chunk in days.Chunk(4))
         {
-            const int daysPerStatement = 4;
-            var firstDay = DateOnly.FromDateTime(boundary.UtcDateTime);
-            await using var batch = new NpgsqlBatch(db) { Timeout = 0 };
-            foreach (var chunk in Enumerable.Range(0, count).Chunk(daysPerStatement).Reverse())
-            {
-                string probes = string.Join("\nunion all\n", Enumerable.Range(0, chunk.Length).Select(i => $$"""
-                    select (@p{{i}} at time zone 'UTC')::date where not exists (
-                        select 1 from event_hot h
-                        where h.time_created_utc>=@p{{i}}
-                        and h.time_created_utc<@p{{i + 1}})
-                    """));
-                var command = new NpgsqlBatchCommand($"with detail_cold_probes(day) as ({probes}) select day from detail_cold_probes");
-                for (int i = 0; i <= chunk.Length; i++)
-                {
-                    var bound = new DateTimeOffset(firstDay.AddDays(chunk[0] + i).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc), TimeSpan.Zero);
-                    command.Parameters.Add(new NpgsqlParameter("p" + i, NpgsqlDbType.TimestampTz) { Value = bound });
-                }
-                batch.BatchCommands.Add(command);
-            }
-            await using var rows = await batch.ExecuteReaderAsync(ct);
-            do
-            {
-                while (await rows.ReadAsync(ct)) days.Add(rows.GetFieldValue<DateOnly>(0));
-            } while (await rows.NextResultAsync(ct));
-            return days.ToArray();
+            // Bind scalar bounds for plan-time partition pruning.
+            string probes = string.Join("\nunion all\n", chunk.Select((_, i) => $$"""
+                select @p{{i}}::date where not exists (
+                    select 1 from event_hot h
+                    where h.time_created_utc>=@p{{i}}::timestamp at time zone 'UTC'
+                      and h.time_created_utc<(@p{{i}}::date+1)::timestamp at time zone 'UTC')
+                """));
+            var command = new NpgsqlBatchCommand(probes);
+            for (int i = 0; i < chunk.Length; i++) command.Parameters.AddWithValue("p" + i, chunk[i]);
+            batch.BatchCommands.Add(command);
         }
-        // Keep query size fixed for reports spanning older or future dates.
-        string sql = $"with {FleetColdDays("@p0", "@p1", "detail_cold_probes", boundary: "@p0")} " +
-            "select (starts_at at time zone 'UTC')::date from detail_cold_probes";
-        await using var cmd = Ws.Command(db, sql, boundary, to);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) days.Add(reader.GetFieldValue<DateOnly>(0));
-        return days.ToArray();
+        var cold = new List<DateOnly>();
+        await using var rows = await batch.ExecuteReaderAsync(ct);
+        do
+        {
+            while (await rows.ReadAsync(ct)) cold.Add(rows.GetFieldValue<DateOnly>(0));
+        } while (await rows.NextResultAsync(ct));
+        return cold.ToArray();
     }
 
     private const string DetailColdDays = """
@@ -194,14 +196,18 @@ internal static partial class WorkstationActivityReader
 
     private static string DetailProgramCoverage(string hot, string cold, string scope, Func<string, string> groupLaunches)
     {
-        // Read one extra launch to detect overflow without scanning an eligible day twice.
-        // Keep only the grouped rows while deciding whether to replace the stored variants.
+        // On an uncovered hot day the summary may straddle the window end.
+        // Check the raw limit before extracting and grouping thousands of
+        // JSON dimensions that would be discarded on overflow.
         string columns = scope + "h.event_id as id,h.time_created_utc as first_seen_utc,h.actor,h.method,h.fields";
-        string launches = $$"""
-            select {{columns}} {{hot}} and not d.cold
+        string hotWindow = $$"""
+            {{hot}} and not d.cold
                 and h.time_created_utc>=greatest(@p3,({{ProgramRawStart}}) at time zone 'UTC')
                 and h.time_created_utc<@p2
                 and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
+            """;
+        string launches = $$"""
+            select {{columns}} {{hotWindow}}
             union all
             select {{columns}} {{cold}} and d.cold
                 and h.time_created_utc>=({{ProgramRawStart}}) at time zone 'UTC' and h.time_created_utc<@p2
@@ -238,8 +244,12 @@ internal static partial class WorkstationActivityReader
               and (c.day is null
                 or exists (select 1 from program_summaries s where s.day=d::date
                     and (s.first_at<@p1 and s.last_at>=@p1 or s.last_at>=@p2)))
+        ), eligible_days as materialized (
+            select * from raw_program_days d
+            where d.cold or d.clipped_summary or not exists (
+                select 1 {{hotWindow}} offset d.probe_limit limit 1)
         ), raw_program_groups as materialized (
-            select d.day,d.clipped_summary,launches.* from raw_program_days d cross join lateral (
+            select d.day,d.clipped_summary,launches.* from eligible_days d cross join lateral (
                 with grouped as materialized ({{groupLaunches(launches)}})
                 select * from grouped where (select sum(event_count) from grouped)<=d.probe_limit
             ) launches

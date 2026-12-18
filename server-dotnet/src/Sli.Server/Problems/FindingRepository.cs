@@ -329,18 +329,17 @@ public sealed partial class ProblemRepository
         bool openOnly = openPopulation || trend || activityFilter || query.Population == "attention";
         if (useStoredRows && (openOnly || period.Count > 0)) {
             const string openCandidates = """
-                select id from problem_queue_visible543 where status not in ('deferred','closed','false_positive')
-                union select finding_id from semantic_suppressions
-                    where kind='risk_acceptance' and state='active' and expires_at<=statement_timestamp()
+                findings.status not in ('deferred','closed','false_positive')
+                or findings.id=any(array(select finding_id from semantic_suppressions
+                    where kind='risk_acceptance' and state='active' and expires_at<=statement_timestamp()))
                 """;
-            string candidates = openOnly ? openCandidates :
-                $"select id from problem_queue_visible543 findings where {string.Join(" and ", period)}"
-                + (query.KeepOpenOutsidePeriod ? " union " + openCandidates : "");
-            // Keep the indexed lookup inside the visibility barrier. Expired
-            // acceptances still pass through the full effective-state check.
+            // Read the visible rows once. The date and open predicates can use
+            // their indexes without fetching every candidate again by ID.
+            // Effective state and admission are still checked after the joins.
+            string candidates = openOnly ? openCandidates : string.Join(" and ", period)
+                + (query.KeepOpenOutsidePeriod ? " or " + openCandidates : "");
             storedPopulation = $"""
-                from ({candidates}) candidate_ids
-                cross join lateral (select * from problem_queue_visible543 where id=candidate_ids.id offset 0) findings
+                from (select * from problem_queue_visible543 findings where {candidates}) findings
                 """;
         }
         string population = useQueueRead
@@ -568,12 +567,16 @@ public sealed partial class ProblemRepository
             // Page and counters share the same classified population and
             // statement snapshot. Do not evaluate every finding twice.
             string prefix = FindingsQueries(query, populationOnly: true, usePasswordProjection: usePasswordProjection, useQueueRead: useQueueRead, useStoredRows: useStoredRows, countedAttempts: countedAttempts).Page;
-            var bundle = await One(tx, prefix + $"""
-                select (select coalesce(jsonb_agg(to_jsonb(item)),'[]'::jsonb) from ({page[prefix.Length..]}) item) as items,
-                    (select coalesce(jsonb_agg(to_jsonb(counter)),'[]'::jsonb) from ({summarySql[prefix.Length..]}) counter) as summary
-                """, args, ct) ?? throw new InvalidOperationException("finding_queue_read_missing");
-            rows = bundle["items"]!.AsArray(); summary = bundle["summary"]!.AsArray();
-            bundle.Remove("items"); bundle.Remove("summary");
+            // Resolve duplicate field names per item in jsonb, then stream
+            // the two JSON arrays without rebuilding the entire page as jsonb.
+            await using var command = Command(tx, prefix + $"""
+                select (select coalesce(json_agg(to_jsonb(item)),'[]'::json) from ({page[prefix.Length..]}) item),
+                    (select coalesce(json_agg(counter),'[]'::json) from ({summarySql[prefix.Length..]}) counter)
+                """, args);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("finding_queue_read_missing");
+            rows = JsonNode.Parse(reader.GetString(0))!.AsArray();
+            summary = JsonNode.Parse(reader.GetString(1))!.AsArray();
         }
         else {
             rows = await Rows(tx, page, args, ct);

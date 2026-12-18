@@ -669,10 +669,15 @@ public static class ProblemPresentation
         var review = bucket is not null && Buckets.Contains(bucket) && hasChange ? M("reports.v2.security.problems.presentation." + bucket) : null;
         if (review is not null) messages["review_hint_text"] = review;
         row["review_hint_text"] = review?["text"]?.DeepClone();
-        foreach (var (key, fieldsToKeep) in new[] {
-            ("evidence", new[] { "event_db_id", "event_record_id", "event_id", "hostname", "channel", "time_created_utc", "evidence_role", "note" }),
-            ("entities", new[] { "entity_type", "display_name", "entity_role" }), ("status_history", new[] { "id", "old_status", "new_status", "changed_at", "changed_by", "note" }) })
-            row[key] = new JsonArray(ProblemJson.Array(finding[key]).OfType<JsonObject>().Select(r => (JsonNode)ProblemJson.Pick(r, fieldsToKeep)).ToArray());
+        // The list uses the source witnesses for labels but never returns
+        // the detail arrays. Avoid copying each preview into a discarded row.
+        if (!queue || includeDescription)
+        {
+            foreach (var (key, fieldsToKeep) in new[] {
+                ("evidence", new[] { "event_db_id", "event_record_id", "event_id", "hostname", "channel", "time_created_utc", "evidence_role", "note" }),
+                ("entities", new[] { "entity_type", "display_name", "entity_role" }), ("status_history", new[] { "id", "old_status", "new_status", "changed_at", "changed_by", "note" }) })
+                row[key] = new JsonArray(ProblemJson.Array(finding[key]).OfType<JsonObject>().Select(r => (JsonNode)ProblemJson.Pick(r, fieldsToKeep)).ToArray());
+        }
         if (IsPasswordFinding(rule) || rule == "semantic.qw.audit-disabled") {
             string? Decision(string note)
             {
@@ -726,8 +731,8 @@ public static class ProblemPresentation
         row["linked_case"] = finding["linked_case"]?.DeepClone(); row["presentation_messages"] = messages;
         if (row["linked_case"] is JsonObject linked && linked["status"] is {} caseStatus)
             linked["status_message"] = M("investigations.caseStatus." + caseStatus);
-        if (queue) {
-            var parameters = RuleParameters(finding, access, language);
+        var parameters = queue ? RuleParameters(finding, access, language) : null;
+        if (parameters is not null) {
             if (rule == "semantic.qw.disabled-account-logon") {
                 row["actor_text"] = access.Fields("identity_basic", "technical") ? parameters["source"]?.DeepClone() : null;
                 messages.Remove("actor_text");
@@ -765,7 +770,7 @@ public static class ProblemPresentation
         foreach (string field in new[] { "identity_context", "identity_sources_text", "presentation_messages.identity_sources_text", "risk_audit", "status_history" }) Hide(field, "identity_basic", "raw_evidence");
         foreach (string field in new[] { "evidence", "status_reason", "risk_acceptance.reason" }) Hide(field, "raw_evidence");
         if (!access.Fields("raw_evidence", "technical") && row["evidence"] is JsonArray visible) foreach (var e in visible.OfType<JsonObject>()) { e.Remove("hostname"); e.Remove("channel"); }
-        if (!queue) return row;
+        if (parameters is null) return row;
         var queueRow = ProblemJson.Pick(row, "id", "status", "severity", "title_text", "rule_name", "entity_text", "actor_text", "last_seen_utc",
             "published_at_utc", "occurrence_count", "problem_cohort", "risk_acceptance", "review_hint_text", "suppressed", "assigned_to",
             "assigned_to_text", "evidence_total", "first_seen_utc", "repeat_count", "decoy_id", "decoy_revision");
@@ -789,11 +794,10 @@ public static class ProblemPresentation
                 history.Insert(position, ended);
             }
             queueRow["rule_code"] = finding["rule_code"]?.DeepClone();
-            var facts = RuleParameters(finding, access, language);
-            AddQueueFact(queueRow, finding, facts, access, language);
+            AddQueueFact(queueRow, finding, parameters, access, language);
             if (!queueRow.ContainsKey("queue_participant"))
-                queueRow["queue_participant"] = (facts["member"] ?? facts["account"] ?? facts["target"] ?? facts["computer"])?.DeepClone();
-            queueRow["queue_group"] = facts["group"]?.DeepClone();
+                queueRow["queue_participant"] = (parameters["member"] ?? parameters["account"] ?? parameters["target"] ?? parameters["computer"])?.DeepClone();
+            queueRow["queue_group"] = parameters["group"]?.DeepClone();
             if ((finding["presentation_facts"]?["version"] is null || rule == "semantic.qw.password-brute-force") &&
                 ProblemJson.Bool(finding["presentation_facts"]?["password_success"]) || rule is "semantic.qw.account-decoy" or "semantic.qw.file-decoy")
                 queueRow["severity"] = "critical";
@@ -824,7 +828,7 @@ public static class ProblemPresentation
                         && witnesses["password_success"] is JsonValue success && success.TryGetValue<bool>(out bool matched) && !matched
                         ? JsonValue.Create(0) : null
                 };
-                if (sourceAllowed && facts["workstation"] is { } workstation)
+                if (sourceAllowed && parameters["workstation"] is { } workstation)
                     queueRow["queue_attack"]!["workstation"] = workstation.DeepClone();
                 if (ProblemJson.Bool(witnesses?["guess_address_group"]))
                     queueRow["queue_attack"]!["guess_address_group"] = true;
