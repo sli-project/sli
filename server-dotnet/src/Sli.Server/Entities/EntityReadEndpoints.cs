@@ -78,6 +78,8 @@ public static class EntityReadEndpoints
             var entity = await reader.Preflight(id, ct);
             if (entity is null || !EntityReader.Allows(caps, "objects.view", entity) || vpn && entity["server_id"] is null && entity["domain_id"] is null)
             { await Missing(context, id, objects, ct); return; }
+            if (!vpn && (objects || options!.View is not null))
+                await reader.ResolveAccounts([entity], ct);
             if (!objects && !vpn && EntityReadInput.First(query, "summary") == "computer"
                 && EntityReader.Text(entity, "entity_type") == "ad_computer")
             {
@@ -87,11 +89,11 @@ public static class EntityReadEndpoints
                 return;
             }
             var access = new ReportEligibility().Compose(facts, caps);
-            var payload = objects ? await reader.Object(entity, type!, eventLimit, caps, ct)
+            var payload = objects ? await reader.Object(entity, type!, eventLimit, caps, ct, EntityReadInput.First(query, "view") == "directory")
                 : vpn ? await reader.Vpn(entity, options!, caps, access, ct)
                 : await reader.Detail(entity, options!, caps, false, ct);
             if (payload is null) { await Missing(context, id, objects, ct); return; }
-            if (!objects && !vpn && (options!.View is null || payload["entity"]?["type"]?.ToString() is not ("ad_user" or "ad_computer")))
+            if (!objects && !vpn && (options!.View is null || payload["entity"]?["type"]?.ToString() is not ("ad_user" or "ad_computer" or "ad_group" or "group")))
                 await reader.Interpretation(payload, entity, options!, caps, access, ct);
             await DomainHttp.WriteAsync(context, payload, 200, ct);
         }

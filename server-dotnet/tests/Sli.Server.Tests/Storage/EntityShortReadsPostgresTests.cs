@@ -58,6 +58,101 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
         await ShortEventWriter.WriteAsync(db,tx,rows,ct); await tx.CommitAsync(ct);
     }
 
+    [Fact(Explicit = true)]
+    public async Task Card_first_pages_on_one_million_events()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await db.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            select create_event_storage_partitions(current_date,current_date);
+            insert into servers(id,domain_id,hostname,role,is_active) values(900001,1,'dc.example.test','domain_controller',true);
+            insert into storage_v2_entity_type(value) values('ad_computer') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select 10001,id,'guid:00000000-0000-4000-8000-000000000001','dc.example.test',1,sha256('computer1'::bytea)
+                from storage_v2_entity_type where value='ad_computer';
+            insert into storage_v2_entity_type(value) values('ad_user') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select 10002,id,'sid:'||@sid,'Operator',1,sha256('account1'::bytea)
+                from storage_v2_entity_type where value='ad_user';
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,actor,method,outcome,fields)
+                select n,date_trunc('day',now(),'UTC')+n*interval '1 ms',4624,1,'dc.example.test',
+                    case when n%10=0 then @sid else 'other' end,
+                    '{"$server_id":"900001","$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+                from generate_series(1,1000000) n;
+            """, db) { CommandTimeout = 0 };
+        seed.Parameters.AddWithValue("sid", Sid);
+        output.WriteLine("Seeding one million synthetic journal events");
+        await seed.ExecuteNonQueryAsync(ct);
+        output.WriteLine("Analyzing the populated journal");
+        await using (var analyze = new NpgsqlCommand("vacuum analyze event_hot", db) { CommandTimeout = 0 })
+            await analyze.ExecuteNonQueryAsync(ct);
+        await PostCollectionPostgres.Sql(db, "set role adlog_user", ct);
+        var measurements = new Dictionary<string,double>();
+        async Task Measure(string name, string sql, bool activity, bool check)
+        {
+            await using var cmd = new NpgsqlCommand("explain (analyze,buffers,format json) " + sql, db) { CommandTimeout = 0 };
+            if (activity)
+            {
+                cmd.Parameters.AddWithValue(new[] {4624,4625});
+                cmd.Parameters.AddWithValue(Now.AddDays(-30));
+                cmd.Parameters.AddWithValue(Now);
+                cmd.Parameters.AddWithValue(1L);
+                cmd.Parameters.AddWithValue(Sid);
+                cmd.Parameters.AddWithValue(new[] { "example.test\\fixture" });
+                if (!check) cmd.Parameters.AddWithValue("UTC");
+            }
+            else
+            {
+                cmd.Parameters.AddWithValue("boundary", Now.Date.AddDays(-14));
+                cmd.Parameters.AddWithValue("start", Now.AddDays(-30));
+                cmd.Parameters.AddWithValue("end", Now);
+                cmd.Parameters.AddWithValue("id", 10001);
+                cmd.Parameters.AddWithValue("limit", 51);
+            }
+            var plan = (string)(await cmd.ExecuteScalarAsync(ct))!;
+            var root = JsonNode.Parse(plan)![0]!;
+            var ms = root["Execution Time"]!.GetValue<double>();
+            output.WriteLine($"{name}: {ms} ms, {root["Plan"]!["Actual Rows"]} rows");
+            if (check)
+            {
+                Assert.Contains("Index", plan);
+                measurements[name] = ms;
+                if (!activity) Assert.Equal(51d, root["Plan"]!["Actual Rows"]!.GetValue<double>());
+            }
+        }
+        const string window = " and h.time_created_utc>=@start and h.time_created_utc<@end";
+        const string filter = "e.channel is not null and e.provider_name is not null";
+        await Measure("Computer before", EntityShortSql.Cte("@boundary", "@id", computerEvents: true, exactFilter: window) + $"""
+            select e.id from short_events e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
+            where {filter} order by e.time_created_utc desc,coalesce(e.id,0) desc,e.summary_key desc limit @limit
+            """, false, false);
+        await Measure("Computer after", EntityReader.RecentCandidates(window, filter, true), false, true);
+        await Measure("Activity before", AdAccountEvents.Source(null, scope: " and h.domain_id=$4",
+            filter: " and h.event_kind in (4624,4625) and (upper(h.actor)=$5 or (h.event_kind=4625 and lower(h.actor)=any($6)))")
+            + AdUserCard.ActivitySql, true, false);
+        await Measure("Activity after", AdUserCard.RecentSql(null), true, true);
+        using var host = new HostBuilder().ConfigureAppConfiguration(c => c.AddConfiguration(Config(fixture.Dsn("adlog_user")))).Build();
+        await using var store = new EntityReadStore(new PostgresConnectionFactory(Config(fixture.Dsn("adlog_user"))));
+        var reader = new EntityReader(store, new EntityDirectoryReader(store, host.Services.GetRequiredService<IHostEnvironment>()), host.Services);
+        foreach (var id in new[] { 10001, 10002 })
+        {
+            var options = new EntityReadOptions(50, From: Now.AddDays(-30).ToString("O"), To: Now.ToString("O"), View: "events");
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var entity = (await reader.Preflight(id, ct))!;
+            await reader.ResolveAccounts([entity], ct);
+            var page = (await reader.Detail(entity, options, Caps, false, ct))!;
+            timer.Stop();
+            output.WriteLine($"{entity["entity_type"]} page including hydration: {timer.Elapsed.TotalMilliseconds} ms");
+            Assert.Equal(Enumerable.Range(0,50).Select(n => 1000000L - n * (id == 10001 ? 1 : 10)),
+                page["events"]!.AsArray().Select(row => EntityReader.Number(row!.AsObject(), "event_db_id")));
+            measurements[entity["entity_type"]!.ToString()] = timer.Elapsed.TotalMilliseconds;
+        }
+        Assert.All(measurements, entry => Assert.True(entry.Value < 3000, $"{entry.Key}: {entry.Value} ms"));
+    }
+
     [Fact]
     public async Task Computer_history_finds_recorded_events_using_the_entity_index_and_keeps_the_domain_boundary()
     {

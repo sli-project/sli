@@ -390,7 +390,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             from findings finding join finding_entities linked on linked.finding_id=finding.id join entities_v2_active computer on computer.id=linked.entity_id
             join storage_v2_entity_type entity_type on entity_type.id=computer.entity_type_id where linked.entity_id=any($1) and entity_type.value='ad_computer'
               and is_semantic_finding_published_v1(finding.id) order by finding.last_seen_utc desc,finding.id desc limit 201
-            """,ct,sources.Where(s=>s["entity_ids"] is JsonObject).SelectMany(s=>s["entity_ids"]!.AsObject()).Select(p=>p.Value!.GetValue<long>()).Take(5000).ToArray());
+            """,ct,entityFilter > 0 ? new[] { entityFilter } : sources.Where(s=>s["entity_ids"] is JsonObject).SelectMany(s=>s["entity_ids"]!.AsObject()).Select(p=>p.Value!.GetValue<long>()).Take(5000).ToArray());
         var semanticIndex=semantic.GroupBy(s=>s.Int("entity_id")).ToDictionary(g=>g.Key,g=>g.ToArray());
         bool inputTruncated = entityFilter == 0 && ComputerInventoryTruncated(sources);
         foreach (var source in sources.Where(s => s["snapshot"] is not null))
@@ -405,15 +405,6 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
                 var row = AdInventoryRows.Computer(raw, source, observed, request.Params);
                 row["dns_ip"] = AdComputerPosture.Dns(raw);
                 row["sli_agent"] = AdComputerPosture.Agent(row, source.Int("domain_id"), agents);
-                if (row.Text("computer_type") == "domain_controller"
-                    && AdInventoryRows.Date(row["sli_agent"]?["last_seen_utc"]) is {} heartbeat
-                    && (AdInventoryRows.Date(row["last_logon_utc"]) is not {} last || heartbeat > last))
-                {
-                    row["last_logon_utc"] = AdInventoryRows.PythonIso(heartbeat);
-                    row["last_logon_source"] = "agent_heartbeat";
-                    row["last_logon_age_days"] = Math.Max(0, (int)Math.Floor((DateTimeOffset.UtcNow - heartbeat).TotalDays));
-                    row["last_logon_state"] = "observed";
-                }
                 row["semantic_findings"]=Array(semanticIndex.GetValueOrDefault(row.Int("entity_id"),[]));if(request.QualifyNames)row["display_name"]=source.Text("fqdn")+"\\"+row.Text("display_name");
                 allRows.Add(row);if (AdInventoryRows.Matches(request, raw, row, false)) rows.Add(row);
             }
