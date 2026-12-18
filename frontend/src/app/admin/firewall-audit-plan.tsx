@@ -184,9 +184,13 @@ function FirewallAuditForm({ agent, timeZone, onSaved, identity, busy: parentBus
         <legend>{t("agents.firewallAudit.windowsSettings")}</legend>
         <p>{t("agents.firewallAudit.windowsScope")}</p>
         {plan.checks.map(check => <div key={check.name}>
-          <label><input type="checkbox" checked={wantedSettings.includes(check.name)} onChange={event =>
-            setSettings(updateChoice(wantedSettings, check.name, event.target.checked))} /> {t(settingNames[check.name])}</label>
-          <p>{t(stateNames[check.state])} · {t("agents.firewallAudit.currentMask", { mask: maskText(check.name, check.current_mask) })}</p>
+          <span>
+            <label><input type="checkbox" checked={wantedSettings.includes(check.name)} onChange={event =>
+              setSettings(updateChoice(wantedSettings, check.name, event.target.checked))} /> {t(settingNames[check.name])}</label>
+            {" · "}{t("agents.firewallAudit.currentMask", { mask: maskText(check.name, check.current_mask) })}
+            {" · "}{t("agents.auditNeeded")} {maskText(check.name, check.target_mask)}
+            {check.state !== "ok" && check.state !== "missing" && <> · {t(stateNames[check.state])}</>}
+          </span>
         </div>)}
         <div><button className="sli-ds-button" type="button" disabled={!settings || wantedSettings.length === 0}
           onClick={() => void prepare("manage", wantedSettings)}>{t("agents.firewallAudit.previewWindows")}</button></div>

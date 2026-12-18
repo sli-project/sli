@@ -77,7 +77,7 @@ function TaskObservations({ tasks, current, timeZone }: { tasks?: DcAuditTaskObs
       {current && typeof check.audit_level === "number" ? <> · {t("agents.auditPlan.ldapLevel", { level: check.audit_level })}</> : null}
       {current && check.confirmed === true && check.state !== "ok" ? <> · {t("agents.auditMatch")}</> : null}
       {current && check.enabled_at ? <> · {t("agents.auditEnabledAt", { time: formatDateTime(check.enabled_at, timeZone, { withYear: false }) })}</> : null}
-      {!current || check.state !== "ok" ? <AuditPurpose check={check} showNoFinding={!protocolLogs[task.group]}/> : null}
+      {!current || check.state !== "ok" ? <AuditPurpose check={check}/> : null}
     </li>)}</ul>
   </details>)}</div> : null;
 }
@@ -276,9 +276,6 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
               discard();
             }}>{auditPlanLabel(group)}</Checkbox>
             {optionalIssue(group) && <small>{t(optionalIssue(group)!)}</small>}
-            {protocolLogs[group] && !optionalIssue(group) && settings.get(protocolLogs[group])?.enabled === false
-              && agent.dc_auth_smb_manage_v1 && ["missing", "restored"].includes(settings.get(protocolLogs[group])!.state)
-              ? <small>{t("agents.auditPlan.logConsent")}</small> : null}
             <details>
               <summary aria-label={t("agents.auditWhy.forTask", { task: auditPlanLabel(group) })}>{t("agents.auditWhy.column")}</summary>
               <AuditPurpose group={group}/>
