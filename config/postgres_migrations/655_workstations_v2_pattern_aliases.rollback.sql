@@ -23,7 +23,8 @@ set patterns = (
 from (values
     ('ai', array['ChatGPT','Claude']),
     ('cloud', array['Telegram Desktop']),
-    ('tunnels', array['Happ'])
+    ('tunnels', array['Happ']),
+    ('p2p', array['uTorrent'])
 ) as v(category_id, aliases)
 where c.category_id = v.category_id
   and c.updated_by = 'migration:625';

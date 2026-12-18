@@ -11,43 +11,48 @@ internal static class WorkstationFolderAuditControl
     internal const string AgentOwnershipPredicate = """
         (
             t.agent_id = @agent_id
-            or t.station_key = @agent_id_text
-            or t.station_key = @agent_key
-            or lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast) = any(@station_names)
             or (
-                strpos(btrim(t.station_key), '.') = 0
-                and lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast) = any(@netbios_names)
-            )
-            or (
-                @reg_netbios is not null
-                and lower(split_part(btrim(t.station_key), '.', 1) collate pg_catalog.pg_unicode_fast) = @reg_netbios
-            )
-            or exists (
-                select 1 from sli_plugin_workstations.station_inventory si
-                where si.agent_key in (@agent_id_text, @agent_key)
-                  and (
-                      t.station_key = si.station_id
-                      or (si.ad_computer_id is not null and t.station_key = 'ws:ad:' || si.ad_computer_id::text)
-                      or (si.entity_id is not null and t.station_key = 'ws:ad:' || si.entity_id::text)
-                  )
-            )
-            or exists (
-                select 1 from public.sli_agent_audit issued
-                join public.sli_agent_group_approval_links c
-                  on issued.actor = 'enrollment:' || c.enrollment_token_id::text
-                join public.sli_agent_group_requests r on r.id = c.request_id
-                where issued.target = @agent_id_text and issued.action = 'issue'
-                  and t.station_key = 'ws:ad:' || r.computer_entity_id::text
-            )
-            or exists (
-                select 1 from public.core_entity_scope_resources csr
-                join public.core_entity_associations cea on cea.source_entity_id = csr.entity_id
-                where csr.natural_key = 'core:' || encode(sha256(convert_to(
-                      '["device","sli.agent.key","agent-registry","' || @agent_id_text || '"]', 'UTF8')), 'hex')
-                  and csr.plugin_id = 'sli.workstations'
-                  and csr.entity_type = 'device' and csr.resolution = 'resolved'
-                  and cea.relation = 'directory_computer'
-                  and t.station_key = 'ws:ad:' || cea.target_entity_id::text
+                t.agent_id is null
+                and (
+                    t.station_key = @agent_id_text
+                    or t.station_key = @agent_key
+                    or lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast) = any(@station_names)
+                    or (
+                        strpos(btrim(t.station_key), '.') = 0
+                        and lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast) = any(@netbios_names)
+                    )
+                    or (
+                        @reg_netbios is not null
+                        and lower(split_part(btrim(t.station_key), '.', 1) collate pg_catalog.pg_unicode_fast) = @reg_netbios
+                    )
+                    or exists (
+                        select 1 from sli_plugin_workstations.station_inventory si
+                        where si.agent_key in (@agent_id_text, @agent_key)
+                          and (
+                              t.station_key = si.station_id
+                              or (si.ad_computer_id is not null and t.station_key = 'ws:ad:' || si.ad_computer_id::text)
+                              or (si.entity_id is not null and t.station_key = 'ws:ad:' || si.entity_id::text)
+                          )
+                    )
+                    or exists (
+                        select 1 from public.sli_agent_audit issued
+                        join public.sli_agent_group_approval_links c
+                          on issued.actor = 'enrollment:' || c.enrollment_token_id::text
+                        join public.sli_agent_group_requests r on r.id = c.request_id
+                        where issued.target = @agent_id_text and issued.action = 'issue'
+                          and t.station_key = 'ws:ad:' || r.computer_entity_id::text
+                    )
+                    or exists (
+                        select 1 from public.core_entity_scope_resources csr
+                        join public.core_entity_associations cea on cea.source_entity_id = csr.entity_id
+                        where csr.natural_key = 'core:' || encode(sha256(convert_to(
+                              '["device","sli.agent.key","agent-registry","' || @agent_id_text || '"]', 'UTF8')), 'hex')
+                          and csr.plugin_id = 'sli.workstations'
+                          and csr.entity_type = 'device' and csr.resolution = 'resolved'
+                          and cea.relation = 'directory_computer'
+                          and t.station_key = 'ws:ad:' || cea.target_entity_id::text
+                    )
+                )
             )
         )
         """;

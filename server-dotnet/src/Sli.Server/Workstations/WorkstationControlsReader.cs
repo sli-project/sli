@@ -299,8 +299,8 @@ internal static class WorkstationControlsReader
                 ["last_user"] = ResolveLastUser(station, stationEvents),
                 ["ou_dn"] = station["ou_path"]?.DeepClone(),
                 ["hw_spec"] = BuildHwSpec(station["hw_inventory"] as JsonObject),
-                ["local_admin_events"] = BuildLocalAdminEvents(stationEvents),
-                ["network_signal_events"] = BuildNetworkSignalEvents(stationEvents),
+                ["local_admin_events"] = CountLocalAdminEvents(stationEvents),
+                ["network_signal_events"] = CountNetworkSignalEvents(stationEvents),
             });
         }
 
@@ -598,9 +598,14 @@ internal static class WorkstationControlsReader
             from public.workstation_folder_audit_targets625
             where revoked_at is null
               and (
-                  station_key = any(@keys)
-                  or lower(btrim(station_key) collate pg_catalog.pg_unicode_fast) = any(@names)
-                  or (agent_id is not null and agent_id = any(@agent_ids))
+                  (agent_id is not null and agent_id = any(@agent_ids))
+                  or (
+                      agent_id is null
+                      and (
+                          station_key = any(@keys)
+                          or lower(btrim(station_key) collate pg_catalog.pg_unicode_fast) = any(@names)
+                      )
+                  )
               )
             order by created_at desc, target_id
             """, db, tx);
@@ -612,11 +617,15 @@ internal static class WorkstationControlsReader
         foreach (var row in rows)
         {
             string? resolved = null;
-            string sk = row.Text("station_key") ?? "";
-            if (stationByAlias.TryGetValue(sk.Trim(), out var byKey))
+            if (Guid.TryParse(row.Text("agent_id"), out var aid))
+            {
+                if (stationByAgent.TryGetValue(aid, out var byAgent))
+                    resolved = byAgent;
+            }
+            else if (stationByAlias.TryGetValue((row.Text("station_key") ?? "").Trim(), out var byKey))
+            {
                 resolved = byKey;
-            else if (Guid.TryParse(row.Text("agent_id"), out var aid) && stationByAgent.TryGetValue(aid, out var byAgent))
-                resolved = byAgent;
+            }
             if (resolved is not null)
                 row["station_id"] = resolved;
         }
@@ -707,6 +716,8 @@ internal static class WorkstationControlsReader
             string? stationName = station?["display_name"]?.ToString() ?? station?["host_name"]?.ToString();
 
             string? unwantedCategoryId = null;
+            string? unwantedCategoryNameEn = null;
+            string? unwantedCategoryNameRu = null;
             if (enabledCategories.Length > 0)
             {
                 // Literal patterns only match name or location. Avoid building
@@ -727,7 +738,11 @@ internal static class WorkstationControlsReader
                         WorkstationUnwantedSoftwareMatcher.MatchesException(e.Text("pattern") ?? "", matched, name, location, entryId));
 
                     if (exception is null && unwantedCategoryId is null)
+                    {
                         unwantedCategoryId = cat.Id;
+                        unwantedCategoryNameEn = cat.NameEn;
+                        unwantedCategoryNameRu = cat.NameRu;
+                    }
 
                     hits.Add(new JsonObject
                     {
@@ -756,17 +771,28 @@ internal static class WorkstationControlsReader
                 bool verified = entry?["verified"] is JsonValue vf && vf.TryGetValue<bool>(out var vb)
                     ? vb
                     : !string.IsNullOrWhiteSpace(publisher);
+                string invStatus = unwantedCategoryId is not null
+                    ? "unwanted"
+                    : verified ? "verified" : "unverified";
                 inventory.Add(new JsonObject
                 {
+                    ["entry_id"] = entryId,
                     ["station_id"] = stationId,
                     ["station_name"] = stationName,
                     ["name"] = name,
                     ["version"] = version,
                     ["publisher"] = publisher,
-                    ["installed_at"] = entry?["source_date"]?.DeepClone() ?? entry?["installed_at"]?.DeepClone(),
-                    ["path"] = location,
+                    ["scope"] = scope,
+                    ["location"] = location,
+                    ["category_id"] = unwantedCategoryId,
+                    ["category_name_en"] = unwantedCategoryNameEn,
+                    ["category_name_ru"] = unwantedCategoryNameRu,
+                    ["status"] = invStatus,
                     ["verified"] = verified,
-                    ["unwanted_category_id"] = unwantedCategoryId,
+                    ["observed_at_utc"] = entry?["observed_at_utc"]?.DeepClone()
+                        ?? entry?["source_date"]?.DeepClone()
+                        ?? entry?["installed_at"]?.DeepClone()
+                        ?? station?["last_seen"]?.DeepClone(),
                 });
             }
         }
@@ -783,14 +809,16 @@ internal static class WorkstationControlsReader
         if (scoped.Length == 0) return [];
         await using var cmd = new NpgsqlCommand("""
             select jsonb_build_object(
-                'checked_at', c.checked_at,
+                'change_id', c.id::text,
                 'station_id', p.station_id,
                 'station_name', p.station_name,
-                'change_type', c.kind,
+                'kind', c.kind,
                 'name', coalesce(c.after_entry->>'name', c.before_entry->>'name'),
                 'old_version', c.before_entry->>'version',
                 'new_version', c.after_entry->>'version',
-                'publisher', coalesce(c.after_entry->>'publisher', c.before_entry->>'publisher')
+                'publisher', coalesce(c.after_entry->>'publisher', c.before_entry->>'publisher'),
+                'scope', c.scope,
+                'observed_at_utc', c.checked_at
             )::text
             from unnest(@servers::bigint[], @domains::bigint[], @sources::uuid[], @station_ids::text[], @station_names::text[])
                 as p(server_id, domain_id, source_id, station_id, station_name)
@@ -1813,52 +1841,11 @@ internal static class WorkstationControlsReader
         };
     }
 
-    private static JsonArray BuildLocalAdminEvents(List<JsonObject> stationEvents)
-    {
-        var arr = new JsonArray();
-        foreach (var ev in stationEvents)
-        {
-            if (Ws.Number(ev, "event_kind") != 4732) continue;
-            var fields = ev["fields"] as JsonObject;
-            var principals = ev["method"]?["$principals"] as JsonObject;
-            arr.Add(new JsonObject
-            {
-                ["event_id"] = EventIdText(ev),
-                ["event_kind"] = 4732,
-                ["actor"] = ResolveActorSkippingAnonymous(ev, fields, principals),
-                ["target"] = ev["target"]?.DeepClone() ?? fields?["MemberName"]?.DeepClone() ?? fields?["MemberSid"]?.DeepClone(),
-                ["member_name"] = fields?["MemberName"]?.DeepClone(),
-                ["member_sid"] = fields?["MemberSid"]?.DeepClone() ?? principals?["TargetSid"]?.DeepClone(),
-                ["observed_at_utc"] = ev["time_created_utc"]?.DeepClone(),
-            });
-            if (arr.Count >= 50) break;
-        }
-        return arr;
-    }
+    private static int CountLocalAdminEvents(List<JsonObject> stationEvents) =>
+        stationEvents.Count(ev => Ws.Number(ev, "event_kind") == 4732);
 
-    private static JsonArray BuildNetworkSignalEvents(List<JsonObject> stationEvents)
-    {
-        var arr = new JsonArray();
-        foreach (var ev in stationEvents)
-        {
-            int kind = (int)Ws.Number(ev, "event_kind");
-            if (kind is not (4020 or 4021 or 31017 or 4776)) continue;
-            var fields = ev["fields"] as JsonObject;
-            var principals = ev["method"]?["$principals"] as JsonObject;
-            arr.Add(new JsonObject
-            {
-                ["event_id"] = EventIdText(ev),
-                ["event_kind"] = kind,
-                ["actor"] = ResolveActorSkippingAnonymous(ev, fields, principals),
-                ["target"] = ev["target"]?.DeepClone(),
-                ["source"] = ev["source"]?.DeepClone() ?? fields?["Workstation"]?.DeepClone(),
-                ["status"] = ev["outcome"]?["Status"]?.DeepClone() ?? ev["outcome"]?["status"]?.DeepClone() ?? fields?["Status"]?.DeepClone(),
-                ["observed_at_utc"] = ev["time_created_utc"]?.DeepClone(),
-            });
-            if (arr.Count >= 50) break;
-        }
-        return arr;
-    }
+    private static int CountNetworkSignalEvents(List<JsonObject> stationEvents) =>
+        stationEvents.Count(ev => (int)Ws.Number(ev, "event_kind") is 4020 or 4021 or 31017 or 4776);
 
     private static bool IsStationOnline(JsonObject station, DateTimeOffset now)
     {

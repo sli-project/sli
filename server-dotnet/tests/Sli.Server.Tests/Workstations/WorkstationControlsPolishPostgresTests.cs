@@ -81,8 +81,12 @@ public sealed class WorkstationControlsPolishPostgresTests
             "select patterns::text from public.workstation_unwanted_software_categories625 where category_id='cloud'", ct)));
         Assert.DoesNotContain("Happ", ParsePatterns((string?)await Ws.Scalar(owner,
             "select patterns::text from public.workstation_unwanted_software_categories625 where category_id='tunnels'", ct)));
+        Assert.DoesNotContain("uTorrent", ParsePatterns((string?)await Ws.Scalar(owner,
+            "select patterns::text from public.workstation_unwanted_software_categories625 where category_id='p2p'", ct)));
 
         await fixture.Pg.ApplyFileAsync(m655, null, ct);
+        Assert.Contains("uTorrent", ParsePatterns((string?)await Ws.Scalar(owner,
+            "select patterns::text from public.workstation_unwanted_software_categories625 where category_id='p2p'", ct)));
 
         Assert.Equal(false, await Ws.Scalar(owner,
             "select to_regprocedure('public.workstation_folder_audit_active656(uuid,text,text)') is not null", ct));
@@ -133,6 +137,8 @@ public sealed class WorkstationControlsPolishPostgresTests
 
         var targetId = Guid.NewGuid();
         var otherTargetId = Guid.NewGuid();
+        var boundOtherTargetId = Guid.NewGuid();
+        var otherAgentId = Guid.NewGuid();
         var now = Iso8601.Truncate(DateTimeOffset.UtcNow);
         await Ws.Exec(owner, """
             insert into public.workstation_folder_audit_targets625(
@@ -141,8 +147,9 @@ public sealed class WorkstationControlsPolishPostgresTests
                 status, created_by)
             values
                 (@p0, 'user-пк', null, 'C:\Finance\Отчёты', true, true, true, true, true, 'pending', 'test'),
-                (@p1, 'OTHER-PC', null, 'D:\Data\Other', true, true, false, false, false, 'pending', 'test')
-            """, ct, targetId, otherTargetId);
+                (@p1, 'OTHER-PC', null, 'D:\Data\Other', true, true, false, false, false, 'pending', 'test'),
+                (@p2, 'user-пк', @p3, 'D:\Data\BoundOther', true, true, false, false, false, 'pending', 'test')
+            """, ct, targetId, otherTargetId, boundOtherTargetId, otherAgentId);
 
         var connections = new Connections(fixture.Dsn("adlog_user"));
         await using var app = await connections.OpenAsync(ct);
@@ -225,6 +232,13 @@ public sealed class WorkstationControlsPolishPostgresTests
                             ["status"] = "error",
                             ["status_detail"] = "Cross-agent spoof",
                         },
+                        new JsonObject
+                        {
+                            ["target_id"] = boundOtherTargetId.ToString("D"),
+                            ["path"] = @"D:\Data\BoundOther",
+                            ["status"] = "error",
+                            ["status_detail"] = "Other-agent bound target spoof",
+                        },
                     },
                 },
             }, ct);
@@ -232,11 +246,13 @@ public sealed class WorkstationControlsPolishPostgresTests
             await tx.CommitAsync(ct);
         }
 
-        // GAP 3: Own target updated, foreign target untouched
+        // GAP 3 + ownership hardening: Own target updated; foreign & other-agent-bound same-hostname targets untouched
         Assert.Equal("active|SACL configured", await Ws.Scalar(owner,
             "select status || '|' || coalesce(status_detail,'') from public.workstation_folder_audit_targets625 where target_id=@p0", ct, targetId));
         Assert.Equal("pending|", await Ws.Scalar(owner,
             "select status || '|' || coalesce(status_detail,'') from public.workstation_folder_audit_targets625 where target_id=@p0", ct, otherTargetId));
+        Assert.Equal("pending|", await Ws.Scalar(owner,
+            "select status || '|' || coalesce(status_detail,'') from public.workstation_folder_audit_targets625 where target_id=@p0", ct, boundOtherTargetId));
 
         // GAP 4 & 6 & 11: Collect real Security events (4663, 4660, 4670, 4688, 4624, 4634, 4625, 4732, 6416) via WorkstationsModule
         var activePolicy = WorkstationPolicy.Parse(resolvedConfig);
@@ -488,19 +504,38 @@ public sealed class WorkstationControlsPolishPostgresTests
         Assert.Single(utorrentHits);
         Assert.Equal("p2p", utorrentHits[0].Text("category_id"));
 
-        // Verify Item 10: software_inventory + software_changes
-        Assert.Contains(controls["software_inventory"]!.AsArray().OfType<JsonObject>(), i => i.Text("name") == "Git");
-        Assert.Contains(controls["software_changes"]!.AsArray().OfType<JsonObject>(), c => c.Text("name") == "µTorrent 3.6");
+        // Verify Item 10: software_inventory (1:1 SoftwareInventoryRow) + software_changes (1:1 SoftwareChangeRow)
+        var swInv = controls["software_inventory"]!.AsArray().OfType<JsonObject>().ToList();
+        var gitRow = Assert.Single(swInv, i => i.Text("name") == "Git");
+        Assert.Equal("sw-git", gitRow.Text("entry_id"));
+        Assert.Equal("machine", gitRow.Text("scope"));
+        Assert.Equal(@"C:\Program Files\Git", gitRow.Text("location"));
+        Assert.Equal("verified", gitRow.Text("status"));
+        Assert.True(gitRow["verified"]!.GetValue<bool>());
+        Assert.Null(gitRow["category_id"]);
+        Assert.NotNull(gitRow.Text("observed_at_utc"));
+        var utorrentInv = Assert.Single(swInv, i => i.Text("entry_id") == "sw-utorrent");
+        Assert.Equal("p2p", utorrentInv.Text("category_id"));
+        Assert.Equal("unwanted", utorrentInv.Text("status"));
+        Assert.False(string.IsNullOrWhiteSpace(utorrentInv.Text("category_name_en")));
+        Assert.False(string.IsNullOrWhiteSpace(utorrentInv.Text("category_name_ru")));
 
-        // Verify Item 9: fleet_posture enrichment
+        var swChg = Assert.Single(controls["software_changes"]!.AsArray().OfType<JsonObject>(), c => c.Text("name") == "µTorrent 3.6");
+        Assert.True(Guid.TryParse(swChg.Text("change_id"), out _));
+        Assert.Equal("appeared", swChg.Text("kind"));
+        Assert.Equal("user", swChg.Text("scope"));
+        Assert.Equal("3.6.0", swChg.Text("new_version"));
+        Assert.NotNull(swChg.Text("observed_at_utc"));
+
+        // Verify Item 9: fleet_posture enrichment (local_admin_events and network_signal_events are integer counts)
         var posture = Assert.Single(controls["fleet_posture"]!.AsArray().OfType<JsonObject>());
         Assert.Equal("Intel Core i7-13700", posture["hw_spec"]!["cpu"]!.GetValue<string>());
         Assert.Equal(32d, posture["hw_spec"]!["ram_gb"]!.GetValue<double>());
         Assert.Equal(@"CORP\ivan", posture.Text("last_user"));
         Assert.Equal(1L, Ws.Number(posture, "folder_audit_count"));
         Assert.Equal(2L, Ws.Number(posture, "unwanted_sw_count"));
-        Assert.NotEmpty(posture["local_admin_events"]!.AsArray());
-        Assert.NotEmpty(posture["network_signal_events"]!.AsArray());
+        Assert.True(posture["local_admin_events"] is JsonValue laVal && laVal.TryGetValue<int>(out var laCount) && laCount == 1);
+        Assert.True(posture["network_signal_events"] is JsonValue nsVal && nsVal.TryGetValue<int>(out var nsCount) && nsCount == 1);
 
         // Verify Item 11: remote sessions (live 4624 active + 4624/4634 closed + 4625 failed) and USB is_virtual
         var remote = controls["remote_sessions"]!.AsArray().OfType<JsonObject>().ToList();

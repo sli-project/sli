@@ -890,10 +890,10 @@
     "config/postgres_migrations/653_workstation_card_logons.sql": "372d5c6565f6549311004993014d1b19196022c2753ea804a122657d1e831f24",
     "config/postgres_migrations/654_journal_buckets.rollback.sql": "5411bb058c5f3e2ba67f84fb9e253831b5b9fb24694d8c90d36de64a17bfca83",
     "config/postgres_migrations/654_journal_buckets.sql": "fe1acc1eb905c74fe156418ef86f076addc24a8ada0fc73b0b2f098dee7241f1",
-    "config/postgres_migrations/655_workstations_v2_pattern_aliases.rollback.sql": "24e426307e3ec042ac2b93c91f035ec23d08c61929478bae49d05ee92f839ea5",
+    "config/postgres_migrations/655_workstations_v2_pattern_aliases.rollback.sql": "95b320a1ca485c00e5c11657fcb81063c048232db1c2b556c33cc80d559e5643",
     "config/postgres_migrations/655_workstations_v2_pattern_aliases.sql": "f6e868a886148d3c9a4e58170d163e76404c7fc6db1bf30b0251ea4878700db1",
     "config/postgres_migrations/656_workstation_folder_audit_journal.rollback.sql": "de57713d61c7d40ef97764804c3136da3a04be711ec1599c4ac42f903b27502f",
-    "config/postgres_migrations/656_workstation_folder_audit_journal.sql": "3c958aa8a7182919824d073707dee71e8f4a448ec56963f2304dcf1bec99c65b",
+    "config/postgres_migrations/656_workstation_folder_audit_journal.sql": "cae6ba48837ea635d4d2e9a45ef2d6c75e65c705ea33e6728c4c6e6656874641",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

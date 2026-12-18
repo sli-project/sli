@@ -27,58 +27,63 @@ language sql stable security definer set search_path=pg_catalog,pg_temp as $$
         where t.revoked_at is null
           and (
               t.agent_id = p_agent
-              or t.station_key = p_agent::text
-              or exists(
-                  select 1 from public.sli_agents a
-                  where a.id = p_agent
-                    and (
-                        t.station_key = coalesce(a.source_agent_id, a.id)::text
-                        or nullif(btrim(a.registration_host_name), '') is not null
-                           and (
-                               lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast)
-                                   = lower(btrim(a.registration_host_name) collate pg_catalog.pg_unicode_fast)
-                               or strpos(btrim(t.station_key), '.') = 0
-                                  and lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast)
-                                      = split_part(lower(btrim(a.registration_host_name) collate pg_catalog.pg_unicode_fast), '.', 1)
-                               or strpos(btrim(a.registration_host_name), '.') = 0
-                                  and split_part(lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast), '.', 1)
-                                      = lower(btrim(a.registration_host_name) collate pg_catalog.pg_unicode_fast)
-                           )
-                    )
-              )
-              or lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast) in (
-                  lower(btrim(p_computer) collate pg_catalog.pg_unicode_fast),
-                  lower(btrim(p_alias) collate pg_catalog.pg_unicode_fast)
-              )
-              or strpos(btrim(t.station_key), '.') = 0
-                 and lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast)
-                     = split_part(lower(btrim(p_computer) collate pg_catalog.pg_unicode_fast), '.', 1)
-              or exists(
-                  select 1 from sli_plugin_workstations.station_inventory si
-                  where si.agent_key in (p_agent::text, coalesce((select a.source_agent_id::text from public.sli_agents a where a.id = p_agent), p_agent::text))
-                    and (
-                        t.station_key = si.station_id
-                        or (si.ad_computer_id is not null and t.station_key = 'ws:ad:' || si.ad_computer_id::text)
-                        or (si.entity_id is not null and t.station_key = 'ws:ad:' || si.entity_id::text)
-                    )
-              )
-              or exists(
-                  select 1 from public.sli_agent_audit issued
-                  join public.sli_agent_group_approval_links c
-                    on issued.actor = 'enrollment:' || c.enrollment_token_id::text
-                  join public.sli_agent_group_requests req on req.id = c.request_id
-                  where issued.target = p_agent::text and issued.action = 'issue'
-                    and t.station_key = 'ws:ad:' || req.computer_entity_id::text
-              )
-              or exists(
-                  select 1 from public.core_entity_scope_resources csr
-                  join public.core_entity_associations cea on cea.source_entity_id = csr.entity_id
-                  where csr.natural_key = 'core:' || encode(sha256(convert_to(
-                        '["device","sli.agent.key","agent-registry","' || p_agent::text || '"]', 'UTF8')), 'hex')
-                    and csr.plugin_id = 'sli.workstations'
-                    and csr.entity_type = 'device' and csr.resolution = 'resolved'
-                    and cea.relation = 'directory_computer'
-                    and t.station_key = 'ws:ad:' || cea.target_entity_id::text
+              or (
+                  t.agent_id is null
+                  and (
+                      t.station_key = p_agent::text
+                      or exists(
+                          select 1 from public.sli_agents a
+                          where a.id = p_agent
+                            and (
+                                t.station_key = coalesce(a.source_agent_id, a.id)::text
+                                or nullif(btrim(a.registration_host_name), '') is not null
+                                   and (
+                                       lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast)
+                                           = lower(btrim(a.registration_host_name) collate pg_catalog.pg_unicode_fast)
+                                       or strpos(btrim(t.station_key), '.') = 0
+                                          and lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast)
+                                              = split_part(lower(btrim(a.registration_host_name) collate pg_catalog.pg_unicode_fast), '.', 1)
+                                       or strpos(btrim(a.registration_host_name), '.') = 0
+                                          and split_part(lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast), '.', 1)
+                                              = lower(btrim(a.registration_host_name) collate pg_catalog.pg_unicode_fast)
+                                   )
+                            )
+                      )
+                      or lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast) in (
+                          lower(btrim(p_computer) collate pg_catalog.pg_unicode_fast),
+                          lower(btrim(p_alias) collate pg_catalog.pg_unicode_fast)
+                      )
+                      or strpos(btrim(t.station_key), '.') = 0
+                         and lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast)
+                             = split_part(lower(btrim(p_computer) collate pg_catalog.pg_unicode_fast), '.', 1)
+                      or exists(
+                          select 1 from sli_plugin_workstations.station_inventory si
+                          where si.agent_key in (p_agent::text, coalesce((select a.source_agent_id::text from public.sli_agents a where a.id = p_agent), p_agent::text))
+                            and (
+                                t.station_key = si.station_id
+                                or (si.ad_computer_id is not null and t.station_key = 'ws:ad:' || si.ad_computer_id::text)
+                                or (si.entity_id is not null and t.station_key = 'ws:ad:' || si.entity_id::text)
+                            )
+                      )
+                      or exists(
+                          select 1 from public.sli_agent_audit issued
+                          join public.sli_agent_group_approval_links c
+                            on issued.actor = 'enrollment:' || c.enrollment_token_id::text
+                          join public.sli_agent_group_requests req on req.id = c.request_id
+                          where issued.target = p_agent::text and issued.action = 'issue'
+                            and t.station_key = 'ws:ad:' || req.computer_entity_id::text
+                      )
+                      or exists(
+                          select 1 from public.core_entity_scope_resources csr
+                          join public.core_entity_associations cea on cea.source_entity_id = csr.entity_id
+                          where csr.natural_key = 'core:' || encode(sha256(convert_to(
+                                '["device","sli.agent.key","agent-registry","' || p_agent::text || '"]', 'UTF8')), 'hex')
+                            and csr.plugin_id = 'sli.workstations'
+                            and csr.entity_type = 'device' and csr.resolution = 'resolved'
+                            and cea.relation = 'directory_computer'
+                            and t.station_key = 'ws:ad:' || cea.target_entity_id::text
+                      )
+                  )
               )
           )
     )
