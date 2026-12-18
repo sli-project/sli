@@ -141,14 +141,19 @@ internal static partial class WorkstationActivityReader
                 """ + " ", StringComparison.Ordinal);
         string Source(string selection, bool daily, bool history = false)
         {
+            string DetailSource(string source)
+            {
+                if (source.Contains(ColdCopyFilter, StringComparison.Ordinal))
+                    return DetailColdFacts(BindSource(source.Replace(ColdCopyFilter, "true", StringComparison.Ordinal), selection),
+                        detailOlderFacts, detailRecentColdFacts);
+                string bound = BindSource(source, selection);
+                if (detailPart != "logons" || !source.Contains("from event_hot h", StringComparison.Ordinal)) return bound;
+                return bound + " and not " + LocalLogon;
+            }
             if (detailPart is not null)
                 return string.Join("\nunion all\n", EntityShortSql.Sources("@p3", daily, leadingColumns: ScopeColumns)
                     .Where(source => detailOlderFacts || detailRecentColdFacts || !source.Contains(ColdCopyFilter, StringComparison.Ordinal))
-                    .Select(source =>
-                    source.Contains(ColdCopyFilter, StringComparison.Ordinal)
-                        ? DetailColdFacts(BindSource(source.Replace(ColdCopyFilter, "true", StringComparison.Ordinal), selection),
-                            detailOlderFacts, detailRecentColdFacts)
-                        : BindSource(source, selection)));
+                    .Select(DetailSource));
 
             return BindSource(EntityShortSql.Source("@p3", daily, leadingColumns: ScopeColumns)
             // The archive copies the hot row with its full storage key. The window
@@ -201,10 +206,8 @@ internal static partial class WorkstationActivityReader
         if (!highOnly && !logonsOnly && detailPart is null)
             sourceSql += "\nunion all\n" + Source(groupLaunches ? historySelection + " and h.event_kind=6416" : historySelection,
                 daily: false, history: true);
-        string programKey = dailyPrograms ? "encode(public.workstation_program_key562(fields->>'path'),'hex')"
-            : WorkstationActivity.ProgramKeySql("btrim(fields->>'NewProcessName')");
-        string currentProgramKey = dailyPrograms ? "encode(public.workstation_program_key562(path),'hex')"
-            : WorkstationActivity.ProgramKeySql("path");
+        string programKey = dailyPrograms ? "null::text" : WorkstationActivity.ProgramKeySql("btrim(fields->>'NewProcessName')");
+        string currentProgramKey = WorkstationActivity.ProgramKeySql("path");
         // The activity view needs the first and last launch and the total for
         // each executable and principal. Only the legacy combined view uses
         // the individual event IDs for journal severity.
@@ -329,10 +332,10 @@ internal static partial class WorkstationActivityReader
                 order by station_key,lower(device_id),first_seen_utc,id
             )
             """;
-        bool includeProgramFirst = (detailPart is null or "programs") && !logonsOnly;
+        bool includeProgramFirst = detailPart is null && !logonsOnly;
         bool includeDeviceFirst = (detailPart is null or "devices") && !logonsOnly;
         bool pairLogons = !highOnly && (detailPart is null or "logons");
-        string pairFields = pairLogons ? ", " + StationLogonPairs.Fields("event",
+        string pairFields = pairLogons ? StationLogonPairs.Fields("event",
             "coalesce(p.account_sid, case when p.account_name is not null then concat_ws(chr(92), p.account_domain, p.account_name) end)") : "";
         string pairSql = pairLogons ? """
             , pair_entries as not materialized (
@@ -348,7 +351,8 @@ internal static partial class WorkstationActivityReader
             exists (select 1 from logon_pairs p where p.station_key=o.station_key
                 and p.older_id=o.id and p.older_stamp=o.first_seen_utc)
             """ : "false";
-        string readObservations = highOnly ? "select * from observations\n" + FleetPresence(from < boundary) : $$"""
+        string readObservations = dailyPrograms ? "select *,false as linked_logon_duplicate from observations"
+            : highOnly ? "select * from observations\n" + FleetPresence(from < boundary) : $$"""
             {{(includeProgramFirst ? programFirst : "")}}
             {{(includeDeviceFirst ? deviceFirst : "")}}
             select o.*,{{duplicate}} as linked_logon_duplicate from observations o where first_seen_utc>=@p1
@@ -356,8 +360,9 @@ internal static partial class WorkstationActivityReader
             {{(includeDeviceFirst ? "union all select *,false from previous_devices" : "")}}
             """;
         bool logonDetails = !highOnly && !logonsOnly && (detailPart is null or "logons");
+        string workstationCondition = detailPart == "logons" ? "event_id=4625 or kind.logon_type='10'" : "event_id in (4624,4625)";
         string logonFields = logonDetails ? $$"""
-            ,case when event.identities and event_id in (4624,4625)
+            ,case when event.identities and ({{workstationCondition}})
                 then left(coalesce({{Principal("WorkstationName")}},{{Principal("Workstation")}}),256) end as source_workstation,
              case when event_id=4625 then left(coalesce({{Present("fields->>'Status'")}},outcome->>'Status'),16) end as status,
              case when event_id=4625 then left(coalesce({{Present("fields->>'SubStatus'")}},outcome->>'SubStatus'),16) end as substatus
@@ -382,8 +387,8 @@ internal static partial class WorkstationActivityReader
             """;
         string sql = detailPart == "logons"
             ? DetailLogons(fleetScope + sourceCte, accountColumns,
-                $"case when event.identities then {failureSource} end as failure_source{logonFields}{pairFields}",
-                pairSql, duplicate)
+                $"case when event.identities then {failureSource} end as failure_source{logonFields}", pairFields,
+                pairSql, duplicate, $"from event_hot h {BoundScope("h")} {periodSelection} and h.time_created_utc>=@p3")
             : $$"""
             with {{fleetScope}} {{sourceCte}}
             activity_source({{ActivityColumns}}) as ({{activitySource}}){{programHistory}},
@@ -410,7 +415,7 @@ internal static partial class WorkstationActivityReader
                        coalesce(outcome->>'LogonType',method->>'LogonType',fields->>'LogonType') as logon_type,
                        fields->>'DeviceId' as device_id,coalesce(fields->>'ClassName',fields->>'ClassId') as device_class,
                        coalesce(method#>>'{$principals,TargetSid}',method#>>'{$principals,TargetUserSid}') as group_sid,
-                       method#>>'{$principals,TargetDomainName}' as target_domain{{logonFields}}{{pairFields}}
+                       method#>>'{$principals,TargetDomainName}' as target_domain{{logonFields}}{{(pairLogons ? ", " + pairFields : "")}}
                 from (select * from activity_source{{(historyPrograms ? " union all select * from launch_history" : "")}}) event
                 cross join lateral (
                     select {{AccountField("TargetUserName","target_name")}} as target_name,

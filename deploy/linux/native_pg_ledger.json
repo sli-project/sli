@@ -886,6 +886,8 @@
     "config/postgres_migrations/647_password_freeze_page.sql": "63681f9c609a0dc05d5d274002537064099d16a9df99c9a0058bc47cd1bec2b5",
     "config/postgres_migrations/651_failed_logon_partition_owner.rollback.sql": "a0728abd01e5ee06c2f9d0256691a230b40d0b9cc75743e495aa6217cee1f413",
     "config/postgres_migrations/651_failed_logon_partition_owner.sql": "e0830e2cf27ef6355be189fafeb1db068b1262ba918266026e62d15661f6363a",
+    "config/postgres_migrations/653_workstation_card_logons.rollback.sql": "dceebceb351a8ccf7f02ea9d476fa2d2f7d12e992c0850ff6f3a0525adba90a0",
+    "config/postgres_migrations/653_workstation_card_logons.sql": "372d5c6565f6549311004993014d1b19196022c2753ea804a122657d1e831f24",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

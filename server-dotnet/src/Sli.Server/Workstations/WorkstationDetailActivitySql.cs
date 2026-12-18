@@ -74,16 +74,18 @@ internal static partial class WorkstationActivityReader
         """;
     }
 
+    private const string LocalLogon = "public.ws_card_local653(h.event_kind,h.method,h.fields,h.outcome,h.source)";
+
     // Paging follows grouping. All failures and interactive successes
     // contribute to totals or notable facts. Other successes only resolve SIDs
     // (including on other tabs), with the earliest spelling winning in Rank.
-    private static string DetailLogons(string source, string accountColumns, string details,
-        string pairSql, string duplicate) => $$"""
+    private static string DetailLogons(string source, string accountColumns, string details, string pairFields,
+        string pairSql, string duplicate, string hot) => $$"""
         with {{source}}
         logon_keys as materialized (
             select event.id,nullif(summary_key,'') as summary_key,event_id,
                 provider_name,first_seen_utc,last_seen_utc,event_count,kind.logon_type,shown.visible,
-                {{accountColumns}},details.*
+                {{accountColumns}},details.*,tokens.*
             from source event
             cross join lateral (
                 select coalesce(outcome->>'LogonType',method->>'LogonType',fields->>'LogonType') as logon_type
@@ -91,7 +93,8 @@ internal static partial class WorkstationActivityReader
             ) kind
             cross join lateral (
                 -- The common network success needs SID resolution only.
-                select event_id=4625 or coalesce(kind.logon_type<>'3' and btrim(kind.logon_type,
+                select event_id=4625 or coalesce(kind.logon_type in ('2','10','11','12')
+                    or length(kind.logon_type)>1 and btrim(kind.logon_type,
                     U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000')
                     in ('2','10','11','12'),false) as visible
                 offset 0
@@ -120,6 +123,17 @@ internal static partial class WorkstationActivityReader
                 where shown.visible
                 offset 0
             ) details on true
+            left join lateral (
+                -- A missing link can still match a legacy neighbor. Explicit zero
+                -- links cannot, so leave the wide principals out of the working set.
+                select {{pairFields}}
+                where event_id=4624 and event.id is not null
+                  and provider_name='Microsoft-Windows-Security-Auditing'
+                  and kind.logon_type in ('2','10','11','12')
+                  and fields->>'TargetLogonId' is not null
+                  and (fields->>'TargetLinkedLogonId' is null or fields->>'TargetLinkedLogonId' not in ('','-','0','0x0'))
+                offset 0
+            ) tokens on true
         ), first_names as (
             select provider_name,account_sid,account,min(first_seen_utc) as first_seen_utc
             from logon_keys
@@ -127,8 +141,39 @@ internal static partial class WorkstationActivityReader
             group by provider_name,account_sid,account
         ), observations as materialized (
             select @p0->>'station_key' as station_key,'Security'::text as channel,k.*
-            from logon_keys k where visible or (provider_name,account_sid,account,first_seen_utc) in
-                (select provider_name,account_sid,account,first_seen_utc from first_names)
+            from logon_keys k
+            where (visible and (event_id=4625 or logon_type<>'2' or target_logon_id is not null))
+               or (not visible and (provider_name,account_sid,account,first_seen_utc) in
+                (select provider_name,account_sid,account,first_seen_utc from first_names))
+            union all
+            -- Group exact spellings only. Preserve the first event's ID for
+            -- Rank's tie break when two names share the same timestamp.
+            select @p0->>'station_key','Security',
+                (array_agg(id order by first_seen_utc,id nulls first))[1],null,4624,provider_name,
+                min(first_seen_utc),max(last_seen_utc),sum(event_count)::bigint,'2',true,
+                account,account_sid,failure_source,null,null,null,null,null,null,null,null,null
+            from logon_keys
+            where event_id=4624 and logon_type='2' and target_logon_id is null
+            group by provider_name,account,account_sid,failure_source
+            union all
+            -- The partial index guarantees a full native name and either a
+            -- native IP or no source. Aggregate before the general resolver.
+            select @p0->>'station_key','Security',first_id,null,4624,'Microsoft-Windows-Security-Auditing',
+                first_at,last_at,total,p.logon_type,p.logon_type='2',{{accountColumns}},
+                case when event.identities then ip end,null,null,null,null,null,null,null,null,null
+            from (
+                -- A lexicographic minimum keeps just one (timestamp, ID)
+                -- per group. EXTRACT returns exact numeric microseconds.
+                select (min(array[extract(epoch from h.time_created_utc),h.event_id]))[2]::bigint as first_id,
+                    min(h.time_created_utc) as first_at,max(h.time_created_utc) as last_at,count(*) as total,
+                    btrim(h.method#>>'{$principals,TargetUserName}') as account_name,
+                    btrim(h.method#>>'{$principals,TargetDomainName}') as account_domain,
+                    btrim(h.method#>>'{$principals,TargetUserSid}') as account_sid,
+                    btrim(h.method#>>'{$principals,IpAddress}') as ip,
+                    coalesce(h.outcome->>'LogonType',h.method->>'LogonType',h.fields->>'LogonType') as logon_type
+                {{hot}} and {{LocalLogon}}
+                group by account_name,account_domain,account_sid,ip,logon_type
+            ) p cross join (select (@p0->'channels'->>'Security')::boolean as identities) event
             union all
             -- Preserve HasObservations even for a period of anonymous network logons.
             (select @p0->>'station_key','Security',k.* from logon_keys k
@@ -149,23 +194,23 @@ internal static partial class WorkstationActivityReader
 
     private static string DetailProgramCoverage(string hot, string cold, string scope, Func<string, string> groupLaunches)
     {
-        // Read uncovered days and clipped edges in station/time index order.
-        // Only one storage branch applies per day. One extra launch signals overflow.
+        // Read one extra launch to detect overflow without scanning an eligible day twice.
+        // Keep only the grouped rows while deciding whether to replace the stored variants.
         string columns = scope + "h.event_id as id,h.time_created_utc as first_seen_utc,h.actor,h.method,h.fields";
-        const string readLimit = "order by h.time_created_utc,h.event_id limit d.probe_limit+1";
-        string raw = $$"""
-            (select {{columns}} {{hot}} and not d.cold
+        string launches = $$"""
+            select {{columns}} {{hot}} and not d.cold
                 and h.time_created_utc>=greatest(@p3,({{ProgramRawStart}}) at time zone 'UTC')
                 and h.time_created_utc<@p2
-                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at {{readLimit}})
+                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
             union all
-            (select {{columns}} {{cold}} and d.cold
+            select {{columns}} {{cold}} and d.cold
                 and h.time_created_utc>=({{ProgramRawStart}}) at time zone 'UTC' and h.time_created_utc<@p2
-                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at {{readLimit}})
+                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
+            limit d.probe_limit + 1
             """;
         return $$"""
         program_summaries as materialized (
-            select s.day,s.first_at,s.last_at,s.variants,s.launch_count
+            select s.day,s.program_key,s.first_at,s.last_at,s.variants,s.launch_count
             from public.workstation_program_daily562 s
             where s.station_key=@p0->>'program_station_key'
               and s.first_at<@p2
@@ -195,11 +240,7 @@ internal static partial class WorkstationActivityReader
                     and (s.first_at<@p1 and s.last_at>=@p1 or s.last_at>=@p2)))
         ), raw_program_groups as materialized (
             select d.day,d.clipped_summary,launches.* from raw_program_days d cross join lateral (
-                -- Reuse the compact groups to detect overflow. Never replace
-                -- stored variants with a truncated day's counts.
-                with grouped as materialized (
-                    {{groupLaunches(raw)}}
-                )
+                with grouped as materialized ({{groupLaunches(launches)}})
                 select * from grouped where (select sum(event_count) from grouped)<=d.probe_limit
             ) launches
         ), raw_program_complete as (
@@ -209,28 +250,57 @@ internal static partial class WorkstationActivityReader
     }
 
     private static string DetailProgramActivity(string programFields) => $$"""
+        with raw_variants as materialized (
+            select public.workstation_program_dimensions562(
+                {{programFields}},jsonb_build_object('$principals',principals),actor) as dimensions,
+                id,first_seen_utc as first_at,last_seen_utc as last_at,event_count as launch_count
+            from raw_program_groups
+        ), stored as materialized (
+            select s.*,r.clipped_summary
+            from program_summaries s left join raw_program_complete r using(day)
+            where r.day is null or r.clipped_summary and s.first_at<@p1
+        ), wanted as (
+            select program_key from stored where last_at>=@p1 and clipped_summary is null
+            union
+            select public.workstation_program_key562(dimensions->>'path') from raw_variants where first_at>=@p1
+        ), history as (
+            -- Retain the first launch on the station even if that program
+            -- never ran again. Expand all variants tied at a first timestamp.
+            select program_key,min(first_at) as first_at from stored
+            where first_at<@p1 and (program_key in (select program_key from wanted)
+                or first_at=(select min(first_at) from stored))
+            group by program_key
+        ), selected as (
+            select s.* from stored s
+            where (s.last_at>=@p1 and s.clipped_summary is null)
+                or (s.program_key,s.first_at) in (select program_key,first_at from history)
+        ), variants(dimensions,id,first_at,last_at,launch_count,program_key) as (
+            select *,public.workstation_program_key562(dimensions->>'path') from raw_variants
+            union all
+            select case when (@p0->'channels'->>'Security')::boolean then v.dimensions
+                else v.dimensions-array['actor','target_name','target_domain','target_sid','subject_name','subject_domain','subject_sid']
+                end,v.id,v.first_at,v.last_at,v.launch_count,s.program_key
+            from selected s
+            cross join lateral jsonb_to_recordset(s.variants) as v(
+                dimensions jsonb,id bigint,first_at timestamptz,last_at timestamptz,launch_count bigint)
+            where v.first_at<@p1 or s.clipped_summary is null and v.last_at<@p2
+        ), programs as materialized (
+            select program_key,dimensions,min(id) as id,min(first_at) as first_at,
+                max(last_at) as last_at,sum(launch_count)::bigint as launch_count
+            from variants group by program_key,dimensions,(first_at>=@p1)
+        ), prior as (
+            select distinct on (program_key) * from programs
+            where first_at<@p1 and dimensions->>'path' not in ('','-')
+            order by program_key,first_at,id
+        )
         select @p0->>'station_key',(@p0->'channels'->>'Security')::boolean,
             id,4688,'Security','Microsoft-Windows-Security-Auditing',first_at,last_at,launch_count,''::text,
             dimensions->>'actor',null::text,null::text,'{}'::jsonb,'{}'::jsonb,dimensions
         from (
-            select dimensions,min(id) as id,min(first_at) as first_at,max(last_at) as last_at,sum(launch_count)::bigint as launch_count
-            from (
-                select public.workstation_program_dimensions562(
-                    {{programFields}},jsonb_build_object('$principals',principals),actor) as dimensions,
-                    id,first_seen_utc,last_seen_utc,event_count
-                from raw_program_groups raw
-                union all
-                select case when (@p0->'channels'->>'Security')::boolean then v.dimensions
-                    else v.dimensions-array['actor','target_name','target_domain','target_sid','subject_name','subject_domain','subject_sid']
-                    end,v.id,v.first_at,v.last_at,v.launch_count
-                from program_summaries s
-                cross join lateral jsonb_to_recordset(s.variants) as v(
-                    dimensions jsonb,id bigint,first_at timestamptz,last_at timestamptz,launch_count bigint)
-                where not exists(select 1 from raw_program_complete r where r.day=s.day
-                    and (not r.clipped_summary or v.first_at>=@p1))
-                    and (v.first_at<@p1 or v.last_at<@p2)
-            ) variants(dimensions,id,first_at,last_at,launch_count)
-            group by dimensions,(first_at>=@p1)
-        ) programs
+            select * from programs where first_at>=@p1
+            union all
+            select * from prior where program_key in (select program_key from programs where first_at>=@p1)
+                or (first_at,id)=(select first_at,id from prior order by first_at,id limit 1)
+        ) ranked
         """;
 }
