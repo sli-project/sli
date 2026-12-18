@@ -738,6 +738,8 @@ export function WorkstationsReport({
         metrics={
           !denied ? (
             <WorkstationNocStrip
+              narrow={width < 1200}
+              preferenceKey={`sli.workstations.summary:${access?.subject.type}:${access?.subject.id}`}
               controls={controls}
               loading={controlsQuery.isPending}
               period={controlsPeriod}

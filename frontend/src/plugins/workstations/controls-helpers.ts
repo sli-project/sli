@@ -180,7 +180,10 @@ export function hasAgentIssue(
 ): boolean {
   if (!station.agent_key) return true;
   if (station.collection_state && station.collection_state !== "enabled") return true;
-  if (!posture) return false;
+  return posture ? hasPostureIssue(posture) : false;
+}
+
+function hasPostureIssue(posture: FleetPostureRow): boolean {
   return (
     !posture.online ||
     posture.gpo_conflict ||
@@ -264,4 +267,133 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     }
   } catch { /* fallback below */ }
   return false;
+}
+
+
+export function collectionPlan(controls: WorkstationControlsDto | null, locale: string) {
+  const stations = controls?.fleet_posture ?? [];
+  const folders = controls?.folder_audits.targets ?? [];
+  const total = stations.length;
+  const gpoConflicts = stations.filter((s) => s.gpo_conflict).length;
+  const defenderCovered = stations.filter((s) => s.df !== "unknown").length;
+  const hwCovered = stations.filter((s) => s.bl !== "unknown" || s.sb !== "unknown").length;
+  const appControlCovered = stations.filter((s) => s.ac !== "unknown").length;
+  const auditApplied = stations.filter((s) => s.audit_status === "applied" || s.audit_status === "ok").length;
+  const remoteCovered = stations.filter((s) => s.online).length;
+  const sysmonCovered = (controls?.promoted_signals ?? []).some((s) => s.signal_key.includes("sysmon") && s.count > 0)
+    ? auditApplied
+    : 0;
+  return [
+    {
+      id: "core",
+      name:
+        locale === "en"
+          ? "Security & 4688 CmdLine (4688, 4624/4625, 4732, 7045)"
+          : "Security и 4688 CmdLine (4688, 4624/4625, 4732, 7045)",
+      channel: "Security + System",
+      load: "medium" as const,
+      covered: auditApplied,
+      total,
+      gpoBlocked: gpoConflicts,
+      enabled: total > 0,
+    },
+    {
+      id: "defender",
+      name:
+        locale === "en"
+          ? "Microsoft Defender & Tamper Protection"
+          : "Microsoft Defender и Tamper Protection",
+      channel: "Defender/Operational + WMI",
+      load: "low" as const,
+      covered: defenderCovered,
+      total,
+      gpoBlocked: 0,
+      enabled: defenderCovered > 0,
+    },
+    {
+      id: "hwsw",
+      name:
+        locale === "en"
+          ? "Hardware, BitLocker & SW Inventory"
+          : "Инвентаризация железа, BitLocker и ПО",
+      channel: "Agent inventory",
+      load: "low" as const,
+      covered: hwCovered,
+      total,
+      gpoBlocked: 0,
+      enabled: hwCovered > 0,
+    },
+    {
+      id: "folders",
+      name:
+        locale === "en"
+          ? "Workstation Folder Audit SACL (4663 / 4660 / 4670)"
+          : "Аудит папок на станциях SACL (4663 / 4660 / 4670)",
+      channel: "Security (Object Access)",
+      load: "medium" as const,
+      covered: new Set(folders.map((f) => f.station_key)).size,
+      total,
+      gpoBlocked: 0,
+      enabled: folders.length > 0,
+    },
+    {
+      id: "remote",
+      name:
+        locale === "en"
+          ? "Remote Sessions (RDP / WinRM / SMB)"
+          : "Удалённые сеансы (RDP / WinRM / SMB)",
+      channel: "Security + TerminalServices",
+      load: "low" as const,
+      covered: remoteCovered,
+      total,
+      gpoBlocked: 0,
+      enabled: remoteCovered > 0,
+    },
+    {
+      id: "usb",
+      name:
+        locale === "en"
+          ? "USB & PnP Blocks (6416 / 6423 / 6424)"
+          : "USB и блокировки PnP (6416 / 6423 / 6424)",
+      channel: "Security + Kernel-PnP",
+      load: "low" as const,
+      covered: auditApplied,
+      total,
+      gpoBlocked: 0,
+      enabled: auditApplied > 0,
+    },
+    {
+      id: "appcontrol",
+      name: locale === "en" ? "AppLocker & App Control / WDAC" : "AppLocker и App Control / WDAC",
+      channel: "AppLocker + CodeIntegrity",
+      load: "low" as const,
+      covered: appControlCovered,
+      total,
+      gpoBlocked: 0,
+      enabled: appControlCovered > 0,
+    },
+    {
+      id: "sysmon",
+      name: locale === "en" ? "Sysmon & Sigma Rules" : "Sysmon и правила Sigma",
+      channel: "Microsoft-Windows-Sysmon/Operational",
+      load: "high" as const,
+      covered: sysmonCovered,
+      total,
+      gpoBlocked: 0,
+      enabled: sysmonCovered > 0,
+    },
+  ];
+}
+
+export function controlAttentionCount(controls: WorkstationControlsDto | null, locale: string) {
+  if (!controls?.fleet_posture.length) return 0;
+  const incomplete = collectionPlan(controls, locale).filter(
+    row => !row.enabled || row.covered < row.total || row.gpoBlocked > 0,
+  );
+  const latest = latestFleetAgentVersion(controls.fleet_posture);
+  const affected = controls.fleet_posture.filter(station =>
+    hasPostureIssue(station) ||
+    (station.agent_version && latest && compareAgentVersions(station.agent_version, latest) < 0),
+  );
+  return incomplete.length + affected.length;
 }

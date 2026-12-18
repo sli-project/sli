@@ -1,7 +1,7 @@
 import { Button } from "../../design-system";
 import { getLocale, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
-import { countVisibleHwUsbEvents } from "./controls-helpers";
+import { controlAttentionCount, countVisibleHwUsbEvents } from "./controls-helpers";
 import type {
   MainTabId,
   PostureKey,
@@ -57,7 +57,7 @@ export function WorkstationTabsBar({
   const activeRemote = controls?.posture_summary.remote_sessions_active ?? 0;
   const unwantedCount = controls?.posture_summary.unwanted_software_hits ?? 0;
   const hwUsbCount = countVisibleHwUsbEvents(controls);
-  const folderCount = controls?.folder_audits.targets.length ?? 0;
+  const attention = controlAttentionCount(controls, locale);
 
   const tabs: Array<{ id: MainTabId; label: string; count: string; risk?: boolean }> = [
     { id: "fleet", label: t("workstations.flagship.tab.fleet"), count: formatNumber(fleetCount) },
@@ -74,7 +74,7 @@ export function WorkstationTabsBar({
       risk: unwantedCount > 0,
     },
     { id: "hwusb", label: t("workstations.flagship.tab.hwusb"), count: formatNumber(hwUsbCount) },
-    { id: "controls", label: t("workstations.flagship.tab.controls"), count: formatNumber(folderCount) },
+    { id: "controls", label: t("workstations.flagship.tab.controls"), count: attention ? formatNumber(attention) : "" },
   ];
 
   const postureNames: Record<PostureKey, string> = {
@@ -156,9 +156,9 @@ export function WorkstationTabsBar({
               onClick={() => onSelectTab(tab.id)}
             >
               <span>{tab.label}</span>
-              <span className="sli-ws-tab-count" data-risk={tab.risk || undefined}>
+              {tab.count && <span className="sli-ws-tab-count" data-risk={tab.risk || undefined}>
                 {tab.count}
-              </span>
+              </span>}
             </button>
           );
         })}
