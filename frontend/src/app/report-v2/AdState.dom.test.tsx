@@ -82,25 +82,18 @@ it("keeps an unknown DC build neutral and filters patch failures by controller",
   expect(screen.getByRole("link", { name: "Microsoft KB0000001" }).getAttribute("href")).toBe(kbUrl);
 });
 
-it.each([
-  ["partial", "Incomplete data", "The report shows available results. Some checks may be missing."],
-  ["stale", "Data is stale", "The results are from the last available snapshot. Recent changes may be missing."],
-] as const)("keeps observed AD deviations visible with a %s snapshot note", async (state, label, description) => {
+it.each(["partial", "stale"] as const)("shows AD deviations and observation time without a %s snapshot note", async (state) => {
   vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "controls"
     ? { ...result(controls), state, coverage: { observed_at_utc: observed } }
     : result());
-  renderReport();
+  const { container } = renderReport();
   const check = await screen.findByRole("button", { name: "Lockout threshold" });
   expect(check.closest("table")).toBe(screen.getByRole("table", { name: "Parameters" }));
-  const time = screen.getByText(/^Data as of /);
-  const note = screen.getByText(label);
-  const details = note.closest("details")!;
-  expect(details.parentElement).toBe(time.parentElement);
-  expect(details.open).toBe(false);
-  expect(note.getAttribute("title")).toBe(description);
-  expect(document.getElementById(note.getAttribute("aria-describedby")!)?.textContent).toBe(description);
-  await userEvent.click(note);
-  expect(details.open).toBe(true);
+  const header = container.querySelector("header")!;
+  const time = within(header).getByText(/^Data as of /);
+  expect(time.getAttribute("datetime")).toBe(new Date(observed).toISOString());
+  expect(header.textContent).not.toMatch(/Incomplete data|Data is stale/);
+  expect(header.querySelector(".sli-ds-header__snapshot-status")).toBeNull();
 });
 
 it("translates LDAP and replication facts and shows observed quota without a requirement", async () => {
