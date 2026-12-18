@@ -14,6 +14,7 @@ public interface ISemanticDatabase
 }
 public interface ISemanticSession : IAsyncDisposable
 {
+    internal NpgsqlTransaction? Transaction => null;
     Task<JsonArray> QueryAsync(string sql, CancellationToken ct, params object?[] values);
     Task CommitAsync(CancellationToken ct);
 }
@@ -39,6 +40,7 @@ public sealed class SemanticDatabase(IPostgresConnectionFactory connections, ICo
 }
 internal sealed class SemanticSession(NpgsqlConnection db, NpgsqlTransaction tx, bool ownsConnection = false, DetectionDiagnostics? diagnostics = null, IConfiguration? configuration = null) : ISemanticStreamingSession
 {
+    public NpgsqlTransaction Transaction => tx;
     internal static void Parameters(NpgsqlCommand command, object?[] values)
     {
         SqlArguments.Validate(values);

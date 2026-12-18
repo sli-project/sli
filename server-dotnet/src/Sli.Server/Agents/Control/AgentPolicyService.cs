@@ -82,7 +82,7 @@ public sealed class AgentPolicyService(IAgentControlAudit audit) : IAgentPolicyS
         await audit.AppendAsync(db, tx, "policy_update", actor, id.ToString(), details, ct);
         var changes = AssignmentAudit.SettingsChanges(JsonNode.Parse(oldControl.GetRawText())!.AsObject(), details,
             payload.GetProperty("collection_policy").EnumerateObject().Select(property => property.Name).ToArray());
-        await AgentControlAudit.AppendSettingsAsync(tx, actor, id, agent, changes, ct);
+        await AgentControlAudit.AppendSettingsAsync(audit, tx, actor, id, agent, changes, ct);
         return JsonSerializer.SerializeToElement(new { agent_id = id, policy_revision = revision, collection_policy = visibleControl });
     }
 }

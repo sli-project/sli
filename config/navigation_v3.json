@@ -3,7 +3,7 @@
   "beta_entries": [
     "problems", "security-events", "events",
     "ad-report", "users-report", "computers-report", "gpo-report", "file-audit", "workstations-overview",
-    "admin-status", "agents", "access-center", "notifications", "operations", "admin-locale",
+    "admin-status", "agents", "access-center", "action-journal", "notifications", "operations", "admin-locale",
     "admin-plugin-ad", "admin-plugin-sigma", "plugins"
   ],
   "preview_entries": [
@@ -456,6 +456,13 @@
               "capabilities": [
                 "access.manage"
               ]
+            },
+            {
+              "id": "action-journal",
+              "label": "actions.title",
+              "path": "/action-journal",
+              "icon": "events",
+              "capabilities": ["administrative.activity.view"]
             },
             {
               "id": "notifications",

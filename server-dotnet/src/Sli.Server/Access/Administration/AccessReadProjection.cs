@@ -162,7 +162,8 @@ public static class AccessReadProjection
             groups = facts.Groups.Select(g => new { id = g.Get("id"), key = g.Text("group_key"), name = g.Text("name"), source = g.Text("source"), valid_until = Value(g, "valid_until") }).ToArray(),
             packages = capabilities.AllowedPackages.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => new { key = p.Key, name = p.Value.Text("name") }).ToArray(),
             package_explain = facts.Packages.Select(p => new { package_key = p.Text("package_key"), name = p.Text("name"), effect = p.Text("effect"), source_type = p.Text("source_kind"), source = p.Text("source_key"), valid_from = Value(p, "valid_from"), valid_until = Value(p, "valid_until") }).ToArray(),
-            capabilities = Sorted(capabilities.Capabilities), resource_bound_capabilities = Sorted(capabilities.ResourceCapabilities), capability_explain = explanations,
+            capabilities = Sorted(capabilities.Capabilities.Where(key =>
+                key != "administrative.activity.view" || ActionJournal.CanRead(principal, capabilities))), resource_bound_capabilities = Sorted(capabilities.ResourceCapabilities), capability_explain = explanations,
             capability_policies = policies,
             quarantined_capability_assignments = policies.Where(p => !p.valid).Select(p => new { p.capability_key, p.effect, reason = "invalid_scope" }).ToArray(),
             resource_bound_capability_assignments = policies.Where(p => p.valid && p.scope is JsonElement scope && scope.Text("kind") != "all").Select(p => new { p.capability_key, p.effect, p.scope, reason = "resource_context_required" }).ToArray(),
