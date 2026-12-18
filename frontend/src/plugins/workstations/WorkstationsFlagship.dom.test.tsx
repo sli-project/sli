@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import * as app from "../../app/App";
@@ -662,7 +663,7 @@ describe("Workstations Flagship 5-tab workspace", () => {
     expect(search.get("ws_preset")).toBe("30d");
     expect(Date.parse(search.get("to")!) - Date.parse(search.get("from")!)).toBe(30 * 86400000);
     const style = document.createElement("style");
-    style.textContent = readFileSync("src/plugins/workstations/workstations.css", "utf8");
+    style.textContent = readFileSync(resolve(import.meta.dirname, "workstations.css"), "utf8");
     document.head.append(style);
     const tabs = screen.getByRole("tablist", { name: t("workstations.flagship.tabs_aria") });
     const summary = () => screen.getByRole("region", { name: t("workstations.flagship.noc_aria") });
