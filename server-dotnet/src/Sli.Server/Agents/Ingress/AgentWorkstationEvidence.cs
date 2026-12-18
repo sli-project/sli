@@ -17,6 +17,7 @@ internal static class AgentWorkstationEvidence
     public static void Validate(JsonArray rows,JsonObject context,WorkstationPolicy policy,string channel,string version,string observed)
     {
         int index=Array.IndexOf(policy.RotationChannels,channel); Require(index>=0);
+        var deleteHandles=new Dictionary<(string Sid,string ProcessId,string HandleId),string>();
         foreach(var node in rows)
         {
             var row=node!.AsObject(); var root=EventXml.ParseBounded(row["xml"]!.GetValue<string>()); var data=new Dictionary<string,string?>();
@@ -25,7 +26,7 @@ internal static class AgentWorkstationEvidence
                 string? name=field.Attribute("Name")?.Value;
                 if (!string.IsNullOrEmpty(name)) { Require(!data.ContainsKey(name)); data.Add(name,Text(field)); }
             }
-            Require(Allowed(row,data,policy,index));
+            Require(Allowed(row,data,policy,index,deleteHandles));
             Require(Text(root.Element(Ns+"System")?.Element(Ns+"Computer")) == row["machine_name"]?.GetValue<string>());
             if (row["event_id"] is JsonValue code && code.TryGetValue<int>(out var id) && HostIntegrityAudit.EventIds.Contains(id))
                 Require(string.Equals(row["xml"]!.GetValue<string>(), HostIntegrityAudit.Minimize(root), StringComparison.Ordinal));
@@ -86,8 +87,18 @@ internal static class AgentWorkstationEvidence
         foreach(var item in node.Nodes()) { if (item is XElement) break; if (item is XText t) { b.Append(t.Value); any=true; } }
         return any ? b.ToString() : null;
     }
-    private static bool Allowed(JsonObject row,Dictionary<string,string?> data,WorkstationPolicy policy,int index)
+    private static bool Allowed(JsonObject row,Dictionary<string,string?> data,WorkstationPolicy policy,int index,
+        Dictionary<(string Sid,string ProcessId,string HandleId),string>? deleteHandles=null)
     {
+        if (index == 0 && JsonRead.TryInteger(row["event_id"], out var folderRawId)
+            && folderRawId >= 4660 && folderRawId <= 4670 && WorkstationFolderAudit.EventIds.Contains((int)folderRawId))
+        {
+            if (!JsonRead.TryString(row["provider_name"], out var providerName)
+                || UnicodeCaseFold.Fold(providerName) != UnicodeCaseFold.Fold(WorkstationPolicy.Providers[0])
+                || !policy.FolderAuditEventEnabled((int)folderRawId))
+                return false;
+            return WorkstationFolderAudit.MatchEvent(row, data, policy.FolderAuditTargets, deleteHandles).Allowed;
+        }
         var match=WorkstationPolicy.ChannelEvents[index].Where(id=>PythonMetadataEquality.Equal(row["event_id"],JsonValue.Create(id))).Select(id=>(int?)id).FirstOrDefault();
         if(match is null) return false; int id=match.Value;
         string provider=id==1102 ? "Microsoft-Windows-Eventlog" : WorkstationPolicy.Providers[index];

@@ -86,11 +86,17 @@ internal static class WorkstationJournalAdmission
         query.Parameters.AddWithValue("source", NpgsqlDbType.Text, (object?)source ?? DBNull.Value);
         query.Parameters.AddWithValue("revision", NpgsqlDbType.Text, (object?)revision ?? DBNull.Value);
         query.Parameters.AddWithValue("installer_domain", InstallerDomain);
-        await using var scope = await query.ExecuteReaderAsync(ct);
-        return await scope.ReadAsync(ct)
-            ? new(scope.GetInt64(0), scope.GetInt64(1), scope.GetString(2), scope.GetString(3), JsonNode.Parse(scope.GetString(4))!.AsObject(),
-                scope.GetBoolean(5), scope.GetBoolean(6), scope.GetBoolean(7), scope.GetBoolean(8), scope.GetBoolean(9))
-            : null;
+        WorkstationJournalScope? result;
+        await using (var scope = await query.ExecuteReaderAsync(ct))
+        {
+            if (!await scope.ReadAsync(ct)) return null;
+            result = new(scope.GetInt64(0), scope.GetInt64(1), scope.GetString(2), scope.GetString(3), JsonNode.Parse(scope.GetString(4))!.AsObject(),
+                scope.GetBoolean(5), scope.GetBoolean(6), scope.GetBoolean(7), scope.GetBoolean(8), scope.GetBoolean(9));
+        }
+        var folderTargets = await Control.WorkstationFolderAuditControl.LoadActiveTargetsForAgentAsync(db, tx, agent, ct);
+        if (folderTargets is { Count: > 0 })
+            result = result with { Config = Control.WorkstationFolderAuditControl.WithFolderTargets(result.Config, folderTargets) };
+        return result;
     }
 
     internal static bool SupportsConfig(JsonObject config, int[]? eventIds = null) =>
@@ -147,13 +153,16 @@ internal static class WorkstationJournalAdmission
     {
         var firewall = scope.Firewall && rows.Any(row => row?["event_id"] is JsonValue kind && kind.TryGetValue<int>(out var id)
             && WorkstationFirewall.IsEvent(id)) ? WorkstationPolicy.Parse(scope.Config) : null;
+        var folderAudit = rows.Any(row => row?["event_id"] is JsonValue kind && kind.TryGetValue<int>(out var id)
+            && WorkstationFolderAudit.EventIds.Contains(id)) ? WorkstationPolicy.Parse(scope.Config) : null;
         return rows.All(row =>
         row?["event_id"] is JsonValue kind && kind.TryGetValue<int>(out int id) && (EventIds.Contains(id)
             || (scope.HostIntegrity && HostIntegrityAudit.EventIds.Contains(id)
                 || scope.Protection && WorkstationPolicy.AdditionalIds.Contains(id) || scope.Sessions && WorkstationSessions.EventIds.Contains(id))
                 && scope.Config["allow_event_ids"] is JsonArray allowed
                 && allowed.Any(item => item is JsonValue value && value.TryGetValue<int>(out int code) && code == id)
-            || firewall?.FirewallEventEnabled(id) == true)
+            || firewall?.FirewallEventEnabled(id) == true
+            || folderAudit?.FolderAuditEventEnabled(id) == true)
         && row["machine_name"] is JsonValue machine && machine.TryGetValue<string>(out var name)
         && MatchesComputer(scope, name)
         && (id is not (4688 or 6416) || BoundedFields(row.AsObject(), id)));

@@ -70,12 +70,14 @@ public sealed class DcHygieneTests
         Assert.Equal(ru, ProblemPresentation.Finding(finding, access, "ru").Text("title_text"));
     }
 
-    [Fact]
-    public async Task Upgrade_publishes_only_v1_and_netlogon_and_rollback_preserves_findings()
+    [Theory]
+    [InlineData(657)]
+    [InlineData(659)]
+    public async Task Upgrade_publishes_only_v1_and_netlogon_and_rollback_preserves_findings(int previousVersion)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 657);
+        await fixture.StartAsync(ct, throughVersion: previousVersion);
         string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/661_dc_hygiene");
         await fixture.Pg.ApplyFileAsync(migration + ".sql", null, ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
