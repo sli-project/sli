@@ -865,7 +865,7 @@ describe("Workstations Flagship 5-tab workspace", () => {
     setLocale("ru");
     controlsState.fleet_posture[0] = {
       ...controlsState.fleet_posture[0],
-      ip_address: "10.20.30.14",
+      ip_address: "198.51.100.24",
       last_user: "corp\\d.morozov",
       ou_dn: "OU=Workstations,DC=corp,DC=example",
       local_admin_events: 2,
@@ -954,7 +954,7 @@ describe("Workstations Flagship 5-tab workspace", () => {
 
     // Fleet columns IP / User & Folders / SW + Agent issues filter + CSV export
     const fleet = screen.getByRole("table", { name: t("workstations.overview.stations") });
-    expect(within(fleet).getByText("10.20.30.14")).toBeTruthy();
+    expect(within(fleet).getByText("198.51.100.24")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: t("workstations.flagship.fleet.agent_issues") }));
     expect(within(fleet).getByText("IT-WS-014")).toBeTruthy();
     expect(within(fleet).queryByText("FIN-WS-004")).toBeNull();
