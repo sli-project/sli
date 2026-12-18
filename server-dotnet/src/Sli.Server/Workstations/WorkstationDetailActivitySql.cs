@@ -196,23 +196,23 @@ internal static partial class WorkstationActivityReader
 
     private static string DetailProgramCoverage(string hot, string cold, string scope, Func<string, string> groupLaunches)
     {
-        // On an uncovered hot day the summary may straddle the window end.
-        // Check the raw limit before extracting and grouping thousands of
-        // JSON dimensions that would be discarded on overflow.
+        // Read at most one extra launch per day. Check that row in the same
+        // sample before extracting JSON dimensions or grouping any launches.
         string columns = scope + "h.event_id as id,h.time_created_utc as first_seen_utc,h.actor,h.method,h.fields";
-        string hotWindow = $$"""
-            {{hot}} and not d.cold
-                and h.time_created_utc>=greatest(@p3,({{ProgramRawStart}}) at time zone 'UTC')
-                and h.time_created_utc<@p2
-                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
-            """;
         string launches = $$"""
-            select {{columns}} {{hotWindow}}
-            union all
-            select {{columns}} {{cold}} and d.cold
-                and h.time_created_utc>=({{ProgramRawStart}}) at time zone 'UTC' and h.time_created_utc<@p2
-                and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
-            limit d.probe_limit + 1
+            with sample as materialized (
+                select {{columns}} {{hot}} and not d.cold
+                    and h.time_created_utc>=greatest(@p3,({{ProgramRawStart}}) at time zone 'UTC')
+                    and h.time_created_utc<@p2
+                    and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
+                union all
+                select {{columns}} {{cold}} and d.cold
+                    and h.time_created_utc>=({{ProgramRawStart}}) at time zone 'UTC' and h.time_created_utc<@p2
+                    and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
+                limit d.probe_limit + 1
+            )
+            select * from sample
+            where not exists (select 1 from sample offset d.probe_limit limit 1)
             """;
         return $$"""
         program_summaries as materialized (
@@ -244,14 +244,9 @@ internal static partial class WorkstationActivityReader
               and (c.day is null
                 or exists (select 1 from program_summaries s where s.day=d::date
                     and (s.first_at<@p1 and s.last_at>=@p1 or s.last_at>=@p2)))
-        ), eligible_days as materialized (
-            select * from raw_program_days d
-            where d.cold or d.clipped_summary or not exists (
-                select 1 {{hotWindow}} offset d.probe_limit limit 1)
         ), raw_program_groups as materialized (
-            select d.day,d.clipped_summary,launches.* from eligible_days d cross join lateral (
-                with grouped as materialized ({{groupLaunches(launches)}})
-                select * from grouped where (select sum(event_count) from grouped)<=d.probe_limit
+            select d.day,d.clipped_summary,launches.* from raw_program_days d cross join lateral (
+                {{groupLaunches(launches)}}
             ) launches
         ), raw_program_complete as (
             select distinct day,clipped_summary from raw_program_groups
