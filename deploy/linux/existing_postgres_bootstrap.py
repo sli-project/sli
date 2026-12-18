@@ -36,6 +36,14 @@ class Migration:
     sha256: str
 
 
+def preflight_paths(migration: Migration) -> list[Path]:
+    if (migration.version, migration.name) in (
+        (542, "journal_search"), (640, "home_security_clocks"), (651, "failed_logon_partition_owner"),
+    ):
+        return [migration.path.parent.parent / "postgres_baseline/failed_logon_partition_owners.sql"]
+    return []
+
+
 def forward_migration_inventory(root: Path) -> tuple[Migration, ...]:
     migrations: list[Migration] = []
     for path in sorted(root.glob("*.sql"), key=lambda item: item.name):
