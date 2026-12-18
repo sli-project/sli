@@ -63,6 +63,13 @@ export interface AdPrivilegedUser {
   groups: string[];
 }
 
+export interface HwSpecSummary {
+  cpu?: string | null;
+  ram_gb?: number | null;
+  bios?: string | null;
+  mac_addresses?: string[];
+}
+
 export interface FleetPostureRow {
   station_id: string;
   agent_id: string | null;
@@ -96,12 +103,22 @@ export interface FleetPostureRow {
   audit_status: string;
   gpo_conflict: boolean;
   queue_mb: number;
+  ip_address?: string | null;
+  last_user?: string | null;
+  folder_audit_count?: number;
+  unwanted_sw_count?: number;
+  ou_dn?: string | null;
+  hw_spec?: HwSpecSummary | null;
+  local_admin_events?: number;
+  network_signal_events?: number;
 }
+
+export type WorkstationPostureRow = FleetPostureRow;
 
 export interface RemoteSessionRow {
   station_id: string;
   station_name: string | null;
-  kind: string;
+  kind: "rdp" | "winrm" | "smb" | "rmm" | "rdp_failed" | string;
   event_id: number;
   user: string | null;
   source_ip: string | null;
@@ -110,6 +127,9 @@ export interface RemoteSessionRow {
   share_name: string | null;
   observed_at_utc: string | null;
   active: boolean;
+  source_host?: string | null;
+  session_id?: string | null;
+  duration_sec?: number | null;
 }
 
 export interface FleetSoftwareHit {
@@ -185,12 +205,16 @@ export interface FolderAuditEvent {
   target_id: string;
   event_kind: number;
   path: string;
+  file_path?: string | null;
   actor: string | null;
   access_mask: string | null;
-  process_name: string | null;
-  outcome: string | null;
+  process_name?: string | null;
+  action?: string | null;
+  outcome?: string | null;
   observed_at_utc: string | null;
 }
+
+export type FolderAuditEventRow = FolderAuditEvent;
 
 export interface HardwareChangeItem {
   id: string;
@@ -218,7 +242,10 @@ export interface UsbEventItem {
   class_id: string | null;
   location: string | null;
   observed_at_utc: string | null;
+  is_virtual?: boolean;
 }
+
+export type UsbEventRow = UsbEventItem;
 
 export interface PromotedSignalSample {
   event_id: string;
@@ -227,6 +254,12 @@ export interface PromotedSignalSample {
   event_kind: number;
   target: string | null;
   observed_at_utc: string | null;
+  process_name?: string | null;
+  executable_path?: string | null;
+  command_line?: string | null;
+  actor?: string | null;
+  sha256?: string | null;
+  signer?: string | null;
 }
 
 export interface PromotedSignal {
@@ -240,6 +273,36 @@ export interface PromotedSignal {
   latest_at_utc: string | null;
   powershell_command: string;
   sample_events: PromotedSignalSample[];
+}
+
+export interface SoftwareInventoryRow {
+  station_id: string;
+  station_name?: string | null;
+  entry_id: string;
+  name?: string | null;
+  version?: string | null;
+  publisher?: string | null;
+  scope?: string | null;
+  location?: string | null;
+  category_id?: string | null;
+  category_name_en?: string | null;
+  category_name_ru?: string | null;
+  status?: string | null;
+  verified?: boolean;
+  observed_at_utc?: string | null;
+}
+
+export interface SoftwareChangeRow {
+  change_id: string;
+  station_id: string;
+  station_name?: string | null;
+  name?: string | null;
+  kind?: string | null;
+  old_version?: string | null;
+  new_version?: string | null;
+  publisher?: string | null;
+  scope?: string | null;
+  observed_at_utc?: string | null;
 }
 
 export interface WorkstationControlsDto {
@@ -258,7 +321,11 @@ export interface WorkstationControlsDto {
     usb_events: UsbEventItem[];
   };
   promoted_signals: PromotedSignal[];
+  software_inventory?: SoftwareInventoryRow[];
+  software_changes?: SoftwareChangeRow[];
 }
+
+export type WorkstationControlsResponse = WorkstationControlsDto;
 
 export interface UpdateUnwantedCategoryInput {
   enabled?: boolean;

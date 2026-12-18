@@ -1194,6 +1194,13 @@
       "layer": "fact",
       "fields": [
         {
+          "name": "Requester",
+          "sources": [
+            "Requester"
+          ],
+          "max_length": 256
+        },
+        {
           "name": "RequestId",
           "sources": [
             "RequestId"
@@ -1218,9 +1225,7 @@
         }
       ],
       "target_fields": [
-        "SerialNumber",
-        "CertificateSerialNumber",
-        "RequestId"
+        "Requester"
       ],
       "target_domain_fields": []
     },
@@ -1280,10 +1285,7 @@
         }
       ],
       "target_fields": [
-        "Requester",
-        "CertificateTemplate",
-        "TemplateInternalName",
-        "TemplateName"
+        "Requester"
       ],
       "target_domain_fields": []
     },
@@ -1311,7 +1313,8 @@
         {
           "name": "CertificateSerialNumber",
           "sources": [
-            "SerialNumber"
+            "SerialNumber",
+            "CertificateSerialNumber"
           ],
           "max_length": 256
         },
@@ -1326,11 +1329,7 @@
         }
       ],
       "target_fields": [
-        "Requester",
-        "SerialNumber",
-        "CertificateTemplate",
-        "TemplateInternalName",
-        "TemplateName"
+        "Requester"
       ],
       "target_domain_fields": []
     },
@@ -1358,12 +1357,7 @@
           "max_length": 256
         }
       ],
-      "target_fields": [
-        "CertificateTemplate",
-        "TemplateInternalName",
-        "TemplateName",
-        "TemplateOID"
-      ],
+      "target_fields": [],
       "target_domain_fields": []
     },
     {

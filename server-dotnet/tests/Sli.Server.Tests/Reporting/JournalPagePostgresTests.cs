@@ -39,6 +39,55 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Certificate_rows_use_requesters_even_with_legacy_serial_and_template_targets()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, """
+                insert into servers(id,domain_id,hostname,fqdn,role) values
+                    (900001,1,'dc01','dc01.example.test','domain_controller');
+                select create_event_storage_partitions(current_date-1,current_date);
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+                select id,((current_date-1)::timestamp at time zone 'UTC')+interval '11 hours'+id*interval '1 second',
+                    code,1,'operator',legacy,null,'dc01.example.test',
+                    '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                    '{}',data::jsonb
+                from (values
+                    (1,4886,'alice','{"Requester":"alice","TemplateName":"User"}'),
+                    (2,4887,'alice','{"Requester":"alice","TemplateName":"User"}'),
+                    (3,4870,'00AB12','{"CertificateSerialNumber":"00AB12","RevocationReason":"0"}'),
+                    (4,4898,'User','{"TemplateName":"User"}'),
+                    (5,4870,'00CD34','{"CertificateSerialNumber":"00CD34","Requester":"bob"}')
+                ) e(id,code,legacy,data);
+                """, ct);
+
+        var day = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        await using var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var sql = new ReportQuery();
+        var page = await JournalPage.ReadAsync(db, sql, $" where event.domain_id={sql.Parameter(1L)} and event.server_id={sql.Parameter(900001L)}",
+            new JsonObject(), ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
+            new Dictionary<string, string> {
+                ["time_from"] = day.AddHours(11).ToString("O", CultureInfo.InvariantCulture),
+                ["time_to"] = day.AddHours(12).ToString("O", CultureInfo.InvariantCulture)
+            }, new JournalOptions(true, null, null, "all", "", "", null), 30, day.AddDays(-13), ct);
+        var rows = page["items"]!.AsArray().ToDictionary(r => r!["id"]!.ToString(), r => r!);
+        foreach (string id in new[] { "1", "2" })
+        {
+            Assert.Equal("alice", rows[id]["journal_account"]!.ToString());
+            Assert.Equal("User", rows[id]["journal_certificate"]!["template"]!.ToString());
+        }
+        Assert.Null(rows["2"]["journal_certificate"]!["serial"]);
+        Assert.True(string.IsNullOrEmpty(rows["3"]["journal_account"]?.ToString()));
+        Assert.Equal("00AB12", rows["3"]["journal_certificate"]!["serial"]!.ToString());
+        Assert.Equal("0", rows["3"]["journal_certificate"]!["reason"]!.ToString());
+        Assert.True(string.IsNullOrEmpty(rows["4"]["journal_account"]?.ToString()));
+        Assert.Equal("User", rows["4"]["journal_certificate"]!["template"]!.ToString());
+        Assert.Equal("bob", rows["5"]["journal_account"]!.ToString());
+    }
+
+    [Fact]
     public async Task Adws_source_shows_the_link_local_address_without_the_port()
     {
         var ct = TestContext.Current.CancellationToken;

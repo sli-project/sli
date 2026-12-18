@@ -6,6 +6,7 @@ import { getLocale, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import {
   copyTextToClipboard,
+  formatDurationSeconds,
   remoteSessionPowerShell,
   remoteSessionSeverity,
   severityRank,
@@ -68,7 +69,21 @@ export function WorkstationThreatsTab({
             title,
             sig.signal_key,
             sig.event_ids.join(" "),
-            ...sig.sample_events.map((s) => `${s.station_name ?? ""} ${s.station_id} ${s.target ?? ""}`),
+            ...sig.sample_events.map((s) =>
+              [
+                s.station_name,
+                s.station_id,
+                s.target,
+                s.process_name,
+                s.executable_path,
+                s.command_line,
+                s.actor,
+                s.sha256,
+                s.signer,
+              ]
+                .filter(Boolean)
+                .join(" "),
+            ),
           ]
             .join(" ")
             .toLowerCase();
@@ -92,7 +107,18 @@ export function WorkstationThreatsTab({
         if (remoteFilter === "active" && !s.active) return false;
         if (remoteFilter === "risk" && severityRank(sev) < 2) return false;
         if (q) {
-          const hay = [s.station_id, s.station_name, s.user, s.kind, s.source_ip, s.detail, s.process_name, s.share_name]
+          const hay = [
+            s.station_id,
+            s.station_name,
+            s.user,
+            s.kind,
+            s.source_ip,
+            s.source_host,
+            s.session_id,
+            s.detail,
+            s.process_name,
+            s.share_name,
+          ]
             .filter(Boolean)
             .join(" ")
             .toLowerCase();
@@ -110,9 +136,9 @@ export function WorkstationThreatsTab({
   ).length;
   const activeSignalsTotal = (controls?.promoted_signals ?? []).reduce((sum, s) => sum + s.count, 0);
 
-  const handleCopy = async (cmd: string) => {
+  const handleCopy = async (cmd: string, message?: string) => {
     await copyTextToClipboard(cmd);
-    onNotify(t("workstations.flagship.fleet.ps_copied"));
+    onNotify(message ?? t("workstations.flagship.fleet.ps_copied"));
   };
 
   const renderSignalsTable = (rows: PromotedSignal[]) => (
@@ -182,22 +208,65 @@ export function WorkstationThreatsTab({
                           <div className="sli-ws-subrow__section">
                             <div className="sli-ws-section-label">{t("workstations.flagship.threats.sample_events")}</div>
                             <div className="sli-ws-sample-list">
-                              {sig.sample_events.map((ev) => (
-                                <div key={`${sig.signal_key}-${ev.event_id}`} className="sli-ws-sample-item">
-                                  <button
-                                    type="button"
-                                    className="sli-ds-table__link"
-                                    onClick={() => onOpenStationDrawer(ev.station_id, "threats")}
-                                  >
-                                    {ev.station_name || ev.station_id}
-                                  </button>
-                                  <span className="sli-ws-mono sli-ws-muted">#{ev.event_kind}</span>
-                                  <span className="sli-ws-mono">{ev.target || "—"}</span>
-                                  <span className="sli-ws-mono sli-ws-muted">
-                                    {ev.observed_at_utc ? formatDateTime(ev.observed_at_utc) : "—"}
-                                  </span>
-                                </div>
-                              ))}
+                              {sig.sample_events.map((ev) => {
+                                const resolvedActor =
+                                  ev.actor && ev.actor !== "S-1-0-0"
+                                    ? ev.actor
+                                    : !ev.process_name && !ev.target && ev.actor
+                                      ? ev.actor
+                                      : null;
+                                const primaryLabel = ev.process_name || ev.target || ev.executable_path || "—";
+                                return (
+                                  <div key={`${sig.signal_key}-${ev.event_id}`} className="sli-ws-sample-item">
+                                    <div className="sli-ws-sample-item__top">
+                                      <button
+                                        type="button"
+                                        className="sli-ds-table__link"
+                                        onClick={() => onOpenStationDrawer(ev.station_id, "threats")}
+                                      >
+                                        {ev.station_name || ev.station_id}
+                                      </button>
+                                      <span className="sli-ws-mono sli-ws-muted">#{ev.event_kind}</span>
+                                      <strong className="sli-ws-mono">{primaryLabel}</strong>
+                                      {resolvedActor ? (
+                                        <span className="sli-ws-mono">{resolvedActor}</span>
+                                      ) : null}
+                                      {ev.signer ? (
+                                        <Badge tone={ev.signer.toLowerCase() === "unsigned" ? "warning" : "neutral"}>
+                                          {t("workstations.flagship.threats.signer_label")}: {ev.signer}
+                                        </Badge>
+                                      ) : null}
+                                      <span className="sli-ws-mono sli-ws-muted">
+                                        {ev.observed_at_utc ? formatDateTime(ev.observed_at_utc) : "—"}
+                                      </span>
+                                    </div>
+                                    {ev.executable_path && ev.executable_path !== primaryLabel ? (
+                                      <div className="sli-ws-mono sli-ws-muted sli-ws-text-xs">
+                                        {ev.executable_path}
+                                      </div>
+                                    ) : null}
+                                    {ev.command_line ? (
+                                      <code className="sli-ws-sample-cmd">{ev.command_line}</code>
+                                    ) : null}
+                                    {ev.sha256 ? (
+                                      <div className="sli-ws-sample-meta">
+                                        <span className="sli-ws-mono sli-ws-muted">SHA-256: {ev.sha256}</span>
+                                        <Button
+                                          className="sli-ws-mini-btn"
+                                          onClick={() =>
+                                            void handleCopy(
+                                              ev.sha256!,
+                                              t("workstations.flagship.threats.sha256_copied"),
+                                            )
+                                          }
+                                        >
+                                          {t("workstations.flagship.threats.copy_sha256")}
+                                        </Button>
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                );
+                              })}
                             </div>
                           </div>
                         ) : null}
@@ -272,14 +341,35 @@ export function WorkstationThreatsTab({
                     </td>
                     <td>
                       <div className="sli-ws-inline-status">
-                        <span className={`sli-ws-dot ${s.active ? "sli-ws-dot--ok" : "sli-ws-dot--off"}`} />
-                        <strong>{s.kind.toUpperCase()}</strong>
-                        <span className="sli-ws-mono sli-ws-muted">({s.event_id})</span>
+                        <span
+                          className={`sli-ws-dot ${
+                            s.kind === "rdp_failed" || s.event_id === 4625
+                              ? "sli-ws-dot--crit"
+                              : s.active
+                                ? "sli-ws-dot--ok"
+                                : "sli-ws-dot--off"
+                          }`}
+                        />
+                        {s.kind === "rdp_failed" || s.event_id === 4625 ? (
+                          <Badge tone="danger">{t("workstations.flagship.threats.status_rdp_failed")}</Badge>
+                        ) : (
+                          <>
+                            <strong>{s.kind.toUpperCase()}</strong>
+                            <span className="sli-ws-mono sli-ws-muted">({s.event_id})</span>
+                          </>
+                        )}
                       </div>
                       <div className="sli-ws-muted sli-ws-text-xs">
-                        {s.active
-                          ? t("workstations.flagship.threats.status_active")
-                          : t("workstations.flagship.threats.status_recent")}
+                        {s.kind === "rdp_failed" || s.event_id === 4625
+                          ? null
+                          : s.event_id === 4634
+                            ? t("workstations.flagship.threats.status_closed")
+                            : s.active
+                              ? t("workstations.flagship.threats.status_active")
+                              : t("workstations.flagship.threats.status_recent")}
+                        {s.session_id
+                          ? `${s.kind === "rdp_failed" || s.event_id === 4625 ? "" : " · "}${t("workstations.flagship.threats.session_id", { id: s.session_id })}`
+                          : ""}
                       </div>
                     </td>
                     <td onClick={(e) => e.stopPropagation()}>
@@ -299,9 +389,20 @@ export function WorkstationThreatsTab({
                         ) : null}
                       </div>
                     </td>
-                    <td className="sli-ws-mono">{s.source_ip || "—"}</td>
+                    <td className="sli-ws-mono">
+                      <div>{s.source_ip || "—"}</div>
+                      {s.source_host ? (
+                        <div className="sli-ws-muted sli-ws-text-xs">{s.source_host}</div>
+                      ) : null}
+                    </td>
                     <td className="sli-ws-mono sli-ws-muted">
-                      {s.observed_at_utc ? formatDateTime(s.observed_at_utc) : "—"}
+                      <div>{s.observed_at_utc ? formatDateTime(s.observed_at_utc) : "—"}</div>
+                      {s.duration_sec != null ? (
+                        <div className="sli-ws-text-xs">
+                          {t("workstations.flagship.threats.duration_label")}:{" "}
+                          {formatDurationSeconds(s.duration_sec, locale === "en" ? "en" : "ru")}
+                        </div>
+                      ) : null}
                     </td>
                     <td>
                       <div>{s.detail}</div>

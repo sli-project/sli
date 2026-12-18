@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { HomePeriod, HomeWeeklyReview, ProblemsTrendData } from "../api/home-period";
 import { api } from "../api/client";
@@ -93,7 +93,7 @@ beforeEach(() => {
   vi.spyOn(api, "homeWeeklyReview").mockResolvedValue({ state: "denied" });
   vi.spyOn(api, "reportV2Data").mockResolvedValue(queue);
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 it("requests context once when the queue mounts before shell access resolves", async () => {
   const access = shell.useEffectiveAccess();
@@ -332,14 +332,59 @@ it("filters the open queue from a severity counter", async () => {
   expect(new URLSearchParams(window.location.search).has("activity_from")).toBe(false);
 });
 
+it("adapts Home to its report width and keeps explicit analytics and column choices", async () => {
+  let resize: (width: number) => void;
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(private notify: ResizeObserverCallback) {}
+    observe(target: Element) {
+      if (target.matches(".sli-ds-report")) resize = width => act(() => {
+        this.notify([{ target, contentRect: { width } } as ResizeObserverEntry], this);
+      });
+    }
+    disconnect() {}
+    unobserve() {}
+  });
+  vi.mocked(api.reportV2Data).mockResolvedValue({ ...queue, items: [{
+    ...queue.items[0], queue_attack: { addresses: ["192.0.2.1", "192.0.2.2"] },
+  }] });
+  show();
+  await screen.findByRole("button", { name: "Chart bar" });
+  const table = document.querySelector<HTMLTableElement>("[data-home-list] table")!;
+  const headers = ["category", "sources", "status"] as const;
+  const word = t("problems.queue.critical");
+  resize!(959);
+  for (const key of headers) expect(within(table).queryByText(t(`problems.queue.${key}`))).toBeNull();
+  expect(screen.queryByRole("button", { name: "Chart bar" })).toBeNull();
+  expect(table.querySelector("[data-queue-problem] > span")?.textContent).toMatch(/^192\.0\.2\.1 \+1/);
+  expect(table.querySelector("td [title] .sli-ds-sr-only")?.parentElement?.title).toBe(word);
+  expect(table.querySelector("td .sli-ds-sr-only")?.textContent).toBe(word);
+  expect(table.querySelector("th .sli-ds-sr-only")?.textContent).toBe(t("problems.queue.severity"));
+  resize!(960);
+  for (const key of headers) expect(within(table).getByText(t(`problems.queue.${key}`))).toBeTruthy();
+  expect(table.querySelector("[data-queue-problem]")?.textContent).not.toContain("192.0.2.1");
+  expect(within(table).getByText(word).classList.contains("sli-ds-sr-only")).toBe(false);
+  expect(screen.getByRole("button", { name: "Chart bar" })).toBeTruthy();
+  resize!(745);
+  fireEvent.click(screen.getByRole("button", { name: t("problems.queue.columns") }));
+  fireEvent.click(screen.getByRole("checkbox", { name: t("problems.queue.optional.actor") }));
+  fireEvent.click(screen.getByRole("button", { name: t("problems.trend.show") }));
+  resize!(1000);
+  resize!(745);
+  expect(screen.getByRole("button", { name: "Chart bar" })).toBeTruthy();
+  expect(within(table).getByText(t("problems.queue.sources"))).toBeTruthy();
+  expect(table.querySelector("[data-queue-problem]")?.textContent).not.toContain("192.0.2.1");
+});
+
 it("remembers hidden charts across visits for the signed-in user", async () => {
   const first = show();
   fireEvent.click(await screen.findByRole("button", { name: t("problems.trend.hide") }));
-  expect(screen.queryByRole("button", { name: /Critical 1/ })).toBeNull();
+  expect(await screen.findByRole("button", { name: /Critical 1/ })).toBeTruthy();
   first.unmount();
   show();
   expect(await screen.findByRole("button", { name: t("problems.trend.show") })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Chart bar" })).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: /Critical 1/ }));
+  await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("severity")).toBe("critical"));
 });
 
 it("shows historical problems and context tables when the open tab is empty", async () => {

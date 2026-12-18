@@ -18,6 +18,8 @@ On a domain controller, the Windows agent reads the event channels and collects 
 
 The detection catalog describes the evidence each rule needs and what the administrator can check next. [Detection catalog](docs/en/detections.md)
 
+Threat coverage and gaps · [English](docs/THREATS.en.md) · [Русский](docs/THREATS.ru.md)
+
 [Guides](docs/en/README.md) · [Rollback](docs/en/upgrade.md#restore-and-rollback) · [Administration](docs/en/admin.md) · [Troubleshooting](docs/en/troubleshooting.md) · [Security policy](SECURITY.md)
 
 [Apache-2.0 license](LICENSE) · [Third-party notices](NOTICE)

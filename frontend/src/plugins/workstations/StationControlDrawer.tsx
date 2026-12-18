@@ -7,6 +7,7 @@ import { createUnwantedException } from "./controls-api";
 import {
   computeStationSeverity,
   copyTextToClipboard,
+  formatDurationSeconds,
   remoteSessionPowerShell,
   remoteSessionSeverity,
   stationDisplayName,
@@ -145,6 +146,25 @@ export function StationControlDrawer({
     onNotify(t("workstations.flagship.fleet.ps_copied"));
   };
 
+  const localizedControlState = (value: string | null | undefined): string => {
+    const norm = (value ?? "unknown").toLowerCase();
+    if (norm === "ok" || norm === "on") return t("workstations.flagship.drawer.state_on");
+    if (norm === "off") return t("workstations.flagship.drawer.state_off");
+    if (norm === "conflict") return t("workstations.flagship.drawer.state_conflict");
+    if (norm === "partial") return t("workstations.flagship.drawer.state_partial");
+    return t("workstations.flagship.drawer.state_unknown");
+  };
+
+  const hasHwSpec = Boolean(
+    postureRow &&
+      (postureRow.hw_spec?.cpu ||
+        postureRow.hw_spec?.ram_gb != null ||
+        postureRow.hw_spec?.bios ||
+        (postureRow.hw_spec?.mac_addresses && postureRow.hw_spec.mac_addresses.length > 0) ||
+        postureRow.ou_dn ||
+        postureRow.ip_address),
+  );
+
   return (
     <DetailDrawer
       open={open}
@@ -247,7 +267,7 @@ export function StationControlDrawer({
                   <div className="sli-ws-kv" data-alert={postureRow.fw === "off" || postureRow.fw === "conflict" || undefined}>
                     <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.fw_ac")}</span>
                     <span className="sli-ws-kv__val">
-                      FW: {postureRow.fw} · AC: {postureRow.ac}
+                      FW: {localizedControlState(postureRow.fw)} · AC: {localizedControlState(postureRow.ac)}
                     </span>
                   </div>
                   {postureRow.bitlocker_volumes.map((vol, idx) => (
@@ -260,7 +280,7 @@ export function StationControlDrawer({
                         {t("workstations.flagship.drawer.volume_label", { mount: vol.mount || "—" })}
                         {vol.system ? ` · ${t("workstations.flagship.drawer.volume_system")}` : ""}
                       </span>
-                      <span className="sli-ws-kv__val sli-ws-mono">{vol.bitlocker || "—"}</span>
+                      <span className="sli-ws-kv__val">{localizedControlState(vol.bitlocker)}</span>
                     </div>
                   ))}
                 </div>
@@ -368,6 +388,29 @@ export function StationControlDrawer({
 
       {activeTab === "remote" ? (
         <div className="sli-ws-drawer-sections">
+          {postureRow ? (
+            <div className="sli-ws-kv-grid">
+              <div
+                className="sli-ws-kv"
+                data-alert={(postureRow.local_admin_events ?? 0) > 0 || undefined}
+              >
+                <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.local_admins_tile")}</span>
+                <span className="sli-ws-kv__val sli-ws-mono">
+                  <strong>{formatNumber(postureRow.local_admin_events ?? 0)}</strong>
+                </span>
+              </div>
+              <div
+                className="sli-ws-kv"
+                data-alert={(postureRow.network_signal_events ?? 0) > 0 || undefined}
+              >
+                <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.network_signals_tile")}</span>
+                <span className="sli-ws-kv__val sli-ws-mono">
+                  <strong>{formatNumber(postureRow.network_signal_events ?? 0)}</strong>
+                </span>
+              </div>
+            </div>
+          ) : null}
+
           {postureRow?.ad_privileged_user ? (
             <div className="sli-ws-kv" data-alert="true">
               <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.priv_user_title")}</span>
@@ -391,7 +434,10 @@ export function StationControlDrawer({
                 <div key={`${sess.kind}-${sess.event_id}-${idx}`} className="sli-ds-card">
                   <div className="sli-ds-card__head">
                     <span className="sli-ds-card__title">
-                      {sev !== "ok" ? <SeverityBadge severity={sev} /> : null} {sess.kind.toUpperCase()} ({sess.event_id})
+                      {sev !== "ok" ? <SeverityBadge severity={sev} /> : null}{" "}
+                      {sess.kind === "rdp_failed" || sess.event_id === 4625
+                        ? t("workstations.flagship.threats.status_rdp_failed")
+                        : `${sess.kind.toUpperCase()} (${sess.event_id})`}
                     </span>
                     <span className="sli-ds-card__count">
                       {sess.observed_at_utc ? formatDateTime(sess.observed_at_utc) : "—"}
@@ -405,8 +451,26 @@ export function StationControlDrawer({
                       </div>
                       <div className="sli-ws-kv">
                         <span className="sli-ws-kv__label">{t("workstations.flagship.threats.col_source_ip")}</span>
-                        <span className="sli-ws-kv__val sli-ws-mono">{sess.source_ip || "—"}</span>
+                        <span className="sli-ws-kv__val sli-ws-mono">
+                          {sess.source_ip || "—"}
+                          {sess.source_host ? ` (${sess.source_host})` : ""}
+                        </span>
                       </div>
+                      {sess.session_id || sess.duration_sec != null ? (
+                        <div className="sli-ws-kv">
+                          <span className="sli-ws-kv__label">{t("workstations.flagship.threats.duration_label")}</span>
+                          <span className="sli-ws-kv__val sli-ws-mono">
+                            {[
+                              sess.session_id ? t("workstations.flagship.threats.session_id", { id: sess.session_id }) : null,
+                              sess.duration_sec != null
+                                ? formatDurationSeconds(sess.duration_sec, locale === "en" ? "en" : "ru")
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </span>
+                        </div>
+                      ) : null}
                     </div>
                     <div className="sli-ws-action-box">
                       <code className="sli-ws-action-box__cmd">{ps}</code>
@@ -493,10 +557,56 @@ export function StationControlDrawer({
 
       {activeTab === "hardware" ? (
         <div className="sli-ws-drawer-sections">
+          {hasHwSpec && postureRow ? (
+            <div>
+              <div className="sli-ws-section-label">{t("workstations.flagship.drawer.hw_spec_title")}</div>
+              <div className="sli-ws-kv-grid">
+                {postureRow.hw_spec?.cpu ? (
+                  <div className="sli-ws-kv">
+                    <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.hw_cpu")}</span>
+                    <span className="sli-ws-kv__val">{postureRow.hw_spec.cpu}</span>
+                  </div>
+                ) : null}
+                {postureRow.hw_spec?.ram_gb != null ? (
+                  <div className="sli-ws-kv">
+                    <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.hw_ram")}</span>
+                    <span className="sli-ws-kv__val sli-ws-mono">{formatNumber(postureRow.hw_spec.ram_gb)} GB</span>
+                  </div>
+                ) : null}
+                {postureRow.hw_spec?.bios ? (
+                  <div className="sli-ws-kv">
+                    <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.hw_bios")}</span>
+                    <span className="sli-ws-kv__val sli-ws-mono">{postureRow.hw_spec.bios}</span>
+                  </div>
+                ) : null}
+                {postureRow.ip_address ? (
+                  <div className="sli-ws-kv">
+                    <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.hw_ip")}</span>
+                    <span className="sli-ws-kv__val sli-ws-mono">{postureRow.ip_address}</span>
+                  </div>
+                ) : null}
+                {postureRow.hw_spec?.mac_addresses && postureRow.hw_spec.mac_addresses.length > 0 ? (
+                  <div className="sli-ws-kv">
+                    <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.hw_mac")}</span>
+                    <span className="sli-ws-kv__val sli-ws-mono">{postureRow.hw_spec.mac_addresses.join(", ")}</span>
+                  </div>
+                ) : null}
+                {postureRow.ou_dn ? (
+                  <div className="sli-ws-kv">
+                    <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.hw_ou")}</span>
+                    <span className="sli-ws-kv__val sli-ws-mono">{postureRow.ou_dn}</span>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
           {stationHwChanges.length === 0 && stationUsbEvents.length === 0 ? (
-            <p className="sli-workstations__local-state">
-              {t("workstations.flagship.drawer.hardware_empty", { station: displayName })}
-            </p>
+            !hasHwSpec ? (
+              <p className="sli-workstations__local-state">
+                {t("workstations.flagship.drawer.hardware_empty", { station: displayName })}
+              </p>
+            ) : null
           ) : (
             <div className="sli-ws-drawer-list">
               {stationHwChanges.map((ch) => (

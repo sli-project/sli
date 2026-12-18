@@ -28,7 +28,13 @@ interface HwUsbRow {
 export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer }: WorkstationHwUsbTabProps) {
   const { formatDateTime } = useDateFormatters();
   const [mode, setMode] = useState<"all" | "hw" | "usb">("all");
+  const [showVirtual, setShowVirtual] = useState(false);
   const q = searchQuery.trim().toLowerCase();
+
+  const virtualUsbCount = useMemo(
+    () => (controls?.hardware_usb.usb_events ?? []).filter((u) => u.is_virtual === true).length,
+    [controls],
+  );
 
   const items = useMemo<HwUsbRow[]>(() => {
     if (!controls) return [];
@@ -83,6 +89,7 @@ export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer
     }
 
     for (const usb of controls.hardware_usb.usb_events) {
+      if (!showVirtual && usb.is_virtual === true) continue;
       const eventKey = `workstations.flagship.hwusb.usb_${usb.event_kind}` as MessageKey;
       const kindDesc =
         usb.event_kind === 6416 || usb.event_kind === 6423 || usb.event_kind === 6424
@@ -103,7 +110,7 @@ export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer
     }
 
     return list;
-  }, [controls]);
+  }, [controls, showVirtual]);
 
   const hwCount = items.filter((i) => i.category === "hw").length;
   const usbCount = items.filter((i) => i.category === "usb").length;
@@ -139,6 +146,19 @@ export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer
             {t("workstations.flagship.hwusb.mode_usb", { count: formatNumber(usbCount) })}
           </Radio>
         </RadioGroup>
+
+        {virtualUsbCount > 0 ? (
+          <div className="sli-ws-toolbar__end">
+            <button
+              type="button"
+              className="sli-ds-chip"
+              aria-pressed={showVirtual}
+              onClick={() => setShowVirtual((cur) => !cur)}
+            >
+              {t("workstations.flagship.hwusb.show_virtual", { count: formatNumber(virtualUsbCount) })}
+            </button>
+          </div>
+        ) : null}
       </div>
 
       <div className="sli-ds-table__scroll">
@@ -175,10 +195,10 @@ export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer
                       <SeverityBadge severity={row.severity} />
                     )}
                   </td>
-                  <td className="sli-ws-mono sli-ws-muted">
+                  <td className="sli-ws-mono sli-ws-muted sli-ws-nowrap">
                     {row.observedAt ? formatDateTime(row.observedAt) : "—"}
                   </td>
-                  <td onClick={(e) => e.stopPropagation()}>
+                  <td className="sli-ws-nowrap" onClick={(e) => e.stopPropagation()}>
                     <button
                       type="button"
                       className="sli-ds-table__link"
@@ -187,7 +207,7 @@ export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer
                       <strong>{row.stationName}</strong>
                     </button>
                   </td>
-                  <td>
+                  <td className="sli-ws-nowrap">
                     <Badge tone={row.category === "usb" ? "accent" : "warning"}>{row.kindLabel}</Badge>
                   </td>
                   <td>

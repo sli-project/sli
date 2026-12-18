@@ -1,11 +1,12 @@
 import { DateInput } from "../../design-system/PeriodPicker";
-import { useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import { Button, Checkbox, DataTable, DetailDrawer, FactList, FilterChip, FilterChips, Pager, Panel, ReportLayout, Select, SeverityBadge, StateView,
   type PeriodValue, type SortState, type TableColumn, useOverlays } from "../../design-system";
+import { isSeverity } from "../../design-system/SeverityBadge";
 import { getLocale, t } from "../../i18n";
 import { eventSemanticText } from "../../i18n/event-metadata";
 import { browserTimeZone, formatClockWithOffset, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
@@ -15,7 +16,7 @@ import { useEffectiveAccess, useTimeZone } from "../App";
 import { HomeContextTables, SinceLastLogin, useHomeContext } from "../home";
 import { HomeDomainScore } from "./HomeDomainScore";
 import { HomeWeeklyReview } from "./HomeWeeklyReview";
-import { ProblemsTrend, trendBucket, trendSeverities, useTrendVisibility } from "./ProblemsTrend";
+import { ProblemsTrend, trendBucket, trendSeverities } from "./ProblemsTrend";
 import { ReportDenied } from "./ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../first-ad-source";
 import { statusLabel } from "../problem-lifecycle";
@@ -85,7 +86,7 @@ const homeViews = ["current", "open", "active", "deferred", "resolved", "all"] a
 const optional = ["rule", "actor", "evidence", "duration", "state"] as const;
 type OptionalColumn = typeof optional[number];
 
-function useQueuePreferences(key: string) {
+function useQueuePreferences(key: string, narrow: boolean) {
   const initial = useMemo(() => {
     try { return record(JSON.parse(localStorage.getItem(key) ?? "{}")); }
     catch { return {}; }
@@ -97,7 +98,9 @@ function useQueuePreferences(key: string) {
     setChanged({ key, values: next });
     try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* Private browsing */ }
   };
-  return { comfortable: saved.comfortable === true, visible: (field: OptionalColumn) => saved[field] !== false, toggle };
+  const visible = (field: OptionalColumn) => typeof saved[field] === "boolean"
+    ? saved[field] : !(narrow && ["rule", "actor", "state"].includes(field));
+  return { comfortable: saved.comfortable === true, visible, toggle };
 }
 
 function QueueOptions({ comfortable, visible, toggle }: ReturnType<typeof useQueuePreferences>) {
@@ -341,7 +344,15 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   const fold = route.get("collapse") !== "off" && route.get("fold") !== "false";
   const [tableSettingsTarget, setTableSettingsTarget] = useState<HTMLDivElement | null>(null);
   const groupsOnly = startScreen && fold && route.get("groups") === "1";
-  const preferences = useQueuePreferences(`sli.problems.layout.${access?.subject?.type}.${access?.subject?.id ?? access?.subject?.username}`);
+  const [narrow, setNarrow] = useState(false);
+  const observeHome = useCallback((toolbar: HTMLDivElement | null) => {
+    const report = toolbar?.closest(".sli-ds-report");
+    if (!report || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => setNarrow(entry.contentRect.width < 960));
+    observer.observe(report);
+    return () => observer.disconnect();
+  }, []);
+  const preferences = useQueuePreferences(`sli.problems.layout.${access?.subject?.type}.${access?.subject?.id ?? access?.subject?.username}`, startScreen && narrow);
   const size = pageSizes.find((size) => String(size) === route.get("limit")) ?? 50;
   const requestedPage = Number(route.get("page"));
   const startPage = Number.isSafeInteger(requestedPage) && requestedPage > 1 && requestedPage <= 2147483647 ? requestedPage : 1;
@@ -510,13 +521,20 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   const home = useHomeContext(contextParams, startEnabled);
   const user = access?.subject?.id ?? access?.subject?.username;
   const setBadges = useContext(SidebarCountsContext);
-  const visibility = useTrendVisibility(user == null ? undefined : `${access?.subject?.type}.${user}`);
+  const trendKey = user == null ? null : `sli.problems.trend.hidden.${access?.subject?.type}.${user}`;
+  const [choice, setChoice] = useState<{ key: string | null; hidden: boolean }>();
+  const savedHidden = trendKey ? localStorage.getItem(trendKey) : null;
+  const hidden = choice?.key === trendKey ? choice.hidden : savedHidden === null ? narrow : savedHidden === "true";
+  const toggleTrend = () => {
+    setChoice({ key: trendKey, hidden: !hidden });
+    if (trendKey) localStorage.setItem(trendKey, String(!hidden));
+  };
   const trendParams = periodParams && new URLSearchParams(periodParams);
   if (!fold) trendParams?.set("fold", "false");
   const trend = useQuery({
     queryKey: ["home", "trend", getLocale(), access, trendParams?.toString()],
     queryFn: () => api.problemsTrend(trendParams!), retry: false, staleTime: 30_000,
-    enabled: startEnabled && !visibility.hidden && trendParams !== null,
+    enabled: startEnabled && trendParams !== null,
   });
   const bucketIndex = trend.data?.items.findIndex((item, index, items) => Date.parse(item.at) === Date.parse(activityFrom ?? "")
     && Date.parse(items[index + 1]?.at ?? trend.data!.to) === Date.parse(activityTo ?? "")) ?? -1;
@@ -584,7 +602,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
       if (historicalLink) void list.refetch();
     } else {
       void list.refetch();
-      if (startEnabled && !visibility.hidden) void trend.refetch();
+      if (startEnabled) void trend.refetch();
       if (startEnabled) home.refresh();
     }
   };
@@ -724,7 +742,16 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         disabled={ids.length > 200} indeterminate={visibleChecked.length > 0 && visibleChecked.length < ids.length}
         onChange={(event) => setChecked(event.target.checked ? ids : [])}/> }] : []),
     { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "var(--sli-home-severity-width, clamp(96px, 9cqw, 124px))",
-      render: (row) => <SeverityBadge severity={row.severity} label={row.severity === "critical" ? t("problems.queue.critical") : undefined}/> },
+      renderHeader: narrow ? () => <span className="sli-ds-sr-only">{t("problems.queue.severity")}</span> : undefined,
+      render: (row) => {
+        const label = row.severity === "critical" ? t("problems.queue.critical") : undefined;
+        if (!narrow || !isSeverity(row.severity)) return <SeverityBadge severity={row.severity} label={label}/>;
+        const word = label ?? t(`shell.severity.${row.severity}`);
+        return <span className="sli-ds-severity" data-severity={row.severity} title={word}>
+          <span className="sli-ds-severity__shape" aria-hidden="true"/>
+          <span className="sli-ds-sr-only">{word}</span>
+        </span>;
+      } },
     { key: "last_seen_utc", label: t("problems.queue.latest"), sortable: true, width: "var(--sli-home-time-width, clamp(104px, 9cqw, 124px))", render: (row) =>
       <div data-queue-time title={timeLabel(row.last, timeZone)}>
         <span>{formatDateTime(row.last, timeZone, { withYear: false })}</span>
@@ -740,6 +767,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
       const at = formatDateTime(row.factAt, timeZone, { withYear: false, seconds: true });
       const fact = attack || [row.mainFact, at !== EMPTY_VALUE ? `${t("home.time")}: ${at}` : ""].filter(Boolean).join(" · ")
         || (row.description !== row.title ? row.description : "");
+      const source = narrow && !preferences.visible("actor") && row.actors[0];
+      const extra = Math.max(row.actors.length, row.addressCount ?? 0) - 1;
       return <div data-queue-problem>
         <div>
           <a data-problem-link={row.id} title={row.title} href={problemHref(row)} onClick={(event) => {
@@ -751,7 +780,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
             aria-label={t("problems.queue.openRepeats", { group: row.groupTitle, count: formatNumber(row.occurrences) })}
             onClick={(event) => event.stopPropagation()}>×{formatNumber(row.occurrences)}</a>}
         </div>
-        <span title={fact}>{fact || EMPTY_VALUE}</span>
+        <span title={fact}>{source && <span data-home-source title={source}>{source}
+          {extra > 0 && " " + t("problems.queue.moreValues", { count: formatNumber(extra) })}</span>}{fact || (source ? null : EMPTY_VALUE)}</span>
       </div>;
     } },
     { key: "rule", label: t("problems.queue.category"), width: "var(--sli-home-category-width, clamp(84px, 10cqw, 162px))", render: (row) => <small title={row.category}>{row.category}</small> },
@@ -811,7 +841,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     <Button variant="primary" onClick={() => decide("state", visibleChecked, "closed")}>{t("problems.queue.resolve")}</Button>
     <Button variant="ghost" onClick={() => setChecked([])}>{t("problems.queue.clear")}</Button>
   </div>;
-  const controls = !denied ? startScreen ? <div data-home-toolbar>{homeControls}{bulk}</div> : <>
+  const controls = !denied ? startScreen ? <div data-home-toolbar ref={observeHome}>{homeControls}{bulk}</div> : <>
     <form className="sli-ds-list-filters sli-ds-list-toolbar" onSubmit={(event) => { event.preventDefault(); changeFilter("q", draft.trim()); }}>
       {definition.params.some(({ key }) => key === "q") ? <input aria-label={t("problems.queue.search")} type="search" maxLength={256} placeholder={t("problems.queue.search")} value={draft} onChange={(event) => { setDraft(event.target.value); if (!event.target.value) { changeFilter("q", ""); } }}/> : null}
       <Select label={t("problems.queue.severity")} value={severity} onChange={(value) => changeFilter("severity", value)}
@@ -924,9 +954,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         <div className="sli-ds-header-right">
           <span className="sli-ds-updated-stamp">{updated ? t("home.updated", { time: updated.time }) + " · " + updated.zone : EMPTY_VALUE}</span>
           <Button icon="refresh" disabled={list.isFetching} onClick={refresh}>{t("shell.header.refresh")}</Button>
-          <Button variant="ghost" aria-expanded={!visibility.hidden} onClick={visibility.toggle}>
-            {t(visibility.hidden ? "problems.trend.show" : "problems.trend.hide")}
-          </Button>
+          {!hidden && <Button variant="ghost" aria-expanded onClick={toggleTrend}>{t("problems.trend.hide")}</Button>}
         </div>
       </>}
       controls={denied ? {} : { refreshing: list.isFetching, onRefresh: startScreen ? undefined : refresh, period: {
@@ -940,7 +968,18 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
       busy={list.isFetching && !list.isLoading} stateView={denied ? <ReportDenied reportKey={definition.key} reason={startScreen && domain ? t("home.domainDenied") : undefined}/> : error ? <StateView state="error" detail={t("problems.queue.loadFailed")} onRetry={() => void list.refetch()}/> : undefined}
       metrics={startScreen && <>
         {home.onboarding}
-        <ProblemsTrend data={trend.data} zone={timeZone} hidden={visibility.hidden}
+        {hidden && <div data-home-counters>
+          {trend.data && trendSeverities.map(key => {
+            const count = formatNumber(trend.data.open_by_severity[key]);
+            return <button key={key} type="button" className="sli-ds-link" aria-pressed={severity === key}
+              aria-label={t(`problems.trend.count.${key}`, { count })} onClick={() => counter(key)}>
+              <span className={`sli-ds-shape sli-ds-shape--${key}`} aria-hidden="true"/>
+              {key === "critical" ? t("problems.trend.critical") : t(`shell.severity.${key}`)} <strong>{count}</strong>
+            </button>;
+          })}
+          <Button variant="ghost" aria-expanded={false} onClick={toggleTrend}>{t("problems.trend.show")}</Button>
+        </div>}
+        <ProblemsTrend data={trend.data} zone={timeZone} hidden={hidden}
           counts={counts} onView={changeView} domain={definition.filter_options.domain?.find(item => item.value === domain)?.label}
           search={search} onObject={value => changeFilter("q", search === value ? "" : value)}
           onBucket={changeBucket} selected={bucketIndex} severity={severity} onSeverity={counter}

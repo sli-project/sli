@@ -41,6 +41,7 @@ type JournalRow = {
   linkAvailable: boolean;
   code: string;
   title: string;
+  certificateRowTitle?: string;
   time: string;
   first: string;
   last: string;
@@ -68,6 +69,29 @@ type JournalRow = {
   memberPage?: number;
 };
 
+function certificateDetails(code: string, data: unknown, compact = false) {
+  if (!data || typeof data !== "object") return [];
+  const field = (key: string) => {
+    const raw = (data as Record<string, unknown>)[key];
+    const text = typeof raw === "string" || typeof raw === "number" ? String(raw).slice(0, 256).trim() : "";
+    return text === "-" || text === "—" ? "" : text;
+  };
+  const name = field("template");
+  const serial = field("serial");
+  const displaySerial = compact && serial.length > 11 ? serial.slice(0, 6) + "…" + serial.slice(-4) : serial;
+  if (code === "4898") return [name];
+  if (code === "4886" || code === "4887") {
+    return [name && journalText("certificate.template", { name }), code === "4887" && displaySerial];
+  }
+  if (code === "4870") {
+    const raw = field("reason");
+    const known = (["0", "1", "2", "3", "4", "5", "6"] as const).find((value) => value === raw);
+    const reason = known ? journalText(`certificate.${known}`) : raw;
+    return [reason && journalText("certificate.reason", { reason }), displaySerial];
+  }
+  return [];
+}
+
 function decode(row: Record<string, unknown>): JournalRow {
   const value = (key: string) => ["string", "number"].includes(typeof row[key]) && !["-", "—"].includes(String(row[key]).trim()) ? String(row[key]).trim() : "";
   const id = value("id");
@@ -94,11 +118,18 @@ function decode(row: Record<string, unknown>): JournalRow {
     const codeSuffix = new RegExp(`(?:\\s*\\(${code}\\)|\\s*[·–—:#]\\s*${code}|\\s+${code})$`);
     title = title.replace(codeSuffix, "").trimEnd();
   }
+  let certificateRowTitle: string | undefined;
+  if (row.journal_certificate) {
+    if (code === "4870" || code === "4887") {
+      certificateRowTitle = [title, ...certificateDetails(code, row.journal_certificate, true)].filter(Boolean).join(" · ");
+    }
+    title = [title, ...certificateDetails(code, row.journal_certificate)].filter(Boolean).join(" · ");
+  }
   return {
     key: id || `${value("day")}:${value("summary_key") || [value("time_created_utc"), value("event_id"), account, value("journal_computer")].join(":")}`,
     id: /^[1-9][0-9]*$/.test(id) ? id : undefined,
     linkAvailable: row.event_link_available !== false,
-    code, title,
+    code, title, certificateRowTitle,
     time: value("time_created_utc"),
     first: value("first_seen_utc"), last: value("last_seen_utc"),
     count, sourceCount: typeof row.journal_source_count === "number" ? row.journal_source_count : count,
@@ -175,17 +206,18 @@ function resultLabel(value: string) {
   return value === "success" || value === "failure" ? journalText(`result.${value}`) : EMPTY_VALUE;
 }
 
-function eventName(row: JournalRow) {
+function eventName(row: JournalRow, text = row.title) {
   if (row.failedLogonCount) {
     const attempts = journalText(`attempts.${plural(row.count, { one: "one", few: "few", many: "many" }) as "one" | "few" | "many"}`, { count: formatNumber(row.count) });
     return journalText("unknown_account_attempts", { attempts });
   }
-  const title = row.title || journalText("unknown_type");
+  const title = text || journalText("unknown_type");
   return row.summary ? `${journalText("summary")} · ${title}` : title;
 }
 
 function eventTitle(row: JournalRow) {
-  return !row.failedLogonCount && row.count > 1 ? <>{eventName(row)}{" "}<span>×{formatNumber(row.sourceCount)}</span></> : eventName(row);
+  const name = eventName(row, row.certificateRowTitle);
+  return !row.failedLogonCount && row.count > 1 ? <>{name}{" "}<span>×{formatNumber(row.sourceCount)}</span></> : name;
 }
 
 function eventTime(row: JournalRow, zone: string, details = false, showDate = false) {

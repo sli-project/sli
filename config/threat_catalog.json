@@ -1,0 +1,4870 @@
+[
+  {
+    "id": "internet-brute",
+    "area": "logons",
+    "title_en": "Internet password guessing",
+    "title_ru": "Подбор пароля из интернета",
+    "attack": [
+      "T1110.001"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.password-brute-force"
+      ],
+      "events": [
+        4625
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Password guessing against an account",
+      "ru": "Подбор пароля к учётной записи"
+    },
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-18",
+      "en": "Seen daily on LAB-DC01.",
+      "ru": "Ежедневно на LAB-DC01."
+    }
+  },
+  {
+    "id": "kerberos-brute",
+    "area": "logons",
+    "title_en": "Kerberos password guessing",
+    "title_ru": "Подбор пароля по Kerberos",
+    "attack": [
+      "T1110.001"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.password-brute-force"
+      ],
+      "events": [
+        4771,
+        4625
+      ],
+      "detail": {
+        "en": "4771 with status 0x18.",
+        "ru": "4771 с кодом 0x18."
+      }
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Password guessing against an account",
+      "ru": "Подбор пароля к учётной записи"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "ntlm-brute",
+    "area": "logons",
+    "title_en": "NTLM password guessing without a client IP",
+    "title_ru": "Подбор пароля по NTLM без IP клиента",
+    "attack": [
+      "T1110.001"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.password-brute-force"
+      ],
+      "events": [
+        4776
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Password guessing against an account",
+      "ru": "Подбор пароля к учётной записи"
+    },
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-17",
+      "en": "Stand, 4776 without IP.",
+      "ru": "Стенд, 4776 без IP."
+    }
+  },
+  {
+    "id": "kerberos-spray",
+    "area": "logons",
+    "title_en": "Kerberos password spraying",
+    "title_ru": "Подбор пароля к разным учётным записям по Kerberos",
+    "attack": [
+      "T1110.003"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.password-spray"
+      ],
+      "events": [
+        4771,
+        4625
+      ],
+      "detail": {
+        "en": "Many accounts from one address.",
+        "ru": "Много учётных записей с одного адреса."
+      }
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Sign-in attempts across multiple accounts",
+      "ru": "Попытки входа с одного адреса под разными учётными записями"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "ntlm-spray",
+    "area": "logons",
+    "title_en": "NTLM password spraying",
+    "title_ru": "Подбор пароля к разным учётным записям по NTLM",
+    "attack": [
+      "T1110.003"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.password-spray"
+      ],
+      "events": [
+        4776,
+        4625
+      ],
+      "detail": {
+        "en": "4776 needs a workstation name.",
+        "ru": "Для 4776 нужно имя компьютера."
+      }
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "NTLM password spraying from …",
+      "ru": "Перебор учётных записей через NTLM с компьютера …"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "success",
+    "area": "logons",
+    "title_en": "Successful logon after password guessing",
+    "title_ru": "Успешный вход после подбора пароля",
+    "attack": [
+      "T1078"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.password-success"
+      ],
+      "events": [
+        4625,
+        4771,
+        4776,
+        4624
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Sign-in succeeded after password guessing",
+      "ru": "После перебора паролей вход удался"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "disabled",
+    "area": "logons",
+    "title_en": "Attempt to sign in with a disabled account",
+    "title_ru": "Попытка входа под отключённой учётной записью",
+    "attack": [
+      "T1078"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.disabled-account-logon"
+      ],
+      "events": [
+        4625,
+        4776
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Sign-in attempted with a disabled account",
+      "ru": "Попытка входа с отключённой учётной записью"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "disabled-success",
+    "area": "logons",
+    "title_en": "Successful logon after account disablement",
+    "title_ru": "Успешный вход после отключения учётной записи",
+    "attack": [
+      "T1078"
+    ],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.disabled_logon"
+      ],
+      "events": [
+        4725,
+        4624
+      ],
+      "attributes": [
+        "userAccountControl"
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Disabled account logon",
+      "ru": "Вход отключённой учётной записи"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "expired",
+    "area": "logons",
+    "title_en": "Logon with an expired account",
+    "title_ru": "Вход под просроченной учётной записью",
+    "attack": [
+      "T1078"
+    ],
+    "how_sli_sees_it": {
+      "checks": [
+        "user.account_expired"
+      ],
+      "events": [
+        4625
+      ],
+      "attributes": [
+        "accountExpires"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot",
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Account expired / failed logon",
+      "ru": "Срок действия учётной записи истёк / ошибка входа"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Expiry and failed logons are visible separately. No dedicated DC alert.",
+      "ru": "Срок действия и отказы видны отдельно. Нет отдельного оповещения на контроллере."
+    }
+  },
+  {
+    "id": "fanout",
+    "area": "logons",
+    "title_en": "Rapid logons to many computers",
+    "title_ru": "Быстрые входы на множество компьютеров",
+    "attack": [
+      "T1078"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.logon-fanout"
+      ],
+      "events": [
+        4624
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "One account rapidly signed in to several computers",
+      "ru": "Одна учётная запись быстро вошла на несколько компьютеров"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "interactive-service",
+    "area": "logons",
+    "title_en": "Interactive logon by a service account",
+    "title_ru": "Интерактивный вход служебной учётной записи",
+    "attack": [
+      "T1078"
+    ],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.service_interactive_logon"
+      ],
+      "events": [
+        4624
+      ],
+      "attributes": [
+        "serviceAccountType"
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Interactive service account logon",
+      "ru": "Сервисная учётная запись с интерактивным входом"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "decoy",
+    "area": "logons",
+    "title_en": "Decoy account used",
+    "title_ru": "Использование учётной записи-приманки",
+    "attack": [
+      "T1078"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.account-decoy"
+      ],
+      "events": [
+        4624,
+        4625,
+        4768,
+        4769,
+        4771,
+        4776
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Registered decoy account used",
+      "ru": "Использована учётная запись-приманка"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "watch",
+    "area": "logons",
+    "title_en": "Activity by a watched account",
+    "title_ru": "Активность учётной записи под наблюдением",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.account-watch"
+      ],
+      "events": [
+        4624,
+        4625,
+        4768,
+        4769,
+        4771,
+        4776,
+        4634,
+        4647,
+        4648,
+        4672,
+        4740,
+        4767,
+        4770,
+        4720,
+        4722,
+        4725,
+        4726,
+        4738,
+        4781,
+        4723,
+        4724,
+        4728,
+        4732,
+        4756,
+        4729,
+        4733,
+        4757
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Activity of an account under watch",
+      "ru": "Активность учётной записи под наблюдением"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "nps",
+    "area": "logons",
+    "title_en": "Repeated NPS denials",
+    "title_ru": "Повторные отказы NPS",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.nps-denials"
+      ],
+      "events": [
+        6273
+      ]
+    },
+    "data_needed": [
+      "nps"
+    ],
+    "shown_as": {
+      "en": "NPS denial threshold",
+      "ru": "Порог отказов NPS"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Requires an NPS source and threshold rule outside the beta scope.",
+      "ru": "Нужны источник NPS и пороговое правило вне состава беты."
+    }
+  },
+  {
+    "id": "new-pair",
+    "area": "logons",
+    "title_en": "User signs in on a new computer",
+    "title_ru": "Пользователь вошёл на новом компьютере",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        4624
+      ],
+      "reports": [
+        "ad.new-logon-pairs"
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "New user–computer pairs",
+      "ru": "Новые пары пользователь — компьютер"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "kerberoasting",
+    "area": "tickets",
+    "title_en": "Kerberoasting",
+    "title_ru": "Запрос билетов для подбора паролей служб (Kerberoasting)",
+    "attack": [
+      "T1558.003"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.kerberoasting"
+      ],
+      "events": [
+        4769
+      ],
+      "detail": {
+        "en": "Successful RC4 requests for distinct services.",
+        "ru": "Успешные запросы RC4 к разным службам."
+      }
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "An account requested tickets for many services",
+      "ru": "Учётная запись запросила билеты многих служб"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "asrep",
+    "area": "tickets",
+    "title_en": "AS-REP roasting",
+    "title_ru": "Запрос билета без предварительной проверки (AS-REP roasting)",
+    "attack": [
+      "T1558.004"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.asrep-roasting"
+      ],
+      "events": [
+        4768
+      ],
+      "detail": {
+        "en": "Success with PreAuthType 0.",
+        "ru": "Успех при PreAuthType 0."
+      }
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Ticket requested for an account without pre-authentication",
+      "ru": "Запрошен билет учётной записи без проверки пароля"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "preauth",
+    "area": "tickets",
+    "title_en": "Kerberos pre-authentication disabled",
+    "title_ru": "Отключена предварительная проверка Kerberos",
+    "attack": [
+      "T1558.004"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.ad-preauth-disabled"
+      ],
+      "checks": [
+        "users.kerberos_no_preauth",
+        "user.kerberos_no_preauth"
+      ],
+      "attributes": [
+        "userAccountControl"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Kerberos pre-authentication is disabled on an account",
+      "ru": "У учётной записи отключена предварительная аутентификация Kerberos"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "golden-ticket",
+    "area": "tickets",
+    "title_en": "Forged Kerberos ticket (Golden Ticket)",
+    "title_ru": "Поддельный билет Kerberos (Golden Ticket)",
+    "attack": [
+      "T1558.001"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No check for forged ticket-granting tickets.",
+      "ru": "Нет проверки подлинности билетов TGT."
+    }
+  },
+  {
+    "id": "silver-ticket",
+    "area": "tickets",
+    "title_en": "Forged service ticket (Silver Ticket)",
+    "title_ru": "Поддельный билет службы (Silver Ticket)",
+    "attack": [
+      "T1558.002"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No validation against service-side logons.",
+      "ru": "Нет сверки с входами на стороне службы."
+    }
+  },
+  {
+    "id": "overpass",
+    "area": "tickets",
+    "title_en": "Overpass-the-hash",
+    "title_ru": "Получение билета по хешу пароля (Overpass-the-hash)",
+    "attack": [
+      "T1550.002"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "192a0330-c20b-4356-90b6-7b7049ae0b87"
+      ],
+      "events": [
+        4624
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Successful Overpass the Hash Attempt",
+      "ru": "Возможное получение билета по хешу"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Sigma matches a logon pattern. It cannot establish how the ticket was obtained.",
+      "ru": "Sigma ищет признаки во входе. Способ получения билета не установлен."
+    }
+  },
+  {
+    "id": "pass-hash",
+    "area": "tickets",
+    "title_en": "Pass-the-hash",
+    "title_ru": "Вход по хешу пароля (Pass-the-hash)",
+    "attack": [
+      "T1550.002"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "8eef149c-bd26-49f2-9e5a-9b00e3af499b"
+      ],
+      "events": [
+        4624
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Pass the Hash Activity 2",
+      "ru": "Возможный вход по хешу пароля"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Sigma matches logon fields only. No proof of hash reuse.",
+      "ru": "Sigma проверяет только поля входа. Повторное использование хеша не доказано."
+    }
+  },
+  {
+    "id": "pass-ticket",
+    "area": "tickets",
+    "title_en": "Pass-the-ticket",
+    "title_ru": "Использование чужого билета Kerberos (Pass-the-ticket)",
+    "attack": [
+      "T1550.003"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "dc_security",
+      "workstation"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No ticket replay correlation.",
+      "ru": "Нет сопоставления повторного использования билетов."
+    }
+  },
+  {
+    "id": "kerberos-relay",
+    "area": "tickets",
+    "title_en": "Local Kerberos relay over LDAP",
+    "title_ru": "Пересылка Kerberos через LDAP на том же компьютере",
+    "attack": [
+      "T1548"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "749c9f5e-b353-4b90-a9c1-05243357ca4b"
+      ],
+      "events": [
+        4624
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Potential Privilege Escalation via Local Kerberos Relay over LDAP",
+      "ru": "Возможное повышение прав через пересылку Kerberos по LDAP"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Sigma checks the logon pattern only.",
+      "ru": "Sigma проверяет только признаки входа."
+    }
+  },
+  {
+    "id": "ntlm-relay",
+    "area": "tickets",
+    "title_en": "NTLM relay",
+    "title_ru": "Пересылка NTLM",
+    "attack": [
+      "T1557.001"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        4022,
+        4023,
+        4030,
+        4031,
+        4032,
+        4033,
+        8004
+      ],
+      "reports": [
+        "ad.infrastructure"
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "NTLM",
+      "ru": "NTLM"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "The NTLM report shows negotiated signing where available. No relay correlation.",
+      "ru": "Отчёт NTLM показывает согласование подписи при наличии сведений. Пересылка не определяется."
+    }
+  },
+  {
+    "id": "ntlmv1",
+    "area": "tickets",
+    "title_en": "NTLMv1 authentication",
+    "title_ru": "Вход по NTLMv1",
+    "attack": [],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "The NTLM signing report does not identify version 1.",
+      "ru": "Отчёт о подписи NTLM не выделяет версию 1."
+    }
+  },
+  {
+    "id": "unconstrained",
+    "area": "tickets",
+    "title_en": "Unconstrained delegation abuse",
+    "title_ru": "Злоупотребление неограниченным делегированием",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "computers.unconstrained_delegation",
+        "ad_hardening.unconstrained",
+        "computer.unconstrained_delegation"
+      ],
+      "attributes": [
+        "userAccountControl"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Unconstrained delegation",
+      "ru": "Неограниченное делегирование"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Checks delegation settings only. No detection of their misuse.",
+      "ru": "Проверяются настройки делегирования. Злоупотребление правами не определяется."
+    }
+  },
+  {
+    "id": "constrained",
+    "area": "tickets",
+    "title_en": "Constrained delegation abuse",
+    "title_ru": "Злоупотребление ограниченным делегированием",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.constrained"
+      ],
+      "attributes": [
+        "msDS-AllowedToDelegateTo"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Review delegation to sensitive services",
+      "ru": "Проверить делегирование на чувствительные службы"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Checks delegation settings only. No detection of their misuse.",
+      "ru": "Проверяются настройки делегирования. Злоупотребление правами не определяется."
+    }
+  },
+  {
+    "id": "rbcd",
+    "area": "tickets",
+    "title_en": "Resource-based delegation abuse (RBCD)",
+    "title_ru": "Злоупотребление делегированием на основе ресурсов (RBCD)",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "computers.rbcd"
+      ],
+      "attributes": [
+        "msDS-AllowedToActOnBehalfOfOtherIdentity"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Delegation to this computer",
+      "ru": "Делегирование на этот компьютер"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Checks delegation settings only. No detection of their misuse.",
+      "ru": "Проверяются настройки делегирования. Злоупотребление правами не определяется."
+    }
+  },
+  {
+    "id": "dcsync",
+    "area": "directory",
+    "title_en": "Directory replication by a non-DC (DCSync)",
+    "title_ru": "Репликация с узла, который не является контроллером (DCSync)",
+    "attack": [
+      "T1003.006"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dcsync"
+      ],
+      "events": [
+        4662
+      ],
+      "detail": {
+        "en": "No drill because of risk to the DC pair.",
+        "ru": "Испытание не проводилось из-за риска для пары контроллеров."
+      },
+      "attributes": [
+        "userAccountControl",
+        "primaryGroupID"
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Directory replication requested by a non-domain controller",
+      "ru": "Репликация каталога запрошена не контроллером домена"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dcshadow",
+    "area": "directory",
+    "title_en": "Rogue domain controller (DCShadow)",
+    "title_ru": "Подставной контроллер домена (DCShadow)",
+    "attack": [
+      "T1207"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        4930
+      ],
+      "reports": [
+        "ad.infrastructure"
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Replication",
+      "ru": "Репликация"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Replication source changes are visible. No rogue controller identification.",
+      "ru": "Видна смена источника репликации. Подставной контроллер не определяется."
+    }
+  },
+  {
+    "id": "adminsdholder",
+    "area": "directory",
+    "title_en": "AdminSDHolder or SDProp abuse",
+    "title_ru": "Подмена прав через AdminSDHolder или SDProp",
+    "attack": [
+      "T1098"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "ad_snapshot",
+      "dc_security"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No comparison of protected permissions with AdminSDHolder.",
+      "ru": "Нет сверки защищённых разрешений с AdminSDHolder."
+    }
+  },
+  {
+    "id": "sid-history",
+    "area": "directory",
+    "title_en": "SID history injection",
+    "title_ru": "Внедрение SID в историю учётной записи",
+    "attack": [
+      "T1134.005"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "dc_security",
+      "ad_snapshot"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No rule for additions to sIDHistory.",
+      "ru": "Нет правила для добавлений в sIDHistory."
+    }
+  },
+  {
+    "id": "shadow-credentials",
+    "area": "directory",
+    "title_en": "Shadow Credentials",
+    "title_ru": "Добавление скрытых ключей входа (Shadow Credentials)",
+    "attack": [
+      "T1098"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No rule for changes to msDS-KeyCredentialLink.",
+      "ru": "Нет правила для изменений msDS-KeyCredentialLink."
+    }
+  },
+  {
+    "id": "krbtgt",
+    "area": "directory",
+    "title_en": "Overdue krbtgt password reset",
+    "title_ru": "Просроченная смена пароля krbtgt",
+    "attack": [],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No check of the two krbtgt resets or their spacing.",
+      "ru": "Нет проверки двух смен пароля krbtgt и интервала между ними."
+    }
+  },
+  {
+    "id": "dpapi-key",
+    "area": "directory",
+    "title_en": "Possible theft of the domain DPAPI backup key",
+    "title_ru": "Возможная кража резервного ключа DPAPI домена",
+    "attack": [
+      "T1555"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-dpapi-backup-key"
+      ],
+      "events": [
+        4662
+      ],
+      "detail": {
+        "en": "Read access only. No drill because of risk to the DC pair.",
+        "ru": "Фиксируется чтение. Испытание не проводилось из-за риска для пары контроллеров."
+      }
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Domain DPAPI backup key was read",
+      "ru": "Прочитан резервный ключ DPAPI домена"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dpapi-recovery",
+    "area": "directory",
+    "title_en": "DPAPI backup or recovery attempts",
+    "title_ru": "Попытки резервирования или восстановления DPAPI",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        4692,
+        4693
+      ],
+      "reports": [
+        "ad.infrastructure"
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "DPAPI",
+      "ru": "DPAPI"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Hourly counts only. Actor and target are unavailable.",
+      "ru": "Только число операций за час. Исполнитель и объект не указаны."
+    }
+  },
+  {
+    "id": "new-admin",
+    "area": "directory",
+    "title_en": "New account immediately added to administrators",
+    "title_ru": "Новую учётную запись сразу добавили в администраторы",
+    "attack": [
+      "T1136.002",
+      "T1098.007"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.new-account-admin"
+      ],
+      "events": [
+        4720,
+        4728,
+        4732,
+        4756
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "New account added to an administrators group shortly after creation",
+      "ru": "Новая учётная запись сразу добавлена в группу администраторов"
+    },
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-18",
+      "en": "New account added to Domain Admins.",
+      "ru": "Новая учётная запись в группе «Администраторы домена».",
+      "round": 5
+    }
+  },
+  {
+    "id": "admin-member",
+    "area": "directory",
+    "title_en": "New privileged group member",
+    "title_ru": "Новый участник привилегированной группы",
+    "attack": [
+      "T1098.007"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.privileged-group-addition",
+        "security.privileged_group_member_added"
+      ],
+      "checks": [
+        "users.new_privileged"
+      ],
+      "events": [
+        4728,
+        4732,
+        4756
+      ],
+      "attributes": [
+        "member"
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "An account was added to an administrators group",
+      "ru": "Учётную запись добавили в группу администраторов"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "brief-member",
+    "area": "directory",
+    "title_en": "Brief membership in a monitored group",
+    "title_ru": "Кратковременное членство в контролируемой группе",
+    "attack": [
+      "T1098.007"
+    ],
+    "how_sli_sees_it": {
+      "checks": [
+        "user.temporary_membership"
+      ],
+      "events": [
+        4728,
+        4729,
+        4732,
+        4733,
+        4756,
+        4757
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Brief membership in monitored groups",
+      "ru": "Краткое членство в контрольных группах"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "gpo-change",
+    "area": "directory",
+    "title_en": "Group Policy changed or misused",
+    "title_ru": "Изменение групповой политики или злоупотребление ею",
+    "attack": [
+      "T1484.001"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        5136,
+        5137,
+        5141
+      ],
+      "attributes": [
+        "gPLink",
+        "gPOptions",
+        "versionNumber"
+      ],
+      "reports": [
+        "security.events.chains",
+        "ad.gpo.v2"
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Domain changes / Group policies",
+      "ru": "Изменения в домене / Групповые политики"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Changes and permissions are visible. No verdict on malicious intent.",
+      "ru": "Видны изменения и права. Вредоносность изменения не определяется."
+    }
+  },
+  {
+    "id": "laps-read",
+    "area": "directory",
+    "title_en": "LAPS password read",
+    "title_ru": "Чтение пароля LAPS",
+    "attack": [
+      "T1552"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "LAPS checks cover deployment and expiry only.",
+      "ru": "Проверки LAPS охватывают только внедрение и срок действия."
+    }
+  },
+  {
+    "id": "reset",
+    "area": "directory",
+    "title_en": "Account password reset attempt",
+    "title_ru": "Попытка сброса пароля учётной записи",
+    "attack": [
+      "T1098"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        4724
+      ],
+      "reports": [
+        "security.events.chains"
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Domain changes",
+      "ru": "Изменения в домене"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "deletion",
+    "area": "directory",
+    "title_en": "Account deleted",
+    "title_ru": "Удаление учётной записи",
+    "attack": [
+      "T1531"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        4726
+      ],
+      "reports": [
+        "security.events.chains"
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Domain changes",
+      "ru": "Изменения в домене"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "template",
+    "area": "certificates",
+    "title_en": "Certificate template changed",
+    "title_ru": "Изменён шаблон сертификата",
+    "attack": [
+      "T1649"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        5136
+      ],
+      "reports": [
+        "security.events.chains"
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Certificate template change",
+      "ru": "Изменение шаблона сертификата"
+    },
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-18",
+      "en": "Template change, event 5136.",
+      "ru": "Изменение шаблона, событие 5136.",
+      "round": 5
+    }
+  },
+  {
+    "id": "issuance",
+    "area": "certificates",
+    "title_en": "Certificate issued",
+    "title_ru": "Выдача сертификата",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        4886,
+        4887
+      ],
+      "reports": [
+        "events.journal"
+      ]
+    },
+    "data_needed": [
+      "ca_security"
+    ],
+    "shown_as": {
+      "en": "Event journal",
+      "ru": "Журнал событий"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Delivery verified on 2026-12-18. Journal row fixed in #975/#978. Awaiting round 10.",
+      "ru": "18.12.2026 доставка подтверждена. Строка журнала исправлена в #975/#978. Нужна проверка в раунде 10."
+    }
+  },
+  {
+    "id": "revocation",
+    "area": "certificates",
+    "title_en": "Certificate revoked",
+    "title_ru": "Отзыв сертификата",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        4870
+      ],
+      "reports": [
+        "events.journal"
+      ]
+    },
+    "data_needed": [
+      "ca_security"
+    ],
+    "shown_as": {
+      "en": "Event journal",
+      "ru": "Журнал событий"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Delivery verified on 2026-12-18. Journal row fixed in #975/#978. Awaiting round 10.",
+      "ru": "18.12.2026 доставка подтверждена. Строка журнала исправлена в #975/#978. Нужна проверка в раунде 10."
+    }
+  },
+  {
+    "id": "esc1",
+    "area": "certificates",
+    "title_en": "ESC1 · Applicant chooses another identity",
+    "title_ru": "ESC1 · Заявитель указывает чужое имя",
+    "attack": [
+      "T1649"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No check of subject choice, enrolment rights and authentication uses together.",
+      "ru": "Нет совместной проверки выбора имени, прав выдачи и назначения сертификата."
+    }
+  },
+  {
+    "id": "esc2",
+    "area": "certificates",
+    "title_en": "ESC2 · Certificate usable for any purpose",
+    "title_ru": "ESC2 · Сертификат для любой цели",
+    "attack": [
+      "T1649"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No check of unrestricted template uses and enrolment rights.",
+      "ru": "Нет проверки неограниченного назначения шаблона и прав выдачи."
+    }
+  },
+  {
+    "id": "esc3",
+    "area": "certificates",
+    "title_en": "ESC3 · Enrolment on behalf of another user",
+    "title_ru": "ESC3 · Выдача от имени другого пользователя",
+    "attack": [
+      "T1649"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No evaluation of enrolment agent restrictions.",
+      "ru": "Нет оценки ограничений агента регистрации."
+    }
+  },
+  {
+    "id": "esc4",
+    "area": "certificates",
+    "title_en": "ESC4 · Excessive rights to edit templates",
+    "title_ru": "ESC4 · Избыточные права на изменение шаблонов",
+    "attack": [
+      "T1649"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No template permission analysis.",
+      "ru": "Права на шаблоны не анализируются."
+    }
+  },
+  {
+    "id": "esc5",
+    "area": "certificates",
+    "title_en": "ESC5 · Excessive rights over certificate infrastructure",
+    "title_ru": "ESC5 · Избыточные права на объекты инфраструктуры сертификатов",
+    "attack": [
+      "T1649"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No check of permissions on PKI objects.",
+      "ru": "Нет проверки прав на объекты PKI."
+    }
+  },
+  {
+    "id": "esc6",
+    "area": "certificates",
+    "title_en": "ESC6 · CA accepts applicant-supplied alternative names",
+    "title_ru": "ESC6 · Центр сертификации принимает альтернативные имена заявителя",
+    "attack": [
+      "T1649"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "ca_config"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "CA policy flags are not evaluated.",
+      "ru": "Параметры политики центра сертификации не проверяются."
+    }
+  },
+  {
+    "id": "esc7",
+    "area": "certificates",
+    "title_en": "ESC7 · Excessive CA management rights",
+    "title_ru": "ESC7 · Избыточные права на управление центром сертификации",
+    "attack": [
+      "T1649"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "ca_config"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "CA roles and permissions are not evaluated.",
+      "ru": "Роли и права центра сертификации не проверяются."
+    }
+  },
+  {
+    "id": "esc8",
+    "area": "certificates",
+    "title_en": "ESC8 · NTLM relay to web enrolment",
+    "title_ru": "ESC8 · Пересылка NTLM в веб-службу выдачи сертификатов",
+    "attack": [
+      "T1557.001",
+      "T1649"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "ca_config"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No check of endpoint protection or relay correlation.",
+      "ru": "Нет проверки защиты веб-службы и выявления пересылки."
+    }
+  },
+  {
+    "id": "dc-service",
+    "area": "dc",
+    "title_en": "New service on a DC",
+    "title_ru": "Новая служба на контроллере",
+    "attack": [
+      "T1543.003"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "security.dc_service_installed"
+      ],
+      "events": [
+        4697,
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "New service on a domain controller",
+      "ru": "На контроллере домена появилась новая служба"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dc-task",
+    "area": "dc",
+    "title_en": "New scheduled task on a DC",
+    "title_ru": "Новое задание на контроллере",
+    "attack": [
+      "T1053.005"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "security.dc_scheduled_task_created"
+      ],
+      "events": [
+        4698
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "New scheduled task on a domain controller",
+      "ru": "На контроллере домена появилась новая задача"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "audit-change",
+    "area": "dc",
+    "title_en": "Audit policy changed",
+    "title_ru": "Изменение политики аудита",
+    "attack": [
+      "T1685"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "security.audit_controls_changed"
+      ],
+      "events": [
+        4719
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Windows audit policy changed",
+      "ru": "Изменена политика аудита Windows"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "audit-disabled",
+    "area": "dc",
+    "title_en": "Audit settings removed",
+    "title_ru": "Отключение аудита",
+    "attack": [
+      "T1685"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.audit-disabled"
+      ],
+      "events": [
+        4719
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Auditing was turned off on a computer",
+      "ru": "На компьютере отключили аудит"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "security-cleared",
+    "area": "dc",
+    "title_en": "Security log cleared",
+    "title_ru": "Очистка журнала безопасности",
+    "attack": [
+      "T1685.005"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.security-log-cleared"
+      ],
+      "sigma": [
+        "d99b79d2-0a6f-4f46-ad8b-260b6e17f982"
+      ],
+      "events": [
+        1102,
+        104
+      ],
+      "detail": {
+        "en": "System 104 must name Security.",
+        "ru": "В событии 104 журнала System должен быть указан Security."
+      }
+    },
+    "data_needed": [
+      "dc_security",
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Security log cleared",
+      "ru": "Журнал безопасности очищен"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "agent-stopped",
+    "area": "dc",
+    "title_en": "SLI agent stopped or disabled",
+    "title_ru": "Остановка или отключение агента SLI",
+    "attack": [
+      "T1685"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.agent-tamper"
+      ],
+      "events": [
+        7036,
+        7040,
+        7045,
+        4688,
+        4104
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "The SLI agent was stopped or disabled",
+      "ru": "Агент SLI остановлен или отключён"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "agent-silent",
+    "area": "dc",
+    "title_en": "SLI stops reporting after a dangerous event",
+    "title_ru": "Агент SLI перестал передавать данные после опасного события",
+    "attack": [
+      "T1685"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.agent-silenced"
+      ],
+      "events": [
+        1102,
+        104,
+        4719,
+        4688,
+        4104
+      ],
+      "attributes": [
+        "heartbeat"
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "SLI delivery stopped after a dangerous event",
+      "ru": "SLI замолчал после опасного события"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "adws-client",
+    "area": "dc",
+    "title_en": "New ADWS client or burst of connections",
+    "title_ru": "Новый клиент ADWS или всплеск подключений",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-adws-client"
+      ],
+      "events": [
+        5156
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "New ADWS client on controller …",
+      "ru": "Новый клиент ADWS на контроллере …"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dsrm-password",
+    "area": "dc",
+    "title_en": "Attempt to reset the recovery administrator password",
+    "title_ru": "Попытка сброса пароля администратора восстановления",
+    "attack": [
+      "T1098"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-dsrm-password"
+      ],
+      "events": [
+        4794
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "DSRM administrator password reset attempted",
+      "ru": "Попытка сменить пароль администратора DSRM"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "log-cleared",
+    "area": "dc",
+    "title_en": "Windows log other than Security cleared",
+    "title_ru": "Очистка журнала Windows, кроме Security",
+    "attack": [
+      "T1685.005"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-log-cleared"
+      ],
+      "events": [
+        104
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Windows event log cleared",
+      "ru": "Очищен журнал Windows"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "task-updated",
+    "area": "dc",
+    "title_en": "Scheduled task changed",
+    "title_ru": "Изменение задания планировщика",
+    "attack": [
+      "T1053.005"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-task-updated"
+      ],
+      "events": [
+        4702
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Scheduled task updated",
+      "ru": "Изменено задание планировщика"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "security-log-full",
+    "area": "dc",
+    "title_en": "Security log full",
+    "title_ru": "Журнал безопасности заполнен",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-security-log-full"
+      ],
+      "events": [
+        1104
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Security log full",
+      "ru": "Журнал безопасности заполнен"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "eventlog-error",
+    "area": "dc",
+    "title_en": "Event logging failed",
+    "title_ru": "Ошибка записи события",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-eventlog-error"
+      ],
+      "events": [
+        1108
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Event logging service error",
+      "ru": "Ошибка записи события Windows"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "audit-loss",
+    "area": "dc",
+    "title_en": "Audit records lost",
+    "title_ru": "Потеря записей аудита",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-audit-loss"
+      ],
+      "events": [
+        4612
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Audit records lost",
+      "ru": "Потеряны записи аудита"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "audit-recovery",
+    "area": "dc",
+    "title_en": "Audit resumed after a failure",
+    "title_ru": "Аудит возобновился после сбоя",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-audit-recovery"
+      ],
+      "events": [
+        4621
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Recovery after audit failure",
+      "ru": "Восстановление после сбоя аудита"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "audit-fail-disabled",
+    "area": "dc",
+    "title_en": "Shutdown on audit failure disabled",
+    "title_ru": "Отключена остановка системы при сбое аудита",
+    "attack": [
+      "T1685"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-audit-fail-disabled"
+      ],
+      "events": [
+        4906
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "CrashOnAuditFail disabled",
+      "ru": "Отключён CrashOnAuditFail"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "right-assigned",
+    "area": "dc",
+    "title_en": "User right granted",
+    "title_ru": "Назначение системного права",
+    "attack": [
+      "T1098"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-right-assigned"
+      ],
+      "events": [
+        4704
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "User right assigned",
+      "ru": "Назначено системное право"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "right-removed",
+    "area": "dc",
+    "title_en": "User right removed",
+    "title_ru": "Отзыв системного права",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-right-removed"
+      ],
+      "events": [
+        4705
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "User right removed",
+      "ru": "Снято системное право"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "forest-entry-added",
+    "area": "dc",
+    "title_en": "Trusted forest entry added",
+    "title_ru": "Добавлена запись доверенного леса",
+    "attack": [
+      "T1484.002"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-forest-entry-added"
+      ],
+      "events": [
+        4865
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Trusted forest entry added",
+      "ru": "Добавлена запись о доверенном лесе"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "forest-entry-removed",
+    "area": "dc",
+    "title_en": "Trusted forest entry removed",
+    "title_ru": "Удалена запись доверенного леса",
+    "attack": [
+      "T1484.002"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-forest-entry-removed"
+      ],
+      "events": [
+        4866
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Trusted forest entry removed",
+      "ru": "Удалена запись о доверенном лесе"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "forest-entry-changed",
+    "area": "dc",
+    "title_en": "Trusted forest entry changed",
+    "title_ru": "Изменена запись доверенного леса",
+    "attack": [
+      "T1484.002"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-forest-entry-changed"
+      ],
+      "events": [
+        4867
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Trusted forest entry changed",
+      "ru": "Изменена запись о доверенном лесе"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sacl-changed",
+    "area": "dc",
+    "title_en": "Object auditing changed",
+    "title_ru": "Изменение аудита объекта",
+    "attack": [
+      "T1685"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-sacl-changed"
+      ],
+      "events": [
+        4907
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Object audit settings changed",
+      "ru": "Изменён аудит объекта"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "user-audit-changed",
+    "area": "dc",
+    "title_en": "Per-user auditing changed",
+    "title_ru": "Изменение аудита пользователя",
+    "attack": [
+      "T1685"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-user-audit-changed"
+      ],
+      "events": [
+        4912
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Per-user audit policy changed",
+      "ru": "Изменена политика аудита пользователя"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "time-changed",
+    "area": "dc",
+    "title_en": "System time changed",
+    "title_ru": "Изменение системного времени",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-time-changed"
+      ],
+      "events": [
+        4616
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "System clock changed",
+      "ru": "Изменено системное время"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "zerologon",
+    "area": "infrastructure",
+    "title_en": "Zerologon (CVE-2020-1472)",
+    "title_ru": "Zerologon (CVE-2020-1472)",
+    "attack": [
+      "T1210"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No Zerologon-specific detector.",
+      "ru": "Нет правила для Zerologon."
+    }
+  },
+  {
+    "id": "printnightmare",
+    "area": "infrastructure",
+    "title_en": "PrintNightmare",
+    "title_ru": "PrintNightmare",
+    "attack": [
+      "T1210"
+    ],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "No print driver exploit detector.",
+      "ru": "Нет правила для эксплуатации уязвимости драйвера печати."
+    }
+  },
+  {
+    "id": "spooler",
+    "area": "infrastructure",
+    "title_en": "Print Spooler running on a DC",
+    "title_ru": "Диспетчер печати запущен на контроллере",
+    "attack": [],
+    "how_sli_sees_it": {},
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {},
+    "status": "not_covered",
+    "gap": {
+      "en": "The DC services check does not test Spooler exposure.",
+      "ru": "Проверка обязательных служб не проверяет запуск диспетчера печати."
+    }
+  },
+  {
+    "id": "patch",
+    "area": "infrastructure",
+    "title_en": "Missing DC security update",
+    "title_ru": "Отсутствует обновление безопасности контроллера",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.security_updates"
+      ],
+      "attributes": [
+        "dc_patch"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Domain controller security updates",
+      "ru": "Обновления безопасности контроллера"
+    },
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-18",
+      "en": "Stand, missing November update.",
+      "ru": "Стенд, отсутствует ноябрьское обновление."
+    }
+  },
+  {
+    "id": "domain-score",
+    "area": "infrastructure",
+    "title_en": "Weak AD settings across domain controllers",
+    "title_ru": "Небезопасные настройки AD на контроллерах домена",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "ad-controls-v1"
+      ],
+      "attributes": [
+        "domain_posture",
+        "domain_health"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Verified AD settings score",
+      "ru": "Оценка проверенных настроек AD"
+    },
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-18",
+      "en": "Score on two DCs.",
+      "ru": "Оценка по двум контроллерам.",
+      "round": 4
+    }
+  },
+  {
+    "id": "ldap-signing",
+    "area": "infrastructure",
+    "title_en": "LDAP signing not required",
+    "title_ru": "Подпись LDAP не обязательна",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "domain.ldap_signing"
+      ],
+      "attributes": [
+        "ldap_signing_requirement"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "LDAP signing requirement",
+      "ru": "Требование подписывания LDAP"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "ldap-binding",
+    "area": "infrastructure",
+    "title_en": "LDAP channel binding not enforced",
+    "title_ru": "Не требуется привязка канала LDAP",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "domain.ldap_channel_binding"
+      ],
+      "attributes": [
+        "ldap_channel_binding_requirement"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "LDAP channel binding requirement",
+      "ru": "Привязка канала LDAP"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "ldap-binds",
+    "area": "infrastructure",
+    "title_en": "Unprotected LDAP binds",
+    "title_ru": "Незащищённые подключения LDAP",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        2887,
+        2889
+      ],
+      "reports": [
+        "ad.infrastructure",
+        "events.journal"
+      ],
+      "detail": {
+        "en": "2887 in the journal, 2889 in the LDAP audit.",
+        "ru": "2887 в журнале событий, 2889 в аудите LDAP."
+      }
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "LDAP audit",
+      "ru": "Аудит LDAP"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "ldap-cbt",
+    "area": "infrastructure",
+    "title_en": "Missing or invalid LDAP channel binding",
+    "title_ru": "Нет привязки канала LDAP или она неверна",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        3039,
+        3074,
+        3075
+      ],
+      "reports": [
+        "ad.infrastructure"
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "LDAP audit",
+      "ru": "Аудит LDAP"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "smb-signing",
+    "area": "infrastructure",
+    "title_en": "SMB signing not required",
+    "title_ru": "Подпись SMB не обязательна",
+    "attack": [],
+    "how_sli_sees_it": {
+      "attributes": [
+        "RequireSecuritySignature"
+      ],
+      "reports": [
+        "ad.gpo.v2"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Group policies",
+      "ru": "Групповые политики"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "GPO values only. No check of effective SMB signing on each host.",
+      "ru": "Видны параметры групповых политик. Нет проверки действующих требований на каждом узле."
+    }
+  },
+  {
+    "id": "dc-advertising",
+    "area": "infrastructure",
+    "title_en": "DC fails to advertise its services",
+    "title_ru": "Контроллер не объявляет свои службы",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.advertising"
+      ],
+      "attributes": [
+        "advertising_state"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Controller advertising",
+      "ru": "Объявление контроллера"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dc-connectivity",
+    "area": "infrastructure",
+    "title_en": "DC connectivity failure",
+    "title_ru": "Нарушена связь с контроллером",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.connectivity"
+      ],
+      "attributes": [
+        "connectivity_state"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Controller connectivity",
+      "ru": "Связь с контроллером"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dc-services",
+    "area": "infrastructure",
+    "title_en": "Required DC service unavailable",
+    "title_ru": "Недоступна обязательная служба контроллера",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.services"
+      ],
+      "attributes": [
+        "services_state"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Required services",
+      "ru": "Обязательные службы"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dc-sysvol",
+    "area": "infrastructure",
+    "title_en": "SYSVOL unavailable",
+    "title_ru": "SYSVOL недоступен",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.sysvol"
+      ],
+      "attributes": [
+        "sysvol_state"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Group Policy share",
+      "ru": "Общая папка групповых политик"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dc-netlogon",
+    "area": "infrastructure",
+    "title_en": "NETLOGON unavailable",
+    "title_ru": "NETLOGON недоступен",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.netlogon"
+      ],
+      "attributes": [
+        "netlogon_state"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Sign-in scripts share",
+      "ru": "Общая папка сценариев входа"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dc-dns",
+    "area": "infrastructure",
+    "title_en": "DC DNS failure",
+    "title_ru": "Сбой DNS контроллера",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.dns"
+      ],
+      "attributes": [
+        "dns_state"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "DNS",
+      "ru": "DNS"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dc-replication",
+    "area": "infrastructure",
+    "title_en": "DC replication failure",
+    "title_ru": "Сбой репликации контроллера",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.replication"
+      ],
+      "attributes": [
+        "replication_state"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Replication state",
+      "ru": "Состояние репликации"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "This check only identifies domains with one DC. Link checks show failures.",
+      "ru": "Эта проверка выделяет домены с одним контроллером. Сбои видны в проверках связей."
+    }
+  },
+  {
+    "id": "replication-state",
+    "area": "infrastructure",
+    "title_en": "Unhealthy replication link",
+    "title_ru": "Нарушена связь репликации",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "replication.state"
+      ],
+      "attributes": [
+        "replication_state"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Replication state",
+      "ru": "Состояние репликации"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "replication-result-code",
+    "area": "infrastructure",
+    "title_en": "Last replication failed",
+    "title_ru": "Последняя репликация завершилась ошибкой",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "replication.result_code"
+      ],
+      "attributes": [
+        "last_replication_result"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Last replication result code",
+      "ru": "Код последней репликации"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "replication-consecutive-failures",
+    "area": "infrastructure",
+    "title_en": "Repeated replication failures",
+    "title_ru": "Повторные сбои репликации",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "replication.consecutive_failures"
+      ],
+      "attributes": [
+        "consecutive_failure_count"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Consecutive replication failures",
+      "ru": "Последовательные ошибки репликации"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "replication-last-success-freshness",
+    "area": "infrastructure",
+    "title_en": "Replication overdue",
+    "title_ru": "Давно не было успешной репликации",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "replication.last_success_freshness"
+      ],
+      "attributes": [
+        "last_replication_success_utc"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Last successful replication freshness",
+      "ru": "Свежесть успешной репликации"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "domain-functional-level",
+    "area": "infrastructure",
+    "title_en": "Low domain functional level",
+    "title_ru": "Низкий функциональный уровень домена",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "domain.functional_level"
+      ],
+      "attributes": [
+        "domain_mode"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Domain functional level",
+      "ru": "Функциональный уровень домена"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "forest-functional-level",
+    "area": "infrastructure",
+    "title_en": "Low forest functional level",
+    "title_ru": "Низкий функциональный уровень леса",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "forest.functional_level"
+      ],
+      "attributes": [
+        "forest_mode"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Forest functional level",
+      "ru": "Функциональный уровень леса"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "password-minimum-length",
+    "area": "infrastructure",
+    "title_en": "Short passwords allowed",
+    "title_ru": "Разрешены короткие пароли",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "password.minimum_length"
+      ],
+      "attributes": [
+        "password_min_length"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Minimum password length",
+      "ru": "Минимальная длина пароля"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "password-history-length",
+    "area": "infrastructure",
+    "title_en": "Passwords can be reused too soon",
+    "title_ru": "Разрешён слишком ранний повтор паролей",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "password.history_length"
+      ],
+      "attributes": [
+        "password_history_length"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Password history",
+      "ru": "История паролей"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "password-minimum-age",
+    "area": "infrastructure",
+    "title_en": "Password can be changed too soon",
+    "title_ru": "Пароль можно сменить слишком рано",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "password.minimum_age"
+      ],
+      "attributes": [
+        "password_min_age"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Minimum password age",
+      "ru": "Минимальный возраст пароля"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "password-maximum-age",
+    "area": "infrastructure",
+    "title_en": "Passwords can remain valid too long",
+    "title_ru": "Слишком долгий срок действия паролей",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "password.maximum_age"
+      ],
+      "attributes": [
+        "password_max_age"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Maximum password age",
+      "ru": "Максимальный возраст пароля"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "password-properties",
+    "area": "infrastructure",
+    "title_en": "Weak password complexity requirements",
+    "title_ru": "Слабые требования к сложности паролей",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "password.properties"
+      ],
+      "attributes": [
+        "password_properties"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Password complexity",
+      "ru": "Сложность пароля"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "password-lockout-duration",
+    "area": "infrastructure",
+    "title_en": "Account lockout too short",
+    "title_ru": "Слишком короткая блокировка учётной записи",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "password.lockout_duration"
+      ],
+      "attributes": [
+        "lockout_duration"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Lockout duration",
+      "ru": "Длительность блокировки"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "password-lockout-observation-window",
+    "area": "infrastructure",
+    "title_en": "Failure counter resets too soon",
+    "title_ru": "Счётчик ошибок сбрасывается слишком рано",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "password.lockout_observation_window"
+      ],
+      "attributes": [
+        "lockout_observation_window"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Reset lockout counter after",
+      "ru": "Сброс счётчика блокировки через"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "lockout-threshold",
+    "area": "infrastructure",
+    "title_en": "Weak or disabled account lockout",
+    "title_ru": "Слабые условия блокировки или блокировка отключена",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "password.lockout_threshold",
+        "ad_hardening.lockout_threshold"
+      ],
+      "attributes": [
+        "lockout_threshold"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Lockout threshold",
+      "ru": "Порог блокировки"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "join-quota",
+    "area": "infrastructure",
+    "title_en": "Users can join computers to the domain",
+    "title_ru": "Пользователи могут добавлять компьютеры в домен",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.machine_account_quota",
+        "domain.machine_account_quota"
+      ],
+      "attributes": [
+        "ms-DS-MachineAccountQuota"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Users can create computer accounts",
+      "ru": "Пользователи могут создавать учётные записи компьютеров"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dc-os",
+    "area": "infrastructure",
+    "title_en": "Unsupported DC operating system",
+    "title_ru": "Неподдерживаемая ОС контроллера",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.operating_system",
+        "dc.operating_system_version"
+      ],
+      "attributes": [
+        "operating_system",
+        "operating_system_version"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Controller operating system",
+      "ru": "Версия ОС контроллера"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "recycle-bin",
+    "area": "infrastructure",
+    "title_en": "AD Recycle Bin disabled",
+    "title_ru": "Корзина AD отключена",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "domain.recycle_bin"
+      ],
+      "attributes": [
+        "recycle_bin_enabled"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Active Directory Recycle Bin",
+      "ru": "Active Directory Recycle Bin"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "State shown without an enforced requirement.",
+      "ru": "Состояние видно, обязательное требование не задано."
+    }
+  },
+  {
+    "id": "trust",
+    "area": "infrastructure",
+    "title_en": "Unsafe domain trust settings",
+    "title_ru": "Небезопасные параметры доверия доменов",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "trust.direction",
+        "trust.type",
+        "trust.attributes"
+      ],
+      "attributes": [
+        "trust_direction",
+        "trust_type",
+        "trust_attributes"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Trust direction",
+      "ru": "Направление доверия"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Direction, type and flags are shown without a safety verdict.",
+      "ru": "Видны направление, тип и флаги доверия без оценки безопасности."
+    }
+  },
+  {
+    "id": "usn",
+    "area": "infrastructure",
+    "title_en": "DC update sequence number rolled back",
+    "title_ru": "Откат номера обновления USN контроллера",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        2095
+      ],
+      "reports": [
+        "ad.infrastructure"
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Replication",
+      "ru": "Репликация"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "stale-replication",
+    "area": "infrastructure",
+    "title_en": "Lingering objects or excessive replication delay",
+    "title_ru": "Устаревшие объекты или слишком долгий перерыв репликации",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        1988,
+        2042
+      ],
+      "reports": [
+        "ad.infrastructure"
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Replication",
+      "ru": "Репликация"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "replication-dns",
+    "area": "infrastructure",
+    "title_en": "Replication partner DNS lookup failed",
+    "title_ru": "Ошибка DNS при поиске партнёра репликации",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        2087,
+        2088
+      ],
+      "reports": [
+        "ad.infrastructure"
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Replication",
+      "ru": "Репликация"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dfs",
+    "area": "infrastructure",
+    "title_en": "DFS replication paused or stopped",
+    "title_ru": "Репликация DFS приостановлена или остановлена",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        4012,
+        2213
+      ],
+      "reports": [
+        "ad.infrastructure"
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Replication",
+      "ru": "Репликация"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "inactive-user",
+    "area": "accounts",
+    "title_en": "Enabled user inactive for over 90 days",
+    "title_ru": "Включённая учётная запись без входов более 90 дней",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.inactive_enabled",
+        "user.inactive_threshold"
+      ],
+      "attributes": [
+        "lastLogonTimestamp",
+        "userAccountControl"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Enabled account inactive over 90 days",
+      "ru": "Включена, не входила больше 90 дней"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "inactive-admin",
+    "area": "accounts",
+    "title_en": "Inactive or disabled privileged account",
+    "title_ru": "Неактивная или отключённая привилегированная учётная запись",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.inactive_privileged",
+        "ad_hardening.inactive_privileged"
+      ],
+      "attributes": [
+        "lastLogonTimestamp",
+        "userAccountControl",
+        "member"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Disabled or inactive privileged account",
+      "ru": "Привилегированная отключена или неактивна"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "reversible",
+    "area": "accounts",
+    "title_en": "Password stored with reversible encryption",
+    "title_ru": "Обратимое шифрование пароля",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.reversible_password"
+      ],
+      "attributes": [
+        "userAccountControl"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Reversible password encryption",
+      "ru": "Обратимое шифрование пароля"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "no-password",
+    "area": "accounts",
+    "title_en": "Account does not require a password",
+    "title_ru": "Учётной записи не нужен пароль",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.password_not_required",
+        "user.password_not_required"
+      ],
+      "attributes": [
+        "userAccountControl"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Password not required",
+      "ru": "Пароль не требуется"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "locked",
+    "area": "accounts",
+    "title_en": "Account locked out",
+    "title_ru": "Учётная запись заблокирована",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.locked_out",
+        "user.locked_out"
+      ],
+      "attributes": [
+        "lockoutTime"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Locked accounts",
+      "ru": "Блокировки учётных записей"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "old-password",
+    "area": "accounts",
+    "title_en": "Password unchanged for over a year",
+    "title_ru": "Пароль не менялся больше года",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.old_password",
+        "user.password_age"
+      ],
+      "attributes": [
+        "pwdLastSet"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Password older than one year",
+      "ru": "Пароль не менялся больше года"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "no-expiry",
+    "area": "accounts",
+    "title_en": "Password never expires",
+    "title_ru": "Бессрочный пароль",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.password_never_expires",
+        "user.password_never_expires"
+      ],
+      "attributes": [
+        "userAccountControl"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Non-expiring password",
+      "ru": "Пароль без срока действия"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "admin-password",
+    "area": "accounts",
+    "title_en": "Privileged password never expires",
+    "title_ru": "Бессрочный пароль администратора",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.privileged_password_never_expires",
+        "ad_hardening.privileged_nonexpiring",
+        "user.privileged_password_never_expires"
+      ],
+      "attributes": [
+        "userAccountControl",
+        "member"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Non-expiring privileged password",
+      "ru": "Пароль привилегированной учётной записи без срока действия"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "admin-size",
+    "area": "accounts",
+    "title_en": "Too many administrators",
+    "title_ru": "Слишком много администраторов",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.admin_group_size"
+      ],
+      "attributes": [
+        "member"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Administrative groups have too many members",
+      "ru": "Слишком много участников административных групп"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "spn",
+    "area": "accounts",
+    "title_en": "Service name on a user account",
+    "title_ru": "Имя службы у учётной записи пользователя",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.spn_users"
+      ],
+      "attributes": [
+        "servicePrincipalName"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "User accounts with SPNs",
+      "ru": "Обычные учётные записи со SPN"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "admin-spn",
+    "area": "accounts",
+    "title_en": "Service name on a privileged account",
+    "title_ru": "Имя службы у привилегированной учётной записи",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "users.spn_privileged",
+        "user.spn_privileged"
+      ],
+      "attributes": [
+        "servicePrincipalName",
+        "member"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "SPN on a privileged account",
+      "ru": "SPN у привилегированной учётной записи"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "rc4",
+    "area": "accounts",
+    "title_en": "Service account supports RC4 without AES",
+    "title_ru": "Учётная запись службы поддерживает RC4 без AES",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.rc4"
+      ],
+      "attributes": [
+        "msDS-SupportedEncryptionTypes",
+        "servicePrincipalName"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Accounts with weak Kerberos encryption risk",
+      "ru": "Учётные записи с риском слабого шифрования Kerberos"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "service-password",
+    "area": "accounts",
+    "title_en": "Service password overdue for rotation",
+    "title_ru": "Просрочена смена пароля службы",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.old_service_password",
+        "user.spn_old_password"
+      ],
+      "attributes": [
+        "servicePrincipalName",
+        "pwdLastSet"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Service account passwords have not been rotated",
+      "ru": "Давно не менялись пароли служебных учётных записей"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "unsupported",
+    "area": "accounts",
+    "title_en": "Computer runs an unsupported OS",
+    "title_ru": "На компьютере установлена неподдерживаемая ОС",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "computers.unsupported_os",
+        "computer.unsupported_os"
+      ],
+      "attributes": [
+        "operatingSystem",
+        "operatingSystemVersion"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "OS outside Microsoft support",
+      "ru": "ОС без поддержки Microsoft"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "new-computer",
+    "area": "accounts",
+    "title_en": "Computer recently joined the domain",
+    "title_ru": "Новый компьютер в домене",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "computers.new_computer"
+      ],
+      "attributes": [
+        "whenCreated"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "New domain computers",
+      "ru": "Новые компьютеры в домене"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "laps-expired",
+    "area": "accounts",
+    "title_en": "Local administrator password overdue for rotation",
+    "title_ru": "Просрочена смена пароля локального администратора",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "computers.laps",
+        "computer.laps_expired"
+      ],
+      "attributes": [
+        "msLAPS-PasswordExpirationTime",
+        "ms-Mcs-AdmPwdExpirationTime"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "LAPS password overdue",
+      "ru": "Пароль LAPS просрочен"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "laps-missing",
+    "area": "accounts",
+    "title_en": "No LAPS expiry metadata",
+    "title_ru": "Нет сведений о сроке пароля LAPS",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.laps"
+      ],
+      "attributes": [
+        "msLAPS-PasswordExpirationTime",
+        "ms-Mcs-AdmPwdExpirationTime"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Review LAPS deployment",
+      "ru": "Проверить развёртывание LAPS"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "no-agent",
+    "area": "accounts",
+    "title_en": "Enabled computer without an SLI agent",
+    "title_ru": "Включённый компьютер без агента SLI",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "computers.no_sli_agent"
+      ],
+      "attributes": [
+        "userAccountControl",
+        "sli_agent"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Enabled computers without an SLI agent",
+      "ru": "Включённые компьютеры без агента SLI"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "inactive-computer",
+    "area": "accounts",
+    "title_en": "Enabled computer inactive for over 90 days",
+    "title_ru": "Включённый компьютер без входов более 90 дней",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "computers.inactive_enabled",
+        "computer.stale_activity"
+      ],
+      "attributes": [
+        "lastLogonTimestamp",
+        "userAccountControl"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Enabled computer inactive over 90 days",
+      "ru": "Включён, не входил больше 90 дней"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "machine-password",
+    "area": "accounts",
+    "title_en": "Computer password older than 60 days",
+    "title_ru": "Пароль компьютера старше 60 дней",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "computers.old_machine_password"
+      ],
+      "attributes": [
+        "pwdLastSet"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Machine password older than 60 days",
+      "ru": "Машинный пароль старше 60 дней"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "expired-password",
+    "area": "accounts",
+    "title_en": "Password expired",
+    "title_ru": "Срок пароля истёк",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "user.password_expired"
+      ],
+      "attributes": [
+        "msDS-UserPasswordExpiryTimeComputed"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Expired password",
+      "ru": "Пароль наблюдался истёкшим"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "uac",
+    "area": "accounts",
+    "title_en": "DES-only encryption or sensitive delegation and password flags",
+    "title_ru": "Только DES или опасные параметры делегирования и пароля",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "user.sensitive_uac_flag"
+      ],
+      "attributes": [
+        "userAccountControl"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "Account flags",
+      "ru": "Флаги учётной записи"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "duplicate-spn",
+    "area": "accounts",
+    "title_en": "Duplicate service names",
+    "title_ru": "Повторяющиеся имена служб",
+    "attack": [],
+    "how_sli_sees_it": {
+      "attributes": [
+        "servicePrincipalName"
+      ],
+      "reports": [
+        "ad.infrastructure"
+      ]
+    },
+    "data_needed": [
+      "ad_snapshot"
+    ],
+    "shown_as": {
+      "en": "SPN collisions",
+      "ru": "Коллизии SPN"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "file-lifecycle",
+    "area": "files",
+    "title_en": "File access and changes on a DC share",
+    "title_ru": "Доступ к файлам и изменения в общей папке контроллера",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        4656,
+        4663,
+        4658,
+        4660,
+        5145
+      ],
+      "reports": [
+        "file-audit.actions"
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "File actions",
+      "ru": "Действия с файлами"
+    },
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-18",
+      "en": "Full file audit lifecycle on a DC.",
+      "ru": "Полный цикл файлового аудита на контроллере.",
+      "round": 7
+    }
+  },
+  {
+    "id": "file-permissions",
+    "area": "files",
+    "title_en": "File permissions changed",
+    "title_ru": "Изменены права на файл",
+    "attack": [
+      "T1222.001"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        4670
+      ],
+      "reports": [
+        "file-audit.permission-changes"
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "Permission changes",
+      "ru": "Изменения доступа"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "write-grant",
+    "area": "files",
+    "title_en": "Everyone can write to a folder",
+    "title_ru": "Группа «Все» может записывать в папку",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.file-acl-broad-write"
+      ],
+      "attributes": [
+        "DACL"
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "Write permissions granted to a broad group",
+      "ru": "Права изменения выданы широкому кругу пользователей"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "file-decoy",
+    "area": "files",
+    "title_en": "Decoy file accessed",
+    "title_ru": "Доступ к файлу-приманке",
+    "attack": [],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.file-decoy"
+      ],
+      "events": [
+        4663
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "Decoy file touched",
+      "ru": "Обращение к файлу-приманке"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "mass-read",
+    "area": "files",
+    "title_en": "Mass file reads or access checks",
+    "title_ru": "Массовое чтение файлов или проверки доступа",
+    "attack": [
+      "T1039"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.mass-file-read"
+      ],
+      "events": [
+        4663
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "Mass file reads or read access checks",
+      "ru": "Массовое чтение файлов или проверка доступа к ним"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "mass-change",
+    "area": "files",
+    "title_en": "Mass file changes or deletions",
+    "title_ru": "Массовое изменение или удаление файлов",
+    "attack": [
+      "T1486"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.file-ransom"
+      ],
+      "events": [
+        4663,
+        4660
+      ],
+      "detail": {
+        "en": "Volume alone cannot confirm encryption.",
+        "ru": "Объём изменений не доказывает шифрование."
+      }
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "Mass file changes",
+      "ru": "Массовое изменение файлов"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "rapid-change",
+    "area": "files",
+    "title_en": "Rapid mass file changes",
+    "title_ru": "Быстрое массовое изменение файлов",
+    "attack": [
+      "T1486"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.file-ransom-fast"
+      ],
+      "events": [
+        4663,
+        4660
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "Rapid mass file changes",
+      "ru": "Быстрые массовые изменения файлов"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "recovery",
+    "area": "files",
+    "title_en": "Commands to delete backups or disable recovery",
+    "title_ru": "Команды удаления резервных копий или отключения восстановления",
+    "attack": [
+      "T1490"
+    ],
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.ransom-precursor"
+      ],
+      "events": [
+        4688,
+        4104
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Ransomware preparation detected",
+      "ru": "Обнаружена подготовка к шифрованию"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "share-change",
+    "area": "files",
+    "title_en": "Network share added, changed or deleted",
+    "title_ru": "Создание, изменение или удаление сетевой папки",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        5142,
+        5143,
+        5144
+      ],
+      "reports": [
+        "file-audit.actions"
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "File actions",
+      "ru": "Действия с файлами"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "file-audit-change",
+    "area": "files",
+    "title_en": "File audit settings changed",
+    "title_ru": "Изменение параметров аудита файлов",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        4907
+      ],
+      "reports": [
+        "file-audit.actions"
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "File actions",
+      "ru": "Действия с файлами"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "smb-spn",
+    "area": "files",
+    "title_en": "SMB service name check failed",
+    "title_ru": "Ошибка проверки имени службы SMB",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        5168
+      ],
+      "reports": [
+        "file-audit.actions"
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "SMB service name check failure (5168)",
+      "ru": "Сбой проверки имени службы SMB (5168)"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "file-denied",
+    "area": "files",
+    "title_en": "File access denied",
+    "title_ru": "Отказ в доступе к файлу",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        4656,
+        5145
+      ],
+      "reports": [
+        "file-audit.access-denials"
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "Access denials",
+      "ru": "Отказы доступа"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "out-of-hours",
+    "area": "files",
+    "title_en": "File access outside working hours",
+    "title_ru": "Доступ к файлам вне рабочего времени",
+    "attack": [],
+    "how_sli_sees_it": {
+      "events": [
+        4663
+      ],
+      "reports": [
+        "file-audit.out-of-hours"
+      ]
+    },
+    "data_needed": [
+      "file_server"
+    ],
+    "shown_as": {
+      "en": "Out of hours",
+      "ru": "Вне рабочего времени"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "lsass",
+    "area": "endpoints",
+    "title_en": "Possible LSASS memory dump",
+    "title_ru": "Возможное сохранение памяти LSASS",
+    "attack": [
+      "T1003.001"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "ffa6861c-4461-4f59-8a41-578c39f3f23e"
+      ],
+      "events": [
+        4688
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Possible LSASS memory dump attempt",
+      "ru": "Возможная попытка снять дамп памяти LSASS"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Sigma checks command-line keywords. Workstation hits do not confirm memory access.",
+      "ru": "Sigma ищет слова в командной строке. Совпадение на станции не подтверждает чтение памяти."
+    }
+  },
+  {
+    "id": "credential-tools",
+    "area": "endpoints",
+    "title_en": "Credential theft tools on workstations",
+    "title_ru": "Средства кражи учётных данных на станциях",
+    "attack": [
+      "T1003"
+    ],
+    "how_sli_sees_it": {
+      "checks": [
+        "C04"
+      ],
+      "sigma": [
+        "ffa6861c-4461-4f59-8a41-578c39f3f23e"
+      ],
+      "events": [
+        4688
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Suspicious process launch",
+      "ru": "Подозрительный запуск"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Suspicious paths and LSASS keywords only. No general tool identification.",
+      "ru": "Проверяются подозрительные пути и слова, связанные с LSASS. Нет общего распознавания инструментов."
+    }
+  },
+  {
+    "id": "system-task",
+    "area": "endpoints",
+    "title_en": "Scheduled task command running as SYSTEM",
+    "title_ru": "Команда настройки задания от имени SYSTEM",
+    "attack": [
+      "T1053.005"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "89ca78fd-b37c-4310-b3d3-81a023f83936"
+      ],
+      "events": [
+        4688
+      ]
+    },
+    "data_needed": [
+      "dc_security",
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Possible scheduled task creation or change as SYSTEM",
+      "ru": "Возможное создание или изменение задачи с запуском от SYSTEM"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "defender-script",
+    "area": "endpoints",
+    "title_en": "PowerShell changes Defender settings",
+    "title_ru": "Изменение параметров Defender через PowerShell",
+    "attack": [
+      "T1685"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "14c71865-6cd3-44ae-adaa-1db923fae5f2"
+      ],
+      "events": [
+        4104
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Tamper Windows Defender - ScriptBlockLogging",
+      "ru": "Изменение Defender через PowerShell"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "hidden-user",
+    "area": "endpoints",
+    "title_en": "Hidden local user created",
+    "title_ru": "Создание скрытой локальной учётной записи",
+    "attack": [
+      "T1136.001"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "7b449a5e-1db5-4dd0-a2dc-4e3a67282538"
+      ],
+      "events": [
+        4720
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Hidden Local User Creation",
+      "ru": "Создание скрытого локального пользователя"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "dollar",
+    "area": "endpoints",
+    "title_en": "Dollar sign added to an account name",
+    "title_ru": "Знак доллара в имени новой или переименованной учётной записи",
+    "attack": [
+      "T1036"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "cfeed607-6aa4-4bbd-9627-b637deb723c8"
+      ],
+      "events": [
+        4720,
+        4781
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "New or Renamed User Account with '$' Character",
+      "ru": "Создание или переименование учётной записи со знаком доллара"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "suspicious-task",
+    "area": "endpoints",
+    "title_en": "Suspicious scheduled task",
+    "title_ru": "Подозрительное задание планировщика",
+    "attack": [
+      "T1053.005"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "3a734d25-df5c-4b99-8034-af1ddb5883a4"
+      ],
+      "events": [
+        4698
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "Suspicious Scheduled Task Creation",
+      "ru": "Создание подозрительного задания"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "sigma-admin",
+    "area": "endpoints",
+    "title_en": "Addition to local administrators",
+    "title_ru": "Добавление в локальные администраторы",
+    "attack": [
+      "T1098.007"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "c265cf08-3f99-46c1-8d59-328247057d57"
+      ],
+      "events": [
+        4732
+      ]
+    },
+    "data_needed": [
+      "dc_security"
+    ],
+    "shown_as": {
+      "en": "User Added to Local Administrator Group",
+      "ru": "Пользователь добавлен в локальные администраторы"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "suspicious-service",
+    "area": "endpoints",
+    "title_en": "Suspicious service installation",
+    "title_ru": "Подозрительная установка службы",
+    "attack": [
+      "T1543.003"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "1d61f71d-59d2-479e-9562-4ff5f4ead16b"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "Suspicious Service Installation",
+      "ru": "Подозрительная установка службы"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "psexec",
+    "area": "endpoints",
+    "title_en": "PsExec service installation",
+    "title_ru": "Установка службы PsExec",
+    "attack": [
+      "T1569.002"
+    ],
+    "how_sli_sees_it": {
+      "sigma": [
+        "42c575ea-e41e-41f1-b248-8093c3e82a28"
+      ],
+      "events": [
+        7045
+      ]
+    },
+    "data_needed": [
+      "dc_other"
+    ],
+    "shown_as": {
+      "en": "PsExec Service Installation",
+      "ru": "Установка службы PsExec"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "boot-config-changed",
+    "area": "endpoints",
+    "title_en": "Boot configuration changed",
+    "title_ru": "Изменены параметры загрузки",
+    "attack": [],
+    "how_sli_sees_it": {
+      "signals": [
+        "boot_config_changed"
+      ],
+      "events": [
+        4826
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Boot configuration modified (BCD)",
+      "ru": "Изменение конфигурации загрузки (BCD)"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "code-integrity-failure",
+    "area": "endpoints",
+    "title_en": "Code integrity check failed",
+    "title_ru": "Нарушена целостность кода",
+    "attack": [],
+    "how_sli_sees_it": {
+      "signals": [
+        "code_integrity_failure"
+      ],
+      "events": [
+        5038
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Code integrity verification failed",
+      "ru": "Сбой проверки целостности кода"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "pnp-device-blocked",
+    "area": "endpoints",
+    "title_en": "Device installation blocked",
+    "title_ru": "Установка устройства заблокирована",
+    "attack": [],
+    "how_sli_sees_it": {
+      "signals": [
+        "pnp_device_blocked"
+      ],
+      "events": [
+        6423
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "PnP / USB device installation restricted",
+      "ru": "Установка PnP / USB устройства заблокирована политикой"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "outlook-ntlm-auth",
+    "area": "endpoints",
+    "title_en": "Outlook uses legacy authentication",
+    "title_ru": "Outlook использует устаревшую проверку подлинности",
+    "attack": [],
+    "how_sli_sees_it": {
+      "signals": [
+        "outlook_ntlm_auth"
+      ],
+      "events": [
+        4020,
+        4021
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Legacy Outlook NTLM / Basic auth detected",
+      "ru": "Устаревшая аутентификация Outlook NTLM / Basic"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "smb-client-rejected",
+    "area": "endpoints",
+    "title_en": "Insecure SMB connection rejected",
+    "title_ru": "Отклонено небезопасное подключение SMB",
+    "attack": [],
+    "how_sli_sees_it": {
+      "signals": [
+        "smb_client_rejected"
+      ],
+      "events": [
+        31017
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "SMB client insecure connection rejected",
+      "ru": "Отклонён небезопасный SMB-клиент"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "folder-audit-access",
+    "area": "endpoints",
+    "title_en": "Audited folder access or permission change",
+    "title_ru": "Доступ к контролируемой папке или изменение прав",
+    "attack": [],
+    "how_sli_sees_it": {
+      "signals": [
+        "folder_audit_access"
+      ],
+      "events": [
+        4660,
+        4663,
+        4670
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Audited folder access or ACL change",
+      "ru": "Доступ к контролируемой папке или изменение ACL"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "defender-tampered",
+    "area": "endpoints",
+    "title_en": "Defender disabled or changed",
+    "title_ru": "Defender отключён или изменён",
+    "attack": [],
+    "how_sli_sees_it": {
+      "signals": [
+        "defender_tampered"
+      ],
+      "events": [
+        5001,
+        5007
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Windows Defender protection disabled or modified",
+      "ru": "Защита Windows Defender отключена или изменена"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "suspicious-process",
+    "area": "endpoints",
+    "title_en": "Process launched from an unusual path",
+    "title_ru": "Запуск из необычной папки",
+    "attack": [],
+    "how_sli_sees_it": {
+      "signals": [
+        "suspicious_process"
+      ],
+      "checks": [
+        "C04"
+      ],
+      "events": [
+        4688
+      ],
+      "detail": {
+        "en": "The Threats tab groups by event ID. Check C04 evaluates the path.",
+        "ru": "На вкладке угроз группировка по номеру события. Путь проверяет C04."
+      }
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Process launch in user profile or non-standard path",
+      "ru": "Запуск процесса в профиле пользователя или нестандартном пути"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "local-admin-added",
+    "area": "endpoints",
+    "title_en": "New local administrator",
+    "title_ru": "Новый локальный администратор",
+    "attack": [],
+    "how_sli_sees_it": {
+      "signals": [
+        "local_admin_added"
+      ],
+      "checks": [
+        "C02"
+      ],
+      "events": [
+        4732
+      ],
+      "detail": {
+        "en": "The Threats tab groups by event ID. Check C02 evaluates membership.",
+        "ru": "На вкладке угроз группировка по номеру события. Членство проверяет C02."
+      }
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Member added to local privileged group",
+      "ru": "Добавлен участник в локальную группу администраторов"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "service-installed",
+    "area": "endpoints",
+    "title_en": "New workstation service",
+    "title_ru": "Новая служба на станции",
+    "attack": [],
+    "how_sli_sees_it": {
+      "signals": [
+        "service_installed"
+      ],
+      "checks": [
+        "C05"
+      ],
+      "events": [
+        7045,
+        4697
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "New Windows service installed",
+      "ru": "Установлена новая служба Windows"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "protection",
+    "area": "endpoints",
+    "title_en": "Endpoint protection disabled",
+    "title_ru": "Защита станции отключена",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "C01"
+      ],
+      "attributes": [
+        "antivirus_enabled",
+        "real_time_protection_enabled"
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Protection disabled",
+      "ru": "Защита выключена"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "endpoint-brute",
+    "area": "endpoints",
+    "title_en": "Repeated password failures on a workstation",
+    "title_ru": "Повторные ошибки пароля на станции",
+    "attack": [
+      "T1110.001"
+    ],
+    "how_sli_sees_it": {
+      "checks": [
+        "C03"
+      ],
+      "events": [
+        4625
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Repeated password failures on a workstation",
+      "ru": "Подбор пароля на станции"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "endpoint-task",
+    "area": "endpoints",
+    "title_en": "Workstation scheduled task changed",
+    "title_ru": "Изменение задания на станции",
+    "attack": [
+      "T1053.005"
+    ],
+    "how_sli_sees_it": {
+      "checks": [
+        "C05"
+      ],
+      "detections": [
+        "security.scheduled_task_created"
+      ],
+      "events": [
+        4698,
+        4699,
+        4700,
+        4701,
+        4702
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "New service or scheduled task",
+      "ru": "Новая служба или задание"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "usb",
+    "area": "endpoints",
+    "title_en": "New removable device",
+    "title_ru": "Новое съёмное устройство",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "C06"
+      ],
+      "events": [
+        6416,
+        400,
+        410,
+        420,
+        2003,
+        2100,
+        2101
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "New removable media",
+      "ru": "Новый съёмный носитель"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "logon-policy",
+    "area": "endpoints",
+    "title_en": "Logon outside allowed hours",
+    "title_ru": "Вход вне разрешённого времени",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "C07"
+      ],
+      "events": [
+        4624
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Sign-in outside policy",
+      "ru": "Вход вне нормы"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "stale-protection",
+    "area": "endpoints",
+    "title_en": "Protection data older than a day",
+    "title_ru": "Сведения о защите старше суток",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "C09"
+      ],
+      "attributes": [
+        "observed_at"
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Protection data older than one day",
+      "ru": "Данные о защите старше суток"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
+  },
+  {
+    "id": "silent-c08",
+    "area": "endpoints",
+    "title_en": "Server stopped reporting",
+    "title_ru": "Сервер перестал передавать данные",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "C08"
+      ],
+      "attributes": [
+        "heartbeat"
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Server not reporting",
+      "ru": "Сервер молчит"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Report option present. No dedicated finding producer identified.",
+      "ru": "Пункт есть в отчёте. Отдельное правило формирования проблемы не найдено."
+    }
+  },
+  {
+    "id": "silent-c10",
+    "area": "endpoints",
+    "title_en": "Workstation stopped reporting",
+    "title_ru": "Станция перестала передавать данные",
+    "attack": [],
+    "how_sli_sees_it": {
+      "checks": [
+        "C10"
+      ],
+      "attributes": [
+        "heartbeat"
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Workstation not reporting",
+      "ru": "Станция молчит"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Report option present. No dedicated finding producer identified.",
+      "ru": "Пункт есть в отчёте. Отдельное правило формирования проблемы не найдено."
+    }
+  },
+  {
+    "id": "rdp",
+    "area": "endpoints",
+    "title_en": "Remote desktop sessions",
+    "title_ru": "Сеансы удалённого рабочего стола",
+    "attack": [
+      "T1021.001"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        4624,
+        4778,
+        4779
+      ],
+      "reports": [
+        "workstations.overview"
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Remote sessions",
+      "ru": "Удалённые сеансы"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Sessions or process names are visible. No check for authorization.",
+      "ru": "Видны сеансы или имена процессов. Правомерность доступа не проверяется."
+    }
+  },
+  {
+    "id": "smb",
+    "area": "endpoints",
+    "title_en": "Remote share access",
+    "title_ru": "Удалённый доступ к общим папкам",
+    "attack": [
+      "T1021.002"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        5140,
+        5145
+      ],
+      "reports": [
+        "workstations.overview"
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Remote sessions",
+      "ru": "Удалённые сеансы"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Sessions or process names are visible. No check for authorization.",
+      "ru": "Видны сеансы или имена процессов. Правомерность доступа не проверяется."
+    }
+  },
+  {
+    "id": "rmm",
+    "area": "endpoints",
+    "title_en": "Remote administration tools",
+    "title_ru": "Программы удалённого управления",
+    "attack": [
+      "T1219"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        4688
+      ],
+      "reports": [
+        "workstations.overview"
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Remote sessions",
+      "ru": "Удалённые сеансы"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Sessions or process names are visible. No check for authorization.",
+      "ru": "Видны сеансы или имена процессов. Правомерность доступа не проверяется."
+    }
+  },
+  {
+    "id": "winrm",
+    "area": "endpoints",
+    "title_en": "Remote management via WinRM",
+    "title_ru": "Удалённое управление через WinRM",
+    "attack": [
+      "T1021.006"
+    ],
+    "how_sli_sees_it": {
+      "events": [
+        4688
+      ],
+      "reports": [
+        "workstations.overview"
+      ]
+    },
+    "data_needed": [
+      "workstation"
+    ],
+    "shown_as": {
+      "en": "Remote sessions",
+      "ru": "Удалённые сеансы"
+    },
+    "status": "partial",
+    "gap": {
+      "en": "Host process name only. No check for authorization.",
+      "ru": "Видно имя процесса. Правомерность доступа не проверяется."
+    }
+  }
+]
