@@ -1,7 +1,10 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Agent.Core;
+using Sli.Agent.Protocol;
 using Sli.Server.Storage.Direct;
 using Sli.Server.Storage.Lifecycle;
 using Sli.Server.Tests.Semantic;
@@ -12,6 +15,221 @@ namespace Sli.Server.Tests.Agents;
 public sealed partial class AdDcImportPerformanceTests
 {
     private static readonly DateTime ProcessingCycle = new(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    private const int Fragments = 512;
+
+    [Fact(Explicit = true)]
+    public Task Receipt_retention_sustains_parallel_dc_delivery() => CompareReceiptRetention(volume: true);
+
+    [Fact]
+    public Task Receipt_retention_keeps_references_and_signed_delivery_contiguous() => CompareReceiptRetention(volume: false);
+
+    private async Task CompareReceiptRetention(bool volume)
+    {
+        int history = volume ? 670_000 : 3000;
+        int packets = volume ? 120 : 12;
+        var ct = TestContext.Current.CancellationToken;
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var ingest = await VolumeIngest.CreateAsync(fixture, owner, environment, ct, powerShell: true);
+        await ingest.SeedReceiptHistory(owner, history, ct);
+        await using var deletion = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(
+            fixture.Dsn("sli_storage_lifecycle_delete_login")) { Options = "-c role=adlog_storage_lifecycle_delete" }.ConnectionString);
+        var retention = new ReceiptRetention(deletion, new LifecycleFiles(fixture.Pg.Root));
+        var cutoff = DateTime.UtcNow.AddDays(-7);
+        await ingest.DeliverSeries(12, ct); // Warm the signed POST path before sampling.
+        var baseline = await Measure("off");
+        var current = await Measure("fixed");
+        if (volume)
+        {
+            var legacy = await Measure("legacy");
+            output.WriteLine($"Fixed throughput {current.Rate / baseline.Rate:P1} of baseline");
+            Assert.True(current.Rate >= baseline.Rate * 0.90);
+            Assert.True(current.P95 < legacy.P95 && current.P95 < baseline.P95 * 2);
+        }
+
+        async Task<(double P95, double Rate)> Measure(string mode)
+        {
+            var after = Guid.Empty;
+            long deleted = 0;
+            int retries = 0;
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            async Task Maintain()
+            {
+                // Finish the small CI scan even if delivery completes during a retry.
+                while (!stop.IsCancellationRequested || !volume)
+                {
+                    var step = mode == "legacy"
+                        ? await LegacyReceiptPage(deletion, cutoff, after, ct)
+                        : await retention.RunAsync(cutoff, after, 1000, ct);
+                    if (step["status"]!.ToString() == "retry")
+                    {
+                        Assert.Equal(after.ToString(), step["last_scanned_packet_id"]!.ToString());
+                        retries++;
+                    }
+                    else
+                    {
+                        deleted += LifecycleJson.Number(step, "deleted_count");
+                        if (step["status"]!.ToString() == "complete") break;
+                        after = Guid.Parse(step["last_scanned_packet_id"]!.ToString());
+                    }
+                    if (!stop.IsCancellationRequested && StorageLifecycleWorker.YieldReceipts(step))
+                        await Task.Delay(StorageLifecycleWorker.ReceiptPause, ct);
+                }
+            }
+
+            var maintenance = mode == "off" ? Task.CompletedTask : Maintain();
+            (double P95, double Rate) stats;
+            try { stats = await ingest.DeliverSeries(packets, ct); }
+            finally { stop.Cancel(); await maintenance; }
+            output.WriteLine($"{mode} p95 {stats.P95:F2} ms, {stats.Rate:F0} events/min, compacted {deleted}, retries {retries}");
+            if (mode != "off") Assert.True(deleted > 0);
+            if (mode == "fixed" && !volume)
+                Assert.Equal((history + Fragments) / 20 - (history + Fragments) / 2000, deleted);
+            await ingest.VerifyReceiptHistory(owner, history, ct);
+            return stats;
+        }
+    }
+
+    // Reproduce the former full-page lock scope and correlated range lookup
+    // only in the isolated benchmark. Use the same digest, merge and delete checks.
+    private static async Task<JsonObject> LegacyReceiptPage(NpgsqlDataSource deletion, DateTime cutoff, Guid after, CancellationToken ct)
+    {
+        await using var db = await deletion.OpenConnectionAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        var page = await LifecyclePostgres.Rows(db, tx, """
+            select packet_id,agent_id from public.sli_agent_receipts where packet_id>@after order by packet_id limit 1000
+            """, ct, ("after", after));
+        var ids = page.Select(r => Guid.Parse(r["packet_id"]!.ToString())).ToArray();
+        var agents = page.Select(r => Guid.Parse(r["agent_id"]!.ToString())).Distinct().ToArray();
+        await LifecyclePostgres.Execute(db, tx, """
+            select id from public.sli_agents where id=any(@agents) order by id for no key update;
+            lock table public.sli_agent_packet_inbox in share mode;
+            lock table public.sli_agent_receipts in share row exclusive mode
+            """, ct, ("agents", agents));
+        var rows = await LifecyclePostgres.Rows(db, tx, """
+            select r.*,greatest(coalesce((select sequence from public.sli_agent_receipts p
+                where p.agent_id=r.agent_id and p.module_id=r.module_id and p.sequence<r.sequence order by sequence desc limit 1),0),
+              coalesce((select max(least((span->>1)::bigint,r.sequence-1)) from public.sli_agents a,
+                lateral jsonb_array_elements(coalesce(a.receipt_summary->r.module_id->'ranges','[]'::jsonb)) span
+                where a.id=r.agent_id and (span->>0)::bigint<r.sequence),0)) as previous_sequence,case
+              when r.received_at>=@cutoff then 'within_seven_days'
+              when exists(select 1 from public.sli_agent_packet_inbox i where i.packet_id=r.packet_id) then 'inbox_present'
+              when exists(select 1 from public.sli_agent_snapshot_chunks s where s.packet_id=r.packet_id) then 'snapshot_reference'
+              when exists(select 1 from sli_plugin_file_audit.payload_expirations x where x.packet_id=r.packet_id) then 'file_payload_reference'
+              else 'eligible' end as classification
+            from public.sli_agent_receipts r where packet_id=any(@ids) order by packet_id
+            """, ct, ("ids", ids), ("cutoff", cutoff));
+        var result = new JsonObject { ["held_reasons"] = new JsonObject(), ["status"] = ids.Length < 1000 ? "complete" : "partial",
+            ["last_scanned_packet_id"] = ids.Length == 0 ? after.ToString() : ids[^1].ToString() };
+        await ReceiptRetention.MergeAndDeleteAsync(db, tx, rows, result, ct);
+        await tx.CommitAsync(ct);
+        return result;
+    }
+
+    internal sealed partial class VolumeIngest
+    {
+        private const string PowerShellLog = "Microsoft-Windows-PowerShell/Operational";
+        private int delivered;
+
+        internal async Task SeedReceiptHistory(NpgsqlConnection db, int history, CancellationToken ct)
+        {
+            sequence = history + Fragments;
+            await using var seed = new NpgsqlCommand("""
+                update sli_agents set receipt_summary=jsonb_build_object('sli.windows.ad-dc',jsonb_build_object(
+                        'contract','sli.agent-receipt-summary.v1','receipt_count',@fragments,
+                        'ranges',(select jsonb_agg(jsonb_build_array(n,n) order by n) from generate_series(1,2*@fragments,2) n),
+                        'gap_ranges','[]'::jsonb,'missing_ranges','[]'::jsonb)) where id=@agent;
+                insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at)
+                select @agent,'sli.windows.ad-dc',n,id,encode(sha256(convert_to(body,'UTF8')),'hex'),body::jsonb,
+                       '{"status":"committed"}',now()-case when n%20=0 then interval '9 days' else interval '1 day' end
+                from generate_series(1,@last) n
+                cross join lateral (select md5('history-'||n)::uuid id) p
+                cross join lateral (select format(
+                    '{"agent_id":"%s","channel":"ad-dc","cursor_after":{"strategy":"bookmark","token":""},"generation":"%s","module_id":"sli.windows.ad-dc","packet_id":"%s","sequence":%s,"source_instance_id":"%s"}',
+                    @agent,@host,id,n,@host) body) e
+                where n>2*@fragments or n%2=0;
+                insert into sli_agent_packet_inbox(packet_id,envelope,packet,event_rows,imported_at)
+                select packet_id,envelope,'{"contract":"sli.collection-packet.v1"}','[]',now()
+                from sli_agent_receipts where sequence%2000=0;
+                analyze sli_agent_receipts
+                """, db) { CommandTimeout = 0 };
+            seed.Parameters.AddWithValue("agent", Agent);
+            seed.Parameters.AddWithValue("host", Host);
+            seed.Parameters.AddWithValue("last", sequence);
+            seed.Parameters.AddWithValue("fragments", Fragments);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        internal async Task<(double P95, double Rate)> DeliverSeries(int count, CancellationToken ct)
+        {
+            var samples = new List<double>();
+            int events = 0;
+            var clock = Stopwatch.StartNew();
+            for (int i = 0; i < count; i++)
+            {
+                bool filtered = i % 6 == 5;
+                string channel = filtered ? PowerShellLog : "Security";
+                var now = DateTimeOffset.UtcNow;
+                int size = filtered ? 32 : 23 + i % 3;
+                var native = Enumerable.Range(1, size).Select(index =>
+                {
+                    long record = positions.GetValueOrDefault(channel) + index;
+                    string xml = filtered ? $"""
+                        <Event xmlns='{EventXml.Namespace}'><System><Provider Name='Microsoft-Windows-PowerShell'/>
+                        <EventID>9999</EventID><EventRecordID>{record}</EventRecordID><TimeCreated SystemTime='{now.AddSeconds(-1):O}'/>
+                        <Channel>{channel}</Channel><Computer>{Source}</Computer></System></Event>
+                        """ : new VolumeEvent(index % 2 == 0 ? 4776 : 4625, now.AddSeconds(-1), "synthetic", "192.0.2.5").Xml(record);
+                    return new EventRow(xml, $"<Bookmark Channel='{channel}' RecordId='{record}' IsCurrent='true'/>");
+                }).ToArray();
+                var module = new AdDcModule(Host.ToString("D"), config, new VolumeLog(native), catalog);
+                var sample = Assert.IsType<Sample>(module.Collect(captured, now, channel).Sample);
+                Assert.Equal(filtered ? 0 : size, sample.Payload["records"]!.AsArray().Count);
+                Assert.Equal(filtered ? size : 0, sample.FilteredCount);
+                var packet = Packets.Make(new EcdsaPacketSigner(key), Agent.ToString("D"), ++sequence, sample, now);
+                long start = Stopwatch.GetTimestamp();
+                var receipt = await AgentPacketReportPostgresTests.PostAsync(client!, packet, ct);
+                samples.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                Assert.True(receipt["status"]?.ToString() == "committed", $"{channel} packet {i}: {receipt["error_code"]}");
+                if (i == 0)
+                {
+                    var replay = await AgentPacketReportPostgresTests.PostAsync(client!, packet, ct);
+                    receipt["status"] = "duplicate";
+                    Assert.True(JsonNode.DeepEquals(receipt, replay));
+                }
+                captured = new(sample.Generation, sample.CursorAfter);
+                positions[channel] = positions.GetValueOrDefault(channel) + size;
+                if (!filtered) events += size;
+            }
+            clock.Stop();
+            delivered += events;
+            samples.Sort();
+            return (samples[(int)Math.Ceiling(count * 0.95) - 1], events / clock.Elapsed.TotalMinutes);
+        }
+
+        internal async Task VerifyReceiptHistory(NpgsqlConnection db, int history, CancellationToken ct)
+        {
+            await using var check = new NpgsqlCommand("""
+                select (select count(*) from sli_agent_receipts r join sli_agent_packet_inbox i using(packet_id)
+                        where r.sequence<=@tip and r.sequence%2000=0)=@tip/2000,
+                       (select count(*)=(@last-@tip) and min(sequence)=@tip+1 and max(sequence)=@last
+                            and sum(jsonb_array_length(event_rows))=@events
+                        from sli_agent_receipts r join sli_agent_packet_inbox i using(packet_id) where r.sequence>@tip),
+                       (select receipt_summary->'sli.windows.ad-dc'->'missing_ranges'='[]'::jsonb from sli_agents where id=@agent)
+                """, db) { CommandTimeout = 0 };
+            check.Parameters.AddWithValue("tip", history + Fragments);
+            check.Parameters.AddWithValue("last", sequence);
+            check.Parameters.AddWithValue("agent", Agent);
+            check.Parameters.AddWithValue("events", delivered);
+            await using var rows = await check.ExecuteReaderAsync(ct);
+            Assert.True(await rows.ReadAsync(ct));
+            Assert.True(rows.GetBoolean(0));
+            Assert.True(rows.GetBoolean(1));
+            Assert.True(rows.GetBoolean(2));
+        }
+    }
 
     [Fact]
     public async Task SevenDaySettingPrunesBothEventPartitionsAndHotProcessingOnNextCycle()
