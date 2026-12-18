@@ -109,6 +109,51 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Card_logon_indexes_upgrade_existing_partitions_and_keep_oversized_logons()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var migrations = await fixture.RollbackAfterAsync(647, ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 1);
+        var start = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        string date = start.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        string upper = start.AddDays(1).ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        await Ws.Exec(owner, $$"""
+            drop table event_hot_d{{date}};
+            create table ws_card_upgrade (like event_hot including defaults including constraints);
+            insert into ws_card_upgrade(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 66100000+n,@p0+n*interval '1 second',4624,@p1,@p2,
+                jsonb_build_object('$server_id',@p3::bigint,'$channel','Security',
+                    '$provider','Microsoft-Windows-Security-Auditing',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p4::text),
+                    '$principals',jsonb_build_object('TargetUserSid','S-1-5-21-100000001-200000002-300000003-1120',
+                        'TargetUserName',case when n=2 then 'Operator' else 'operator' end,'TargetDomainName','EXAMPLE')),
+                '{}',jsonb_build_object('LogonType','2','TargetLogonId',n::text,'TargetLinkedLogonId','0x0',
+                    'extra',case when n=2 then (select string_agg(md5(i::text),'') from generate_series(1,200) i) end)
+            from generate_series(1,3) n;
+            alter table ws_card_upgrade owner to adlog_storage_owner;
+            alter table event_hot attach partition ws_card_upgrade for values from ('{{date}}') to ('{{upper}}');
+            """, ct, start, sample.Number("domain_id"), sample.Text("host_name"),
+            sample.Number("server_id"), sample.Text("source_instance_id"));
+        await fixture.Pg.ApplyMigrationsAsync(migrations.Order(), ct);
+        var context = WorkstationWorkspaceTests.Context("?period=custom&from=" + Uri.EscapeDataString(start.ToString("O"))
+            + "&to=" + Uri.EscapeDataString(start.AddDays(1).ToString("O")));
+        await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        await using var tx = await db.BeginTransactionAsync(ct);
+        await Ws.Exec(db, "set local jit=off; set local constraint_exclusion=off", ct);
+        var detail = await WorkstationActivityReader.ReadDetailAsync(db, context, sample, start, (_, read) => read(), ct);
+        var logon = Assert.Single(detail.Logons);
+        Assert.Equal(3L, logon.Count);
+        Assert.Equal(@"EXAMPLE\operator", logon.Account);
+        Assert.Equal(start.AddSeconds(1), logon.First);
+        Assert.Equal(start.AddSeconds(3), logon.Last);
+        var combined = await WorkstationActivityReader.ReadAsync(db, context, sample, start, ct);
+        Assert.True(JsonNode.DeepEquals(combined.ToJson(), detail.ToJson()));
+    }
+
+    [Fact]
     public async Task Activity_groups_match_the_combined_reader_with_network_logon_names()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -120,8 +165,11 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
             insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
             select 65000000+n,e.time_created_utc+n*interval '10 milliseconds',4624,e.domain_id,e.computer,
                 e.method-'$principals','{}',jsonb_strip_nulls(jsonb_build_object(
-                    'LogonType',case when n<=2 then '10' when n=3 then ' 11 ' else '3' end,
-                    'TargetLogonId',n::text,'TargetUserName',case when n>3 then 'operator' end,
+                    'LogonType',case when n<=2 then '10' when n=3 then ' 11 ' when n<=13 then '2' else '3' end,
+                    'TargetLogonId',n::text,'TargetUserName',case when n>13 then 'operator' end,
+                    'TargetLinkedLogonId',case when n between 4 and 9 then '0x0'
+                        when n=12 then '13' when n=13 then '12' end,
+                    'IpAddress',case when n between 4 and 13 then '192.0.2.'||(50+n%2) end,
                     'TargetDomainName','EXAMPLE','TargetUserSid','S-1-5-21-100000001-200000002-300000003-1120'))
             from event_cold_facts e cross join generate_series(1,80) n where e.event_id=@p0
             """, ct, NativeWorkstationsReportFixture.ExactEvent + 1);
@@ -135,6 +183,10 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         var combined = await WorkstationActivityReader.ReadAsync(db, context, sample, boundary, ct);
         var detail = await WorkstationActivityReader.ReadDetailAsync(db, context, sample, boundary, (_, read) => read(), ct);
         Assert.Contains(detail.Logons, row => row.Account == @"EXAMPLE\operator" && row.Type == "10" && row.Count == 1);
+        // Six unlinked records, a legacy pair and a reciprocal pair.
+        var interactive = Assert.Single(detail.Logons, row => row.Account == @"EXAMPLE\operator" && row.Type == "2");
+        Assert.Equal(8L, interactive.Count);
+        Assert.Equal(new[] { "192.0.2.50", "192.0.2.51" }, interactive.Sources);
         Assert.True(JsonNode.DeepEquals(combined.ToJson(), detail.ToJson()));
     }
 
@@ -146,60 +198,111 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         await fixture.StartAsync(ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await NativeWorkstationsReportFixture.SeedAsync(owner, ct, count: 1);
-        var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
-        var from = to.AddDays(-9);
-        int[] logons = [1480, 1480, 1480, 1480, 6714, 9926, 1480, 1480, 1480];
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
+        var to = midnight.AddMilliseconds(5_390_651);
+        var from = to.AddDays(-7);
+        int[] successes = [0, 2119, 2166, 6594, 9787, 1850, 903, 3845, 200];
+        int[] failures = [0, 16, 31, 120, 139, 65, 29, 11, 0];
+        int[] launches = [85000, 91000, 85000, 185000, 389000, 95000, 85000, 125000, 15257];
         string key = FormattableString.Invariant($"{sample.Number("domain_id")}:{sample.Number("server_id")}:{sample.Text("source_instance_id")}");
-        for (int day = 0; day < logons.Length; day++)
+        for (int day = 0; day < launches.Length; day++)
         {
-            var start = from.AddDays(day);
+            var start = midnight.AddDays(day - 8);
             string lower = start.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             string upper = start.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             string table = $"ws_peak_{day}";
-            // Two interactive tokens per day, ten failures on the last day. The network
-            // logons supply the only name for the SID on the interactive events.
+            // Interleave the station logons with launches and unrelated Security traffic before attaching.
+            // Only 18 interactive successes have reciprocal links. The rest carry an explicit zero.
             await Ws.Exec(owner, $$"""
                 select create_event_storage_partitions('{{lower}}','{{lower}}');
                 drop table event_hot_d{{lower.Replace("-", "", StringComparison.Ordinal)}};
                 create table {{table}} (like event_hot including defaults including constraints);
-                insert into {{table}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
-                select 60000000+@p0*30000+n,@p1+n*interval '0.5 seconds',
-                    case when n>@p2 then 4688 when @p0=8 and n between 3 and 12 then 4625 else 4624 end,
-                    @p3,@p4,jsonb_build_object('$server_id',@p5::bigint,'$channel','Security',
+                with binding as (
+                    select jsonb_build_object('$server_id',@p5::bigint,'$channel','Security',
                         '$provider','Microsoft-Windows-Security-Auditing',
-                        '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p6::text)),
-                    '{}',case when n>@p2 then jsonb_build_object(
-                        'NewProcessName','C:/Tools/app-'||(n%428)||'.exe','ProcessSignatureStatus','signed',
-                        'SubjectUserName','user-'||(@p0%6),'CommandLine',repeat('x',640))
-                    else jsonb_strip_nulls(jsonb_build_object('LogonType',case when n<=2 then '10' else '3' end,
-                        'TargetLogonId',n::text,'TargetLinkedLogonId',case when n<=2 then (3-n)::text end,
-                        'TargetUserSid','S-1-5-21-100000001-200000002-300000003-1120',
-                        'TargetUserName',case when n>12 then 'operator' end,'TargetDomainName','EXAMPLE',
-                        'IpAddress','192.0.2.51','WorkstationName','EXAMPLE-CLIENT','Status','0xc000006d')) end
-                from generate_series(1,@p2+10001) n;
+                        '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p6::text)) as method
+                ), logons as (
+                    select n,case when n>@p2 then 4625 else 4624 end as kind,
+                        case when @p0=3 and n<=3127 then '5' when @p0=2 and n<=9 then '7' else '2' end as typ,
+                        case when n>@p2 then 21+n%3 when @p0=3 and n<=3127 or @p0=2 and n<=9 then n%14
+                            when @p0=4 and n<=18 then 0 else n%21 end as account
+                    from generate_series(1,@p2+@p8) n
+                ), events as (
+                    select 500000+n as id,case when @p0=8 then n*10.0 else 7200+n*6.0 end as seconds,kind,
+                        jsonb_build_object('$principals',jsonb_build_object(
+                            'TargetUserSid','S-1-5-21-100000001-200000002-300000003-'||(1100+account),
+                            'TargetUserName','user-'||account,'TargetDomainName','EXAMPLE',
+                            'IpAddress','192.0.2.51','WorkstationName','EXAMPLE-CLIENT','padding',repeat('p',110)),
+                            'padding',repeat('m',300)) as extra,
+                        jsonb_build_object('LogonType',typ,'TargetLogonId',n::text,
+                            'TargetLinkedLogonId',case when @p0=4 and n<=18 then (n+2*(n%2)-1)::text else '0x0' end,
+                            'Status','0xc000006d','padding',repeat('f',85)) as fields
+                    from logons
+                    union all
+                    select 600000+n,n*7,4624,'{"$origin":{} }','{}' from generate_series(1,10000) n
+                    union all
+                    select n,case when @p0=8 then n*0.4 else 7200+n*78000.0/@p9 end,4688,'{}',
+                        jsonb_build_object('NewProcessName','C:/Tools/app-'||app||'.exe','ProcessSignatureStatus','signed',
+                            'SubjectUserName','user-'||(@p0%4)||'-'||case when app<249 and @p0<8 then (n/274)%2 else 0 end)
+                    from (select n,case when @p0<8 then n%274 when n<=491 then 0 else 1+n%213 end as app
+                        from generate_series(1,@p9) n) programs
+                )
+                insert into {{table}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select 60000000+@p0*1000000+id,@p1+seconds*interval '1 second',kind,@p3,@p4,method||extra,'{}',fields
+                from events cross join binding order by seconds;
                 alter table {{table}} owner to adlog_storage_owner;
                 alter table event_hot attach partition {{table}} for values from ('{{lower}} 00:00:00+00') to ('{{upper}} 00:00:00+00');
-                analyze {{table}};
+
                 insert into workstation_program_daily562
                 select @p7,'{{lower}}',workstation_program_key562(path),workstation_program_bucket492(path),
-                    first_at,last_at,launch_count,jsonb_build_array(jsonb_build_object(
+                    min(first_at),max(last_at),sum(launch_count),jsonb_agg(jsonb_build_object(
                         'id',id,'first_at',first_at,'last_at',last_at,'launch_count',launch_count,
                         'dimensions',jsonb_build_object('path',path,'subject_name',username,'signature','signed')))
                 from (select fields->>'NewProcessName' as path,fields->>'SubjectUserName' as username,
                     min(event_id) as id,min(time_created_utc) as first_at,max(time_created_utc) as last_at,count(*) as launch_count
-                    from {{table}} where event_kind=4688 group by 1,2) variants;
-                """, ct, day, start, logons[day], sample.Number("domain_id"), sample.Text("host_name"),
-                sample.Number("server_id"), sample.Text("source_instance_id"), key);
+                    from {{table}} where event_kind=4688 group by 1,2) variants group by path;
+                """, ct, day, start, successes[day], sample.Number("domain_id"), sample.Text("host_name"),
+                sample.Number("server_id"), sample.Text("source_instance_id"), key, failures[day], launches[day]);
+            // Closed partitions have completed normal vacuum. Keep the open day unvacuumed.
+            await Ws.Exec(owner, day < 8 ? $"vacuum analyze {table}" : $"analyze {table}", ct);
+            output.WriteLine($"Seeded day {day + 1} with {launches[day]} launches.");
         }
+        // All fifteen days are hot. Seed a distinct failure burst on each
+        // earlier day to detect any leakage into the seven-day totals.
+        for (int day = 9; day <= 14; day++)
+        {
+            var start = midnight.AddDays(-day);
+            string lower = start.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            string upper = start.AddDays(1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            await Ws.Exec(owner, $$"""
+                select create_event_storage_partitions('{{lower}}','{{lower}}');
+                drop table event_hot_d{{lower.Replace("-", "", StringComparison.Ordinal)}};
+                create table ws_peak_{{day}} (like event_hot including defaults including constraints);
+                insert into ws_peak_{{day}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                select 70000000+@p0*1000+n,@p1+interval '2 hours'+n*interval '1 second',4625,@p2,@p3,
+                    jsonb_build_object('$server_id',@p4::bigint,'$channel','Security',
+                        '$provider','Microsoft-Windows-Security-Auditing',
+                        '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p5::text)),
+                    '{}','{"LogonType":"2","TargetUserName":"earlier","Status":"0xc000006d"}'
+                from generate_series(1,10) n;
+                alter table ws_peak_{{day}} owner to adlog_storage_owner;
+                alter table event_hot attach partition ws_peak_{{day}} for values from ('{{lower}}') to ('{{upper}}');
+                analyze ws_peak_{{day}};
+                """, ct, day, start, sample.Number("domain_id"), sample.Text("host_name"),
+                sample.Number("server_id"), sample.Text("source_instance_id"));
+        }
+        // Six earlier days of program history. The final, clipped day has only 491
+        // completed launches in the summaries but more than 10,000 in the raw window.
         await Ws.Exec(owner, """
             insert into workstation_program_daily562
-            select station_key,day-2,program_key,bucket,first_at-interval '2 days',last_at-interval '2 days',launch_count,
-                jsonb_set(jsonb_set(variants,'{0,first_at}',to_jsonb(first_at-interval '2 days')),
-                    '{0,last_at}',to_jsonb(last_at-interval '2 days'))
-            from workstation_program_daily562 where day=(@p0 at time zone 'UTC')::date;
+            select station_key,day-n,program_key,bucket,first_at-n*interval '1 day',last_at-n*interval '1 day',launch_count,
+                (select jsonb_agg(v||jsonb_build_object('first_at',(v->>'first_at')::timestamptz-n*interval '1 day',
+                    'last_at',(v->>'last_at')::timestamptz-n*interval '1 day')) from jsonb_array_elements(variants) v)
+            from workstation_program_daily562 cross join generate_series(1,6) n
+            where day=(@p0 at time zone 'UTC')::date;
             analyze event_hot;
             analyze workstation_program_daily562;
-            """, ct, from);
+            """, ct, midnight.AddDays(-8));
         Assert.Equal(0L, await Ws.Scalar(owner, "select count(*) from workstation_program_coverage562", ct));
 
         await using var pool = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(fixture.Pg.ConnectionString)
@@ -230,8 +333,9 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
 
         connections.CapturePlans = false;
         const string firstPage = "&activity_page=0&activity_limit=50";
-        // Start the HTTP pipeline on the preceding nine days (history only).
-        await Read(firstPage, shift: -9);
+        // Start the HTTP pipeline on a preceding window without the measured logons.
+        var previous = await Read(firstPage, shift: -9);
+        Assert.Contains(previous["activity"]!["notable"]!.AsArray(), row => row.Text("fact") == "logon_failure_burst");
         var clock = Stopwatch.StartNew();
         var page = await Read(firstPage);
         clock.Stop();
@@ -245,16 +349,24 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         connections.CapturePlans = true;
         var full = (await Read(""))["activity"]!;
         var programs = full["programs"]!.AsArray();
-        Assert.Equal(90009L, programs.Sum(row => row.Number("count")));
-        Assert.All(programs, row => Assert.True(Ws.Time(row.Text("first")) < from));
-        var paired = Assert.Single(full["logons"]!.AsArray(), row => row.Text("type") == "10");
-        Assert.Equal(@"EXAMPLE\operator", paired.Text("account"));
-        Assert.Equal(9L, paired.Number("count"));
-        Assert.Equal(10L, full["logons"]!.AsArray().Sum(row => row.Number("failures")));
+        Assert.Equal(launches[1..8].Sum() + 491L, programs.Sum(row => row.Number("count")));
+        Assert.All(programs, row => Assert.True(Ws.Time(row.Text("first")) < from.AddDays(-6)));
+        var logons = full["logons"]!.AsArray();
+        Assert.Equal(24328L - 9 + 411, logons.Sum(row => row.Number("count")));
+        Assert.Equal(411L, logons.Sum(row => row.Number("failures")));
+        Assert.Equal(21, logons.Count(row => row.Number("failures") == 0));
+        var bursts = full["notable"]!.AsArray().Where(row => row.Text("fact") == "logon_failure_burst").ToArray();
+        Assert.All(bursts, row => Assert.Equal("medium", row.Text("severity")));
+        Assert.Equal(31L + 120 + 139 + 65 + 20, bursts.Sum(row => row.Number("count")));
+        var logonPlan = Assert.Single(connections.Plans, plan => plan.Text("Query Text")!.Contains("h.event_kind in (4624,4625)", StringComparison.Ordinal));
+        double transferred = logonPlan["Plan"]!["Actual Rows"]!.GetValue<double>();
+        output.WriteLine($"Logon observations: {transferred}.");
+        Assert.InRange(transferred, 411, 500);
         Assert.Equal(programs.Count, page["activity_totals"].Number("programs"));
         full["programs"] = Ws.Array(programs.OfType<JsonObject>().Take(50));
         Assert.True(JsonNode.DeepEquals(full, page["activity"]));
         Assert.All(connections.Plans, plan => Assert.Equal(0L, plan["Plan"].Number("Temp Written Blocks")));
+        Assert.True(warm.Elapsed.TotalMilliseconds < 1000, $"Repeated activity page took {warm.Elapsed.TotalMilliseconds:F0} ms.");
         Assert.True(clock.Elapsed.TotalMilliseconds < 1000, $"First activity page took {clock.Elapsed.TotalMilliseconds:F0} ms.");
     }
 
