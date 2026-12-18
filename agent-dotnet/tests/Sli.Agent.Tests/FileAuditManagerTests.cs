@@ -490,6 +490,101 @@ public sealed class FileAuditManagerTests : IDisposable
         Assert.Equal("S:old", api.Object.Row["sacl"]!.ToString());
     }
 
+    [Theory]
+    [InlineData("S:AI", 0)]
+    [InlineData("S:", 3)]
+    [InlineData("", 0)]
+    [InlineData("S:AI", 1)]
+    public void DcUnassignRestoresOnlyFileAuditChangesAfterChildAclEditAndDeletion(string emptyReadback, int originalMask)
+    {
+        var audit = AuditForFilePolicy(out var windows);
+        var api = new FakeFileApi(_dir) { GlobalQuery = (true, 0, 0), Windows = windows, EmptyReadback = emptyReadback };
+        api.Object.Row["sacl"] = "";
+        var rootDacl = api.Object.Row["dacl"]!.ToString();
+        var masks = FileAuditPolicy.Parse(Config()).RequiredMasks();
+        foreach (var guid in masks.Keys) windows.Values[guid] = originalMask;
+        string[] groups = ["logons", "policy_changes"];
+        foreach (var item in DcAuditPlan.Requirements(groups)) windows.Values[item.Guid] = item.Mask;
+        var before = new Dictionary<string, int>(windows.Values);
+        var policy = Policy(null);
+        var dc = policy with { AdDc = new JsonObject(), Control = policy.Control with { DcAuditGroups = groups } };
+        var manager = new FileAuditManager(_dir, _files, api);
+        JsonObject Run(string action, int minute) => manager.Reconcile(
+            dc with { FileAuditRequest = Request(action, action) }, audit, Helpers.Now.AddMinutes(minute)).Report!;
+
+        var applied = Run("apply", 0);
+        Assert.Equal("absent", manager.GlobalSaclState);
+        Assert.Equal("verified", applied["scopes"]![0]!["state"]!.ToString());
+        Assert.All(masks, pair => Assert.Equal(before[pair.Key] | pair.Value, windows.Values[pair.Key]));
+        manager.Acknowledge(applied);
+
+        api.ChildNames = ["note.txt"];
+        api.ChildSacl = "S:exact-inheritance";
+        api.ChildDacl = "D:(A;;FR;;;SY)";
+        var check = Run("check", 1);
+        Assert.Equal(api.ChildDacl, check["snapshots"]![0]!["objects"]![1]!["dacl"]!.ToString());
+        Assert.Equal(rootDacl, api.Object.Row["dacl"]!.ToString());
+        manager.Acknowledge(check);
+        api.ChildNames = [];
+
+        var restored = Run("restore", 4);
+        var scope = Assert.Single(restored["scopes"]!.AsArray())!;
+        Assert.Equal("verified", scope["state"]!.ToString());
+        Assert.Equal("ok", scope["reason_code"]!.ToString());
+        Assert.False(restored["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal(emptyReadback, api.Object.Row["sacl"]!.ToString());
+        Assert.Equal(rootDacl, api.Object.Row["dacl"]!.ToString());
+        Assert.Equal(2, api.Writes);
+        Assert.All(before, pair => Assert.Equal(pair.Value, windows.Values[pair.Key]));
+        Assert.All(masks.Keys, guid => Assert.Equal(before[guid], scope["actual_masks"]![guid]!.GetValue<int>()));
+    }
+
+    [Theory]
+    [InlineData("S:AI(AU;SA;FR;;;SY)")]
+    [InlineData("S:AI")]
+    public void ForeignRootSaclAfterApplyBlocksRestoreBeforeWriting(string foreign)
+    {
+        var api = new FakeFileApi(_dir) { GlobalQuery = (true, 0, 0) };
+        api.Object.Row["sacl"] = "";
+        var manager = new FileAuditManager(_dir, _files, api);
+        var audit = new FakeAudit();
+        manager.Acknowledge(manager.Reconcile(Policy(Request()), audit, Helpers.Now).Report!);
+        api.Object.Row["sacl"] = foreign;
+        var report = manager.Reconcile(Policy(Request("restore", "two")), audit, Helpers.Now).Report!;
+        Assert.Equal("blocked", report["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("restore_conflict", report["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.True(report["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal(foreign, api.Object.Row["sacl"]!.ToString());
+        Assert.Equal(1, api.Writes);
+    }
+
+    [Theory]
+    [InlineData("S:AI", "verified", "ok")]
+    [InlineData("S:AI(AU;SA;FR;;;SY)", "blocked", "restore_conflict")]
+    [InlineData("S:PAI", "blocked", "restore_conflict")]
+    public void InterruptedRestoreRechecksTheRootWithoutRewritingIt(string readback, string state, string reason)
+    {
+        var api = new FakeFileApi(_dir) { EmptyReadback = "S:AI" };
+        api.Object.Row["sacl"] = "";
+        var manager = new FileAuditManager(_dir, _files, api);
+        var audit = new FakeAudit();
+        manager.Acknowledge(manager.Reconcile(Policy(Request()), audit, Helpers.Now).Report!);
+        var restore = Policy(Request("restore", "two"));
+        api.FailAfterWrite = true;
+        var interrupted = manager.Reconcile(restore, audit, Helpers.Now).Report!;
+        Assert.Equal("restore_incomplete", interrupted["scopes"]![0]!["reason_code"]!.ToString());
+        manager.Acknowledge(interrupted);
+
+        api.Object.Row["sacl"] = readback;
+        var restarted = new FileAuditManager(_dir, _files, api);
+        var report = restarted.Reconcile(restore, audit, Helpers.Now).Report!;
+        Assert.Equal(state, report["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal(reason, report["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.Equal(state == "blocked", report["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal(readback, api.Object.Row["sacl"]!.ToString());
+        Assert.Equal(2, api.Writes);
+    }
+
     [Fact]
     public void ForeignReadbackNeverBecomesOwnedAndRestoreDoesNotOverwriteIt()
     {
@@ -671,6 +766,9 @@ public sealed class FileAuditManagerTests : IDisposable
         public string[] ChildNames { get; set; } = [];
         public bool RejectChildren { get; set; }
         public string ChildSacl { get; set; } = "S:old";
+        public string? ChildDacl { get; set; }
+        public string EmptyReadback { get; set; } = "";
+        public WindowsAuditTests.Api? Windows { get; set; }
         public string? FailedRead { get; set; }
         public uint GroupError { get; set; } = 5;
         public bool UnresolvedGroupSid { get; set; }
@@ -702,14 +800,14 @@ public sealed class FileAuditManagerTests : IDisposable
         {
             if (FailedRead == "security_privilege_missing") throw new FileAuditNativeReadException("agent_audit_privilege_unavailable", 1300);
             FailRead("audit_policy");
-            return guids.ToDictionary(g => g,g => 3);
+            return Windows?.Query(guids) ?? guids.ToDictionary(g => g,g => 3);
         }
         public IFileAuditObject Open(string path,string root)
         {
             FailRead("directory");
             if (path == root) return AdditionalRoots.GetValueOrDefault(path, Object);
             if (RejectChildren) throw new AgentException("file_audit_reparse_point");
-            var child=new FakeObject(this); child.Row["object_type"]="file"; child.Row["sacl"]=ChildSacl; child.Row["dacl"]=Object.Row["dacl"]!.DeepClone();
+            var child=new FakeObject(this); child.Row["object_type"]="file"; child.Row["sacl"]=ChildSacl; child.Row["dacl"]=ChildDacl ?? Object.Row["dacl"]!.ToString();
             return child;
         }
         public JsonObject Share(string name,string root)
@@ -739,7 +837,7 @@ public sealed class FileAuditManagerTests : IDisposable
             {
                 var state = JsonNode.Parse(File.ReadAllBytes(Path.Combine(api._dir,"state.json")))!;
                 Assert.Contains(state["objects"]![auditPath]!["phase"]!.ToString(),new[] {"pending","restoring"});
-                api.Writes++; Row["sacl"]=api.ForeignReadback ? "S:foreign" : value;
+                api.Writes++; Row["sacl"]=api.ForeignReadback ? "S:foreign" : value == "" ? api.EmptyReadback : value;
                 if (api.ChangeDacl) Row["dacl"]="D:foreign";
                 if (api.FailAfterWrite) { api.FailAfterWrite=false; throw new IOException("private-native-error"); }
             }

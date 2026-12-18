@@ -96,7 +96,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var state = Load(); // Invalid ownership must also block shared policy writes.
         var parsed = policy.FileAuditRequest is null ? null : FileAuditPolicy.ParseRequest(policy.FileAuditRequest);
         Dictionary<string,int> OwnedMasks() => state["masks"]!.AsObject().ToDictionary(x => x.Key,x => x.Value!.GetValue<int>());
-        JsonObject? Shared(bool manage = false) => audit?.Reconcile(policy with { FileAuditMasks=OwnedMasks(),FileAuditManage=manage },now);
+        JsonObject? Shared(bool manage = false, Dictionary<string,int>? masks = null) =>
+            audit?.Reconcile(policy with { FileAuditMasks=masks ?? OwnedMasks(),FileAuditManage=manage },now);
         if (parsed is null) { GlobalSaclState = null; return new(Shared(),null); }
         var config = FileAuditPolicy.Parse(parsed["config"]!.AsObject()); var cmd = parsed["command"]!.AsObject();
         var key = Text(cmd,"command_id"); var action = Text(cmd,"action");
@@ -147,6 +148,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         string? preflightFailure = null;
         var stage = "audit_policy";
         JsonObject? applyLocalGroups = null;
+        JsonObject? auditReport = null;
         Exception? applyLocalGroupError = null;
         try
         {
@@ -215,11 +217,26 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     else Restore(state,config,selectiveRestore ? selectedPaths : null);
                     if (writable && !state["objects"]!.AsObject().Any(item => OwnedBySelection(item.Value!)))
                     {
-                        state["active"] = retained.Count == 0 ? null : retained;
                         var retainedConfig = (JsonObject)config.Value.DeepClone();
                         retainedConfig["roots"] = retained.DeepClone();
-                        state["masks"] = retained.Count == 0 ? new JsonObject() : Masks(FileAuditPolicy.Parse(retainedConfig).RequiredMasks());
-                        Save(state);
+                        var remaining = retained.Count == 0 ? new Dictionary<string,int>() : FileAuditPolicy.Parse(retainedConfig).RequiredMasks();
+                        if (!config.Workstation && policy.AdDc is not null && state["masks"]!.AsObject().Count > 0)
+                        {
+                            // A targeted DC profile skips omitted GUIDs. Explicit zero requirements
+                            // release only our bits and force a fresh shared policy reconciliation.
+                            var targets = new Dictionary<string,int>(remaining);
+                            foreach (var guid in OwnedMasks().Keys) targets.TryAdd(guid, 0);
+                            auditReport = Shared(masks: targets);
+                            if (auditReport?["windows_audit"]?["management_state"]?.ToString() is not ("applied" or "restored")
+                                && api.AuditOwnership != "managed_by_gpo")
+                            { writable=false; reason="policy_blocked"; }
+                        }
+                        if (writable)
+                        {
+                            state["active"] = retained.Count == 0 ? null : retained;
+                            state["masks"] = Masks(remaining);
+                            Save(state);
+                        }
                     }
                 }
             }
@@ -231,7 +248,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             if (action == "check") preflightFailure = reason;
             if (describeReads) readError = FileAuditNativeReadException.Describe(stage, e);
         }
-        var auditReport = applyLocalGroupError is null ? Shared(writable && action == "apply") : null;
+        if (applyLocalGroupError is null) auditReport ??= Shared(writable && action == "apply");
         var report = new JsonObject { ["contract_id"]="sli.file-audit.audit-result.v1",["command_id"]=key,["policy_revision"]=cmd["policy_revision"]!.DeepClone(),
             ["action"]=action,["observed_at_utc"]=Iso8601.Format(now),["scopes"]=new JsonArray(),["snapshots"]=new JsonArray(),["ownership_remaining"]=true };
         stage = "audit_policy";
@@ -436,6 +453,29 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var incomplete = metadataIncomplete || walk["gaps"]!.GetValue<int>() > 0 || stack.Count > 0 || Text(cmd,"action") != "restore" && walk["sacl_missing"] is null;
         return (new JsonObject { ["collection_scope_id"]=scopeId,["state"]=incomplete || missingAny ? "partial" : "verified",["reason_code"]=inventoryFailure ?? (incomplete ? "coverage_incomplete" : missingAny ? "sacl_missing" : "ok") },snapshot);
     }
+    private static bool RestoredSacl(JsonNode row, JsonNode saved)
+    {
+        var previous = Text(saved,"previous");
+        var actual = Text(row,"sacl");
+        // SetSacl writes an empty ACL for an absent SACL. Windows can retain the
+        // auto-inherited flag even after the last ACE has been removed.
+        return actual == previous || previous == "" && actual is ("S:" or "S:AI")
+            && row["sacl_protected"]?.GetValue<bool>() == false;
+    }
+
+    private static bool CanRestore(JsonNode row, JsonNode saved)
+    {
+        var phase = Text(saved,"phase");
+        if (phase == "conflict" || Text(row,"object_id") != Text(saved,"object_id")) return false;
+        if (Text(row,"sacl") == Text(saved,"applied")) return true;
+        return phase switch
+        {
+            "pending" => Text(row,"sacl") == Text(saved,"previous"),
+            "restoring" => RestoredSacl(row,saved),
+            _ => false
+        };
+    }
+
     private string RestoreGuard(JsonObject state,FileAuditPolicy config,HashSet<string>? selectedPaths)
     {
         var timer=System.Diagnostics.Stopwatch.StartNew(); var start=clock?.Invoke() ?? timer.Elapsed; var seen=0;
@@ -453,8 +493,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     using var obj=api.Open(item.Path,rootPath); var row=obj.Describe(); var saved=objects[ObjectKey(objects,item.Path)];
                     if (saved is not null)
                     {
-                        var allowed=Text(saved,"phase") is "pending" or "restoring" ? new[] {Text(saved,"previous"),Text(saved,"applied")} : [Text(saved,"applied")];
-                        if (Text(saved,"phase") == "conflict" || Text(row,"object_id") != Text(saved,"object_id") || !allowed.Contains(Text(row,"sacl"))) { saved["phase"]="conflict"; Save(state); return "restore_conflict"; }
+                        if (!CanRestore(row,saved)) { saved["phase"]="conflict"; Save(state); return "restore_conflict"; }
                     }
                     else if (objects.Any(x => Text(x.Value!,"root").Equals(rootPath,StringComparison.OrdinalIgnoreCase) && obj.InheritedFrom(Text(x.Value!,"previous"),Text(x.Value!,"applied")))) return "inheritance_untracked";
                     if (Text(row,"object_type") == "directory" && (item.Path == rootPath || !row["sacl_protected"]!.GetValue<bool>()))
@@ -482,10 +521,15 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             try
             {
                 using var obj=api.Open(pair.Key,Text(saved,"root")); var row=obj.Describe();
-                if (Text(row,"object_id") != Text(saved,"object_id") || Text(saved,"phase") == "conflict" || Text(row,"sacl") != Text(saved,"applied") && !(Text(saved,"phase") is "pending" or "restoring" && Text(row,"sacl") == Text(saved,"previous")))
+                if (!CanRestore(row,saved))
                 { saved["phase"]="conflict"; Save(state); continue; }
-                saved["phase"]="restoring"; Save(state); obj.SetSacl(Text(saved,"previous")); var after=obj.Describe();
-                if (Text(after,"sacl") != Text(saved,"previous") || Text(after,"owner_sid") != Text(row,"owner_sid") || Text(after,"dacl") != Text(row,"dacl")) { saved["phase"]="conflict"; Save(state); continue; }
+                if (!RestoredSacl(row,saved))
+                {
+                    saved["phase"]="restoring"; Save(state); obj.SetSacl(Text(saved,"previous")); var after=obj.Describe();
+                    if (!RestoredSacl(after,saved) || Text(after,"object_id") != Text(saved,"object_id")
+                        || Text(after,"owner_sid") != Text(row,"owner_sid") || Text(after,"dacl") != Text(row,"dacl"))
+                    { saved["phase"]="conflict"; Save(state); continue; }
+                }
                 objects.Remove(pair.Key); Save(state);
             }
             catch (Exception e) when (e is not OperationCanceledException) { }
