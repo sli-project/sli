@@ -49,7 +49,7 @@ public static class AgentWindowsAuditReport
         if(!JsonRead.TryInteger(value["policy_revision"],out var revision)||revision<1||revision>agent["policy_revision"]!.GetValue<long>())throw Invalid();
         var requiredKeys=value.Select(p=>p.Key).Where(k=>k is not ("powershell_logging" or "checked_at"
             or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or "dc_patch" or "dc_health" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
-            or "workstation_audit_gpos" or FirewallAuditPlan.Observation)).ToHashSet(StringComparer.Ordinal);
+            or "workstation_audit_gpos" or FirewallAuditPlan.Observation or WorkstationFolderAudit.ReportKey)).ToHashSet(StringComparer.Ordinal);
         string? management=AgentDiagnosticRules.Text(value["management_state"]);
         if(!requiredKeys.SetEquals(["policy_revision","management_state","command_line_enabled","families"])
             ||management is not("disabled" or "applied" or "restored" or "blocked" or "unknown")||!BooleanOrNull(value["command_line_enabled"])
@@ -64,6 +64,8 @@ public static class AgentWindowsAuditReport
         if(value.ContainsKey("powershell_logging")&&(value["powershell_logging"] is not JsonObject ps
             ||!AgentDiagnosticRules.Keys(ps,"channel_enabled","script_block_logging_enabled")||ps.Any(p=>!BooleanOrNull(p.Value))||!families.ContainsKey("protection")))throw Invalid();
         long current=agent["policy_revision"]!.GetValue<long>();
+        if (value.ContainsKey(WorkstationFolderAudit.ReportKey))
+            ValidateFolderAuditTargets(value[WorkstationFolderAudit.ReportKey], now);
         if (firewallReport)
             ValidateFirewallObservation(value[FirewallAuditPlan.Observation], revision != current || AgentFirewallAuditConsent.Supported(agent));
         if (revision == current)
@@ -240,6 +242,44 @@ public static class AgentWindowsAuditReport
 
     private static bool OptionalInteger(JsonNode? value, int minimum, int maximum) =>
         value is null || JsonRead.TryInteger(value, out var number) && number >= minimum && number <= maximum;
+
+    private static void ValidateFolderAuditTargets(JsonNode? node, DateTimeOffset now)
+    {
+        if (node is not JsonArray targets || targets.Count > 32) throw Invalid();
+        foreach (var item in targets)
+        {
+            if (item is not JsonObject row
+                || row.Any(pair => pair.Key is not ("target_id" or "local_path" or "path" or "status" or "status_detail" or "detail" or "error" or "updated_at_utc"))
+                || !JsonRead.TryString(row["target_id"], out var targetId)
+                || !System.Text.RegularExpressions.Regex.IsMatch(targetId, @"\A[a-zA-Z0-9_.:-]{1,128}\z")
+                || !JsonRead.TryString(row["status"], out var status)
+                || status is not ("applied" or "active" or "error" or "removed" or "pending" or "skipped" or "blocked_path" or "gpo_conflict" or "path_not_found"))
+                throw Invalid();
+
+            bool hasPath = false;
+            foreach (string pathKey in new[] { "local_path", "path" })
+            {
+                if (!row.ContainsKey(pathKey)) continue;
+                if (!JsonRead.TryString(row[pathKey], out var p) || string.IsNullOrWhiteSpace(p) || p.Length > 4096 || p.Any(char.IsControl))
+                    throw Invalid();
+                hasPath = true;
+            }
+            if (!hasPath) throw Invalid();
+
+            foreach (string detailKey in new[] { "status_detail", "detail", "error" })
+            {
+                if (row[detailKey] is null) continue;
+                if (!JsonRead.TryString(row[detailKey], out var detail) || detail.Length > 1024 || detail.Any(char.IsControl))
+                    throw Invalid();
+            }
+
+            if (row["updated_at_utc"] is not null)
+            {
+                if (!Iso8601.TryParseUtc(AgentDiagnosticRules.Text(row["updated_at_utc"]), out var updatedAt) || updatedAt > now.AddMinutes(5))
+                    throw Invalid();
+            }
+        }
+    }
 
     private static void ValidateFirewallObservation(JsonNode? value, bool permitted)
     {

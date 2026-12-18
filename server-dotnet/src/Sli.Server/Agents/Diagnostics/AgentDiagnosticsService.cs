@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
 using NpgsqlTypes;
+using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents.ClientControl;
 using Sli.Server.Agents.Control;
@@ -70,7 +71,51 @@ public sealed class AgentDiagnosticsService(AgentLifecycleService lifecycle,IAge
                 : "update sli_agents set windows_audit=@state where id=@id",db,tx);
             if (verified) q.Parameters.AddWithValue("pending", AgentDcRoleConfirmation.Pending);
             q.Parameters.AddWithValue("state",NpgsqlDbType.Jsonb,change.State.ToJsonString());q.Parameters.AddWithValue("id",agent.Id);await q.ExecuteNonQueryAsync(ct);
+            if (change.State[WorkstationFolderAudit.ReportKey] is JsonArray folderTargets && folderTargets.Count > 0
+                && await WorkstationFolderAuditControl.TableAvailableAsync(db, tx, ct))
+                await UpdateFolderAuditTargetsAsync(db, tx, agent.Id, stored, folderTargets, ct);
         }
         return new JsonObject{["windows_audit"]=change.State};
+    }
+
+    private static async Task UpdateFolderAuditTargetsAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+        Guid agentId, JsonObject storedAgent, JsonArray reportedTargets, CancellationToken ct)
+    {
+        foreach (var row in reportedTargets.OfType<JsonObject>())
+        {
+            if (!Guid.TryParseExact(AgentDiagnosticRules.Text(row["target_id"]), "D", out var targetId))
+                continue;
+
+            string rawStatus = AgentDiagnosticRules.Text(row["status"]) ?? "pending";
+            string mappedStatus = rawStatus switch
+            {
+                "applied" => "active",
+                "blocked_path" or "gpo_conflict" or "path_not_found" => "error",
+                _ => rawStatus,
+            };
+            string statusDetail = AgentDiagnosticRules.Text(row["status_detail"])
+                ?? AgentDiagnosticRules.Text(row["detail"])
+                ?? AgentDiagnosticRules.Text(row["error"])
+                ?? (mappedStatus != rawStatus && rawStatus != "applied" ? rawStatus : "");
+            DateTime? updatedAt = Iso8601.TryParseUtc(AgentDiagnosticRules.Text(row["updated_at_utc"]), out var ts)
+                ? ts.UtcDateTime
+                : null;
+
+            await using var cmd = new NpgsqlCommand($"""
+                update public.workstation_folder_audit_targets625 t
+                set status = @status,
+                    status_detail = @status_detail,
+                    updated_at = coalesce(@updated_at, statement_timestamp())
+                where t.target_id = @target_id
+                  and t.revoked_at is null
+                  and {WorkstationFolderAuditControl.AgentOwnershipPredicate}
+                """, db, tx);
+            cmd.Parameters.AddWithValue("target_id", targetId);
+            cmd.Parameters.AddWithValue("status", mappedStatus);
+            cmd.Parameters.AddWithValue("status_detail", statusDetail);
+            cmd.Parameters.AddWithValue("updated_at", NpgsqlDbType.TimestampTz, (object?)updatedAt ?? DBNull.Value);
+            await WorkstationFolderAuditControl.BindAgentOwnershipAsync(db, tx, cmd, agentId, storedAgent, ct);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
     }
 }

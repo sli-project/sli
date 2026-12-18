@@ -260,7 +260,7 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
             limit 500
             """;
 
-        const string primaryKinds = "h.event_kind in (4624,4778,4779,5140,5145,4663,4670,6416,6423,6424,4826,5038,4020,4021,31017,5001,5007,4732,7045)";
+        const string primaryKinds = "h.event_kind in (4624,4625,4634,4776,4778,4779,5140,5145,4660,4663,4670,6416,6423,6424,4826,5038,4020,4021,31017,5001,5007,4732,7045)";
         const string processKinds = "h.event_kind = 4688";
 
         return $$"""

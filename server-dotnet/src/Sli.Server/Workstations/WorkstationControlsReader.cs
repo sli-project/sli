@@ -40,7 +40,7 @@ internal static class WorkstationControlsReader
             "SMB client insecure connection rejected",
             "Отклонён небезопасный SMB-клиент",
             "Get-SmbClientConfiguration | Select-Object EnableInsecureGuestLogons,RequireSecuritySignature"),
-        new("folder_audit_access", [4663, 4670], "medium",
+        new("folder_audit_access", [4660, 4663, 4670], "medium",
             "Audited folder access or ACL change",
             "Доступ к контролируемой папке или изменение ACL",
             "Get-AuditPol /subcategory:'File System'"),
@@ -128,12 +128,16 @@ internal static class WorkstationControlsReader
         bool hasDefender = await TableExistsAsync(db, tx, "public.sli_workstation_defender597", ct);
         bool hasAppControl = await TableExistsAsync(db, tx, "public.sli_workstation_app_control604", ct);
         bool hasSoftware = await TableExistsAsync(db, tx, "public.workstation_software_entries566", ct);
+        bool hasSoftwareChanges = await TableExistsAsync(db, tx, "public.workstation_software_changes566", ct);
         bool hasSoftwareScopes = await TableExistsAsync(db, tx, "public.workstation_software_scopes566", ct);
         bool hasCategories = await TableExistsAsync(db, tx, "public.workstation_unwanted_software_categories625", ct);
         bool hasExceptions = await TableExistsAsync(db, tx, "public.workstation_unwanted_software_exceptions625", ct);
         bool hasFolderAudits = await TableExistsAsync(db, tx, "public.workstation_folder_audit_targets625", ct);
+        bool hasSysmon = await TableExistsAsync(db, tx, "public.workstation_sysmon_events610", ct);
+        bool hasAdVersions = await TableExistsAsync(db, tx, "public.ad_context_entity_versions", ct);
+        bool hasStationSummary = await TableExistsAsync(db, tx, "sli_plugin_workstations.station_summary", ct);
 
-        var stations = await LoadStationsAsync(db, tx, scope, domainId, hasHardware, hasDefender, ct);
+        var stations = await LoadStationsAsync(db, tx, scope, domainId, hasHardware, hasDefender, hasAdVersions, hasStationSummary, ct);
         var stationById = stations.ToDictionary(s => s.Text("station_id")!, StringComparer.Ordinal);
         string[] stationKeys = stations.Select(s => s.Text("station_id")!).ToArray();
         Guid[] agentIds = stations
@@ -154,8 +158,8 @@ internal static class WorkstationControlsReader
             ? await LoadExceptionsAsync(db, tx, stationKeys, ct)
             : [];
 
-        var folderTargets = hasFolderAudits && stationKeys.Length > 0
-            ? await LoadFolderTargetsAsync(db, tx, stationKeys, ct)
+        var folderTargets = hasFolderAudits && stations.Count > 0
+            ? await LoadFolderTargetsAsync(db, tx, stations, ct)
             : [];
 
         var hardwareChanges = hasHardwareChanges
@@ -164,14 +168,18 @@ internal static class WorkstationControlsReader
 
         var events = await LoadWorkstationEventsAsync(db, tx, access, stations, from, to, boundary, eventSql ?? EventSql, ct);
 
-        // Software matching across fleet
-        var softwareHits = hasSoftware && categories.Count > 0
-            ? await MatchFleetSoftwareAsync(db, tx, stations, stationById, categories, exceptions, ct)
+        // Software inventory + unwanted matching across fleet in one pass
+        var (softwareHits, softwareInventory) = hasSoftware
+            ? await LoadAndMatchFleetSoftwareAsync(db, tx, stations, stationById, categories, exceptions, ct)
+            : (new List<JsonObject>(), new List<JsonObject>());
+
+        var softwareChanges = hasSoftwareChanges
+            ? await LoadSoftwareChangesAsync(db, tx, stations, ct)
             : [];
 
         // Also match 4688 unsigned user-profile launches against unsigned_user / rmm / ai categories if present
         var processHits = MatchProcessEvents(events, stationById, categories, exceptions);
-        var allSoftwareHits = softwareHits.Concat(processHits).ToList();
+        var allSoftwareHits = DeduplicateUnwantedHits(softwareHits.Concat(processHits), categories);
 
         // Software user scopes for fallback AD SID correlation
         var scopeSidsByStation = hasSoftwareScopes
@@ -181,10 +189,10 @@ internal static class WorkstationControlsReader
         // AD privileged membership correlation
         var privilegedByStation = await CorrelatePrivilegedUsersAsync(db, tx, stations, events, scopeSidsByStation, ct);
 
-        // Folder audit events (4663 / 4670) matched against active targets
+        // Folder audit events (4660 / 4663 / 4670) matched against active targets
         var (folderAuditEvents, targetHitCounts) = MatchFolderAuditEvents(events, folderTargets, stationById);
 
-        // Remote sessions (4624 T10, 4778, 4779, WinRM 4688, SMB 5140/5145, RMM 4688)
+        // Remote sessions (4624 T10/4634, 4625, 4778, 4779, WinRM 4688, SMB 5140/5145, RMM 4688)
         var remoteSessions = BuildRemoteSessions(events, stationById, now);
         var activeSessionsByStation = remoteSessions
             .Where(s => s["active"]?.GetValue<bool>() == true)
@@ -195,16 +203,19 @@ internal static class WorkstationControlsReader
         var usbEvents = BuildUsbEvents(events, stationById);
 
         // Promoted signals
-        var promotedSignals = BuildPromotedSignals(events, stationById);
+        var promotedSignals = await BuildPromotedSignalsAsync(db, tx, events, stationById, hasSysmon, ct);
 
         // Build per-station posture rows
         var folderCountsByStation = folderTargets
-            .GroupBy(t => t.Text("station_key")!, StringComparer.Ordinal)
+            .GroupBy(t => t.Text("station_id") ?? t.Text("station_key")!, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var unwantedCountsByStation = allSoftwareHits
             .Where(h => h["excepted"]?.GetValue<bool>() != true)
             .GroupBy(h => h.Text("station_id")!, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+        var eventsByStation = events
+            .GroupBy(e => e.Text("station_id")!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
 
         var fleetPosture = new JsonArray();
         int onlineCount = 0, blOk = 0, blOff = 0, blUnknown = 0;
@@ -246,6 +257,7 @@ internal static class WorkstationControlsReader
             int activeSessions = activeSessionsByStation.GetValueOrDefault(stationId, 0);
             int auditedFolders = folderCountsByStation.GetValueOrDefault(stationId, 0);
             int unwantedCount = unwantedCountsByStation.GetValueOrDefault(stationId, 0);
+            var stationEvents = eventsByStation.GetValueOrDefault(stationId, []);
 
             fleetPosture.Add(new JsonObject
             {
@@ -276,11 +288,19 @@ internal static class WorkstationControlsReader
                 ["ad_privileged_user"] = privUser?.DeepClone(),
                 ["remote_sessions_active"] = activeSessions,
                 ["audited_folders_count"] = auditedFolders,
+                ["folder_audit_count"] = auditedFolders,
                 ["unwanted_software_count"] = unwantedCount,
+                ["unwanted_sw_count"] = unwantedCount,
                 ["agent_version"] = station["agent_version"]?.DeepClone(),
                 ["audit_status"] = auditStatus,
                 ["gpo_conflict"] = gpoConflict,
                 ["queue_mb"] = queueMb,
+                ["ip_address"] = station["ip_address"]?.DeepClone(),
+                ["last_user"] = ResolveLastUser(station, stationEvents),
+                ["ou_dn"] = station["ou_path"]?.DeepClone(),
+                ["hw_spec"] = BuildHwSpec(station["hw_inventory"] as JsonObject),
+                ["local_admin_events"] = BuildLocalAdminEvents(stationEvents),
+                ["network_signal_events"] = BuildNetworkSignalEvents(stationEvents),
             });
         }
 
@@ -311,7 +331,7 @@ internal static class WorkstationControlsReader
         {
             var copy = (JsonObject)target.DeepClone();
             string tid = target.Text("target_id")!;
-            string skey = target.Text("station_key")!;
+            string skey = target.Text("station_id") ?? target.Text("station_key")!;
             if (stationById.TryGetValue(skey, out var st))
                 copy["station_name"] = st["display_name"]?.DeepClone() ?? st["host_name"]?.DeepClone();
             copy["recent_event_count"] = targetHitCounts.GetValueOrDefault(tid, 0);
@@ -358,6 +378,8 @@ internal static class WorkstationControlsReader
             ["fleet_posture"] = fleetPosture,
             ["remote_sessions"] = Ws.Array(remoteSessions),
             ["fleet_software"] = Ws.Array(allSoftwareHits.Take(500)),
+            ["software_inventory"] = Ws.Array(softwareInventory),
+            ["software_changes"] = Ws.Array(softwareChanges),
             ["unwanted_categories"] = categoriesJson,
             ["folder_audits"] = new JsonObject
             {
@@ -386,6 +408,8 @@ internal static class WorkstationControlsReader
         long? domainId,
         bool hasHardware,
         bool hasDefender,
+        bool hasAdVersions,
+        bool hasStationSummary,
         CancellationToken ct)
     {
         string predicate = scope.Sql;
@@ -404,6 +428,14 @@ internal static class WorkstationControlsReader
         string dfJoin = hasDefender
             ? "left join public.sli_workstation_defender597 df on df.agent_id=sa.id"
             : "";
+        string adIpSelect = hasAdVersions ? "coalesce(ev.attributes_json#>>'{attributes,ipv4s,0}', ev.attributes_json#>>'{ipv4s,0}') as ip_address" : "null::text as ip_address";
+        string adIpJoin = hasAdVersions
+            ? "left join public.ad_context_entity_versions ev on ev.entity_id=a.entity_id and ev.source_section='directory_accounts' and ev.valid_to_utc is null"
+            : "";
+        string ssSelect = hasStationSummary ? "ss.last_interactive_login" : "null::jsonb as last_interactive_login";
+        string ssJoin = hasStationSummary
+            ? "left join sli_plugin_workstations.station_summary ss on ss.station_id=a.station_id"
+            : "";
 
         string sql = WorkstationWorkspaceReader.Population + $$"""
 
@@ -412,7 +444,7 @@ internal static class WorkstationControlsReader
                        a.display_name, a.host_name, a.domain_id, a.ad_domain_id, a.domain_name,
                        a.server_id, a.operating_system, a.operating_system_version, a.agent_version,
                        a.agent_status, a.last_seen, a.policy_revision, a.applied_policy_revision,
-                       a.collection_state, a.module,
+                       a.collection_state, a.module, a.ou_path,
                        sa.windows_audit, sa.collection_policy, sa.applied_collection_state,
                        coalesce((
                            select sum(i.quota_payload_bytes)
@@ -421,11 +453,15 @@ internal static class WorkstationControlsReader
                            where r.agent_id = sa.id and i.imported_at is null and i.module_disabled_at is null
                        ), 0)::bigint as queue_bytes,
                        {{hwSelect}},
-                       {{dfSelect}}
+                       {{dfSelect}},
+                       {{adIpSelect}},
+                       {{ssSelect}}
                 from bound a
                 left join public.sli_agents sa on sa.id::text = a.transport_agent_id
                 {{hwJoin}}
                 {{dfJoin}}
+                {{adIpJoin}}
+                {{ssJoin}}
                 where {{predicate}}
                 order by a.station_id
                 limit 1000
@@ -508,8 +544,39 @@ internal static class WorkstationControlsReader
     }
 
     private static async Task<List<JsonObject>> LoadFolderTargetsAsync(
-        NpgsqlConnection db, NpgsqlTransaction tx, string[] stationKeys, CancellationToken ct)
+        NpgsqlConnection db, NpgsqlTransaction tx, List<JsonObject> stations, CancellationToken ct)
     {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var foldedNames = new HashSet<string>(StringComparer.Ordinal);
+        var stationByAlias = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var stationByAgent = new Dictionary<Guid, string>();
+
+        foreach (var st in stations)
+        {
+            string stationId = st.Text("station_id")!;
+            keys.Add(stationId);
+            stationByAlias[stationId] = stationId;
+            foreach (string? k in new[] { st.Text("agent_key"), st.Text("transport_agent_id"), st.Text("display_name"), st.Text("host_name") })
+            {
+                if (string.IsNullOrWhiteSpace(k)) continue;
+                string trimmed = k.Trim();
+                keys.Add(trimmed);
+                foldedNames.Add(trimmed.ToLowerInvariant());
+                stationByAlias.TryAdd(trimmed, stationId);
+                int dot = trimmed.IndexOf('.');
+                if (dot > 0)
+                {
+                    string shortName = trimmed[..dot];
+                    foldedNames.Add(shortName.ToLowerInvariant());
+                    stationByAlias.TryAdd(shortName, stationId);
+                }
+            }
+            if (Guid.TryParse(st.Text("transport_agent_id"), out var aid) && aid != Guid.Empty)
+                stationByAgent[aid] = stationId;
+            if (Guid.TryParse(st.Text("agent_key"), out var akey) && akey != Guid.Empty)
+                stationByAgent.TryAdd(akey, stationId);
+        }
+
         await using var cmd = new NpgsqlCommand("""
             select jsonb_build_object(
                 'target_id', target_id::text,
@@ -529,11 +596,31 @@ internal static class WorkstationControlsReader
                 'updated_at_utc', updated_at
             )::text
             from public.workstation_folder_audit_targets625
-            where revoked_at is null and station_key = any(@keys)
+            where revoked_at is null
+              and (
+                  station_key = any(@keys)
+                  or lower(btrim(station_key) collate pg_catalog.pg_unicode_fast) = any(@names)
+                  or (agent_id is not null and agent_id = any(@agent_ids))
+              )
             order by created_at desc, target_id
             """, db, tx);
-        cmd.Parameters.AddWithValue("keys", stationKeys);
-        return await Ws.Rows(cmd, ct);
+        cmd.Parameters.AddWithValue("keys", keys.ToArray());
+        cmd.Parameters.AddWithValue("names", foldedNames.ToArray());
+        cmd.Parameters.AddWithValue("agent_ids", stationByAgent.Keys.ToArray());
+
+        var rows = await Ws.Rows(cmd, ct);
+        foreach (var row in rows)
+        {
+            string? resolved = null;
+            string sk = row.Text("station_key") ?? "";
+            if (stationByAlias.TryGetValue(sk.Trim(), out var byKey))
+                resolved = byKey;
+            else if (Guid.TryParse(row.Text("agent_id"), out var aid) && stationByAgent.TryGetValue(aid, out var byAgent))
+                resolved = byAgent;
+            if (resolved is not null)
+                row["station_id"] = resolved;
+        }
+        return rows;
     }
 
     private static async Task<List<JsonObject>> LoadHardwareChangesAsync(
@@ -561,7 +648,7 @@ internal static class WorkstationControlsReader
         return await Ws.Rows(cmd, ct);
     }
 
-    private static async Task<List<JsonObject>> MatchFleetSoftwareAsync(
+    private static async Task<(List<JsonObject> Hits, List<JsonObject> Inventory)> LoadAndMatchFleetSoftwareAsync(
         NpgsqlConnection db,
         NpgsqlTransaction tx,
         List<JsonObject> stations,
@@ -571,7 +658,7 @@ internal static class WorkstationControlsReader
         CancellationToken ct)
     {
         var scoped = ScopedSources(stations);
-        if (scoped.Length == 0) return [];
+        if (scoped.Length == 0) return ([], []);
 
         var enabledCategories = categories
             .Where(c => c["enabled"]?.GetValue<bool>() == true)
@@ -580,10 +667,12 @@ internal static class WorkstationControlsReader
                 NameEn: c.Text("display_name_en")!,
                 NameRu: c.Text("display_name_ru")!,
                 Severity: c.Text("severity")!,
+                SortOrder: (int)Ws.Number(c, "sort_order"),
                 Patterns: (c["patterns"] as JsonArray ?? []).Select(p => p?.ToString() ?? "").Where(p => p.Length > 0).ToArray()))
             .Where(c => c.Patterns.Length > 0)
+            .OrderBy(c => c.SortOrder)
+            .ThenBy(c => c.Id, StringComparer.Ordinal)
             .ToArray();
-        if (enabledCategories.Length == 0) return [];
 
         var exByStationCat = exceptions
             .GroupBy(e => (e.Text("station_key")!, e.Text("category_id")!))
@@ -603,59 +692,159 @@ internal static class WorkstationControlsReader
         BindSources(cmd, scoped);
 
         var hits = new List<JsonObject>();
+        var inventory = new List<JsonObject>(500);
         foreach (var row in await Ws.Rows(cmd, ct))
         {
             string stationId = row.Text("station_id")!;
             var entry = row["entry"] as JsonObject;
             string? name = entry?.Text("name");
+            string? version = entry?.Text("version");
+            string? publisher = entry?.Text("publisher");
             string? location = entry?.Text("location");
             string entryId = row.Text("entry_id") ?? "";
             string scope = row.Text("scope") ?? "machine";
             stationById.TryGetValue(stationId, out var station);
             string? stationName = station?["display_name"]?.ToString() ?? station?["host_name"]?.ToString();
 
-            // Literal patterns only match name or location. Avoid building
-            // thousands of word-boundary regexes for obvious ASCII misses.
-            bool ascii = System.Text.Ascii.IsValid(name.AsSpan()) && System.Text.Ascii.IsValid(location.AsSpan());
-            foreach (var cat in enabledCategories)
+            string? unwantedCategoryId = null;
+            if (enabledCategories.Length > 0)
             {
-                if (ascii && !MayMatch(cat.Patterns, name, location)) continue;
-                string? matched = WorkstationUnwantedSoftwareMatcher.FindMatch(cat.Patterns, name, location, entryId);
-                if (matched is null) continue;
+                // Literal patterns only match name or location. Avoid building
+                // thousands of word-boundary regexes for obvious ASCII misses.
+                bool ascii = System.Text.Ascii.IsValid(name.AsSpan()) && System.Text.Ascii.IsValid(location.AsSpan());
+                bool matchedSpecific = false;
+                foreach (var cat in enabledCategories)
+                {
+                    if (cat.Id == "unsigned_user" && matchedSpecific) continue;
+                    if (ascii && !MayMatch(cat.Patterns, name, location)) continue;
+                    string? matched = WorkstationUnwantedSoftwareMatcher.FindMatch(cat.Patterns, name, location, entryId);
+                    if (matched is null) continue;
+                    if (cat.SortOrder < 7 && cat.Id != "unsigned_user")
+                        matchedSpecific = true;
 
-                exByStationCat.TryGetValue((stationId, cat.Id), out var stationEx);
-                var exception = stationEx?.FirstOrDefault(e =>
-                    WorkstationUnwantedSoftwareMatcher.MatchesException(e.Text("pattern") ?? "", matched, name, location, entryId));
+                    exByStationCat.TryGetValue((stationId, cat.Id), out var stationEx);
+                    var exception = stationEx?.FirstOrDefault(e =>
+                        WorkstationUnwantedSoftwareMatcher.MatchesException(e.Text("pattern") ?? "", matched, name, location, entryId));
 
-                hits.Add(new JsonObject
+                    if (exception is null && unwantedCategoryId is null)
+                        unwantedCategoryId = cat.Id;
+
+                    hits.Add(new JsonObject
+                    {
+                        ["station_id"] = stationId,
+                        ["station_name"] = stationName,
+                        ["scope"] = scope,
+                        ["entry_id"] = entryId,
+                        ["name"] = name,
+                        ["version"] = version,
+                        ["publisher"] = publisher,
+                        ["location"] = location,
+                        ["category_id"] = cat.Id,
+                        ["category_name_en"] = cat.NameEn,
+                        ["category_name_ru"] = cat.NameRu,
+                        ["severity"] = cat.Severity,
+                        ["matched_pattern"] = matched,
+                        ["excepted"] = exception is not null,
+                        ["exception_id"] = exception?["exception_id"]?.DeepClone(),
+                        ["source_type"] = "inventory",
+                    });
+                }
+            }
+
+            if (inventory.Count < 500)
+            {
+                bool verified = entry?["verified"] is JsonValue vf && vf.TryGetValue<bool>(out var vb)
+                    ? vb
+                    : !string.IsNullOrWhiteSpace(publisher);
+                inventory.Add(new JsonObject
                 {
                     ["station_id"] = stationId,
                     ["station_name"] = stationName,
-                    ["scope"] = scope,
-                    ["entry_id"] = entryId,
                     ["name"] = name,
-                    ["version"] = entry?.Text("version"),
-                    ["publisher"] = entry?.Text("publisher"),
-                    ["location"] = location,
-                    ["category_id"] = cat.Id,
-                    ["category_name_en"] = cat.NameEn,
-                    ["category_name_ru"] = cat.NameRu,
-                    ["severity"] = cat.Severity,
-                    ["matched_pattern"] = matched,
-                    ["excepted"] = exception is not null,
-                    ["exception_id"] = exception?["exception_id"]?.DeepClone(),
-                    ["source_type"] = "inventory",
+                    ["version"] = version,
+                    ["publisher"] = publisher,
+                    ["installed_at"] = entry?["source_date"]?.DeepClone() ?? entry?["installed_at"]?.DeepClone(),
+                    ["path"] = location,
+                    ["verified"] = verified,
+                    ["unwanted_category_id"] = unwantedCategoryId,
                 });
             }
         }
-        return hits;
+        return (hits, inventory);
+    }
+
+    private static async Task<List<JsonObject>> LoadSoftwareChangesAsync(
+        NpgsqlConnection db,
+        NpgsqlTransaction tx,
+        List<JsonObject> stations,
+        CancellationToken ct)
+    {
+        var scoped = ScopedSources(stations);
+        if (scoped.Length == 0) return [];
+        await using var cmd = new NpgsqlCommand("""
+            select jsonb_build_object(
+                'checked_at', c.checked_at,
+                'station_id', p.station_id,
+                'station_name', p.station_name,
+                'change_type', c.kind,
+                'name', coalesce(c.after_entry->>'name', c.before_entry->>'name'),
+                'old_version', c.before_entry->>'version',
+                'new_version', c.after_entry->>'version',
+                'publisher', coalesce(c.after_entry->>'publisher', c.before_entry->>'publisher')
+            )::text
+            from unnest(@servers::bigint[], @domains::bigint[], @sources::uuid[], @station_ids::text[], @station_names::text[])
+                as p(server_id, domain_id, source_id, station_id, station_name)
+            join public.workstation_software_changes566 c using(server_id, domain_id, source_id)
+            order by c.checked_at desc
+            limit 200
+            """, db, tx);
+        BindSources(cmd, scoped);
+        return await Ws.Rows(cmd, ct);
+    }
+
+    private static List<JsonObject> DeduplicateUnwantedHits(IEnumerable<JsonObject> hits, List<JsonObject> categories)
+    {
+        var orderByCat = categories.ToDictionary(
+            c => c.Text("category_id")!,
+            c => (int)Ws.Number(c, "sort_order"),
+            StringComparer.Ordinal);
+        var list = hits.ToList();
+        var specificKeys = new HashSet<(string Station, string Key)>();
+        foreach (var hit in list)
+        {
+            string catId = hit.Text("category_id") ?? "";
+            int sortOrder = orderByCat.GetValueOrDefault(catId, 99);
+            if (sortOrder >= 7 || catId == "unsigned_user") continue;
+            string stationId = hit.Text("station_id") ?? "";
+            foreach (var key in HitDedupKeys(hit))
+                specificKeys.Add((stationId, key));
+        }
+        return list.Where(hit =>
+        {
+            string catId = hit.Text("category_id") ?? "";
+            int sortOrder = orderByCat.GetValueOrDefault(catId, 99);
+            if (sortOrder < 7 && catId != "unsigned_user") return true;
+            string stationId = hit.Text("station_id") ?? "";
+            return !HitDedupKeys(hit).Any(key => specificKeys.Contains((stationId, key)));
+        }).ToList();
+    }
+
+    private static IEnumerable<string> HitDedupKeys(JsonObject hit)
+    {
+        string? loc = hit.Text("location");
+        if (!string.IsNullOrWhiteSpace(loc))
+            yield return loc.Trim().ToLowerInvariant();
+        string? name = hit.Text("name");
+        if (!string.IsNullOrWhiteSpace(name))
+            yield return WorkstationUnwantedSoftwareMatcher.NormalizeMicro(name.Trim()).ToLowerInvariant();
     }
 
     private static bool MayMatch(string[] patterns, string? name, string? location)
     {
         foreach (var pattern in patterns)
         {
-            var literal = pattern.AsSpan().Trim();
+            var normalizedPattern = WorkstationUnwantedSoftwareMatcher.NormalizeMicro(pattern);
+            var literal = normalizedPattern.AsSpan().Trim();
             if (literal.ContainsAny('*', '?') || !System.Text.Ascii.IsValid(literal)
                 || name.AsSpan().Contains(literal, StringComparison.OrdinalIgnoreCase)
                 || location.AsSpan().Contains(literal, StringComparison.OrdinalIgnoreCase))
@@ -722,7 +911,7 @@ internal static class WorkstationControlsReader
                     ["station_id"] = stationId,
                     ["station_name"] = station?["display_name"]?.DeepClone() ?? station?["host_name"]?.DeepClone(),
                     ["scope"] = "process",
-                    ["entry_id"] = "4688:" + ev.Text("event_id"),
+                    ["entry_id"] = "4688:" + EventIdText(ev),
                     ["name"] = fileName,
                     ["version"] = null,
                     ["publisher"] = sig,
@@ -839,7 +1028,7 @@ internal static class WorkstationControlsReader
                   and x.time_created_utc < least(@to,d+interval '1 day')
                   and public.ws_controls_hot635(x.event_id,x.time_created_utc) is null
             ), buckets(kinds) as (values
-                (array[4624,4778,4779,5140,5145,4663,4670,6416,6423,6424,4826,5038,4020,4021,31017,5001,5007,4732,7045]),
+                (array[4624,4625,4634,4776,4778,4779,5140,5145,4660,4663,4670,6416,6423,6424,4826,5038,4020,4021,31017,5001,5007,4732,7045]),
                 (array[4688])
             )
             select to_jsonb(r)::text from buckets b
@@ -1059,20 +1248,53 @@ internal static class WorkstationControlsReader
         Dictionary<string, JsonObject> stationById)
     {
         var targetsByStation = targets
-            .GroupBy(t => t.Text("station_key")!, StringComparer.Ordinal)
+            .GroupBy(t => t.Text("station_id") ?? t.Text("station_key")!, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+
+        // Events are newest-first; walk chronologically to correlate 4660 HandleId with prior 4663 ObjectName.
+        var handles = new Dictionary<(string Station, string Handle), string>();
+        var correlated4660 = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int i = events.Count - 1; i >= 0; i--)
+        {
+            var ev = events[i];
+            int kind = (int)Ws.Number(ev, "event_kind");
+            if (kind is not (4660 or 4663)) continue;
+            string stationId = ev.Text("station_id")!;
+            var fields = ev["fields"] as JsonObject;
+            string? handle = NormalizeHexId(fields?.Text("HandleId"));
+            if (handle is null || handle == "0x0") continue;
+
+            if (kind == 4663)
+            {
+                string? rawObj = StripDevicePrefix(fields?.Text("ObjectName") ?? ev.Text("target"));
+                if (!string.IsNullOrWhiteSpace(rawObj))
+                    handles[(stationId, handle)] = rawObj;
+            }
+            else if (kind == 4660)
+            {
+                string? rawObj = StripDevicePrefix(fields?.Text("ObjectName") ?? ev.Text("target"));
+                if (string.IsNullOrWhiteSpace(rawObj) && handles.TryGetValue((stationId, handle), out var mapped))
+                {
+                    string? evId = EventIdText(ev);
+                    if (evId is not null) correlated4660[evId] = mapped;
+                }
+            }
+        }
+
         var matched = new List<JsonObject>();
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
 
         foreach (var ev in events)
         {
             int kind = (int)Ws.Number(ev, "event_kind");
-            if (kind is not (4663 or 4670)) continue;
+            if (kind is not (4660 or 4663 or 4670)) continue;
             string stationId = ev.Text("station_id")!;
             if (!targetsByStation.TryGetValue(stationId, out var stationTargets)) continue;
 
             var fields = ev["fields"] as JsonObject;
-            string? objPath = fields?.Text("ObjectName") ?? ev.Text("target");
+            string? evId = EventIdText(ev);
+            string? objPath = StripDevicePrefix(fields?.Text("ObjectName") ?? ev.Text("target"))
+                ?? (kind == 4660 && evId is not null ? correlated4660.GetValueOrDefault(evId) : null);
             if (string.IsNullOrWhiteSpace(objPath)) continue;
 
             foreach (var target in stationTargets)
@@ -1084,24 +1306,101 @@ internal static class WorkstationControlsReader
                 string targetId = target.Text("target_id")!;
                 counts[targetId] = counts.GetValueOrDefault(targetId, 0) + 1;
                 stationById.TryGetValue(stationId, out var station);
+                string outcome = DeriveFolderOutcome(ev);
+                string action = DeriveFolderAction(kind, fields, outcome);
+                string? processName = fields?.Text("ProcessName");
+                string? actor = ResolveActorSkippingAnonymous(ev, fields, ev["method"]?["$principals"] as JsonObject);
                 matched.Add(new JsonObject
                 {
-                    ["event_id"] = ev.Text("event_id"),
+                    ["event_id"] = evId,
                     ["station_id"] = stationId,
                     ["station_name"] = station?["display_name"]?.DeepClone() ?? station?["host_name"]?.DeepClone(),
                     ["target_id"] = targetId,
                     ["event_kind"] = kind,
                     ["path"] = objPath,
-                    ["actor"] = ev["actor"]?.DeepClone() ?? fields?["SubjectUserName"]?.DeepClone(),
+                    ["file_path"] = objPath,
+                    ["actor"] = actor,
                     ["access_mask"] = fields?["AccessMask"]?.DeepClone(),
-                    ["process_name"] = fields?["ProcessName"]?.DeepClone(),
-                    ["outcome"] = ev["outcome"]?["status"]?.DeepClone() ?? ev["outcome"]?["Status"]?.DeepClone(),
+                    ["process_name"] = processName,
+                    ["action"] = action,
+                    ["outcome"] = outcome,
                     ["observed_at_utc"] = ev["time_created_utc"]?.DeepClone(),
                 });
                 break;
             }
         }
         return (matched.Take(200).ToList(), counts);
+    }
+
+    private static string? EventIdText(JsonObject ev) =>
+        ev.Text("event_id") ?? (ev["event_id"] is JsonValue v ? v.ToString() : null);
+
+    private static string? StripDevicePrefix(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        string trimmed = path.Trim();
+        return trimmed.StartsWith(@"\??\", StringComparison.Ordinal) ? trimmed[4..] : trimmed;
+    }
+
+    private static string? NormalizeHexId(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string s = raw.Trim();
+        if (s is "-" or "0" or "0x0") return "0x0";
+        if (ulong.TryParse(s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? s.AsSpan(2) : s.AsSpan(),
+            s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? NumberStyles.HexNumber : NumberStyles.Integer,
+            CultureInfo.InvariantCulture, out var val))
+            return "0x" + val.ToString("x", CultureInfo.InvariantCulture);
+        return s.ToLowerInvariant();
+    }
+
+    private static string DeriveFolderOutcome(JsonObject ev)
+    {
+        string? kw = ev["outcome"]?["keywords"]?.ToString();
+        if (!string.IsNullOrWhiteSpace(kw)
+            && ulong.TryParse(kw.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? kw.AsSpan(2) : kw.AsSpan(),
+                kw.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? NumberStyles.HexNumber : NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out var flags)
+            && (flags & 0x0010000000000000UL) != 0 && (flags & 0x0020000000000000UL) == 0)
+            return "denied";
+
+        string? status = ev["outcome"]?.Text("status") ?? ev["outcome"]?.Text("Status");
+        if (status is not null && (status.Equals("denied", StringComparison.OrdinalIgnoreCase)
+            || status.Equals("failure", StringComparison.OrdinalIgnoreCase)
+            || status.Equals("0xc0000022", StringComparison.OrdinalIgnoreCase)))
+            return "denied";
+
+        return "success";
+    }
+
+    private static string DeriveFolderAction(int kind, JsonObject? fields, string outcome)
+    {
+        if (outcome == "denied") return "denied";
+        if (kind == 4670) return "permissions";
+        if (kind == 4660) return "delete";
+
+        string? accessList = fields?.Text("AccessList");
+        string? rawMask = fields?.Text("AccessMask");
+        ulong mask = 0;
+        bool hasMask = rawMask is not null && ulong.TryParse(
+            rawMask.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? rawMask.AsSpan(2) : rawMask.AsSpan(),
+            rawMask.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? NumberStyles.HexNumber : NumberStyles.Integer,
+            CultureInfo.InvariantCulture, out mask);
+
+        if (hasMask && (mask & 0x00010000UL) != 0
+            || accessList is not null && (accessList.Contains("%%1537", StringComparison.Ordinal) || accessList.Contains("DELETE", StringComparison.OrdinalIgnoreCase)))
+            return "delete";
+        if (hasMask && (mask & 0x000C0000UL) != 0
+            || accessList is not null && (accessList.Contains("%%1539", StringComparison.Ordinal) || accessList.Contains("%%1540", StringComparison.Ordinal)
+                || accessList.Contains("WRITE_DAC", StringComparison.OrdinalIgnoreCase) || accessList.Contains("WRITE_OWNER", StringComparison.OrdinalIgnoreCase)))
+            return "permissions";
+        if (hasMask && (mask & 0x00000116UL) != 0
+            || accessList is not null && (accessList.Contains("%%4417", StringComparison.Ordinal) || accessList.Contains("%%4418", StringComparison.Ordinal)
+                || accessList.Contains("%%4420", StringComparison.Ordinal) || accessList.Contains("%%4424", StringComparison.Ordinal)
+                || accessList.Contains("WriteData", StringComparison.OrdinalIgnoreCase) || accessList.Contains("AppendData", StringComparison.OrdinalIgnoreCase)))
+            return "write";
+
+        return "read";
     }
 
     private static bool MatchesFolderPath(string objectPath, string targetPath, bool recursive)
@@ -1124,10 +1423,23 @@ internal static class WorkstationControlsReader
     {
         var sessions = new List<JsonObject>();
         var disconnectedStations = new HashSet<string>(StringComparer.Ordinal);
+        var logoffsBySession = new Dictionary<(string Station, string LogonId), List<DateTimeOffset>>();
         foreach (var ev in events)
         {
-            if (Ws.Number(ev, "event_kind") == 4779)
-                disconnectedStations.Add(ev.Text("station_id")!);
+            int kind = (int)Ws.Number(ev, "event_kind");
+            string stationId = ev.Text("station_id")!;
+            if (kind == 4779)
+                disconnectedStations.Add(stationId);
+            else if (kind == 4634)
+            {
+                var fields = ev["fields"] as JsonObject;
+                string? logonId = NormalizeHexId(fields?.Text("LogonId") ?? fields?.Text("TargetLogonId"));
+                if (logonId is null || logonId == "0x0") continue;
+                var at = Ws.Time(ev.Text("time_created_utc"));
+                if (!logoffsBySession.TryGetValue((stationId, logonId), out var list))
+                    logoffsBySession[(stationId, logonId)] = list = [];
+                list.Add(at);
+            }
         }
 
         foreach (var ev in events)
@@ -1146,10 +1458,39 @@ internal static class WorkstationControlsReader
             {
                 string? logonType = outcome?.Text("LogonType") ?? ev["method"]?.Text("LogonType") ?? fields?.Text("LogonType");
                 if (logonType != "10") continue;
+                string? sessionId = NormalizeHexId(fields?.Text("TargetLogonId") ?? fields?.Text("LogonId"));
+                if (sessionId == "0x0") sessionId = null;
+                string? sourceHost = principals?.Text("WorkstationName") ?? principals?.Text("Workstation")
+                    ?? fields?.Text("WorkstationName") ?? ev.Text("source");
+
+                bool active = recent && !disconnectedStations.Contains(stationId);
+                long? durationSec = null;
+                if (sessionId is not null && logoffsBySession.TryGetValue((stationId, sessionId), out var logoffs))
+                {
+                    var matchingLogoff = logoffs.Where(t => t >= observedAt).OrderBy(t => t).FirstOrDefault();
+                    if (matchingLogoff != default)
+                    {
+                        active = false;
+                        durationSec = Math.Max(0L, (long)Math.Round((matchingLogoff - observedAt).TotalSeconds));
+                    }
+                }
+
                 sessions.Add(SessionRow(stationId, stationName, "rdp", 4624,
                     principals?.Text("TargetUserName") ?? ev.Text("target") ?? ev.Text("actor"),
                     principals?.Text("IpAddress") ?? ev.Text("source"),
-                    "RDP LogonType 10", null, null, ev["time_created_utc"], recent && !disconnectedStations.Contains(stationId)));
+                    "RDP LogonType 10", null, null, ev["time_created_utc"], active,
+                    sessionId, durationSec, sourceHost));
+            }
+            else if (kind == 4625)
+            {
+                string? logonType = outcome?.Text("LogonType") ?? ev["method"]?.Text("LogonType") ?? fields?.Text("LogonType");
+                string? sourceHost = principals?.Text("WorkstationName") ?? principals?.Text("Workstation")
+                    ?? fields?.Text("WorkstationName") ?? ev.Text("source");
+                sessions.Add(SessionRow(stationId, stationName, "rdp_failed", 4625,
+                    principals?.Text("TargetUserName") ?? ev.Text("target") ?? ev.Text("actor"),
+                    principals?.Text("IpAddress") ?? ev.Text("source"),
+                    logonType is not null ? $"Failed Logon (Type {logonType})" : "Failed Logon",
+                    null, null, ev["time_created_utc"], false, null, null, sourceHost));
             }
             else if (kind is 4778 or 4779)
             {
@@ -1192,7 +1533,8 @@ internal static class WorkstationControlsReader
     }
 
     private static JsonObject SessionRow(string stationId, string? stationName, string kind, int eventId,
-        string? user, string? sourceIp, string detail, string? processName, string? shareName, JsonNode? observedAt, bool active) => new()
+        string? user, string? sourceIp, string detail, string? processName, string? shareName, JsonNode? observedAt, bool active,
+        string? sessionId = null, long? durationSec = null, string? sourceHost = null) => new()
     {
         ["station_id"] = stationId,
         ["station_name"] = stationName,
@@ -1205,6 +1547,9 @@ internal static class WorkstationControlsReader
         ["share_name"] = shareName,
         ["observed_at_utc"] = observedAt?.DeepClone(),
         ["active"] = active,
+        ["session_id"] = sessionId,
+        ["duration_sec"] = durationSec,
+        ["source_host"] = sourceHost,
     };
 
     private static List<JsonObject> BuildUsbEvents(List<JsonObject> events, Dictionary<string, JsonObject> stationById)
@@ -1217,26 +1562,64 @@ internal static class WorkstationControlsReader
             string stationId = ev.Text("station_id")!;
             stationById.TryGetValue(stationId, out var station);
             var fields = ev["fields"] as JsonObject;
+            string? deviceId = fields?.Text("DeviceId") ?? ev.Text("target");
+            string? description = fields?.Text("DeviceDescription");
+            string? className = fields?.Text("ClassName");
             list.Add(new JsonObject
             {
                 ["event_id"] = ev.Text("event_id"),
                 ["station_id"] = stationId,
                 ["station_name"] = station?["display_name"]?.DeepClone() ?? station?["host_name"]?.DeepClone(),
                 ["event_kind"] = kind,
-                ["device_id"] = fields?.Text("DeviceId") ?? ev.Text("target"),
-                ["device_description"] = fields?.Text("DeviceDescription"),
-                ["class_name"] = fields?.Text("ClassName"),
+                ["device_id"] = deviceId,
+                ["device_description"] = description,
+                ["class_name"] = className,
                 ["class_id"] = fields?.Text("ClassId"),
                 ["location"] = fields?.Text("LocationInformation"),
                 ["observed_at_utc"] = ev["time_created_utc"]?.DeepClone(),
+                ["is_virtual"] = IsVirtualUsbDevice(deviceId, className, description),
             });
         }
         return list.Take(250).ToList();
     }
 
-    private static JsonArray BuildPromotedSignals(List<JsonObject> events, Dictionary<string, JsonObject> stationById)
+    private static bool IsVirtualUsbDevice(string? deviceId, string? className, string? description)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceId))
+        {
+            string id = deviceId.Trim();
+            if (id.StartsWith(@"SWD\", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith(@"Root\", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith(@"HTREE\", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith(@"BTHLE\", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        if (!string.IsNullOrWhiteSpace(className)
+            && (className.Contains("PrintQueue", StringComparison.OrdinalIgnoreCase)
+                || className.Contains("SoftwareDevice", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        if (!string.IsNullOrWhiteSpace(description)
+            && (description.Contains("PrintQueue", StringComparison.OrdinalIgnoreCase)
+                || description.Contains("SoftwareDevice", StringComparison.OrdinalIgnoreCase)
+                || description.Contains("Fax", StringComparison.OrdinalIgnoreCase)
+                || description.Contains("Microsoft Print to PDF", StringComparison.OrdinalIgnoreCase)
+                || description.Contains("OneNote", StringComparison.OrdinalIgnoreCase)
+                || description.Contains("Generic Non-PnP Monitor", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return false;
+    }
+
+    private static async Task<JsonArray> BuildPromotedSignalsAsync(
+        NpgsqlConnection db,
+        NpgsqlTransaction tx,
+        List<JsonObject> events,
+        Dictionary<string, JsonObject> stationById,
+        bool hasSysmon,
+        CancellationToken ct)
     {
         var arr = new JsonArray();
+        var processSampleQueries = new List<(JsonObject Sample, Guid AgentId, Guid SourceId, long DomainId, long ServerId, string Image, DateTimeOffset OccurredAt)>();
+
         foreach (var spec in PromotedSignalSpecs)
         {
             var matching = events.Where(e => spec.EventIds.Contains((int)Ws.Number(e, "event_kind"))).ToList();
@@ -1245,15 +1628,49 @@ internal static class WorkstationControlsReader
             {
                 string stationId = ev.Text("station_id")!;
                 stationById.TryGetValue(stationId, out var station);
-                samples.Add(new JsonObject
+                int kind = (int)Ws.Number(ev, "event_kind");
+                var fields = ev["fields"] as JsonObject;
+                var principals = ev["method"]?["$principals"] as JsonObject;
+                string? rawTarget = ev.Text("target");
+                if (string.IsNullOrWhiteSpace(rawTarget) || rawTarget is "-" or "S-1-0-0")
+                    rawTarget = null;
+                string? resolvedTarget = rawTarget ?? fields?.Text("NewProcessName") ?? fields?.Text("ObjectName");
+
+                var sample = new JsonObject
                 {
-                    ["event_id"] = ev.Text("event_id"),
+                    ["event_id"] = EventIdText(ev),
                     ["station_id"] = stationId,
                     ["station_name"] = station?["display_name"]?.DeepClone() ?? station?["host_name"]?.DeepClone(),
-                    ["event_kind"] = (int)Ws.Number(ev, "event_kind"),
-                    ["target"] = ev["target"]?.DeepClone() ?? ev["fields"]?["NewProcessName"]?.DeepClone() ?? ev["fields"]?["ObjectName"]?.DeepClone(),
+                    ["event_kind"] = kind,
+                    ["target"] = resolvedTarget,
                     ["observed_at_utc"] = ev["time_created_utc"]?.DeepClone(),
-                });
+                };
+
+                if (kind == 4688)
+                {
+                    string? execPath = fields?.Text("NewProcessName");
+                    string? procName = string.IsNullOrWhiteSpace(execPath) ? null : Path.GetFileName(execPath);
+                    string? cmdLine = fields?.Text("CommandLine");
+                    string? signer = fields?.Text("ProcessSignatureStatus");
+                    string? actor = ResolveActorSkippingAnonymous(ev, fields, principals);
+                    sample["process_name"] = procName;
+                    sample["executable_path"] = execPath;
+                    sample["command_line"] = cmdLine;
+                    sample["actor"] = actor;
+                    sample["signer"] = signer;
+                    sample["sha256"] = null;
+
+                    if (hasSysmon && station is not null && !string.IsNullOrWhiteSpace(execPath)
+                        && Guid.TryParse(station.Text("transport_agent_id"), out var agentGuid) && agentGuid != Guid.Empty
+                        && Guid.TryParse(station.Text("source_instance_id"), out var sourceGuid) && sourceGuid != Guid.Empty
+                        && Ws.Number(station, "domain_id") is > 0 and var domainId
+                        && Ws.Number(station, "server_id") is > 0 and var serverId
+                        && DateTimeOffset.TryParse(ev.Text("time_created_utc"), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var occurredAt))
+                    {
+                        processSampleQueries.Add((sample, agentGuid, sourceGuid, domainId, serverId, execPath, occurredAt));
+                    }
+                }
+                samples.Add(sample);
             }
             arr.Add(new JsonObject
             {
@@ -1268,6 +1685,177 @@ internal static class WorkstationControlsReader
                 ["powershell_command"] = spec.PowerShellCommand,
                 ["sample_events"] = samples,
             });
+        }
+
+        if (processSampleQueries.Count > 0)
+        {
+            await using var cmd = new NpgsqlCommand("""
+                select q.idx, encode(e.file_sha256, 'hex') as sha256
+                from unnest(@idxs::int[], @agents::uuid[], @sources::uuid[], @domains::bigint[], @servers::bigint[], @images::text[], @times::timestamptz[])
+                    as q(idx, agent_id, source_id, domain_id, server_id, image, occurred_at)
+                cross join lateral (
+                    select s.file_sha256
+                    from public.workstation_sysmon_events610 s
+                    where s.agent_id = q.agent_id
+                      and s.source_id = q.source_id
+                      and s.domain_id = q.domain_id
+                      and s.server_id = q.server_id
+                      and s.occurred_at >= q.occurred_at - interval '10 seconds'
+                      and s.occurred_at <= q.occurred_at + interval '10 seconds'
+                      and lower(s.image) = lower(q.image)
+                      and s.hash_status = 'present'
+                      and s.file_sha256 is not null
+                    order by abs(extract(epoch from (s.occurred_at - q.occurred_at))) asc, s.record_id desc
+                    limit 1
+                ) e
+                """, db, tx);
+            cmd.Parameters.AddWithValue("idxs", Enumerable.Range(0, processSampleQueries.Count).ToArray());
+            cmd.Parameters.AddWithValue("agents", processSampleQueries.Select(x => x.AgentId).ToArray());
+            cmd.Parameters.AddWithValue("sources", processSampleQueries.Select(x => x.SourceId).ToArray());
+            cmd.Parameters.AddWithValue("domains", processSampleQueries.Select(x => x.DomainId).ToArray());
+            cmd.Parameters.AddWithValue("servers", processSampleQueries.Select(x => x.ServerId).ToArray());
+            cmd.Parameters.AddWithValue("images", processSampleQueries.Select(x => x.Image).ToArray());
+            cmd.Parameters.AddWithValue("times", processSampleQueries.Select(x => x.OccurredAt.UtcDateTime).ToArray());
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                int idx = reader.GetInt32(0);
+                if (!reader.IsDBNull(1) && idx >= 0 && idx < processSampleQueries.Count)
+                    processSampleQueries[idx].Sample["sha256"] = reader.GetString(1);
+            }
+        }
+
+        return arr;
+    }
+
+    private static string? ResolveActorSkippingAnonymous(JsonObject ev, JsonObject? fields, JsonObject? principals)
+    {
+        string? subUser = principals?.Text("SubjectUserName") ?? fields?.Text("SubjectUserName");
+        string? subDom = principals?.Text("SubjectDomainName") ?? fields?.Text("SubjectDomainName");
+        if (!string.IsNullOrWhiteSpace(subUser) && subUser is not ("-" or "S-1-0-0"))
+            return !string.IsNullOrWhiteSpace(subDom) && subDom != "-" ? $"{subDom}\\{subUser}" : subUser;
+
+        string? evActor = ev.Text("actor");
+        if (!string.IsNullOrWhiteSpace(evActor) && evActor is not ("-" or "S-1-0-0"))
+            return evActor;
+
+        string? tgtUser = principals?.Text("TargetUserName");
+        string? tgtDom = principals?.Text("TargetDomainName");
+        if (!string.IsNullOrWhiteSpace(tgtUser) && tgtUser is not ("-" or "S-1-0-0"))
+            return !string.IsNullOrWhiteSpace(tgtDom) && tgtDom != "-" ? $"{tgtDom}\\{tgtUser}" : tgtUser;
+
+        return null;
+    }
+
+    private static string? ResolveLastUser(JsonObject station, List<JsonObject> stationEvents)
+    {
+        if (station["last_interactive_login"] is JsonObject login && login["account"] is JsonObject acc)
+        {
+            string? name = acc.Text("name");
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                string? dom = acc.Text("domain");
+                return !string.IsNullOrWhiteSpace(dom) ? $"{dom}\\{name}" : name;
+            }
+        }
+
+        foreach (var ev in stationEvents)
+        {
+            if (Ws.Number(ev, "event_kind") != 4624) continue;
+            string? logonType = ev["outcome"]?.Text("LogonType")
+                ?? ev["method"]?.Text("LogonType")
+                ?? ev["fields"]?.Text("LogonType");
+            if (logonType is not ("2" or "10" or "11")) continue;
+            var principals = ev["method"]?["$principals"] as JsonObject;
+            string? tgtUser = principals?.Text("TargetUserName");
+            string? tgtDom = principals?.Text("TargetDomainName");
+            if (!string.IsNullOrWhiteSpace(tgtUser) && tgtUser is not ("-" or "S-1-0-0"))
+                return !string.IsNullOrWhiteSpace(tgtDom) && tgtDom != "-" ? $"{tgtDom}\\{tgtUser}" : tgtUser;
+            string? actor = ev.Text("actor");
+            if (!string.IsNullOrWhiteSpace(actor) && actor is not ("-" or "S-1-0-0"))
+                return actor;
+        }
+        return null;
+    }
+
+    private static JsonObject BuildHwSpec(JsonObject? inventory)
+    {
+        string? cpu = (inventory?["processor"] as JsonArray)?.OfType<JsonObject>()
+            .Select(p => p.Text("model"))
+            .FirstOrDefault(m => !string.IsNullOrWhiteSpace(m));
+
+        double? ramGb = null;
+        if ((inventory?["memory"] as JsonArray)?.OfType<JsonObject>().FirstOrDefault() is { } mem
+            && mem["size"] is JsonValue sizeVal && sizeVal.TryGetValue<double>(out var bytes) && bytes > 0)
+            ramGb = Math.Round(bytes / (1024.0 * 1024.0 * 1024.0), 1);
+
+        string? bios = (inventory?["bios"] as JsonArray)?.OfType<JsonObject>()
+            .Select(b => b.Text("version"))
+            .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+
+        var macs = new JsonArray();
+        if (inventory?["network"] is JsonArray net)
+        {
+            foreach (string mac in net.OfType<JsonObject>()
+                .Select(n => n.Text("mac"))
+                .Where(m => !string.IsNullOrWhiteSpace(m))
+                .Select(m => m!)
+                .Distinct(StringComparer.OrdinalIgnoreCase))
+                macs.Add(mac);
+        }
+
+        return new JsonObject
+        {
+            ["cpu"] = cpu,
+            ["ram_gb"] = ramGb,
+            ["bios"] = bios,
+            ["mac_addresses"] = macs,
+        };
+    }
+
+    private static JsonArray BuildLocalAdminEvents(List<JsonObject> stationEvents)
+    {
+        var arr = new JsonArray();
+        foreach (var ev in stationEvents)
+        {
+            if (Ws.Number(ev, "event_kind") != 4732) continue;
+            var fields = ev["fields"] as JsonObject;
+            var principals = ev["method"]?["$principals"] as JsonObject;
+            arr.Add(new JsonObject
+            {
+                ["event_id"] = EventIdText(ev),
+                ["event_kind"] = 4732,
+                ["actor"] = ResolveActorSkippingAnonymous(ev, fields, principals),
+                ["target"] = ev["target"]?.DeepClone() ?? fields?["MemberName"]?.DeepClone() ?? fields?["MemberSid"]?.DeepClone(),
+                ["member_name"] = fields?["MemberName"]?.DeepClone(),
+                ["member_sid"] = fields?["MemberSid"]?.DeepClone() ?? principals?["TargetSid"]?.DeepClone(),
+                ["observed_at_utc"] = ev["time_created_utc"]?.DeepClone(),
+            });
+            if (arr.Count >= 50) break;
+        }
+        return arr;
+    }
+
+    private static JsonArray BuildNetworkSignalEvents(List<JsonObject> stationEvents)
+    {
+        var arr = new JsonArray();
+        foreach (var ev in stationEvents)
+        {
+            int kind = (int)Ws.Number(ev, "event_kind");
+            if (kind is not (4020 or 4021 or 31017 or 4776)) continue;
+            var fields = ev["fields"] as JsonObject;
+            var principals = ev["method"]?["$principals"] as JsonObject;
+            arr.Add(new JsonObject
+            {
+                ["event_id"] = EventIdText(ev),
+                ["event_kind"] = kind,
+                ["actor"] = ResolveActorSkippingAnonymous(ev, fields, principals),
+                ["target"] = ev["target"]?.DeepClone(),
+                ["source"] = ev["source"]?.DeepClone() ?? fields?["Workstation"]?.DeepClone(),
+                ["status"] = ev["outcome"]?["Status"]?.DeepClone() ?? ev["outcome"]?["status"]?.DeepClone() ?? fields?["Status"]?.DeepClone(),
+                ["observed_at_utc"] = ev["time_created_utc"]?.DeepClone(),
+            });
+            if (arr.Count >= 50) break;
         }
         return arr;
     }
