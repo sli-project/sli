@@ -560,15 +560,39 @@
     "attack": [
       "T1558.001"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.golden-ticket",
+        "qw.golden-ticket-encryption",
+        "qw.golden-ticket-sid"
+      ],
+      "events": [
+        4768,
+        4769,
+        4624
+      ],
+      "attributes": [
+        "objectSid",
+        "sAMAccountName",
+        "msDS-SupportedEncryptionTypes"
+      ],
+      "detail": {
+        "en": "All DCs must report. No TGT in 10 hours, RC4 with AES-only DCs, or a Kerberos sign-in name that disagrees with its SID.",
+        "ru": "Требуются события всех контроллеров. За 10 часов не выдан TGT, применён RC4 при настройке всех контроллеров только на AES либо имя при входе по Kerberos расходится с SID."
+      }
+    },
     "data_needed": [
-      "dc_security"
+      "dc_security",
+      "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
+    "shown_as": {
+      "en": "Possible forged Kerberos ticket",
+      "ru": "Возможная подделка билета Kerberos"
+    },
+    "status": "partial",
     "gap": {
-      "en": "No check for forged ticket-granting tickets.",
-      "ru": "Нет проверки подлинности билетов TGT."
+      "en": "The RC4 check needs msDS-SupportedEncryptionTypes for every DC. The computer collector does not request this attribute.",
+      "ru": "Для проверки RC4 нужен msDS-SupportedEncryptionTypes каждого контроллера. Сборщик компьютеров не запрашивает этот атрибут."
     }
   },
   {
@@ -656,17 +680,29 @@
     "attack": [
       "T1550.003"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.pass-ticket"
+      ],
+      "events": [
+        4768,
+        4769
+      ],
+      "detail": {
+        "en": "All DCs must report. Service ticket requests from two addresses within five minutes, with a TGT issued only to one in the preceding 10 hours.",
+        "ru": "Требуются события всех контроллеров. За пять минут билеты служб запрошены с двух адресов, за предыдущие 10 часов TGT выдан только для одного из них."
+      }
+    },
     "data_needed": [
       "dc_security",
-      "workstation"
+      "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No ticket replay correlation.",
-      "ru": "Нет сопоставления повторного использования билетов."
-    }
+    "shown_as": {
+      "en": "Possible Kerberos ticket reuse",
+      "ru": "Возможное повторное использование билета Kerberos"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "kerberos-relay",
