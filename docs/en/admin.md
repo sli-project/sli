@@ -2,6 +2,8 @@
 
 [Русская версия](../ru/admin.md) · [Guide index](README.md)
 
+[Install and upgrade SLI from the signed APT repository](../install/SERVER_INSTALL.en.md) on Debian 13 amd64.
+
 In the native Debian beta, open **Administration** after signing in. The paths
 below are relative to the HTTPS address of your SLI server. Menu entries and
 actions depend on the current account's permissions.
@@ -115,8 +117,7 @@ the `notification_proxy` setting in `/etc/sli/site.toml`. This site setting
 takes precedence over the proxy field in the Telegram panel.
 
 For a new installation that needs an HTTP CONNECT proxy, prepare the site file
-before running `install-beta-kit` or the first `sudo sli-setup` after the APT
-packages are installed. Create `/etc/sli` with
+before the first interactive setup. Create `/etc/sli` with
 `sudo install -d -m 0755 /etc/sli` and use `sudoedit /etc/sli/site.toml`.
 For a new file, replace every placeholder below with the site's settings. If
 you already have a prepared site file, keep its other settings and add or
