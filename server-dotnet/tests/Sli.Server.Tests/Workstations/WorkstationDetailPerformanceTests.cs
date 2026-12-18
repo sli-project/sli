@@ -216,23 +216,34 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         var reader = new WorkstationWorkspaceReader(connections, facts, journal, definitions);
         await using var host = await ReportFixture.Start(facts.Value, definitions.Get("workstations.overview"),
             nativeReader: reader, workstationRoutes: true);
-        string url = Route + "/rows/" + sample.Text("station_id") + "/detail?detail_part=activity&period=custom"
-            + "&from=" + Uri.EscapeDataString(from.ToString("O")) + "&to=" + Uri.EscapeDataString(to.ToString("O"));
-        async Task<JsonNode> Read(string paging)
+        string url = Route + "/rows/" + sample.Text("station_id") + "/detail?detail_part=activity&period=custom";
+        async Task<JsonNode> Read(string paging, int shift = 0)
         {
-            using var response = await host.Client.GetAsync(url + paging, ct);
+            using var response = await host.Client.GetAsync(url + paging
+                + "&from=" + Uri.EscapeDataString(from.AddDays(shift).ToString("O"))
+                + "&to=" + Uri.EscapeDataString(to.AddDays(shift).ToString("O")), ct);
             var body = await ReportFixture.Body(response);
             Assert.Equal("ok", body.Text("state"));
             Assert.Null(body["detail"]!["failed_parts"]);
             return body["detail"]!;
         }
 
-        var full = (await Read(""))["activity"]!;
         connections.CapturePlans = false;
+        const string firstPage = "&activity_page=0&activity_limit=50";
+        // Start the HTTP pipeline on the preceding nine days (history only).
+        await Read(firstPage, shift: -9);
         var clock = Stopwatch.StartNew();
-        var page = await Read("&activity_page=0&activity_limit=50");
+        var page = await Read(firstPage);
         clock.Stop();
-        output.WriteLine($"Activity with peaks: {clock.Elapsed.TotalMilliseconds:F0} ms.");
+        output.WriteLine($"First activity page: {clock.Elapsed.TotalMilliseconds:F0} ms.");
+        Assert.NotEmpty(page["activity"]!["notable"]!.AsArray());
+        var warm = Stopwatch.StartNew();
+        var repeat = await Read(firstPage);
+        warm.Stop();
+        output.WriteLine($"Repeated activity page: {warm.Elapsed.TotalMilliseconds:F0} ms.");
+        Assert.True(JsonNode.DeepEquals(page["activity"], repeat["activity"]));
+        connections.CapturePlans = true;
+        var full = (await Read(""))["activity"]!;
         var programs = full["programs"]!.AsArray();
         Assert.Equal(90009L, programs.Sum(row => row.Number("count")));
         Assert.All(programs, row => Assert.True(Ws.Time(row.Text("first")) < from));
@@ -244,7 +255,7 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         full["programs"] = Ws.Array(programs.OfType<JsonObject>().Take(50));
         Assert.True(JsonNode.DeepEquals(full, page["activity"]));
         Assert.All(connections.Plans, plan => Assert.Equal(0L, plan["Plan"].Number("Temp Written Blocks")));
-        Assert.True(clock.Elapsed.TotalMilliseconds <= 1500, $"Activity took {clock.Elapsed.TotalMilliseconds:F0} ms.");
+        Assert.True(clock.Elapsed.TotalMilliseconds < 1000, $"First activity page took {clock.Elapsed.TotalMilliseconds:F0} ms.");
     }
 
     [Fact(Explicit = true)]

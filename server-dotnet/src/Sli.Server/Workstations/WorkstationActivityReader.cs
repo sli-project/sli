@@ -313,8 +313,11 @@ internal static partial class WorkstationActivityReader
                 select distinct on (station_key,program_key) * from observations
                 where first_seen_utc<@p1 and event_id=4688 and channel='Security'
                     and provider_name='Microsoft-Windows-Security-Auditing'
-                    and (station_key,program_key) in (select station_key,lower({{currentProgramKey}}) from observations
-                        where first_seen_utc>=@p1 and event_id=4688)
+                    and (station_key,program_key) in (
+                        select station_key,lower({{currentProgramKey}}) from (
+                            select distinct station_key,path from observations
+                            where first_seen_utc>=@p1 and event_id=4688
+                        ) current_paths)
                 order by station_key,program_key,first_seen_utc,id
             )
             """;

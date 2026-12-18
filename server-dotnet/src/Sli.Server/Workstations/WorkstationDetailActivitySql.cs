@@ -90,7 +90,8 @@ internal static partial class WorkstationActivityReader
                 offset 0
             ) kind
             cross join lateral (
-                select event_id=4625 or coalesce(btrim(kind.logon_type,
+                -- The common network success needs SID resolution only.
+                select event_id=4625 or coalesce(kind.logon_type<>'3' and btrim(kind.logon_type,
                     U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000')
                     in ('2','10','11','12'),false) as visible
                 offset 0
@@ -164,10 +165,17 @@ internal static partial class WorkstationActivityReader
             """;
         return $$"""
         program_summaries as materialized (
-            select s.day,s.first_at,s.last_at,s.variants
+            select s.day,s.first_at,s.last_at,s.variants,s.launch_count
             from public.workstation_program_daily562 s
             where s.station_key=@p0->>'program_station_key'
               and s.first_at<@p2
+        ), over_budget as materialized (
+            -- Capture and backfill count disjoint launches. Even before coverage
+            -- is published, captured launches alone can exceed the raw budget.
+            select day from program_summaries
+            where last_at<@p2 and day>=(@p3 at time zone 'UTC')::date
+              and not (day=any(@p4::date[]))
+            group by day having sum(launch_count)>10000
         ), raw_program_days as materialized (
             select d::date as day,
                 case when c.day is null then d at time zone 'UTC'
@@ -181,6 +189,7 @@ internal static partial class WorkstationActivityReader
             left join public.workstation_program_coverage562 c
                 on c.day=d::date and (c.retired or d at time zone 'UTC'>=@p3)
             where d at time zone 'UTC'<@p2
+              and (c.day is not null or not exists (select 1 from over_budget b where b.day=d::date))
               and (c.day is null
                 or exists (select 1 from program_summaries s where s.day=d::date
                     and (s.first_at<@p1 and s.last_at>=@p1 or s.last_at>=@p2)))
