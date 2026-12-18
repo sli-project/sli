@@ -389,6 +389,65 @@ public sealed class FileAuditManagerTests : IDisposable
     }
 
     [Fact]
+    public void SupersededRollbackAckUnblocksAnotherShareAndCurrentReceiptsSurviveRestart()
+    {
+        var api = new FakeFileApi(_dir);
+        const string path = @"C:\projects";
+        var projects = new FakeFileApi.FakeObject(api, path);
+        api.AdditionalRoots.Add(path, projects);
+        var audit = new FakeAudit();
+        var manager = new FileAuditManager(_dir, _files, api);
+        AgentPolicy Command(string action, string revision, bool original = false)
+        {
+            var request = Request(action, "command-" + revision);
+            request["config"]!["policy_revision"] = revision;
+            request["command"]!["policy_revision"] = revision;
+            if (!original)
+            {
+                var root = request["config"]!["roots"]![0]!;
+                root["collection_scope_id"] = "scope:projects";
+                root["path"] = path;
+                root["share_name"] = "Projects";
+                request["command"]!["collection_scope_ids"] = new JsonArray("scope:projects");
+            }
+            return Policy(request);
+        }
+
+        JsonObject Run(AgentPolicy command) => Assert.IsType<JsonObject>(manager.Reconcile(command, audit, Helpers.Now).Report);
+        var apply = Command("apply", "16");
+        var restore = Command("restore", "17");
+        var reassign = Command("apply", "18");
+        manager.Acknowledge(Run(Command("apply", "13", original: true)));
+        var old = Run(Command("restore", "14", original: true));
+        Assert.Equal("S:old", api.Object.Row["sacl"]!.ToString());
+        manager = new FileAuditManager(_dir, _files, api);
+        Assert.True(JsonNode.DeepEquals(old, Run(apply)));
+        Assert.Equal("S:old", projects.Row["sacl"]!.ToString());
+        manager.Acknowledge(old);
+
+        var applied = Run(apply);
+        Assert.Equal("16", applied["policy_revision"]!.ToString());
+        Assert.Equal("S:exact-inheritance", projects.Row["sacl"]!.ToString());
+        manager.Acknowledge(applied);
+        var rollback = Run(restore);
+        Assert.Equal("17", rollback["policy_revision"]!.ToString());
+        Assert.Equal("verified", rollback["scopes"]![0]!["state"]!.ToString());
+        Assert.False(rollback["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal("S:old", projects.Row["sacl"]!.ToString());
+        manager = new FileAuditManager(_dir, _files, api);
+        manager.Acknowledge(old);
+        Assert.True(JsonNode.DeepEquals(rollback, Run(restore)));
+        Assert.True(JsonNode.DeepEquals(rollback, Run(reassign)));
+        manager.Acknowledge(rollback);
+        var assigned = Run(reassign);
+        Assert.Equal("18", assigned["policy_revision"]!.ToString());
+        Assert.Equal("verified", assigned["scopes"]![0]!["state"]!.ToString());
+        Assert.Equal("S:exact-inheritance", projects.Row["sacl"]!.ToString());
+        manager.Acknowledge(assigned);
+        Assert.Null(manager.Reconcile(reassign, audit, Helpers.Now).Report);
+    }
+
+    [Fact]
     public void AddingAndRestoringSecondSharePreservesFirstShareOwnership()
     {
         var api = new FakeFileApi(_dir);
