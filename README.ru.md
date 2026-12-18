@@ -8,13 +8,7 @@ SLI собирает события безопасности Windows и сним
 
 ## Установка беты на Debian
 
-На чистой Debian 13 amd64 с установленным `curl` выполните команды из пустого каталога. [Предрелиз beta-1](https://github.com/sli-project/sli/releases/tag/beta-1)
-
-```sh
-curl --fail-early --fail --location --remote-name-all 'https://github.com/sli-project/sli/releases/download/beta-1/{SHA256SUMS,sli-debian-beta-kit.tar.gz}' &&
-sha256sum --check --strict SHA256SUMS && tar -xzf sli-debian-beta-kit.tar.gz &&
-bash sli-debian-beta-kit/install-beta-kit
-```
+На Debian 13 amd64 [устанавливайте и обновляйте SLI из подписанного APT-репозитория](docs/install/SERVER_INSTALL.ru.md).
 
 Откройте HTTPS-адрес из установщика и зарегистрируйте агент Windows. [Установка и первый вход](docs/ru/install.md) · [Подключение агента](docs/ru/agents.md)
 
@@ -24,6 +18,6 @@ bash sli-debian-beta-kit/install-beta-kit
 
 В каталоге указано, какие свидетельства нужны правилу и что администратор может проверить дальше. [Каталог обнаружений](docs/ru/detections.md)
 
-[Руководства](docs/ru/README.md) · [Обновление и откат](docs/ru/upgrade.md) · [Администрирование](docs/ru/admin.md) · [Устранение неполадок](docs/ru/troubleshooting.md) · [Политика безопасности](SECURITY.md)
+[Руководства](docs/ru/README.md) · [Откат](docs/ru/upgrade.md#восстановление-и-откат) · [Администрирование](docs/ru/admin.md) · [Устранение неполадок](docs/ru/troubleshooting.md) · [Политика безопасности](SECURITY.md)
 
 [Лицензия Apache-2.0](LICENSE) · [Уведомления о сторонних компонентах](NOTICE)
