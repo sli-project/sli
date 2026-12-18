@@ -69,6 +69,25 @@ public sealed class StorageLifecycleTests
     static readonly DateTime Now = new(2026,11,16,0,0,0,DateTimeKind.Utc);
 
     [Fact]
+    public async Task Busy_receipts_yield_and_retry_the_same_page_without_counting_it_twice()
+    {
+        using var state = new State();
+        var session = new Session();
+        var cursor = Guid.NewGuid();
+        session.ReceiptResults.Enqueue(Session.Page("last_scanned_packet_id",cursor,"partial"));
+        session.ReceiptResults.Enqueue(Session.Page("last_scanned_packet_id",cursor,"retry"));
+        session.ReceiptResults.Enqueue(Session.Page("last_scanned_packet_id",Guid.NewGuid()));
+        var pauses = new List<TimeSpan>();
+        var worker = new StorageLifecycleWorker(session, state.Files, () => Now,
+            (pause, _) => { pauses.Add(pause); return Task.CompletedTask; });
+        var result = await worker.CycleAsync(new(), TestContext.Current.CancellationToken);
+        Assert.True(Assert.Single(pauses) > TimeSpan.Zero);
+        Assert.Equal(new[] { Guid.Empty, cursor, cursor }, session.ReceiptCalls.Select(c => c.After));
+        Assert.Equal(2, LifecycleJson.Number(result,"receipt_rows_scanned"));
+        Assert.Equal(2, LifecycleJson.Number(result,"receipt_rows_held"));
+    }
+
+    [Fact]
     public async Task Full_cycle_runs_hot_window_retention_and_prunes_file_audit_receipts_in_batches()
     {
         using var state = new State();
