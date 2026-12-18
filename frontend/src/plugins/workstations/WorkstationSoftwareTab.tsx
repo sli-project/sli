@@ -283,7 +283,7 @@ export function WorkstationSoftwareTab({
                       <td>
                         <button
                           type="button"
-                          className="sli-ds-table__link"
+                          className="sli-ds-table__link sli-ws-nowrap"
                           onClick={() => onOpenStationDrawer(item.station_id, "software")}
                         >
                           <strong>{item.station_name || item.station_id}</strong>
@@ -351,7 +351,7 @@ export function WorkstationSoftwareTab({
                       <td>
                         <button
                           type="button"
-                          className="sli-ds-table__link"
+                          className="sli-ds-table__link sli-ws-nowrap"
                           onClick={() => onOpenStationDrawer(ch.station_id, "software")}
                         >
                           <strong>{ch.station_name || ch.station_id}</strong>
@@ -429,7 +429,7 @@ export function WorkstationSoftwareTab({
                         <td onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
-                            className="sli-ds-table__link"
+                            className="sli-ds-table__link sli-ws-nowrap"
                             onClick={() => onOpenStationDrawer(hit.station_id, "software")}
                           >
                             <strong>{hit.station_name || hit.station_id}</strong>
