@@ -539,7 +539,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         and finding.status in ('new','repeated','confirmed','active','review') and is_semantic_finding_published_v1(finding.id)
         and not semantic_finding_suppressed_v160(finding.id,finding.rule_code) group by linked.entity_id
         """;
-    static async Task<JsonObject> Infrastructure(NpgsqlConnection db, AdV2Request request, CancellationToken ct)
+    async Task<JsonObject> Infrastructure(NpgsqlConnection db, AdV2Request request, CancellationToken ct)
     {
         var rows = await AdJson.ReadAsync(db, """
             select e.id as entity_id,e.domain_id,d.fqdn as domain_name,e.display_name,t.value as entity_type,
@@ -551,6 +551,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             and r.status='completed' and entity_v2_is_active(e.id) order by e.id limit 5001
             """, ct, request.Domains);
         await DcPatchLevel.AddReportsAsync(db, rows, request.Domains, ct);
+        await AdDcHygiene.AddAsync(db, rows, request, configuration, ct);
         if(request.QualifyNames)foreach(var row in rows)row["display_name"]=row.Text("domain_name")+"\\"+row.Text("display_name");
         var setting = (await AdJson.ReadAsync(db, "select value from platform_settings where key=$1", ct,
             InstallationSettings.AdPasswordMaxAgeKey)).SingleOrDefault();

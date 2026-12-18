@@ -62,7 +62,7 @@ public sealed class AgentCollectionProfileTests
                 ["dc_audit_groups"] = JsonSerializer.SerializeToNode(DcAuditPlan.CoreGroups) },
         };
         AgentPolicy Receive(bool current) => AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false,
-            dcAuditClientV1: current, optionalLogs: current, dcLdapAuditClientV1: current, dcCertificatesClientV1: current, ntlm: current), Host.ToString(), catalog);
+            dcAuditClientV1: current, optionalLogs: current, dcLdapAuditClientV1: current, dcCertificatesClientV1: current, ntlm: current, netlogonEvents: current), Host.ToString(), catalog);
         var original = modules.ToJsonString();
         var legacy = AdDcConfig.Parse(Assert.IsType<JsonObject>(Receive(false).AdDc), catalog);
         Assert.Equal(DcCursor.Channels, legacy.RotationChannels);

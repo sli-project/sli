@@ -12,7 +12,8 @@ public static partial class SetupCollectionHealth
     // Only event inputs. Snapshot, file and NPS rules have other sources.
     internal static IEnumerable<(string Rule, int[] Events)> DcDetections()
     {
-        foreach (var (code, rule) in DcAuditEvents.Events) yield return (rule.Id, [code]);
+        foreach (var group in DcAuditEvents.Events.GroupBy(pair => pair.Value.Id))
+            yield return (group.Key, group.Select(pair => pair.Key).ToArray());
         yield return ("l1-dc-scheduled-task-created", [4698]);
         yield return ("l1-dc-service-installed", [4697, 7045]);
         yield return ("l1-audit-policy-changed", [4719]);
@@ -104,7 +105,7 @@ public static partial class SetupCollectionHealth
             var missing = new JsonArray();
             foreach (int code in events)
             {
-                var channel = code switch { 104 or 7036 or 7040 or 7045 => "System", 4104 => DcAuditPlan.PowerShell, _ => "Security" };
+                var channel = code switch { 104 or 7036 or 7040 or 7045 or >= 5827 and <= 5831 => "System", 4104 => DcAuditPlan.PowerShell, _ => "Security" };
                 var group = DcAuditPlan.Groups.FirstOrDefault(pair => pair.Value.EventIds.Contains(code)
                     && pair.Value.Channels.Contains(channel)).Key;
                 // Both detections use 4662, but only backup key reads require backup key consent.

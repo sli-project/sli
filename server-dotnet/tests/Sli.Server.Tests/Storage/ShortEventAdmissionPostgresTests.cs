@@ -77,6 +77,7 @@ public sealed class ShortEventAdmissionPostgresTests
                 : channel == "DFS Replication" ? "DFSR"
                 : channel == "Directory Service" ? "Microsoft-Windows-ActiveDirectory_DomainService"
                 : kind is 104 or 1102 or 1104 or 1108 ? "Microsoft-Windows-Eventlog"
+                : channel == "System" && kind is >= 5827 and <= 5831 ? "NETLOGON"
                 : channel == "System" && kind == 1058 ? "Microsoft-Windows-GroupPolicy"
                 : channel=="System" ? "Service Control Manager" : "Microsoft-Windows-Security-Auditing";
             string fields = powershell ? "<Data Name='ScriptBlockText'>vssadmin delete shadows /all /quiet</Data>"

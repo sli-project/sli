@@ -43,8 +43,8 @@ public sealed class AdLdapAuditTests
                 ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true, ["config"] = plan.Config.DeepClone(),
             }),
         };
-        var oldMsi = AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false, true), agentId, EventCatalog.Load());
-        var newMsi = AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true, dcLdapAuditClientV1: true),
+        var oldMsi = AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false, true, netlogonEvents: true), agentId, EventCatalog.Load());
+        var newMsi = AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true, dcLdapAuditClientV1: true, netlogonEvents: true),
             agentId, EventCatalog.Load());
         Assert.False(oldMsi.DcLdapAuditReportV1);
         Assert.True(newMsi.DcLdapAuditReportV1);

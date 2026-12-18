@@ -1,4 +1,30 @@
 {
+  "domain:krbtgt_password_days": {
+    "control_id": "domain.krbtgt",
+    "category": "policies",
+    "label": "Возраст пароля krbtgt",
+    "expected_condition": "Не более 180 дней",
+    "authority": "microsoft",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Defender for Identity",
+      "url": "https://learn.microsoft.com/en-us/defender-for-identity/security-assessment-unsecure-krbtgt-password",
+      "excerpt": "Change the krbtgt password at least every 180 days."
+    }
+  },
+  "domain_controller:spooler_state": {
+    "control_id": "dc.spooler",
+    "category": "domain_controllers",
+    "label": "Диспетчер печати на контроллере домена",
+    "expected_condition": "Остановлен",
+    "authority": "microsoft",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Defender for Identity",
+      "url": "https://learn.microsoft.com/en-us/defender-for-identity/security-assessment-print-spooler",
+      "excerpt": "Disable the Print Spooler service on domain controllers."
+    }
+  },
   "domain_controller:advertising_state": {
     "control_id": "dc.advertising",
     "category": "domain_controllers",

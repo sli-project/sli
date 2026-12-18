@@ -9,6 +9,9 @@ namespace Sli.Server.Semantic.Detections;
 // channel in its payload. Security clears already have their own QW rule.
 internal static class DcAuditEvents
 {
+    internal const string NtlmV1 = "qw.dc-ntlmv1";
+    internal const string Zerologon = "qw.dc-zerologon";
+    private static readonly Rule VulnerableChannel = new(Zerologon, "Vulnerable Netlogon connection attempt (Zerologon)");
     internal const string Adws = "qw.dc-adws-client";
     internal const string BackupKey = "qw.dc-dpapi-backup-key";
     private const string Audit = "Microsoft-Windows-Security-Auditing";
@@ -16,6 +19,12 @@ internal static class DcAuditEvents
     internal sealed record Rule(string Id, string Title);
     internal static readonly IReadOnlyDictionary<int, Rule> Events = new Dictionary<int, Rule>()
     {
+        [4624] = new(NtlmV1, "Sign-in using obsolete NTLMv1"),
+        [5827] = VulnerableChannel,
+        [5828] = VulnerableChannel,
+        [5829] = VulnerableChannel,
+        [5830] = VulnerableChannel,
+        [5831] = VulnerableChannel,
         [5156] = new(Adws, "New ADWS client"),
         [4662] = new(BackupKey, "Domain DPAPI backup key was read"),
         [4794] = new("qw.dc-dsrm-password", "DSRM administrator password reset attempted"),
@@ -35,14 +44,21 @@ internal static class DcAuditEvents
         [4912] = new("qw.dc-user-audit-changed", "Per-user audit policy changed"),
         [4616] = new("qw.dc-time-changed", "System clock changed"),
     };
-    internal static readonly IReadOnlyDictionary<string, Rule> Rules = Events.Values.ToDictionary(x => x.Id);
+    internal static readonly IReadOnlyDictionary<string, Rule> Rules = Events.Values.Distinct().ToDictionary(x => x.Id);
 
     internal static (string Rule, string Reason)? Match(DetectionRow row)
     {
         if (!Events.TryGetValue(row.EventId, out var rule) ||
             row.Ref.Kind != "core_event" || row.Ref.Scope.PluginId != "sli.windows.ad-dc" ||
-            row.Ref.Scope.CollectionScopeId != "" ||
-            row.Channel != (row.EventId == 104 ? "System" : "Security") ||
+            row.Ref.Scope.CollectionScopeId != "")
+            return null;
+
+        if (rule.Id == Zerologon)
+            return row.Channel == "System" && row.Provider.Equals("NETLOGON", StringComparison.OrdinalIgnoreCase)
+                ? (Zerologon, "dc_zerologon") : null;
+        if (rule.Id == NtlmV1 && !row.Get("LmPackageName").Equals("NTLM V1", StringComparison.OrdinalIgnoreCase))
+            return null;
+        if (row.Channel != (row.EventId == 104 ? "System" : "Security") ||
             row.Provider != (row.EventId is 104 or 1104 or 1108 ? Eventlog : Audit))
             return null;
 
@@ -71,8 +87,19 @@ internal static class DcAuditEvents
         return value is "" or "-" || value.Length > 512 || value.Any(char.IsControl) ? null : value;
     }
 
+    private static string? Client(DetectionRow row) =>
+        Label(row.Get("WorkstationName")) ?? Label(row.Get("IpAddress"));
+
+    private static string? Account(DetectionRow row) =>
+        Label(row.Get("TargetUserName")) ?? Label(row.Get("TargetUserSid"));
+
+    internal static string LogonEntity(DetectionRow row) => D.Hash(new JsonArray(row.Ref.Scope.Document,
+        Client(row)?.ToUpperInvariant(), row.Get("TargetDomainName").ToUpperInvariant(),
+        Account(row)?.ToUpperInvariant(), Client(row) is null || Account(row) is null ? row.Ref.NativeId : null));
+
     private static string? Target(DetectionRow row) => row.EventId switch
     {
+        >= 5827 and <= 5831 => Label(row.Get("AccountName")),
         4662 => DcBackupKeyAudit.ReadObject(row.Get("ObjectName"), row.Get("ObjectType"), row.Get("AccessMask"), row.Get("keywords"),
             Guid.TryParseExact(row.Get("BackupKeyGuid"), "D", out var id) ? new HashSet<Guid> { id } : null),
         104 => Label(row.Get("Channel")),
@@ -118,6 +145,13 @@ internal static class DcAuditEvents
         var verified = AttackPrecursors.DetectEvents([row], received, policy);
         if (verified.Count != 1 || !JsonNode.DeepEquals(verified[0], document))
             throw new InvalidDataException("dc_audit_evidence_mismatch");
+        if (kind == 4624)
+        {
+            if (Label(row.Get("WorkstationName")) is { } station) strict["source_host"] = station.ToUpperInvariant();
+            else if (System.Net.IPAddress.TryParse(row.Get("IpAddress"), out var address)) strict["source_ip"] = address.ToString();
+            if (Account(row) is { } account) strict["actor"] = account.ToUpperInvariant();
+            return;
+        }
         if (Label(row.Host) is { } host) strict["source_host"] = host;
         if (Label(row.Get("SubjectUserName")) is { } actor) strict["actor"] = actor;
         if (Target(row) is { } target) strict["target_entity"] = target;

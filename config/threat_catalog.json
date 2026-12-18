@@ -738,16 +738,26 @@
     "title_en": "NTLMv1 authentication",
     "title_ru": "Вход по NTLMv1",
     "attack": [],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-ntlmv1"
+      ],
+      "events": [
+        4624
+      ],
+      "attributes": [
+        "LmPackageName"
+      ]
+    },
     "data_needed": [
-      "dc_other"
+      "dc_security"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "The NTLM signing report does not identify version 1.",
-      "ru": "Отчёт о подписи NTLM не выделяет версию 1."
-    }
+    "shown_as": {
+      "en": "Sign-in using obsolete NTLMv1",
+      "ru": "Вход по устаревшему NTLMv1"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "unconstrained",
@@ -961,16 +971,23 @@
     "title_en": "Overdue krbtgt password reset",
     "title_ru": "Просроченная смена пароля krbtgt",
     "attack": [],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "domain.krbtgt"
+      ],
+      "attributes": [
+        "pwdLastSet"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No check of the two krbtgt resets or their spacing.",
-      "ru": "Нет проверки двух смен пароля krbtgt и интервала между ними."
-    }
+    "shown_as": {
+      "en": "krbtgt password older than 180 days",
+      "ru": "Пароль krbtgt старше 180 дней"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "dpapi-key",
@@ -2124,16 +2141,27 @@
     "attack": [
       "T1210"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-zerologon"
+      ],
+      "events": [
+        5827,
+        5828,
+        5829,
+        5830,
+        5831
+      ]
+    },
     "data_needed": [
       "dc_other"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No Zerologon-specific detector.",
-      "ru": "Нет правила для Zerologon."
-    }
+    "shown_as": {
+      "en": "Vulnerable Netlogon connection attempt (Zerologon)",
+      "ru": "Попытка уязвимого подключения Netlogon (Zerologon)"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "printnightmare",
@@ -2160,15 +2188,26 @@
     "title_en": "Print Spooler running on a DC",
     "title_ru": "Диспетчер печати запущен на контроллере",
     "attack": [],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.spooler"
+      ],
+      "events": [
+        7036,
+        7040
+      ]
+    },
     "data_needed": [
       "dc_other"
     ],
-    "shown_as": {},
-    "status": "not_covered",
+    "shown_as": {
+      "en": "Print Spooler is running on a domain controller",
+      "ru": "Диспетчер печати запущен на контроллере домена"
+    },
+    "status": "partial",
     "gap": {
-      "en": "The DC services check does not test Spooler exposure.",
-      "ru": "Проверка обязательных служб не проверяет запуск диспетчера печати."
+      "en": "Only a recorded state transition establishes the last state. A startup type change alone does not show whether the service is running.",
+      "ru": "Известно последнее зарегистрированное состояние службы. Одно изменение типа запуска не показывает, работает ли служба."
     }
   },
   {

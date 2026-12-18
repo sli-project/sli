@@ -3486,6 +3486,13 @@
       "layer": "summary",
       "fields": [
         {
+          "name": "LmPackageName",
+          "sources": [
+            "LmPackageName"
+          ],
+          "max_length": 32
+        },
+        {
           "name": "LogonType",
           "sources": [
             "LogonType"
@@ -5571,6 +5578,96 @@
           "name": "StatusCode",
           "sources": [
             "StatusCode"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 5827,
+      "channel": "System",
+      "provider": "NETLOGON",
+      "kind": "Vulnerable Netlogon secure channel",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AccountName",
+          "sources": [
+            "AccountName",
+            "MachineAccountName",
+            "TrustAccountName"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 5828,
+      "channel": "System",
+      "provider": "NETLOGON",
+      "kind": "Vulnerable Netlogon secure channel",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AccountName",
+          "sources": [
+            "AccountName",
+            "MachineAccountName",
+            "TrustAccountName"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 5829,
+      "channel": "System",
+      "provider": "NETLOGON",
+      "kind": "Vulnerable Netlogon secure channel",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AccountName",
+          "sources": [
+            "AccountName",
+            "MachineAccountName",
+            "TrustAccountName"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 5830,
+      "channel": "System",
+      "provider": "NETLOGON",
+      "kind": "Vulnerable Netlogon secure channel",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AccountName",
+          "sources": [
+            "AccountName",
+            "MachineAccountName",
+            "TrustAccountName"
+          ],
+          "max_length": 256
+        }
+      ]
+    },
+    {
+      "event_id": 5831,
+      "channel": "System",
+      "provider": "NETLOGON",
+      "kind": "Vulnerable Netlogon secure channel",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "AccountName",
+          "sources": [
+            "AccountName",
+            "MachineAccountName",
+            "TrustAccountName"
           ],
           "max_length": 256
         }
