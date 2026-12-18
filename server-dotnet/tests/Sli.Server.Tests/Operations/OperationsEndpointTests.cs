@@ -46,7 +46,7 @@ public sealed class OperationsEndpointTests
         public override JsonObject? Json(string relative, int maxBytes = 2097152) => relative switch
         {
             "data/maintenance/postgres_backup_restore_last.json" => new() { ["status"] = "verified" },
-            "data/runtime/storage-database-usage.json" => base.Json(relative, maxBytes),
+            "data/runtime/storage-database-usage.json" or "data/backup-status/health.json" => base.Json(relative, maxBytes),
             _ => null,
         };
         public override JsonArray LogTail(string name, int lines) => [];

@@ -1276,7 +1276,7 @@ export type AgentCollectionCompleteness = {
   state: "known_gaps" | "not_assessed";
 };
 
-export type SystemStatusProblem = { row_key: string; title: "agent_offline" | "collection_failed" | "worker_failed" | "disk_full" | "disk_forecast"; subject: string };
+export type SystemStatusProblem = { row_key: string; title: "agent_offline" | "collection_failed" | "worker_failed" | "disk_full" | "disk_forecast" | "backup_failed"; subject: string };
 
 export type AgentEventAge = {
   state: "ok" | "partial" | "unavailable";

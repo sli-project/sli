@@ -593,6 +593,8 @@ export const en: Record<MessageKey, string> = {
   "backupRuns.verified": "Verified",
   "backupRuns.loadError": "Could not load backups.",
   "backupRuns.failure": "Backup not created: {reason}.",
+  "systemStatus.backupFailed": "Backup not created",
+  "backupRuns.missed": "the scheduled run was missed",
   "backupRuns.generic": "the backup operation failed",
   "backupRuns.alreadyRunning": "a backup is already running",
   "backupRuns.upgrade": "an upgrade is in progress",

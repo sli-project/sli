@@ -118,7 +118,9 @@ public sealed partial class OperationsService
                 ["footprint"] = new JsonObject { ["components"] = components,
                     ["backups"] = new JsonObject { ["last_backup_at_utc"] = Copy(footprint["backups"]?["last_backup_at_utc"]),
                         ["same_disk_as_postgres"] = Copy(footprint["backups"]?["same_disk_as_postgres"]) } } };
-        storage["status_problems"] = SystemStatusProblems.Storage(storage);
+        var backupHealth = files.Json("data/backup-status/health.json", maxBytes: 1024);
+        storage["backup_status"] = S(backupHealth?["status"]) == "ok" ? "ok" : null;
+        storage["status_problems"] = SystemStatusProblems.Storage(storage, backupHealth);
         return new() { ["api_version"] = "v1", ["generated_at_utc"] = Generated, ["read_only"] = true, ["storage"] = storage };
     }
 

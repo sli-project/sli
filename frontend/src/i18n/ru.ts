@@ -589,6 +589,8 @@ export const ru = {
   "backupRuns.verified": "Проверена",
   "backupRuns.loadError": "Не удалось загрузить список копий.",
   "backupRuns.failure": "Копия не создана: {reason}.",
+  "systemStatus.backupFailed": "Резервная копия не создана",
+  "backupRuns.missed": "пропущен запуск по расписанию",
   "backupRuns.generic": "ошибка резервного копирования",
   "backupRuns.alreadyRunning": "копия уже создаётся",
   "backupRuns.upgrade": "идёт обновление",
