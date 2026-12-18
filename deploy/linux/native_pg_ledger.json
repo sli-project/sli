@@ -892,6 +892,8 @@
     "config/postgres_migrations/654_journal_buckets.sql": "fe1acc1eb905c74fe156418ef86f076addc24a8ada0fc73b0b2f098dee7241f1",
     "config/postgres_migrations/657_sigma_pilot.rollback.sql": "dd848a2bead16bf480ac3f48440f95a953c778723698df9bed6d8aff60d4f0fd",
     "config/postgres_migrations/657_sigma_pilot.sql": "cf9ca9a02cfeabfe7e195acb24416757ef7d34047760cb34ca93b28478d9bd18",
+    "config/postgres_migrations/660_ad_backdoors.rollback.sql": "ef7a6ef66d8d8776ef06e00b4c1d32cd7cff7e6179ed7f54e42142723d319ef7",
+    "config/postgres_migrations/660_ad_backdoors.sql": "14dc4ff3340f079b9d7f1c2292db320dd73e3cd150c4910c1da19bd236829596",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

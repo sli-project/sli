@@ -3,9 +3,9 @@
 | Status | Threats |
 | --- | ---: |
 | Verified in the lab | 7 |
-| In product, unverified | 153 |
-| Partial | 26 |
-| Not covered | 20 |
+| In product, unverified | 156 |
+| Partial | 27 |
+| Not covered | 16 |
 
 Verification applies only to the scenario shown. Journal and report entries can require manual review. Sigma rules require activation.
 
@@ -58,9 +58,9 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | --- | --- | --- | --- | --- |
 | Directory replication by a non-DC (DCSync)<br>T1003.006 | Directory replication requested by a non-domain controller<br>`qw.dcsync`<br>Events 4662<br>`userAccountControl`, `primaryGroupID`<br>No drill because of risk to the DC pair. | DC Security, AD snapshot | In product, unverified | — |
 | Rogue domain controller (DCShadow)<br>T1207 | Replication<br>`ad.infrastructure`<br>Events 4930 | DC Security | Partial | Replication source changes are visible. No rogue controller identification. |
-| AdminSDHolder or SDProp abuse<br>T1098 | — | AD snapshot, DC Security | Not covered | No comparison of protected permissions with AdminSDHolder. |
-| SID history injection<br>T1134.005 | — | DC Security, AD snapshot | Not covered | No rule for additions to sIDHistory. |
-| Shadow Credentials<br>T1098 | — | DC Security | Not covered | No rule for changes to msDS-KeyCredentialLink. |
+| AdminSDHolder or SDProp abuse<br>T1098 | AdminSDHolder permissions changed<br>`qw.dc-adminsdholder`<br>Events 5136<br>`nTSecurityDescriptor`<br>Changes to AdminSDHolder only. Its ACL is absent from the AD snapshot. | DC Security | In product, unverified | — |
+| SID history injection<br>T1134.005 | SID history change or attempted addition<br>`qw.dc-sid-history`<br>Events 4765, 4766, 5136<br>`sIDHistory`<br>Includes failed additions (4766). The AD snapshot omits SID history. | DC Security | In product, unverified | — |
+| Shadow Credentials<br>T1098 | Passwordless sign-in key added (Shadow Credentials)<br>`qw.dc-shadow-credentials`<br>Events 5136<br>`msDS-KeyCredentialLink`<br>Value added on a user or computer. | DC Security | In product, unverified | — |
 | Overdue krbtgt password reset | — | AD snapshot | Not covered | No check of the two krbtgt resets or their spacing. |
 | Possible theft of the domain DPAPI backup key<br>T1555 | Domain DPAPI backup key was read<br>`qw.dc-dpapi-backup-key`<br>Events 4662<br>Read access only. No drill because of risk to the DC pair. | DC Security | In product, unverified | — |
 | DPAPI backup or recovery attempts | DPAPI<br>`ad.infrastructure`<br>Events 4692, 4693 | DC Security | Partial | Hourly counts only. Actor and target are unavailable. |
@@ -68,7 +68,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | New privileged group member<br>T1098.007 | An account was added to an administrators group<br>`qw.privileged-group-addition`, `security.privileged_group_member_added`<br>`users.new_privileged`<br>Events 4728, 4732, 4756<br>`member` | DC Security, AD snapshot | In product, unverified | — |
 | Brief membership in a monitored group<br>T1098.007 | Brief membership in monitored groups<br>`user.temporary_membership`<br>Events 4728, 4729, 4732, 4733, 4756, 4757 | DC Security | In product, unverified | — |
 | Group Policy changed or misused<br>T1484.001 | Domain changes / Group policies<br>`security.events.chains`, `ad.gpo.v2`<br>Events 5136, 5137, 5141<br>`gPLink`, `gPOptions`, `versionNumber` | DC Security, AD snapshot | Partial | Changes and permissions are visible. No verdict on malicious intent. |
-| LAPS password read<br>T1552 | — | DC Security | Not covered | LAPS checks cover deployment and expiry only. |
+| LAPS password read<br>T1552 | LAPS password read<br>`qw.dc-laps-read`<br>Events 4662<br>`ms-Mcs-AdmPwd`, `msLAPS-Password`<br>One alert per reader and DC per five-minute window. | DC Security | Partial | Requires successful Directory Service Access auditing and a success SACL for Read Property / Control Access on the LAPS password attributes of computer objects. SLI does not set this SACL. |
 | Account password reset attempt<br>T1098 | Domain changes<br>`security.events.chains`<br>Events 4724 | DC Security | In product, unverified | — |
 | Account deleted<br>T1531 | Domain changes<br>`security.events.chains`<br>Events 4726 | DC Security | In product, unverified | — |
 | PowerShell Request to Replicate All AD Accounts<br>T1003.006 | PowerShell Request to Replicate All AD Accounts<br>Sigma `060c3ef1-fd0a-4091-bf46-e7d625f60b73`<br>Events 4104 | Other DC logs | In product, unverified | — |
