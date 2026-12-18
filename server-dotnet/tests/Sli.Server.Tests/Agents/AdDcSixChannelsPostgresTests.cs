@@ -59,11 +59,11 @@ public sealed class AdDcSixChannelsPostgresTests
         AssertJson(new JsonObject
         {
             ["Security"] = true, ["System"] = true, [DcAuditPlan.DirectoryService] = true,
-            [DcAuditPlan.Scheduler] = true, [DcAuditPlan.PowerShell] = false, [DcAuditPlan.DnsServer] = false,
+            [DcAuditPlan.Scheduler] = true, [DcAuditPlan.PowerShell] = true, [DcAuditPlan.DnsServer] = false,
         }, newPolicy["channels"]);
         var defaultIds = newPolicy["allow_event_ids"]!.AsArray().Select(value => value!.GetValue<int>());
         Assert.Contains(140, defaultIds);
-        Assert.DoesNotContain(4104, defaultIds);
+        Assert.Contains(4104, defaultIds);
         Assert.DoesNotContain(4016, defaultIds);
 
         await AssertUnprivilegedMigration(Path.ChangeExtension(migration, ".rollback.sql"), "agent_ad_six_channels586_rollback_preflight");
