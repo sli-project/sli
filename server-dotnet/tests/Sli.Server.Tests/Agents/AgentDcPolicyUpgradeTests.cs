@@ -132,7 +132,7 @@ public sealed class AgentDcPolicyUpgradeTests
         Assert.Equal("saved", dc.ChannelGenerations["Security"]);
         Assert.Equal(17, dc.InitialReadHours);
         Assert.True(dc.Channels[DcAuditPlan.Scheduler]);
-        Assert.False(dc.Channels[DcAuditPlan.PowerShell]);
+        Assert.True(dc.Channels[DcAuditPlan.PowerShell]);
         Assert.False(dc.Channels[DcAuditPlan.DnsServer]);
         Assert.Empty(dc.AllowEventIds!.Intersect(DcAuditPlan.ExplicitEventIds));
         Assert.Empty(new[] { 4907, 4616, 4906, 4704, 4705, 4912, 4794, 104, 5136, 5137, 5141, 1104 }.Except(dc.AllowEventIds!));
@@ -183,6 +183,21 @@ public sealed class AgentDcPolicyUpgradeTests
     }
 
     [Fact]
+    public void Existing_core_plan_receives_only_script_blocks_once()
+    {
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        var ids = agent["assigned_modules"]![0]!["config"]!["allow_event_ids"]!.AsArray();
+        ids.Remove(ids.Single(id => id!.GetValue<int>() == 4104));
+        var updated = AgentEnrollmentService.UpgradeDcPolicy(agent, DcAuditPlan.CoreGroups)!;
+        Assert.True(JsonNode.DeepEquals(agent["collection_policy"], updated["collection_policy"]));
+        var dc = AdDcConfig.Parse(Deliver(updated).AdDc, EventCatalog.Load());
+        Assert.True(dc.Channels[DcAuditPlan.PowerShell]);
+        Assert.Contains(4104, dc.AllowEventIds!);
+        Assert.DoesNotContain(4103, dc.AllowEventIds!);
+        Assert.Null(AgentEnrollmentService.UpgradeDcPolicy(updated, DcAuditPlan.CoreGroups));
+    }
+
+    [Fact]
     public void A_new_event_in_an_existing_group_repairs_the_filter_without_changing_optional_consent()
     {
         var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
@@ -192,7 +207,7 @@ public sealed class AgentDcPolicyUpgradeTests
         var config = agent["assigned_modules"]![0]!["config"]!;
         config["channels"]![DcAuditPlan.PowerShell] = true;
         var ids = config["allow_event_ids"]!.AsArray();
-        ids.Add(4104);
+        ids.Remove(ids.Single(id => id!.GetValue<int>() == 4104));
         ids.Remove(ids.Single(id => id!.GetValue<int>() == 4907));
         var before = SetupCollectionHealth.DcDetectionGaps(agent, [], DateTimeOffset.UtcNow)!;
         Assert.Contains(before, gap => gap!["rule"]!.ToString() == "qw.dc-sacl-changed");
