@@ -369,7 +369,7 @@ public sealed partial class AgentEnrollmentService(AgentIssuingCa ca, IAgentIden
             }, false);
             if (beta)
             {
-                var channels = DcAuditPlan.Channels(DcAuditPlan.CoreGroups);
+                var channels = DcAuditPlan.CollectionChannels(DcAuditPlan.CoreGroups);
                 config["channels"] = JsonSerializer.SerializeToNode(DcCursor.Channels.ToDictionary(name => name, channels.Contains));
                 config["allow_event_ids"] = JsonSerializer.SerializeToNode(BetaEventIds());
             }
