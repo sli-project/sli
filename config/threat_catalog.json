@@ -904,17 +904,30 @@
     "attack": [
       "T1098"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-adminsdholder"
+      ],
+      "events": [
+        5136
+      ],
+      "attributes": [
+        "nTSecurityDescriptor"
+      ],
+      "detail": {
+        "en": "Changes to AdminSDHolder only. Its ACL is absent from the AD snapshot.",
+        "ru": "Только изменения AdminSDHolder. В снимке AD нет его списка разрешений."
+      }
+    },
     "data_needed": [
-      "ad_snapshot",
       "dc_security"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No comparison of protected permissions with AdminSDHolder.",
-      "ru": "Нет сверки защищённых разрешений с AdminSDHolder."
-    }
+    "shown_as": {
+      "en": "AdminSDHolder permissions changed",
+      "ru": "Изменены разрешения AdminSDHolder"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "sid-history",
@@ -924,17 +937,32 @@
     "attack": [
       "T1134.005"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-sid-history"
+      ],
+      "events": [
+        4765,
+        4766,
+        5136
+      ],
+      "attributes": [
+        "sIDHistory"
+      ],
+      "detail": {
+        "en": "Includes failed additions (4766). The AD snapshot omits SID history.",
+        "ru": "Включая неудачные попытки добавления (4766). В снимке AD нет истории SID."
+      }
+    },
     "data_needed": [
-      "dc_security",
-      "ad_snapshot"
+      "dc_security"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No rule for additions to sIDHistory.",
-      "ru": "Нет правила для добавлений в sIDHistory."
-    }
+    "shown_as": {
+      "en": "SID history change or attempted addition",
+      "ru": "Изменение истории SID или попытка добавления SID"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "shadow-credentials",
@@ -944,16 +972,30 @@
     "attack": [
       "T1098"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-shadow-credentials"
+      ],
+      "events": [
+        5136
+      ],
+      "attributes": [
+        "msDS-KeyCredentialLink"
+      ],
+      "detail": {
+        "en": "Value added on a user or computer.",
+        "ru": "Добавление значения у пользователя или компьютера."
+      }
+    },
     "data_needed": [
       "dc_security"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No rule for changes to msDS-KeyCredentialLink.",
-      "ru": "Нет правила для изменений msDS-KeyCredentialLink."
-    }
+    "shown_as": {
+      "en": "Passwordless sign-in key added (Shadow Credentials)",
+      "ru": "Добавлен ключ входа без пароля (Shadow Credentials)"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "krbtgt",
@@ -1179,15 +1221,33 @@
     "attack": [
       "T1552"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-laps-read"
+      ],
+      "events": [
+        4662
+      ],
+      "attributes": [
+        "ms-Mcs-AdmPwd",
+        "msLAPS-Password"
+      ],
+      "detail": {
+        "en": "One alert per reader and DC per five-minute window.",
+        "ru": "Одно срабатывание на инициатора и контроллер за пятиминутное окно."
+      }
+    },
     "data_needed": [
       "dc_security"
     ],
-    "shown_as": {},
-    "status": "not_covered",
+    "shown_as": {
+      "en": "LAPS password read",
+      "ru": "Прочитан пароль LAPS"
+    },
+    "status": "partial",
     "gap": {
-      "en": "LAPS checks cover deployment and expiry only.",
-      "ru": "Проверки LAPS охватывают только внедрение и срок действия."
+      "en": "Requires successful Directory Service Access auditing and a success SACL for Read Property / Control Access on the LAPS password attributes of computer objects. SLI does not set this SACL.",
+      "ru": "Нужен аудит успешного доступа к службе каталогов и запись SACL для успешного чтения свойств пароля LAPS объектов компьютеров (Read Property / Control Access). SLI не настраивает эту запись."
     }
   },
   {

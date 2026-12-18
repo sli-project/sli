@@ -110,7 +110,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
                 $auth = [DirectoryServices.AuthenticationTypes]::Secure -bor [DirectoryServices.AuthenticationTypes]::Signing -bor [DirectoryServices.AuthenticationTypes]::Sealing
                 $backup = $request.listBackupKeys -or $null -ne $request.backupKey
-                $serverBind = $backup -or $request.systemContainer -eq $true -or $request.templateContainer -eq $true
+                $serverBind = $request.lapsSchema -eq $true -or $backup -or $request.systemContainer -eq $true -or $request.templateContainer -eq $true
                 $server = 'LDAP://localhost/'
                 if ($serverBind) {
                     $auth = $auth -bor [DirectoryServices.AuthenticationTypes]::ServerBind
@@ -126,6 +126,22 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     $server = 'LDAP://' + $hostName + '/'
                 }
             """ + "\n" + TemplateContainerScript + "\n" + """
+                if ($request.lapsSchema -eq $true) {
+                    $schemaDn = [string]$dse.Properties['schemaNamingContext'][0]
+                    if ([string]::IsNullOrWhiteSpace($schemaDn)) { throw 'schema' }
+                    $container = [DirectoryServices.DirectoryEntry]::new(($server + $schemaDn), [NullString]::Value, [NullString]::Value, $auth)
+                    $search = [DirectoryServices.DirectorySearcher]::new($container)
+                    $search.SearchScope = [DirectoryServices.SearchScope]::OneLevel
+                    $search.ReferralChasing = [DirectoryServices.ReferralChasingOption]::None
+                    $search.Filter = '(&(objectClass=attributeSchema)(|(lDAPDisplayName=ms-Mcs-AdmPwd)(lDAPDisplayName=msLAPS-Password)))'
+                    [void]$search.PropertiesToLoad.Add('schemaIDGUID')
+                    $results = $search.FindAll()
+                    $ids = @(foreach ($result in $results) {
+                        ([Guid]::new([byte[]]$result.Properties['schemaidguid'][0])).ToString('D')
+                    })
+                    @{ ids = $ids } | ConvertTo-Json -Compress
+                    return
+                }
                 if ($request.systemContainer -eq $true) {
                     $dn = 'CN=System,' + $domain
                     $schemaDn = [string]$dse.Properties['schemaNamingContext'][0]
@@ -209,6 +225,24 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 if ($null -ne $dse) { try { $dse.PSBase.Dispose() } catch {} } }
             """;
 
+    private static IReadOnlySet<Guid>? _lapsAttributes;
+    private static long _refreshLaps;
+
+    // Called on the DC collection loop only. A missing extension or a failed
+    // schema lookup must not prevent collection of other 4662 events.
+    public static IReadOnlySet<Guid>? LapsAttributes()
+    {
+        if (Environment.TickCount64 < _refreshLaps) return _lapsAttributes;
+        try
+        {
+            var result = DomainRootRequest(new JsonObject { ["lapsSchema"] = true });
+            _lapsAttributes = DcBackupKeyAudit.ReadInventory(result["ids"]);
+        }
+        catch (BackupKeyAuditException) { _lapsAttributes = null; }
+        _refreshLaps = Environment.TickCount64 + (_lapsAttributes is { Count: > 0 } ? 3600000 : 60000);
+        return _lapsAttributes;
+    }
+
     private static JsonObject DomainRootRequest(JsonObject request)
     {
         bool backup = request["listBackupKeys"] is not null || request["backupKey"] is not null;
@@ -222,7 +256,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 throw new BackupKeyAuditException("privilege", unchecked((int)(0x80070000u | error.NativeStatus)), nameof(FileAuditNativeReadException));
             }
         }
-        using var privilege = EnablePrivilege();
+        using var privilege = request["lapsSchema"] is null ? EnablePrivilege() : null;
         using var process = new Process { StartInfo = new ProcessStartInfo {
             FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,

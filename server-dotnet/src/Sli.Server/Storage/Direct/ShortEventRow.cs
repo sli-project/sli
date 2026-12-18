@@ -22,7 +22,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         ]);
 
     internal static ShortEventRow? Create(long eventId, long domainId, JsonObject row, Direct4624Projection projection,
-        long? serverId = null, bool workstation = false, IReadOnlySet<Guid>? backupKeys = null)
+        long? serverId = null, bool workstation = false, IReadOnlySet<Guid>? backupKeys = null, IReadOnlySet<Guid>? lapsAttributes = null)
     {
         var catalog = EventStorageMeaning.Current;
         var meaning = workstation && projection.EventKind == WorkstationDevice.EventId
@@ -155,6 +155,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         }
         var rights = meaning.ReplicationRights.Where(g => ContainsGuid(data.GetValueOrDefault("Properties"), g)).ToArray();
         string? backupKeyGuid = null;
+        Guid? lapsAttribute = null;
         if (meaning.ReplicationRights.Length > 0)
         {
             if (DcBackupKeyAudit.ReadObject(data.GetValueOrDefault("ObjectName"), data.GetValueOrDefault("ObjectType"),
@@ -165,6 +166,10 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
                     new("ObjectType", ["ObjectType"], 256), new("AccessMask", ["AccessMask"], 32),
                     new("SubjectLogonId", ["SubjectLogonId"], 64)], TargetFields = ["ObjectName"] };
             }
+            else if ((lapsAttribute = DcLapsAudit.ReadAttribute(data.GetValueOrDefault("ObjectName"),
+                data.GetValueOrDefault("ObjectType"), data.GetValueOrDefault("AccessMask"), projection.Keywords,
+                data.GetValueOrDefault("Properties"), lapsAttributes)) is not null)
+                meaning = meaning with { TargetFields = ["ObjectName"] };
             else if (rights.Length == 0) return null;
         }
         string computer = Bound(row["computer_name"]?.GetValue<string>(), limit)
@@ -206,6 +211,12 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
                 fields["ActionFailed"] = "true";
         }
         // Only the signed packet context can attest a GUID, never native EventData.
+        if (lapsAttribute is Guid attribute)
+        {
+            fields["ObjectName"] = Pick(["ObjectName"], 512);
+            if (rights.Length == 0) fields.Remove("replication_rights");
+            fields["LapsAttributeGuid"] = attribute.ToString("D");
+        }
         if (backupKeyGuid is not null) fields["BackupKeyGuid"] = backupKeyGuid;
         if (workstation && projection.EventKind == 4688)
             fields["ParentProcessName"] = Pick(["ParentProcessName", "CreatorProcessName"], 256);
@@ -233,6 +244,15 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             "TargetUserSid", "TargetUserName", "TargetDomainName", "IpAddress",
             "ClientAddress", "SourceNetworkAddress", "Workstation", "WorkstationName"
         }.Where(data.ContainsKey).ToDictionary(k => k, k => Bound(data[k], limit)));
+        // ObjectGUID normally wins the target column. Preserve the native
+        // identity separately for the three security-sensitive changes.
+        if (!workstation && projection.EventKind == 5136 && data.GetValueOrDefault("AttributeLDAPDisplayName")?.ToLowerInvariant()
+            is "msds-keycredentiallink" or "ntsecuritydescriptor" or "sidhistory")
+        {
+            var principals = method["$principals"]!.AsObject();
+            principals["ObjectDN"] = Pick(["ObjectDN"], 512);
+            principals["ObjectClass"] = Pick(["ObjectClass"], limit);
+        }
         return new ShortEventRow(eventId, DirectEventTime.Utc(row["time_created"]!.GetValue<string>()), projection.EventKind,
             workstation && projection.EventKind == 4688 ? "fact" : meaning.Layer, Account(meaning.ActorFields ?? catalog.Common.ActorFields,
                 meaning.ActorDomainFields ?? catalog.Common.ActorDomainFields),
