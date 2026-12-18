@@ -4,6 +4,7 @@ using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Sli.Server.Infrastructure;
 using Sli.Server.Problems;
+using Sli.Server.Reporting;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Semantic;
 using Sli.Server.Tests.Agents;
@@ -19,6 +20,80 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
     private const int PageSize = 50;
     private const int ReviewSampleSize = 21;
     private const int WitnessRowLimit = 20;
+
+    [Fact(Explicit = true)]
+    public async Task FirstSevenDayQueuePageAfterStartupWithClearedPlans()
+    {
+        const int findings = 1_200;
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+        {
+            await ProblemQueuePagingTests.SeedPopulation(owner, ct);
+            await using var seed = new NpgsqlCommand(Seed, owner) { CommandTimeout = 0 };
+            seed.Parameters.AddWithValue("finding_count", findings);
+            seed.Parameters.AddWithValue("copy_count", 60_000);
+            seed.Parameters.AddWithValue("event_count", 264);
+            await seed.ExecuteNonQueryAsync(ct);
+            await PostCollectionPostgres.Sql(owner, "analyze", ct);
+        }
+        await fixture.Pg.RestartExistingAsync(ct);
+        var dsn = new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { Pooling = true, MaxPoolSize = 1 }.ConnectionString;
+        var config = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = dsn }).Build();
+        var database = new PostgresConnectionFactory(config);
+        var startup = Stopwatch.StartNew();
+        await JournalWarmupService.WarmCardAndQueueAsync(new ReportDatabase(database), DateTimeOffset.UtcNow, ct);
+        output.WriteLine($"Metadata startup: {startup.Elapsed.TotalMilliseconds:F1} ms");
+        await using (var fresh = await database.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(fresh, "discard plans", ct);
+        var definition = new ReportDefinitionRegistry().Get("security.problems")!;
+        await using var host = await ReportFixture.Start(ProblemEndpointTests.Facts(), definition,
+            nativeReader: new SecurityProblemsReader(new ProblemRepository(database, TimeProvider.System),
+                new SecurityProblemEvidence(new SemanticDatabase(database))));
+        var today = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        var from = ProblemJson.Iso(today.AddDays(-6));
+        var to = ProblemJson.Iso(today.AddDays(1));
+        string path = "/api/v2/reports/security.problems/data?queue_view=open&domain=1&limit=50&direction=desc"
+            + $"&time_from={Uri.EscapeDataString(from)}&time_to={Uri.EscapeDataString(to)}";
+        using (var metadata = await host.Client.GetAsync("/api/v2/reports/security.problems", ct))
+            metadata.EnsureSuccessStatusCode();
+        var timer = Stopwatch.StartNew();
+        var first = await host.Client.GetByteArrayAsync(path, ct);
+        timer.Stop();
+        output.WriteLine($"First seven-day queue page: {timer.Elapsed.TotalMilliseconds:F1} ms");
+        var repeat = Stopwatch.StartNew();
+        var next = await host.Client.GetByteArrayAsync(path, ct);
+        repeat.Stop();
+        output.WriteLine($"Repeated seven-day queue page: {repeat.Elapsed.TotalMilliseconds:F1} ms");
+        var page = JsonNode.Parse(first)!;
+        var second = JsonNode.Parse(next)!;
+        Assert.Equal(PageSize, page["items"]!.AsArray().Count);
+        Assert.DoesNotContain(page["items"]!.AsArray(), row => row!["id"]!.GetValue<long>() is 210 or 211 or 213 or 214 or findings);
+        Assert.True(JsonNode.DeepEquals(page["items"], second["items"]));
+        Assert.True(JsonNode.DeepEquals(page["series"]!["queue_counts"], second["series"]!["queue_counts"]));
+
+        // Reproduce the buffer state separately so EXPLAIN does not prime the HTTP measurement.
+        await using (var pooled = await database.OpenAsync(ct))
+            NpgsqlConnection.ClearPool(pooled);
+        await fixture.Pg.RestartExistingAsync(ct);
+        await using var reader = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await reader.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(reader, "set jit=off; set " + ProblemRepository.QueueWorkMem, ct);
+        var query = new FindingQuery(null, null, null, from, to, null, null, [1], PageSize, false) {
+            QueueView = "open", QueueList = true, PageQueue = true, GroupQueue = true, SeverityFirst = true,
+            KeepOpenOutsidePeriod = true
+        };
+        var sql = ProblemRepository.FindingsQueries(query, useStoredRows: true, countedAttempts: true);
+        var plan = await Measure(reader, "Cold seven-day page", sql.Page, sql.Arguments, ct);
+        var warm = await Measure(reader, "Repeated seven-day page", sql.Page, sql.Arguments, ct);
+        foreach (var root in new[] { plan, warm })
+            output.WriteLine($"Page buffers: {root["Shared Read Blocks"]} reads, {root["Shared Hit Blocks"]} hits");
+        var scans = PlanNodes(plan).Where(n => n["Relation Name"]?.ToString() == "problem_queue_rows").ToArray();
+        Assert.True(timer.Elapsed.TotalMilliseconds < 1000, $"First page took {timer.Elapsed.TotalMilliseconds:F1} ms");
+        Assert.InRange(scans.Sum(RowsExamined), PageSize, findings + PageSize + 1);
+    }
 
     [Fact]
     public async Task InstalledQueueReaderMeetsFirstPageBudgetAndPreservesResults()

@@ -308,6 +308,8 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         await using var pool = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(fixture.Pg.ConnectionString)
             { Pooling = true, MaxPoolSize = 1 }.ConnectionString);
         var ownerId = Assert.IsType<Guid>(await Ws.Scalar(owner, "select id from sli_p04_test_owner", ct));
+        await owner.CloseAsync();
+        await fixture.Pg.RestartExistingAsync(ct);
         var connections = new Connections(fixture, output, pool: pool, ownerId: ownerId);
         var definitions = new ReportDefinitionRegistry();
         var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts());
@@ -333,9 +335,14 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
 
         connections.CapturePlans = false;
         const string firstPage = "&activity_page=0&activity_limit=50";
-        // Start the HTTP pipeline on a preceding window without the measured logons.
-        var previous = await Read(firstPage, shift: -9);
-        Assert.Contains(previous["activity"]!["notable"]!.AsArray(), row => row.Text("fact") == "logon_failure_burst");
+        var startup = Stopwatch.StartNew();
+        await JournalWarmupService.WarmCardAndQueueAsync(new ReportDatabase(connections), DateTimeOffset.UtcNow, ct);
+        output.WriteLine($"Metadata startup: {startup.Elapsed.TotalMilliseconds:F0} ms.");
+        await using (var fresh = await connections.OpenAsync(ct))
+            await Ws.Exec(fresh, "discard plans", ct);
+        // Start routing and authentication with the report definition only.
+        // No card or event data has been read on this host.
+        using (var metadata = await host.Client.GetAsync(Route, ct)) metadata.EnsureSuccessStatusCode();
         var clock = Stopwatch.StartNew();
         var page = await Read(firstPage);
         clock.Stop();
@@ -346,7 +353,11 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         warm.Stop();
         output.WriteLine($"Repeated activity page: {warm.Elapsed.TotalMilliseconds:F0} ms.");
         Assert.True(JsonNode.DeepEquals(page["activity"], repeat["activity"]));
+        var previous = await Read(firstPage, shift: -9);
+        Assert.Contains(previous["activity"]!["notable"]!.AsArray(), row => row.Text("fact") == "logon_failure_burst");
         connections.CapturePlans = true;
+        pool.Clear();
+        await fixture.Pg.RestartExistingAsync(ct);
         var full = (await Read(""))["activity"]!;
         var programs = full["programs"]!.AsArray();
         Assert.Equal(launches[1..8].Sum() + 491L, programs.Sum(row => row.Number("count")));
@@ -366,6 +377,11 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         full["programs"] = Ws.Array(programs.OfType<JsonObject>().Take(50));
         Assert.True(JsonNode.DeepEquals(full, page["activity"]));
         Assert.All(connections.Plans, plan => Assert.Equal(0L, plan["Plan"].Number("Temp Written Blocks")));
+        // The cold store has no facts in this window. Discovering that
+        // must not visit each daily hot partition.
+        var probe = Assert.Single(connections.Plans, plan => plan.Text("Query Text")!.Contains("from detail_cold_probes", StringComparison.Ordinal));
+        Assert.DoesNotContain(Nodes(probe["Plan"]!), node => node.Number("Actual Loops") > 0
+            && node.Text("Relation Name")?.StartsWith("ws_peak_", StringComparison.Ordinal) == true);
         Assert.True(warm.Elapsed.TotalMilliseconds < 1000, $"Repeated activity page took {warm.Elapsed.TotalMilliseconds:F0} ms.");
         Assert.True(clock.Elapsed.TotalMilliseconds < 1000, $"First activity page took {clock.Elapsed.TotalMilliseconds:F0} ms.");
     }
@@ -542,6 +558,8 @@ public sealed class WorkstationDetailPerformanceTests(ITestOutputHelper output)
         var incompletePlan = connections.Plans.Last(plan => plan.Text("Query Text")!.Contains("raw_program_groups", StringComparison.Ordinal));
         Assert.DoesNotContain(Nodes(incompletePlan["Plan"]!), node => node.Text("Node Type") == "WindowAgg"
             && node["Actual Rows"]?.GetValue<double>() > 10000);
+        Assert.DoesNotContain(Nodes(incompletePlan["Plan"]!), node => node.Text("Node Type") == "Aggregate"
+            && node["Plans"]?[0]?["Actual Rows"]?.GetValue<double>() > 10000);
         Assert.Contains(Nodes(incompletePlan["Plan"]!), node => node.Number("Actual Loops") > 0
             && node.Text("Node Type") == "Index Scan"
             && node.Text("Relation Name")?.StartsWith("event_hot_d", StringComparison.Ordinal) == true);
