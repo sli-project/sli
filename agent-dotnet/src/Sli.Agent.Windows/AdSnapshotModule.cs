@@ -95,6 +95,35 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
             if (Text(props["objectsid"]) is { Length: > 0 } osid) bySid[osid] = key;
             records[section].Add(record);
         }
+        // Enrollment services publish template CNs, not their localized display names.
+        var publishers = Rows(raw["enrollment_services"])
+            .SelectMany(ca => Rows(ca["certificatetemplates"]).Select(name => (Template: Text(name), Ca: Text(ca["cn"]))))
+            .Where(pair => !string.IsNullOrWhiteSpace(pair.Ca))
+            .ToLookup(pair => pair.Template, pair => pair.Ca, StringComparer.OrdinalIgnoreCase);
+        foreach (var template in Rows(raw["certificate_templates"]))
+        {
+            string name = Text(template["cn"]);
+            if (string.IsNullOrWhiteSpace(name) || !Guid.TryParse(Text(template["objectguid"]), out var guid))
+            {
+                states["domain_posture"] = "partial";
+                continue;
+            }
+            var rights = template["ntsecuritydescriptor"] as JsonObject;
+            if (rights is null) states["domain_posture"] = "partial";
+            var attrs = new JsonObject
+            {
+                ["display_name"] = name,
+                ["publishing_cas"] = Array(publishers[name].Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal)),
+                ["certificate_name_flags"] = Copy(template["mspki-certificate-name-flag"]),
+                ["enrollment_flags"] = Copy(template["mspki-enrollment-flag"]),
+                ["ra_signatures"] = Copy(template["mspki-ra-signature"]),
+                ["extended_key_usage"] = Array(Rows(template["pkiextendedkeyusage"]).Select(n => Text(n)).Order(StringComparer.Ordinal)),
+                ["enroll_trustees"] = Copy(rights?["enroll"]),
+                ["write_trustees"] = Copy(rights?["write"])
+            };
+            records["domain_posture"].Add(Entity($"ad:{sid.ToLowerInvariant()}:{guid:D}", "domain_posture",
+                "certificate_template", guid.ToString("D"), null, attrs));
+        }
         foreach (var (record, _) in objects.Values)
         {
             if (Text(record["identity"]!["kind"]) != "domain") continue;

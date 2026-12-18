@@ -396,5 +396,61 @@
     "label": "Атрибуты доверия",
     "expected_condition": "—",
     "authority": "not_defined"
+  },
+  "certificate_template:esc1": {
+    "control_id": "adcs.esc1",
+    "category": "other",
+    "severity": "high",
+    "label": "ESC1 · Имя в сертификате задаёт заявитель",
+    "expected_condition": "Брать имя из AD или разрешить выдачу только доверенным группам.",
+    "authority": "report_rule_v1",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn · AD CS",
+      "url": "https://learn.microsoft.com/en-us/windows-server/identity/ad-cs/certificate-template-concepts",
+      "excerpt": "Certificate templates · Enrollment"
+    }
+  },
+  "certificate_template:esc2": {
+    "control_id": "adcs.esc2",
+    "category": "other",
+    "severity": "medium",
+    "label": "ESC2 · Назначение сертификата не ограничено",
+    "expected_condition": "Ограничить назначение сертификата или разрешить выдачу только доверенным группам.",
+    "authority": "report_rule_v1",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn · AD CS",
+      "url": "https://learn.microsoft.com/en-us/windows-server/identity/ad-cs/certificate-template-concepts",
+      "excerpt": "Certificate templates · Enrollment"
+    }
+  },
+  "certificate_template:esc3": {
+    "control_id": "adcs.esc3",
+    "category": "other",
+    "severity": "high",
+    "label": "ESC3 · Сертификат агента регистрации",
+    "expected_condition": "Разрешить выдачу только назначенным агентам регистрации.",
+    "authority": "report_rule_v1",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn · AD CS",
+      "url": "https://learn.microsoft.com/en-us/windows-server/identity/ad-cs/certificate-template-concepts",
+      "excerpt": "Certificate templates · Enrollment"
+    }
+  },
+  "certificate_template:esc4": {
+    "control_id": "adcs.esc4",
+    "category": "other",
+    "severity": "medium",
+    "label": "ESC4 · Права на шаблон сертификата",
+    "expected_condition": "Оставить владение шаблоном и права на изменение только администраторам инфраструктуры открытых ключей.",
+    "authority": "report_rule_v1",
+    "basis": {
+      "source": "microsoft",
+      "title": "Microsoft Learn · AD CS",
+      "url": "https://learn.microsoft.com/en-us/windows-server/identity/ad-cs/certificate-template-concepts",
+      "excerpt": "Certificate templates · Permissions"
+    }
   }
 }

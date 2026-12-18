@@ -3,9 +3,9 @@
 | Status | Threats |
 | --- | ---: |
 | Verified in the lab | 7 |
-| In product, unverified | 156 |
+| In product, unverified | 160 |
 | Partial | 27 |
-| Not covered | 16 |
+| Not covered | 12 |
 
 Verification applies only to the scenario shown. Journal and report entries can require manual review. Sigma rules require activation.
 
@@ -80,10 +80,10 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Certificate template changed<br>T1649 | Certificate template change<br>`security.events.chains`<br>Events 5136 | DC Security | Verified in the lab<br>2026-12-18, round 5<br>Template change, event 5136. | — |
 | Certificate issued | Event journal<br>`events.journal`<br>Events 4886, 4887 | CA Security | Partial | Delivery verified on 2026-12-18. Journal row fixed in #975/#978. Awaiting round 10. |
 | Certificate revoked | Event journal<br>`events.journal`<br>Events 4870 | CA Security | Partial | Delivery verified on 2026-12-18. Journal row fixed in #975/#978. Awaiting round 10. |
-| ESC1 · Applicant chooses another identity<br>T1649 | — | AD snapshot | Not covered | No check of subject choice, enrolment rights and authentication uses together. |
-| ESC2 · Certificate usable for any purpose<br>T1649 | — | AD snapshot | Not covered | No check of unrestricted template uses and enrolment rights. |
-| ESC3 · Enrolment on behalf of another user<br>T1649 | — | AD snapshot | Not covered | No evaluation of enrolment agent restrictions. |
-| ESC4 · Excessive rights to edit templates<br>T1649 | — | AD snapshot | Not covered | No template permission analysis. |
+| ESC1 · Applicant chooses another identity<br>T1649 | AD State · ESC1 · Applicant-supplied subject<br>`adcs.esc1`<br>`msPKI-Certificate-Name-Flag`, `msPKI-Enrollment-Flag`, `msPKI-RA-Signature`, `pKIExtendedKeyUsage`, `nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
+| ESC2 · Certificate usable for any purpose<br>T1649 | AD State · ESC2 · Unrestricted certificate purposes<br>`adcs.esc2`<br>`pKIExtendedKeyUsage`, `nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
+| ESC3 · Enrolment on behalf of another user<br>T1649 | AD State · ESC3 · Enrollment agent certificate<br>`adcs.esc3`<br>`pKIExtendedKeyUsage`, `nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
+| ESC4 · Excessive rights to edit templates<br>T1649 | AD State · ESC4 · Certificate template permissions<br>`adcs.esc4`<br>`nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
 | ESC5 · Excessive rights over certificate infrastructure<br>T1649 | — | AD snapshot | Not covered | No check of permissions on PKI objects. |
 | ESC6 · CA accepts applicant-supplied alternative names<br>T1649 | — | CA settings | Not covered | CA policy flags are not evaluated. |
 | ESC7 · Excessive CA management rights<br>T1649 | — | CA settings | Not covered | CA roles and permissions are not evaluated. |

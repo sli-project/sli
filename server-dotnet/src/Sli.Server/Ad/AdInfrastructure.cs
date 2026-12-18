@@ -220,6 +220,26 @@ internal static class AdInfrastructure
         }
     }
 
+    static void CertificateTemplateChecks(JsonObject attrs)
+    {
+        if (attrs["publishing_cas"] is not JsonArray { Count: > 0 }) return;
+        if (attrs["write_trustees"] is JsonArray { Count: > 0 } writers)
+            attrs["esc4"] = TextValue(writers);
+        if (attrs["enroll_trustees"] is not JsonArray { Count: > 0 } enrollees ||
+            attrs["extended_key_usage"] is not JsonArray usages) return;
+
+        string? trustees = TextValue(enrollees);
+        bool unrestricted = usages.Count == 0 || usages.Any(oid => oid?.ToString() == "2.5.29.37.0");
+        bool clientAuth = unrestricted || usages.Any(oid => oid?.ToString() is
+            "1.3.6.1.5.5.7.3.2" or "1.3.6.1.4.1.311.20.2.2" or "1.3.6.1.5.2.3.4");
+        if (clientAuth && (attrs.Int("certificate_name_flags") & 1) != 0 &&
+            attrs["enrollment_flags"] is not null && (attrs.Int("enrollment_flags") & 2) == 0 &&
+            attrs["ra_signatures"] is not null && attrs.Int("ra_signatures") == 0)
+            attrs["esc1"] = trustees;
+        if (unrestricted) attrs["esc2"] = trustees;
+        if (usages.Any(oid => oid?.ToString() == "1.3.6.1.4.1.311.20.2.1")) attrs["esc3"] = trustees;
+    }
+
     public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters, int? passwordMaxAgeDays = null,
         IReadOnlyDictionary<int, DcPatchLevel>? patchLevels = null)
     {
@@ -243,6 +263,7 @@ internal static class AdInfrastructure
         foreach (var entity in entities)
         {
             var record = JsonNode.Parse(entity.Text("record")!)!; var attrs = record["attributes"]!.AsObject(); string kind = entity.Text("entity_type")!;
+            if (kind == "certificate_template") CertificateTemplateChecks(attrs);
             if (kind == "ad_computer") {if(entity.Text("source_section")!="domain_health"||attrs.Text("infrastructure_role")!="domain_controller")continue;kind="domain_controller";}
             const string ntds = "CN=NTDS Settings,CN=";
             string? dcHost = kind == "domain_controller" && attrs.Text("distinguished_name") is { } dn
@@ -339,7 +360,17 @@ internal static class AdInfrastructure
                     row["expected_condition"] = $"Windows Server {version}";
                     messages.Remove("expected_condition");
                 }
-                if (qualification == "failed") AddFinding(row, attrs, messages, days, functionalLevel, patch.Level?.Kb);
+                if (kind == "certificate_template")
+                {
+                    var fact = AdPresentation.Message($"reports.v2.ad.infrastructure.controls.{row.Text("control_id")}.fact", Obj(new { trustees = value }))!;
+                    // AD State reads string facts from actual_value, including on export.
+                    foreach (var target in new[] { "actual_value", "actual_text", "finding" })
+                    {
+                        messages[target] = fact.DeepClone();
+                        row[target] = fact["text"]!.DeepClone();
+                    }
+                }
+                else if (qualification == "failed") AddFinding(row, attrs, messages, days, functionalLevel, patch.Level?.Kb);
                 if (field == "dns_state" && (qualification is "passed" or "failed"))
                 {
                     var message = AdPresentation.Message($"reports.v2.ad.infrastructure.controls.dc.dns.fact.{qualification}")!;

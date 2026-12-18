@@ -2385,5 +2385,17 @@
   "reports.v2.ad.users.v2.views.temporary_memberships.columns.activity_evidence.label": "События аутентификации",
   "reports.v2.ad.users.v2.views.temporary_memberships.columns.evidence.label": "События членства",
   "reports.v2.ad.users.v2.views.temporary_memberships.columns.candidate_id.label": "Корреляция",
-  "reports.v2.ad.users.v2.views.temporary_memberships.columns.quality.label": "Качество"
+  "reports.v2.ad.users.v2.views.temporary_memberships.columns.quality.label": "Качество",
+  "reports.v2.ad.infrastructure.controls.adcs.esc1.label": "ESC1 · Имя в сертификате задаёт заявитель",
+  "reports.v2.ad.infrastructure.controls.adcs.esc1.fact": "{trustees} могут выбрать имя в сертификате для проверки подлинности клиента без одобрения руководителя и подписи уполномоченного лица.",
+  "reports.v2.ad.infrastructure.controls.adcs.esc1.expected": "Брать имя из AD или разрешить выдачу только доверенным группам.",
+  "reports.v2.ad.infrastructure.controls.adcs.esc2.label": "ESC2 · Назначение сертификата не ограничено",
+  "reports.v2.ad.infrastructure.controls.adcs.esc2.fact": "{trustees} могут запрашивать сертификаты для любых целей.",
+  "reports.v2.ad.infrastructure.controls.adcs.esc2.expected": "Ограничить назначение сертификата или разрешить выдачу только доверенным группам.",
+  "reports.v2.ad.infrastructure.controls.adcs.esc3.label": "ESC3 · Сертификат агента регистрации",
+  "reports.v2.ad.infrastructure.controls.adcs.esc3.fact": "{trustees} могут запрашивать сертификат агента регистрации.",
+  "reports.v2.ad.infrastructure.controls.adcs.esc3.expected": "Разрешить выдачу только назначенным агентам регистрации.",
+  "reports.v2.ad.infrastructure.controls.adcs.esc4.label": "ESC4 · Права на шаблон сертификата",
+  "reports.v2.ad.infrastructure.controls.adcs.esc4.fact": "{trustees} владеют шаблоном либо могут менять шаблон или права доступа к нему.",
+  "reports.v2.ad.infrastructure.controls.adcs.esc4.expected": "Оставить владение шаблоном и права на изменение только администраторам инфраструктуры открытых ключей."
 }

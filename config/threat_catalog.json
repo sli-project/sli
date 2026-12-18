@@ -1354,16 +1354,28 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "adcs.esc1"
+      ],
+      "attributes": [
+        "msPKI-Certificate-Name-Flag",
+        "msPKI-Enrollment-Flag",
+        "msPKI-RA-Signature",
+        "pKIExtendedKeyUsage",
+        "nTSecurityDescriptor",
+        "certificateTemplates"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No check of subject choice, enrolment rights and authentication uses together.",
-      "ru": "Нет совместной проверки выбора имени, прав выдачи и назначения сертификата."
-    }
+    "shown_as": {
+      "en": "AD State · ESC1 · Applicant-supplied subject",
+      "ru": "Состояние AD · ESC1 · Имя в сертификате задаёт заявитель"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc2",
@@ -1373,16 +1385,25 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "adcs.esc2"
+      ],
+      "attributes": [
+        "pKIExtendedKeyUsage",
+        "nTSecurityDescriptor",
+        "certificateTemplates"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No check of unrestricted template uses and enrolment rights.",
-      "ru": "Нет проверки неограниченного назначения шаблона и прав выдачи."
-    }
+    "shown_as": {
+      "en": "AD State · ESC2 · Unrestricted certificate purposes",
+      "ru": "Состояние AD · ESC2 · Назначение сертификата не ограничено"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc3",
@@ -1392,16 +1413,25 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "adcs.esc3"
+      ],
+      "attributes": [
+        "pKIExtendedKeyUsage",
+        "nTSecurityDescriptor",
+        "certificateTemplates"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No evaluation of enrolment agent restrictions.",
-      "ru": "Нет оценки ограничений агента регистрации."
-    }
+    "shown_as": {
+      "en": "AD State · ESC3 · Enrollment agent certificate",
+      "ru": "Состояние AD · ESC3 · Сертификат агента регистрации"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc4",
@@ -1411,16 +1441,24 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "adcs.esc4"
+      ],
+      "attributes": [
+        "nTSecurityDescriptor",
+        "certificateTemplates"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No template permission analysis.",
-      "ru": "Права на шаблоны не анализируются."
-    }
+    "shown_as": {
+      "en": "AD State · ESC4 · Certificate template permissions",
+      "ru": "Состояние AD · ESC4 · Права на шаблон сертификата"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc5",
