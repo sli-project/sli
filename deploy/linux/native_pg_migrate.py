@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from deploy.linux import native_pg_inventory as inventory
-from deploy.linux.existing_postgres_bootstrap import base_schema_markers, forward_migration_inventory
+from deploy.linux.existing_postgres_bootstrap import base_schema_markers, forward_migration_inventory, preflight_paths
 from deploy.linux.native_pg_inventory import migration_checksum_variants
 from deploy.linux.operation_wait import made_progress
 
@@ -205,7 +205,9 @@ alter table public.schema_migrations add column if not exists sha256 text;
         parts.extend([
             f"select not exists(select 1 from public.schema_migrations where version={item.version})"
             " as sli_upgrade_pending \\gset\n\\if :sli_upgrade_pending\n",
-            f"\\echo PostgreSQL: migration {item.version}\n{enter}\n",
+            f"\\echo PostgreSQL: migration {item.version}\n",
+            *(transactional_sql(path.read_text(encoding="utf-8")) + "\n" for path in preflight_paths(item)),
+            f"{enter}\n",
             transactional_sql(item.path.read_text(encoding="utf-8")), f"\n{leave}\n",
             f"""do $$ begin
     if not exists(select 1 from public.schema_migrations

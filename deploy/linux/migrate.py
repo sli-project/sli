@@ -19,6 +19,7 @@ from deploy.linux.existing_postgres_bootstrap import (
     create_platform_owner,
     forward_migration_inventory,
     load_baseline,
+    preflight_paths,
     render_baseline_schema,
 )
 from deploy.linux.native_pg_inventory import migration_checksum_variants
@@ -246,7 +247,7 @@ def apply_pending(connection, migrations, expected: dict[int, str], execute, *, 
     for migration in migrations:
         if migration.version in applied:
             continue
-        execute([migration.path])
+        execute([*preflight_paths(migration), migration.path])
         row = connection.execute(
             "select name from public.schema_migrations where version = %s", (migration.version,)
         ).fetchone()

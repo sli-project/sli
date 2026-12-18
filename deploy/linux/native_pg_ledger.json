@@ -3,6 +3,7 @@
   "hash_mode": "sha256-lf",
   "files": {
     "config/postgres_baseline/baseline.sql": "7cb47b29f7b63aa756e276ca27d42dc094132334888282a4c400df3318a4ab4a",
+    "config/postgres_baseline/failed_logon_partition_owners.sql": "d5725a2a131c809f527dd2a10736ad3a357942875fa9cc754b9f6c7a44d29971",
     "config/postgres_baseline/manifest.json": "2fed5150cf01ea4172643977228027a693ae7e1b946b3af214ed426b16c4a21e",
     "config/postgres_baseline/roles.sql": "12efbd847cb55610e71ed5bfd31c3149ea8ac28a450b3d13cd9fc7b924048a21",
     "config/postgres_migrations/009_storage_v2_foundation.rollback.sql": "ba3712d701e9c43018bfb2de28445ddd2c2de8818bd54defec42898cfb06fc29",
@@ -883,6 +884,8 @@
     "config/postgres_migrations/641_workstation_event_time.sql": "ba845d60dafee535c5e3cc871dc224053adfce1ca4d98d7dbaee1f7dbf666152",
     "config/postgres_migrations/647_password_freeze_page.rollback.sql": "e1163c79c0738d18c36fcbe734ebb4b0cd90a3218df318056b69fde69c0361d5",
     "config/postgres_migrations/647_password_freeze_page.sql": "63681f9c609a0dc05d5d274002537064099d16a9df99c9a0058bc47cd1bec2b5",
+    "config/postgres_migrations/651_failed_logon_partition_owner.rollback.sql": "a0728abd01e5ee06c2f9d0256691a230b40d0b9cc75743e495aa6217cee1f413",
+    "config/postgres_migrations/651_failed_logon_partition_owner.sql": "e0830e2cf27ef6355be189fafeb1db068b1262ba918266026e62d15661f6363a",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
