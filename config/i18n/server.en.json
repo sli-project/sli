@@ -233,7 +233,7 @@
   "workstations.overview.stations": "All workstations",
   "workstations.overview.observed": "Needs review",
   "workstations.overview.station": "Workstation",
-  "workstations.overview.os": "Operating system",
+  "workstations.overview.os": "OS",
   "workstations.overview.ou": "Organizational unit",
   "workstations.overview.search": "Find a workstation",
   "workstations.overview.checks": "Checks",
