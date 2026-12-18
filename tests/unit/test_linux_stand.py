@@ -97,6 +97,7 @@ def test_migrations_resume_only_missing_and_read_back_exact_marker():
 @pytest.mark.parametrize("seed_domain", ["0", "1"])
 def test_fresh_bootstrap_and_resume_after_setup_failure(tmp_path, monkeypatch, capsys, failure, seed_domain):
     inventory = forward_migration_inventory(ROOT / "config/postgres_migrations")
+    migrations_by_path = {item.path: item for item in inventory}
     expected = dict(migrate.base_schema_markers(ROOT / "config/postgres_schema_v8.sql"))
     expected.update((item.version, item.name) for item in inventory)
     owner_attempts = []
@@ -138,9 +139,10 @@ def test_fresh_bootstrap_and_resume_after_setup_failure(tmp_path, monkeypatch, c
                 raise RuntimeError("synthetic interruption")
             connection.rows.update({version: name for version, name in expected.items()
                                     if version <= MANIFEST_BASELINE})
-        elif paths[0].name != "runtime_grants.sql":
-            version = int(paths[0].name.split("_", 1)[0])
-            connection.rows[version] = expected[version]
+        elif paths != [STAND / "runtime_grants.sql"]:
+            migration = migrations_by_path[paths[-1]]
+            assert paths[:-1] == migrate.preflight_paths(migration)
+            connection.rows[migration.version] = migration.name
 
     def create_owner(conn, password):
         assert conn is connection
