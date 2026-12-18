@@ -890,6 +890,8 @@
     "config/postgres_migrations/653_workstation_card_logons.sql": "372d5c6565f6549311004993014d1b19196022c2753ea804a122657d1e831f24",
     "config/postgres_migrations/654_journal_buckets.rollback.sql": "5411bb058c5f3e2ba67f84fb9e253831b5b9fb24694d8c90d36de64a17bfca83",
     "config/postgres_migrations/654_journal_buckets.sql": "fe1acc1eb905c74fe156418ef86f076addc24a8ada0fc73b0b2f098dee7241f1",
+    "config/postgres_migrations/657_sigma_pilot.rollback.sql": "dd848a2bead16bf480ac3f48440f95a953c778723698df9bed6d8aff60d4f0fd",
+    "config/postgres_migrations/657_sigma_pilot.sql": "cf9ca9a02cfeabfe7e195acb24416757ef7d34047760cb34ca93b28478d9bd18",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

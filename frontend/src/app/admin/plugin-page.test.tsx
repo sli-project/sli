@@ -288,6 +288,28 @@ it.each([
   }]);
 });
 
+it.each([
+  ["en", "KrbRelayUp Service Installation on a Domain Controller"],
+  ["ru", "Установка службы KrbRelayUp на контроллере"],
+] as const)("enables a localized pilot rule from its off switch (%s)", async (locale, title) => {
+  setLocale(locale);
+  sigmaEnabled = false;
+  sigmaRule = { rule_id: "e97d9903-53b2-41fc-8cb9-889ed4093e80", title: "KrbRelayUp Service Installation" };
+  mount("sli.sigma");
+  await screen.findByRole("tab", { name: t("pluginPage.tab.checks"), selected: true });
+  const row = await within(screen.getByRole("tabpanel")).findByRole("row", { name: new RegExp(title) });
+  fireEvent.click(within(row).getByRole("button", { name: title }));
+  const card = await screen.findByRole("dialog", { name: title });
+  expect(within(card).getByText(/7045.*KrbSCM/)).toBeTruthy();
+  expect(within(card).getByRole("link", { name: sigmaRule.title })).toBeTruthy();
+  fireEvent.click(within(card).getByRole("button", { name: t("drawer.close") }));
+  fireEvent.click(within(row).getByRole("switch", { checked: false }));
+  await waitFor(() => expect(within(row).getByRole("switch", { checked: true })).toHaveProperty("disabled", false));
+  expect(requests.filter(request => request.method === "POST")).toEqual([{
+    path: "/api/v1/semantic/sigma-live-rules", method: "POST", body: { rule_id: sigmaRule.rule_id, enabled: true },
+  }]);
+});
+
 it("keeps the directory source inventory on the AD Overview tab", async () => {
   setupSources = [
     { pack_id: "sli.windows.ad-dc", enabled: true, data_state: "fresh", instances: [

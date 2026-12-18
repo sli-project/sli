@@ -209,6 +209,147 @@
       "sha256": "c4b04eaee895b9ff9f4eac96ecdec9782ac88f06967a1a7cf8da86c97ab09313",
       "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/system/service_control_manager/win_system_service_install_susp.yml",
       "license": "DRL-1.1"
+    },
+    {
+      "id": "259a9cdf-c4dd-4fa2-b243-2269e5ab18a2",
+      "path": "rules/windows/builtin/security/account_management/win_security_successful_external_remote_rdp_login.yml",
+      "upstream_sha256": "39e0573c1af9fbdb767afe001b512e9f55bde300dc04e9bb5f3f1f3a5c140d3d",
+      "sha256": "f3c46882236eac078b1ce36b2caf3f92c2454de9a760852bab7c96864a12bc62",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/security/account_management/win_security_successful_external_remote_rdp_login.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "51e33403-2a37-4d66-a574-1fda1782cc31",
+      "path": "rules/windows/builtin/security/account_management/win_security_rdp_localhost_login.yml",
+      "sha256": "c68da48f26841d8eddfe7bc1322c9251092afb75531ae4cd4c4891a1358ad33a",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/security/account_management/win_security_rdp_localhost_login.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "0f63e1ef-1eb9-4226-9d54-8927ca08520a",
+      "path": "rules/windows/builtin/security/account_management/win_security_admin_rdp_login.yml",
+      "sha256": "476b371e5a0af1baebcd7ba5553bc36a4e0949aab8226ec23e5f4ed54eca31d7",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/security/account_management/win_security_admin_rdp_login.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "1bbf25b9-8038-4154-a50b-118f2a32be27",
+      "path": "rules/windows/builtin/security/win_security_susp_local_anon_logon_created.yml",
+      "sha256": "0fa7466e4a173159464746d4720a958024b15a7507514391d7c45a764d6e14c0",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/security/win_security_susp_local_anon_logon_created.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "6c130acd-0adb-4545-bcc4-2e85d0883c9a",
+      "path": "rules-emerging-threats/2024/Malware/kapeka/win_security_malware_kapeka_backdoor_scheduled_task_creation.yml",
+      "sha256": "314a9126c64875ea5de195924644690d832100cf7db000e46b42873c00a2c3c8",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules-emerging-threats/2024/Malware/kapeka/win_security_malware_kapeka_backdoor_scheduled_task_creation.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "52a85084-6989-40c3-8f32-091e12e13f09",
+      "path": "rules/windows/builtin/system/service_control_manager/win_system_hack_smbexec.yml",
+      "sha256": "38f1b0758327c40523569062e0621acaded6f9184a56828a3c9bdd45d2091175",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/system/service_control_manager/win_system_hack_smbexec.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "e97d9903-53b2-41fc-8cb9-889ed4093e80",
+      "path": "rules/windows/builtin/system/service_control_manager/win_system_krbrelayup_service_installation.yml",
+      "sha256": "1b6a80ea33311fb86631d9b742ec7e453117cfbca3560bdd8109fb323546a719",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/system/service_control_manager/win_system_krbrelayup_service_installation.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "4976aa50-8f41-45c6-8b15-ab3fc10e79ed",
+      "path": "rules/windows/builtin/system/service_control_manager/win_system_mal_creddumper.yml",
+      "sha256": "11d2c4467d57c69c7479cca53b1a4d2dd68ddb590de94885c53b8bd03f32d887",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/system/service_control_manager/win_system_mal_creddumper.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "a2e5019d-a658-4c6a-92bf-7197b54e2cae",
+      "path": "rules/windows/builtin/system/service_control_manager/win_system_powershell_script_installed_as_service.yml",
+      "sha256": "db4e9b40abc87785cb924559de65de64b506cc2ac8a746522ce20d0d51737b6c",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/system/service_control_manager/win_system_powershell_script_installed_as_service.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "a27e5fa9-c35e-4e3d-b7e0-1ce2af66ad12",
+      "path": "rules/windows/builtin/system/service_control_manager/win_system_service_install_csexecsvc.yml",
+      "sha256": "b5e893f85cff65fc4ca342701ce4a5da934576f2f13ad2d1dca6efce1de7b4e8",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/system/service_control_manager/win_system_service_install_csexecsvc.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "31c51af6-e7aa-4da7-84d4-8f32cc580af2",
+      "path": "rules/windows/builtin/system/service_control_manager/win_system_service_install_sliver.yml",
+      "sha256": "4e0d5bfb263492abcefc892db666c4b868692dfdeca725bfa2b931fb46f0afb5",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/system/service_control_manager/win_system_service_install_sliver.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "91c49341-e2ef-40c0-ac45-49ec5c3fe26c",
+      "path": "rules/windows/builtin/system/service_control_manager/win_system_susp_rtcore64_service_install.yml",
+      "sha256": "bd1d903332c223439d5eb4fc2ab857048b6c990c35fe1a93f99599c5662a5d5b",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/system/service_control_manager/win_system_susp_rtcore64_service_install.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "5e993621-67d4-488a-b9ae-b420d08b96cb",
+      "path": "rules/windows/builtin/system/service_control_manager/win_system_susp_service_installation_folder.yml",
+      "sha256": "8424581d4aabd06ef013df41b998e2caf1b02321acd7aa3723140b4310eff89d",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/system/service_control_manager/win_system_susp_service_installation_folder.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "70f00d10-60b2-4f34-b9a0-dc3df3fe762a",
+      "path": "rules/windows/builtin/system/service_control_manager/win_system_susp_service_installation_script.yml",
+      "sha256": "e56edcd49c5dd552a4c8d6000b8dd9d9f3731988b89af0e98b26c6e89a75b27a",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/system/service_control_manager/win_system_susp_service_installation_script.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "060c3ef1-fd0a-4091-bf46-e7d625f60b73",
+      "path": "rules/windows/powershell/powershell_script/posh_ps_get_adreplaccount.yml",
+      "sha256": "1c16637dcc1856265d673c0ff0e116ff3e3940e25ca4b3290a322c3d7634ddd9",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/powershell/powershell_script/posh_ps_get_adreplaccount.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "189e3b02-82b2-4b90-9662-411eb64486d4",
+      "path": "rules/windows/powershell/powershell_script/posh_ps_potential_invoke_mimikatz.yml",
+      "sha256": "ffdef7d6ca47bfe873bf3142dde9b9d8d11e0a438c3a966c941670875df1027e",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/powershell/powershell_script/posh_ps_potential_invoke_mimikatz.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "e0d6c087-2d1c-47fd-8799-3904103c5a98",
+      "path": "rules/windows/powershell/powershell_script/posh_ps_amsi_bypass_pattern_nov22.yml",
+      "sha256": "db8c99ec1d92ccc85eb20937601127d60e14b5801c1d7ce31d246cb35e3d8f85",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/powershell/powershell_script/posh_ps_amsi_bypass_pattern_nov22.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "cdfa73b6-3c9d-4bb8-97f8-ddbd8921f5c5",
+      "path": "rules/windows/powershell/powershell_script/posh_ps_potential_unconstrained_delegation_discovery.yml",
+      "sha256": "9c4e3c3b76a3868032b1988af9c50364984fe354f8a984c5b4c6911d50242cd3",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/powershell/powershell_script/posh_ps_potential_unconstrained_delegation_discovery.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "c1337eb8-921a-4b59-855b-4ba188ddcc42",
+      "path": "rules/windows/powershell/powershell_script/posh_ps_susp_win32_shadowcopy_deletion.yml",
+      "sha256": "bfdfb814422c0b977157c8bbc5ce2a767bad930c1848c7f90ed6d141340fc894",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/powershell/powershell_script/posh_ps_susp_win32_shadowcopy_deletion.yml",
+      "license": "DRL-1.1"
+    },
+    {
+      "id": "c1344fa2-323b-4d2e-9176-84b4d4821c88",
+      "path": "rules/windows/powershell/powershell_script/posh_ps_win_defender_exclusions_added.yml",
+      "sha256": "09201109f75762aa798a91cecf91270de0a16d3cc5afe73ff9da12ff3e999f38",
+      "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/powershell/powershell_script/posh_ps_win_defender_exclusions_added.yml",
+      "license": "DRL-1.1"
     }
   ]
 }
