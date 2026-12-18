@@ -91,7 +91,8 @@ public sealed record FileAuditPolicy(JsonObject Value)
     public static JsonObject ParseRequest(JsonObject value)
     {
         static AgentException Invalid() => new("file_audit_command_invalid");
-        if (!JsonRead.HasExactly(value,"config","command") || value["config"] is not JsonObject cfg || value["command"] is not JsonObject c) throw Invalid();
+        var accept = value.ContainsKey("accept_after");
+        if (!(accept ? JsonRead.HasExactly(value,"config","command","accept_after") : JsonRead.HasExactly(value,"config","command")) || value["config"] is not JsonObject cfg || value["command"] is not JsonObject c) throw Invalid();
         var p = Parse(cfg);
         if (!JsonRead.HasExactly(c,"contract_id","command_id","action","policy_revision","collection_scope_ids")
             || c["contract_id"]?.ToString() != "sli.file-audit.audit-command.v1" || !JsonRead.TryString(c["command_id"], out var id)
@@ -99,7 +100,14 @@ public sealed record FileAuditPolicy(JsonObject Value)
             || !JsonRead.TryString(c["policy_revision"], out var rev) || rev != p.Revision || c["collection_scope_ids"] is not JsonArray ids
             || ids.Count == 0 || ids.Any(x => !JsonRead.TryString(x, out var s) || !p.Roots.Any(r => r!["collection_scope_id"]!.GetValue<string>() == s))
             || ids.Select(x => x!.GetValue<string>()).Distinct().Count() != ids.Count) throw Invalid();
-        return new JsonObject { ["config"] = p.Value.DeepClone(), ["command"] = c.DeepClone() };
+        var request = new JsonObject { ["config"] = p.Value.DeepClone(), ["command"] = c.DeepClone() };
+        if (accept)
+        {
+            if (p.Workstation || c["action"]!.ToString() == "check" || !JsonRead.TryString(value["accept_after"], out var prior)
+                || prior == id || !Regex.IsMatch(prior, @"\A[a-zA-Z0-9_-]{1,128}\z")) throw Invalid();
+            request["accept_after"] = prior;
+        }
+        return request;
     }
 
     public Dictionary<string,int> RequiredMasks()

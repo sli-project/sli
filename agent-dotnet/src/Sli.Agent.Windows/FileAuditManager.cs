@@ -38,6 +38,9 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
     private static string Hash(JsonNode value) => Convert.ToHexStringLower(SHA256.HashData(CanonicalJson.ToBytes(value)));
     private static string Text(JsonNode node,string name) => node[name]!.GetValue<string>();
     private static JsonObject Masks(IEnumerable<KeyValuePair<string,int>> values) => new(values.Select(x => new KeyValuePair<string,JsonNode?>(x.Key,JsonValue.Create(x.Value))));
+    private static string SecurityHash(JsonObject row) =>
+        Hash(new JsonArray(row["owner_sid"]!.DeepClone(), row["dacl"]!.DeepClone(), row["sacl_protected"]!.DeepClone()));
+
     private void Save(JsonObject state)
     {
         var raw = CanonicalJson.ToBytes(state);
@@ -55,17 +58,24 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             if (raw is null) return new JsonObject { ["masks"]=new JsonObject(),["objects"]=new JsonObject(),["commands"]=new JsonObject(),["active"]=null,
                 ["walks"]=new JsonObject(),["pending_report"]=null,["scan_command"]=null,["completed_at"]=null };
             var s = JsonNode.Parse(raw)!.AsObject();
-            if (!JsonRead.HasExactly(s,"masks","objects","commands","active","walks","pending_report","scan_command","completed_at")
+            if (!JsonRead.HasExactly(s, ["masks","objects","commands","active","walks","pending_report","scan_command","completed_at",
+                    .. new[] { "original_masks", "recovered_object_id" }.Where(s.ContainsKey)])
+                || s.ContainsKey("recovered_object_id") && (!JsonRead.TryString(s["recovered_object_id"],out var recovered) || recovered.Length is < 1 or > 256)
                 || s["masks"] is not JsonObject masks || s["objects"] is not JsonObject objects || s["commands"] is not JsonObject commands || s["walks"] is not JsonObject walks
                 || objects.Count > 100000 || commands.Count > 4096) throw new FormatException();
             var allowed = new[] {"921d","9224","9244","922f","9215","9223"}.Select(x => $"0cce{x}-69ae-11d9-bed3-505054503030").ToHashSet();
             if (masks.Any(x => !allowed.Contains(x.Key) || !JsonRead.TryInteger(x.Value,out var n) || n < 1 || n > 3)) throw new FormatException();
+            if (s.ContainsKey("original_masks") && (s["original_masks"] is not JsonObject originals
+                || originals.Any(x => !allowed.Contains(x.Key) || !JsonRead.TryInteger(x.Value,out var n) || n < 0 || n > 3))) throw new FormatException();
             if (s["active"] is JsonArray active) FileAuditPolicy.Parse(new JsonObject { ["roots"]=active.DeepClone(),["source_kind"]=active.All(r => r!["share_name"]!.ToString() == "") ? "workstation" : "server" });
             var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var (path,node) in objects)
             {
                 FileAuditPolicy.LocalPath(path);
-                if (!paths.Add(path) || node is not JsonObject o || !JsonRead.HasExactly(o,"root","object_id","previous","applied","phase")
+                if (!paths.Add(path) || node is not JsonObject o || !(o.ContainsKey("security_hash")
+                        ? JsonRead.HasExactly(o,"root","object_id","previous","applied","phase","security_hash")
+                            && JsonRead.TryString(o["security_hash"],out var hash) && hash.Length == 64 && hash.All(char.IsAsciiHexDigit)
+                        : JsonRead.HasExactly(o,"root","object_id","previous","applied","phase"))
                     || !FileAuditPolicy.InRoot(path,Text(o,"root")) || Text(o,"phase") is not ("pending" or "confirmed" or "restoring" or "conflict")
                     || new[] {"object_id","previous","applied"}.Any(k => !JsonRead.TryString(o[k],out var v) || v.Length > 65536)) throw new FormatException();
             }
@@ -96,8 +106,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var state = Load(); // Invalid ownership must also block shared policy writes.
         var parsed = policy.FileAuditRequest is null ? null : FileAuditPolicy.ParseRequest(policy.FileAuditRequest);
         Dictionary<string,int> OwnedMasks() => state["masks"]!.AsObject().ToDictionary(x => x.Key,x => x.Value!.GetValue<int>());
-        JsonObject? Shared(bool manage = false, Dictionary<string,int>? masks = null) =>
-            audit?.Reconcile(policy with { FileAuditMasks=masks ?? OwnedMasks(),FileAuditManage=manage },now);
+        JsonObject? Shared(bool manage = false, Dictionary<string,int>? masks = null, Dictionary<string,int>? baseline = null) =>
+            audit?.Reconcile(policy with { FileAuditMasks=masks ?? OwnedMasks(),FileAuditManage=manage,FileAuditRebaseMasks=baseline },now);
         if (parsed is null) { GlobalSaclState = null; return new(Shared(),null); }
         var config = FileAuditPolicy.Parse(parsed["config"]!.AsObject()); var cmd = parsed["command"]!.AsObject();
         var key = Text(cmd,"command_id"); var action = Text(cmd,"action");
@@ -123,6 +133,9 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var commands = state["commands"]!.AsObject(); var digest = Hash(parsed);
         if (commands[key] is not null && commands[key]!.ToString() != digest) throw new AgentException("file_audit_command_reused");
         if (!commands.ContainsKey(key) && commands.Count >= 4096) throw new AgentException("file_audit_command_limit");
+        // A confirmation authorizes one transition from the command the admin saw.
+        bool accept = !commands.ContainsKey(key) && parsed["accept_after"] is JsonValue prior
+            && prior.ToString() == state["scan_command"]?.ToString();
         commands[key]=digest;
         if (sameCommand && terminalVersion == agentVersion) return new(Shared(), null);
         if (!sameCommand || retryCheck || retryApply || !retryRecorded && state["completed_at"] is not null && now - Iso8601.ParseUtc(state["completed_at"]!.ToString()) >= TimeSpan.FromDays(1))
@@ -175,17 +188,6 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                 }
             }
             if (writable)
-            {
-                // A shared ownership conflict must block restores too, before touching any file SACL.
-                var shared = Shared();
-                if (shared?["windows_audit"]?["management_state"]?.ToString() is "blocked" or "unknown")
-                {
-                    var effective = api.QueryMasks(required.Keys.ToArray());
-                    if (api.AuditOwnership != "managed_by_gpo" || required.Any(p => !effective.TryGetValue(p.Key,out var mask) || (mask&p.Value) != p.Value))
-                    { reason="policy_blocked"; writable=false; }
-                }
-            }
-            if (writable)
                 foreach (var root in selected.OfType<JsonObject>())
                 {
                     stage = "share";
@@ -201,42 +203,102 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     || selectedPaths.Count != selected.Count
                     || selectedPaths.Any(path => selectedPaths.Any(other => path != other && FileAuditPolicy.InRoot(path,other)))))
             { writable=false; reason="restore_required"; }
-            if (writable && action == "apply") { state["active"]=selected.DeepClone(); state["masks"]=Masks(required); Save(state); }
-            if (writable && action == "restore")
-            {
-                if (state["active"] is JsonArray active && (selectiveRestore
+            if (writable && action == "restore" && state["active"] is JsonArray active && (selectiveRestore
                     ? active.Any(root => !config.Roots.Any(candidate => JsonNode.DeepEquals(root,candidate)))
                         || retained.Any(root => selectedPaths.Any(path => FileAuditPolicy.InRoot(path, Text(root!,"path"))
                             || FileAuditPolicy.InRoot(Text(root!,"path"), path)))
                     : !active.Select(r => Text(r!,"collection_scope_id")).Order().SequenceEqual(cmd["collection_scope_ids"]!.AsArray().Select(id => id!.ToString()).Order())))
-                { writable=false; reason="restore_scope_mismatch"; }
-                else
+            { writable=false; reason="restore_scope_mismatch"; }
+            if (writable)
+            {
+                var objects = state["objects"]!.AsObject();
+                var conflicts = objects.Where(pair => selectedPaths.Contains(Text(pair.Value!,"root"))
+                    && Text(pair.Value!,"phase") == "conflict").ToArray();
+                var owned = OwnedMasks();
+                if (!config.Workstation && action == "apply" && owned.Count == 0)
                 {
-                    reason = RestoreGuard(state,config,selectiveRestore ? selectedPaths : null);
-                    if (reason != "ok") writable=false;
-                    else Restore(state,config,selectiveRestore ? selectedPaths : null);
-                    if (writable && !state["objects"]!.AsObject().Any(item => OwnedBySelection(item.Value!)))
+                    var before = api.QueryMasks(required.Keys.ToArray());
+                    if (required.Keys.Any(guid => !before.ContainsKey(guid))) throw new AgentException("file_audit_policy_unknown");
+                    state["original_masks"] = Masks(before);
+                }
+                // Windows also journals subcategories. A manual rollback can leave
+                // that journal blocked before RestoreGuard ever sees the folder.
+                var shared = Shared();
+                bool Blocked() => shared?["windows_audit"]?["management_state"]?.ToString() is "blocked" or "unknown";
+                if (!config.Workstation && (conflicts.Length > 0 || shared?["windows_audit"]?["management_state"]?.ToString() == "blocked"
+                    && owned.Count > 0 && api.AuditOwnership == "ok"))
+                {
+                    var live = api.QueryMasks(owned.Keys.ToArray());
+                    var candidates = conflicts.Length > 0 ? conflicts : objects.Where(pair =>
+                        selectedPaths.Contains(Text(pair.Value!,"root"))).ToArray();
+                    bool matches = candidates.Length > 0 && owned.Count > 0 && state["original_masks"] is JsonObject originals
+                        && owned.Keys.All(guid => live.TryGetValue(guid,out var mask) && originals[guid]?.GetValue<int>() == mask);
+                    var replacements = new JsonObject();
+                    foreach (var (path, saved) in candidates)
                     {
-                        var retainedConfig = (JsonObject)config.Value.DeepClone();
-                        retainedConfig["roots"] = retained.DeepClone();
-                        var remaining = retained.Count == 0 ? new Dictionary<string,int>() : FileAuditPolicy.Parse(retainedConfig).RequiredMasks();
-                        if (!config.Workstation && policy.AdDc is not null && state["masks"]!.AsObject().Count > 0)
+                        using var obj = api.Open(path,Text(saved!,"root"));
+                        var row = obj.Describe();
+                        matches &= Text(row,"object_id") == Text(saved!,"object_id") && RestoredSacl(row,saved!)
+                            && saved!["security_hash"]?.ToString() == SecurityHash(row);
+                        // Preserve the checked identity through the next open, including a restart.
+                        replacements[path] = new JsonObject {
+                            ["root"]=saved!["root"]!.DeepClone(), ["object_id"]=Text(row,"object_id"),
+                            ["previous"]=Text(row,"sacl"), ["applied"]=Text(row,"sacl"),
+                            ["phase"]="confirmed", ["security_hash"]=SecurityHash(row)
+                        };
+                    }
+                    if ((!matches && !accept) || owned.Keys.Any(guid => !live.ContainsKey(guid)) || api.AuditOwnership != "ok"
+                        || shared?["windows_audit"]?["management_state"]?.ToString() is not ("applied" or "restored" or "blocked"))
+                    { writable=false; reason=conflicts.Length > 0 ? "restore_conflict" : "policy_blocked"; }
+                    else
+                    {
+                        shared = Shared(baseline: live);
+                        if (shared?["windows_audit"]?["management_state"]?.ToString() is "applied" or "restored")
                         {
-                            // A targeted DC profile skips omitted GUIDs. Explicit zero requirements
-                            // release only our bits and force a fresh shared policy reconciliation.
-                            var targets = new Dictionary<string,int>(remaining);
-                            foreach (var guid in OwnedMasks().Keys) targets.TryAdd(guid, 0);
-                            auditReport = Shared(masks: targets);
-                            if (auditReport?["windows_audit"]?["management_state"]?.ToString() is not ("applied" or "restored")
-                                && api.AuditOwnership != "managed_by_gpo")
-                            { writable=false; reason="policy_blocked"; }
-                        }
-                        if (writable)
-                        {
-                            state["active"] = retained.Count == 0 ? null : retained;
-                            state["masks"] = Masks(remaining);
+                            foreach (var pair in replacements) objects[pair.Key] = pair.Value!.DeepClone();
+                            state["original_masks"] = Masks(live);
+                            if (!accept) state["recovered_object_id"] = replacements.First().Value!["object_id"]!.DeepClone();
                             Save(state);
                         }
+                        else { reason="policy_blocked"; writable=false; }
+                    }
+                }
+                if (Blocked())
+                {
+                    var effective = api.QueryMasks(required.Keys.ToArray());
+                    if (api.AuditOwnership != "managed_by_gpo" || required.Any(p => !effective.TryGetValue(p.Key,out var mask) || (mask&p.Value) != p.Value))
+                    { reason="policy_blocked"; writable=false; }
+                }
+                if (!writable) auditReport = shared;
+            }
+            if (writable && action == "apply") { state["active"]=selected.DeepClone(); state["masks"]=Masks(required); Save(state); }
+            if (writable && action == "restore")
+            {
+                reason = RestoreGuard(state,config,selectiveRestore ? selectedPaths : null);
+                if (reason != "ok") writable=false;
+                else Restore(state,config,selectiveRestore ? selectedPaths : null);
+                if (writable && !state["objects"]!.AsObject().Any(item => OwnedBySelection(item.Value!)))
+                {
+                    var retainedConfig = (JsonObject)config.Value.DeepClone();
+                    retainedConfig["roots"] = retained.DeepClone();
+                    var remaining = retained.Count == 0 ? new Dictionary<string,int>() : FileAuditPolicy.Parse(retainedConfig).RequiredMasks();
+                    if (!config.Workstation && policy.AdDc is not null && state["masks"]!.AsObject().Count > 0)
+                    {
+                        // A targeted DC profile skips omitted GUIDs. Explicit zero requirements
+                        // release only our bits and force a fresh shared policy reconciliation.
+                        var targets = new Dictionary<string,int>(remaining);
+                        foreach (var guid in OwnedMasks().Keys) targets.TryAdd(guid, 0);
+                        auditReport = Shared(masks: targets);
+                        if (auditReport?["windows_audit"]?["management_state"]?.ToString() is not ("applied" or "restored")
+                            && api.AuditOwnership != "managed_by_gpo")
+                        { writable=false; reason="policy_blocked"; }
+                    }
+                    if (writable)
+                    {
+                        state["active"] = retained.Count == 0 ? null : retained;
+                        state["masks"] = Masks(remaining);
+                        if (remaining.Count == 0) state.Remove("original_masks");
+                        Save(state);
                     }
                 }
             }
@@ -311,6 +373,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         }
         report["ownership_remaining"]=action == "restore" ? SelectedOwnershipRemains()
             : state["objects"]!.AsObject().Count > 0 || state["masks"]!.AsObject().Count > 0;
+        if (!config.Workstation && action != "check" && state.Remove("recovered_object_id", out var recoveredId))
+            report["recovered_object_id"] = recoveredId;
         state["pending_report"]=report.DeepClone();
         var scopes = report["scopes"]!.AsArray();
         var scopeIds = cmd["collection_scope_ids"]!.AsArray();
@@ -398,7 +462,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                         if (Text(saved,"phase") is "pending" or "conflict" && Text(row,"object_id") == Text(saved,"object_id") && Text(row,"sacl") != Text(saved,"applied") && Text(row,"sacl") == obj.ExpectedSacl(Text(saved,"applied")))
                         { saved["applied"]=row["sacl"]!.DeepClone(); saved["phase"]="confirmed"; Save(state); }
                         var allowed = Text(saved,"phase") == "pending" ? new[] {Text(saved,"previous"),Text(saved,"applied")} : [Text(saved,"applied")];
-                        if (Text(saved,"phase") is "conflict" or "restoring" || Text(row,"object_id") != Text(saved,"object_id") || !allowed.Contains(Text(row,"sacl")))
+                        if (Text(saved,"phase") is "conflict" or "restoring" || Text(row,"object_id") != Text(saved,"object_id") || !allowed.Contains(Text(row,"sacl"))
+                            || saved["security_hash"] is not null && Text(saved,"previous") == Text(saved,"applied") && Text(saved,"security_hash") != SecurityHash(row))
                         { saved["phase"]="conflict"; Save(state); gaps++; conflict=true; plan=Text(row,"sacl"); }
                     }
                     if (plan != Text(row,"sacl"))
@@ -406,6 +471,8 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                         if (objects.Count >= 100000 && saved is null) throw new AgentException("file_audit_state_limit");
                         objects[objectKey]=new JsonObject { ["root"]=saved?["root"]?.DeepClone() ?? JsonValue.Create(rootPath),["object_id"]=row["object_id"]!.DeepClone(),
                             ["previous"]=saved?["previous"]?.DeepClone() ?? row["sacl"]!.DeepClone(),["applied"]=plan,["phase"]="pending" };
+                        if (!config.Workstation && (saved is null || saved["security_hash"] is not null))
+                            objects[objectKey]!["security_hash"] = saved?["security_hash"]?.DeepClone() ?? JsonValue.Create(SecurityHash(row));
                         Save(state); obj.SetSacl(plan); var after = obj.Describe();
                         if (Text(after,"sacl") != plan || Text(after,"owner_sid") != Text(row,"owner_sid") || Text(after,"dacl") != Text(row,"dacl") || Text(after,"object_id") != Text(row,"object_id"))
                         { objects[objectKey]!["phase"]="conflict"; Save(state); throw new AgentException("file_audit_readback_failed"); }

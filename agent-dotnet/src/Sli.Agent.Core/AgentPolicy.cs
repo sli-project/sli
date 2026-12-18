@@ -128,6 +128,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public static string AgentVersion { get; } = typeof(AgentPolicy).Assembly.GetName().Version!.ToString(3);
     public IReadOnlyDictionary<string,int> FileAuditMasks { get; init; } = new Dictionary<string,int>();
     public bool FileAuditManage { get; init; }
+    public IReadOnlyDictionary<string,int>? FileAuditRebaseMasks { get; init; }
     public IReadOnlyDictionary<string, NpsPolicy> NpsModules { get; init; } = new Dictionary<string, NpsPolicy>();
     public RuntimeHandoff? Handoff { get; init; }
 

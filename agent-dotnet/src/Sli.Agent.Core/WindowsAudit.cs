@@ -259,11 +259,23 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             if (ownership == "ok" && api.IsSystem && !(workstationProfile is not null && ws is not null && policy.Control.State != "active"))
             {
                 var hadPrevious = saved.Count > 0 || state["command_line"] is not null;
+                // The file manager has checked the folder and the original masks. Re-read
+                // under the normal ownership guards and never release a DC group's settings.
+                var release = new HashSet<string>();
+                if (policy.FileAuditRebaseMasks is { } baseline)
+                {
+                    if (baseline.Any(pair => !policy.FileAuditMasks.ContainsKey(pair.Key)
+                        || !actual.TryGetValue(pair.Key, out var current) || current != pair.Value))
+                        throw new AgentException("file_audit_policy_changed");
+                    foreach (var guid in baseline.Keys)
+                        if (!auditTargets.Any(target => target.Guid == guid)) release.Add(guid);
+                }
                 var changes = new Dictionary<string, int>();
                 var restoring = new List<string>();
                 var conflict = false;
                 foreach (var pair in saved)
                 {
+                    if (release.Contains(pair.Key)) continue;
                     // A targeted apply cannot revoke settings that SLI manages for another group.
                     // Switching management off still restores the recorded original masks.
                     if (profile is not null && policy.Control.ManageWindowsAudit && !needed.ContainsKey(pair.Key)
@@ -304,6 +316,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                 if (conflict && !scopedAudit) { Save(state); ownership = "managed_by_gpo"; management = "blocked"; }
                 else
                 {
+                    foreach (var guid in release) saved.Remove(guid);
                     if (manageAudit || manageFolderAudit)
                         foreach (var pair in needed)
                         {

@@ -8,6 +8,7 @@ import { localeRuntime, setLocale, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import * as actions from "../operations-actions";
 import { OperationsPage } from "./operations";
+import { OverlayProvider } from "../../design-system";
 import { SystemStatusPage } from "./status";
 import { statusServices } from "./status-view";
 
@@ -116,6 +117,33 @@ it.each(["missing", "expired", "error", "different-agent"] as const)("keeps Secu
   expect(await drawer.findByText(t("systemStatus.eventAge.notAssessed"))).toBeTruthy();
   expect(screen.queryByText(t("systemStatus.eventAge.delayed"))).toBeNull();
   expect(document.body.textContent).not.toContain("private fixture");
+});
+
+it.each(["en", "ru"] as const)("shows the file audit recovery and confirms a blocked retry (%s)", async locale => {
+  setLocale(locale);
+  const observed = "2026-11-14T01:15:30Z";
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, file_audit_blocked: true,
+    file_audit_recovery: { object_id: "1:2:3", observed_at_utc: observed } }]));
+  vi.spyOn(api, "fileAuditStatus").mockResolvedValue({ can_accept_current: true, command: { command_id: "old" },
+    folders: { files: "C:\\Files" }, scopes: { files: { state: "blocked", reason_code: "restore_conflict" } }, reported_at: observed });
+  const action = vi.spyOn(api, "agentAction").mockResolvedValue({});
+  renderPage();
+  const recovered = within((await screen.findByText(/1:2:3/)).closest("tr")!);
+  expect(recovered.getByText(t("agents.auditManagement.restored"))).toBeTruthy();
+  expect(recovered.getByText(formatDateTime(observed, "UTC", { seconds: true }))).toBeTruthy();
+  const label = t("file-audit.resources.acceptCurrent");
+  const button = await screen.findByRole("button", { name: label });
+  fireEvent.click(button);
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("C:\\Files")).toBeTruthy();
+  expect(dialog.getByText(t("file-audit.resources.confirmCurrent", { server: agent.name }))).toBeTruthy();
+  fireEvent.click(dialog.getByRole("button", { name: t("agents.cancel") }));
+  expect(action).not.toHaveBeenCalled();
+  fireEvent.click(button);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: label }));
+  await waitFor(() => expect(action).toHaveBeenCalledWith("file-audit", {
+    agent_id: agent.id, expected_revision: 1, command_id: "old", action: "accept_current", confirm: true,
+  }));
 });
 
 it.each(["en", "ru"] as const)("shows one File Audit gap row with the agent, exact range and time (%s)", async (locale) => {
@@ -388,7 +416,7 @@ it("shows a single-record collection gap under its computer and channel", async 
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   clients.push(client);
-  return render(<QueryClientProvider client={client}><SystemStatusPage/></QueryClientProvider>);
+  return render(<QueryClientProvider client={client}><OverlayProvider><SystemStatusPage/></OverlayProvider></QueryClientProvider>);
 }
 
 it.each(["ru", "en"] as const)("names incomplete AD sections once beside the affected domain (%s)", async locale => {

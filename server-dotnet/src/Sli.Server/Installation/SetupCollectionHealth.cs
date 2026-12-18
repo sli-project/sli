@@ -248,6 +248,9 @@ public static partial class SetupCollectionHealth
                 ["eventlog_diagnostics"] = agent["eventlog_diagnostics"]?.DeepClone(),
                 ["href"] = "/app/agents?agent_id=" + T(agent["id"]) + "#agent-" + T(agent["id"]) });
             if (B(agent["password_domain_required"])) items[^1]!["password_domain_required"] = true;
+            if (agent["file_audit_recovery"] is JsonObject recovery)
+                items[^1]!["file_audit_recovery"] = recovery.DeepClone();
+            if (enabled && B(agent["file_audit_blocked"])) items[^1]!["file_audit_blocked"] = true;
             long dropped = N(agent["packet_expiry"]?[AgentAdDcValidator.Live]?["rejected_count"]);
             if (dropped > 0) items[^1]!["dc_dropped_packets"] = dropped;
             if (agent["packet_expiry"]?[FileAuditPolicy.ModuleId]?["sequence_gap"] is JsonObject gap && T(gap["reason"]) != "restore"

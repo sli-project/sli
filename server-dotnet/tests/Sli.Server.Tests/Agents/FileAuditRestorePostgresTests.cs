@@ -21,6 +21,7 @@ using Sli.Server.Agents.Consumer;
 using Sli.Server.Agents.FileAudit;
 using Sli.Server.Auth.Lifecycle.Security;
 using Sli.Server.Infrastructure;
+using Sli.Server.InstallationSetup;
 using Sli.Server.Tests.Semantic;
 using Xunit;
 
@@ -34,6 +35,40 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
     private const string AgentIdentity = "/api/v1/agent/identity";
     private const string Intake = "/api/v1/agent/packets";
     private const string Scope = "scope:files";
+
+    [Fact]
+    public async Task System_status_includes_the_recovered_object_and_the_current_conflict_after_unassignment()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var now = DateTimeOffset.UtcNow;
+        using var cert = new CertificateRequest("CN=dc.example.test", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(now.AddDays(-1), now.AddDays(1));
+        await AdDcImportPerformanceTests.SeedAsync(db, fixture.Pg.Root, cert, ct,
+            Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo())));
+        await using var seed = new NpgsqlCommand("""
+            update public.sli_agents set file_audit='{
+              "request":{"config":{"source_kind":"server"},"command":{"action":"restore"}},
+              "scopes":{"files":{"state":"blocked","reason_code":"restore_conflict"}},
+              "last_recovery":{"object_id":"1:2:3","observed_at_utc":"2026-11-14T01:15:30Z"}
+            }' where id=@agent
+            """,db);
+        seed.Parameters.AddWithValue("agent",AdDcImportPerformanceTests.Agent);
+        Assert.Equal(1, await seed.ExecuteNonQueryAsync(ct));
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?> {
+            ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user")
+        }).Build();
+        var database = new InstallationDatabase(new PostgresConnectionFactory(config));
+        var agents = await database.ReadAsync(session => session.QueryAsync(InstallationService.Sql("setup-agents.sql"), ct), ct);
+        var item = Assert.Single(SetupCollectionHealth.View(agents, [], now)["items"]!.AsArray())!;
+        Assert.True(item["file_audit_blocked"]!.GetValue<bool>());
+        Assert.Equal("1:2:3", item["file_audit_recovery"]!["object_id"]!.ToString());
+        Assert.Equal("2026-11-14T01:15:30Z", item["file_audit_recovery"]!["observed_at_utc"]!.ToString());
+        Assert.Null(item["file_audit_scopes"]);
+    }
 
     [Fact]
     public async Task Applied_file_scope_can_be_checked_and_restored_without_widening_admission()
@@ -398,6 +433,56 @@ public sealed class FileAuditRestorePostgresTests(ITestOutputHelper output)
         await ConfirmCurrent(rollback);
         await ConfirmCurrent(rollback);
         await ConfirmCurrent(await Change("apply", 18));
+        foreach (var (action, revision) in new[] { ("restore", 19), ("apply", 21) })
+        {
+            var blocked = await Change(action, revision);
+            blocked["ownership_remaining"] = true;
+            blocked["scopes"]![0]!["state"] = "blocked";
+            blocked["scopes"]![0]!["reason_code"] = action == "restore" ? "restore_conflict" : "policy_blocked";
+            using (var result = await Post(agent, AgentReport, blocked, ct))
+                await Read(result, HttpStatusCode.OK, ct);
+            var status = await admin.GetFromJsonAsync<JsonObject>(statusPath, ct);
+            Assert.True(status!["can_accept_current"]!.GetValue<bool>());
+            var accept = new JsonObject {
+                ["agent_id"]=agentId.ToString(), ["expected_revision"]=revision, ["command_id"]=blocked["command_id"]!.DeepClone(),
+                ["action"]="accept_current", ["confirm"]=false
+            };
+            using (var refused = await Post(admin, Control, accept, ct))
+                Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            accept["confirm"] = true;
+            using var queued = await Post(admin, Control, accept, ct);
+            var retry = await Read(queued, HttpStatusCode.OK, ct);
+            Assert.Equal("pending",retry["state"]!.ToString());
+            using (var stale = await Post(admin, Control, accept, ct))
+                Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+            var identity = await agent.GetFromJsonAsync<JsonObject>(AgentIdentity, ct);
+            var request = FileAuditPolicy.ParseRequest(identity!["file_audit"]!.AsObject());
+            Assert.Equal(blocked["command_id"]!.ToString(), request["accept_after"]!.ToString());
+            var command = request["command"]!.AsObject();
+            Assert.Equal(action, command["action"]!.ToString());
+            Assert.Equal(retry["command_id"]!.ToString(), command["command_id"]!.ToString());
+            Assert.Equal(scope, Assert.Single(command["collection_scope_ids"]!.AsArray())!.ToString());
+            await using var logged = new NpgsqlCommand("""
+                select count(*) from public.sli_agent_audit where target=@agent and action='file_audit_command'
+                  and details->>'command_id'=@retry and details->>'previous_command_id'=@prior
+                  and details->'accept_current'='true'::jsonb and actor like 'session:%'
+                """, owner);
+            logged.Parameters.AddWithValue("agent",agentId.ToString());
+            logged.Parameters.AddWithValue("retry",command["command_id"]!.ToString());
+            logged.Parameters.AddWithValue("prior",blocked["command_id"]!.ToString());
+            Assert.Equal(1L, await logged.ExecuteScalarAsync(ct));
+            await ConfirmCurrent(Report(FileAuditPolicy.Parse(request["config"]!.AsObject()),command,Iso8601.Truncate(DateTimeOffset.UtcNow)));
+        }
+        var healed = await Change("restore", 23);
+        healed["recovered_object_id"] = "1:2:3";
+        await ConfirmCurrent(healed);
+        await using var recovered = new NpgsqlCommand("""
+            select file_audit->'last_recovery' from public.sli_agents where id=@agent
+            """, owner);
+        recovered.Parameters.AddWithValue("agent",agentId);
+        var entry = JsonNode.Parse((string)(await recovered.ExecuteScalarAsync(ct))!)!;
+        Assert.Equal("1:2:3",entry["object_id"]!.ToString());
+        Assert.Equal(healed["observed_at_utc"]!.ToString(),entry["observed_at_utc"]!.ToString());
     }
 
     private static async Task<HttpResponseMessage> Post(HttpClient client, string path, JsonObject body, CancellationToken ct)

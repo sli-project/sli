@@ -10543,6 +10543,8 @@ export const ru = {
   "file-audit.resources.managementOff": "Управление аудитом Windows запрещено для этого агента",
   "file-audit.resources.shareUnavailable": "Не удалось проверить SMB-ресурс и его папку",
   "file-audit.resources.entriesUnavailable": "Не удалось прочитать или проверить записи аудита папки",
+  "file-audit.resources.acceptCurrent": "Принять текущее состояние и повторить",
+  "file-audit.resources.confirmCurrent": "Принять текущие записи аудита папок и настройки аудита Windows на {server} за исходные и повторить операцию?",
   "file-audit.resources.restoreConflict": "Записи аудита папки изменены вне SLI",
   "file-audit.resources.restoreIncomplete": "Не удалось завершить восстановление записей аудита папки",
   "file-audit.resources.policyBlocked": "Windows запретила изменение политики аудита",
