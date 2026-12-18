@@ -212,10 +212,13 @@ public sealed partial class HomeSummaryEndpointTests
             """);
         var snapshot = pairAt.AddHours(1);
         async Task<JsonObject> Collect(int? ageMinutes, bool failedDns = false, bool second = true, bool enumerated = true,
-            string host = "beta.example.test", string dcId = BetaGuid)
+            string host = "beta.example.test", string dcId = BetaGuid, int? build = null, string? bindingError = null,
+            bool remoteBuild = false)
         {
             snapshot = snapshot.AddMinutes(1);
-            await RecordScore(db, snapshot, 1, "always", true, second, ct, partialHealth: true, failedDns: failedDns,
+            await RecordScore(db, snapshot, 1, bindingError is null ? "always" : null, true, second, ct,
+                partialPosture: bindingError is not null, partialHealth: true, failedDns: failedDns,
+                bindingError: bindingError, build: build, remoteBuild: remoteBuild,
                 census: enumerated, local: ageMinutes is null ? null : Object(new
                 {
                     domain_sid = ScoreSid, dc_id = dcId, host, checked_at = snapshot.AddMinutes(-ageMinutes.Value),
@@ -231,13 +234,36 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.Null((await Collect(1, enumerated: false))["score"]);
         Assert.Null((await Collect(1, host: "alpha.example.test"))["score"]);
         Assert.Null((await Collect(1, dcId: AlphaGuid))["score"]);
-        Assert.Null((await Collect(16))["score"]);
+        var old = await Collect(16);
+        Assert.Null(old["score"]);
         Assert.Null((await Collect(-1))["score"]);
-        var both = await Collect(2);
+        var both = await Collect(15);
+        foreach (var key in new[] { "dc.services", "dc.sysvol", "dc.netlogon" })
+        {
+            Assert.Equal("unknown", Check(old, key).Text("state"));
+            Assert.Equal("passed", Check(both, key).Text("state"));
+        }
         Assert.Equal(8, both.Number("checked_count"));
         Assert.Equal(100, both.Number("score"));
         Assert.Equal("incomplete", both["sources"]![1].Text("state"));
         Assert.Null((await Read(scoped, "score", at: snapshot.AddDays(1).AddMinutes(-1)))["score"]);
+        const string absentBinding = "ldap_channel_binding_absent";
+        foreach (var build in new[] { 14393, 17763, 20348, 26100 })
+        {
+            var defaults = await Collect(2, build: build, bindingError: absentBinding);
+            Assert.Equal("failed", Check(defaults, "domain.ldap_channel_binding").Text("state"));
+            Assert.Equal(8, defaults.Number("checked_count"));
+            Assert.Equal(75, defaults.Number("score"));
+        }
+        foreach (var unknown in new[] {
+            await Collect(2, build: 99999, bindingError: absentBinding),
+            await Collect(2, build: 20348, bindingError: absentBinding, remoteBuild: true),
+            await Collect(2, build: 20348, bindingError: "ldap_channel_binding_unreadable") })
+        {
+            Assert.Equal("unknown", Check(unknown, "domain.ldap_channel_binding").Text("state"));
+            Assert.Null(unknown["score"]);
+        }
+        Assert.Equal(100, (await Collect(2, build: 20348)).Number("score"));
         var dns = await Collect(2, failedDns: true);
         Assert.Equal(8, dns.Number("checked_count"));
         Assert.Equal("failed", Check(dns, "dc.dns").Text("state"));
@@ -278,7 +304,8 @@ public sealed partial class HomeSummaryEndpointTests
 
     private static async Task RecordScore(NpgsqlConnection db, DateTimeOffset at, long domain, string? cbt,
         bool ldapIdentified, bool secondController, CancellationToken ct, bool partialPosture = false,
-        bool partialHealth = false, bool failedDns = false, string? bindingError = null, bool? census = null, JsonObject? local = null)
+        bool partialHealth = false, bool failedDns = false, string? bindingError = null, bool? census = null, JsonObject? local = null,
+        int? build = null, bool remoteBuild = false)
     {
         var run = Guid.NewGuid();
         await using var tx = await db.BeginTransactionAsync(ct);
@@ -346,6 +373,7 @@ public sealed partial class HomeSummaryEndpointTests
                 record_key = "ad-infrastructure:ad_computer:" + name, observed_at_utc = bundle["observed_at_utc"]!.ToString(),
                 attributes = new { controller.infrastructure_role, controller.advertising_state, controller.connectivity_state,
                     controller.dc_diagnostic_source, dns_host_name = name, dns_state = remote ? controller.dns_state : "passed",
+                    dc_patch = remote == remoteBuild && build.HasValue ? new { build } : null,
                     services_state = remote ? null : "passed", sysvol_state = remote ? null : "passed", netlogon_state = remote ? null : "passed" }
             });
             var records = new JsonArray(Dc(AlphaGuid, host, false));
