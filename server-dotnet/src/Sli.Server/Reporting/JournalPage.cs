@@ -394,7 +394,7 @@ internal static partial class JournalPage
         {
             pairWindows = HourRanges(from, to, $"""
                 and not exists (select from public.journal_codes629 code
-                    where code.hour=ready.hour and code.bucket=slot.bucket and code.event_kind={singleKind}
+                    where code.hour=slot.hour and code.bucket=slot.bucket and code.event_kind={singleKind}
                       and (not code.native or not code.usable))
                 """);
             sources[0] = TailRows(sources[0]);
@@ -409,7 +409,7 @@ internal static partial class JournalPage
                     select from public.journal_codes629 code
                     left join servers recorder on recorder.id=code.server_id and recorder.domain_id=code.domain_id
                     left join domains d on d.id=code.domain_id
-                    where code.hour=ready.hour and code.bucket=slot.bucket and code.event_kind=4776 and (
+                    where code.hour=slot.hour and code.bucket=slot.bucket and code.event_kind=4776 and (
                         not code.usable or recorder.role is distinct from 'domain_controller'
                         or code.domain_label is distinct from coalesce(nullif(d.netbios_name,''),d.fqdn)))
                 and not exists (
@@ -728,10 +728,7 @@ internal static partial class JournalPage
         string population = "candidates";
         string after = "";
         string overviewInputs = "";
-        string overviewBudget = "";
         JsonObject? overviewMetadata = null;
-        int overviewBudgetIndex = -1, overviewStartIndex = -1;
-        string overviewStart = "";
         if (overview is not null)
         {
             sql.Predicates.Clear();
@@ -799,9 +796,10 @@ internal static partial class JournalPage
                 includeRecordId: false, leadingColumns: "h.finding_id,h.priority,");
             if (counted)
                 witnessRows += "\nunion all\n" + sources[^1]
-                    .Replace("select null::bigint as id,", "select c.finding_id,finding.priority,null::bigint as id,", StringComparison.Ordinal)
+                    .Replace("select null::bigint as id,", "select c.finding_id,(finding.priorities->>c.finding_id::text)::integer as priority,null::bigint as id,", StringComparison.Ordinal)
                     .Replace("from public.failed_logon_counts c", """
-                        from journal_open_findings finding join public.failed_logon_counts c on c.finding_id=finding.id
+                        from (select jsonb_object_agg(id,priority) as priorities from journal_open_findings) finding
+                        join public.failed_logon_counts c on finding.priorities ? c.finding_id::text
                         """, StringComparison.Ordinal);
             bool coverHotLogons = !hasDefinitionFilters && filters.Count == 0 && options.EventCode is null &&
                 options.Computer is null && options.SourceIp is null && options.SourcePlugin is null && options.ServerId is null;
@@ -862,12 +860,9 @@ internal static partial class JournalPage
             string problemPage = sql.Parameter(overviewMetadata.Array("problem_items").ToJsonString());
             string eligibility = resultParameter is null ? visible
                 : $"{visible} and ({JournalOutcome("event.channel", "event.provider_name", "event.event_id", "event.outcome")})={resultParameter}";
-            overviewStartIndex = sql.Values.Count;
-            overviewStart = sql.Parameter(limit + 1);
-            overviewBudgetIndex = sql.Values.Count;
-            // Keep two doublings of the initial prefix in the same ordered read.
-            overviewBudget = sql.Parameter(Math.Max(128, (limit + 1) * 4)) + "::integer";
-            var slices = overviewSources.Select(part =>
+            // PostgreSQL fills each ordered CTE on demand. A larger prefix
+            // replays the buffered tuples and continues the same source scan.
+            var slices = overviewSources.Select((part, i) =>
             {
                 bool exact = part.Contains(" h where ", StringComparison.Ordinal);
                 string order = $"event_source.time_created_utc desc,event_source.{(exact ? "id" : "summary_key")} desc";
@@ -875,7 +870,8 @@ internal static partial class JournalPage
                     ? $"where (event_source.time_created_utc,event_source.id)<({seekTime},@p{index + 1})"
                     : after.Replace("event.", "event_source.", StringComparison.Ordinal) + $" and event_source.time_created_utc<={seekTime}";
                 return $"""
-                    (select event_source.* from ({part}) event_source
+                    journal_feed_{i} as materialized (
+                    select event_source.* from ({part}) event_source
                     cross join lateral (
                         select 1
                         {ScopedSource("(select event_source.*)")}
@@ -883,10 +879,10 @@ internal static partial class JournalPage
                         offset 0
                     ) candidate
                     {cursorWhere}
-                    order by {order}
-                    limit {overviewBudget})
+                    order by {order})
                     """;
             });
+            var prefixes = overviewSources.Select((_, i) => $"(select * from journal_feed_{i} limit step.fetch_count)");
             string candidateRows = batchPage ? "(" + BatchInputs("select * from journal_overview_candidates") + ")"
                 : "journal_overview_candidates";
             overviewInputs = $"""
@@ -894,16 +890,17 @@ internal static partial class JournalPage
                     select (payload->>'time_created_utc')::timestamptz as time_created_utc,
                         payload->>'summary_key' as summary_key,payload
                     from jsonb_array_elements({problemPage}::jsonb) rows(payload)
-                ), journal_overview_candidates as materialized (
-                    select * from ({string.Join("\nunion all\n", slices)}) event
-                    order by time_created_utc desc,coalesce(id,0) desc,summary_key desc limit {overviewBudget}
-                ), journal_overview_resolved as materialized (
-                    select *,{service} as journal_service
-                    from ({ResolveRows(candidateRows, "")}) scoped
-                )
+                ),
+                {string.Join(",\n", slices)}
                 """;
             statement = $"""
-                with journal_overview_window as materialized (
+                with journal_overview_candidates as materialized (
+                    select * from ({string.Join("\nunion all\n", prefixes)}) event
+                    order by time_created_utc desc,coalesce(id,0) desc,summary_key desc limit step.fetch_count
+                ), journal_overview_resolved as (
+                    select *,{service} as journal_service
+                    from ({ResolveRows(candidateRows, "")}) scoped
+                ), journal_overview_window as materialized (
                     select * from journal_overview_resolved event
                     where {OverviewFloor}
                     order by time_created_utc desc,coalesce(id,0) desc,summary_key desc limit step.fetch_count
@@ -1415,21 +1412,10 @@ internal static partial class JournalPage
         }
         else if (overview is not null)
         {
-            // Preserve the ordered source reads used by the page limits.
-            await db.QueryAsync("set local join_collapse_limit=1", [], ct);
-            string pageStatement = OverviewPagingSql(overviewInputs, statement, overviewPageLimit!, overviewBudget, overviewStart);
+            await db.QueryAsync("set local join_collapse_limit=1" +
+                (batchPage ? "; set local enable_nestloop=off; set local work_mem='16MB'" : ""), [], ct);
+            string pageStatement = OverviewPagingSql(overviewInputs, statement, overviewPageLimit!);
             meta = (await db.QueryAsync(pageStatement, sql.Values, ct)).Single();
-            // Only a refill needs the larger hash joins for long bursts of repeated events.
-            if (batchPage && meta.Flag("needs_more_candidates"))
-                await db.QueryAsync("set local enable_nestloop=off; set local work_mem='16MB'", [], ct);
-            while (meta.Flag("needs_more_candidates"))
-            {
-                int budget = (int)sql.Values[overviewBudgetIndex]!;
-                int next = checked((int)meta.Number("fetch_count"));
-                sql.Values[overviewStartIndex] = next;
-                sql.Values[overviewBudgetIndex] = (int)Math.Min(int.MaxValue, Math.Max(2L * budget, next));
-                meta = (await db.QueryAsync(pageStatement, sql.Values, ct)).Single();
-            }
             rows = meta.Array("items").OfType<JsonObject>().ToArray();
             if (meta["cursor_row"] is JsonObject anchor)
                 overviewNext = EventReadService.ShortCursor(anchor);
@@ -2112,9 +2098,8 @@ internal static partial class JournalPage
     // also keeps a completely unrefreshed period to a single range scan.
     private static string HourRanges(string from, string to, string eligible = "") => $"""
         journal_hours as materialized (
-            select ready.hour,slot.bucket from public.journal_clean_hours629 ready
-            cross join lateral generate_series(ready.hour,ready.hour+interval '50 minutes',interval '10 minutes') slot(bucket)
-            where ready.hour>=date_trunc('hour',{from}::timestamptz,'UTC') and ready.hour<{to}
+            select slot.hour,slot.bucket from public.journal_clean_buckets652 slot
+            where slot.hour>=date_trunc('hour',{from}::timestamptz,'UTC') and slot.hour<{to}
               and slot.bucket>={from} and slot.bucket<={to}::timestamptz-interval '10 minutes' {eligible}
         ), journal_gaps as materialized (
             select unnest(tstzmultirange(tstzrange({from},{to},'[)')) -

@@ -151,7 +151,7 @@ internal static partial class JournalPage
                 union all
                 select event.hour,event.outcome,event.attempts
                 from (
-                    with {HourRanges(from, to, $"and ready.hour>={boundary}")}
+                    with {HourRanges(from, to, $"and slot.hour>={boundary}")}
                     exact_tail as ({tail})
                     select hour,domain_id,server_id,outcome,workstation,count(*) as attempts
                     from exact_tail group by 1,2,3,4,5
@@ -314,11 +314,10 @@ internal static partial class JournalPage
 
     // Pairing changes the number of visible rows. Reuse the ordered source rows
     // while choosing the prefix and then trim any groups crossing its cursor.
-    private static string OverviewPagingSql(string inputs, string page, string take, string budget, string start) => $"""
+    private static string OverviewPagingSql(string inputs, string page, string take) => $"""
         {inputs},
-        journal_overview_size as (select count(*) as available from journal_overview_candidates),
-        journal_overview_steps(fetch_count, floor_row, cursor_row, items, done, needs_more_candidates) as (
-            select {start}::integer, null::jsonb, null::jsonb, '[]'::jsonb, false, false
+        journal_overview_steps(fetch_count, floor_row, cursor_row, items, done) as (
+            select {take}::integer, null::jsonb, null::jsonb, '[]'::jsonb, false
             union all
             -- Allow for a sparser tail behind the initial ungrouped items.
             -- Grow at least twice, or take 1.5 times the observed estimate.
@@ -329,19 +328,12 @@ internal static partial class JournalPage
                    case when page.trim then page.anchor else step.floor_row end,
                    case when page.item_count>={take} then page.anchor else step.cursor_row end,
                    page.items,
-                   input.needs_more or not (page.trim or page.refill),
-                   input.needs_more
+                   not (page.trim or page.refill)
             from journal_overview_steps step
-            cross join journal_overview_size size
-            cross join lateral (
-                select (step.fetch_count>{budget} and size.available={budget}) is true as needs_more
-            ) input
-            left join lateral (
-                select * from ({page}) result where not input.needs_more
-            ) page on true
+            cross join lateral ({page}) page
             where not step.done
         )
-        select items,cursor_row,needs_more_candidates,fetch_count from journal_overview_steps where done
+        select items,cursor_row from journal_overview_steps where done
         """;
 
     private static string OverviewPageSql(string after, string limit, string memberLookup) => $"""

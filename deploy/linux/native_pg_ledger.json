@@ -883,6 +883,8 @@
     "config/postgres_migrations/641_workstation_event_time.sql": "ba845d60dafee535c5e3cc871dc224053adfce1ca4d98d7dbaee1f7dbf666152",
     "config/postgres_migrations/647_password_freeze_page.rollback.sql": "e1163c79c0738d18c36fcbe734ebb4b0cd90a3218df318056b69fde69c0361d5",
     "config/postgres_migrations/647_password_freeze_page.sql": "63681f9c609a0dc05d5d274002537064099d16a9df99c9a0058bc47cd1bec2b5",
+    "config/postgres_migrations/652_journal_buckets.rollback.sql": "671aa60d93e90aacfa08cb59b864d5837ffe34db7cd9749804982f943bdd6c46",
+    "config/postgres_migrations/652_journal_buckets.sql": "12cb8a6f3047382c7b615b34a17b6717498a36d8d66f4a2bc2176f6eff000c23",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
