@@ -194,18 +194,19 @@ internal static partial class WorkstationActivityReader
 
     private static string DetailProgramCoverage(string hot, string cold, string scope, Func<string, string> groupLaunches)
     {
-        // Probe just the index keys and provider before extracting any launch JSON.
-        // A day over budget must leave the stored variants intact.
+        // Read one extra launch to detect overflow without scanning an eligible day twice.
+        // Keep only the grouped rows while deciding whether to replace the stored variants.
         string columns = scope + "h.event_id as id,h.time_created_utc as first_seen_utc,h.actor,h.method,h.fields";
-        string Launches(string projection) => $$"""
-            select {{projection}} {{hot}} and not d.cold
+        string launches = $$"""
+            select {{columns}} {{hot}} and not d.cold
                 and h.time_created_utc>=greatest(@p3,({{ProgramRawStart}}) at time zone 'UTC')
                 and h.time_created_utc<@p2
                 and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
             union all
-            select {{projection}} {{cold}} and d.cold
+            select {{columns}} {{cold}} and d.cold
                 and h.time_created_utc>=({{ProgramRawStart}}) at time zone 'UTC' and h.time_created_utc<@p2
                 and h.time_created_utc>=d.starts_at and h.time_created_utc<d.ends_at
+            limit d.probe_limit + 1
             """;
         return $$"""
         program_summaries as materialized (
@@ -237,12 +238,10 @@ internal static partial class WorkstationActivityReader
               and (c.day is null
                 or exists (select 1 from program_summaries s where s.day=d::date
                     and (s.first_at<@p1 and s.last_at>=@p1 or s.last_at>=@p2)))
-        ), within_budget as materialized (
-            select * from raw_program_days d
-            where not exists ({{Launches("1")}} offset d.probe_limit)
         ), raw_program_groups as materialized (
-            select d.day,d.clipped_summary,launches.* from within_budget d cross join lateral (
-                {{groupLaunches(Launches(columns))}}
+            select d.day,d.clipped_summary,launches.* from raw_program_days d cross join lateral (
+                with grouped as materialized ({{groupLaunches(launches)}})
+                select * from grouped where (select sum(event_count) from grouped)<=d.probe_limit
             ) launches
         ), raw_program_complete as (
             select distinct day,clipped_summary from raw_program_groups
