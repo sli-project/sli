@@ -2,9 +2,9 @@ begin;
 select pg_advisory_xact_lock(hashtext('sli_journal_hourly550'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select from public.schema_migrations where version=652 and name='journal_buckets')
-       or exists(select from public.schema_migrations where version>652) then
-        raise exception 'journal_buckets652_rollback_preflight' using errcode='55000';
+       or not exists(select from public.schema_migrations where version=654 and name='journal_buckets')
+       or exists(select from public.schema_migrations where version>654) then
+        raise exception 'journal_buckets654_rollback_preflight' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
@@ -39,8 +39,8 @@ begin
     return null;
 end $$;
 revoke all on function public.mark_journal_hour550() from public;
-drop view public.journal_clean_buckets652;
+drop view public.journal_clean_buckets654;
 alter table public.journal_hourly_dirty550 drop column hot_buckets;
-delete from public.schema_migrations where version=652 and name='journal_buckets';
+delete from public.schema_migrations where version=654 and name='journal_buckets';
 reset role;
 commit;

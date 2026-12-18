@@ -886,10 +886,10 @@
     "config/postgres_migrations/647_password_freeze_page.sql": "63681f9c609a0dc05d5d274002537064099d16a9df99c9a0058bc47cd1bec2b5",
     "config/postgres_migrations/651_failed_logon_partition_owner.rollback.sql": "a0728abd01e5ee06c2f9d0256691a230b40d0b9cc75743e495aa6217cee1f413",
     "config/postgres_migrations/651_failed_logon_partition_owner.sql": "e0830e2cf27ef6355be189fafeb1db068b1262ba918266026e62d15661f6363a",
-    "config/postgres_migrations/652_journal_buckets.rollback.sql": "671aa60d93e90aacfa08cb59b864d5837ffe34db7cd9749804982f943bdd6c46",
-    "config/postgres_migrations/652_journal_buckets.sql": "12cb8a6f3047382c7b615b34a17b6717498a36d8d66f4a2bc2176f6eff000c23",
     "config/postgres_migrations/653_workstation_card_logons.rollback.sql": "dceebceb351a8ccf7f02ea9d476fa2d2f7d12e992c0850ff6f3a0525adba90a0",
     "config/postgres_migrations/653_workstation_card_logons.sql": "372d5c6565f6549311004993014d1b19196022c2753ea804a122657d1e831f24",
+    "config/postgres_migrations/654_journal_buckets.rollback.sql": "5411bb058c5f3e2ba67f84fb9e253831b5b9fb24694d8c90d36de64a17bfca83",
+    "config/postgres_migrations/654_journal_buckets.sql": "fe1acc1eb905c74fe156418ef86f076addc24a8ada0fc73b0b2f098dee7241f1",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

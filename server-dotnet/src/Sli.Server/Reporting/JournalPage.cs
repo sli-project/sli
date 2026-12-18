@@ -2096,7 +2096,7 @@ internal static partial class JournalPage
     // also keeps a completely unrefreshed period to a single range scan.
     private static string HourRanges(string from, string to, string eligible = "") => $"""
         journal_hours as materialized (
-            select slot.hour,slot.bucket from public.journal_clean_buckets652 slot
+            select slot.hour,slot.bucket from public.journal_clean_buckets654 slot
             where slot.hour>=date_trunc('hour',{from}::timestamptz,'UTC') and slot.hour<{to}
               and slot.bucket>={from} and slot.bucket<={to}::timestamptz-interval '10 minutes' {eligible}
         ), journal_gaps as materialized (

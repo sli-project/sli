@@ -3,8 +3,8 @@ select pg_advisory_xact_lock(hashtext('sli_journal_hourly550'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
        or not exists(select from public.schema_migrations where version=629 and name='journal_codes')
-       or exists(select from public.schema_migrations where version>=652) then
-        raise exception 'journal_buckets652_preflight' using errcode='55000';
+       or exists(select from public.schema_migrations where version>=654) then
+        raise exception 'journal_buckets654_preflight' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
@@ -12,7 +12,7 @@ set local role adlog_storage_owner;
 -- A pre-upgrade revision has no finer information. Keep all six buckets dirty
 -- until the existing refresh worker retires that revision.
 alter table public.journal_hourly_dirty550 add column hot_buckets integer not null default 63;
-create view public.journal_clean_buckets652 as
+create view public.journal_clean_buckets654 as
 select ready.hour, ready.hour + slot.n * interval '10 minutes' as bucket
 from public.journal_hourly_ready550 ready
 left join (
@@ -20,8 +20,8 @@ left join (
 ) dirty using(hour)
 cross join generate_series(0,5) slot(n)
 where (coalesce(dirty.mask,0) & (1 << slot.n))=0;
-revoke all on public.journal_clean_buckets652 from public;
-grant select on public.journal_clean_buckets652 to adlog_user;
+revoke all on public.journal_clean_buckets654 from public;
+grant select on public.journal_clean_buckets654 to adlog_user;
 
 -- Preserve the change index and the worker's (hour, transaction) queue.
 -- Counted attempts never enter journal_codes629. They still invalidate the
@@ -61,6 +61,6 @@ begin
 end $$;
 revoke all on function public.mark_journal_hour550() from public;
 
-insert into public.schema_migrations(version,name) values(652,'journal_buckets');
+insert into public.schema_migrations(version,name) values(654,'journal_buckets');
 reset role;
 commit;
