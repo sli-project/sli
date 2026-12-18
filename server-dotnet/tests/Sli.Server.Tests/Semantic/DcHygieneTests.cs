@@ -73,6 +73,7 @@ public sealed class DcHygieneTests
     [Theory]
     [InlineData(657)]
     [InlineData(659)]
+    [InlineData(660)]
     public async Task Upgrade_publishes_only_v1_and_netlogon_and_rollback_preserves_findings(int previousVersion)
     {
         var ct = TestContext.Current.CancellationToken;

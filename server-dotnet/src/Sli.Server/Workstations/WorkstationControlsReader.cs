@@ -199,7 +199,7 @@ internal static class WorkstationControlsReader
             .GroupBy(s => s.Text("station_id")!, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
 
-        // USB events (6416, 6423, 6424)
+        // USB and PnP events
         var usbEvents = BuildUsbEvents(events, stationById);
 
         // Promoted signals
@@ -1008,7 +1008,7 @@ internal static class WorkstationControlsReader
         // On dense days both global hot limits can be filled from one
         // partition. Only accept that read if cold has no unique candidates.
         string hotRange = recentOnly
-            ? "h.time_created_utc >= greatest(@from,@boundary,@recent) and h.time_created_utc < @to"
+            ? "h.time_created_utc >= greatest(@from,@boundary,case when k.kind in (4624,4625,4688) then @recent else @from end) and h.time_created_utc < @to"
             : "h.time_created_utc >= greatest(@from,@boundary) and h.time_created_utc < @to";
         string archive = recentOnly ? "" : $$"""
                 union all
@@ -1056,8 +1056,22 @@ internal static class WorkstationControlsReader
                   and x.time_created_utc < least(@to,d+interval '1 day')
                   and public.ws_controls_hot635(x.event_id,x.time_created_utc) is null
             ), buckets(kinds) as (values
-                (array[4624,4625,4634,4776,4778,4779,5140,5145,4660,4663,4670,6416,6423,6424,4826,5038,4020,4021,31017,5001,5007,4732,7045]),
-                (array[4688])
+                (array[4624,4625]),
+                (array[4688]),
+                (array[4634]),
+                (array[4778,4779]),
+                (array[5140,5145]),
+                (array[4776]),
+                (array[4660,4663,4670]),
+                (array[6416,6419,6420,6421,6422,6424]),
+                (array[6423]),
+                (array[4826]),
+                (array[5038]),
+                (array[4020,4021]),
+                (array[31017]),
+                (array[5001,5007]),
+                (array[4732]),
+                (array[7045])
             )
             select to_jsonb(r)::text from buckets b
             cross join lateral (
@@ -1115,14 +1129,14 @@ internal static class WorkstationControlsReader
             return await Ws.Rows(cmd, ct);
         }
 
-        // With two independent limits of 500, 1000 rows proves that
-        // earlier hot partitions cannot change either ranking. The full
-        // query uses the same repeatable-read snapshot on a short result.
+        // Only logons and launches use the last partition. Sparse groups
+        // read the entire interval and cannot prove either dense limit is full.
         var recent = to.UtcDateTime.AddTicks(-1).Date;
         List<JsonObject> rows = eventSql == EventSql && from >= boundary && recent > from.UtcDateTime
             ? await Load(RecentEventSql, recent)
             : [];
-        if (rows.Count < 1000) rows = await Load(eventSql);
+        if (rows.Count(row => Ws.Number(row, "event_kind") is 4624 or 4625 or 4688) < 1000)
+            rows = await Load(eventSql);
 
         var stationLookup = stations.ToDictionary(s => s.Text("station_id")!, StringComparer.Ordinal);
         // The access snapshot and station resource are fixed for this request.
@@ -1592,7 +1606,7 @@ internal static class WorkstationControlsReader
         foreach (var ev in events)
         {
             int kind = (int)Ws.Number(ev, "event_kind");
-            if (kind is not (6416 or 6423 or 6424)) continue;
+            if (kind is not (6416 or >= 6419 and <= 6424)) continue;
             string stationId = ev.Text("station_id")!;
             stationById.TryGetValue(stationId, out var station);
             var fields = ev["fields"] as JsonObject;

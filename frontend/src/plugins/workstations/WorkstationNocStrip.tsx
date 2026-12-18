@@ -1,7 +1,7 @@
 import { CardSkeleton, FlagshipCard, SegmentedHealthBar } from "../../design-system";
 import { t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
-import { computeStationSeverity, isPrivRiskStation, signalCategoryOf } from "./controls-helpers";
+import { computeStationSeverity, countVisibleHwUsbEvents, isPrivRiskStation, signalCategoryOf } from "./controls-helpers";
 import type {
   ControlsPeriod,
   ControlsSubTab,
@@ -63,11 +63,13 @@ export function WorkstationNocStrip({
     { key: "appcontrol", label: t("workstations.flagship.noc.appcontrol"), ok: summary.app_control_ok, mutedTone: true },
   ];
 
-  const sigCounts: Record<SignalCategory, number> = { defender: 0, exec: 0, network: 0, device: 0 };
+  const sigCounts: Record<SignalCategory, number> = {
+    defender: 0, exec: 0, network: 0, device: countVisibleHwUsbEvents(controls),
+  };
   for (const sig of signals) {
-    sigCounts[signalCategoryOf(sig.signal_key)] += sig.count;
+    const category = signalCategoryOf(sig.signal_key);
+    if (category !== "device") sigCounts[category] += sig.count;
   }
-  sigCounts.device += controls.hardware_usb.hardware_changes.length;
 
   const signalRows: Array<{ key: SignalCategory; sym: string; label: string; count: number; tone?: "danger" | "warning" }> = [
     { key: "defender", sym: "■", label: t("workstations.flagship.noc.sig_defender"), count: sigCounts.defender, tone: "danger" },
