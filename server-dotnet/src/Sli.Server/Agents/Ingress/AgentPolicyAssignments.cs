@@ -184,19 +184,37 @@ public static class AgentPolicyAssignments
     {
         var current=FindCurrent(assignments,module);
         if (current is null) return null;
-        if (MatchesRevision(current,revision)) return current;
-        if (!ValidHistoryRevision(revision)) return null;
-        await using var command=new NpgsqlCommand("""
-            select assignment::text from sli_agent_policy_history h
-            cross join lateral jsonb_array_elements(h.assigned_modules) assignment
-            where h.agent_id=@agent and assignment->>'module_id'=@module
-              and assignment->'enabled'='true'::jsonb
-              and coalesce(assignment->'config'->>'policy_revision','1')=@revision
-            order by h.revision limit 1
-            """,connection,transaction);
-        command.Parameters.AddWithValue("agent",agentId); command.Parameters.AddWithValue("module",module); command.Parameters.AddWithValue("revision",revision);
-        var value=await command.ExecuteScalarAsync(ct);
-        if (value is not string json || JsonNode.Parse(json) is not JsonObject retained || !MatchesRevision(retained,revision)) return null;
-        return retained;
+        JsonObject? resolved = null;
+        if (MatchesRevision(current,revision))
+        {
+            resolved = current;
+        }
+        else
+        {
+            if (!ValidHistoryRevision(revision)) return null;
+            await using var command=new NpgsqlCommand("""
+                select assignment::text from sli_agent_policy_history h
+                cross join lateral jsonb_array_elements(h.assigned_modules) assignment
+                where h.agent_id=@agent and assignment->>'module_id'=@module
+                  and assignment->'enabled'='true'::jsonb
+                  and coalesce(assignment->'config'->>'policy_revision','1')=@revision
+                order by h.revision limit 1
+                """,connection,transaction);
+            command.Parameters.AddWithValue("agent",agentId); command.Parameters.AddWithValue("module",module); command.Parameters.AddWithValue("revision",revision);
+            var value=await command.ExecuteScalarAsync(ct);
+            if (value is not string json || JsonNode.Parse(json) is not JsonObject retained || !MatchesRevision(retained,revision)) return null;
+            resolved = retained;
+        }
+        if (module == WorkstationsModule.ModuleId && resolved["config"] is JsonObject config)
+        {
+            var targets = await Control.WorkstationFolderAuditControl.LoadActiveTargetsForAgentAsync(connection, transaction, agentId, ct);
+            if (targets is { Count: > 0 })
+            {
+                var clone = (JsonObject)resolved.DeepClone();
+                clone["config"] = Control.WorkstationFolderAuditControl.WithFolderTargets(config, targets);
+                return clone;
+            }
+        }
+        return resolved;
     }
 }

@@ -7,6 +7,11 @@ internal static class WorkstationUnwantedSoftwareMatcher
 {
     private static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(100);
 
+    internal static string NormalizeMicro(string value) =>
+        value.IndexOfAny(['\u00B5', '\u03BC']) >= 0
+            ? value.Replace('\u00B5', 'u').Replace('\u03BC', 'u')
+            : value;
+
     internal static string? FindMatch(IReadOnlyList<string> patterns, string? name, string? location, string? entryId = null)
     {
         foreach (string pattern in patterns)
@@ -20,14 +25,17 @@ internal static class WorkstationUnwantedSoftwareMatcher
     internal static bool Matches(string pattern, string? name, string? location, string? entryId = null)
     {
         if (string.IsNullOrWhiteSpace(pattern)) return false;
-        string p = pattern.Trim();
+        string p = NormalizeMicro(pattern.Trim());
+        string? n = name is null ? null : NormalizeMicro(name);
+        string? loc = location is null ? null : NormalizeMicro(location);
+        string? id = entryId is null ? null : NormalizeMicro(entryId);
 
         if (p.IndexOfAny(['*', '?']) >= 0)
         {
             var regex = GlobToRegex(p);
-            return (!string.IsNullOrEmpty(location) && regex.IsMatch(location))
-                || (!string.IsNullOrEmpty(name) && regex.IsMatch(name))
-                || (!string.IsNullOrEmpty(entryId) && regex.IsMatch(entryId));
+            return (!string.IsNullOrEmpty(loc) && regex.IsMatch(loc))
+                || (!string.IsNullOrEmpty(n) && regex.IsMatch(n))
+                || (!string.IsNullOrEmpty(id) && regex.IsMatch(id));
         }
 
         // Word-boundary check prevents short tokens (e.g. "Jan", "frp") from matching unrelated words like "Trojan".
@@ -36,12 +44,12 @@ internal static class WorkstationUnwantedSoftwareMatcher
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
             MatchTimeout);
 
-        return (!string.IsNullOrEmpty(name) && wordRegex.IsMatch(name))
-            || (!string.IsNullOrEmpty(location) && wordRegex.IsMatch(location));
+        return (!string.IsNullOrEmpty(n) && wordRegex.IsMatch(n))
+            || (!string.IsNullOrEmpty(loc) && wordRegex.IsMatch(loc));
     }
 
     internal static bool MatchesException(string exceptionPattern, string categoryPattern, string? name, string? location, string? entryId = null) =>
-        string.Equals(exceptionPattern.Trim(), categoryPattern.Trim(), StringComparison.OrdinalIgnoreCase)
+        string.Equals(NormalizeMicro(exceptionPattern.Trim()), NormalizeMicro(categoryPattern.Trim()), StringComparison.OrdinalIgnoreCase)
         || Matches(exceptionPattern, name, location, entryId);
 
     private static Regex GlobToRegex(string glob)
