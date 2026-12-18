@@ -8,6 +8,7 @@ import type {
   RemoteSessionRow,
   SeverityLevel,
   SignalCategory,
+  WorkstationControlsDto,
 } from "./controls-types";
 
 const SEVERITY_RANK: Record<PostureSeverity, number> = {
@@ -119,9 +120,101 @@ export function remoteSessionSeverity(session: RemoteSessionRow, postureRow?: Fl
   if (session.active && postureRow?.ad_privileged_user && (postureRow.df === "degraded" || postureRow.bl === "off")) {
     return "critical";
   }
+  if (session.kind === "rdp_failed" || session.event_id === 4625) {
+    return postureRow?.ad_privileged_user ? "critical" : "high";
+  }
   if (session.kind === "winrm" || (session.active && postureRow?.ad_privileged_user)) return "high";
   if (session.kind === "rdp_disconnect" || session.kind === "smb") return "medium";
   return "ok";
+}
+
+export function countBitLockerGapVolumes(controls: WorkstationControlsDto | null | undefined): number {
+  if (!controls) return 0;
+  let total = 0;
+  for (const st of controls.fleet_posture) {
+    if (st.bl !== "off") continue;
+    for (const vol of st.bitlocker_volumes) {
+      if (vol.bitlocker === "off") total += 1;
+    }
+  }
+  return total;
+}
+
+export function countVisibleHwUsbEvents(controls: WorkstationControlsDto | null | undefined, includeVirtual = false): number {
+  if (!controls) return 0;
+  const hwCount = controls.hardware_usb.hardware_changes.length;
+  const blCount = countBitLockerGapVolumes(controls);
+  const usbCount = controls.hardware_usb.usb_events.filter((u) => includeVirtual || u.is_virtual !== true).length;
+  return hwCount + blCount + usbCount;
+}
+
+export function compareAgentVersions(a: string | null | undefined, b: string | null | undefined): number {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  const pa = a.split(/[^0-9]+/).filter(Boolean).map((n) => Number.parseInt(n, 10));
+  const pb = b.split(/[^0-9]+/).filter(Boolean).map((n) => Number.parseInt(n, 10));
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const na = pa[i] ?? 0;
+    const nb = pb[i] ?? 0;
+    if (na !== nb) return na < nb ? -1 : 1;
+  }
+  return a.localeCompare(b);
+}
+
+export function latestFleetAgentVersion(posture: FleetPostureRow[]): string | null {
+  let latest: string | null = null;
+  for (const row of posture) {
+    if (!row.agent_version) continue;
+    if (!latest || compareAgentVersions(row.agent_version, latest) > 0) {
+      latest = row.agent_version;
+    }
+  }
+  return latest;
+}
+
+export function hasAgentIssue(
+  station: { agent_key?: string | null; collection_state?: string | null },
+  posture?: FleetPostureRow,
+): boolean {
+  if (!station.agent_key) return true;
+  if (station.collection_state && station.collection_state !== "enabled") return true;
+  if (!posture) return false;
+  return (
+    !posture.online ||
+    posture.gpo_conflict ||
+    posture.audit_status === "blocked" ||
+    posture.audit_status === "error" ||
+    posture.audit_status === "conflict" ||
+    posture.audit_status === "not_reported" ||
+    posture.queue_mb > 10
+  );
+}
+
+export function neutralizeCsvCell(value: unknown): string {
+  const raw = value == null ? "" : String(value);
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  if (/[",\r\n;]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export function formatDurationSeconds(durationSec: number | null | undefined, locale: "en" | "ru"): string {
+  if (durationSec == null || !Number.isFinite(durationSec) || durationSec < 0) return "—";
+  const total = Math.round(durationSec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (locale === "en") {
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+  if (h > 0) return `${h} ч ${m} мин`;
+  if (m > 0) return `${m} мин ${s} с`;
+  return `${s} с`;
 }
 
 export function remoteSessionPowerShell(session: RemoteSessionRow): string {

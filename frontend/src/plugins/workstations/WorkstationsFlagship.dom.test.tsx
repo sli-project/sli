@@ -11,6 +11,7 @@ import { TimeZoneContext } from "../../shared/time-zone";
 import { chooseOption } from "../../../tests/select-option";
 import { WorkstationsPage } from "./route";
 import { WORKSTATIONS_KEY } from "./model";
+import { neutralizeCsvCell } from "./controls-helpers";
 import type { WorkstationControlsDto } from "./controls-types";
 
 const definition = { ...definitions.find((item) => item.key === WORKSTATIONS_KEY), filter_options: {} } as unknown as ReportDefinitionDto;
@@ -851,5 +852,167 @@ describe("Workstations Flagship 5-tab workspace", () => {
     fireEvent.click(within(tablist).getByRole("tab", { name: /Controls & Collection/ }));
     expect(await screen.findByText(t("workstations.flagship.controls.readonly_note"))).toBeTruthy();
     expect(screen.queryByRole("button", { name: t("workstations.flagship.controls.add_folder_btn") })).toBeNull();
+  });
+
+  it("neutralizes CSV formula payloads and supports enriched optional DTOs across all 5 tabs and drawer", async () => {
+    expect(neutralizeCsvCell("=cmd|' /C calc'!A0")).toBe("'=cmd|' /C calc'!A0");
+    expect(neutralizeCsvCell("+SUM(1,2)")).toBe('"\'+SUM(1,2)"');
+    expect(neutralizeCsvCell("+1+2")).toBe("'+1+2");
+    expect(neutralizeCsvCell("-1+1")).toBe("'-1+1");
+    expect(neutralizeCsvCell("@SUM(A1)")).toBe("'@SUM(A1)");
+    expect(neutralizeCsvCell("safe-host")).toBe("safe-host");
+
+    setLocale("ru");
+    controlsState.fleet_posture[0] = {
+      ...controlsState.fleet_posture[0],
+      ip_address: "198.51.100.24",
+      last_user: "corp\\d.morozov",
+      ou_dn: "OU=Workstations,DC=corp,DC=example",
+      local_admin_events: 2,
+      network_signal_events: 3,
+      hw_spec: {
+        cpu: "Intel Core i7-1365U",
+        ram_gb: 32,
+        bios: "LENOVO N3QET45W",
+        mac_addresses: ["00:11:22:33:44:55"],
+      },
+    };
+    controlsState.fleet_posture[1] = {
+      ...controlsState.fleet_posture[1],
+      agent_version: "25.9.100",
+    };
+    controlsState.promoted_signals[0].sample_events[0] = {
+      ...controlsState.promoted_signals[0].sample_events[0],
+      process_name: "powershell.exe",
+      executable_path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      command_line: "powershell.exe -NoP -Command Set-MpPreference -DisableRealtimeMonitoring $true",
+      actor: "corp\\d.morozov",
+      signer: "Microsoft Windows",
+      sha256: "abcdef0123456789abcdef0123456789",
+    };
+    controlsState.remote_sessions.push({
+      station_id: "ws-fin-004",
+      station_name: "FIN-WS-004",
+      kind: "rdp_failed",
+      event_id: 4625,
+      user: "attacker",
+      source_ip: "203.0.113.55",
+      source_host: "jump-box-01",
+      session_id: "0x42",
+      duration_sec: 125,
+      detail: "Failed NLA logon",
+      process_name: null,
+      share_name: null,
+      observed_at_utc: "2026-12-17T07:53:00Z",
+      active: false,
+    });
+    controlsState.software_inventory = [
+      {
+        station_id: "ws-fin-004",
+        station_name: "FIN-WS-004",
+        entry_id: "7zip-24",
+        name: "7-Zip 24.08",
+        version: "24.08",
+        publisher: "Igor Pavlov",
+        verified: true,
+        observed_at_utc: "2026-12-17T07:00:00Z",
+      },
+    ];
+    controlsState.software_changes = [
+      {
+        change_id: "chg-1",
+        station_id: "ws-fin-004",
+        station_name: "FIN-WS-004",
+        name: "Google Chrome",
+        kind: "version_changed",
+        old_version: "130.0.1",
+        new_version: "131.0.2",
+        publisher: "Google LLC",
+        observed_at_utc: "2026-12-17T06:00:00Z",
+      },
+    ];
+    controlsState.hardware_usb.usb_events.push({
+      event_id: "usb-virt-1",
+      station_id: "ws-it-014",
+      station_name: "IT-WS-014",
+      event_kind: 6416,
+      device_id: "ROOT\\COMPOSITEBUS\\0000",
+      device_description: "Microsoft Virtual Drive",
+      class_name: "System",
+      class_id: null,
+      location: null,
+      observed_at_utc: "2026-12-17T07:10:00Z",
+      is_virtual: true,
+    });
+
+    mount();
+
+    // RU period badge localized in NOC card 3
+    await screen.findByText(t("workstations.flagship.noc.posture_title"));
+    const noc = screen.getByRole("region", { name: t("workstations.flagship.noc_aria") });
+    expect(within(noc).getByText("24 ч")).toBeTruthy();
+
+    // Fleet columns IP / User & Folders / SW + Agent issues filter + CSV export
+    const fleet = screen.getByRole("table", { name: t("workstations.overview.stations") });
+    expect(within(fleet).getByText("198.51.100.24")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: t("workstations.flagship.fleet.agent_issues") }));
+    expect(within(fleet).getByText("IT-WS-014")).toBeTruthy();
+    expect(within(fleet).queryByText("FIN-WS-004")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: t("workstations.flagship.reset_filters") }));
+    fireEvent.click(screen.getByRole("button", { name: t("workstations.flagship.fleet.export_csv") }));
+    expect(await screen.findByText(/Выгрузка парка в CSV готова/)).toBeTruthy();
+
+    // Tab 4 badge count matches Все события (hw:1 + bl:1 + non-virtual usb:1 = 3, hiding virtual)
+    const tablist = screen.getByRole("tablist", { name: t("workstations.flagship.tabs_aria") });
+    const hwTab = within(tablist).getByRole("tab", { name: /Железо, BitLocker и USB/ });
+    expect(within(hwTab).getByText("3")).toBeTruthy();
+    fireEvent.click(hwTab);
+    expect(screen.getByRole("radio", { name: "Все события (3)" })).toBeTruthy();
+    expect(screen.queryByText("Microsoft Virtual Drive")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Показать системные устройства \(1\)/ }));
+    expect(await screen.findByText("Microsoft Virtual Drive")).toBeTruthy();
+
+    // Tab 2: rich 4688 sample + SHA-256 copy + rdp_failed (4625)
+    fireEvent.click(within(tablist).getByRole("tab", { name: /Угрозы и сеансы/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Защита Windows Defender отключена/ }));
+    expect(await screen.findByText(/Set-MpPreference/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: t("workstations.flagship.threats.copy_sha256") })).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: /Удалённые сеансы/ }));
+    expect(await screen.findByText("jump-box-01")).toBeTruthy();
+    expect(screen.getByText(/Ошибка входа \(4625\)/)).toBeTruthy();
+
+    // Tab 3: Full inventory + Software changes
+    fireEvent.click(within(tablist).getByRole("tab", { name: /ПО парка и Shadow IT/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /Полный реестр ПО/ }));
+    expect(await screen.findByText("7-Zip 24.08")).toBeTruthy();
+    expect(screen.getByText("Согласовано")).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: /Изменения ПО/ }));
+    expect(await screen.findByText(/130\.0\.1 → 131\.0\.2/)).toBeTruthy();
+
+    // Tab 5: 8 channels + Load + Agents localized policy + Outdated + Re-check button
+    fireEvent.click(within(tablist).getByRole("tab", { name: /Контроль и сбор/ }));
+    expect(await screen.findByText(/Sysmon и правила Sigma/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: /Агенты парка/ }));
+    expect(await screen.findByText("Применена")).toBeTruthy();
+    expect(screen.getByText("Устарела")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: t("workstations.flagship.controls.recheck_policy") }));
+    expect(await screen.findByText(t("workstations.flagship.controls.policy_rechecked"))).toBeTruthy();
+
+    // Drawer: localized FW/AC/BitLocker + 4732/network tiles + HW spec card
+    fireEvent.click(within(tablist).getByRole("tab", { name: /Парк станций/ }));
+    const row = within(screen.getByRole("table", { name: t("workstations.overview.stations") }))
+      .getByText("IT-WS-014")
+      .closest("tr")!;
+    fireEvent.click(row);
+    const dialog = await screen.findByRole("dialog", { name: /IT-WS-014/ });
+    expect(within(dialog).getByText(/FW: Вкл · AC: Выкл/)).toBeTruthy();
+    expect(within(dialog).queryByText(/\boff\b/)).toBeNull();
+    const drawerTabs = within(dialog).getByRole("tablist");
+    fireEvent.click(within(drawerTabs).getByRole("tab", { name: /Сеансы и сеть/ }));
+    expect(within(dialog).getByText(t("workstations.flagship.drawer.local_admins_tile"))).toBeTruthy();
+    expect(within(dialog).getByText(t("workstations.flagship.drawer.network_signals_tile"))).toBeTruthy();
+    fireEvent.click(within(drawerTabs).getByRole("tab", { name: /Железо и USB/ }));
+    expect(within(dialog).getByText("Intel Core i7-1365U")).toBeTruthy();
+    expect(within(dialog).getByText("OU=Workstations,DC=corp,DC=example")).toBeTruthy();
   });
 });

@@ -184,6 +184,9 @@ export function FolderAuditModal({
                   </button>
                 ))}
               </div>
+              <p className="sli-ws-muted sli-ws-text-xs" style={{ margin: "4px 0 0" }}>
+                {t("workstations.flagship.modal.folder_path_hint")}
+              </p>
             </div>
 
             <div className="sli-ds-field">
