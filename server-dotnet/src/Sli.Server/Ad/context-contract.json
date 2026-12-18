@@ -3,6 +3,7 @@
     "ad_computer",
     "ad_group",
     "ad_user",
+    "certificate_template",
     "domain",
     "domain_controller",
     "domain_trust",
