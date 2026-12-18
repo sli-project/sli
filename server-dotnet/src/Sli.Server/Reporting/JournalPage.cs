@@ -616,6 +616,13 @@ internal static partial class JournalPage
                        {(compact && groupRepeats ? "event.buckets," : "")}
                        event.actor,event.target,nullif(nullif(nullif(btrim(event.source),''),'-'),'—') as source,event.channel,event.provider_name,
                        event.day,event.event_count,{(batchPage ? "" : "event.first_seen_utc,event.last_seen_utc,")}event.summary_key,
+                       case when event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'
+                                 and event.event_id in (4870,4886,4887,4898) then
+                           jsonb_strip_nulls(jsonb_build_object(
+                               'template',left(event.fields->>'TemplateName',256),
+                               'serial',left(event.fields->>'CertificateSerialNumber',256),
+                               'reason',left(event.fields->>'RevocationReason',256)))
+                       end as journal_certificate,
                        event.fields ? 'failed_logon_samples' as journal_failed_logon_count,
                        event.fields->'failed_logon_samples' as journal_failed_logon_samples,
                        event.fields->'failed_logon_finding_id' as journal_failed_logon_finding,
@@ -1583,6 +1590,8 @@ internal static partial class JournalPage
             }
             if (accounts)
             {
+                if (technical && storedRow["journal_certificate"] is JsonObject certificate)
+                    item["journal_certificate"] = certificate.DeepClone();
                 bool serviceChange = storedRow.Text("channel") == "System"
                     && storedRow.Text("provider_name") == "Service Control Manager"
                     && storedRow.Number("event_id") is 7035 or 7036 or 7040 or 7045;
@@ -2368,13 +2377,18 @@ internal static partial class JournalPage
                     when 4672 then coalesce(principals.subject_name,principals.target_name,principals.actor)
                     when 4776 then case when principals.actor is null or principals.actor=principals.target_sid
                         then coalesce(principals.target_name,principals.actor) else principals.actor end
+                    when 4870 then left({Clean("event.fields->>'Requester'")},256)
+                    when 4886 then left({Clean("event.fields->>'Requester'")},256)
+                    when 4887 then left({Clean("event.fields->>'Requester'")},256)
+                    when 4898 then null
                     {processAccount}
                     else coalesce(principals.target_name,principals.target,principals.subject_name,principals.actor)
                     end as account,
                     case when native.native_code in (4672,4776) then null
                          when native.native_code in (4624,4625) then principals.subject_name
                          else coalesce(principals.subject_name,principals.actor) end as initiator,
-                    case when native.native_code=4672 then coalesce(principals.subject_sid,
+                    case when native.native_code in (4870,4886,4887,4898) then null
+                         when native.native_code=4672 then coalesce(principals.subject_sid,
                              case when principals.subject_name is null then principals.target_sid end)
                          when native.native_code=4776 then case when lower(principals.actor)=lower(principals.target_name)
                              then principals.target_sid end

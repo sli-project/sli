@@ -279,6 +279,30 @@ it("starts Service with the rows-only request and labels Windows principals", as
   expect(requests.find((url) => url.searchParams.get("view") === "service")?.searchParams.get("journal_part")).toBe("rows");
 });
 
+it.each([
+  [4886, { template: "User" }, "Certificate requested · template User", "Запрошен сертификат · шаблон User"],
+  [4887, { template: "User" }, "Certificate issued · template User", "Выдан сертификат · шаблон User"],
+  [4887, { template: "User", serial: "00AB12" }, "Certificate issued · template User · 00AB12", "Выдан сертификат · шаблон User · 00AB12"],
+  [4870, { serial: "00AB12", reason: "0" }, "Certificate revoked · 00AB12 · reason: unspecified", "Отозван сертификат · 00AB12 · причина: не указана"],
+  [4898, { template: "User" }, "Certificate template loaded · User", "Загружен шаблон сертификата · User"],
+] as const)("shows certificate %i details in the row and panel in both languages", async (code, certificate, en, ru) => {
+  for (const locale of ["en", "ru"] as const) {
+    setLocale(locale);
+    const expected = locale === "en" ? en : ru;
+    const requester = code === 4886 || code === 4887 ? "alice" : null;
+    journal({ items: [event(4, expected.split(" · ")[0], {
+      event_id: code, channel: "Security", journal_certificate: certificate, journal_account: requester,
+    })] });
+    const title = await screen.findByText(expected);
+    const row = within(title.closest("tr")!);
+    expect(row.getByText(requester ?? "—")).toBeTruthy();
+    fireEvent.click(title);
+    await waitFor(() => expect(screen.getAllByText(expected)).toHaveLength(2));
+    expect(screen.queryByRole("link", { name: /^(User|00AB12)$/ })).toBeNull();
+    cleanup();
+  }
+});
+
 it("opens a detail panel on a wide screen only after selecting an event", async () => {
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: query === "(min-width: 1376px)" || query === "(min-width: 2200px)",

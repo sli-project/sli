@@ -68,6 +68,27 @@ type JournalRow = {
   memberPage?: number;
 };
 
+function certificateDetails(code: string, data: unknown) {
+  if (!data || typeof data !== "object") return [];
+  const field = (key: string) => {
+    const raw = (data as Record<string, unknown>)[key];
+    const text = typeof raw === "string" || typeof raw === "number" ? String(raw).slice(0, 256).trim() : "";
+    return text === "-" || text === "—" ? "" : text;
+  };
+  const name = field("template");
+  if (code === "4898") return [name];
+  if (code === "4886" || code === "4887") {
+    return [name && journalText("certificate.template", { name }), code === "4887" && field("serial")];
+  }
+  if (code === "4870") {
+    const raw = field("reason");
+    const known = (["0", "1", "2", "3", "4", "5", "6"] as const).find((value) => value === raw);
+    const reason = known ? journalText(`certificate.${known}`) : raw;
+    return [field("serial"), reason && journalText("certificate.reason", { reason })];
+  }
+  return [];
+}
+
 function decode(row: Record<string, unknown>): JournalRow {
   const value = (key: string) => ["string", "number"].includes(typeof row[key]) && !["-", "—"].includes(String(row[key]).trim()) ? String(row[key]).trim() : "";
   const id = value("id");
@@ -93,6 +114,9 @@ function decode(row: Record<string, unknown>): JournalRow {
   if (/^\d+$/.test(code)) {
     const codeSuffix = new RegExp(`(?:\\s*\\(${code}\\)|\\s*[·–—:#]\\s*${code}|\\s+${code})$`);
     title = title.replace(codeSuffix, "").trimEnd();
+  }
+  if (row.journal_certificate) {
+    title = [title, ...certificateDetails(code, row.journal_certificate)].filter(Boolean).join(" · ");
   }
   return {
     key: id || `${value("day")}:${value("summary_key") || [value("time_created_utc"), value("event_id"), account, value("journal_computer")].join(":")}`,
