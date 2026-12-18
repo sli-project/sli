@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
@@ -29,8 +29,8 @@ const STATIONS_DATA = [
     domain_id: 1,
     domain_name: "corp.example",
     server_id: 101,
-    operating_system: "Windows 11 Enterprise",
-    operating_system_version: "26100",
+    operating_system: "Windows 10 Enterprise",
+    operating_system_version: "10.0 (19045)",
     model: "ThinkPad T14",
     metadata_observed_at: "2026-12-17T07:00:00Z",
     agent_status: "active",
@@ -119,6 +119,8 @@ function makeControlsFixture(): WorkstationControlsDto {
         collection_state: "enabled",
         last_seen_utc: "2026-12-17T07:59:00Z",
         online: true,
+        ip_address: "192.0.2.14",
+        last_user: "example\\operator",
         bl: "ok",
         df: "degraded",
         sb: "ok",
@@ -638,6 +640,40 @@ function mount() {
 }
 
 describe("Workstations Flagship 5-tab workspace", () => {
+  it("keeps the URL preset and core fleet columns at a 1000px container width", async () => {
+    setLocale("ru");
+    window.history.replaceState(null, "", "/app/report/workstations.overview?ws_preset=30d");
+    let resize!: (width: number) => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private notify: ResizeObserverCallback) {}
+      observe(target: Element) {
+        if (target.classList.contains("sli-workstations")) {
+          resize = width => act(() => this.notify([{ target, contentRect: { width } } as ResizeObserverEntry], this));
+        }
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    mount();
+    const fleet = await screen.findByRole("table", { name: t("workstations.overview.stations") });
+    await within(fleet).findAllByText("AC");
+    const search = new URLSearchParams(window.location.search);
+    expect(search.get("ws_preset")).toBe("30d");
+    expect(Date.parse(search.get("to")!) - Date.parse(search.get("from")!)).toBe(30 * 86400000);
+    resize(1000);
+    for (const name of ["ОС", "Вход", "Защита", "IP / пользователь"]) {
+      expect(within(fleet).getByRole("columnheader", { name })).toBeTruthy();
+    }
+    expect(within(fleet).queryByRole("columnheader", { name: "Оборудование" })).toBeNull();
+    const row = within(fleet).getByText("IT-WS-014").closest("tr")!;
+    expect(within(row).getByText("Windows 10 22H2").classList.contains("sli-ws-nowrap")).toBe(true);
+    expect(within(row).getByText("17.12 07:45")).toBeTruthy();
+    expect(within(row).getByRole("link", { name: "IT-WS-014" }).classList.contains("sli-ws-nowrap")).toBe(true);
+    for (const chip of ["BL", "DF", "SB", "FW", "AC"]) expect(within(row).getByText(chip)).toBeTruthy();
+    resize(1440);
+    expect(within(fleet).getByRole("columnheader", { name: "Оборудование" })).toBeTruthy();
+  });
+
   it("keeps the selected section through a controls timeout and retry", async () => {
     setLocale("en");
     controlsTimeout = true;
@@ -727,6 +763,16 @@ describe("Workstations Flagship 5-tab workspace", () => {
 
   it("supports Threats & Sessions (Tab 2) and Hardware, BitLocker & USB (Tab 4)", async () => {
     setLocale("en");
+    const usb = controlsState.hardware_usb.usb_events;
+    usb.push({ ...usb[0], event_id: "usb-6416-1", event_kind: 6416, device_description: "USB keyboard" });
+    controlsState.promoted_signals.push({
+      ...controlsState.promoted_signals[0],
+      signal_key: "pnp_device_blocked",
+      event_ids: [6423],
+      title_en: "Device blocked",
+      count: 1,
+      sample_events: [],
+    });
     mount();
 
     await screen.findByText(t("workstations.flagship.noc.posture_title"));
@@ -738,7 +784,11 @@ describe("Workstations Flagship 5-tab workspace", () => {
     expect(await screen.findByText("Windows Defender protection disabled or modified")).toBeTruthy();
 
     const tablist = screen.getByRole("tablist", { name: t("workstations.flagship.tabs_aria") });
-    fireEvent.click(within(tablist).getByRole("tab", { name: /Hardware, BitLocker & USB/ }));
+    const hardware = within(tablist).getByRole("tab", { name: /Hardware, BitLocker & USB/ });
+    expect(within(hardware).getByText("4")).toBeTruthy();
+    expect(within(noc).getByRole("button", { name: /Hardware, disks & USB.* 4$/ })).toBeTruthy();
+    fireEvent.click(hardware);
+    expect(await screen.findByText("USB keyboard")).toBeTruthy();
     expect(await screen.findByText("DIMM B2")).toBeTruthy();
     expect(screen.getByText("Kingston DataTraveler")).toBeTruthy();
     expect(screen.getByText(/BitLocker disabled on volume C:/)).toBeTruthy();
@@ -754,6 +804,8 @@ describe("Workstations Flagship 5-tab workspace", () => {
 
     expect(await screen.findByText("ChatGPT Desktop")).toBeTruthy();
     expect(screen.getByText("rustdesk.exe")).toBeTruthy();
+    const softwareRow = screen.getByText("ChatGPT Desktop").closest("tr")!;
+    expect(within(softwareRow).getByRole("button", { name: /-WS-/ }).classList.contains("sli-ws-nowrap")).toBe(true);
 
     // Filter by Shadow AI category pill
     fireEvent.click(screen.getByRole("button", { name: /Shadow AI & Local LLMs/ }));
@@ -966,6 +1018,7 @@ describe("Workstations Flagship 5-tab workspace", () => {
     const tablist = screen.getByRole("tablist", { name: t("workstations.flagship.tabs_aria") });
     const hwTab = within(tablist).getByRole("tab", { name: /Железо, BitLocker и USB/ });
     expect(within(hwTab).getByText("3")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Железо, диски и USB.* 3$/ })).toBeTruthy();
     fireEvent.click(hwTab);
     expect(screen.getByRole("radio", { name: "Все события (3)" })).toBeTruthy();
     expect(screen.queryByText("Microsoft Virtual Drive")).toBeNull();

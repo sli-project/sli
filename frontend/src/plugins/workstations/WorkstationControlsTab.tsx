@@ -404,9 +404,9 @@ export function WorkstationControlsTab({
                         <strong>{ch.name}</strong>
                       </td>
                       <td className="sli-ws-mono sli-ws-muted">{ch.channel}</td>
-                      <td style={{ minWidth: "150px" }}>
-                        <div className="sli-ws-inline-wrap">
-                          <span className="sli-ds-bar-track" style={{ maxWidth: "90px" }}>
+                      <td>
+                        <div className="sli-ws-coverage">
+                          <span className="sli-ds-bar-track">
                             <span className="sli-ds-bar-fill" style={{ width: `${pct}%` }} />
                           </span>
                           <span className="sli-ws-mono">
