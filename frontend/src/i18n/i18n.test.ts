@@ -61,6 +61,23 @@ describe("i18n dictionaries", () => {
     expect(ru[key]).toBe(russian);
   });
 
+  it.each([["en", en], ["ru", ru]] as const)("renders every %s message without leftover braces", (locale, dictionary) => {
+    vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+    const previous = getLocale();
+    // The policy editor shows literal JSON scope examples.
+    const literalBraces = new Set<keyof typeof ru>(["workstations.logon_policy.description"]);
+    try {
+      setLocale(locale);
+      for (const key of Object.keys(dictionary) as Array<keyof typeof ru>) {
+        const params = Object.fromEntries(Array.from(dictionary[key].matchAll(/\{(\w+)\}/g), ([, name]) => [name, "sample"]));
+        const rendered = t(key, params);
+        if (!literalBraces.has(key)) expect(rendered, key).not.toMatch(/[{}]/);
+      }
+    } finally {
+      setLocale(previous);
+    }
+  });
+
   it("keep the same {placeholders} in both languages", () => {
     const placeholders = (text: string) => (text.match(/\{\w+\}/g) ?? []).sort();
     for (const key of Object.keys(ru) as Array<keyof typeof ru>) {
