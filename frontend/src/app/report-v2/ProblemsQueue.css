@@ -175,6 +175,9 @@
     & .sli-ds-table__sort:hover { color: var(--sli-q-text); }
     & .sli-ds-table__sort-mark { font-size: 10px; opacity: .75; }
     & .sli-ds-table__sort-mark:not([data-active]) { display: none; }
+    @container home (width < 960px) {
+      & .sli-ds-sr-only + .sli-ds-table__sort-mark:not([data-active]) { display: inline; }
+    }
     & > tbody > tr { transition: background 80ms; }
     & > tbody > tr:nth-child(even) { background: light-dark(#0f172a04, #ffffff04); }
     & > tbody > tr[data-selected] td { background: light-dark(#e4effe, #1b2d4a); }
@@ -200,9 +203,9 @@
     &[data-severity=high] { --sli-q-mark: var(--sli-severity-high); --sli-q-label: var(--sli-severity-high-text); --sli-q-badge: var(--sli-severity-high-soft); --sli-q-stroke: var(--sli-severity-high-border); }
     &[data-severity=medium] { --sli-q-mark: var(--sli-severity-medium); --sli-q-label: var(--sli-severity-medium-text); --sli-q-badge: var(--sli-severity-medium-soft); --sli-q-stroke: var(--sli-severity-medium-border); }
     &[data-severity=low] { --sli-q-mark: var(--sli-severity-low); --sli-q-label: var(--sli-severity-low-text); --sli-q-badge: var(--sli-severity-low-soft); --sli-q-stroke: var(--sli-severity-low-border); }
-    &[data-severity=high] span { transform: rotate(45deg) scale(.88); }
-    &[data-severity=medium] span { width: 10px; height: 8.5px; clip-path: polygon(50% 0,100% 100%,0 100%); }
-    &[data-severity=low] span { border-radius: 50%; }
+    &[data-severity=high] .sli-ds-severity__shape { transform: rotate(45deg) scale(.88); }
+    &[data-severity=medium] .sli-ds-severity__shape { width: 10px; height: 8.5px; clip-path: polygon(50% 0,100% 100%,0 100%); }
+    &[data-severity=low] .sli-ds-severity__shape { border-radius: 50%; }
   }
   @container home (width <= 1200px) {
     & [data-queue-time] > span { font-size: 12px; }
@@ -244,11 +247,21 @@
 }
 
 [data-home-list] {
+  @container home (width < 960px) {
+    --sli-home-severity-width: 30px;
+    --sli-home-object-width: clamp(120px, 20cqw, 190px);
+
+    & [data-problems-queue-table] .sli-ds-table[data-density] tbody td > .sli-ds-severity {
+      padding: 0; border: 0; background: none; justify-content: center; width: 18px;
+      &::before { content: none; }
+    }
+    & [data-home-source] {
+      font: 12px var(--sli-q-mono); color: var(--sli-q-text); margin-right: 6px;
+    }
+  }
   @container home (width < 900px) {
     --sli-home-select-width: 26px;
-    --sli-home-severity-width: 94px;
     --sli-home-time-width: 80px;
-    --sli-home-object-width: 76px;
     --sli-home-fact-width: 143px;
     --sli-home-category-width: 67px;
     --sli-home-source-width: 96px;
