@@ -311,6 +311,10 @@ public sealed class AgentDcPolicyUpgradeTests
             .Intersect(dc.AllowEventIds!).ToHashSet();
         var watch = inputs["qw.account-watch"];
         Assert.Equal([4662], inputs[IdentityAttacks.DcSync]);
+        Assert.Equal([4768, 4769], inputs[IdentityAttacks.GoldenTicket].Order());
+        Assert.Equal([4768, 4769], inputs[IdentityAttacks.GoldenEncryption].Order());
+        Assert.Equal([4624, 4768, 4769], inputs[IdentityAttacks.GoldenSid].Order());
+        Assert.Equal([4768, 4769], inputs[IdentityAttacks.PassTicket].Order());
         Assert.Equal([4720, 4728, 4732, 4756], inputs[IdentityAttacks.NewAdmin].Order());
         Assert.Contains(4769, watch);
         Assert.Empty(watch.Except(coreEvents.Intersect(delivered)));

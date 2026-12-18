@@ -46,6 +46,22 @@ public static class AdContextBundle
     }
     internal static void ValidateAttributes(JsonObject attrs, string kind, string section)
     {
+        if (kind == "certificate_template")
+        {
+            Require(section == "domain_posture");
+            Keys(attrs, "display_name publishing_cas certificate_name_flags enrollment_flags ra_signatures extended_key_usage enroll_trustees write_trustees");
+            static bool Name(JsonNode? value) => JsonRead.TryString(value, out var s) && s.Length is > 0 and <= 256
+                && !string.IsNullOrWhiteSpace(s) && !s.Any(char.IsControl);
+            Require(Name(attrs["display_name"]));
+            foreach (string key in new[] { "certificate_name_flags", "enrollment_flags", "ra_signatures" })
+                Require(attrs[key] is null || JsonRead.TryInteger(attrs[key], out var n) && n >= int.MinValue && n <= uint.MaxValue);
+            foreach (string key in new[] { "publishing_cas", "extended_key_usage" })
+                Require(attrs[key] is JsonArray { Count: <= 256 } values && values.All(Name));
+            foreach (string key in new[] { "enroll_trustees", "write_trustees" })
+                Require(attrs[key] is null || attrs[key] is JsonArray { Count: <= 3 } trustees &&
+                    trustees.All(t => JsonRead.TryString(t, out var s) && s is "Everyone" or "Authenticated Users" or "Domain Users"));
+            return;
+        }
         bool hasPatch = attrs.Remove("dc_patch", out var patch);
         if (hasPatch)
         {
@@ -127,7 +143,7 @@ public static class AdContextBundle
             if (type == "entity") {
                 Keys(r, "record_type record_key section observed_at_utc identity attributes");
                 var identity = r["identity"]!.AsObject(); Keys(identity, "kind domain_sid object_guid object_sid");
-                string kind = Enum(identity["kind"], "ad_user ad_group ad_computer security_principal domain domain_trust domain_controller password_policy replication_link");
+                string kind = Enum(identity["kind"], "ad_user ad_group ad_computer security_principal domain domain_trust domain_controller password_policy replication_link certificate_template");
                 Require(UnicodeCaseFold.Fold(Text(identity["domain_sid"])) == UnicodeCaseFold.Fold(sid));
                 record["identity"] = new JsonObject { ["kind"] = kind, ["domain_sid"] = Text(identity["domain_sid"]), ["object_guid"] = Guid.Parse(Text(identity["object_guid"])).ToString("D"), ["object_sid"] = Optional(identity["object_sid"], 256) };
                 var attrs = GpoGovernanceSettings.IsTruthy(r["attributes"]) ? r["attributes"]!.DeepClone().AsObject() : new JsonObject();

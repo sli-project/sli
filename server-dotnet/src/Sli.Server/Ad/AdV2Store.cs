@@ -548,6 +548,10 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             join storage_v2_entity_type t on t.id=e.entity_type_id join domains d on d.id=e.domain_id
             join ad_context_runs r on r.run_id=v.source_run_id
             where e.domain_id=any($1) and v.valid_to_utc is null and v.source_section in ('domain_posture','domain_health')
+            and (t.value <> 'certificate_template' or not exists (
+                select 1 from ad_context_runs newer join ad_context_sections s using(run_id)
+                where newer.domain_id=e.domain_id and newer.status='completed' and s.section_name='domain_posture'
+                  and newer.observed_at_utc > v.last_observed_at_utc))
             and r.status='completed' and entity_v2_is_active(e.id) order by e.id limit 5001
             """, ct, request.Domains);
         await DcPatchLevel.AddReportsAsync(db, rows, request.Domains, ct);

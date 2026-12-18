@@ -77,6 +77,66 @@ public sealed class DirectorySnapshotReaderTests
     }
 
     [Fact]
+    public async Task PublishedTemplatesUseTheCommonNameAndOnlyApplicableAccessRights()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var policy = Policy();
+        var request = DirectorySnapshotReader.Request(policy);
+        request["local_dc"] = LocalDc;
+        ReplaceFunction(request, "New-Entry", RootDse);
+        ReplaceFunction(request, "Search-Rows", """
+            function Search-Rows($Dc, $Base, $Filter, $Names) {
+                $pki = 'CN=Public Key Services,CN=Services,CN=Configuration,DC=example,DC=test'
+                if ($Filter -eq '(objectClass=domainDNS)') {
+                    return @{ objectsid=$policy.domain_sid; objectguid='440c6e5e-25aa-4bc0-a94c-5442eef94a10' }
+                }
+                if ($Base -eq ('CN=Enrollment Services,' + $pki) -and $Filter -eq '(objectClass=pKIEnrollmentService)') {
+                    foreach ($ca in 'CA2','CA1') {
+                        $row = @{ cn=$ca; certificateTemplates=@('login') }
+                        $row | Add-Member NoteProperty PropertyNames @($row.Keys)
+                        Read-Properties $row $Names
+                    }
+                }
+                if ($Base -ne ('CN=Certificate Templates,' + $pki) -or $Filter -ne '(objectClass=pKICertificateTemplate)') { return }
+                $du = $policy.domain_sid + '-513'
+                $enroll = '0e10c968-78fb-11d2-90d4-00c04f79dc55'
+                $acls = @{
+                    Login = "O:WDD:(OA;;CR;$enroll;;$du)(OA;;CR;a05b8cc2-17bc-4802-a710-e7c15ab866a2;;AU)(A;;WD;;;AU)"
+                    Private = "O:SYD:(D;;CR;;;WD)(A;;CR;;;$du)(A;CIIO;GA;;;AU)(A;;GA;;;SY)"
+                    Admin = "O:SYD:(A;;GA;;;AU)(A;;GW;;;$du)"
+                }
+                foreach ($name in $acls.Keys) {
+                    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acls[$name])
+                    $bytes = [byte[]]::new($sd.BinaryLength)
+                    $sd.GetBinaryForm($bytes, 0)
+                    $row = @{ cn=$name; objectGUID=,([Guid]::NewGuid().ToByteArray()); nTSecurityDescriptor=,$bytes
+                        'msPKI-Certificate-Name-Flag'=1; 'msPKI-Enrollment-Flag'=0; 'msPKI-RA-Signature'=0
+                        pKIExtendedKeyUsage=@('1.3.6.1.5.5.7.3.2') }
+                    $row | Add-Member NoteProperty PropertyNames @($row.Keys)
+                    Read-Properties $row $Names
+                }
+            }
+            """);
+        var raw = await DirectorySnapshotReader.RunCollectorAsync(policy.ModuleId, request, CancellationToken.None);
+        var snapshot = AdSnapshotModule.Normalize(raw, policy, Helpers.Now)["ad_domain_posture"].Data;
+        var templates = snapshot["records"]!.AsArray().Where(r => r?["identity"]?["kind"]?.ToString() == "certificate_template")
+            .ToDictionary(r => r!["attributes"]!["display_name"]!.ToString(), r => r!["attributes"]!);
+        var login = templates["Login"];
+        Assert.Equal(["CA1", "CA2"], login["publishing_cas"]!.AsArray().Select(n => n!.ToString()));
+        Assert.Equal("1", login["certificate_name_flags"]!.ToString());
+        Assert.Equal("0", login["enrollment_flags"]!.ToString());
+        Assert.Equal("0", login["ra_signatures"]!.ToString());
+        Assert.Equal("1.3.6.1.5.5.7.3.2", Assert.Single(login["extended_key_usage"]!.AsArray())!.ToString());
+        Assert.Equal("Domain Users", Assert.Single(login["enroll_trustees"]!.AsArray())!.ToString());
+        Assert.Equal(["Authenticated Users", "Everyone"], login["write_trustees"]!.AsArray().Select(n => n!.ToString()));
+        Assert.Empty(templates["Private"]["publishing_cas"]!.AsArray());
+        Assert.Empty(templates["Private"]["enroll_trustees"]!.AsArray());
+        Assert.Empty(templates["Private"]["write_trustees"]!.AsArray());
+        Assert.Equal("Authenticated Users", Assert.Single(templates["Admin"]["enroll_trustees"]!.AsArray())!.ToString());
+        Assert.Equal(["Authenticated Users", "Domain Users"], templates["Admin"]["write_trustees"]!.AsArray().Select(n => n!.ToString()));
+    }
+
+    [Fact]
     public async Task EmbeddedAdCollectorReadsPolicyAndProducesInventoryThroughTheLocalDcEndpoint()
     {
         if (!OperatingSystem.IsWindows()) return;

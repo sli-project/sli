@@ -25,6 +25,11 @@ public static partial class SetupCollectionHealth
         yield return ("qw.account-watch", SemanticProduction.AccountWatch);
         yield return ("qw.kerberoasting", [4769]);
         yield return ("qw.asrep-roasting", [4768]);
+        // All ticket rules require continuous 4768 and 4769 coverage on every DC.
+        yield return (IdentityAttacks.GoldenTicket, [4768, 4769]);
+        yield return (IdentityAttacks.GoldenEncryption, [4768, 4769]);
+        yield return (IdentityAttacks.GoldenSid, [4624, 4768, 4769]);
+        yield return (IdentityAttacks.PassTicket, [4768, 4769]);
         yield return ("qw.logon-fanout", [4624]);
         yield return (IdentityAttacks.DcSync, [4662]);
         yield return (IdentityAttacks.NewAdmin, [4720, 4728, 4732, 4756]);
