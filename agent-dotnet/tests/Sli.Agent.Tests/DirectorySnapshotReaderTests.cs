@@ -43,12 +43,21 @@ public sealed class DirectorySnapshotReaderTests
         ReplaceFunction(request, "Search-Rows", """
             function Search-Rows($Dc,$Base,$Filter,$Names,$BaseOnly) {
                 if (-not $BaseOnly) { throw 'Unexpected directory scan' }
-                switch ($Base) {
-                    'DC=example,DC=test' { @{ objectsid='S-1-5-21-100000001-200000002-300000003' } }
+                $row = switch ($Base) {
+                    'DC=example,DC=test' {
+                        $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-100000001-200000002-300000003')
+                        $bytes = [byte[]]::new($sid.BinaryLength)
+                        $sid.GetBinaryForm($bytes, 0)
+                        @{ objectsid=,$bytes }
+                    }
                     'CN=DC,CN=Servers' { @{ serverreference='CN=DC,DC=example,DC=test' } }
-                    'CN=DC,DC=example,DC=test' { @{ objectguid='440c6e5e-25aa-4bc0-a94c-5442eef94a11'; dnshostname='dc.example.test' } }
+                    'CN=DC,DC=example,DC=test' {
+                        @{ objectguid=,([Guid]'440c6e5e-25aa-4bc0-a94c-5442eef94a11').ToByteArray(); dnshostname='dc.example.test' }
+                    }
                     default { throw 'Unexpected directory object' }
                 }
+                $row | Add-Member NoteProperty PropertyNames @($row.Keys | Where-Object { $_ -in $Names })
+                Read-Properties $row
             }
             """);
         ReplaceFunction(request, "Read-LocalHealth", """

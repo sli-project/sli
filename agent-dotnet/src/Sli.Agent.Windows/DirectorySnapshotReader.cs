@@ -81,7 +81,7 @@ public sealed class DirectorySnapshotReader : IDirectorySnapshotReader
         ["policy"] = new JsonObject
         {
             ["local_health_only"] = true, ["capture_seconds"] = 30, ["max_objects"] = 1,
-            ["dc"] = new JsonArray(), ["ldap_attributes"] = new JsonArray("objectsid")
+            ["dc"] = new JsonArray(), ["ldap_attributes"] = new JsonArray("objectsid", "serverreference", "objectguid", "dnshostname")
         }
     };
 
