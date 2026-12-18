@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Xml.Linq;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 using Sli.Server.Agents.Control;
@@ -162,12 +163,39 @@ public sealed class WorkstationControlsPolishUnitTests
             "AccessMask", "AccessList", "ProcessName", "HandleId", "OldSd", "NewSd",
         ];
 
+        XNamespace ns = EventXml.Namespace;
         foreach (int id in new[] { 4660, 4663, 4670 })
         {
             var def = Assert.Single(current.Events, e =>
                 e.EventId == id && e.Channel == "Security" && e.Provider == "Microsoft-Windows-Security-Auditing");
-            Assert.Equal("fact", def.Layer);
+            // Keep "not_collected" in the shared AD DC catalog so AdDcModule ignores folder audit noise.
+            Assert.Equal("not_collected", def.Layer);
             Assert.Equal(expectedFields, def.Fields.Select(f => f.Name).ToArray());
+
+            var xml = new XElement(ns + "Event",
+                new XElement(ns + "System",
+                    new XElement(ns + "Provider", new XAttribute("Name", "Microsoft-Windows-Security-Auditing")),
+                    new XElement(ns + "EventID", id),
+                    new XElement(ns + "EventRecordID", 17),
+                    new XElement(ns + "TimeCreated", new XAttribute("SystemTime", "2026-12-18T12:00:00Z")),
+                    new XElement(ns + "Keywords", "0x8020000000000000"),
+                    new XElement(ns + "Channel", "Security"),
+                    new XElement(ns + "Computer", "ws-01.example.test")),
+                new XElement(ns + "EventData",
+                    new XElement(ns + "Data", new XAttribute("Name", "ObjectName"), @"C:\Confidential\secret.docx"),
+                    new XElement(ns + "Data", new XAttribute("Name", "HandleId"), "0x42"),
+                    new XElement(ns + "Data", new XAttribute("Name", "ProcessName"), @"C:\Windows\System32\notepad.exe")));
+            var parsed = EventXml.Parse(xml.ToString(SaveOptions.DisableFormatting), "ws-01.example.test", "ws-01.example.test", "Security");
+            var projection = Direct4624Projection.Create(parsed);
+
+            Assert.Null(ShortEventRow.Create(1, 7, parsed, projection, workstation: false));
+            var wsRow = Assert.IsType<ShortEventRow>(ShortEventRow.Create(1, 7, parsed, projection, workstation: true));
+            Assert.Equal("fact", wsRow.Layer);
+            Assert.Equal(@"C:\Confidential\secret.docx", wsRow.Fields["ObjectName"]);
+            Assert.Equal("0x42", wsRow.Fields["HandleId"]);
+            Assert.Equal(@"C:\Windows\System32\notepad.exe", wsRow.Fields["ProcessName"]);
+            foreach (string key in expectedFields)
+                Assert.True(wsRow.Fields.ContainsKey(key));
         }
     }
 

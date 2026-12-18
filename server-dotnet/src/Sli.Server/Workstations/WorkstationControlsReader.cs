@@ -919,7 +919,7 @@ internal static class WorkstationControlsReader
             string? sig = fields?.Text("ProcessSignatureStatus");
             bool signed = string.Equals(sig, "signed", StringComparison.OrdinalIgnoreCase);
             if (!checkedPaths.Add((stationId, path, signed))) continue;
-            string fileName = Path.GetFileName(path);
+            string fileName = ExtractFileName(path);
 
             foreach (var cat in enabledCategories)
             {
@@ -1360,6 +1360,12 @@ internal static class WorkstationControlsReader
         return (matched.Take(200).ToList(), counts);
     }
 
+    private static string ExtractFileName(string path)
+    {
+        int slash = path.LastIndexOfAny(['\\', '/']);
+        return slash >= 0 ? path[(slash + 1)..] : path;
+    }
+
     private static string? EventIdText(JsonObject ev) =>
         ev.Text("event_id") ?? (ev["event_id"] is JsonValue v ? v.ToString() : null);
 
@@ -1677,7 +1683,7 @@ internal static class WorkstationControlsReader
                 if (kind == 4688)
                 {
                     string? execPath = fields?.Text("NewProcessName");
-                    string? procName = string.IsNullOrWhiteSpace(execPath) ? null : Path.GetFileName(execPath);
+                    string? procName = string.IsNullOrWhiteSpace(execPath) ? null : ExtractFileName(execPath);
                     string? cmdLine = fields?.Text("CommandLine");
                     string? signer = fields?.Text("ProcessSignatureStatus");
                     string? actor = ResolveActorSkippingAnonymous(ev, fields, principals);

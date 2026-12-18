@@ -3752,7 +3752,7 @@
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",
       "kind": "File action",
-      "layer": "fact",
+      "layer": "not_collected",
       "operations": {
         "delete": "fact"
       },
@@ -3875,7 +3875,7 @@
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",
       "kind": "File action",
-      "layer": "fact",
+      "layer": "not_collected",
       "operations": {
         "read": "summary",
         "write": "summary",
@@ -3959,7 +3959,7 @@
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",
       "kind": "File action",
-      "layer": "fact",
+      "layer": "not_collected",
       "operations": {
         "permissions": "fact"
       },
