@@ -112,7 +112,7 @@ public sealed class ShortEventRowTests
         })));
         Assert.Equal("UserAuth", issued.Fields["TemplateName"]);
         Assert.Equal("00AB12", issued.Fields["CertificateSerialNumber"]);
-        Assert.Equal("00AB12", issued.Target);
+        Assert.Null(issued.Target);
 
         var revoked = Assert.IsType<ShortEventRow>(Project(Native(4870, new()
         {
@@ -120,7 +120,7 @@ public sealed class ShortEventRowTests
         })));
         Assert.Equal("00AB12", revoked.Fields["CertificateSerialNumber"]);
         Assert.Equal("1", revoked.Fields["RevocationReason"]);
-        Assert.Equal("00AB12", revoked.Target);
+        Assert.Null(revoked.Target);
     }
 
     [Theory]
@@ -134,7 +134,7 @@ public sealed class ShortEventRowTests
             ["Attributes"] = "CertificateTemplate:Other", ["TemplateName"] = "Legacy", [source] = expected
         })));
         Assert.Equal(expected, row.Fields["TemplateName"]);
-        Assert.Equal(expected, row.Target);
+        Assert.Null(row.Target);
     }
 
     [Theory]
