@@ -4,8 +4,7 @@
 
 [Path to the first processed data](first-run.md)
 
-Start with the [beta archive](#install-from-the-archive). Use a clean
-**Debian 13 amd64** host with sudo and access to its configured APT sources.
+Use a clean **Debian 13 amd64** host with sudo and access to its configured APT sources.
 Plan for 4 cores and 8 GB RAM. Setup requires **20 GiB free** on a local,
 writable ext4 or XFS data volume after package installation. PostgreSQL needs
 local port 5432 free on IPv4 and IPv6. Check for listeners with
@@ -13,48 +12,14 @@ local port 5432 free on IPv4 and IPv6. Check for listeners with
 and leave the existing database intact. Allow inbound HTTPS on port 443 or the
 port printed by setup.
 
-## Install from the archive
+## Install and upgrade
 
-Use a published beta release with both download files. Download into an empty
-directory you control. Leave space for the download, the unpacked kit and a
-temporary copy of the kit under `/tmp`. Have `curl`, `sha256sum` and `tar`
-available on the Debian host.
+[Install and upgrade SLI from the signed APT repository](../install/SERVER_INSTALL.en.md) on Debian 13 amd64.
 
-### Download and verify the archive
+<a id="install-from-the-archive"></a>
+<a id="download-and-verify-the-archive"></a>
 
-Run these commands from an empty directory for the `beta-1` prerelease. For
-another published beta, substitute its tag in the download URLs. Keep the
-archive and SHA-256 file from the same release. [Prerelease beta-1](https://github.com/sli-project/sli/releases/tag/beta-1) · [Package verification](trust.md)
-
-```sh
-tag=beta-1
-curl -LO --fail "https://github.com/sli-project/sli/releases/download/$tag/sli-debian-beta-kit.tar.gz" &&
-curl -LO --fail "https://github.com/sli-project/sli/releases/download/$tag/SHA256SUMS" &&
-sha256sum --check --strict SHA256SUMS && tar -xzf sli-debian-beta-kit.tar.gz
-```
-
-For a kit supplied through GitHub Actions, open the **Debian beta kit** run for
-the intended source commit. Download and unpack its
-`sli-debian-beta-kit-<full-commit-sha>` artifact, if the run uploaded one. In
-the directory containing both files from that artifact, run:
-
-```sh
-sha256sum --check --strict SHA256SUMS && tar -xzf sli-debian-beta-kit.tar.gz
-```
-
-### Run the installer
-
-Run the installer from the directory where you unpacked the archive.
-
-```sh
-bash sli-debian-beta-kit/install-beta-kit
-```
-
-The script checks the unpacked manifest, scripts and `.deb` files against the
-kit's own `SHA256SUMS`, refreshes the configured APT sources and installs the
-packages. It keeps newer installed vendor packages and prevents PostgreSQL
-from creating a default cluster. In an interactive terminal, setup then asks
-you to choose automatic or manual setup.
+[Offline server](../install/SERVER_INSTALL.en.md#offline-server)
 
 ## First sign-in
 
@@ -76,13 +41,12 @@ set a password of at least 12 characters, then
 
 ## Manual setup
 
-Run `install-beta-kit` or `sudo sli-setup` without options in an interactive
-terminal to open the setup menu. Choose **Automatic** for the default settings
+In the interactive setup menu, choose **Automatic** for the default settings
 or **Manual** to enter the server address and HTTPS port, choose an ext4 or XFS
 volume or database directory, and optionally select a backup folder.
 
 To restore a backup, choose **Yes** at the restore prompt and enter the absolute
-path to the recovery set for the installed kit version. Setup hands off to
+path to the recovery set for the installed SLI version. Setup hands off to
 `sli-restore`, which uses the site settings from the backup. Review the summary
 and choose **Install** to proceed or **Back** to revise your choices.
 
@@ -92,8 +56,7 @@ configured APT sources. For scripts, pass `--non-interactive` or setup flags.
 
 ## Optional setup settings
 
-Pass these flags after `install-beta-kit`, or to `sudo sli-setup` if the
-packages are already staged.
+Pass these flags to `sli-setup`.
 
 - `--server`, `--port` and `--bind` set the advertised address, HTTPS port and
   listener. Before setup, check that a stable DNS name or static IP is reachable
@@ -150,8 +113,7 @@ sudo journalctl -b -t sli-setup
 sudo journalctl -b -u sli-postgresql.service -u sli-bootstrap-pg.service -u sli-ready.service -u sli-health.service
 ```
 
-For updates and rollback, keep the verified archive for the installed release.
-[Upgrade and recovery](upgrade.md)
+[Restore and rollback](upgrade.md#restore-and-rollback)
 
 ## Binding the raw event archive to a volume
 
