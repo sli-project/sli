@@ -200,11 +200,13 @@ internal sealed class FileAuditIngestService
         if (retained?["config"] is not JsonObject config || (config["source_kind"]?.ToString() ?? "server") != "server"
             || retained["command"]?["policy_revision"]?.ToString() != revision)
             throw new AgentControlException("file_audit_result_invalid");
+        // A rollback can outlive its assignment. Standalone checks are current-revision only.
+        bool isRestore = retained["command"]?["action"]?.ToString() == "restore";
         if (state["permissions_restore_origin"] is not JsonObject origin)
-            return retained;
+            return isRestore ? retained : null;
         if (!long.TryParse(origin["policy_revision"]?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var originalRevision))
             return null;
-        if (receivedRevision < originalRevision || retained["command"]?["action"]?.ToString() == "restore")
+        if (receivedRevision < originalRevision || isRestore)
             return retained;
 
         if (command["action"]?.ToString() is not ("check" or "restore")
