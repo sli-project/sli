@@ -15,7 +15,8 @@ public static class CertificateAuthorityAudit
     public const string Channel = "Security";
     public const int Limit = 64;
 
-    public sealed record Role(string Status, string? Fingerprint = null);
+    public sealed record Configuration(bool? ApplicantSan, bool? BroadManagement, bool? UnsafeWeb);
+    public sealed record Role(string Status, string? Fingerprint = null, Configuration? Settings = null);
     public sealed record Entry(int Id, long? Record, DateTimeOffset? At, string? Channel, string? Provider, bool Local);
     public sealed record Boundary(long? First, DateTimeOffset? Oldest, DateTimeOffset? Created);
     public interface IJournal
@@ -62,9 +63,19 @@ public static class CertificateAuthorityAudit
             var role = journal.Inspect();
             if (role.Status != "available") return role.Status;
             if (!Fingerprint(JsonValue.Create(role.Fingerprint))) return "unavailable";
-            if (request["command"]!.ToString() == "probe")
+            void Attach()
             {
                 observation["authority"] = role.Fingerprint;
+                if (role.Settings is { } config)
+                    observation["configuration"] = new JsonObject
+                    {
+                        ["applicant_san"] = config.ApplicantSan, ["broad_management"] = config.BroadManagement,
+                        ["unsafe_web"] = config.UnsafeWeb,
+                    };
+            }
+            if (request["command"]!.ToString() == "probe")
+            {
+                Attach();
                 return "available";
             }
             if (request["authority"]!.ToString() != role.Fingerprint) return "changed";
@@ -91,7 +102,7 @@ public static class CertificateAuthorityAudit
                 events.Clear();
                 return "changed";
             }
-            observation["authority"] = role.Fingerprint;
+            Attach();
             return status;
         }
         try { observation["status"] = Inspect(); }

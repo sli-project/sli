@@ -47,6 +47,22 @@
     ]
   },
   "events": [
+    {
+      "event_id": 316,
+      "channel": "Microsoft-Windows-PrintService/Admin",
+      "provider": "Microsoft-Windows-PrintService",
+      "kind": "Printer driver added or updated",
+      "layer": "fact",
+      "fields": []
+    },
+    {
+      "event_id": 808,
+      "channel": "Microsoft-Windows-PrintService/Admin",
+      "provider": "Microsoft-Windows-PrintService",
+      "kind": "Print spooler failed to load a plug-in",
+      "layer": "fact",
+      "fields": []
+    },
     {"event_id":4954,"channel":"Security","provider":"Microsoft-Windows-Security-Auditing","kind":"Применены параметры брандмауэра из групповой политики","layer":"fact","fields":[]},
     {"event_id":4957,"channel":"Security","provider":"Microsoft-Windows-Security-Auditing","kind":"Правило брандмауэра не применено","layer":"fact","fields":[]},
     {"event_id":4958,"channel":"Security","provider":"Microsoft-Windows-Security-Auditing","kind":"Правило брандмауэра ссылается на отсутствующий компонент","layer":"fact","fields":[]},

@@ -383,7 +383,8 @@ internal sealed partial class SemanticProduction
                 }
                 if (Detections.DcAuditEvents.Rules.ContainsKey(policy.Selector))
                 {
-                    if (policy.Kind != policy.Selector || policy.Risk != "high" || policy.Expected != 1)
+                    var requiredRisk = policy.Selector == Detections.DcAuditEvents.Print ? "critical" : "high";
+                    if (policy.Kind != policy.Selector || policy.Risk != requiredRisk || policy.Expected != 1)
                         throw new InvalidDataException("dc_audit_policy_mismatch");
                     await Detections.DcAuditEvents.ReadFacts(session, document, strict, ct, taskProof);
                     if (policy.Selector == Detections.DcAuditEvents.Adws && document.Text("effective_severity") == "medium")

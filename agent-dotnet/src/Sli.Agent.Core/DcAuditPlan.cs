@@ -15,6 +15,9 @@ public static class DcAuditPlan
 
     public const string Adws = "adws_connections";
     public const string AdwsConsent = "audit_adws_connections";
+    public const string PrintHeader = "X-SLI-DC-PrintService";
+    public const string PrintCapability = "dc_print_service_v1";
+    public static readonly int[] PrintIds = [316, 808];
     public const string AdwsHeader = "X-SLI-DC-ADWS";
     public const string AdwsCapability = "dc_adws_v1";
     public const string SupportHeader = "X-SLI-DC-Audit-Plan";
@@ -133,6 +136,6 @@ public static class DcAuditPlan
 
     public static bool IsCollectionOnly(string group) => group is DcLdapAudit.Group or DcKerberosCertificateAudit.Group or HostIntegrityAudit.Boot
         || DcFirewallAudit.Group(group);
-    public static readonly int[] ExplicitEventIds = [5156, .. DcLdapAudit.EventIds, .. DcKerberosCertificateAudit.EventIds,
+    public static readonly int[] ExplicitEventIds = [5156, .. PrintIds, .. DcLdapAudit.EventIds, .. DcKerberosCertificateAudit.EventIds,
         .. DcDpapiAudit.EventIds, .. HostIntegrityAudit.EventIds, .. DcFirewallAudit.EventIds];
 }

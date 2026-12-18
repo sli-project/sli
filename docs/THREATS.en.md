@@ -3,9 +3,9 @@
 | Status | Threats |
 | --- | ---: |
 | Verified in the lab | 7 |
-| In product, unverified | 153 |
-| Partial | 26 |
-| Not covered | 20 |
+| In product, unverified | 157 |
+| Partial | 27 |
+| Not covered | 15 |
 
 Verification applies only to the scenario shown. Journal and report entries can require manual review. Sigma rules require activation.
 
@@ -84,10 +84,10 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | ESC2 · Certificate usable for any purpose<br>T1649 | — | AD snapshot | Not covered | No check of unrestricted template uses and enrolment rights. |
 | ESC3 · Enrolment on behalf of another user<br>T1649 | — | AD snapshot | Not covered | No evaluation of enrolment agent restrictions. |
 | ESC4 · Excessive rights to edit templates<br>T1649 | — | AD snapshot | Not covered | No template permission analysis. |
-| ESC5 · Excessive rights over certificate infrastructure<br>T1649 | — | AD snapshot | Not covered | No check of permissions on PKI objects. |
-| ESC6 · CA accepts applicant-supplied alternative names<br>T1649 | — | CA settings | Not covered | CA policy flags are not evaluated. |
-| ESC7 · Excessive CA management rights<br>T1649 | — | CA settings | Not covered | CA roles and permissions are not evaluated. |
-| ESC8 · NTLM relay to web enrolment<br>T1557.001, T1649 | — | CA settings | Not covered | No check of endpoint protection or relay correlation. |
+| ESC5 · Excessive rights over certificate infrastructure<br>T1649 | ESC5 · Broad write access to PKI objects<br>`ad_hardening.esc5`<br>`nTSecurityDescriptor`, `dNSHostName` | AD snapshot | In product, unverified | — |
+| ESC6 · CA accepts applicant-supplied alternative names<br>T1649 | ESC6 · CA accepts applicant-supplied alternative names<br>`ad_hardening.esc6`<br>`EDITF_ATTRIBUTESUBJECTALTNAME2` | CA settings | In product, unverified | — |
+| ESC7 · Excessive CA management rights<br>T1649 | ESC7 · Broad CA management permissions<br>`ad_hardening.esc7`<br>`ManageCA`, `ManageCertificates` | CA settings | In product, unverified | — |
+| ESC8 · NTLM relay to web enrolment<br>T1557.001, T1649 | ESC8 · Web enrollment lacks relay protection<br>`ad_hardening.esc8`<br>`certsrv`, `windowsAuthentication`, `sslFlags`, `tokenChecking` | CA settings | Partial | Checks local IIS /certsrv on a probed CA. Separate web enrollment hosts and relay correlation are outside the probe. |
 
 ## Changes on domain controllers
 
@@ -124,7 +124,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Threat | How SLI sees it | Data needed | Status | Gap |
 | --- | --- | --- | --- | --- |
 | Zerologon (CVE-2020-1472)<br>T1210 | — | Other DC logs | Not covered | No Zerologon-specific detector. |
-| PrintNightmare<br>T1210 | — | Other DC logs | Not covered | No print driver exploit detector. |
+| PrintNightmare<br>T1210 | Possible PrintNightmare activity on a domain controller<br>`qw.dc-printnightmare`<br>Events 316, 808, 4697, 7045 | DC Security, Other DC logs | In product, unverified | — |
 | Print Spooler running on a DC | — | Other DC logs | Not covered | The DC services check does not test Spooler exposure. |
 | Missing DC security update | Domain controller security updates<br>`dc.security_updates`<br>`dc_patch` | AD snapshot | Verified in the lab<br>2026-12-18<br>Stand, missing November update. | — |
 | Weak AD settings across domain controllers | Verified AD settings score<br>`ad-controls-v1`<br>`domain_posture`, `domain_health` | AD snapshot | Verified in the lab<br>2026-12-18, round 4<br>Score on two DCs. | — |

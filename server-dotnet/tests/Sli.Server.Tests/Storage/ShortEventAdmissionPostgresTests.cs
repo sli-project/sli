@@ -73,6 +73,7 @@ public sealed class ShortEventAdmissionPostgresTests
             string provider = powershell ? "Microsoft-Windows-PowerShell"
                 : channel == DcCursor.Ntlm ? kind is 4022 or 4023 ? "Microsoft-Windows-NTLM" : "Microsoft-Windows-Security-Netlogon"
                 : channel == DcCursor.AuthenticationPolicy ? "Microsoft-Windows-Kerberos-Key-Distribution-Center"
+                : channel == DcCursor.PrintAdmin ? "Microsoft-Windows-PrintService"
                 : channel == DcCursor.SmbAudit ? "Microsoft-Windows-SMBServer"
                 : channel == "DFS Replication" ? "DFSR"
                 : channel == "Directory Service" ? "Microsoft-Windows-ActiveDirectory_DomainService"
@@ -116,7 +117,7 @@ public sealed class ShortEventAdmissionPostgresTests
             if (DcDpapiAudit.Matches(kind, channel, provider))
                 xml = DcDpapiAudit.Render(kind, provider, 0, natives.Count + firstRecordId, stamp, dpapiFlags);
             if (DcLdapAudit.Matches(kind, channel, provider)) xml = DcLdapAudit.Minimize(EventXml.ParseBounded(xml));
-            if (DcCursor.AuthSmbLog(channel)) xml = DcOptionalEvent.Project(xml, channel)
+            if (DcCursor.AuthSmbLog(channel) || channel == DcCursor.PrintAdmin) xml = DcOptionalEvent.Project(xml, channel)
                 ?? throw new InvalidOperationException("The synthetic optional event has no matching native identity");
             natives.Add(EventXml.Parse(xml,hostName,hostName,channel));
         }

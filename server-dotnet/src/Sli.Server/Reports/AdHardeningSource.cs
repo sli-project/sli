@@ -1,4 +1,5 @@
 using System.Data;
+using Sli.Server.Agents.Control;
 using System.Text.Json.Nodes;
 using System.Text;
 using System.Security.Cryptography;
@@ -20,6 +21,15 @@ public sealed class AdHardeningSource(IPostgresConnectionFactory connections):IA
         await sql.Execute("set transaction read only",ct);await sql.Execute("set local statement_timeout='10s'",ct);
         var result=await Load(sql,domainIds,ct);await tx.CommitAsync(ct);return result;
     }
+    internal async Task<JsonArray> AuthorityChecksAsync(CancellationToken ct)
+    {
+        await using var db = await connections.OpenAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+        var rows = await CertificateAuthorityControl.ChecksAsync(db, tx, ct);
+        await tx.CommitAsync(ct);
+        return rows;
+    }
+
     internal static async Task<AdHardeningSnapshots> Load(IDetectionSql sql,long[]? domainIds,CancellationToken ct)
     {
         if(domainIds is {Length:0})return new([],false);
@@ -90,21 +100,25 @@ public sealed class AdHardeningSource(IPostgresConnectionFactory connections):IA
 
 public static class AdHardeningReport
 {
-    public static JsonObject Render(AdHardeningSnapshots data,DateTimeOffset now,bool english=false,string? severity=null,string? query=null,string? ruleCode=null,Func<long,string,bool>? fieldAllowed=null)
+    public static JsonObject Render(AdHardeningSnapshots data,DateTimeOffset now,bool english=false,string? severity=null,string? query=null,string? ruleCode=null,Func<long,string,bool>? fieldAllowed=null,JsonArray? authorities=null)
     {
         var available=data.Items.Where(s=>s["available"]?.GetValue<bool>()==true).ToArray();bool partial=data.Truncated||available.Length!=data.Items.Count||available.Any(s=>s["complete"]?.GetValue<bool>()!=true),stale=available.SelectMany(s=>new[]{s["observed_at_utc"],s["posture_at"]}).OfType<JsonValue>().Select(D.Time).Any(at=>now-at>TimeSpan.FromHours(48)||at>now);var rows=new JsonArray();
         JsonObject Message(string code,IReadOnlyDictionary<string,object?>? parameters=null)=>new(){["code"]=code,["params"]=System.Text.Json.JsonSerializer.SerializeToNode(parameters??new Dictionary<string,object?>()),["text"]=DetectionMessages.Text(code,english,parameters)};
-        foreach(var snapshot in available)foreach(var node in AdHardening.Evaluate(snapshot)){
-            var row=node!.AsObject();long domain=row["domain_id"]!.GetValue<long>();bool identity=fieldAllowed?.Invoke(domain,"identity_basic")??true,technical=fieldAllowed?.Invoke(domain,"technical")??true;
+        foreach (var node in available.SelectMany(snapshot => AdHardening.Evaluate(snapshot)).Concat(authorities ?? []))
+        {
+            var row = node!.DeepClone().AsObject();
+            // CA observations have no domain binding. Only the globally authorized endpoint supplies them.
+            bool Allowed(string field) => row["domain_id"] is not JsonNode domain || (fieldAllowed?.Invoke(domain.GetValue<long>(), field) ?? true);
+            bool identity = Allowed("identity_basic"), technical = Allowed("technical");
             if(severity!=null&&D.Text(row["severity"])!=severity||ruleCode!=null&&D.Text(row["rule_code"])!=ruleCode)continue;
             if(query!=null&&(!identity||!string.Join(' ',row["objects"]!.AsArray().Select(D.Text)).Contains(query,StringComparison.OrdinalIgnoreCase)))continue;
             var messages=new JsonObject();var parameters=new Dictionary<string,object?>{["count"]=row["count"]!.GetValue<int>(),["threshold"]=row["threshold"]?.GetValue<int>()??0};string check=D.Text(row["check"]);
             foreach(string field in new[]{"title","what","why","action"}){string code="security.problems.ad_hardening."+check+"."+field;if(check=="laps"&&row["laps_none_found"]?.GetValue<bool>()==true&&field=="what")code="security.problems.ad_hardening.laps.none_found";messages[field]=Message(code,parameters);row[field]=messages[field]!["text"]!.DeepClone();}
             messages["list_note"]=Message("security.problems.ad_hardening."+(row["objects_truncated"]!.GetValue<bool>()?"list_truncated":"list_complete"),parameters);row["list_note"]=messages["list_note"]!["text"]!.DeepClone();row["presentation_messages"]=messages;
-            if(!identity)row.Remove("objects");if(!technical){row.Remove("source_run_id");row.Remove("domain_id");}row.Remove("laps_none_found");rows.Add(row.DeepClone());
+            if(!identity)row.Remove("objects");if(!technical){row.Remove("source_run_id");row.Remove("domain_id");}row.Remove("laps_none_found");rows.Add(row);
         }
         var notes=new JsonArray();foreach(string suffix in new[]{"limitation"}.Concat(partial?new[]{"partial"}:[]).Concat(stale?new[]{"stale"}:[])){var m=Message("security.problems.ad_hardening."+suffix);notes.Add(new JsonObject{["code"]=m["code"]!.DeepClone(),["text"]=m["text"]!.DeepClone(),["presentation_messages"]=new JsonObject{["text"]=m}});}
-        string state=available.Length==0?"not_collected":partial||stale?"partial":rows.Count>0?"ok":"empty";
+        string state=available.Length==0&&rows.Count==0?"not_collected":partial||stale?"partial":rows.Count>0?"ok":"empty";
         return new(){["contract_id"]="sli.report-result.v2",["report_key"]="security.problems",["state"]=state,["state_message"]=Message("reports.state."+state),["state_details"]=new JsonObject{["reason"]=state=="not_collected"?"collection_not_confirmed":state=="partial"?"coverage_incomplete":"query_completed",["stage"]="query",["limitations"]=notes.DeepClone()},["items"]=new JsonArray(),["has_more"]=false,["next_cursor"]=null,["filtered_count"]=rows.Count,["metrics"]=new JsonArray(),["series"]=new JsonObject(),["coverage"]=new JsonObject{["available_snapshots"]=available.Length,["missing_snapshots"]=data.Items.Count-available.Length,["source_truncated"]=data.Truncated,["stale"]=stale,["service_password_days"]=365,["admin_group_members"]=5,["inactive_privileged_days"]=90},["filter_options"]=new JsonObject(),["limitations"]=notes,["window"]=new JsonObject(),["collections"]=new JsonObject{["ad_hardening"]=rows}};
     }
 }

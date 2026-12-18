@@ -111,7 +111,11 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         if (apply && !supported) throw new AgentControlException("agent_audit_plan_agent_upgrade", 409);
         if (apply && unavailable) throw new AgentControlException("agent_audit_channel_unavailable", 409);
         if (apply && !ready) throw new AgentControlException("agent_audit_plan_agent_check_pending", 409);
-        var change = Plan(config, control, body.GetProperty("groups"), windows);
+        // Include the read-only Admin log in the signed processes preview on capable DCs only.
+        bool printService = requested.Contains("processes") && agent["machine_role"]?.ToString() == "domain_controller"
+            && !AgentDcRoleConfirmation.Waiting(agent) && SupportsOptionalLogs(agent)
+            && agent["rights_probe"]?[DcAuditPlan.PrintCapability]?.GetValue<bool>() == true;
+        var change = Plan(config, control, body.GetProperty("groups"), windows, printService);
         if (windows.ValueKind == JsonValueKind.Object && windows.TryGetProperty(DcAuditPlan.TemplateConsent, out var templates)
             && templates.ValueKind == JsonValueKind.True && !await CertificateAuthorityControl.SubscribedAsync(db, tx, ct))
             throw new AgentControlException("agent_audit_plan_ca_required", 409);
@@ -146,7 +150,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             {
                 agent_id = id, expected_revision = revision, module_id = AdDcModule.ModuleId,
                 enabled = true, config = change.Config,
-            }), actor, ct, optionalPlan: optional.Length > 0, dpapiPlan: requested.Contains(DcDpapiAudit.Group),
+            }), actor, ct, optionalPlan: optional.Length > 0 || printService, dpapiPlan: requested.Contains(DcDpapiAudit.Group),
                 hostIntegrityPlan: requested.Any(HostIntegrityAudit.Groups.Contains), firewallPlan: firewall, adwsPlan: requested.Contains(DcAuditPlan.Adws));
             revision = result.GetProperty("policy_revision").GetInt64();
         }
@@ -329,7 +333,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         return AgentAdDcValidator.NormalizePolicy(updated, false);
     }
 
-    internal static PlanChange Plan(JsonObject config, JsonObject control, JsonElement groupInput, JsonElement windows)
+    internal static PlanChange Plan(JsonObject config, JsonObject control, JsonElement groupInput, JsonElement windows, bool printService = false)
     {
         var groups = ReadGroups(groupInput);
         if (groups.Length == 0) throw Invalid();
@@ -360,6 +364,13 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         // registration in Task Scheduler. Keep the user's other filters.
         var groupIds = collect.Select(group => DcAuditPlan.Groups[group])
             .Where(group => !group.Channels.Any(DcCursor.AuthSmbLog)).SelectMany(group => group.EventIds).ToHashSet();
+        if (printService && collect.Contains("processes"))
+        {
+            proposed.Add(DcCursor.PrintAdmin);
+            newChannels.Add(DcCursor.PrintAdmin);
+            addedChannels |= !oldChannels.Contains(DcCursor.PrintAdmin);
+            groupIds.UnionWith(DcAuditPlan.PrintIds);
+        }
         var oldIds = effective.AllowEventIds?.ToHashSet();
         HashSet<int>? newIds = oldIds is not null ? oldIds.Union(groupIds).ToHashSet()
             // An unrestricted legacy assignment still excludes every opt-in ID.

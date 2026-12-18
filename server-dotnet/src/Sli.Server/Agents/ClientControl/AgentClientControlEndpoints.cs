@@ -74,6 +74,7 @@ public static class AgentClientControlEndpoints
                     ntlmAudit: context.Request.Headers[DcAuditPlan.NtlmAuditHeader].ToString() == "1",
                     authSmb: context.Request.Headers[DcAuditPlan.AuthSmbHeader].ToString() == "1",
                     authSmbManagement: context.Request.Headers[DcAuthSmbSettings.Header].ToString() == "1",
+                    printService: context.Request.Headers[DcAuditPlan.PrintHeader].ToString() == "1",
                     adws: context.Request.Headers[DcAuditPlan.AdwsHeader].ToString() == "1",
                     templates: context.Request.Headers[DcAuditPlan.TemplateHeader].ToString() == "1",
                     backupKey: context.Request.Headers[DcAuditPlan.BackupKeyHeader].ToString() == "1",

@@ -9,6 +9,7 @@ namespace Sli.Server.Semantic.Detections;
 // channel in its payload. Security clears already have their own QW rule.
 internal static class DcAuditEvents
 {
+    internal const string Print = "qw.dc-printnightmare";
     internal const string Adws = "qw.dc-adws-client";
     internal const string BackupKey = "qw.dc-dpapi-backup-key";
     private const string Audit = "Microsoft-Windows-Security-Auditing";
@@ -35,13 +36,38 @@ internal static class DcAuditEvents
         [4912] = new("qw.dc-user-audit-changed", "Per-user audit policy changed"),
         [4616] = new("qw.dc-time-changed", "System clock changed"),
     };
-    internal static readonly IReadOnlyDictionary<string, Rule> Rules = Events.Values.ToDictionary(x => x.Id);
+    internal static readonly IReadOnlyDictionary<string, Rule> Rules = Events.Values
+        .Append(new Rule(Print, "Suspicious print driver activity on a domain controller")).ToDictionary(x => x.Id);
+
+    private static bool PrintDriver(DetectionRow row)
+    {
+        if (row.EventId is 808 or 316)
+            return row.Channel == DcCursor.PrintAdmin && row.Provider == "Microsoft-Windows-PrintService";
+        var path = (row.EventId, row.Channel, row.Provider) switch
+        {
+            (4697, "Security", Audit) => row.Get("ServiceFileName"),
+            (7045, "System", "Service Control Manager") => row.Get("ImagePath"),
+            _ => ""
+        };
+        if (path.Length is 0 or > 1024 || path.Any(char.IsControl)) return false;
+        path = path.Trim().Replace('/', '\\');
+        // A service argument mentioning the spool directory is not its driver path.
+        if (path.StartsWith('"'))
+        {
+            int end = path.IndexOf('"', 1);
+            if (end < 0) return false;
+            path = path[1..end];
+        }
+        else if (path.IndexOf(' ') is var space && space >= 0) path = path[..space];
+        return ("\\" + path).Contains(@"\spool\drivers\", StringComparison.OrdinalIgnoreCase);
+    }
 
     internal static (string Rule, string Reason)? Match(DetectionRow row)
     {
+        if (row.Ref.Kind != "core_event" || row.Ref.Scope.PluginId != "sli.windows.ad-dc" ||
+            row.Ref.Scope.CollectionScopeId != "") return null;
+        if (PrintDriver(row)) return (Print, "dc_printnightmare");
         if (!Events.TryGetValue(row.EventId, out var rule) ||
-            row.Ref.Kind != "core_event" || row.Ref.Scope.PluginId != "sli.windows.ad-dc" ||
-            row.Ref.Scope.CollectionScopeId != "" ||
             row.Channel != (row.EventId == 104 ? "System" : "Security") ||
             row.Provider != (row.EventId is 104 or 1104 or 1108 ? Eventlog : Audit))
             return null;

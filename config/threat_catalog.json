@@ -1413,16 +1413,24 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.esc5"
+      ],
+      "attributes": [
+        "nTSecurityDescriptor",
+        "dNSHostName"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No check of permissions on PKI objects.",
-      "ru": "Нет проверки прав на объекты PKI."
-    }
+    "shown_as": {
+      "en": "ESC5 · Broad write access to PKI objects",
+      "ru": "ESC5 · Избыточные права на изменение объектов PKI"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc6",
@@ -1432,16 +1440,23 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.esc6"
+      ],
+      "attributes": [
+        "EDITF_ATTRIBUTESUBJECTALTNAME2"
+      ]
+    },
     "data_needed": [
       "ca_config"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "CA policy flags are not evaluated.",
-      "ru": "Параметры политики центра сертификации не проверяются."
-    }
+    "shown_as": {
+      "en": "ESC6 · CA accepts applicant-supplied alternative names",
+      "ru": "ESC6 · Центр сертификации принимает альтернативные имена заявителя"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc7",
@@ -1451,16 +1466,24 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.esc7"
+      ],
+      "attributes": [
+        "ManageCA",
+        "ManageCertificates"
+      ]
+    },
     "data_needed": [
       "ca_config"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "CA roles and permissions are not evaluated.",
-      "ru": "Роли и права центра сертификации не проверяются."
-    }
+    "shown_as": {
+      "en": "ESC7 · Broad CA management permissions",
+      "ru": "ESC7 · Избыточные права управления центром сертификации"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc8",
@@ -1471,15 +1494,28 @@
       "T1557.001",
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "ad_hardening.esc8"
+      ],
+      "attributes": [
+        "certsrv",
+        "windowsAuthentication",
+        "sslFlags",
+        "tokenChecking"
+      ]
+    },
     "data_needed": [
       "ca_config"
     ],
-    "shown_as": {},
-    "status": "not_covered",
+    "shown_as": {
+      "en": "ESC8 · Web enrollment lacks relay protection",
+      "ru": "ESC8 · Веб-служба выдачи сертификатов не защищена от ретрансляции"
+    },
+    "status": "partial",
     "gap": {
-      "en": "No check of endpoint protection or relay correlation.",
-      "ru": "Нет проверки защиты веб-службы и выявления пересылки."
+      "en": "Checks local IIS /certsrv on a probed CA. Separate web enrollment hosts and relay correlation are outside the probe.",
+      "ru": "Проверяется локальное приложение IIS /certsrv на опрошенном центре. Отдельные веб-серверы и корреляция ретрансляции не охвачены."
     }
   },
   {
@@ -2139,20 +2175,31 @@
     "id": "printnightmare",
     "area": "infrastructure",
     "title_en": "PrintNightmare",
-    "title_ru": "PrintNightmare",
+    "title_ru": "PrintNightmare на контроллере домена",
     "attack": [
       "T1210"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-printnightmare"
+      ],
+      "events": [
+        316,
+        808,
+        4697,
+        7045
+      ]
+    },
     "data_needed": [
+      "dc_security",
       "dc_other"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No print driver exploit detector.",
-      "ru": "Нет правила для эксплуатации уязвимости драйвера печати."
-    }
+    "shown_as": {
+      "en": "Possible PrintNightmare activity on a domain controller",
+      "ru": "Признаки PrintNightmare на контроллере домена"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "spooler",
