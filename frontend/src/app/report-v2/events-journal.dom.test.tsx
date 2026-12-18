@@ -283,7 +283,9 @@ it.each([
   [4886, { template: "User" }, "Certificate requested · template User", "Запрошен сертификат · шаблон User"],
   [4887, { template: "User" }, "Certificate issued · template User", "Выдан сертификат · шаблон User"],
   [4887, { template: "User", serial: "00AB12" }, "Certificate issued · template User · 00AB12", "Выдан сертификат · шаблон User · 00AB12"],
-  [4870, { serial: "00AB12", reason: "0" }, "Certificate revoked · 00AB12 · reason: unspecified", "Отозван сертификат · 00AB12 · причина: не указана"],
+  [4870, { serial: "00AB12", reason: "0" }, "Certificate revoked · reason: unspecified · 00AB12", "Отозван сертификат · причина: не указана · 00AB12"],
+  [4887, { template: "User", serial: "22000012345678901234567890123456780009" }, "Certificate issued · template User · 220000…0009", "Выдан сертификат · шаблон User · 220000…0009"],
+  [4870, { serial: "22000012345678901234567890123456780009", reason: "0" }, "Certificate revoked · reason: unspecified · 220000…0009", "Отозван сертификат · причина: не указана · 220000…0009"],
   [4898, { template: "User" }, "Certificate template loaded · User", "Загружен шаблон сертификата · User"],
 ] as const)("shows certificate %i details in the row and panel in both languages", async (code, certificate, en, ru) => {
   for (const locale of ["en", "ru"] as const) {
@@ -294,10 +296,12 @@ it.each([
       event_id: code, channel: "Security", journal_certificate: certificate, journal_account: requester,
     })] });
     const title = await screen.findByText(expected);
+    const full = "serial" in certificate ? expected.replace("220000…0009", certificate.serial) : expected;
+    expect(title.title).toBe(full);
     const row = within(title.closest("tr")!);
     expect(row.getByText(requester ?? "—")).toBeTruthy();
     fireEvent.click(title);
-    await waitFor(() => expect(screen.getAllByText(expected)).toHaveLength(2));
+    await waitFor(() => expect(screen.getAllByText(full)).toHaveLength(full === expected ? 2 : 1));
     expect(screen.queryByRole("link", { name: /^(User|00AB12)$/ })).toBeNull();
     cleanup();
   }
