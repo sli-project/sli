@@ -108,7 +108,6 @@ public sealed class WorkstationsV2ControlsPostgresTests
     [InlineData(@"C:\Finance\..\Windows")]
     [InlineData(@"C:\Finance\.\Bank")]
     [InlineData(@"C:\Users")]
-    [InlineData(@"C:\Users\alice")]
     [InlineData(@"C:\Finance\*")]
     [InlineData(@"C:/Finance/Bank")]
     public void Path_validator_rejects_unsafe_or_system_paths(string rawPath)
@@ -118,6 +117,8 @@ public sealed class WorkstationsV2ControlsPostgresTests
     }
 
     [Theory]
+    [InlineData(@"c:\Data\", @"C:\Data")]
+    [InlineData(@"C:\Users\alice", @"C:\Users\alice")]
     [InlineData(@"C:\Finance\Bank", @"C:\Finance\Bank")]
     [InlineData(@"c:\Finance\Bank\", @"C:\Finance\Bank")]
     [InlineData(@"C:\Users\alice\Documents\", @"C:\Users\alice\Documents")]
@@ -317,19 +318,24 @@ public sealed class WorkstationsV2ControlsPostgresTests
         host.Auth.Role = "admin";
         host.Facts.Value = AdminFacts("admin");
 
-        // Reject unsafe path via HTTP 400
-        using var badPathResp = await host.Client.PostAsync(FolderAuditsRoute,
-            JsonBody(new { station_key = stationKey, local_path = @"C:\Windows\System32" }), ct);
-        Assert.Equal(HttpStatusCode.BadRequest, badPathResp.StatusCode);
-        Assert.Equal("folder_audit_path_system_forbidden", (await ReportFixture.Body(badPathResp)).Text("error"));
+        foreach (var path in new[] { @"C:\", @"C:\Windows", @"C:\Windows\System32", @"C:\Program Files",
+                     @"C:\Program Files (x86)", @"C:\ProgramData", @"C:\Users" })
+        {
+            using var badPathResp = await host.Client.PostAsync(FolderAuditsRoute,
+                JsonBody(new { station_key = stationKey, local_path = path }), ct);
+            Assert.Equal(HttpStatusCode.BadRequest, badPathResp.StatusCode);
+            var error = await ReportFixture.Body(badPathResp);
+            Assert.Equal(path == @"C:\" ? "folder_audit_path_root_forbidden" : "folder_audit_path_system_forbidden", error.Text("error"));
+            Assert.Contains(path, error.Text("message"));
+        }
 
         // Add primary folder audit target
         using var createFolderResp = await host.Client.PostAsync(FolderAuditsRoute,
-            JsonBody(new { station_key = stationKey, local_path = @"C:\Finance\Bank\", recursive = true, audit_read = true, audit_write_delete = true, audit_permissions = true, audit_denials = true }), ct);
+            JsonBody(new { station_key = stationKey, local_path = @"C:\Finance\", recursive = true, audit_read = true, audit_write_delete = true, audit_permissions = true, audit_denials = true }), ct);
         Assert.Equal(HttpStatusCode.Created, createFolderResp.StatusCode);
         var createdFolder = await ReportFixture.Body(createFolderResp);
         string primaryTargetId = createdFolder.Text("target_id")!;
-        Assert.Equal(@"C:\Finance\Bank", createdFolder.Text("local_path"));
+        Assert.Equal(@"C:\Finance", createdFolder.Text("local_path"));
 
         // Verify AgentClientControlService / AgentClientPolicy.CheckIn delivers folder_audit_targets
         async Task<JsonObject?> CheckInWorkstationConfigAsync()
@@ -348,7 +354,7 @@ public sealed class WorkstationsV2ControlsPostgresTests
         var deliveredTargets = Assert.IsType<JsonArray>(configWithTarget?["folder_audit_targets"]);
         var delivered = Assert.Single(deliveredTargets)!.AsObject();
         Assert.Equal(primaryTargetId, delivered.Text("target_id"));
-        Assert.Equal(@"C:\Finance\Bank", delivered.Text("path"));
+        Assert.Equal(@"C:\Finance", delivered.Text("path"));
         Assert.True(delivered["recursive"]!.GetValue<bool>());
         Assert.True(delivered["audit_read"]!.GetValue<bool>());
         Assert.True(delivered["audit_write_delete"]!.GetValue<bool>());
@@ -450,10 +456,18 @@ public sealed class WorkstationsV2ControlsPostgresTests
 
         // 4. Delete exception & revoke all folder audit targets -> verify removal from CheckIn policy + audit log
         Assert.Equal(HttpStatusCode.OK, (await host.Client.DeleteAsync($"{ExceptionsRoute}/{exceptionId}", ct)).StatusCode);
+        var primaryId = Guid.Parse(primaryTargetId);
+        await Ws.Exec(owner, """
+            update public.workstation_folder_audit_targets625
+            set status = 'error', status_detail = 'depth_below_minimum' where target_id = @p0
+            """, ct, primaryId);
         string[] allTargets = [primaryTargetId, .. extraTargetIds];
         foreach (string id in allTargets)
             Assert.Equal(HttpStatusCode.OK, (await host.Client.DeleteAsync($"{FolderAuditsRoute}/{id}", ct)).StatusCode);
 
+        Assert.Equal("revoked|", await Ws.Scalar(owner, """
+            select status || '|' || status_detail from public.workstation_folder_audit_targets625 where target_id = @p0
+            """, ct, primaryId));
         var configAfterRevoke = await CheckInWorkstationConfigAsync();
         Assert.False(configAfterRevoke?.ContainsKey("folder_audit_targets") == true);
 

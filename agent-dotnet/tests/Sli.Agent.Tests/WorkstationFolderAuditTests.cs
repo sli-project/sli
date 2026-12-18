@@ -121,6 +121,7 @@ public sealed class WorkstationFolderAuditTests : IDisposable
         public string OwnerSid { get; set; } = "S-1-5-32-544";
         public string Dacl { get; set; } = "D:(A;;FA;;;BA)";
         public string Sacl { get; set; } = "S:";
+        public string EmptyReadback { get; init; } = "S:";
         public bool IsReparsePoint { get; set; }
         public uint? NativeOpenError { get; set; }
         public bool ThrowDirectoryNotFound { get; set; }
@@ -130,13 +131,22 @@ public sealed class WorkstationFolderAuditTests : IDisposable
     {
         public Dictionary<string, FakeFolderState> Folders { get; } = new(StringComparer.OrdinalIgnoreCase);
         public string PreflightResult { get; set; } = "ok";
-        public Func<JsonArray, string>? PreflightOverride { get; set; }
+        public (bool Succeeded, int AceCount, uint Status)? GlobalQuery { get; init; }
+        public string? GlobalSaclState { get; private set; }
+        public Func<string, string, IFileAuditObject>? OpenNative { get; init; }
         public List<string> OpenedPaths { get; } = [];
         public List<(string Path, string Sacl)> Writes { get; } = [];
         public Action<string, string>? OnBeforeWrite { get; set; }
         public bool FailReadback { get; set; }
 
-        public string Preflight(JsonArray roots) => PreflightOverride?.Invoke(roots) ?? PreflightResult;
+        public string Preflight(JsonArray roots) => throw new InvalidOperationException("Legacy file-audit command");
+        public string Preflight(JsonArray roots, bool describeReadErrors)
+        {
+            if (GlobalQuery is not { } query) return PreflightResult;
+            var result = GlobalFileSaclPreflight.Evaluate(query.Succeeded, query.AceCount, query.Status);
+            GlobalSaclState = result.State;
+            return result.BlockReason ?? PreflightResult;
+        }
         public Dictionary<string, int> QueryMasks(IReadOnlyCollection<string> guids) => guids.ToDictionary(g => g, _ => 3);
         public JsonObject Share(string name, string root) => throw new NotSupportedException();
         public JsonObject LocalGroups(int limit, bool allowUnresolvedSid = false) => throw new NotSupportedException();
@@ -144,6 +154,7 @@ public sealed class WorkstationFolderAuditTests : IDisposable
         public IFileAuditObject Open(string path, string root)
         {
             OpenedPaths.Add(path);
+            if (OpenNative is not null) return OpenNative(path, root);
             if (!Folders.TryGetValue(path, out var folder))
                 throw new FileAuditNativeReadException("file_audit_path_unavailable", 3);
             if (folder.ThrowDirectoryNotFound)
@@ -185,7 +196,7 @@ public sealed class WorkstationFolderAuditTests : IDisposable
                 api.OnBeforeWrite?.Invoke(path, value);
                 api.Writes.Add((path, value));
                 if (!api.FailReadback)
-                    state.Sacl = value;
+                    state.Sacl = value == "S:" ? state.EmptyReadback : value;
             }
 
             public IEnumerable<string> Children() => [];
@@ -235,7 +246,10 @@ public sealed class WorkstationFolderAuditTests : IDisposable
     [InlineData(@"C:\Windows\System32", false)]
     [InlineData(@"C:\Program Files", false)]
     [InlineData(@"C:\Program Files\Vendor", false)]
+    [InlineData(@"C:\Program Files (x86)", false)]
+    [InlineData(@"d:\PROGRAM FILES (Arm)", false)]
     [InlineData(@"C:\Program Files (x86)\Vendor", false)]
+    [InlineData(@"C:\ProgramData", false)]
     [InlineData(@"C:\ProgramData\Vendor", false)]
     [InlineData(@"C:\System Volume Information\Restore", false)]
     [InlineData(@"C:\$Recycle.Bin\S-1-5", false)]
@@ -245,7 +259,9 @@ public sealed class WorkstationFolderAuditTests : IDisposable
     [InlineData(@"C:\Finance\.", false)]
     [InlineData(@"C:\Users", false)]
     [InlineData(@"C:\Users\", false)]
-    [InlineData(@"C:\Finance", false)]
+    [InlineData(@"C:\Finance", true)]
+    [InlineData(@"C:\Data\", true)]
+    [InlineData(@"C:\Users\alice", true)]
     [InlineData(@"C:/Finance/Reports", false)]
     [InlineData(@"C:\Finance\Reports:stream", false)]
     [InlineData(@"C:\Finance\Reports", true)]
@@ -289,6 +305,88 @@ public sealed class WorkstationFolderAuditTests : IDisposable
         var single = Assert.Single(writeAces)!;
         Assert.Equal(64, single["flags"]!.GetValue<int>()); // None | SuccessfulAccess
         Assert.Equal(WorkstationFolderAudit.WriteDeleteRightsMask, single["mask"]!.GetValue<int>());
+    }
+
+    [Theory]
+    [InlineData(false, 0, 2, "absent", "active", null)]
+    [InlineData(true, 0, 0, "absent", "active", null)]
+    [InlineData(true, 1, 0, "present", "gpo_conflict", "global_sacl_present")]
+    [InlineData(false, 0, 5, "unknown", "error", "global_sacl_unknown")]
+    public void WorkstationPreflightOnlyOpensFoldersWhenGlobalSaclIsAbsent(
+        bool succeeded, int aceCount, int status, string state, string expectedStatus, string? detail)
+    {
+        const string path = @"C:\Data";
+        var api = new FakeFileAuditApi { GlobalQuery = (succeeded, aceCount, (uint)status) };
+        api.Folders[path] = new FakeFolderState();
+        var manager = new WorkstationFolderAuditManager(_dir, _files, api);
+        var policy = WorkstationAgentPolicy(new JsonArray(TargetJson(path: path)));
+        var row = Assert.Single(manager.Reconcile(policy, Helpers.Now))!;
+        Assert.Equal(state, api.GlobalSaclState);
+        Assert.Equal(expectedStatus, row["status"]!.ToString());
+        Assert.Equal(detail, row["detail"]?.ToString());
+        if (state == "absent")
+            Assert.Equal(path, Assert.Single(api.Writes).Path);
+        else
+            Assert.Empty(api.OpenedPaths);
+    }
+
+    [Theory]
+    [InlineData("S:AI", true)]
+    [InlineData("S:P", false)]
+    [InlineData("S:(AU;SA;FA;;;BA)", false)]
+    public void RestoreOnlyReleasesOwnershipForEquivalentEmptySacl(string readback, bool restored)
+    {
+        const string path = @"C:\Data";
+        var api = new FakeFileAuditApi();
+        api.Folders[path] = new FakeFolderState { EmptyReadback = readback };
+        var manager = new WorkstationFolderAuditManager(_dir, _files, api);
+        var policy = WorkstationAgentPolicy(new JsonArray(TargetJson(path: path)));
+        Assert.Equal("active", Assert.Single(manager.Reconcile(policy, Helpers.Now))!["status"]!.ToString());
+        manager.Reconcile(WorkstationAgentPolicy(), Helpers.Now.AddMinutes(1));
+        Assert.Equal(readback, api.Folders[path].Sacl);
+        var targets = JsonNode.Parse(File.ReadAllText(Path.Combine(_dir, "workstation-folder-audit.json")))!["targets"]!;
+        if (restored)
+            Assert.Empty(targets.AsObject());
+        else
+            Assert.Equal("conflict", targets[path]!["phase"]!.ToString());
+    }
+
+    [WindowsAdminFact]
+    [SupportedOSPlatform("windows")]
+    public void WorkstationRestoresNativeTempFolderSaclOnRemoval()
+    {
+        string path = Directory.CreateDirectory(Path.Combine(_dir, "Data")).FullName;
+        var native = new NativeFileAuditApi();
+        JsonObject ReadFolder()
+        {
+            using var folder = native.Open(path, path);
+            return folder.Describe();
+        }
+
+        var before = ReadFolder();
+        var api = new FakeFileAuditApi { OpenNative = native.Open, GlobalQuery = (false, 0, 2) };
+        var manager = new WorkstationFolderAuditManager(_dir, _files, api);
+        var policy = WorkstationAgentPolicy(new JsonArray(TargetJson(path: path)));
+        var row = Assert.Single(manager.Reconcile(policy, Helpers.Now))!;
+        Assert.Equal("active", row["status"]!.ToString());
+        var applied = ReadFolder();
+
+        manager.Reconcile(WorkstationAgentPolicy(), Helpers.Now.AddMinutes(1));
+        var restored = ReadFolder();
+        foreach (string key in new[] { "object_id", "dacl", "owner_sid", "sacl_protected" })
+        {
+            Assert.Equal(before[key]!.ToString(), applied[key]!.ToString());
+            Assert.Equal(before[key]!.ToString(), restored[key]!.ToString());
+        }
+        static string AuditEntries(JsonObject row)
+        {
+            var sddl = row["sacl"]!.ToString();
+            var start = sddl.IndexOf('(');
+            return start < 0 ? "" : sddl[start..];
+        }
+        Assert.NotEqual(AuditEntries(before), AuditEntries(applied));
+        Assert.Equal(AuditEntries(before), AuditEntries(restored));
+        Assert.Empty(JsonNode.Parse(File.ReadAllText(Path.Combine(_dir, "workstation-folder-audit.json")))!["targets"]!.AsObject());
     }
 
     [Fact]

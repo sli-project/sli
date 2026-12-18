@@ -455,7 +455,8 @@ public static class ProblemPresentation
                 if (parameters[key] is null) foreach (string fragment in fragments) template = template.Replace(fragment, "");
             message["text"] = Render(template, parameters);
         }
-        if (suffix == "what" && !IsDcCatalogFinding(rule) && !CatalogDetection(rule) && rule is not ("semantic.qw.agent-tamper" or "semantic.qw.dc-dpapi-backup-key") && rule is not ("semantic.qw.kerberoasting" or "semantic.qw.asrep-roasting") && (!password || string.IsNullOrWhiteSpace(ProblemJson.Text(message["text"])))) {
+        if (suffix == "what" && !IsDcCatalogFinding(rule) && !CatalogDetection(rule) && rule is not ("semantic.qw.agent-tamper" or "semantic.qw.dc-dpapi-backup-key"
+            or "semantic.qw.dc-adminsdholder" or "semantic.qw.dc-sid-history" or "semantic.qw.dc-shadow-credentials" or "semantic.qw.dc-laps-read") && rule is not ("semantic.qw.kerberoasting" or "semantic.qw.asrep-roasting") && (!password || string.IsNullOrWhiteSpace(ProblemJson.Text(message["text"])))) {
             string rendered = ProblemJson.Text(message["text"]);
             var facts = new[] { "actor", "account", "computer", "source", "count", "time" }
                 .Where(key => parameters[key] is not null && !rendered.Contains(parameters[key]!.ToString(), StringComparison.Ordinal))
@@ -564,6 +565,10 @@ public static class ProblemPresentation
             case "semantic.qw.dc-adws-client":
                 if (technical) row["queue_fact"] = RuleMessage(finding, "what", language, access)["text"]?.DeepClone();
                 return;
+            case "semantic.qw.dc-adminsdholder":
+            case "semantic.qw.dc-sid-history":
+            case "semantic.qw.dc-shadow-credentials":
+            case "semantic.qw.dc-laps-read":
             case "semantic.qw.dc-dpapi-backup-key":
                 if (technical && actor is not null && parameters["target"] is not null && source is not null)
                     row["queue_fact"] = RuleMessage(finding, "what", language, access)["text"]?.DeepClone();

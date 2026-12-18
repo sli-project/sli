@@ -45,8 +45,6 @@ public static class WorkstationFolderAudit
     private static readonly HashSet<string> BlockedTopLevel = new(StringComparer.OrdinalIgnoreCase)
     {
         "Windows",
-        "Program Files",
-        "Program Files (x86)",
         "ProgramData",
         "System Volume Information",
         "$Recycle.Bin",
@@ -146,6 +144,11 @@ public static class WorkstationFolderAudit
             reason = "unc_not_allowed";
             return false;
         }
+        if (rawPath.Length >= 2 && char.IsAsciiLetter(rawPath[0]) && rawPath[1] == ':' && rawPath.TrimEnd('\\').Length == 2)
+        {
+            reason = "root_drive_blocked";
+            return false;
+        }
         if (!DrivePathPattern.IsMatch(rawPath))
         {
             reason = "invalid_drive_path";
@@ -157,15 +160,8 @@ public static class WorkstationFolderAudit
             return false;
         }
 
-        var trimmed = rawPath.Length > 3 ? rawPath.TrimEnd('\\') : rawPath;
-        if (trimmed.Length <= 3)
-        {
-            reason = "root_drive_blocked";
-            return false;
-        }
-
-        var segments = trimmed[3..].Split('\\');
-        if (segments.Length == 0 || segments.Any(segment => segment.Length == 0))
+        var segments = rawPath.TrimEnd('\\')[3..].Split('\\');
+        if (segments.Any(string.IsNullOrWhiteSpace))
         {
             reason = "empty_path_segment";
             return false;
@@ -175,7 +171,7 @@ public static class WorkstationFolderAudit
             reason = "traversal_not_allowed";
             return false;
         }
-        if (BlockedTopLevel.Contains(segments[0]))
+        if (BlockedTopLevel.Contains(segments[0]) || segments[0].StartsWith("Program Files", StringComparison.OrdinalIgnoreCase))
         {
             reason = "blocked_system_path";
             return false;
@@ -183,11 +179,6 @@ public static class WorkstationFolderAudit
         if (segments.Length == 1 && segments[0].Equals("Users", StringComparison.OrdinalIgnoreCase))
         {
             reason = "blocked_users_root";
-            return false;
-        }
-        if (segments.Length < 2)
-        {
-            reason = "depth_below_minimum";
             return false;
         }
 
