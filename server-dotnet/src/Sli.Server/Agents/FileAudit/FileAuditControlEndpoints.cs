@@ -28,6 +28,8 @@ public static class FileAuditControlEndpoints
                 return await FileServerSpnControl.ChangeAsync(db, tx, body, principal, permissions,
                     context.RequestServices.GetRequiredService<IAgentControlAudit>(), ct);
             }
+            if (body["action"]?.ToString() == "accept_current")
+                return await service.AcceptCurrent(db,tx,body,principal,access,ct);
             if (body.ContainsKey("agents")) return await service.Batch(db,tx,body,principal,access,ct);
             if (body.ContainsKey("collection_scope_ids")) return await service.ChangeResources(db,tx,body,principal,access,ct);
             if (body.ContainsKey("collection_scope_id")) return await service.CheckResource(db,tx,body,principal,access,ct);

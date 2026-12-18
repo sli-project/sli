@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import { Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, type TableColumn } from "../../design-system";
+import { Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, useOverlays, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { formatDate, formatDateTime } from "../../shared/date-time";
@@ -94,6 +94,39 @@ function checkedAt(time: string | undefined | null, timeZone: string, options: {
   return formatted === EMPTY_VALUE ? undefined : formatted;
 }
 
+function AcceptFileAudit({ agentId, name, revision, status }: {
+  agentId: string; name: string; revision: number; status: Awaited<ReturnType<typeof api.fileAuditStatus>>;
+}) {
+  const client = useQueryClient();
+  const { openModal, closeModal } = useOverlays();
+  const accept = useMutation({
+    mutationFn: (body: Record<string, unknown>) => api.agentAction("file-audit", body),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ["setup-status"] });
+      void client.invalidateQueries({ queryKey: ["file-audit-status", agentId] });
+    },
+  });
+  const label = t("file-audit.resources.acceptCurrent");
+  return <>
+    <Button disabled={accept.isPending || accept.isSuccess} onClick={() => openModal({
+      title: label,
+      body: <><p>{t("file-audit.resources.confirmCurrent", { server: name })}</p>
+        <ul>{Object.entries(status.folders).map(([scope, path]) => <li key={scope}>{path}</li>)}</ul></>,
+      footer: <><Button onClick={closeModal}>{t("agents.cancel")}</Button>
+        <Button type="submit" variant="primary">{label}</Button></>,
+      onSubmit: event => {
+        event.preventDefault();
+        closeModal();
+        accept.mutate({ agent_id: agentId, expected_revision: revision,
+          action: "accept_current", command_id: status.command.command_id, confirm: true });
+      },
+    })}>{label}</Button>
+    {accept.isError ? <span role="alert">{t("file-audit.resources.commandFailed", {
+      server: name, reason: t("file-audit.screen.audit_failed"),
+    })}</span> : null}
+  </>;
+}
+
 /** Each area keeps its health result independent of the other requests. */
 export function SystemStatusPage() {
   const access = useEffectiveAccess();
@@ -117,7 +150,7 @@ export function SystemStatusPage() {
     enabled: !!notifications.data?.can_configure && notifications.data.channels.some((channel) => channel.kind === "telegram" && channel.enabled) });
   const collection = setup.data?.agent_collection;
   const unnamed = canViewAgents ? collection?.items.filter((agent) => !agent.name.trim()
-    && (agent.data_gaps?.length || agent.file_audit_sequence_gap || agent.dc_dropped_packets)) ?? [] : [];
+    && (agent.data_gaps?.length || agent.file_audit_sequence_gap || agent.file_audit_blocked || agent.file_audit_recovery || agent.dc_dropped_packets)) ?? [] : [];
   const identities = useQueries({ queries: unnamed.map(({ id }) => ({
     queryKey: ["system-status-gap-agent", id], queryFn: () => api.agents(id), retry: false, staleTime: 60_000,
   })) });
@@ -128,6 +161,12 @@ export function SystemStatusPage() {
   }));
   const health = collection && { ...collection, items: collection.items.map((agent) =>
     ({ ...agent, name: agent.name.trim() || names.get(agent.id) || "" })) };
+  const blocked = canViewAgents && (access?.platform_owner || access?.subject?.coarse_role === "admin")
+    ? health?.items.filter(agent => agent.file_audit_blocked) ?? [] : [];
+  const auditStatuses = useQueries({ queries: blocked.map(agent => ({
+    queryKey: ["file-audit-status", agent.id, agent.policy_revision, access?.subject?.id, access?.evaluated_at_utc],
+    queryFn: () => api.fileAuditStatus(agent.id), ...options,
+  })) });
   const domains = setup.data?.domains ?? [];
   const adIssues: StatusRow[] = (setup.data?.ad_snapshot_issues ?? []).map((issue) => {
     const sections = issue.sections.filter((section) => Object.hasOwn(adSections, section))
@@ -154,7 +193,20 @@ export function SystemStatusPage() {
     const name = agent.name || t("agents.enrollmentReason.unknownComputer");
     const href = `/app/agents?agent_id=${encodeURIComponent(agent.id)}`;
     const gap = agent.file_audit_sequence_gap;
+    const recovered = agent.file_audit_recovery;
+    const status = auditStatuses[blocked.indexOf(agent)]?.data;
+    const conflict = status && Object.values(status.scopes).find(scope => scope.state === "blocked"
+      && ["policy_blocked", "restore_conflict"].includes(scope.reason_code));
     return [
+      ...(recovered ? [{ id: `${agent.id}:file-audit-recovered`, name,
+        nameDetails: <> · {t("systemStatus.fileAudit")} · {recovered.object_id}</>,
+        checked: formatDateTime(recovered.observed_at_utc, timeZone, { seconds: true }),
+        state: t("agents.auditManagement.restored") }] : []),
+      ...(status?.can_accept_current && conflict ? [{ id: `${agent.id}:file-audit-conflict`, name,
+        nameDetails: <> · {t("systemStatus.fileAudit")}</>,
+        checked: checkedAt(status.reported_at, timeZone),
+        state: t(conflict.reason_code === "restore_conflict" ? "file-audit.resources.restoreConflict" : "file-audit.resources.policyBlocked"),
+        action: <AcceptFileAudit key={status.command.command_id} agentId={agent.id} name={name} revision={agent.policy_revision} status={status}/> }] : []),
       ...(agent.dc_dropped_packets && agent.dc_dropped_packets > 0 ? [{ id: `${agent.id}:dc-dropped`, name, checked: lastCheck,
         state: t("systemStatus.dcDroppedPackets", { count: agent.dc_dropped_packets }), action: canViewAgents ? agentLink(href) : null }] : []),
       ...(gap ? [{ id: `${agent.id}:file-audit-gap`, name, nameDetails: <> · <span>{t("systemStatus.fileAudit")}</span></>, checked: lastCheck,

@@ -540,6 +540,100 @@ public sealed class FileAuditManagerTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ABlockedUnassignCanFinishWithoutWritingTheRestoredOrAcceptedFolder(bool accept)
+    {
+        var api = new FakeFileApi(_dir);
+        var audit = new FakeAudit();
+        var manager = new FileAuditManager(_dir, _files, api);
+        manager.Acknowledge(manager.Reconcile(Policy(Request()), audit, Helpers.Now).Report!);
+        api.Object.Row["sacl"] = "S:foreign";
+        var blocked = manager.Reconcile(Policy(Request("restore","blocked")), audit, Helpers.Now).Report!;
+        Assert.Equal("restore_conflict", blocked["scopes"]![0]!["reason_code"]!.ToString());
+        manager.Acknowledge(blocked);
+        var retry = Request("restore","retry");
+        if (accept) retry["accept_after"] = "blocked";
+        else api.Object.Row["sacl"] = "S:old";
+        var restored = manager.Reconcile(Policy(retry), audit, Helpers.Now).Report!;
+        Assert.Equal("ok", restored["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.False(restored["ownership_remaining"]!.GetValue<bool>());
+        Assert.Equal(accept ? null : "1:2:3", restored["recovered_object_id"]?.ToString());
+        Assert.Equal(accept ? "S:foreign" : "S:old", api.Object.Row["sacl"]!.ToString());
+        Assert.Equal(1, api.Writes);
+        var restarted = new FileAuditManager(_dir, _files, api);
+        Assert.True(JsonNode.DeepEquals(restored, restarted.Reconcile(Policy(retry), audit, Helpers.Now).Report));
+        restarted.Acknowledge(restored);
+        Assert.Null(restarted.Reconcile(Policy(retry), audit, Helpers.Now).Report);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("sacl")]
+    [InlineData("owner_sid")]
+    [InlineData("dacl")]
+    [InlineData("object_id")]
+    [InlineData("mask")]
+    [InlineData("legacy")]
+    public void DcConflictRequiresTheEntireOriginalOrOneExplicitAcceptance(string? changed)
+    {
+        var audit = AuditForFilePolicy(out var windows);
+        var api = new FakeFileApi(_dir) { Windows = windows, GlobalQuery = (true, 0, 0) };
+        var row = api.Object.Row;
+        row["sacl"] = "";
+        string[] groups = ["logons", "policy_changes"];
+        foreach (var item in DcAuditPlan.Requirements(groups)) windows.Values[item.Guid] = item.Mask;
+        var original = new Dictionary<string, int>(windows.Values);
+        var policy = Policy(null);
+        var dc = policy with { AdDc = new JsonObject(), Control = policy.Control with { DcAuditGroups = groups } };
+        JsonObject Run(string action, string id, string? acceptAfter = null)
+        {
+            var request = Request(action, id);
+            if (acceptAfter is not null) request["accept_after"] = acceptAfter;
+            var manager = new FileAuditManager(_dir, _files, api);
+            var report = manager.Reconcile(dc with { FileAuditRequest = request }, audit, Helpers.Now).Report!;
+            manager.Acknowledge(report);
+            return report;
+        }
+
+        Assert.Equal("verified", Run("apply", "first")["scopes"]![0]!["state"]!.ToString());
+        row["sacl"] = "S:foreign";
+        Assert.Equal("restore_conflict", Run("restore", "foreign")["scopes"]![0]!["reason_code"]!.ToString());
+        foreach (var pair in original) windows.Values[pair.Key] = pair.Value;
+        row["sacl"] = "S:AI";
+        if (changed == "mask") windows.Values[FileAuditPolicy.Parse(Config()).RequiredMasks().Keys.First()] = 1;
+        else if (changed == "legacy")
+        {
+            var path = Path.Combine(_dir, "state.json");
+            var state = JsonNode.Parse(_files.ReadAll(path)!)!.AsObject();
+            state.Remove("original_masks");
+            state["objects"]![@"C:\synthetic"]!.AsObject().Remove("security_hash");
+            _files.WriteAtomic(path, CanonicalJson.ToBytes(state));
+        }
+        else if (changed is not null) row[changed] = changed == "owner_sid" ? "S-1-5-19" : "S:foreign";
+        var expected = row.DeepClone();
+        var expectedMasks = new Dictionary<string, int>(windows.Values);
+        var retry = Run("apply", "retry");
+        if (changed is not null)
+        {
+            Assert.Equal("blocked", retry["scopes"]![0]!["state"]!.ToString());
+            Assert.Null(retry["recovered_object_id"]);
+            Assert.Equal(1, api.Writes);
+            Assert.All(expectedMasks, pair => Assert.Equal(pair.Value, windows.Values[pair.Key]));
+            retry = Run("apply", "accept", "retry");
+            Assert.Null(retry["recovered_object_id"]);
+        }
+        else Assert.Equal("1:2:3", retry["recovered_object_id"]!.ToString());
+        Assert.Equal("ok", retry["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.Equal(2, api.Writes);
+        var restored = Run("restore", "last");
+        Assert.Equal("ok", restored["scopes"]![0]!["reason_code"]!.ToString());
+        Assert.False(restored["ownership_remaining"]!.GetValue<bool>());
+        Assert.True(JsonNode.DeepEquals(expected, row));
+        Assert.All(expectedMasks, pair => Assert.Equal(pair.Value, windows.Values[pair.Key]));
+    }
+
+    [Theory]
     [InlineData("S:AI(AU;SA;FR;;;SY)")]
     [InlineData("S:AI")]
     public void ForeignRootSaclAfterApplyBlocksRestoreBeforeWriting(string foreign)

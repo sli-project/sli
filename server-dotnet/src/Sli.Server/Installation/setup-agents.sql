@@ -28,6 +28,11 @@ with latest_audit as materialized (
 select a.id::text, a.host_id::text, a.instance_name, a.status, a.last_seen,
        a.created_at, a.assigned_modules, a.collection_policy, a.registration_host_name, a.machine_role,
        a.policy_revision, a.applied_policy_revision, a.applied_collection_state,
+       a.file_audit->'last_recovery' as file_audit_recovery,
+       a.file_audit #>> '{request,command,action}' in ('apply','restore')
+           and a.file_audit #>> '{request,config,source_kind}' is distinct from 'workstation'
+           and jsonb_path_exists(a.file_audit, '$.scopes.* ? (@.state == "blocked" && (@.reason_code == "restore_conflict" || @.reason_code == "policy_blocked"))')
+           as file_audit_blocked,
        a.windows_audit, a.rights_probe->'eventlog_diagnostics' as eventlog_diagnostics,
        a.rights_probe->'dc_audit_client_v1' as dc_audit_client_v1,
        dc.id as server_id,dc.hostname as canonical_host_name,a.rights_probe ? 'identity_conflict' as identity_conflict,

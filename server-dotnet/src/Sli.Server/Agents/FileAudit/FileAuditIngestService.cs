@@ -121,6 +121,8 @@ internal sealed class FileAuditIngestService
 
         if (MergeReceipts(state, command, receipts, observedAt, check))
         {
+            if (report["recovered_object_id"] is JsonValue recovered)
+                state["last_recovery"] = new JsonObject { ["object_id"]=recovered.DeepClone(), ["observed_at_utc"]=observedAt };
             if (!check)
                 state["may_own_audit"] = resourceRestore && state["permissions_retained"] is JsonObject { Count: > 0 }
                     ? JsonValue.Create(true) : report["ownership_remaining"]!.DeepClone();

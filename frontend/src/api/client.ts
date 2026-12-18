@@ -1313,6 +1313,8 @@ export type AgentCollectionHealth = {
     collection_interval_seconds?: number;
     data_gaps?: Array<{ module_id?: string; channel?: string; from_utc: string; to_utc: string }>;
     dc_dropped_packets?: number;
+    file_audit_recovery?: { object_id: string; observed_at_utc: string };
+    file_audit_blocked?: boolean;
     file_audit_sequence_gap?: { from_sequence: string; to_sequence: string; accepted_at: string };
     completeness?: AgentCollectionCompleteness & { last_accepted_gap_at: string | null };
     state: "current" | "error" | "waiting" | "lagging" | "unknown" | "paused" | "disabled";
@@ -2436,6 +2438,10 @@ export const api = {
     requestMutation<{ policy_revision: number; status: "saved" }>("/api/v1/admin/agents/audit-plan/apply", "POST", body),
   agentSequenceRecovery: (agentId: string) => request<{ gaps: AgentSequenceGap[]; truncated: boolean; recovery_preview: AgentSequenceRecoveryPreview }>(`/api/v1/admin/agents/sequence-recovery?agent_id=${encodeURIComponent(agentId)}`),
   acceptAgentSequenceGap: (agentId: string, observationIds: string[], previewToken: string) => requestMutation<{ status: "authorized"; agent_id: string; observation_ids: string[]; preview_token: string }>("/api/v1/admin/agents/sequence-recovery", "POST", { agent_id: agentId, observation_ids: observationIds, preview_token: previewToken, confirm_loss: true }),
+  fileAuditStatus: (agentId: string) => request<{
+    command: { command_id: string }; can_accept_current: boolean; folders: Record<string, string>;
+    scopes: Record<string, { state: string; reason_code: string }>; reported_at: string;
+  }>(`/api/v1/admin/agents/file-audit?agent_id=${encodeURIComponent(agentId)}`),
   refreshFileAuditCatalogs: () => requestMutation("/api/v1/admin/agents/file-audit/catalog", "POST", {}),
   fileAuditAccounts: (q: string, sids: string[]) =>
     requestMutation<{ items: Array<{ sid: string; name: string }> }>("/api/v1/admin/agents/file-audit/accounts", "POST", { q, sids }),

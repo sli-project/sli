@@ -57,12 +57,51 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
         return AgentControlJson.Element(new JsonObject {
             ["command"]=command.DeepClone(),["state"]=retryPending ? JsonValue.Create("pending") : state["state"]!.DeepClone(),
             ["scopes"]=scopes.DeepClone(),["folders"]=folders,
+            ["can_accept_current"]=CanAccept(state),
             ["check_agent_requirement"] = serverCheck && !retryPending && incompatible is not null
                 ? FileAuditResult.CheckAgentRequirement(failedVersion) : null,
             ["reported_at"]=state["reported_at"]?.DeepClone(),["may_own_audit"]=state["may_own_audit"]!.DeepClone(),
             ["last_event"]=JsonRead.TryString(lastEvent?["collection_scope_id"],out var eventScope) && scopeIds.Contains(eventScope) ? lastEvent!.DeepClone() : null
         });
     }
+    private static bool CanAccept(JsonObject state) =>
+        state["request"]?["config"]?["source_kind"]?.ToString() != "workstation"
+        && state["request"]?["command"]?["action"]?.ToString() is "apply" or "restore"
+        && state["scopes"] is JsonObject scopes && scopes.Any(pair => pair.Value?["state"]?.ToString() == "blocked"
+            && pair.Value["reason_code"]?.ToString() is "restore_conflict" or "policy_blocked");
+
+    public async Task<JsonElement> AcceptCurrent(NpgsqlConnection db, NpgsqlTransaction tx, JsonObject body,
+        Principal principal, CapabilityDecisionSet access, CancellationToken ct)
+    {
+        if (!JsonRead.HasExactly(body,"action","agent_id","expected_revision","command_id","confirm")
+            || !Flag(body["confirm"]) || !JsonRead.TryString(body["command_id"],out var priorId)) throw Invalid();
+        var id = AgentControlJson.Id(JsonSerializer.SerializeToElement(body["agent_id"]));
+        var agent = await Lock(db,tx,id,ct);
+        var revision = Revision(agent,body["expected_revision"]);
+        if (agent["file_audit"] is not JsonObject state || !CanAccept(state)
+            || state["request"]?["command"] is not JsonObject prior || S(prior["command_id"]) != priorId)
+            throw new AgentControlException("file_audit_resource_conflict",409);
+
+        // Retry only the locked request, including a restore whose assignment is already gone.
+        var cmd = prior.DeepClone().AsObject();
+        cmd["command_id"] = Guid.NewGuid().ToString("D");
+        cmd["policy_revision"] = revision.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var config = state["request"]!["config"]!;
+        var retry = new JsonObject { ["agent_id"]=id.ToString(), ["expected_revision"]=revision-1,
+            ["command"]=cmd, ["config"]=config.DeepClone() };
+        if (S(cmd["action"]) == "apply")
+        {
+            var active = AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(),FileAuditPolicy.ModuleId);
+            if (!Flag(active?["enabled"]) || !JsonNode.DeepEquals(active?["config"]?["roots"],config["roots"]))
+                throw new AgentControlException("file_audit_resource_conflict",409);
+            retry["enabled"] = true;
+            retry["activate_collection"] = true;
+        }
+        var resource = state["permissions_retained"] is JsonObject retained
+            ? new ResourceChange(null,retained) : null;
+        return await Enqueue(db,tx,retry,principal,access,ct,resource,priorId);
+    }
+
     public async Task<JsonElement> Batch(NpgsqlConnection db,NpgsqlTransaction tx,JsonObject body,Principal principal,CapabilityDecisionSet access,CancellationToken ct)
     {
         var keys=body.Select(p=>p.Key).ToHashSet(StringComparer.Ordinal); string[] required=["agents","config","action","enabled"];
@@ -263,7 +302,7 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
         CapabilityDecisionSet access,CancellationToken ct) => Enqueue(db,tx,body,principal,access,ct,null);
 
     private async Task<JsonElement> Enqueue(NpgsqlConnection db,NpgsqlTransaction tx,JsonObject body,Principal principal,
-        CapabilityDecisionSet access,CancellationToken ct, ResourceChange? resource)
+        CapabilityDecisionSet access,CancellationToken ct, ResourceChange? resource, string? acceptAfter = null)
     {
         if(JsonRead.HasExactly(body,"agent_id","expected_revision","enabled") && IsBool(body["enabled"]) && !Flag(body["enabled"]))
             return await DisablePermissions(db,tx,body,principal,access,ct);
@@ -324,6 +363,7 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
                 }
             }
             request=new JsonObject { ["config"]=config.DeepClone(),["command"]=cmd.DeepClone() };
+            if (acceptAfter is not null) request["accept_after"]=acceptAfter;
             if(CanonicalJson.Length(request)>48*1024) throw new ArgumentException();
             var proposed=(JsonObject)agent.DeepClone(); proposed["file_audit"]=new JsonObject { ["request"]=request.DeepClone() };
             if(CanonicalJson.Length(AgentModuleAssignmentService.CheckIn(proposed,modules,revision))>60*1024-1024) throw new ArgumentException();
@@ -341,6 +381,8 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
         await using(var insert=new NpgsqlCommand("select sli_plugin_file_audit.enqueue_audit(@agent,@source,@config::jsonb,@command::jsonb,@kind,@actor)",db,tx))
         { insert.Parameters.AddWithValue("agent",id);insert.Parameters.AddWithValue("source",Source(agent));insert.Parameters.AddWithValue("config",config.ToJsonString());insert.Parameters.AddWithValue("command",cmd.ToJsonString());insert.Parameters.AddWithValue("kind",principal.Type);insert.Parameters.AddWithValue("actor",principal.Id);await insert.ExecuteNonQueryAsync(ct); }
         var state=new JsonObject { ["request"]=request,["state"]="pending",["scopes"]=new JsonObject(),["may_own_audit"]=owned || removeAssignment || action=="apply" };
+        if (prior["last_recovery"] is JsonObject recovery) state["last_recovery"]=recovery.DeepClone();
+        if (acceptAfter is not null) state["previous_resource_command"]=CommandReference(priorRequest!["command"]!.AsObject());
         if (prior["last_event"] is JsonObject lastEvent && JsonNode.DeepEquals(config["roots"],priorRequest?["config"]?["roots"]))
             state["last_event"]=lastEvent.DeepClone();
         if (permissionsScope is not null)
@@ -376,6 +418,11 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
         { update.Parameters.AddWithValue("state",state.ToJsonString());update.Parameters.AddWithValue("revision",revision);update.Parameters.AddWithValue("modules",modules.ToJsonString());update.Parameters.AddWithValue("id",id);await update.ExecuteNonQueryAsync(ct); }
         var details=new JsonObject { ["command_id"]=S(cmd["command_id"]),["command_action"]=action,["policy_sha256"]=Packets.Digest(config),["revision"]=revision }; if(activate) details["activate_collection"]=true;
         if(removeAssignment) details["remove_assignment"]=true;
+        if (acceptAfter is not null)
+        {
+            details["accept_current"]=true;
+            details["previous_command_id"]=acceptAfter;
+        }
         await audit.AppendAsync(db,tx,"file_audit_command",$"{principal.Type}:{principal.Id}",id.ToString(),details,ct);
         return JsonSerializer.SerializeToElement(new { policy_revision=revision,command_id=S(cmd["command_id"]),state="pending" });
     }

@@ -10549,6 +10549,8 @@ export const en: Record<MessageKey, string> = {
   "file-audit.resources.managementOff": "Windows audit management is disabled for this agent",
   "file-audit.resources.shareUnavailable": "Could not verify the SMB share and its folder",
   "file-audit.resources.entriesUnavailable": "Could not read or verify the folder audit entries",
+  "file-audit.resources.acceptCurrent": "Accept current state and retry",
+  "file-audit.resources.confirmCurrent": "Use the current folder audit entries and Windows audit settings on {server} as the new original and retry the change?",
   "file-audit.resources.restoreConflict": "Folder audit entries changed outside SLI",
   "file-audit.resources.restoreIncomplete": "Could not finish restoring the folder audit entries",
   "file-audit.resources.policyBlocked": "Windows blocked changes to audit policy",

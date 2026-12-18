@@ -100,7 +100,12 @@ public static class FileAuditResult
     private static bool Validate(JsonObject body,JsonObject input,JsonObject command)
     {
         var config=AgentFileAuditPolicy.Parse(input).Value; if(!FileAuditCommand.Valid(command,config)) return false;
-        if(!JsonRead.HasExactly(body,"contract_id","command_id","policy_revision","action","observed_at_utc","scopes","snapshots","ownership_remaining") || !Text(body["contract_id"],out var contract) || contract!="sli.file-audit.audit-result.v1"
+        bool recovery = body.ContainsKey("recovered_object_id");
+        if (recovery && (config["source_kind"]?.ToString()=="workstation" || S(command["action"])=="check"
+            || !SafeText(body["recovered_object_id"],32)
+            || !Regex.IsMatch(S(body["recovered_object_id"]), @"\A[0-9]{1,10}:[0-9]{1,10}:[0-9]{1,10}\z"))) return false;
+        if(!JsonRead.HasExactly(body,["contract_id","command_id","policy_revision","action","observed_at_utc","scopes","snapshots","ownership_remaining",
+                .. recovery ? new[] { "recovered_object_id" } : Array.Empty<string>()]) || !Text(body["contract_id"],out var contract) || contract!="sli.file-audit.audit-result.v1"
             || new[]{"command_id","policy_revision","action"}.Any(k=>!JsonNode.DeepEquals(body[k],command[k])) || !Bool(body["ownership_remaining"]) || !Utc(body["observed_at_utc"])
             || body["scopes"] is not JsonArray scopes || scopes.Count is < 1 or > 100 || body["snapshots"] is not JsonArray snapshots || snapshots.Count>1 || CanonicalJson.Length(body)>128*1024) return false;
         var selected=command["collection_scope_ids"]!.AsArray().Select(S).ToHashSet(StringComparer.Ordinal); var seen=new HashSet<string>(StringComparer.Ordinal);
