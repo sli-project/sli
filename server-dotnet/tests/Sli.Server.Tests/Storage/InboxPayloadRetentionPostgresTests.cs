@@ -207,7 +207,14 @@ public sealed class InboxPayloadRetentionPostgresTests
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var now = DateTime.UtcNow.AddDays(7).AddMinutes(-5);
         var cycles = new List<JsonObject>();
+        var startupPauses = new List<TimeSpan>();
         var worker = new StorageLifecycleWorker(runtime, state.Files, () => now, delay: async (wait, token) => {
+            // Receipt batches yield to intake before the first cycle finishes.
+            if (cycles.Count == 0) {
+                startupPauses.Add(wait);
+                now = now.Add(wait);
+                return;
+            }
             if (cycles.Count == 2) { stop.Cancel(); return; }
             Assert.Equal(TimeSpan.FromMinutes(15), wait);
             Assert.Equal(3, await Count(db, "true", token));
@@ -218,7 +225,12 @@ public sealed class InboxPayloadRetentionPostgresTests
             now = now.Add(wait);
         });
 
-        Assert.Equal(0, await worker.RunAsync(new(), cycles.Add, stop.Token));
+        Assert.Equal(0, await worker.RunAsync(new(), line => {
+            if (line["contract"]?.ToString() != "sli.storage-lifecycle-progress.v1")
+                cycles.Add(line);
+        }, stop.Token));
+        Assert.NotEmpty(startupPauses);
+        Assert.All(startupPauses, pause => Assert.Equal(StorageLifecycleWorker.ReceiptPause, pause));
         Assert.Collection(cycles, startup => {
             Assert.Equal("ok", startup["status"]?.ToString());
             Assert.Equal(backlog, LifecycleJson.Number(startup, "inbox_rows_deleted"));
