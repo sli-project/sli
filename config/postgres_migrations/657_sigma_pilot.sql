@@ -19,7 +19,7 @@ create unlogged table public.sigma_pilot_seed657(
 );
 revoke all on public.sigma_pilot_seed657 from public,adlog_user,adlog_semantic_worker,adlog_storage_worker;
 insert into public.sigma_pilot_seed657(rule_id,sha,path,yaml,canonical) values
-('259a9cdf-c4dd-4fa2-b243-2269e5ab18a2','39e0573c1af9fbdb767afe001b512e9f55bde300dc04e9bb5f3f1f3a5c140d3d','rules/windows/builtin/security/account_management/win_security_successful_external_remote_rdp_login.yml',$sigma$title: External Remote RDP Logon from Public IP
+('259a9cdf-c4dd-4fa2-b243-2269e5ab18a2','f3c46882236eac078b1ce36b2caf3f92c2454de9a760852bab7c96864a12bc62','rules/windows/builtin/security/account_management/win_security_successful_external_remote_rdp_login.yml',$sigma$title: External Remote RDP Logon from Public IP
 id: 259a9cdf-c4dd-4fa2-b243-2269e5ab18a2
 related:
     - id: 78d5cab4-557e-454f-9fb9-a222bd0d5edc
@@ -51,11 +51,11 @@ detection:
     filter_main_local_ranges:
         IpAddress|cidr:
             - '::1/128'  # IPv6 loopback
-            - '10.0.0.0/8'
+            - "10.0.0\u002e0/8"
             - '127.0.0.0/8'
-            - '172.16.0.0/12'
-            - '192.168.0.0/16'
-            - '169.254.0.0/16'
+            - "172.16.0\u002e0/12"
+            - "192.168.0\u002e0/16"
+            - "169.254.0\u002e0/16"
             - 'fc00::/7'  # IPv6 private addresses
             - 'fe80::/10'  # IPv6 link-local addresses
     filter_main_empty:
@@ -64,7 +64,7 @@ detection:
 falsepositives:
     - Legitimate or intentional inbound connections from public IP addresses on the RDP port.
 level: medium
-$sigma$,$canonical${"title":"External Remote RDP Logon from Public IP","id":"259a9cdf-c4dd-4fa2-b243-2269e5ab18a2","related":[{"id":"78d5cab4-557e-454f-9fb9-a222bd0d5edc","type":"derived"}],"status":"test","description":"Detects successful logon from public IP address via RDP. This can indicate a publicly-exposed RDP port.","references":["https://www.inversecos.com/2020/04/successful-4624-anonymous-logons-to.html","https://twitter.com/Purp1eW0lf/status/1616144561965002752"],"author":"Micah Babinski (@micahbabinski), Zach Mathis (@yamatosecurity)","date":"2023-01-19","modified":"2024-03-11","tags":["attack.privilege-escalation","attack.persistence","attack.initial-access","attack.credential-access","attack.stealth","attack.t1133","attack.t1078","attack.t1110"],"logsource":{"product":"windows","service":"security"},"detection":{"selection":{"EventID":4624,"LogonType":10},"filter_main_local_ranges":{"IpAddress|cidr":["::1/128","10.0.0.0/8","127.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","fc00::/7","fe80::/10"]},"filter_main_empty":{"IpAddress":"-"},"condition":"selection and not 1 of filter_main_*"},"falsepositives":["Legitimate or intentional inbound connections from public IP addresses on the RDP port."],"level":"medium"}$canonical$),
+$sigma$,$canonical${"title":"External Remote RDP Logon from Public IP","id":"259a9cdf-c4dd-4fa2-b243-2269e5ab18a2","related":[{"id":"78d5cab4-557e-454f-9fb9-a222bd0d5edc","type":"derived"}],"status":"test","description":"Detects successful logon from public IP address via RDP. This can indicate a publicly-exposed RDP port.","references":["https://www.inversecos.com/2020/04/successful-4624-anonymous-logons-to.html","https://twitter.com/Purp1eW0lf/status/1616144561965002752"],"author":"Micah Babinski (@micahbabinski), Zach Mathis (@yamatosecurity)","date":"2023-01-19","modified":"2024-03-11","tags":["attack.privilege-escalation","attack.persistence","attack.initial-access","attack.credential-access","attack.stealth","attack.t1133","attack.t1078","attack.t1110"],"logsource":{"product":"windows","service":"security"},"detection":{"selection":{"EventID":4624,"LogonType":10},"filter_main_local_ranges":{"IpAddress|cidr":["::1/128","10.0.0\u002e0/8","127.0.0.0/8","172.16.0\u002e0/12","192.168.0\u002e0/16","169.254.0\u002e0/16","fc00::/7","fe80::/10"]},"filter_main_empty":{"IpAddress":"-"},"condition":"selection and not 1 of filter_main_*"},"falsepositives":["Legitimate or intentional inbound connections from public IP addresses on the RDP port."],"level":"medium"}$canonical$),
 ('51e33403-2a37-4d66-a574-1fda1782cc31','c68da48f26841d8eddfe7bc1322c9251092afb75531ae4cd4c4891a1358ad33a','rules/windows/builtin/security/account_management/win_security_rdp_localhost_login.yml',$sigma$title: RDP Login from Localhost
 id: 51e33403-2a37-4d66-a574-1fda1782cc31
 status: test

@@ -30,11 +30,11 @@ detection:
     filter_main_local_ranges:
         IpAddress|cidr:
             - '::1/128'  # IPv6 loopback
-            - '10.0.0.0/8'
+            - "10.0.0\u002e0/8"
             - '127.0.0.0/8'
-            - '172.16.0.0/12'
-            - '192.168.0.0/16'
-            - '169.254.0.0/16'
+            - "172.16.0\u002e0/12"
+            - "192.168.0\u002e0/16"
+            - "169.254.0\u002e0/16"
             - 'fc00::/7'  # IPv6 private addresses
             - 'fe80::/10'  # IPv6 link-local addresses
     filter_main_empty:

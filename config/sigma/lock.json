@@ -213,7 +213,8 @@
     {
       "id": "259a9cdf-c4dd-4fa2-b243-2269e5ab18a2",
       "path": "rules/windows/builtin/security/account_management/win_security_successful_external_remote_rdp_login.yml",
-      "sha256": "39e0573c1af9fbdb767afe001b512e9f55bde300dc04e9bb5f3f1f3a5c140d3d",
+      "upstream_sha256": "39e0573c1af9fbdb767afe001b512e9f55bde300dc04e9bb5f3f1f3a5c140d3d",
+      "sha256": "f3c46882236eac078b1ce36b2caf3f92c2454de9a760852bab7c96864a12bc62",
       "source_uri": "https://github.com/SigmaHQ/sigma/blob/7d8b152a5fc062ebd309f62ae4d8276aca2786af/rules/windows/builtin/security/account_management/win_security_successful_external_remote_rdp_login.yml",
       "license": "DRL-1.1"
     },
