@@ -86,7 +86,11 @@ public static class NotificationAdministrationEndpoints
                 if (path == Channels + "/workspace")
                 {
                     if (!NotificationAccess.Allowed(access, "notifications.deliveries")) throw new NotificationException(denied, 403);
-                    var query = NotificationWorkspaceQuery.Parse(context.Request.Query); bool links = NotificationAccess.Queue(access);
+                    var query = NotificationWorkspaceQuery.Parse(context.Request.Query) with
+                    {
+                        ShowSystemStatus = access.Capabilities.Decide("operations.view").Allowed
+                    };
+                    bool links = NotificationAccess.Queue(access);
                     if (query.Finding is not null && !links) throw new NotificationException(denied, 403);
                     result = await repository.WorkspaceAsync(principal, query, links ? new ProblemAccess(access) : null,
                         NotificationAccess.Allowed(access, action: "configure_channel"), context.Request.Headers.AcceptLanguage.ToString(), ct);

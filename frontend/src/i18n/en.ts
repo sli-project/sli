@@ -10267,6 +10267,7 @@ export const en: Record<MessageKey, string> = {
   "notify.smtp.required": "Required",
   "notify.smtp.invalidPort": "Enter a port from 1 to 65535.",
   "notify.smtp.invalidMailbox": "Enter a valid email address.",
+  "notify.smtp.connection": "SMTP connection and recipients",
   "notify.smtp.title": "Email",
   "notify.smtp.host": "SMTP server",
   "notify.smtp.port": "Port",

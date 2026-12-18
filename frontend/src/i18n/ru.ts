@@ -10263,6 +10263,7 @@ export const ru = {
   "notify.smtp.required": "Обязательное поле",
   "notify.smtp.invalidPort": "Введите порт от 1 до 65535.",
   "notify.smtp.invalidMailbox": "Введите корректный адрес почты.",
+  "notify.smtp.connection": "Подключение SMTP и получатели",
   "notify.smtp.title": "Почта",
   "notify.smtp.host": "Сервер SMTP",
   "notify.smtp.port": "Порт",

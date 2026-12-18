@@ -896,6 +896,8 @@
     "config/postgres_migrations/658_workstations_v2_pattern_aliases.sql": "948f3a67f3e49a59c7bc43b86b8f37b0f0562942ff06d0cdef559c4ab799c58b",
     "config/postgres_migrations/659_workstation_folder_audit_journal.rollback.sql": "6b700a01622f84355cd641cdb09629a22631d5ed5673aa625ea5a9258c395ce6",
     "config/postgres_migrations/659_workstation_folder_audit_journal.sql": "0c30d8ebc04ee5b461321b947819c176e45f5348e64d93566e11e4c3c23b6360",
+    "config/postgres_migrations/667_notification_incidents.rollback.sql": "804e2405f2dcd5b8f30591ae2019202d4b4c31ec6e36da0b690a6f1e500ef735",
+    "config/postgres_migrations/667_notification_incidents.sql": "530a4229e060ccd763e4502d92c23dbddfa4c0595193dee1995ae1d7eaa1cf47",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

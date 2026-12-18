@@ -24,6 +24,27 @@ public class NotificationPolicyTests
         Assert.DoesNotContain(source, NotificationMessage.ProblemHeadline(finding, "high", restricted, language));
     }
 
+    [Theory]
+    [InlineData("en", "Severity increased", "Group Policy")]
+    [InlineData("ru", "Важность повышена", "Групповые политики")]
+    public void Escalations_and_failed_collections_are_named(string language, string raised, string collection)
+    {
+        var problem = new JsonObject { ["id"] = 1, ["rule_code"] = "semantic.qw.audit-disabled", ["severity_raised"] = true };
+        Assert.Contains(raised, NotificationMessage.ProblemHeadline(problem, "critical", ProblemLifecycleTests.Access("security.queue"), language));
+        var health = JsonNode.Parse("""
+            {"items":[{"id":"00000000-0000-0000-0000-000000000001","name":"dc.example.test",
+              "connection":"online","modules":[{"module_id":"sli.gpo-snapshot","channels":[{"state":"error"}]},
+              {"module_id":"sli.windows.ad-dc","channels":[{"channel":"Security","state":"error"},{"channel":"System","state":"current"}]}]}]}
+            """)!.AsObject();
+        var issue = Assert.Single(SystemStatusNotifications.AgentIncidents([], health)!)!.AsObject();
+        issue["transition"] = "failed";
+        string title = NotificationMessage.SystemHeadline(issue, language);
+        Assert.Contains(collection, title);
+        Assert.Contains("dc.example.test", title);
+        Assert.Contains("Security", title);
+        Assert.DoesNotContain("System", title);
+    }
+
     [Fact]
     public void One_hundred_updates_to_the_same_open_problem_admit_only_the_initial_alert()
     {
