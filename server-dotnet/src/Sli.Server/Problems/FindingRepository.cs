@@ -282,14 +282,31 @@ public sealed partial class ProblemRepository
         var period = new List<string>();
         if (!string.IsNullOrEmpty(query.From)) { args["from"] = query.From; period.Add("findings.last_seen_utc::timestamptz>=@from::timestamptz"); }
         if (!string.IsNullOrEmpty(query.To)) { args["to"] = query.To; period.Add("findings.last_seen_utc::timestamptz<@to::timestamptz"); }
-        if (query.KeepOpenOutsidePeriod && period.Count > 0)
-            clauses.Add($"(({queueState}) in ('open','active') or ({string.Join(" and ", period)}))");
-        else clauses.AddRange(period);
+        clauses.AddRange(period);
         if (!string.IsNullOrEmpty(query.Search)) {
-            args["q"] = "%" + query.Search + "%";
+            args["q"] = "%" + query.Search.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_") + "%";
             const string search = "(findings.title ilike @q or findings.actor ilike @q or findings.target ilike @q or findings.summary ilike @q or findings.rule_code ilike @q)";
-            clauses.Add(useQueueRead && !useStoredRows
-                ? $"findings.id in (select findings.id from findings_active findings where {search})" : search);
+            var matches = new List<string> { useQueueRead && !useStoredRows
+                ? $"findings.id in (select findings.id from findings_active findings where {search})" : search };
+            if (query.QueueView is not null) {
+                args["search_rules"] = query.SearchRules;
+                args["sources"] = query.SearchSources;
+                matches.Add("findings.rule_code=any(@search_rules::text[])");
+                matches.Add("exists(select 1 from finding_entities e where e.finding_id=findings.id and e.display_name ilike @q and (@sources or e.entity_role not in ('source','source_host')))");
+                matches.Add("""
+                    exists(select 1 from finding_event_details337 e where e.finding_id=findings.id and (
+                        concat_ws('\',nullif(e.subject_domain_name,'-'),e.subject_user_name) ilike @q
+                        or e.target_user_name ilike @q or (@sources and (e.ip_address ilike @q or e.hostname ilike @q))))
+                    """);
+                if (!useQueueRead || useStoredRows) matches.Add("(@sources and findings.source ilike @q)");
+                if (useStoredRows) matches.Add("""
+                    (findings.password_facts->>'account' ilike @q
+                     or exists(select 1 from jsonb_array_elements_text(coalesce(findings.password_facts->'accounts',findings.password_aliases->'accounts')) a where a ilike @q)
+                     or @sources and (findings.password_facts->>'source' ilike @q or findings.password_facts->>'workstation' ilike @q
+                         or exists(select 1 from jsonb_array_elements_text(coalesce(findings.password_facts->'address_members',findings.password_facts->'addresses',findings.password_aliases->'addresses')) a where a ilike @q)))
+                    """);
+            }
+            clauses.Add("(" + string.Join(" or ", matches) + ")");
         }
         if (query.FindingId is {} finding) {
             args["finding"] = finding;
@@ -336,8 +353,7 @@ public sealed partial class ProblemRepository
             // Read the visible rows once. The date and open predicates can use
             // their indexes without fetching every candidate again by ID.
             // Effective state and admission are still checked after the joins.
-            string candidates = openOnly ? openCandidates : string.Join(" and ", period)
-                + (query.KeepOpenOutsidePeriod ? " or " + openCandidates : "");
+            string candidates = openOnly ? openCandidates : string.Join(" and ", period);
             storedPopulation = $"""
                 from (select * from problem_queue_visible543 findings where {candidates}) findings
                 """;
@@ -388,6 +404,9 @@ public sealed partial class ProblemRepository
         if (trend)
         {
             args["show_objects"] = false;
+            args["show_sources"] = false;
+            string facts = query.GroupQueue ? "f.password_facts" : useStoredRows ? "source.password_facts" : ProblemCohorts.PasswordFacts("source");
+            string occurrences = query.GroupQueue ? "f.occurrence_count" : useStoredRows ? "source.occurrences" : "1+greatest(source.repeat_count,0)";
             string counters = query.GroupQueue ? "queue_groups" : "trend_findings";
             string start = query.GroupQueue ? prefix : $"""
                 with trend_findings as materialized (
@@ -410,16 +429,24 @@ public sealed partial class ProblemRepository
                 ), active_buckets as (
                     select distinct id,number from active_members
                 ), object_counts as (
-                    select left(trim(source.target),256) as name,count(distinct active.id) as count,
-                        case when bool_and(source.rule_code <> 'semantic.qw.file-acl-broad-write'
-                            and source.evidence_count is not null) then sum(source.evidence_count) end as events,
+                    select left(trim(subject.name),256) as name,count(*) as count,
+                        case when bool_and(f.rule_code <> 'semantic.qw.file-acl-broad-write' and subject.total is not null)
+                            then sum(subject.total) end as events,
                         (array['critical','high','medium','low'])[min(case f.severity
                             when 'critical' then 1 when 'high' then 2 when 'medium' then 3 else 4 end)] as severity
-                    from (select distinct id,member_id from active_members) active
-                    join {counters} f on f.id=active.id
-                    join public.findings source on source.id=active.member_id
-                    where @show_objects and nullif(trim(source.target),'') is not null
-                        and trim(source.target) !~* '^(sid:|S-1-)'
+                    from {counters} f
+                    join {(useStoredRows ? "public.problem_queue_visible543" : "public.findings")} source on source.id=f.id
+                    cross join lateral (select {facts} as facts) attack
+                    cross join lateral (select
+                        case when f.rule_code in ('semantic.qw.password-spray','semantic.qw.password-brute-force')
+                            and attack.facts is not null then case when @show_sources then
+                            coalesce(attack.facts->>'source',attack.facts->'addresses'->>0,attack.facts->>'workstation') end
+                            else source.target end as name,
+                        case when f.rule_code in ('semantic.qw.password-spray','semantic.qw.password-brute-force')
+                            and attack.facts is not null then (attack.facts->>'attempts')::bigint
+                            else {occurrences} end as total) subject
+                    where @show_objects and nullif(trim(subject.name),'') is not null
+                        and trim(subject.name) !~* '^(sid:|S-1-)'
                     group by 1 order by count desc,events desc nulls last,name limit 5
                 ), buckets as (
                     select active.number as bucket,f.rule_code as trend_kind,f.severity as trend_severity,count(*) as count,
@@ -683,6 +710,9 @@ public sealed partial class ProblemRepository
                     return [];
                 }
             }, ct);
+            if (query.QueueView is not null && query.FindingId is not null && access.Fields("identity_basic")
+                && rows.OfType<JsonObject>().FirstOrDefault() is { } card)
+                await AttachQueueLinks(tx, card, access, ct);
             await AttachIdentities(tx, rows, ct);
             if (!query.QueueList) await AttachCases(tx, rows, access, ct);
         }

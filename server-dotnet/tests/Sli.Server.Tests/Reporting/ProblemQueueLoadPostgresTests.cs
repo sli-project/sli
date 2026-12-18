@@ -82,8 +82,7 @@ public sealed class ProblemQueueLoadPostgresTests(ITestOutputHelper output)
         await reader.OpenAsync(ct);
         await PostCollectionPostgres.Sql(reader, "set jit=off; set " + ProblemRepository.QueueWorkMem, ct);
         var query = new FindingQuery(null, null, null, from, to, null, null, [1], PageSize, false) {
-            QueueView = "open", QueueList = true, PageQueue = true, GroupQueue = true, SeverityFirst = true,
-            KeepOpenOutsidePeriod = true
+            QueueView = "open", QueueList = true, PageQueue = true, GroupQueue = true, SeverityFirst = true
         };
         var sql = ProblemRepository.FindingsQueries(query, useStoredRows: true, countedAttempts: true);
         var plan = await Measure(reader, "Cold seven-day page", sql.Page, sql.Arguments, ct);

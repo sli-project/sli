@@ -100,6 +100,19 @@ public static class ProblemPresentation
         return catalog.ContainsKey(code) ? Message(code, language) : null;
     }
 
+    internal static string[] SearchRules(string search, string language)
+    {
+        const string prefix = "security.problems.presentation.";
+        var catalog = DomainHttp.SelectEnglish(language) ? En.Value : Ru.Value;
+        var rules = catalog.Keys.Where(key => key.StartsWith(prefix) && key.EndsWith(".rule"))
+            .Select(key => "semantic." + key[prefix.Length..^5]).Concat(RuleNames.Keys).Distinct();
+        bool Match(string key) => catalog.TryGetValue(key, out var title) && title.Contains(search, StringComparison.OrdinalIgnoreCase);
+        return rules.Where(rule => Match(RuleMessageCode(rule, "title")) || Match(RuleMessageCode(rule, "rule")) ||
+            rule == "semantic.qw.password-brute-force" && (Match("problems.queue.bruteSuccessTitle") ||
+                Match(prefix + "guess_address_title") || Match("problems.queue.sprayTitle")) ||
+            rule == "semantic.qw.password-spray" && Match("problems.queue.sprayTitle")).ToArray();
+    }
+
     internal static string? PresentationCode(JsonObject finding) => ProblemJson.Text(finding["rule_code"]) switch {
         "semantic.security.audit_controls_changed" => "audit_policy_changed",
         "semantic.security.privileged_group_member_added" => "privileged_group",
@@ -215,6 +228,8 @@ public static class ProblemPresentation
         }
         if (identity) {
             parameters["actor"] = Name(finding["identity_context"]?["actor"]?["label"] ?? finding["actor"] ?? finding["presentation_facts"]?["actor"]);
+            if (finding.Text("rule_code") is "semantic.security.dc_scheduled_task_created" or "semantic.security.scheduled_task_created")
+                parameters["actor"] = Name(finding["presentation_facts"]?["actor"]) ?? parameters["actor"]?.DeepClone();
             parameters["account"] = Name(finding["presentation_facts"]?["account"] ?? finding["account"] ?? finding["target"]);
             parameters["target"] = Name(finding["target"]);
             if (IsPasswordFinding(ProblemJson.Text(finding["rule_code"]))) {
@@ -733,6 +748,11 @@ public static class ProblemPresentation
             linked["status_message"] = M("investigations.caseStatus." + caseStatus);
         var parameters = queue ? RuleParameters(finding, access, language) : null;
         if (parameters is not null) {
+            if (rule is "semantic.qw.security-log-cleared" or "semantic.security.dc_scheduled_task_created" or "semantic.security.scheduled_task_created"
+                && finding["presentation_facts"]?["actor"] is not null) {
+                row["actor_text"] = parameters["actor"]?.DeepClone();
+                messages.Remove("actor_text");
+            }
             if (rule == "semantic.qw.disabled-account-logon") {
                 row["actor_text"] = access.Fields("identity_basic", "technical") ? parameters["source"]?.DeepClone() : null;
                 messages.Remove("actor_text");
@@ -783,6 +803,8 @@ public static class ProblemPresentation
                 "entity_messages", "status_message", "severity_message" })
                 if (row.TryGetPropertyValue(field, out var value)) queueRow[field] = value?.DeepClone();
             if (IsPasswordFinding(rule)) queueRow.Remove("actor");
+            if (access.Fields("identity_basic") && finding["queue_links"] is { } links)
+                queueRow["queue_links"] = links.DeepClone();
         }
         if (finding.ContainsKey("deferred_until")) {
             if (status == "deferred") queueRow["deferred_until"] = finding["deferred_until"]?.DeepClone();
@@ -828,6 +850,11 @@ public static class ProblemPresentation
                         && witnesses["password_success"] is JsonValue success && success.TryGetValue<bool>(out bool matched) && !matched
                         ? JsonValue.Create(0) : null
                 };
+                if (sourceAllowed && (addresses?.FirstOrDefault() ?? parameters["workstation"] ?? parameters["source"]) is { } origin)
+                {
+                    queueRow["entity_text"] = origin.DeepClone();
+                    queueRow["queue_participant"] = origin.DeepClone();
+                }
                 if (sourceAllowed && parameters["workstation"] is { } workstation)
                     queueRow["queue_attack"]!["workstation"] = workstation.DeepClone();
                 if (ProblemJson.Bool(witnesses?["guess_address_group"]))
