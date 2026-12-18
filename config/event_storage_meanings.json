@@ -3752,32 +3752,74 @@
       },
       "fields": [
         {
-          "name": "path",
+          "name": "ObjectName",
           "sources": [
-            "path"
+            "ObjectName"
           ],
           "max_length": 4096
         },
         {
-          "name": "operation",
+          "name": "ObjectType",
           "sources": [
-            "operation"
+            "ObjectType"
           ],
           "max_length": 256
         },
         {
-          "name": "old_path",
+          "name": "SubjectUserName",
           "sources": [
-            "old_path"
+            "SubjectUserName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "SubjectDomainName",
+          "sources": [
+            "SubjectDomainName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "AccessMask",
+          "sources": [
+            "AccessMask"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "AccessList",
+          "sources": [
+            "AccessList"
+          ],
+          "max_length": 1024
+        },
+        {
+          "name": "ProcessName",
+          "sources": [
+            "ProcessName"
+          ],
+          "max_length": 512
+        },
+        {
+          "name": "HandleId",
+          "sources": [
+            "HandleId"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "OldSd",
+          "sources": [
+            "OldSd"
           ],
           "max_length": 4096
         },
         {
-          "name": "aggregate",
+          "name": "NewSd",
           "sources": [
-            "aggregate"
+            "NewSd"
           ],
-          "max_length": 256
+          "max_length": 4096
         }
       ]
     },
@@ -3835,32 +3877,74 @@
       },
       "fields": [
         {
-          "name": "path",
+          "name": "ObjectName",
           "sources": [
-            "path"
+            "ObjectName"
           ],
           "max_length": 4096
         },
         {
-          "name": "operation",
+          "name": "ObjectType",
           "sources": [
-            "operation"
+            "ObjectType"
           ],
           "max_length": 256
         },
         {
-          "name": "old_path",
+          "name": "SubjectUserName",
           "sources": [
-            "old_path"
+            "SubjectUserName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "SubjectDomainName",
+          "sources": [
+            "SubjectDomainName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "AccessMask",
+          "sources": [
+            "AccessMask"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "AccessList",
+          "sources": [
+            "AccessList"
+          ],
+          "max_length": 1024
+        },
+        {
+          "name": "ProcessName",
+          "sources": [
+            "ProcessName"
+          ],
+          "max_length": 512
+        },
+        {
+          "name": "HandleId",
+          "sources": [
+            "HandleId"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "OldSd",
+          "sources": [
+            "OldSd"
           ],
           "max_length": 4096
         },
         {
-          "name": "aggregate",
+          "name": "NewSd",
           "sources": [
-            "aggregate"
+            "NewSd"
           ],
-          "max_length": 256
+          "max_length": 4096
         }
       ]
     },
@@ -3875,32 +3959,74 @@
       },
       "fields": [
         {
-          "name": "path",
+          "name": "ObjectName",
           "sources": [
-            "path"
+            "ObjectName"
           ],
           "max_length": 4096
         },
         {
-          "name": "operation",
+          "name": "ObjectType",
           "sources": [
-            "operation"
+            "ObjectType"
           ],
           "max_length": 256
         },
         {
-          "name": "old_path",
+          "name": "SubjectUserName",
           "sources": [
-            "old_path"
+            "SubjectUserName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "SubjectDomainName",
+          "sources": [
+            "SubjectDomainName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "AccessMask",
+          "sources": [
+            "AccessMask"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "AccessList",
+          "sources": [
+            "AccessList"
+          ],
+          "max_length": 1024
+        },
+        {
+          "name": "ProcessName",
+          "sources": [
+            "ProcessName"
+          ],
+          "max_length": 512
+        },
+        {
+          "name": "HandleId",
+          "sources": [
+            "HandleId"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "OldSd",
+          "sources": [
+            "OldSd"
           ],
           "max_length": 4096
         },
         {
-          "name": "aggregate",
+          "name": "NewSd",
           "sources": [
-            "aggregate"
+            "NewSd"
           ],
-          "max_length": 256
+          "max_length": 4096
         }
       ]
     },

@@ -100,10 +100,20 @@ public static class AgentWorkstationValidator
         if (cursor.Strategy!="bookmark") throw new ArgumentException();
         if (initial && cursor.Token=="") return new JsonObject { ["next"]=0,["channels"]=new JsonObject(),["rate"]=new JsonObject { ["window"]=null,["counts"]=new JsonObject() } };
         var state=JsonNode.Parse(cursor.Token)!.AsObject();
-        if (!JsonRead.HasExactly(state,"next","channels","rate") || Integer(state["next"])<0 || Integer(state["next"])>=channels.Length
+        if (!state.ContainsKey("next") || !state.ContainsKey("channels") || !state.ContainsKey("rate")
+            || state.Any(p => p.Key is not ("next" or "channels" or "rate" or "folder_rate"))
+            || Integer(state["next"])<0 || Integer(state["next"])>=channels.Length
             || state["channels"] is not JsonObject saved || saved.Any(p=>!channels.Contains(p.Key)) || state["rate"] is not JsonObject rate
             || !JsonRead.HasExactly(rate,"window","counts") || rate["window"] is not null && !JsonRead.TryInteger(rate["window"],out _)
             || rate["counts"] is not JsonObject counts || counts.Count>32 || counts.Any(p=>p.Key.Length==0 || !p.Key.EnumerateRunes().All(System.Text.Rune.IsDigit) || !JsonRead.TryInteger(p.Value,out var n) || n<0)) throw new ArgumentException();
+        if (state.ContainsKey("folder_rate"))
+        {
+            if (state["folder_rate"] is not JsonObject folderRate
+                || !JsonRead.HasExactly(folderRate,"window","counts")
+                || folderRate["window"] is not null && !JsonRead.TryInteger(folderRate["window"],out _)
+                || folderRate["counts"] is not JsonObject folderCounts || folderCounts.Count>WorkstationFolderAudit.MaxTargets
+                || folderCounts.Any(p=>p.Key.Length is 0 or >128 || !JsonRead.TryInteger(p.Value,out var n) || n<0)) throw new ArgumentException();
+        }
         foreach(var entry in saved)
         {
             if (entry.Value is not JsonObject progress || !JsonRead.HasExactly(progress,"record_id","bookmark","generation")

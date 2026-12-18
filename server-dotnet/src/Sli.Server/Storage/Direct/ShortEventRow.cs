@@ -51,6 +51,12 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
                 projection.EventKind == 4778 ? "Session reconnected" : "Session disconnected", "fact",
                 [new("SessionKind",["SessionKind"],12)]);
         }
+        // Folder audit events (4660/4663/4670) stay "not_collected" in the shared AD DC catalog
+        // so AdDcModule ignores them, while workstation ingestion promotes them to "fact".
+        if (workstation && meaning is not null && WorkstationFolderAudit.EventIds.Contains(meaning.EventId)
+            && string.Equals(meaning.Channel, "Security", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(meaning.Provider, "Microsoft-Windows-Security-Auditing", StringComparison.OrdinalIgnoreCase))
+            meaning = meaning with { Layer = "fact" };
         if (meaning is null || meaning.Layer == "not_collected") return null;
         int limit = catalog.Common.MaxLength;
         var data = new Dictionary<string, string>(projection.Data, StringComparer.Ordinal);
