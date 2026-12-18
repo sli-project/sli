@@ -72,16 +72,73 @@ function Convert-Value([string]$Name, $Value) {
     return $null
 }
 
-function Read-Properties($Properties) {
+# Resolve only the three broad trustees. Never send the descriptor or other SIDs.
+function Read-TemplateRights([byte[]]$Bytes) {
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($Bytes, 0)
+    $trustees = @{
+        'S-1-1-0' = 'Everyone'
+        'S-1-5-11' = 'Authenticated Users'
+        ($policy.domain_sid + '-513') = 'Domain Users'
+    }
+    $enroll = [Collections.Generic.List[string]]::new()
+    $write = [Collections.Generic.List[string]]::new()
+    if ($sd.Owner -and $trustees.ContainsKey($sd.Owner.Value)) { $write.Add($trustees[$sd.Owner.Value]) }
+    if ($null -eq $sd.DiscretionaryAcl) {
+        # A null DACL grants full access. An empty DACL does not.
+        $enroll.Add('Everyone')
+        $write.Add('Everyone')
+    } else {
+        $denied = @{}
+        foreach ($ace in $sd.DiscretionaryAcl) {
+            if ($ace -isnot [Security.AccessControl.QualifiedAce] -or ([int]$ace.AceFlags -band 8)) { continue }
+            $sid = $ace.SecurityIdentifier.Value
+            if (!$trustees.ContainsKey($sid)) { continue }
+            $mask = $ace.AccessMask
+            if ($mask -band 0x10000000) { $mask = $mask -bor 0xf01ff } # GenericAll
+            if ($mask -band 0x40000000) { $mask = $mask -bor 0x20 } # GenericWrite
+            $scope = [Guid]::Empty
+            if ($ace -is [Security.AccessControl.ObjectAce] -and ([int]$ace.ObjectAceFlags -band 1)) {
+                $scope = $ace.ObjectAceType
+            }
+            # Enroll is a specific control-access right. Autoenroll alone is insufficient.
+            if ($scope -ne [Guid]::Empty -and $scope -ne [Guid]'0e10c968-78fb-11d2-90d4-00c04f79dc55') {
+                $mask = $mask -band (-bnot 0x100)
+            }
+            if ([string]$ace.AceQualifier -eq 'AccessDenied') {
+                foreach ($target in $trustees.Keys) {
+                    if ($target -ne $sid -and $sid -ne 'S-1-1-0' -and
+                        !($sid -eq 'S-1-5-11' -and $target -eq ($policy.domain_sid + '-513'))) { continue }
+                    $denied[$target] = [int]$denied[$target] -bor ($mask -band (-bnot 0x20))
+                    $key = "$target/$scope"
+                    $denied[$key] = [int]$denied[$key] -bor ($mask -band 0x20)
+                }
+            } elseif ([string]$ace.AceQualifier -eq 'AccessAllowed' -and !$ace.IsCallback) {
+                $deny = [int]$denied[$sid] -bor [int]$denied["$sid/$scope"] -bor [int]$denied["$sid/$([Guid]::Empty)"]
+                $mask = $mask -band (-bnot $deny)
+                if ($mask -band 0x100) { $enroll.Add($trustees[$sid]) }
+                if ($mask -band 0xc0020) { $write.Add($trustees[$sid]) } # WriteOwner, WriteDacl, WriteProperty
+            }
+        }
+    }
+    return @{ enroll = @($enroll | Sort-Object -Unique); write = @($write | Sort-Object -Unique) }
+}
+
+function Read-Properties($Properties, $Names = $attributes) {
     $result = @{}
     foreach ($name in $Properties.PropertyNames) {
         $lower = ([string]$name).ToLowerInvariant()
-        if ($lower -notin $attributes -and $lower -notmatch '^member;range=\d+-(\d+|\*)$') { continue }
+        if ($lower -match '^(certificatetemplates|pkiextendedkeyusage);range=') { throw 'agent_ad_pki_range_incomplete' }
+        if ($lower -notin $Names -and $lower -notmatch '^member;range=\d+-(\d+|\*)$') { continue }
+        if ($lower -eq 'ntsecuritydescriptor') {
+            try { $result[$lower] = Read-TemplateRights $Properties[$name][0] }
+            catch { $states['domain_posture'] = 'partial' }
+            continue
+        }
         # Operational XML is parsed locally into bounded replication fields;
         # raw XML must never leave the PowerShell process.
         if ($lower -in @('msds-replattributemetadata', 'msds-ncreplinboundneighbors')) { continue }
         $values = @($Properties[$name] | ForEach-Object { Convert-Value $lower $_ })
-        if ($lower -in @('member', 'memberof', 'serviceprincipalname', 'sidhistory', 'proxyaddresses',
+        if ($lower -in @('certificatetemplates', 'pkiextendedkeyusage', 'member', 'memberof', 'serviceprincipalname', 'sidhistory', 'proxyaddresses',
                          'othertelephone', 'msds-allowedtodelegateto', 'objectclass', 'msds-hasmasterncs', 'msds-enabledfeature') -or
             $lower.StartsWith('member;range=')) { $result[$lower] = $values }
         elseif ($values.Count) { $result[$lower] = $values[0] }
@@ -101,9 +158,13 @@ function Search-Rows([string]$Dc, [string]$Base, [string]$Filter, [string[]]$Nam
         $searcher.ClientTimeout = $timeout
         $searcher.ReferralChasing = [DirectoryServices.ReferralChasingOption]::None
         if ($BaseOnly) { $searcher.SearchScope = [DirectoryServices.SearchScope]::Base }
+        if ('ntsecuritydescriptor' -in $Names) {
+            $searcher.SecurityMasks = [DirectoryServices.SecurityMasks]::Owner -bor [DirectoryServices.SecurityMasks]::Dacl
+        }
         [void]$searcher.PropertiesToLoad.AddRange($Names)
         $results = $searcher.FindAll()
-        foreach ($row in $results) { Read-Properties $row.Properties }
+        $allowed = if ('ntsecuritydescriptor' -in $Names -or 'certificatetemplates' -in $Names) { $Names } else { $attributes }
+        foreach ($row in $results) { Read-Properties $row.Properties $allowed }
         if ($results.Count -gt $limit) { throw 'agent_ad_size_limit' }
     } finally {
         if ($null -ne $results) { $results.Dispose() }
@@ -275,6 +336,22 @@ foreach ($spec in @(@('pdc_emulator', $domainNc), @('rid_master', ('CN=RID Manag
 }
 $collectHealth = 'ad_domain_health' -in $policy.families
 $collectPosture = 'ad_domain_posture' -in $policy.families
+$templates = @()
+$authorities = @()
+if ($collectPosture) {
+    $pki = 'CN=Public Key Services,CN=Services,' + $configNc
+    try {
+        $authorities = @(Search-Rows $server ('CN=Enrollment Services,' + $pki) '(objectClass=pKIEnrollmentService)' @('cn', 'certificateTemplates'))
+        $templates = @(Search-Rows $server ('CN=Certificate Templates,' + $pki) '(objectClass=pKICertificateTemplate)' @(
+            'objectGUID', 'cn', 'msPKI-Certificate-Name-Flag', 'msPKI-Enrollment-Flag',
+            'pKIExtendedKeyUsage', 'msPKI-RA-Signature', 'nTSecurityDescriptor'))
+    } catch {
+        # Forests without AD CS may have no PKI containers (ERROR_DS_NO_SUCH_OBJECT).
+        if ($_.Exception.GetBaseException().HResult -ne 0x80072030 -or $authorities.Count) {
+            $states['domain_posture'] = 'partial'
+        }
+    }
+}
 $collectLogon = $null -ne $policy.expensive_flags.PSObject.Properties['exact_last_logon'] -and $policy.expensive_flags.exact_last_logon
 $controllers = @()
 $expectedDcIds = @()
@@ -595,6 +672,7 @@ if ($null -ne $policy.expensive_flags.PSObject.Properties['inventory'] -and $pol
 }
 $captureStage = 'serialize'
 @{ domain = $domain; objects = @($objects.ToArray()); states = $states; surveys = @($surveys.ToArray());
+   certificate_templates = $templates; enrollment_services = $authorities;
    fsmo = $fsmo; optional = $optional; query_dc = $server; health = @($health.ToArray());
    expected_dc_ids = $expectedDcIds; dc_enumeration_complete = $dcEnumerationComplete
    replication = @($replication.ToArray()); ldap_posture = $ldapPosture; schema_attributes = $schemaAttributes } | ConvertTo-Json -Depth 12 -Compress
