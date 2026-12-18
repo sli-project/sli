@@ -97,7 +97,7 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
         if (existing is not null)
         {
             if (existing.Value.Hash != Packets.Digest(envelope.ToJson())) return Reject("agent_sequence_conflict");
-            if (fileRevisionMismatch) return FileReject(Receipt.FileAuditRevisionMismatch,status:"retry_later");
+            // A lost acknowledgement must resolve to the existing digest even after reassignment.
             if (invalidFileFormat) return FileReject(Receipt.FileAuditInvalidFormat);
             if (nativeActivity && !fileActivity)
                 return FileReject(Receipt.FileAuditActivityUnavailable,status:"retry_later");
@@ -289,7 +289,16 @@ public sealed class AgentPacketService(TimeProvider clock, AgentInboxLimits limi
                 if (!AgentFileAuditValidator.MatchesHost(envelope,host))
                     throw new ProtocolException(Receipt.FileAuditInvalid,Receipt.FileAuditHostMismatch);
                 if (fileRevisionMismatch)
-                    return FileReject(Receipt.FileAuditRevisionMismatch,status:"retry_later");
+                {
+                    // The verified current assignment authorizes a new submission, never intake of the old packet.
+                    var current=AgentPolicyAssignments.FindCurrent(state.Assignments,FileAuditPolicy.ModuleId);
+                    if (current?["config"] is not JsonObject config) return Reject("module_disabled");
+                    var revision=AgentFileAuditPolicy.Parse(config).Revision;
+                    var refusal=FileReject(Receipt.FileAuditRevisionMismatch);
+                    if (await AgentPolicyAssignments.FilePermissionsAllowedAsync(connection,transaction,identity.Id,revision,true,ct))
+                        refusal["policy_revision"]=revision;
+                    return refusal;
+                }
                 var assignment=await AgentPolicyAssignments.ResolveAsync(connection,transaction,state.Assignments,identity.Id,envelope.ModuleId,envelope.PolicyRevision,ct)
                     ?? throw new ProtocolException(Receipt.FileAuditInvalid,Receipt.FileAuditRevisionMismatch);
                 var policy=AgentFileAuditPolicy.Parse(assignment["config"] as JsonObject ?? new JsonObject());

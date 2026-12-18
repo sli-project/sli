@@ -76,6 +76,16 @@ public sealed class PacketDelivery(IPacketQueue queue, IPacketTransport transpor
                 Guid? unavailable = _fileAuditResend is { } request && request.PacketId == prepared.Envelope.PacketId
                     ? request.Token : null;
                 var receipt=await transport.PostPacketAsync(prepared, unavailable, cancellationToken).ConfigureAwait(false);
+                if (module == FileAuditPolicy.ModuleId && signer is not null
+                    && queue.RestampFileAudit(prepared, receipt, signer) is { } updated)
+                {
+                    _fileAuditResend = null;
+                    // One immediate retry, charged to the same rate limit. The new signature is already durable.
+                    if (limit is { } budget && attempts >= budget) break;
+                    attempts++;
+                    prepared = updated;
+                    receipt = await transport.PostPacketAsync(prepared, null, cancellationToken).ConfigureAwait(false);
+                }
                 bool moduleDisabled = Receipt.IsModuleDisabled(prepared.Envelope, receipt);
                 // A disable stops collection but does not advance the server's file-audit sequence.
                 if (module == FileAuditPolicy.ModuleId && moduleDisabled)

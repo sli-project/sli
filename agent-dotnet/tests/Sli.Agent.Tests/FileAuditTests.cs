@@ -13,14 +13,14 @@ namespace Sli.Agent.Tests;
 public sealed class FileAuditTests
 {
     private static JsonObject FirstStep() => Vectors.Load("file-audit-scenarios.json")[0]!["steps"]![0]!.AsObject();
-    private sealed class RowsSource(IReadOnlyList<EventRow> rows) : IFileAuditEventSource
+    internal sealed class RowsSource(IReadOnlyList<EventRow> rows) : IFileAuditEventSource
     { public SourceBatch Read(JsonObject progress,int limit) => new(rows); }
     private static EventRow FirstRow()
     {
         var row=FirstStep()["rows"]![0]!; return new(row["xml"]!.ToString(),row["bookmark"]!.ToString());
     }
 
-    private static EventRow NativeRow(int id, int kind, string path, int second, string newDescriptor = "D:(A;;FR;;;WD)")
+    internal static EventRow NativeRow(int id, int kind, string path, int second, string newDescriptor = "D:(A;;FR;;;WD)")
     {
         string provider = kind == 1102 ? "Microsoft-Windows-Eventlog" : FileAuditPolicy.Provider;
         return new($$"""
@@ -28,7 +28,7 @@ public sealed class FileAuditTests
               <System><Provider Name="{{provider}}" /><EventID>{{kind}}</EventID><Keywords>0x8020000000000000</Keywords>
                 <EventRecordID>{{id}}</EventRecordID><TimeCreated SystemTime="2026-10-01T01:02:{{second:D2}}.1234567Z" /><Channel>Security</Channel></System>
               <EventData><Data Name="ObjectServer">Security</Data><Data Name="ObjectType">File</Data>
-                <Data Name="ObjectName">{{path}}</Data><Data Name="SubjectUserSid">S-1-5-21-1-2-3-1001</Data>
+                <Data Name="ObjectName">{{path}}</Data><Data Name="SubjectUserSid">S-1-5-21-100000001-200000002-300000003-1001</Data>
                 <Data Name="SubjectLogonId">0x12</Data><Data Name="ProcessId">0x10</Data><Data Name="HandleId">0x44</Data>
                 <Data Name="OldSd">D:(A;;FA;;;WD)</Data><Data Name="NewSd">{{newDescriptor}}</Data></EventData>
             </Event>

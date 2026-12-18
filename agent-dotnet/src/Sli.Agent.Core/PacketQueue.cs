@@ -18,6 +18,8 @@ public interface IPacketQueue
 
     SignedPacket PrepareDelivery(SignedPacket packet, IPacketSigner? signer);
 
+    SignedPacket? RestampFileAudit(SignedPacket packet, JsonNode? receipt, IPacketSigner signer);
+
     void RetryWorkstation(SignedPacket packet, JsonNode? receipt, string? revision, IPacketSigner signer);
 
     /// <summary>Closes the oldest packet on exact proof or a final refusal; module disable closes that module's queue.</summary>
@@ -377,6 +379,30 @@ public sealed class FilePacketQueue : IPacketQueue, IDisposable
             var updated = packet with { Envelope = envelope, Signature = Convert.ToBase64String(signer.Sign(Packets.SignedMessage(envelope))) };
             _files.WriteAtomic(PacketPath(envelope.PacketId), Encoding.ASCII.GetBytes(updated.ToCanonical()));
             return updated;
+        }
+    }
+
+    public SignedPacket? RestampFileAudit(SignedPacket packet, JsonNode? receipt, IPacketSigner signer)
+    {
+        var envelope = packet.Envelope;
+        if (Receipt.FileAuditRestampRevision(envelope, receipt) is not { } revision) return null;
+        lock (_gate)
+        {
+            var head = Recover().FirstOrDefault(item => item.Packet.Envelope.ModuleId == FileAuditPolicy.ModuleId).Packet;
+            if (head?.ToCanonical() != packet.ToCanonical()) return null;
+            if (Packets.Digest(packet.Payload) != envelope.PayloadSha256 || packet.Payload["context"] is not JsonObject context
+                || context["policy_revision"]?.ToString() != envelope.PolicyRevision)
+                throw new AgentException("agent_spool_corrupt");
+            var payload = packet.Payload.DeepClone().AsObject();
+            payload["context"]!["policy_revision"] = revision;
+            var updated = envelope with {
+                PolicyRevision = revision, PayloadSha256 = Packets.Digest(payload), PayloadBytes = CanonicalJson.Length(payload)
+            };
+            var signed = new SignedPacket(updated, payload, Convert.ToBase64String(signer.Sign(Packets.SignedMessage(updated))));
+            var raw = Encoding.ASCII.GetBytes(signed.ToCanonical());
+            if (raw.Length > Packets.MaxPacketBytes) throw new AgentException("agent_packet_size_limit");
+            _files.WriteAtomic(PacketPath(updated.PacketId), raw);
+            return signed;
         }
     }
 

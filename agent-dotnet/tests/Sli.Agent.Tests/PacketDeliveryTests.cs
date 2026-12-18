@@ -86,6 +86,46 @@ public sealed class PacketDeliveryTests : IDisposable
     }
 
     [Fact]
+    public async Task OnlyAnExactFileRevisionRefusalCanReplaceTheHeadAndTheNewSignatureSurvivesRestart()
+    {
+        var signer = Helpers.Signer(_key);
+        var sample = Helpers.Sample("", "1", FileAuditPolicy.ModuleId) with { PolicyRevision = "18" };
+        sample.Payload["context"] = new JsonObject { ["policy_revision"] = "18" };
+        var head = _queue.Capture(signer, Helpers.AgentId, sample, Helpers.Now);
+        var refusal = Helpers.ExpiredReceipt(head);
+        refusal["error_code"] = Receipt.FileAuditInvalid;
+        refusal["error_reason"] = Receipt.FileAuditRevisionMismatch;
+        refusal["transport_advanced"] = false;
+        refusal["policy_revision"] = "23";
+        foreach (string field in new[] { "packet_id", "payload_sha256", "status", "transport_advanced", "error_reason" })
+        {
+            var wrong = refusal.DeepClone();
+            wrong[field] = "wrong";
+            Assert.Null(_queue.RestampFileAudit(head, wrong, signer));
+        }
+        foreach (string revision in new[] { "17", "18", "023", "9007199254740992" })
+        {
+            var wrong = refusal.DeepClone();
+            wrong["policy_revision"] = revision;
+            Assert.Null(_queue.RestampFileAudit(head, wrong, signer));
+        }
+        Assert.Equal(head.ToCanonical(), Assert.Single(_queue.Pending()).ToCanonical());
+        var server = new FakeServer { Override = (_, _) => refusal };
+        var result = await new PacketDelivery(_queue, server, signer).DeliverOnceAsync(limit: 1);
+        Assert.Equal(1, result.Attempted);
+        Assert.Equal(0, result.Acknowledged);
+        _queue.Dispose();
+        using var restarted = Helpers.Queue(_directory);
+        var pending = Assert.Single(restarted.Pending());
+        var verified = PacketVerifier.Verify(pending.ToJson(), _key);
+        Assert.Equal("23", verified.PolicyRevision);
+        Assert.Equal(head.Envelope.PacketId, verified.PacketId);
+        Assert.Equal(head.Envelope.CursorAfter, verified.CursorAfter);
+        Assert.False(restarted.Acknowledge(head, Helpers.Receipt(head)));
+        Assert.True(restarted.Acknowledge(pending, Helpers.Receipt(pending)));
+    }
+
+    [Fact]
     public async Task FinalFileAuditRejectionQuarantinesOnlyTheHeadAndContinuesWithAGap()
     {
         var first = Capture("","1",FileAuditPolicy.ModuleId);
