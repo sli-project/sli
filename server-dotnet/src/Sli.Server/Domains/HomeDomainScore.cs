@@ -154,19 +154,48 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
 
         var posture = Entities("domain_posture");
         var health = Entities("domain_health");
-        var domain = posture.Length == 1 ? JsonNode.Parse(posture[0].Text("record")!)?["attributes"] : null;
+        var postureRecord = posture.Length == 1 ? JsonNode.Parse(posture[0].Text("record")!) : null;
+        var domain = postureRecord?["attributes"];
         string? ldapController = domain.Text("ldap_policy_dc")?.Trim();
+        int policyMatches = 0;
+        int? policyBuild = null;
         var controllers = health.Select(row => row.Number("entity_id")).Order().ToArray();
         foreach (var entity in health)
         {
             var record = JsonNode.Parse(entity.Text("record")!)!;
             var attrs = record["attributes"]!.AsObject();
+            if (!string.IsNullOrWhiteSpace(ldapController)
+                && string.Equals(ldapController, attrs.Text("dns_host_name"), StringComparison.OrdinalIgnoreCase)
+                && entity.Stamp("observed_at_utc") == posture[0].Stamp("observed_at_utc"))
+            {
+                policyMatches++;
+                if (attrs["dc_patch"]?["build"] is JsonValue build && build.TryGetValue<int>(out var number))
+                    policyBuild = number;
+            }
             bool expired = attrs.ContainsKey("dc_local_checked_at") && (attrs.Stamp("dc_local_checked_at") is not { } local
                 || local > entity.Stamp("observed_at_utc") || at - local > TimeSpan.FromDays(1));
             if (expired)
             {
                 foreach (var field in new[] { "services_state", "sysvol_state", "netlogon_state" }) attrs[field] = null;
                 entity["record"] = record.ToJsonString();
+            }
+        }
+        // Microsoft Learn, "LDAP server channel binding token requirements", DC effective defaults.
+        // Apply only to the scoring copy. Preserve the registry observation in the snapshot.
+        if (policyMatches == 1 && domain!["ldap_channel_binding_requirement"] is null
+            && domain["health_error_codes"] is JsonArray errors && errors.Count == 1
+            && errors[0]?.ToString() == "ldap_channel_binding_absent")
+        {
+            string? effective = policyBuild switch
+            {
+                14393 or 17763 or 20348 => "never",
+                26100 => "when_supported",
+                _ => null
+            };
+            if (effective is not null)
+            {
+                domain["ldap_channel_binding_requirement"] = effective;
+                posture[0]["record"] = postureRecord!.ToJsonString();
             }
         }
         var controls = AdInfrastructure.Compose([.. posture, .. health], new JsonObject());

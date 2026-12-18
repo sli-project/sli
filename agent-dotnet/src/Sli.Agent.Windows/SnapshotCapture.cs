@@ -34,7 +34,6 @@ public sealed class SnapshotCapture(string root, IDurableFiles files, IDirectory
         if (_localRead is null && now >= _nextLocalRead)
         {
             _localStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            _localStop.CancelAfter(TimeSpan.FromSeconds(30));
             _nextLocalRead = now.AddMinutes(5);
             _localRead = ReadLocalAsync(_localStop.Token);
         }
@@ -45,9 +44,12 @@ public sealed class SnapshotCapture(string root, IDurableFiles files, IDirectory
     {
         try
         {
+            // Bound the collector only. The next audit may pick up a completed sample a minute later.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
             var host = IPGlobalProperties.GetIPGlobalProperties();
             var request = DirectorySnapshotReader.LocalHealthRequest($"{host.HostName}.{host.DomainName}");
-            return await DirectorySnapshotReader.RunCollectorAsync(SnapshotPolicy.Ad, request, ct).ConfigureAwait(false);
+            return await DirectorySnapshotReader.RunCollectorAsync(SnapshotPolicy.Ad, request, timeout.Token).ConfigureAwait(false);
         }
         catch (Exception e) when (e is AgentException or IOException or OperationCanceledException
             or System.ComponentModel.Win32Exception or UnauthorizedAccessException or InvalidOperationException)
