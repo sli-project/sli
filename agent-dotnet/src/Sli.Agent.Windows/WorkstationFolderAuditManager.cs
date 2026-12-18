@@ -111,7 +111,8 @@ public sealed class WorkstationFolderAuditManager(string directory, IDurableFile
         try
         {
             var roots = new JsonArray(paths.Select(p => (JsonNode)new JsonObject { ["path"] = p }).ToArray());
-            return api.Preflight(roots);
+            // This overload treats ERROR_FILE_NOT_FOUND as an absent global file SACL.
+            return api.Preflight(roots, describeReadErrors: false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -160,7 +161,7 @@ public sealed class WorkstationFolderAuditManager(string directory, IDurableFile
                         Save(state);
                         obj.SetSacl(previous);
                         var afterRestore = obj.Describe();
-                        if (afterRestore["sacl"]?.ToString() != previous
+                        if (!FileAuditManager.RestoredSacl(afterRestore, saved)
                             || afterRestore["owner_sid"]?.ToString() != row["owner_sid"]?.ToString()
                             || afterRestore["dacl"]?.ToString() != row["dacl"]?.ToString()
                             || afterRestore["object_id"]?.ToString() != row["object_id"]?.ToString())
@@ -252,25 +253,21 @@ public sealed class WorkstationFolderAuditManager(string directory, IDurableFile
         {
             using var obj = api.Open(savedKey, savedKey);
             var row = obj.Describe();
-            var phase = saved["phase"]!.ToString();
             var previous = saved["previous"]!.ToString();
-            var applied = saved["applied"]!.ToString();
-            var currentSacl = row["sacl"]!.ToString();
-            var allowed = phase is "pending" or "restoring" ? new[] { previous, applied } : [applied];
-            if (phase == "conflict" || row["object_id"]?.ToString() != saved["object_id"]?.ToString() || !allowed.Contains(currentSacl))
+            if (!FileAuditManager.CanRestore(row, saved))
             {
                 saved["phase"] = "conflict";
                 Save(state);
                 return;
             }
 
-            if (currentSacl != previous)
+            if (!FileAuditManager.RestoredSacl(row, saved))
             {
                 saved["phase"] = "restoring";
                 Save(state);
                 obj.SetSacl(previous);
                 var after = obj.Describe();
-                if (after["sacl"]?.ToString() != previous
+                if (!FileAuditManager.RestoredSacl(after, saved)
                     || after["owner_sid"]?.ToString() != row["owner_sid"]?.ToString()
                     || after["dacl"]?.ToString() != row["dacl"]?.ToString()
                     || after["object_id"]?.ToString() != row["object_id"]?.ToString())

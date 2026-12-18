@@ -7,7 +7,7 @@ namespace Sli.Server.Storage.Direct;
 internal sealed record DirectAdDcBatch(DirectRuntimeAuthorization Authorization,NpgsqlDataSource Worker,
     IReadOnlyList<DirectBatchProjection> Events,long Server,long Domain,IReadOnlyDictionary<string,short> Roles,
     Action<AdDcProjectionStep>? ReportStep,Guid PacketId,IReadOnlyList<int> PacketOrdinals,bool GenericEventLog,
-    IReadOnlySet<Guid>? BackupKeys = null)
+    IReadOnlySet<Guid>? BackupKeys = null, IReadOnlySet<Guid>? LapsAttributes = null)
 {
     internal Task WriteAsync(CancellationToken ct)
     {
@@ -26,7 +26,7 @@ internal sealed record DirectAdDcBatch(DirectRuntimeAuthorization Authorization,
         mark.Parameters.AddWithValue("packet",PacketId);
         if (await mark.ExecuteNonQueryAsync(ct)!=1) throw new InvalidOperationException("agent_inbox_marker_conflict");
         var rows = Events.Select((item,index) => {
-            var row = ShortEventRow.Create(item.Reservation.Id,Domain,item.Row,item.Projection,Server,backupKeys:BackupKeys);
+            var row = ShortEventRow.Create(item.Reservation.Id,Domain,item.Row,item.Projection,Server,backupKeys:BackupKeys,lapsAttributes:LapsAttributes);
             return row is null ? null : row with { PacketId=PacketId, PacketOrdinal=PacketOrdinals[index] };
         }).OfType<ShortEventRow>().ToArray();
         await ShortEventWriter.WriteAsync(db,tx,rows,ct,genericEventLog:GenericEventLog);

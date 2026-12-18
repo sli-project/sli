@@ -39,6 +39,10 @@ it("keeps collection and Windows consent independent and previews the union of a
   const { prepare, apply, saved } = open(inspection, { settings_after: [setting] });
   const checkbox = await screen.findByRole<HTMLInputElement>("checkbox", { name: t("agents.auditSubcategory.filtering_platform_connection") });
   expect(checkbox.checked).toBe(false);
+  const row = checkbox.closest("div")!.textContent;
+  expect(row).toContain(t("agents.firewallAudit.currentMask", { mask: t("agents.workstationAudit.success") })
+    + " · " + t("agents.auditNeeded") + " " + t("agents.workstationAudit.failure"));
+  expect(row).not.toMatch(/[{}]/);
   expect(screen.getByRole<HTMLInputElement>("checkbox", { name: t("agents.auditPlan.firewall_blocks") }).checked).toBe(false);
   fireEvent.click(checkbox);
   fireEvent.click(screen.getByRole("button", { name: t("agents.firewallAudit.previewWindows") }));

@@ -85,14 +85,13 @@ export function auditFindingKeys({ name, detections, domain_changes }: AuditFind
   ])];
 }
 
-export function AuditPurpose({ check, group, showNoFinding = true }: { check?: AuditFindingInput; group?: string; showNoFinding?: boolean }) {
+export function AuditPurpose({ check, group }: { check?: AuditFindingInput; group?: string }) {
   const name = check ? sourceExplanation[check.name] ?? check.name : group ?? "";
   const key = `agents.auditWhy.${check ? "check" : "group"}.${name}` as MessageKey;
   const title = t(Object.hasOwn(ru, key) ? key : "agents.auditWhy.observation");
   const findings = check ? auditFindingKeys(check) : taskRules[name] ?? [];
   return <div className="sli-agent-audit-purpose">
     <p>{title}</p>
-    {findings.length ? <p>{t("agents.auditWhy.findings", { findings: findings.map(item => t(item)).join(" · ") })}</p>
-      : showNoFinding ? <p>{t("agents.auditWhy.noStandaloneFinding")}</p> : null}
+    {findings.length ? <p>{t("agents.auditWhy.findings", { findings: findings.map(item => t(item)).join(" · ") })}</p> : null}
   </div>;
 }

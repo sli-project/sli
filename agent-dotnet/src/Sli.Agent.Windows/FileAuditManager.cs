@@ -520,7 +520,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var incomplete = metadataIncomplete || walk["gaps"]!.GetValue<int>() > 0 || stack.Count > 0 || Text(cmd,"action") != "restore" && walk["sacl_missing"] is null;
         return (new JsonObject { ["collection_scope_id"]=scopeId,["state"]=incomplete || missingAny ? "partial" : "verified",["reason_code"]=inventoryFailure ?? (incomplete ? "coverage_incomplete" : missingAny ? "sacl_missing" : "ok") },snapshot);
     }
-    private static bool RestoredSacl(JsonNode row, JsonNode saved)
+    internal static bool RestoredSacl(JsonNode row, JsonNode saved)
     {
         var previous = Text(saved,"previous");
         var actual = Text(row,"sacl");
@@ -531,7 +531,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             && row["sacl_protected"]?.GetValue<bool>() == false;
     }
 
-    private static bool CanRestore(JsonNode row, JsonNode saved)
+    internal static bool CanRestore(JsonNode row, JsonNode saved)
     {
         var phase = Text(saved,"phase");
         if (phase == "conflict" || Text(row,"object_id") != Text(saved,"object_id")) return false;

@@ -13,7 +13,7 @@ public sealed class EventCatalog
 {
     private readonly HashSet<(string Channel, string Provider, int EventId)> _identities;
     private readonly HashSet<Guid> _replicationRights;
-    private static readonly Regex GuidToken = new(@"(?<![0-9a-z-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-z-])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    internal static readonly Regex GuidToken = new(@"(?<![0-9a-z-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-z-])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     public string PackId => AdDcModule.PackId;
     public IReadOnlyList<string> Channels { get; }
@@ -45,12 +45,13 @@ public sealed class EventCatalog
         eventId is { } id && id >= int.MinValue && id <= int.MaxValue
         && _identities.Contains((channel, (provider ?? "None").ToLowerInvariant(), (int)id));
 
-    public bool AcceptsPayload(JsonObject payload, IReadOnlySet<Guid>? backupKeys = null) =>
-        AcceptsPayload(payload, backupKeys, out _);
+    public bool AcceptsPayload(JsonObject payload, IReadOnlySet<Guid>? backupKeys = null, IReadOnlySet<Guid>? lapsAttributes = null) =>
+        AcceptsPayload(payload, backupKeys, out _, lapsAttributes, out _);
 
-    internal bool AcceptsPayload(JsonObject payload, IReadOnlySet<Guid>? backupKeys, out Guid? matchedKey)
+    internal bool AcceptsPayload(JsonObject payload, IReadOnlySet<Guid>? backupKeys, out Guid? matchedKey,
+        IReadOnlySet<Guid>? lapsAttributes, out Guid? matchedAttribute)
     {
-        matchedKey = null;
+        matchedKey = matchedAttribute = null;
         if (!JsonRead.TryString(payload["channel"], out var channel)
             || !JsonRead.TryString(payload["provider_name"], out var provider)
             || !JsonRead.TryInteger(payload["event_id"], out var id) || !Contains(channel, provider, id)) return false;
@@ -66,6 +67,9 @@ public sealed class EventCatalog
             if (Guid.TryParseExact(key, "D", out var idValue)) matchedKey = idValue;
             return true;
         }
+        matchedAttribute = DcLapsAudit.ReadAttribute(Value("ObjectName"), Value("ObjectType"), Value("AccessMask"),
+            root.Element(ns + "System")?.Element(ns + "Keywords")?.Value, Value("Properties"), lapsAttributes);
+        if (matchedAttribute.HasValue) return true;
         return fields
             .Where(data => data.Attribute("Name")?.Value == "Properties")
             .SelectMany(data => GuidToken.Matches(data.Value).Cast<Match>())

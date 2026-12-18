@@ -227,7 +227,9 @@ internal static class DirectAdDcPacket
         return new(capability,worker,batch,serverId,domainId,roles,reportStep,Guid.Parse(envelope.PacketId),
             reserved.Select(input => input.Ordinal).ToArray(),envelope.ModuleId==DirectWindowsEventLogPacket.Module,
             envelope.ModuleId == AgentAdDcValidator.Live
-                ? DcBackupKeyAudit.ReadInventory(packet["context"]?["ad_dc"]?[DcBackupKeyAudit.Inventory]) : null);
+                ? DcBackupKeyAudit.ReadInventory(packet["context"]?["ad_dc"]?[DcBackupKeyAudit.Inventory]) : null,
+            envelope.ModuleId == AgentAdDcValidator.Live
+                ? DcBackupKeyAudit.ReadInventory(packet["context"]?["ad_dc"]?[DcLapsAudit.Inventory]) : null);
     }
     internal static List<(JsonObject Row,Direct4624Projection Projection,DateTime Time,int Ordinal)> PrepareBatch(JsonArray rows)
     {
