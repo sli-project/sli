@@ -91,7 +91,7 @@ export function WorkstationNocStrip({
   }
 
   const activeRemoteCount = sessions.filter((s) => s.active).length;
-  const periodLabel = period === "24h" ? "24h" : period === "7d" ? "7d" : "30d";
+  const periodLabel = t(`workstations.flagship.noc.period_${period}`);
 
   return (
     <section className="sli-ws-noc sli-ds-flagship-grid-3" aria-label={t("workstations.flagship.noc_aria")}>

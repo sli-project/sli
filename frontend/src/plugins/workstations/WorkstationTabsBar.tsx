@@ -1,6 +1,7 @@
 import { Button } from "../../design-system";
 import { getLocale, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
+import { countVisibleHwUsbEvents } from "./controls-helpers";
 import type {
   MainTabId,
   PostureKey,
@@ -19,12 +20,14 @@ export interface WorkstationTabsBarProps {
   signalCatFilter: SignalCategory | null;
   severityFilter: SeverityLevel | null;
   privRiskOnly: boolean;
+  agentIssueOnly?: boolean;
   swCategoryFilter: string;
   categories: UnwantedCategory[];
   onClearPosture: () => void;
   onClearSignalCat: () => void;
   onClearSeverity: () => void;
   onClearPrivRisk: () => void;
+  onClearAgentIssue?: () => void;
   onClearSwCategory: () => void;
   onResetAll: () => void;
 }
@@ -38,12 +41,14 @@ export function WorkstationTabsBar({
   signalCatFilter,
   severityFilter,
   privRiskOnly,
+  agentIssueOnly,
   swCategoryFilter,
   categories,
   onClearPosture,
   onClearSignalCat,
   onClearSeverity,
   onClearPrivRisk,
+  onClearAgentIssue,
   onClearSwCategory,
   onResetAll,
 }: WorkstationTabsBarProps) {
@@ -51,9 +56,7 @@ export function WorkstationTabsBar({
   const sigCount = controls?.posture_summary.promoted_signals_count ?? 0;
   const activeRemote = controls?.posture_summary.remote_sessions_active ?? 0;
   const unwantedCount = controls?.posture_summary.unwanted_software_hits ?? 0;
-  const hwUsbCount = controls
-    ? controls.hardware_usb.hardware_changes.length + controls.hardware_usb.usb_events.length
-    : 0;
+  const hwUsbCount = countVisibleHwUsbEvents(controls);
   const folderCount = controls?.folder_audits.targets.length ?? 0;
 
   const tabs: Array<{ id: MainTabId; label: string; count: string; risk?: boolean }> = [
@@ -116,6 +119,13 @@ export function WorkstationTabsBar({
       key: "priv",
       label: t("workstations.flagship.chip.priv_risk"),
       onClear: onClearPrivRisk,
+    });
+  }
+  if (agentIssueOnly && onClearAgentIssue) {
+    chips.push({
+      key: "agent_issue",
+      label: t("workstations.flagship.chip.agent_issues"),
+      onClear: onClearAgentIssue,
     });
   }
   if (swCategoryFilter !== "all") {

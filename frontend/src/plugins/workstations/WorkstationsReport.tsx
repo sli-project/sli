@@ -29,8 +29,10 @@ import {
   computeStationSeverity,
   controlsPeriodFromPreset,
   copyTextToClipboard,
+  hasAgentIssue,
   isPostureGap,
   isPrivRiskStation,
+  neutralizeCsvCell,
   postureGlyphTone,
   severityRank,
   signalCategoryOf,
@@ -138,6 +140,7 @@ export function WorkstationsReport({
   const [signalCatFilter, setSignalCatFilter] = useState<SignalCategory | null>(null);
   const [severityFilter, setSeverityFilter] = useState<SeverityLevel | null>(null);
   const [privRiskOnly, setPrivRiskOnly] = useState(false);
+  const [agentIssueOnly, setAgentIssueOnly] = useState(false);
   const [swCategoryFilter, setSwCategoryFilter] = useState("all");
   const [remoteFilter, setRemoteFilter] = useState<"all" | "active" | "risk">("all");
   const [expandedFleetId, setExpandedFleetId] = useState<string | null>(null);
@@ -357,12 +360,11 @@ export function WorkstationsReport({
   }, [controls]);
 
   const filteredFleetRows = useMemo(() => {
-    if (!controls) return rows;
-    const hasCrossFilter = Boolean(postureFilter || signalCatFilter || severityFilter || privRiskOnly);
+    const hasCrossFilter = Boolean(postureFilter || signalCatFilter || severityFilter || privRiskOnly || agentIssueOnly);
     if (!hasCrossFilter) return rows;
 
     const signalStationsByCat = new Set<string>();
-    if (signalCatFilter) {
+    if (signalCatFilter && controls) {
       for (const sig of controls.promoted_signals) {
         if (sig.count > 0 && signalCategoryOf(sig.signal_key) === signalCatFilter) {
           for (const sample of sig.sample_events) signalStationsByCat.add(sample.station_id);
@@ -372,6 +374,8 @@ export function WorkstationsReport({
 
     return rows.filter((row) => {
       const p = postureByStation.get(row.station_id);
+      if (agentIssueOnly && !hasAgentIssue(row, p)) return false;
+      if (!controls) return true;
       if (postureFilter && (!p || !isPostureGap(postureFilter, p))) return false;
       if (signalCatFilter && !signalStationsByCat.has(row.station_id)) return false;
       if (privRiskOnly && (!p || !isPrivRiskStation(p, controls.promoted_signals, controls.fleet_software))) {
@@ -384,14 +388,14 @@ export function WorkstationsReport({
       }
       return true;
     });
-  }, [rows, controls, postureByStation, postureFilter, signalCatFilter, severityFilter, privRiskOnly]);
+  }, [rows, controls, postureByStation, postureFilter, signalCatFilter, severityFilter, privRiskOnly, agentIssueOnly]);
 
   const columns: TableColumn<Station>[] = [
     {
       key: "station",
       label: t("workstations.overview.station"),
-      width: "30%",
-      minWidth: "20rem",
+      width: "22%",
+      minWidth: "14rem",
       render: (row) => {
         const name = row.display_name ?? row.host_name ?? t("workstations.overview.unnamed");
         const subtitleId = `station-domain-${row.station_id}`;
@@ -444,6 +448,7 @@ export function WorkstationsReport({
     {
       key: "os",
       label: t("workstations.overview.os"),
+      minWidth: "10rem",
       render: (row) => {
         const os = stationOS(row.operating_system, row.operating_system_version);
         return (
@@ -464,11 +469,13 @@ export function WorkstationsReport({
       key: "last_logon_utc",
       label: t("reports.v2.ad.computers.v6.columns.last_logon_utc.label"),
       kind: "datetime",
+      minWidth: "9.5rem",
       render: (row) => <span>{row.last_logon_utc ? formatDateTime(row.last_logon_utc) : "—"}</span>,
     },
     {
       key: "posture",
       label: t("workstations.flagship.fleet.posture_col"),
+      minWidth: "11.5rem",
       render: (row) => {
         const p = postureByStation.get(row.station_id);
         if (!p) return "—";
@@ -495,8 +502,8 @@ export function WorkstationsReport({
     {
       key: "agent_version",
       label: t("workstations.overview.agent"),
-      width: "22%",
-      minWidth: "14rem",
+      width: "15%",
+      minWidth: "10rem",
       render: (row) => {
         const p = postureByStation.get(row.station_id);
         if (!row.agent_key) {
@@ -532,7 +539,7 @@ export function WorkstationsReport({
       key: "high_count",
       label: t("workstations.overview.high_count"),
       kind: "number",
-      width: "9%",
+      width: "8%",
       render: (row) =>
         row.high_count ? (
           <a className="sli-ds-table__link" href={stationHref(row)} onClick={(event) => openStation(event, row)}>
@@ -550,6 +557,7 @@ export function WorkstationsReport({
     {
       key: "hardware_changed",
       label: t("workstations.overview.hardware_changed"),
+      minWidth: "10rem",
       render: (row) => (
         <span>
           {row.hardware_changed === null
@@ -558,7 +566,105 @@ export function WorkstationsReport({
         </span>
       ),
     },
+    {
+      key: "ip_user",
+      label: t("workstations.flagship.fleet.col_ip_user"),
+      hiddenByDefault: false,
+      minWidth: "10rem",
+      render: (row) => {
+        const p = postureByStation.get(row.station_id);
+        if (!p || (!p.ip_address && !p.last_user)) return "—";
+        return (
+          <span className="sli-workstations__cell">
+            <span className="sli-ws-mono">{p.ip_address || "—"}</span>
+            {p.last_user ? <small>{p.last_user}</small> : null}
+          </span>
+        );
+      },
+    },
+    {
+      key: "folders_sw",
+      label: t("workstations.flagship.fleet.col_folders_sw"),
+      hiddenByDefault: false,
+      minWidth: "6.5rem",
+      render: (row) => {
+        const p = postureByStation.get(row.station_id);
+        if (!p) return "—";
+        const foldersCnt = p.folder_audit_count ?? p.audited_folders_count;
+        const swCnt = p.unwanted_sw_count ?? p.unwanted_software_count;
+        return (
+          <span className="sli-ws-inline-wrap sli-ws-mono">
+            <span>{formatNumber(foldersCnt)}</span>
+            <span className="sli-ws-muted">/</span>
+            <span className={swCnt > 0 ? "sli-ws-sym" : undefined} data-tone={swCnt > 0 ? "warning" : undefined}>
+              {formatNumber(swCnt)}
+            </span>
+          </span>
+        );
+      },
+    },
   ];
+
+  const exportFleetCsv = () => {
+    const header = [
+      t("workstations.overview.station"),
+      "Domain",
+      t("workstations.overview.os"),
+      t("workstations.flagship.fleet.col_ip_user"),
+      "Last user",
+      t("reports.v2.ad.computers.v6.columns.last_logon_utc.label"),
+      "BL",
+      "DF",
+      "SB",
+      "FW",
+      "AC",
+      t("workstations.overview.agent"),
+      t("workstations.overview.high_count"),
+      t("workstations.flagship.fleet.col_folders_sw"),
+    ];
+    const lines = [header.map(neutralizeCsvCell).join(",")];
+    for (const row of filteredFleetRows) {
+      const p = postureByStation.get(row.station_id);
+      const os = stationOS(row.operating_system, row.operating_system_version);
+      const foldersCnt = p ? p.folder_audit_count ?? p.audited_folders_count : "";
+      const swCnt = p ? p.unwanted_sw_count ?? p.unwanted_software_count : "";
+      lines.push(
+        [
+          row.display_name ?? row.host_name ?? row.station_id,
+          row.domain_name ?? "",
+          [os.name, os.version].filter(Boolean).join(" "),
+          p?.ip_address ?? "",
+          p?.last_user ?? "",
+          row.last_logon_utc ?? "",
+          p?.bl ?? "",
+          p?.df ?? "",
+          p?.sb ?? "",
+          p?.fw ?? "",
+          p?.ac ?? "",
+          row.agent_version ?? "",
+          row.high_count ?? "",
+          p ? `${foldersCnt} / ${swCnt}` : "",
+        ]
+          .map(neutralizeCsvCell)
+          .join(","),
+      );
+    }
+    const csvContent = `\uFEFF${lines.join("\r\n")}`;
+    try {
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "workstations-fleet.csv";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+      }
+    } catch { /* ignore headless download failures */ }
+    notify(t("workstations.flagship.fleet.csv_exported", { count: formatNumber(filteredFleetRows.length) }));
+  };
 
   const page = paging(result?.collections?.paging);
   const invalidateControls = () => queryClient.invalidateQueries({ queryKey: [WORKSTATIONS_KEY, session, "controls"] });
@@ -619,6 +725,7 @@ export function WorkstationsReport({
     setSignalCatFilter(null);
     setSeverityFilter(null);
     setPrivRiskOnly(false);
+    setAgentIssueOnly(false);
     setSwCategoryFilter("all");
   };
 
@@ -743,12 +850,14 @@ export function WorkstationsReport({
                 signalCatFilter={signalCatFilter}
                 severityFilter={severityFilter}
                 privRiskOnly={privRiskOnly}
+                agentIssueOnly={agentIssueOnly}
                 swCategoryFilter={swCategoryFilter}
                 categories={controls.unwanted_categories}
                 onClearPosture={() => setPostureFilter(null)}
                 onClearSignalCat={() => setSignalCatFilter(null)}
                 onClearSeverity={() => setSeverityFilter(null)}
                 onClearPrivRisk={() => setPrivRiskOnly(false)}
+                onClearAgentIssue={() => setAgentIssueOnly(false)}
                 onClearSwCategory={() => setSwCategoryFilter("all")}
                 onResetAll={resetAllCrossFilters}
               />
@@ -821,7 +930,16 @@ export function WorkstationsReport({
                               {label}
                             </button>
                           ))}
+                          <button
+                            type="button"
+                            className="sli-ds-chip"
+                            aria-pressed={agentIssueOnly}
+                            onClick={() => setAgentIssueOnly((cur) => !cur)}
+                          >
+                            {t("workstations.flagship.fleet.agent_issues")}
+                          </button>
                         </div>
+                        <Button onClick={exportFleetCsv}>{t("workstations.flagship.fleet.export_csv")}</Button>
                         {canMutate ? (
                           <Button onClick={() => openFolderModalFor()}>{t("workstations.flagship.fleet.add_folder")}</Button>
                         ) : null}

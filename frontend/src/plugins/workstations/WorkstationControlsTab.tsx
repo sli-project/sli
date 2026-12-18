@@ -9,8 +9,10 @@ import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { getLocale, t, type MessageKey } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { deleteUnwantedException, updateUnwantedCategory } from "./controls-api";
+import { compareAgentVersions, latestFleetAgentVersion } from "./controls-helpers";
 import type {
   ControlsSubTab,
+  FolderAuditEvent,
   FolderAuditTarget,
   SeverityLevel,
   StationDrawerTab,
@@ -93,6 +95,8 @@ export function WorkstationControlsTab({
     return map;
   }, [folderEvents]);
 
+  const latestAgentVer = useMemo(() => latestFleetAgentVersion(stations), [stations]);
+
   const channelSummary = useMemo(() => {
     const total = stations.length;
     const gpoConflicts = stations.filter((s) => s.gpo_conflict).length;
@@ -100,11 +104,19 @@ export function WorkstationControlsTab({
     const hwCovered = stations.filter((s) => s.bl !== "unknown" || s.sb !== "unknown").length;
     const appControlCovered = stations.filter((s) => s.ac !== "unknown").length;
     const auditApplied = stations.filter((s) => s.audit_status === "applied" || s.audit_status === "ok").length;
+    const remoteCovered = stations.filter((s) => s.online).length;
+    const sysmonCovered = (controls?.promoted_signals ?? []).some((s) => s.signal_key.includes("sysmon") && s.count > 0)
+      ? auditApplied
+      : 0;
     return [
       {
         id: "core",
-        name: locale === "en" ? "Security audit & process launches (4688, 4624/4625, 4732, 7045)" : "Базовый аудит безопасности и процессы (4688, 4624/4625, 4732, 7045)",
+        name:
+          locale === "en"
+            ? "Security & 4688 CmdLine (4688, 4624/4625, 4732, 7045)"
+            : "Security и 4688 CmdLine (4688, 4624/4625, 4732, 7045)",
         channel: "Security + System",
+        load: "medium" as const,
         covered: auditApplied,
         total,
         gpoBlocked: gpoConflicts,
@@ -112,8 +124,12 @@ export function WorkstationControlsTab({
       },
       {
         id: "defender",
-        name: locale === "en" ? "Microsoft Defender & Tamper Protection" : "Microsoft Defender и Tamper Protection",
+        name:
+          locale === "en"
+            ? "Microsoft Defender & Tamper Protection"
+            : "Microsoft Defender и Tamper Protection",
         channel: "Defender/Operational + WMI",
+        load: "low" as const,
         covered: defenderCovered,
         total,
         gpoBlocked: 0,
@@ -121,8 +137,12 @@ export function WorkstationControlsTab({
       },
       {
         id: "hwsw",
-        name: locale === "en" ? "Hardware, BitLocker & installed software inventory" : "Инвентаризация железа, BitLocker и установленного ПО",
+        name:
+          locale === "en"
+            ? "Hardware, BitLocker & SW Inventory"
+            : "Инвентаризация железа, BitLocker и ПО",
         channel: "Agent inventory",
+        load: "low" as const,
         covered: hwCovered,
         total,
         gpoBlocked: 0,
@@ -130,24 +150,65 @@ export function WorkstationControlsTab({
       },
       {
         id: "folders",
-        name: locale === "en" ? "Station folder audit (SACL + 4663 / 4670)" : "Аудит папок на станциях (SACL + 4663 / 4670)",
+        name:
+          locale === "en"
+            ? "Workstation Folder Audit SACL (4663 / 4660 / 4670)"
+            : "Аудит папок на станциях SACL (4663 / 4660 / 4670)",
         channel: "Security (Object Access)",
+        load: "medium" as const,
         covered: new Set(folders.map((f) => f.station_key)).size,
         total,
         gpoBlocked: 0,
         enabled: folders.length > 0,
       },
       {
+        id: "remote",
+        name:
+          locale === "en"
+            ? "Remote Sessions (RDP / WinRM / SMB)"
+            : "Удалённые сеансы (RDP / WinRM / SMB)",
+        channel: "Security + TerminalServices",
+        load: "low" as const,
+        covered: remoteCovered,
+        total,
+        gpoBlocked: 0,
+        enabled: remoteCovered > 0,
+      },
+      {
+        id: "usb",
+        name:
+          locale === "en"
+            ? "USB & PnP Blocks (6416 / 6423 / 6424)"
+            : "USB и блокировки PnP (6416 / 6423 / 6424)",
+        channel: "Security + Kernel-PnP",
+        load: "low" as const,
+        covered: auditApplied,
+        total,
+        gpoBlocked: 0,
+        enabled: auditApplied > 0,
+      },
+      {
         id: "appcontrol",
         name: locale === "en" ? "AppLocker & App Control / WDAC" : "AppLocker и App Control / WDAC",
         channel: "AppLocker + CodeIntegrity",
+        load: "low" as const,
         covered: appControlCovered,
         total,
         gpoBlocked: 0,
         enabled: appControlCovered > 0,
       },
+      {
+        id: "sysmon",
+        name: locale === "en" ? "Sysmon & Sigma Rules" : "Sysmon и правила Sigma",
+        channel: "Microsoft-Windows-Sysmon/Operational",
+        load: "high" as const,
+        covered: sysmonCovered,
+        total,
+        gpoBlocked: 0,
+        enabled: sysmonCovered > 0,
+      },
     ];
-  }, [stations, folders, locale]);
+  }, [stations, folders, controls, locale]);
 
   const handleToggleCategory = async (cat: UnwantedCategory) => {
     if (!canMutate || busyId) return;
@@ -214,6 +275,60 @@ export function WorkstationControlsTab({
     return status;
   };
 
+  const auditPolicyLabel = (auditStatus: string, gpoConflict: boolean) => {
+    if (gpoConflict) return t("workstations.flagship.fleet.gpo_conflict");
+    if (auditStatus === "applied" || auditStatus === "ok") return t("workstations.flagship.controls.audit_applied");
+    if (auditStatus === "not_reported") return t("workstations.flagship.controls.audit_not_reported");
+    if (auditStatus === "conflict" || auditStatus === "blocked") return t("workstations.flagship.controls.audit_conflict");
+    if (auditStatus === "pending") return t("workstations.flagship.controls.audit_pending");
+    return t("workstations.flagship.controls.audit_not_reported");
+  };
+
+  const categoryActionModeLabel = (mode: string) => {
+    const norm = mode.toLowerCase();
+    if (norm === "forbidden" || norm === "prohibited" || norm === "block") {
+      return t("workstations.flagship.controls.mode_forbidden");
+    }
+    return t("workstations.flagship.controls.mode_monitoring");
+  };
+
+  const folderEventActionInfo = (ev: FolderAuditEvent): { label: string; tone: "neutral" | "warning" | "danger" | "accent" } => {
+    const raw = (ev.action || "").toLowerCase();
+    if (raw === "denied" || ev.outcome === "failure" || ev.outcome === "denied") {
+      return { label: t("workstations.flagship.controls.action_denied"), tone: "danger" };
+    }
+    if (raw === "permissions" || ev.event_kind === 4670) {
+      return { label: t("workstations.flagship.controls.action_permissions"), tone: "warning" };
+    }
+    if (raw === "delete" || ev.event_kind === 4660 || ev.access_mask === "0x10000") {
+      return { label: t("workstations.flagship.controls.action_delete"), tone: "danger" };
+    }
+    if (raw === "write" || ev.access_mask === "0x2" || ev.access_mask === "0x4" || ev.access_mask === "0x6") {
+      return { label: t("workstations.flagship.controls.action_write"), tone: "warning" };
+    }
+    return { label: t("workstations.flagship.controls.action_read"), tone: "accent" };
+  };
+
+  const folderEventOutcomeLabel = (outcome: string | null | undefined) => {
+    if (!outcome) return "—";
+    const norm = outcome.toLowerCase();
+    if (norm === "success") return t("workstations.flagship.controls.outcome_success");
+    if (norm === "failure" || norm === "denied") return t("workstations.flagship.controls.outcome_denied");
+    return outcome;
+  };
+
+  const handleRecheckPolicies = async () => {
+    if (busyId) return;
+    setBusyId("__recheck__");
+    try {
+      await queryClient.invalidateQueries({ queryKey: ["ws-controls-agents"] });
+      await onMutated();
+      onNotify(t("workstations.flagship.controls.policy_rechecked"));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   return (
     <div className="sli-ds-table sli-ws-panel-wrap">
       <div className="sli-ws-toolbar">
@@ -257,6 +372,11 @@ export function WorkstationControlsTab({
               {t("workstations.flagship.software.add_rule")}
             </Button>
           ) : null}
+          {subTab === "agents" ? (
+            <Button disabled={busyId === "__recheck__"} onClick={() => void handleRecheckPolicies()}>
+              {t("workstations.flagship.controls.recheck_policy")}
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -269,8 +389,10 @@ export function WorkstationControlsTab({
                   <th>{t("workstations.flagship.controls.col_channel")}</th>
                   <th>{t("workstations.workspace.channel")}</th>
                   <th>{t("workstations.flagship.controls.col_coverage")}</th>
+                  <th>{t("workstations.flagship.controls.col_load")}</th>
                   <th>{t("workstations.flagship.controls.col_gpo_conflict")}</th>
                   <th>{t("workstations.flagship.controls.col_state")}</th>
+                  <th data-align="end">{t("workstations.flagship.controls.col_actions")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -292,6 +414,11 @@ export function WorkstationControlsTab({
                           </span>
                         </div>
                       </td>
+                      <td className="sli-ws-nowrap">
+                        <Badge tone={ch.load === "high" ? "warning" : ch.load === "medium" ? "accent" : "neutral"}>
+                          {t(`workstations.flagship.controls.load_${ch.load}` as MessageKey)}
+                        </Badge>
+                      </td>
                       <td>
                         {ch.gpoBlocked > 0 ? (
                           <Badge tone="warning">
@@ -301,12 +428,37 @@ export function WorkstationControlsTab({
                           <span className="sli-ws-mono sli-ws-muted">0</span>
                         )}
                       </td>
-                      <td>
+                      <td className="sli-ws-nowrap">
                         <Badge tone={ch.enabled ? "success" : "neutral"}>
                           {ch.enabled
                             ? t("workstations.workspace.filter_collection_enabled")
                             : t("workstations.workspace.filter_collection_unbound")}
                         </Badge>
+                      </td>
+                      <td data-align="end" className="sli-ws-nowrap">
+                        {ch.id === "folders" ? (
+                          canMutate ? (
+                            <Button onClick={() => onOpenFolderModal()}>
+                              {t("workstations.flagship.controls.quick_folder_btn")}
+                            </Button>
+                          ) : (
+                            <Button onClick={() => onSubTabChange("folders")}>
+                              {t("workstations.flagship.controls.channel_configure")}
+                            </Button>
+                          )
+                        ) : (
+                          <Button
+                            onClick={() => {
+                              if (canMutate) {
+                                document.getElementById("ws-agent-audit-plan")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                              } else {
+                                onSubTabChange("agents");
+                              }
+                            }}
+                          >
+                            {t("workstations.flagship.controls.channel_configure")}
+                          </Button>
+                        )}
                       </td>
                     </tr>
                   );
@@ -316,7 +468,7 @@ export function WorkstationControlsTab({
           </div>
 
           {canMutate ? (
-            <div className="sli-ws-audit-plan-box">
+            <div id="ws-agent-audit-plan" className="sli-ws-audit-plan-box">
               <div className="sli-ws-audit-plan-box__head">
                 <strong>{t("workstations.flagship.controls.agent_plan_title")}</strong>
                 {workstationAgents.length > 0 ? (
@@ -459,6 +611,8 @@ export function WorkstationControlsTab({
                                 <thead>
                                   <tr>
                                     <th>{t("workstations.flagship.hwusb.col_time")}</th>
+                                    <th>{t("workstations.flagship.hwusb.col_station")}</th>
+                                    <th>{t("workstations.flagship.controls.col_action")}</th>
                                     <th>{t("workstations.workspace.account")}</th>
                                     <th>{t("workstations.activity.program")}</th>
                                     <th>{t("workstations.workspace.source_file")}</th>
@@ -467,18 +621,25 @@ export function WorkstationControlsTab({
                                   </tr>
                                 </thead>
                                 <tbody>
-                                  {evs.map((ev) => (
-                                    <tr key={ev.event_id}>
-                                      <td className="sli-ws-mono sli-ws-muted">
-                                        {ev.observed_at_utc ? formatDateTime(ev.observed_at_utc) : "—"}
-                                      </td>
-                                      <td>{ev.actor || "—"}</td>
-                                      <td className="sli-ws-mono">{ev.process_name || "—"}</td>
-                                      <td className="sli-ws-mono">{ev.path}</td>
-                                      <td className="sli-ws-mono">{ev.event_kind}</td>
-                                      <td>{ev.outcome || "—"}</td>
-                                    </tr>
-                                  ))}
+                                  {evs.map((ev) => {
+                                    const actionInfo = folderEventActionInfo(ev);
+                                    return (
+                                      <tr key={ev.event_id}>
+                                        <td className="sli-ws-mono sli-ws-muted sli-ws-nowrap">
+                                          {ev.observed_at_utc ? formatDateTime(ev.observed_at_utc) : "—"}
+                                        </td>
+                                        <td className="sli-ws-nowrap">{ev.station_name || ev.station_id}</td>
+                                        <td className="sli-ws-nowrap">
+                                          <Badge tone={actionInfo.tone}>{actionInfo.label}</Badge>
+                                        </td>
+                                        <td>{ev.actor || "—"}</td>
+                                        <td className="sli-ws-mono">{ev.process_name || "—"}</td>
+                                        <td className="sli-ws-mono">{ev.file_path || ev.path}</td>
+                                        <td className="sli-ws-mono">{ev.event_kind}</td>
+                                        <td className="sli-ws-nowrap">{folderEventOutcomeLabel(ev.outcome)}</td>
+                                      </tr>
+                                    );
+                                  })}
                                 </tbody>
                               </table>
                             )}
@@ -523,7 +684,7 @@ export function WorkstationControlsTab({
                     </td>
                     <td>
                       <strong>{name}</strong>
-                      <div className="sli-ws-muted sli-ws-text-xs">{cat.action_mode}</div>
+                      <div className="sli-ws-muted sli-ws-text-xs">{categoryActionModeLabel(cat.action_mode)}</div>
                     </td>
                     <td>
                       {canMutate ? (
@@ -606,58 +767,75 @@ export function WorkstationControlsTab({
               </tr>
             </thead>
             <tbody>
-              {stations.map((st) => (
-                <tr key={st.station_id} className="sli-ws-data-row">
-                  <td>
-                    <button
-                      type="button"
-                      className="sli-ds-table__link"
-                      onClick={() => onOpenStationDrawer(st.station_id, "overview")}
-                    >
-                      <strong>{st.display_name || st.host_name || st.station_id}</strong>
-                    </button>
-                    {st.domain_name ? (
-                      <div className="sli-ws-muted sli-ws-text-xs">{st.domain_name}</div>
-                    ) : null}
-                  </td>
-                  <td className="sli-ws-mono">{st.agent_version || "—"}</td>
-                  <td>
-                    <div className="sli-ws-inline-status">
-                      <span className={`sli-ws-dot ${st.online ? "sli-ws-dot--ok" : "sli-ws-dot--off"}`} />
-                      <span>
-                        {st.online
-                          ? t("workstations.flagship.controls.online")
-                          : t("workstations.flagship.controls.offline")}
-                      </span>
-                    </div>
-                    {st.last_seen_utc ? (
-                      <div className="sli-ws-mono sli-ws-muted sli-ws-text-xs">
-                        {formatDateTime(st.last_seen_utc)}
+              {stations.map((st) => {
+                const isOutdated =
+                  Boolean(st.agent_version && latestAgentVer) &&
+                  compareAgentVersions(st.agent_version, latestAgentVer) < 0;
+                const policyTone = st.gpo_conflict
+                  ? "warning"
+                  : st.audit_status === "applied" || st.audit_status === "ok"
+                    ? "success"
+                    : st.audit_status === "conflict" || st.audit_status === "blocked"
+                      ? "warning"
+                      : "neutral";
+                return (
+                  <tr key={st.station_id} className="sli-ws-data-row">
+                    <td>
+                      <button
+                        type="button"
+                        className="sli-ds-table__link"
+                        onClick={() => onOpenStationDrawer(st.station_id, "overview")}
+                      >
+                        <strong>{st.display_name || st.host_name || st.station_id}</strong>
+                      </button>
+                      {st.domain_name ? (
+                        <div className="sli-ws-muted sli-ws-text-xs">{st.domain_name}</div>
+                      ) : null}
+                    </td>
+                    <td className="sli-ws-mono sli-ws-nowrap">
+                      <div className="sli-ws-inline-wrap">
+                        <span>{st.agent_version || "—"}</span>
+                        {isOutdated ? (
+                          <Badge tone="warning">{t("workstations.flagship.controls.agent_outdated")}</Badge>
+                        ) : null}
                       </div>
-                    ) : null}
-                  </td>
-                  <td>
-                    <Badge tone={st.gpo_conflict ? "warning" : st.online ? "success" : "neutral"}>
-                      {st.gpo_conflict ? t("workstations.flagship.fleet.gpo_conflict") : st.audit_status}
-                    </Badge>
-                  </td>
-                  <td data-align="end" className="sli-ws-mono">
-                    {st.queue_mb.toFixed(1)}
-                  </td>
-                  <td data-align="end" className="sli-ws-mono">
-                    {formatNumber(st.audited_folders_count)}
-                  </td>
-                  <td data-align="end">
-                    {canMutate ? (
-                      <Button onClick={() => onOpenFolderModal(st.station_id)}>
-                        {t("workstations.flagship.controls.quick_folder_btn")}
-                      </Button>
-                    ) : (
-                      <span className="sli-ws-muted">—</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                    <td className="sli-ws-nowrap" style={{ minWidth: "9rem" }}>
+                      <div className="sli-ws-inline-status">
+                        <span className={`sli-ws-dot ${st.online ? "sli-ws-dot--ok" : "sli-ws-dot--off"}`} />
+                        <span>
+                          {st.online
+                            ? t("workstations.flagship.controls.online")
+                            : t("workstations.flagship.controls.offline")}
+                        </span>
+                      </div>
+                      {st.last_seen_utc ? (
+                        <div className="sli-ws-mono sli-ws-muted sli-ws-text-xs">
+                          {formatDateTime(st.last_seen_utc)}
+                        </div>
+                      ) : null}
+                    </td>
+                    <td className="sli-ws-nowrap">
+                      <Badge tone={policyTone}>{auditPolicyLabel(st.audit_status, st.gpo_conflict)}</Badge>
+                    </td>
+                    <td data-align="end" className="sli-ws-mono">
+                      {st.queue_mb.toFixed(1)}
+                    </td>
+                    <td data-align="end" className="sli-ws-mono">
+                      {formatNumber(st.audited_folders_count)}
+                    </td>
+                    <td data-align="end" className="sli-ws-nowrap">
+                      {canMutate ? (
+                        <Button onClick={() => onOpenFolderModal(st.station_id)}>
+                          {t("workstations.flagship.controls.quick_folder_btn")}
+                        </Button>
+                      ) : (
+                        <span className="sli-ws-muted">—</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

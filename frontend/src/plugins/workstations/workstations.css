@@ -18,7 +18,9 @@
 .sli-workstations__cell small { color: var(--sli-text-muted); font-size: var(--sli-text-sm); }
 .sli-workstations__status { display: inline-flex; align-items: center; gap: var(--sli-space-2); }
 .sli-workstations__station-cell { display: flex; align-items: center; gap: var(--sli-space-2); }
-.sli-workstations__fleet .sli-ds-table table { min-width: 64rem; }
+.sli-workstations__fleet .sli-ds-table table { min-width: 72rem; table-layout: auto; }
+.sli-workstations__fleet .sli-ds-table th,
+.sli-workstations .sli-ws-panel-wrap th { white-space: nowrap; overflow-wrap: normal; }
 .sli-workstations__fleet .sli-ds-table[data-density="compact"]:not([data-wrap]) td { padding-block: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sli-workstations__fleet .sli-workstations__station-cell > a { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sli-workstations__fleet .sli-workstations__cell { display: inline; white-space: nowrap; }
@@ -69,6 +71,8 @@
 
 /* ======================== FLAGSHIP 5-TAB WORKSPACE (tokens only) ======================== */
 .sli-ws-noc { min-width: 0; }
+.sli-ws-noc .sli-ds-badge { white-space: nowrap; flex-shrink: 0; }
+.sli-ws-nowrap { white-space: nowrap; }
 .sli-ws-mono { font-family: var(--sli-font-mono); font-variant-numeric: tabular-nums; }
 .sli-ws-muted { color: var(--sli-text-muted); }
 .sli-ws-text-xs { font-size: var(--sli-text-xs); }
@@ -114,8 +118,14 @@
   gap: var(--sli-space-2);
   border-bottom: 1px solid var(--sli-row-separator);
 }
-.sli-ws-main-tabs { border-bottom: 0; }
-.sli-ws-main-tab { display: inline-flex; align-items: center; gap: 6px; }
+.sli-ws-main-tabs {
+  border-bottom: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  max-width: 100%;
+  scrollbar-width: thin;
+}
+.sli-ws-main-tab { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0; }
 .sli-ws-tab-count {
   font-family: var(--sli-font-mono);
   font-size: 11px;
@@ -179,7 +189,9 @@
 }
 .sli-ws-search-input {
   height: var(--sli-control-height);
-  min-width: 220px;
+  min-width: 18rem;
+  flex: 1 1 18rem;
+  max-width: 26rem;
   padding: 0 10px;
   border-radius: var(--sli-radius-sm);
   border: 1px solid var(--sli-border);
@@ -188,7 +200,14 @@
   font-size: var(--sli-text-sm);
 }
 
-.sli-ws-posture-strip { display: inline-flex; align-items: center; gap: 4px; }
+.sli-ws-posture-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 168px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .sli-ws-pg {
   display: inline-flex;
   align-items: center;
@@ -257,7 +276,8 @@
   font-family: var(--sli-font-mono);
   font-size: var(--sli-text-xs);
   color: var(--sli-text);
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
   flex: 1;
   min-width: 200px;
 }
@@ -273,15 +293,39 @@
 .sli-ws-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sli-space-2); margin-bottom: 6px; }
 .sli-ws-sample-list { display: grid; gap: 6px; margin-bottom: var(--sli-space-2); }
 .sli-ws-sample-item {
-  display: flex;
-  align-items: center;
-  gap: var(--sli-space-3);
-  flex-wrap: wrap;
-  padding: 5px 8px;
+  display: grid;
+  gap: 4px;
+  padding: 7px 10px;
   border-radius: var(--sli-radius-xs);
   background: var(--sli-bg-input);
   border: 1px solid var(--sli-row-separator);
 }
+.sli-ws-sample-item__top {
+  display: flex;
+  align-items: center;
+  gap: var(--sli-space-3);
+  flex-wrap: wrap;
+}
+.sli-ws-sample-cmd {
+  display: block;
+  font-family: var(--sli-font-mono);
+  font-size: var(--sli-text-xs);
+  color: var(--sli-text);
+  background: var(--sli-surface-1);
+  border: 1px solid var(--sli-row-separator);
+  border-radius: var(--sli-radius-xs);
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.sli-ws-sample-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sli-space-2);
+  flex-wrap: wrap;
+  font-size: var(--sli-text-xs);
+}
+.sli-ws-panel-wrap .sli-ds-badge { white-space: nowrap; flex-shrink: 0; }
 .sli-ws-nested-table { width: 100%; background: var(--sli-bg-input); border: 1px solid var(--sli-row-separator); border-radius: var(--sli-radius-sm); }
 
 .sli-ws-sev-btn { border: 0; background: transparent; padding: 0; cursor: pointer; }
