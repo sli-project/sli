@@ -247,12 +247,12 @@ public sealed partial class AdDcImportPerformanceTests
         private long sequence;
 
         internal static async Task<VolumeIngest> CreateAsync(SqlPostgresFixture fixture, NpgsqlConnection owner,
-            SemanticProducerPostgresTests.Admission environment, CancellationToken ct)
+            SemanticProducerPostgresTests.Admission environment, CancellationToken ct, bool powerShell = false)
         {
             var ingest = new VolumeIngest();
             try
             {
-                await ingest.StartAsync(fixture, owner, environment, ct);
+                await ingest.StartAsync(fixture, owner, environment, ct, powerShell);
                 return ingest;
             }
             catch
@@ -263,16 +263,20 @@ public sealed partial class AdDcImportPerformanceTests
         }
 
         private async Task StartAsync(SqlPostgresFixture fixture, NpgsqlConnection owner,
-            SemanticProducerPostgresTests.Admission environment, CancellationToken ct)
+            SemanticProducerPostgresTests.Admission environment, CancellationToken ct, bool powerShell)
         {
             string root = PostCollectionPostgres.Repository();
             environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(root, "config/plugin_packages/v3"));
             environment.Set("SLI_PLUGIN_RUNTIME_DIR", null);
             environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "postgres-import.queue.lock"));
+            var channels = new JsonObject { ["Security"] = true, ["System"] = !powerShell, ["Directory Service"] = false };
+            if (powerShell)
+                foreach (string channel in DcCursor.Channels.Skip(DcCursor.LegacyChannelCount))
+                    channels[channel] = channel == PowerShellLog;
             config = AdDcConfig.Parse(new JsonObject
             {
-                ["source_name"] = Source, ["connect_address"] = Source, ["batch_size"] = 128, ["initial_read_hours"] = "all",
-                ["channels"] = new JsonObject { ["Security"] = true, ["System"] = true, ["Directory Service"] = false }
+                ["source_name"] = Source, ["connect_address"] = Source, ["batch_size"] = powerShell ? 32 : 128,
+                ["initial_read_hours"] = "all", ["channels"] = channels
             }, catalog);
             peer = certificates.Ca.Issue(new CertificateRequest("CN=synthetic.example.test", key, HashAlgorithmName.SHA256), Agent, Host);
             string trustPath = Path.Combine(fixture.Pg.Root, "synthetic-agent-trust.txt");

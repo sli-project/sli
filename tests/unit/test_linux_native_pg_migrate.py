@@ -313,6 +313,7 @@ def test_native_571_upgrade_restores_problem_auto_close(tmp_path, postgres):
     (release / "config/postgres_migrations").mkdir(parents=True)
     (release / "deploy/linux").mkdir(parents=True)
     shutil.copyfile(ROOT / "config/postgres_schema_v8.sql", release / "config/postgres_schema_v8.sql")
+    shutil.copytree(ROOT / "config/postgres_baseline", release / "config/postgres_baseline")
     for item in migrations:
         if item.version <= 571:
             shutil.copyfile(item.path, release / "config/postgres_migrations" / item.path.name)
@@ -720,11 +721,17 @@ def test_native_535_upgrade_installs_trigrams_and_backfills_a_journal_row(tmp_pa
     assert execute("select max(version) from public.schema_migrations;") == "535"
     assert execute("select has_database_privilege('adlog_storage_owner','sli','create');") == "f"
     execute("""
+        select public.create_failed_logon_partitions535(current_date);
         insert into public.event_hot(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
         values(1234,clock_timestamp(),4688,1,'FixtureAccount','dc.example.test','{}','{}','{}');
     """)
 
     execute(subject.upgrade_sql(ROOT))
+    assert execute("""
+        select bool_and(c.relowner='adlog_storage_owner'::regrole and i.indisvalid)
+        from pg_inherits a join pg_index i on i.indexrelid=a.inhrelid
+        join pg_class c on c.oid=i.indrelid where a.inhparent='public.home_failures640'::regclass;
+    """) == "t"
     assert execute("select extowner::regrole from pg_extension where extname='pg_trgm';") == "postgres"
     assert execute("select event_id from public.event_hot where journal_search like '%fixtureaccount%';") == "1234"
     ledger = "select json_agg(m order by version) from (select version,name,sha256 from public.schema_migrations) m;"

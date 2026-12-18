@@ -45,6 +45,12 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
     }
     private DateTime Now => (utcNow ?? (() => DateTime.UtcNow))();
 
+    // Leave an intake window between write batches, including failed lock attempts.
+    internal static bool YieldReceipts(JsonObject step) =>
+        step["status"]?.ToString() == "retry" ||
+        (step["status"]?.ToString() == "partial" && step["candidate_count"]?.GetValue<int>() > 0);
+    internal static readonly TimeSpan ReceiptPause = TimeSpan.FromMilliseconds(500);
+
     internal async Task<JsonObject> CycleAsync(LifecycleOptions options, CancellationToken ct, Action<JsonObject>? output = null, bool inboxOnly = false)
     {
         long cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -62,6 +68,13 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                 await session.EnsureLocksAsync(ct);
                 var step = await run(after, afterReceivedAt);
                 string status = LifecycleJson.Text(step, "status");
+                if (key == "receipt_retention" && status == "retry") {
+                    state[phase] = step.DeepClone();
+                    Add(state, "receipt_retention_retries", 1);
+                    ReportProgress(phase, state);
+                    await (delay ?? Task.Delay)(ReceiptPause, ct);
+                    continue;
+                }
                 if (status == "blocked" && LifecycleJson.Text(step, "reason") == key + "_schema_not_ready") {
                     state[phase] = LifecycleJson.Result("skipped", key + "_schema_not_ready");
                     state["warning_reason"] = key + "_schema_not_ready";
@@ -91,6 +104,8 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                 }
                 if (status == "complete") { afterReceivedAt = nextReceivedAt; break; }
                 after = next; afterReceivedAt = nextReceivedAt;
+                if (key == "receipt_retention" && YieldReceipts(step))
+                    await (delay ?? Task.Delay)(ReceiptPause, ct);
             }
             state[phase] = new JsonObject { ["status"] = "complete", ["selected_count"] = scanned, ["deleted_count"] = deleted, ["held_count"] = held, ["payloads_cleared"] = cleared, ["held_reasons"] = reasons, [cursor] = state[phase]?[cursor]?.DeepClone() };
             if (key == "inbox_retention") state[phase]!["last_scanned_received_at"] = LifecycleJson.Iso(afterReceivedAt);

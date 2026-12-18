@@ -105,6 +105,38 @@ public sealed class ReceiptRetentionPostgresTests
     }
 
     [Fact]
+    public async Task Fresh_page_advances_past_cutoff_without_waiting_for_intake()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var writer = await fixture.Pg.OpenAsync(ct);
+        await SeedAgent(writer, ct);
+        var first = await Receipt(writer, 1, "sli.heartbeat", ct);
+        var second = await Receipt(writer, 2, "sli.heartbeat", ct);
+        var fresh = first.CompareTo(second) < 0 ? first : second;
+        await PostCollectionPostgres.Sql(writer, $"update sli_agent_receipts set received_at='2026-11-01T00:00:00Z' where packet_id='{fresh}'", ct);
+        using var state = new StorageLifecycleTests.State();
+        await using var deletion = Deletion(fixture);
+        var retention = new ReceiptRetention(deletion, state.Files);
+        await using var tx = await writer.BeginTransactionAsync(ct);
+        await PostCollectionPostgres.Sql(writer, """
+            select id from sli_agents for no key update;
+            lock table sli_agent_packet_inbox, sli_agent_receipts in row exclusive mode
+            """, ct);
+        var page = await retention.RunAsync(Cutoff, Guid.Empty, 1, ct);
+        Assert.Equal("partial", page["status"]?.ToString());
+        Assert.Equal(fresh.ToString(), page["last_scanned_packet_id"]?.ToString());
+        var busy = await retention.RunAsync(Cutoff, fresh, 1, ct);
+        Assert.Equal("retry", busy["status"]?.ToString());
+        Assert.Equal(fresh.ToString(), busy["last_scanned_packet_id"]?.ToString());
+        await tx.RollbackAsync(ct);
+        var resumed = await retention.RunAsync(Cutoff, fresh, 1, ct);
+        Assert.Equal(1, LifecycleJson.Number(resumed, "deleted_count"));
+        Assert.Equal(fresh, await Scalar(writer, "select packet_id from sli_agent_receipts", ct));
+    }
+
+    [Fact]
     public async Task Compaction_rechecks_inbox_after_wait_and_rolls_back_summary_if_delete_is_not_confirmed()
     {
         var ct=TestContext.Current.CancellationToken;
@@ -120,13 +152,13 @@ public sealed class ReceiptRetentionPostgresTests
                 select packet_id,envelope,jsonb_build_object('contract','sli.collection-packet.v1'),'[]'::jsonb
                 from sli_agent_receipts where packet_id='{packet}'
                 """,ct);
-            var compaction=retention.RunAsync(Cutoff,Guid.Empty,1000,ct);
-            while(!(bool)(await Scalar(db,"select exists(select 1 from pg_locks where relation='sli_agent_packet_inbox'::regclass and mode='ShareLock' and not granted)",ct))!) {
-                if(compaction.IsCompleted) { await compaction; Assert.Fail("Compaction escaped provenance writer lock"); }
-                ct.ThrowIfCancellationRequested(); await Task.Yield();
-            }
-            Assert.True(waiting); await writing.CommitAsync(ct);
-            var held=await compaction; Assert.False(waiting);
+            var busy=await retention.RunAsync(Cutoff,Guid.Empty,1000,ct);
+            Assert.Equal("retry",busy["status"]?.ToString());
+            Assert.Equal(Guid.Empty.ToString(),busy["last_scanned_packet_id"]?.ToString());
+            Assert.False(waiting);
+            await PostCollectionPostgres.Sql(writer,"select id from sli_agents for no key update nowait",ct);
+            await writing.CommitAsync(ct);
+            var held=await retention.RunAsync(Cutoff,Guid.Empty,1000,ct);
             Assert.Equal(1,LifecycleJson.Number(held["held_reasons"]!.AsObject(),"inbox_present"));
             Assert.Equal(0,LifecycleJson.Number(held,"deleted_count"));
         }
@@ -143,7 +175,7 @@ public sealed class ReceiptRetentionPostgresTests
         await PostCollectionPostgres.Sql(db,"drop trigger synthetic_receipt_veto on sli_agent_receipts; drop function public.synthetic_receipt_veto()",ct);
         Assert.Equal(1,LifecycleJson.Number(await retention.RunAsync(Cutoff,Guid.Empty,1000,ct),"deleted_count"));
         Assert.Equal(1,(await Summary(db,"sli.heartbeat",ct))["receipt_count"]!.GetValue<long>());
-        await fixture.AssertNoSqlErrorsAsync(ct);
+        await fixture.AssertNoSqlErrorsAsync(ct,allowLockTimeout:true);
     }
 
     [Fact]
