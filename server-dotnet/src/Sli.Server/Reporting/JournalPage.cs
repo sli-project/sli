@@ -358,7 +358,7 @@ internal static partial class JournalPage
         // The hot copy has the same storage key as its cold fact. Bound the
         // probe to this window so PostgreSQL prunes the hot partitions.
         string coldDuplicate = "";
-        if ((pageOnly || searchKinds is not null || compact || authSummary) && findingSource is null)
+        if ((pageOnly || searchKinds is not null || indexedSearch || compact || authSummary) && findingSource is null)
         {
             string duplicate = $"""
                 not exists(select 1 from event_hot hot
@@ -854,7 +854,7 @@ internal static partial class JournalPage
                 overviewStorage.Flag("changes"), problemIds, witnessRows, witnessProjection, overviewSources, ScopedSource,
                 coverHotLogons, scope, overviewDomain, overviewArchive, sourceBoundary);
             string problemLimit = sql.Parameter(limit + 1);
-            overviewMetadata = (await db.QueryAsync(overviewSql + OverviewMetadataSql(after, problemLimit, overview.ShowAttempts),
+            overviewMetadata = (await db.QueryAsync(overviewSql + OverviewMetadataSql(after, problemLimit, overview.ShowAttempts, batchPage),
                 sql.Values, ct)).Single();
             sql.Values[problemIdsIndex] = overviewMetadata.Array("problem_ids").Select(id => id!.GetValue<long>()).ToArray();
             string problemPage = sql.Parameter(overviewMetadata.Array("problem_items").ToJsonString());
@@ -1412,8 +1412,6 @@ internal static partial class JournalPage
         }
         else if (overview is not null)
         {
-            await db.QueryAsync("set local join_collapse_limit=1" +
-                (batchPage ? "; set local enable_nestloop=off; set local work_mem='16MB'" : ""), [], ct);
             string pageStatement = OverviewPagingSql(overviewInputs, statement, overviewPageLimit!);
             meta = (await db.QueryAsync(pageStatement, sql.Values, ct)).Single();
             rows = meta.Array("items").OfType<JsonObject>().ToArray();

@@ -355,8 +355,13 @@ internal static partial class JournalPage
         {memberLookup}
         """;
 
-    private static string OverviewMetadataSql(string after, string limit, bool showAttempts)
+    private static string OverviewMetadataSql(string after, string limit, bool showAttempts, bool batchPage)
     {
+        // The single metadata row applies transaction-local settings for the
+        // next page plan without issuing separate SET commands per request.
+        string batchSettings = batchPage
+            ? "set_config('enable_nestloop','off',true) as enable_nestloop, set_config('work_mem','16MB',true) as work_mem,"
+            : "";
         string attempts = showAttempts ? $"""
             , 'attempts', (select coalesce(jsonb_agg(to_jsonb(preview) order by preview.time_created_utc desc,preview.id desc),'[]'::jsonb)
                 from (select row_id as id,event_id,time_created_utc,journal_result,
@@ -366,7 +371,9 @@ internal static partial class JournalPage
                             order by time_created_utc desc,row_id desc limit 2) latest) preview)
             """ : "";
         return $"""
-            select journal_overview_meta.*, array(select id from journal_open_findings) as problem_ids, (
+            select set_config('join_collapse_limit','1',true) as join_collapse_limit,
+                {batchSettings}
+                journal_overview_meta.*, array(select id from journal_open_findings) as problem_ids, (
                 select coalesce(jsonb_agg(jsonb_build_object(
                     'time_created_utc',p.time_created_utc,'first_seen_utc',p.first_at,'last_seen_utc',p.time_created_utc,
                     'event_count',p.attempts,'summary_key',p.summary_key,'day',(p.time_created_utc at time zone 'UTC')::date,
