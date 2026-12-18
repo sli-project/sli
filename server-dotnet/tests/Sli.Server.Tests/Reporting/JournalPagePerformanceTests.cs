@@ -426,14 +426,14 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         if (warm) Assert.True(times[0] <= 2 * times[1], $"First {times[0]:F1} ms, warm {times[1]:F1} ms");
     }
 
-    private static Task<ReportFixture.Host> StartOverviewHost(IPostgresConnectionFactory connections, ITestOutputHelper? timings = null)
+    private static Task<ReportFixture.Host> StartOverviewHost(IPostgresConnectionFactory connections, ITestOutputHelper? timings = null, TimeProvider? clock = null)
     {
         var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
         IReportDatabase reports = new ReportDatabase(connections);
         if (timings is not null) reports = new SearchTimings(reports, timings);
         var reader = new EventsJournalReader(new ReportRunner(reports), new ReportFixture.FactsRepo(facts),
             new SemanticDatabase(connections), null!);
-        return ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader);
+        return ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader, clock: clock);
     }
 
     private static string OverviewPath(DateTimeOffset end, string part = "overview", string collapse = "on", int limit = 50)
@@ -750,7 +750,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
     }
 
     [Fact]
-    public async Task Overview_fills_the_page_after_a_long_run_of_repeats_in_two_page_reads()
+    public async Task Overview_fills_the_page_after_a_long_run_of_repeats_in_one_page_read()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -779,7 +779,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         Assert.Equal(50, result.Array("items").Count);
         Assert.Equal(1040, result["items"]![0].Number("event_count"));
         Assert.True(result.Flag("has_more"));
-        Assert.Equal(2, plans.Statements.Count(statement => IsOverviewPage(statement.Text("Query Text"))));
+        Assert.Single(plans.Statements, statement => IsOverviewPage(statement.Text("Query Text")));
     }
 
     [Theory(Explicit = true)]
@@ -1247,25 +1247,9 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
     [Fact]
     public Task Mixed_day_preserves_journal_pages() => MixedDayAsync(false);
 
-    [Fact(Explicit = true)]
-    public Task Mixed_day_at_stand_volume() => MixedDayAsync(true);
-
-    private async Task MixedDayAsync(bool volume)
+    private static async Task SeedOpenFindingsAsync(NpgsqlConnection db, DateTimeOffset end, int count, CancellationToken ct)
     {
-        var ct = TestContext.Current.CancellationToken;
-        await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
-        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero).AddHours(-5).AddMinutes(24);
-        await SeedAsync(fixture, end, ct, bulkEvents: 0);
-        await using var db = await fixture.Pg.OpenAsync(ct);
-        int burst = volume ? 76 : 12;
         await using var seed = new NpgsqlCommand("""
-            insert into servers(id,domain_id,hostname,fqdn,role) values (900002,1,'pc01','pc01.example.test','workstation');
-            select public.create_failed_logon_partitions535((@end at time zone 'UTC')::date);
-            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,finding_id,attempts,first_at,last_at,samples)
-            select date_trunc('hour',@end,'UTC'),1,900001,'dc01.example.test',4625,'192.0.2.'||n,900001,20,
-                   @end-interval '5 minutes',@end-interval '3 minutes','[]'
-            from generate_series(1,4) n;
             insert into findings(id,fingerprint,rule_code,title,status,severity,source,evidence_count,first_seen_utc,last_seen_utc)
             select 910000+n,'semantic:'||encode(sha256(('old-'||n)::bytea),'hex'),'synthetic-old','Old finding','new','low',
                    'synthetic-journal',1,(@end-interval '30 days')::text,(@end-interval '2 days')::text
@@ -1291,6 +1275,168 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             insert into semantic_finding_publications(scenario_id,finding_id,first_job_id,finding_fingerprint,published_evidence_count)
             select md5('old-scenario-'||n)::uuid,910000+n,md5('old-job-'||n)::uuid,'semantic:'||encode(sha256(('old-'||n)::bytea),'hex'),1
             from generate_series(1,@old) n;
+            """, db);
+        seed.Parameters.AddWithValue("end", end);
+        seed.Parameters.AddWithValue("old", count);
+        await seed.ExecuteNonQueryAsync(ct);
+    }
+
+    private sealed class JournalClock(DateTimeOffset end) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => end;
+    }
+
+    [Fact]
+    public Task Mixed_day_overview_reads_the_feed_once() => StandOverviewAsync(false);
+
+    [Fact(Explicit = true)]
+    public Task Mixed_day_at_stand_volume() => StandOverviewAsync(true);
+
+    private async Task StandOverviewAsync(bool volume)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        if (!volume)
+        {
+            var upgrade = await fixture.RollbackAfterAsync(647, ct);
+            await fixture.Pg.ApplyMigrationsAsync(upgrade.Reverse(), ct);
+        }
+        var midnight = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero).AddDays(-1);
+        var end = midnight.AddHours(1).AddMinutes(29).AddSeconds(37);
+        // Place the three boundary witnesses in the DC hour, before the dense head.
+        await SeedAsync(fixture, midnight.AddMinutes(-90), ct, bulkEvents: 0);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            insert into servers(id,domain_id,hostname,fqdn,role) values (900002,1,'pc01','pc01.example.test','workstation');
+            select public.create_event_storage_partitions((@mid at time zone 'UTC')::date,(@mid at time zone 'UTC')::date);
+            select public.create_failed_logon_partitions535((@mid at time zone 'UTC')::date-1);
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,finding_id,attempts,first_at,last_at,samples)
+            select hour,1,900001,'dc01.example.test',case when n%12=0 then 4776 else 4625 end,'192.0.2.'||(n%200+1),
+                   case when n<=32 then 900001 when n<=63 then 910001 else 0 end,500,
+                   hour+interval '2 minutes',hour+interval '25 minutes 53 seconds','[]'
+            from generate_series(1,1313) n
+            cross join lateral (select @mid-interval '2 hours'-((n+136)/200)*interval '1 hour' as hour) h;
+            -- After midnight only 829 of 15,150 rows survive the process filter.
+            -- Scheduled tasks are service events, leaving 319 repeated successes.
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 1000000+n,@mid+(n*149%15150)*interval '5376 seconds'/15150,
+                case when n<=319 then 4624 when n<=829 then 102 else 4688 end,
+                1,'desktop','192.0.2.10','pc01.example.test',
+                case when n between 320 and 829 then
+                    '{"$server_id":900002,"$channel":"Microsoft-Windows-TaskScheduler/Operational","$provider":"Microsoft-Windows-TaskScheduler"}'::jsonb
+                else '{"$server_id":900002,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$origin":{"plugin_id":"sli.workstations"},"$principals":{"TargetUserName":"desktop"}}' end,
+                '{}','{"LogonType":"3"}'
+            from generate_series(1,15150) n;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 2000000+n,@mid-interval '22 hours 30 minutes'+case when n<=359905 then n*interval '22 hours 30 minutes'/359905
+                     else (n-359905)*interval '20 hours 30 minutes'/(@background-359905) end,
+                case when n<=359905 then 4688 when n<=387066 then 4624 when n<=777808 then 4625
+                     when n<=1168542 then 4776 else 5156 end,1,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                '{"Status":"0xc000006a"}','{}'
+            from generate_series(1,@background) n;
+            -- The late insertion below invalidates 22:20 only. Keep an older
+            -- clean bucket even in the small CI sample.
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 4000000+n,@mid-interval '1 hour 34 minutes 8 seconds'-n*interval '48 milliseconds'
+                   -case when @dense=3600 and n>2800 then interval '10 minutes' else interval '0' end,
+                   case when n%2=0 then 4625 else 4776 end,1,name,'192.0.2.10','dc01.example.test',
+                   jsonb_build_object('$server_id',900001,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                       '$principals',jsonb_build_object('TargetUserName',name,'IpAddress','192.0.2.10')),
+                   '{"Status":"0xc000006a"}','{"LogonType":"3","Workstation":"client01"}'
+            from generate_series(1,@dense) n
+            cross join lateral (select 'burst-'||((n-1)/56) as name) account;
+            select public.refresh_journal_hour550(hour)
+            from (select distinct hour from public.journal_hourly_dirty550 where hour<@mid+interval '1 hour') pending;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 5000000,@mid-interval '1 hour 34 minutes 8 seconds',event_kind,domain_id,actor,source,computer,method,outcome,fields
+            from event_hot h where time_created_utc=@mid-interval '1 hour 34 minutes 8 seconds 96 milliseconds' and event_id=4000002;
+            analyze event_hot;
+            analyze findings;
+            """, db) { CommandTimeout = 0 };
+        seed.Parameters.AddWithValue("mid", midnight);
+        await SeedOpenFindingsAsync(db, midnight, 613, ct);
+        seed.Parameters.AddWithValue("background", volume ? 1226897 : 0);
+        int dense = volume ? 31775 : 3600;
+        seed.Parameters.AddWithValue("dense", dense);
+        await seed.ExecuteNonQueryAsync(ct);
+
+        const string path = "/api/v2/reports/events.journal/data?period=24h&view=all&collapse=on&tz=Asia%2FNovosibirsk&limit=50&journal_part=overview";
+        var clock = new JournalClock(end);
+        await using var host = await StartOverviewHost(SearchConnections(fixture), clock: clock);
+        async Task<JsonObject> Read(HttpClient client, string url)
+        {
+            using var response = await client.GetAsync(url, ct);
+            var body = await ReportFixture.Body(response);
+            Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+            return body;
+        }
+
+        var plans = new PlannedConnections(fixture);
+        await using var probe = await StartOverviewHost(plans, clock: clock);
+        var first = await Read(probe.Client, path);
+        var feeds = plans.Statements.Where(s => IsOverviewPage(s.Text("Query Text"))).ToArray();
+        var summary = plans.Statements.Single(s => s.Text("Query Text").Contains("journal_histogram", StringComparison.Ordinal));
+        var nodes = PlanNodes(summary["Plan"]!).ToArray();
+        static bool Hot(JsonNode node) => node["Relation Name"]?.ToString().StartsWith("event_hot_d", StringComparison.Ordinal) == true;
+        double skipped = feeds.SelectMany(s => PlanNodes(s["Plan"]!)).Where(Hot).Sum(n => Number(n, "Rows Removed by Filter") * Number(n, "Actual Loops"));
+        double rejected = nodes.Max(n => Number(n, "Rows Removed by Join Filter") * Number(n, "Actual Loops"));
+        double tail = nodes.Where(Hot).Sum(n => Number(n, "Actual Rows") * Number(n, "Actual Loops"));
+        output.WriteLine($"Feed reads {feeds.Length}, filtered {skipped}, summary join rejects {rejected}, hot rows {tail}");
+        var times = new List<double>();
+        for (int i = 0; i < (volume ? 5 : 1); i++)
+        {
+            var timer = Stopwatch.StartNew();
+            var page = await Read(host.Client, path);
+            times.Add(timer.Elapsed.TotalMilliseconds);
+            Assert.True(JsonNode.DeepEquals(first, page));
+        }
+        double median = times.Order().ElementAt(times.Count / 2);
+        string samples = string.Join(", ", times.Select(ms => ms.ToString("F1", CultureInfo.InvariantCulture)));
+        output.WriteLine(FormattableString.Invariant($"Overview HTTP ms {samples}, median {median:F1}"));
+        var buckets = first["histogram"].Array("buckets");
+        Assert.Equal(volume ? 27480 : 319, buckets.Sum(b => b.Number("success")));
+        Assert.Equal((volume ? 813255 : dense + 4) + 1313 * 500, buckets.Sum(b => b.Number("failure")));
+        var problems = first.Array("items").Where(r => r?["journal_problem"] is not null).ToArray();
+        Assert.Equal(16001, problems.Single(r => r!["journal_problem"].Number("id") == 900001).Number("event_count"));
+        Assert.Equal(15500, problems.Single(r => r!["journal_problem"].Number("id") == 910001).Number("event_count"));
+        Assert.True(first.Flag("has_more"));
+        string next = path + "&cursor=" + Uri.EscapeDataString(first.Text("next_cursor"));
+        var second = await Read(host.Client, next);
+        Assert.NotEmpty(second.Array("items"));
+        seed.CommandText = "select public.refresh_journal_hour550(@mid-interval '2 hours')";
+        Assert.Equal(true, await seed.ExecuteScalarAsync(ct));
+        Assert.True(JsonNode.DeepEquals(first, await Read(host.Client, path)));
+        Assert.True(JsonNode.DeepEquals(second, await Read(host.Client, next)));
+        Assert.Single(feeds);
+        Assert.True(rejected < 80000);
+        Assert.True(tail < (volume ? 10000 : 3200));
+        if (volume)
+        {
+            Assert.True(median < 1000);
+        }
+    }
+
+    [Fact(Explicit = true)]
+    public Task Mixed_day_preserves_all_pages_at_volume() => MixedDayAsync(true);
+
+    private async Task MixedDayAsync(bool volume)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero).AddHours(-5).AddMinutes(24);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        int burst = volume ? 76 : 12;
+        await using var seed = new NpgsqlCommand("""
+            insert into servers(id,domain_id,hostname,fqdn,role) values (900002,1,'pc01','pc01.example.test','workstation');
+            select public.create_failed_logon_partitions535((@end at time zone 'UTC')::date);
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,finding_id,attempts,first_at,last_at,samples)
+            select date_trunc('hour',@end,'UTC'),1,900001,'dc01.example.test',4625,'192.0.2.'||n,900001,20,
+                   @end-interval '5 minutes',@end-interval '3 minutes','[]'
+            from generate_series(1,4) n;
             insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
             -- 6,840 rows at volume. Mix exact timestamp duplicates with
             -- millisecond-resolution bursts and equal-distance ties.
@@ -1314,7 +1460,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             from generate_series(1,2) n;
             """, db) { CommandTimeout = 0 };
         seed.Parameters.AddWithValue("end", end);
-        seed.Parameters.AddWithValue("old", volume ? 617 : 3);
+        await SeedOpenFindingsAsync(db, end, volume ? 617 : 3, ct);
         seed.Parameters.AddWithValue("burst", burst);
         await seed.ExecuteNonQueryAsync(ct);
         await using var host = await StartOverviewHost(SearchConnections(fixture));
