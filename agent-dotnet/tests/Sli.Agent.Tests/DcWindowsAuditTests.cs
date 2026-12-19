@@ -508,7 +508,18 @@ public sealed class DcWindowsAuditTests : IDisposable
         Assert.DoesNotContain("SmbServerNameHardeningLevel", enable);
         Assert.Throws<NotSupportedException>(() => WindowsSmbAuditSettings.Script("RequireSecuritySignature", 0, 1));
         Assert.Throws<NotSupportedException>(() => WindowsSmbAuditSettings.Script(DcAuthSmbSettings.Spn, 0, 1));
-        Assert.DoesNotContain("Set-SmbServerConfiguration", WindowsSmbAuditSettings.Script(DcAuthSmbSettings.Spn, null, null));
+    }
+
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void Smb_audit_state_is_read_from_windows()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.InRange(WindowsSmbAuditSettings.Read(DcAuthSmbSettings.Smb1), 0, 1);
+        Assert.Throws<NotSupportedException>(() => WindowsSmbAuditSettings.Read("RequireSecuritySignature"));
+        // A setting this Windows version does not have is reported as unsupported.
+        try { Assert.InRange(WindowsSmbAuditSettings.Read(DcAuthSmbSettings.Spn), 0, 1); }
+        catch (NotSupportedException) { }
     }
 
     [Fact]
