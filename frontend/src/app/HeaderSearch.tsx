@@ -198,7 +198,7 @@ export function HeaderSearch({ currentSearch, journalQuery, onHome, canSearchObj
             {items.map((item) => <Link key={item.object_id} className="sli-ds-suggestions__item"
               to="/entities/$entityId" params={{ entityId: item.object_id }}
               search={item.object_type === "ad_computer" ? { computer: true } : undefined}
-              onClick={close}>{item.display_name.slice(0, 512)}</Link>)}
+              onClick={close}>{item.display_name.slice(0, 512)}{item.local_account ? ` · ${t("entities.card.localAccount")}` : ""}</Link>)}
           </div> : null;
         }) : null}
         {term === debounced ? reportGroups.map(({ key, label, items }) => items.length ? <div key={key} role="group" aria-label={t(label)}>

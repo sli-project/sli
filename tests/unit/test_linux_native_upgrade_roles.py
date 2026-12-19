@@ -157,9 +157,11 @@ def test_legacy_coordinator_configures_new_worker_without_ledger_change(monkeypa
     launch_commands = [(path, line) for path, body in files.items()
                        if path.startswith('/usr/lib/systemd/system/')
                        for line in body.splitlines() if ' launch ' in line]
-    assert launch_commands == [
+    assert sorted(launch_commands) == [
         ('/usr/lib/systemd/system/sli-backup-settings.service',
          'ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_backup.py launch settings'),
+        ('/usr/lib/systemd/system/sli-backup.service',
+         'ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_backup.py launch scheduled-capture'),
     ]
     assert not any(event[:2] in (['systemctl', 'start'], ['systemctl', 'enable']) for event in events)
 

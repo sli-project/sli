@@ -36,7 +36,7 @@ const v4 = (items: Array<Record<string, unknown>>, patch: Partial<V4ObjectDetail
 async function render(tab: string, data: EntityWorkspaceDetail, object: V4ObjectDetail, search = SEARCH) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(["entity", "7", entityWorkspaceApiParameters(search, 50).toString()], data);
-  client.setQueryData(["v4", "object", "entity", "7"], object);
+  client.setQueryData(["v4", "object", "entity", "7", ...(["ad_user", "ad_computer", "ad_group"].includes(data.entity.type) ? ["directory"] : [])], object);
   const root = createRootRoute();
   const route = createRoute({ getParentRoute: () => root, path: "/entities/$entityId", component: EntityCardPage });
   const router = createRouter({ routeTree: root.addChildren([route]), basepath: "/app", history: createMemoryHistory({ initialEntries: [`/app/entities/7?${search ? `${search}&` : ""}tab=${tab}`] }) });
@@ -129,7 +129,8 @@ it("security and VPN tabs offer a period instead of a dead-end request to choose
 
 it("hides tabs that can never have data for the entity type", async () => {
   const group = await render("overview", workspace({ entity: { ...workspace().entity, type: "ad_group" } }), v4([], {}, "ad_group"));
-  expect(tabLabels(group)).toContain("Членство в группах");
+  expect(tabLabels(group)).toContain("Свойства");
+  expect(group).not.toMatch(/Storage V2|AD Context|observed/);
   expect(tabLabels(group)).not.toContain("VPN-сессии");
   const gpo = await render("overview", workspace({ entity: { ...workspace().entity, type: "gpo" } }), v4([], {}, "gpo"));
   expect(tabLabels(gpo)).not.toContain("Членство в группах");

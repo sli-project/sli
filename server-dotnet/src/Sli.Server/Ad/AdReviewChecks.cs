@@ -127,7 +127,11 @@ internal static class AdReviewChecks
                 .Where(u => AdInventoryRows.Bool(u["enabled"]) == false || AdInventoryRows.ServiceAccountType(u) is not null)
                 .Select(u => u.Text("sid")).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
             : null;
-        var eventRead = await EventsAsync(db, request.Domains, users, ct, config, accountRows ? sources : null, entityFilter, reviewLogonSids);
+        // Computer checks use the directory and agent state. Do not read a year
+        // of unrelated domain events when opening one computer.
+        var eventRead = !users && entityFilter > 0
+            ? (Rows: new List<JsonObject>(), Truncated: false)
+            : await EventsAsync(db, request.Domains, users, ct, config, accountRows ? sources : null, entityFilter, reviewLogonSids);
         var events = eventRead.Rows;
         var eventIndex=new EventIndex(events);
         var exceptions=new JsonObject();if(users)

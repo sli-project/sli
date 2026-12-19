@@ -107,7 +107,7 @@ def storage(tmp_path, monkeypatch):
 
 def test_timer_and_service_contract():
     units = native.units()
-    assert 'OnCalendar=*-*-* 02:00:00' in units['sli-backup.timer']
+    assert 'OnCalendar=*-*-* 03:00:00' in units['sli-backup.timer']
     assert 'Persistent=true' in units['sli-backup.timer']
     assert 'PartOf=sli.target' in units['sli-backup.service']
     assert 'launch scheduled-capture' in units['sli-backup.service']
@@ -572,6 +572,7 @@ def capture_fakes(storage, tmp_path, monkeypatch):
         __import__('shutil').rmtree(root.parent / 'fake')
         return actual
     monkeypatch.setattr(backup, 'run_backup', capture)
+    monkeypatch.setattr(native, 'check_archive_listing', lambda data: None)
     def companion(destination):
         write(destination / 'state/installed.json', {'migration_ledger': []})
     monkeypatch.setattr(native, 'companion', companion)
@@ -616,7 +617,20 @@ def test_capture_publishes_full_set_without_claiming_restore(storage, capture_fa
     assert result['terminal'] and result['status'] == 'backup_created'
     integrity = json.loads((storage / f'.{path.name}.integrity.json').read_text())
     assert integrity['status'] == 'passed'
+    from deploy.linux.native_backup_settings import archive_list
+    assert archive_list(storage)[0][0]['verified_at_utc'] == manifest['archive_checked_at_utc']
     assert len(set(removals)) > 1 and removals[-1] == 0
+
+
+def test_unreadable_postgres_listing_prevents_publication(storage, capture_fakes, monkeypatch):
+    def unreadable(data):
+        assert (data / 'postgres/toc.dat').exists()
+        raise RuntimeError('native_backup_data_mismatch')
+
+    monkeypatch.setattr(native, 'check_archive_listing', unreadable)
+    with pytest.raises(RuntimeError, match='native_backup_data_mismatch'):
+        native.capture()
+    assert not any(item.is_dir() for item in storage.iterdir())
 
 
 def test_upgrade_capture_has_separate_namespace_and_never_prunes_scheduled_sets(storage, capture_fakes, monkeypatch):

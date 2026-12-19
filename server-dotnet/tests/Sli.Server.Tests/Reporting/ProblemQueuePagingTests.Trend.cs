@@ -56,8 +56,8 @@ public sealed partial class ProblemQueuePagingTests
             var objects = trend["top_objects"]!.AsArray();
             Assert.Equal("synthetic-object", objects[0]!["name"]!.ToString());
             Assert.DoesNotContain(objects, row => row!["name"]!.ToString() == "object-150");
-            Assert.Equal(3L, objects[0]!["events"]!.GetValue<long>());
-            if (!folded) Assert.Equal(3L, objects[0]!["count"]!.GetValue<long>());
+            Assert.Equal(2L, objects[0]!["events"]!.GetValue<long>());
+            if (!folded) Assert.Equal(2L, objects[0]!["count"]!.GetValue<long>());
             var buckets = trend["items"]!.AsArray();
             Assert.Equal(24, buckets.Count);
             long Total(JsonNode? row) => severities.Sum(key => row![key]!.GetValue<long>());
@@ -67,7 +67,8 @@ public sealed partial class ProblemQueuePagingTests
             Assert.Equal(0L, Total(buckets[2]!["new_by_severity"]));
             Assert.Equal(1L, buckets[0]!["kinds"]!.AsObject().Sum(kind => kind.Value!.GetValue<long>()));
 
-            var filters = new JsonObject { ["queue_view"] = "open", ["fold"] = folded ? "true" : "false" };
+            var filters = new JsonObject { ["queue_view"] = "open",
+                ["time_from"] = HomeWindow.Iso(end.AddDays(-1)), ["time_to"] = HomeWindow.Iso(end), ["fold"] = folded ? "true" : "false" };
             var context = Context(filters) with
             { Access = access.Decision, DomainIds = [domain], FieldAccess = fields => access.Fields(fields.ToArray()) };
             var queue = await reader.QueryAsync(context, ct);

@@ -43,7 +43,7 @@ internal static class EntityShortSql
     internal static string ColdFactVisibility(string boundary) =>
         $"(h.time_created_utc<{boundary} or not exists(select 1 from event_hot hot where hot.event_id=h.event_id and hot.time_created_utc>={boundary}))";
 
-    internal static string Cte(string boundary, string entity, bool daily = true, string exactFilter = "", string dailyFilter = "", bool computerEvents = false)
+    internal static string Cte(string boundary, string entity, bool daily = true, string exactFilter = "", string dailyFilter = "", bool computerEvents = false, bool directoryEvents = false)
     {
         string Filter(string alias, bool daily = false) => $"""
             (keys.domain_id is null or {alias}.domain_id=keys.domain_id)
@@ -53,7 +53,11 @@ internal static class EntityShortSql
             .Replace("from event_hot h where", "from event_hot h cross join entity_keys keys where " + Filter("h") + exactFilter + " and", StringComparison.Ordinal)
             .Replace("from event_cold_facts h where", "from event_cold_facts h cross join entity_keys keys where " + Filter("h") + exactFilter + " and", StringComparison.Ordinal)
             .Replace("from event_cold_daily d where", "from event_cold_daily d cross join entity_keys keys where " + Filter("d",true) + dailyFilter + " and", StringComparison.Ordinal);
-        string keys = computerEvents ? $$"""
+        return $"with entity_keys as materialized ({Keys(entity, computerEvents, directoryEvents)}),short_events as ({source}) ";
+    }
+
+    internal static string Keys(string entity, bool computerEvents, bool directoryEvents) =>
+        computerEvents ? $$"""
             select keys.domain_id, keys.natural_keys || array(
                 select distinct 'server:' || lower(host) from entities_v2_active computer
                 left join lateral (
@@ -67,9 +71,20 @@ internal static class EntityShortSql
                     and host is not null and char_length(host) between 1 and 256
                     and strpos(host,chr(92))=0 and right(host,1)<>'$'
             ) as natural_keys from public.entity_event_keys339({{entity}}::integer) keys
+            """ : directoryEvents ? $$"""
+            select keys.domain_id, keys.natural_keys || array(
+                select distinct k from ad_context_entity_versions v
+                join domains d on d.id=keys.domain_id
+                cross join lateral (select lower(v.attributes_json#>>'{attributes,sam_account_name}') as sam,
+                    lower(v.attributes_json#>>'{identity,object_sid}') as sid) a
+                cross join lateral unnest(array['sid:'||a.sid,'name:'||a.sam,
+                    'sam:'||lower(d.netbios_name)||':'||a.sam,
+                    'sam:'||lower(split_part(d.fqdn,'.',1))||':'||a.sam]) k
+                where v.entity_id={{entity}} and v.valid_to_utc is null
+                  and v.source_section in ('directory_accounts','directory_group_graph')
+                  and k is not null and right(k,1)<>':'
+            ) as natural_keys from public.entity_event_keys339({{entity}}::integer) keys
             """ : $"select * from public.entity_event_keys339({entity}::integer)";
-        return $"with entity_keys as materialized ({keys}),short_events as ({source}) ";
-    }
 
     internal static string Matches(string entity, string alias = "event", bool allowGlobal = false) => $"""
         exists(select 1 from public.entity_event_keys339({entity}::integer) keys

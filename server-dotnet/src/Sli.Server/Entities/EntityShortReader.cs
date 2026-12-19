@@ -8,7 +8,7 @@ public sealed partial class EntityReader
 {
     DateTime Boundary => EventReadService.ShortBoundary(services.GetService<IConfiguration>()).UtcDateTime;
 
-    Task<JsonArray> ShortEvidenceCandidates(int id, EntityReadOptions options, int limit, CancellationToken ct, bool computerEvents = false)
+    async Task<JsonArray> ShortEvidenceCandidates(int id, EntityReadOptions options, int limit, CancellationToken ct, bool computerEvents = false, bool directoryEvents = false)
     {
         var args = new Dictionary<string,object> { ["id"]=id,["limit"]=limit,["boundary"]=Boundary };
         var filters = new List<string> { "e.channel is not null and e.provider_name is not null" };
@@ -37,29 +37,85 @@ public sealed partial class EntityReader
             args["end"] = end;
             args["end_day"] = DateOnly.FromDateTime(end);
         }
-        return Read(EntityShortSql.Cte("@boundary", "@id", exactFilter: exactFilter, dailyFilter: dailyFilter, computerEvents: computerEvents) + $"""
-            select e.id as event_db_id,s.id as server_id,e.domain_id,e.channel,e.summary_key
+        if ((computerEvents || directoryEvents) && options.From is not null && options.To is not null)
+        {
+            // A busy recorder/account can fill the page from the latest journal leaf.
+            // Only return early on a full page. Sparse matches use the entity GIN below.
+            var recent = await Read(RecentCandidates(exactFilter, string.Join(" and ", filters), computerEvents), args, ct);
+            if (recent.Count == limit) return recent;
+        }
+        return await Read(EntityShortSql.Cte("@boundary", "@id", exactFilter: exactFilter, dailyFilter: dailyFilter,
+            computerEvents: computerEvents, directoryEvents: directoryEvents) + $"""
+            select e.id as event_db_id,s.id as server_id,e.domain_id,e.channel,e.summary_key{(computerEvents || directoryEvents ? ",e.time_created_utc" : "")}
             from short_events e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
             {(filters.Count==0 ? "" : "where "+string.Join(" and ",filters))}
             order by e.time_created_utc desc,coalesce(e.id,0) desc,e.summary_key desc limit @limit
             """,args,ct);
     }
 
-    Task<JsonArray> ShortEvidence(int id, long[] eventIds, string[] summaryKeys, bool technical, bool security, int limit, bool objectFacade, CancellationToken ct, bool computerEvents)
+    internal static string RecentCandidates(string exactFilter, string filter, bool computerEvents)
+    {
+        string Slice(string table, string visibility) => $"""
+            (
+                select h.event_id as id,h.time_created_utc,h.domain_id,h.event_kind,h.actor,h.target,h.source,h.computer,
+                       h.method,h.fields,(h.method->>'$server_id')::bigint as server_id,h.method->>'$channel' as channel,
+                       h.method->>'$provider' as provider_name,''::text as summary_key
+                from {table} h where h.time_created_utc>=@boundary {exactFilter} {visibility}
+                order by h.time_created_utc desc,h.event_id desc limit 512
+            )
+            """;
+        return $"""
+            with entity_keys as materialized ({EntityShortSql.Keys("@id", computerEvents, !computerEvents)}),
+            recent as materialized (
+                {Slice("event_hot", "")}
+                union all
+                {Slice("event_cold_facts", "and " + EntityShortSql.ColdFactVisibility("@boundary"))}
+            )
+            select e.id as event_db_id,s.id as server_id,e.domain_id,e.channel,e.summary_key,e.time_created_utc
+            from recent e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
+            cross join entity_keys keys
+            where {filter} and e.domain_id=keys.domain_id
+              and public.short_event_entity_keys339(e.event_kind,e.actor,e.target,e.source,e.computer,e.method,e.fields) && keys.natural_keys
+            order by e.time_created_utc desc,e.id desc limit @limit
+            """;
+    }
+
+    Task<JsonArray> ShortEvidence(int id, long[] eventIds, string[] summaryKeys, bool technical, bool security, int limit, bool objectFacade, CancellationToken ct, bool computerEvents, bool directoryEvents, DateTime[] times)
     {
         string columns = "e.id as event_db_id,e.summary_key,s.hostname as server,e.channel";
         if(security) columns += ",e.event_id,e.time_created_utc as time_utc,to_char(e.day,'YYYY-MM-DD') as day,e.event_count,e.first_seen_utc,e.last_seen_utc";
         if(technical) columns += ",e.provider_name,link.link_role,1.0 as confidence";
         if(technical && security) columns += ",e.method#>>'{$principals,SubjectUserName}' as actor,e.method#>>'{$principals,TargetUserName}' as target";
-        return Read(EntityShortSql.Cte("@boundary", "@id", daily: summaryKeys.Length > 0,
-            exactFilter: " and h.event_id=any(@event_ids)", computerEvents: computerEvents) + $"""
+        // The candidate page has already passed the per-event resource check.
+        // Fetch the admitted IDs before evaluating link roles. Applying the GIN
+        // predicate again can read the entire posting list for a busy recorder.
+        var args = new Dictionary<string, object> { ["id"]=id,["event_ids"]=eventIds,["summary_keys"]=summaryKeys,["boundary"]=Boundary,["limit"]=limit };
+        string cte;
+        if (summaryKeys.Length == 0 && times.Length == eventIds.Length && (computerEvents || directoryEvents))
+        {
+            args["times"] = times;
+            string Exact(string table, string visibility) => EventReadService.ShortIndividualSource(
+                $"{table} h", $"h.time_created_utc=any(@times) and h.event_id=any(@event_ids) and {visibility}", false);
+            cte = $"""
+                with entity_keys as materialized ({EntityShortSql.Keys("@id", computerEvents, directoryEvents)}),
+                short_events as materialized (
+                    {Exact("event_hot", "h.time_created_utc>=@boundary")}
+                    union all
+                    {Exact("event_cold_facts", EntityShortSql.ColdFactVisibility("@boundary"))}
+                )
+                """;
+        }
+        else cte = EntityShortSql.Cte("@boundary", "@id", daily: summaryKeys.Length > 0,
+                exactFilter: " and h.event_id=any(@event_ids)", computerEvents: computerEvents, directoryEvents: directoryEvents);
+        return Read(cte + $"""
             select distinct {columns},e.time_created_utc as sort_time_utc from short_events e
             join servers s on s.id=e.server_id and s.domain_id=e.domain_id
             cross join entity_keys keys
             cross join lateral public.short_event_entity_links339(e.event_id,e.actor,e.target,e.source,e.computer,e.method,e.fields) link
             where (e.id=any(@event_ids) or e.day is not null and e.summary_key=any(@summary_keys))
+                and (keys.domain_id is null or keys.domain_id=e.domain_id)
                 and link.natural_key=any(keys.natural_keys)
             order by sort_time_utc desc,event_db_id desc,summary_key desc limit @limit
-            """,new() { ["id"]=id,["event_ids"]=eventIds,["summary_keys"]=summaryKeys,["boundary"]=Boundary,["limit"]=limit },ct);
+            """,args,ct);
     }
 }

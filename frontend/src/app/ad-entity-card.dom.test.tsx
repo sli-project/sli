@@ -23,12 +23,14 @@ const workspace = (type: string) => ({
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-function mount(type: string, tab = "") {
+function mount(type: string, tab = "", flags: Partial<EntityWorkspaceDetail["entity"]> = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   const selectTab = vi.fn();
+  const data = workspace(type);
+  Object.assign(data.entity, flags);
   const renderCard = (requestedTab: string) => <QueryClientProvider client={client}>
     <TimeZoneContext.Provider value={{ timeZone: zone, setTimeZone: () => undefined }}>
-      <AdEntityCard data={workspace(type)} fields={new Map()} requestedTab={requestedTab} selectTab={selectTab}
+      <AdEntityCard data={data} fields={new Map()} requestedTab={requestedTab} selectTab={selectTab}
         location="/app/entities/7" returnTo="/app/objects" timeZone={zone}/>
     </TimeZoneContext.Provider>
   </QueryClientProvider>;
@@ -81,7 +83,8 @@ it("shows one latest activity with its source and formats repetitions in the app
   expect(activity.textContent).toContain("03:26:00");
   expect(detail.mock.calls[0][2].get("tz")).toBe(zone);
   view.open("activity");
-  const collapse = screen.getByRole("checkbox", { name: t("reports.ad.users.card.collapse") });
+  const collapse = await screen.findByRole("checkbox", { name: t("reports.ad.users.card.collapse") });
+  expect(detail.mock.calls.map(([, , params]) => params.get("include_activity"))).toEqual(["profile", "recent"]);
   expect(collapse.closest(".sli-ds-check")).toBeTruthy();
   expect(screen.getByRole("link", { name: /03:26/ })).toBeTruthy();
   expect(screen.queryByText(/обычно в день|typical per day/i)).toBeNull();
@@ -123,6 +126,24 @@ it("loads user-specific unmet checks on Important and keeps privilege paths avai
   expect(privilege.getAttribute("href")).toContain("/app/entities/42");
 });
 
+it("keeps a host-local account separate from AD inventory and watch controls", async () => {
+  const data = vi.spyOn(api, "reportV2Data").mockResolvedValue(report([]));
+  const detail = vi.spyOn(api, "reportV2Detail");
+  const watch = vi.spyOn(api, "watchEntries");
+  mount("ad_user", "properties", { local_account: true, directory_account: false, display_name: "HOST\\Operator" });
+  expect(await screen.findByText(t("entities.card.localAccount"))).toBeTruthy();
+  expect(data.mock.calls.some(([key]) => key === "ad.users.v2" || key === "ad.computers.v6")).toBe(false);
+  expect(detail).not.toHaveBeenCalled();
+  expect(watch).not.toHaveBeenCalled();
+});
+
+it("gives an explicit empty result for a checked account with no open problems", async () => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([], { state: "empty", filtered_count: 0 }));
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(report([{ entity_id: 7 }]));
+  mount("ad_user");
+  expect(await screen.findByText(t("entities.card.noAttention"))).toBeTruthy();
+});
+
 it("loads the user event page independently of the account detail and keeps the selected window", async () => {
   vi.spyOn(api, "reportV2Data").mockResolvedValue(report([]));
   vi.spyOn(api, "reportV2Detail").mockImplementation(() => new Promise(() => {}));
@@ -150,6 +171,26 @@ it("opens computer event history with a 50-row request and hides empty attention
   view.open("events");
   expect(await screen.findByRole("link", { name: t("reports.ad.users.event.success") })).toBeTruthy();
   expect(Object.fromEntries(events.mock.calls[0][1]!)).toMatchObject({ view: "events", limit: "50" });
+});
+
+it("keeps the DC heartbeat separate from the latest successful logon and shows open problems", async () => {
+  vi.spyOn(api, "reportV2Data").mockImplementation(async (key, params) => {
+    if (key === "events.journal" && params.get("event_code") === "4624" && params.get("limit") === "1")
+      return report([{ event_id: 4624, time_created_utc: eventTime }]);
+    if (key === "security.problems" && params.get("fold") === "false" && params.get("entity_id") === "7")
+      return report([{ id: 15, title_text: "Open DC problem", severity: "high", last_seen_utc: eventTime }]);
+    if (params.get("tab") !== "computers") return report([]);
+    return report([{ entity_id: 7, domain_id: 1, computer_type: "domain_controller", dns_host_name: "dc.example.test",
+      last_logon_source: "agent_heartbeat", last_logon_utc: to, sli_agent: { state: "installed", last_seen_utc: to } }]);
+  });
+  const view = mount("ad_computer");
+  expect(await screen.findByRole("link", { name: "Open DC problem" })).toBeTruthy();
+  view.open("properties");
+  expect(await screen.findByText(t("reports.computers.agentOnline"))).toBeTruthy();
+  const source = t("reports.computers.last_logon_source.windows_event");
+  const logon = await screen.findByText((value) => value.includes(source));
+  expect(logon.textContent).toContain("03:26");
+  expect(logon.textContent).not.toContain("07:00");
 });
 
 it("shows observed computer DNS and LAPS expiry metadata in the full properties view", async () => {
