@@ -47,6 +47,12 @@ internal sealed class SemanticWork(bool independent = false, int? concurrency = 
     private readonly ConcurrentDictionary<string, Task<object?>> pending = new();
     private readonly ConcurrentDictionary<string, JsonObject> active = new();
     private readonly ConcurrentDictionary<string, (Task Task, string Started)> observed = new();
+    private readonly ConcurrentDictionary<string, bool> liveKeys = new();
+
+    // A live reader restarts as soon as its result is collected, so it is always
+    // in flight. Only background work keeps the worker from being idle.
+    internal bool BackgroundActive => active.Keys.Any(key => !liveKeys.ContainsKey(key)) ||
+        observed.Keys.Any(key => key is not ("processing_outbox" or "live_dc_catalog"));
     private static readonly AsyncLocal<(SemanticWork Owner, string Key)?> current = new();
 
     internal async Task<T?> Run<T>(string key, Func<Task<T>> run, CancellationToken ct = default, bool live = false)
@@ -81,6 +87,7 @@ internal sealed class SemanticWork(bool independent = false, int? concurrency = 
         }
         if (!independent) { var value = await Execute(); return value is null ? default : (T)value; }
         // Run is called serially for a given key by its owning stage.
+        if (live) liveKeys[key] = true;
         bool collecting = pending.TryGetValue(key, out var task);
         task ??= pending.GetOrAdd(key, _ => Execute());
         if (!task.IsCompleted) return default;

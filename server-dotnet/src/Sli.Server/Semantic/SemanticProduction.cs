@@ -531,7 +531,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 }, async (status, result) => {
                     if (status == "stopped") return; // Record stopped only after every executing stage has drained.
                     if (result is not null) heartbeatInterval = Math.Clamp(options.PollSeconds + (int)Math.Ceiling(cycleStarted.Elapsed.TotalSeconds), 1, 86400);
-                    if (status == "idle" && production.work.Snapshot().Any(x => x.Text("operation") is not ("processing_outbox" or "live_dc_catalog"))) status = "running";
+                    if (status == "idle" && production.work.BackgroundActive) status = "running";
                     await Heartbeat(db, worker, mode, status, heartbeatInterval, workStop.Token, result, executing: production.work.Snapshot(), repairDigest: repair);
                 }, () => ct.IsCancellationRequested || StopRequested(started), Task.Delay, workStop.Token);
             } finally { await production.StopAsync(pulse, workStop); }
