@@ -54,7 +54,7 @@ public sealed partial class NotificationAdministrationRepository
             with latest as (
                 (select f.id,f.last_seen_utc::timestamptz as event_time,null::jsonb as payload
                  from public.findings_active f
-                 where @security and (@kind='default' or f.rule_code in (@kind,'semantic.'||@kind))
+                 where @security and f.last_seen_utc is not null and (@kind='default' or f.rule_code in (@kind,'semantic.'||@kind))
                    and public.is_semantic_finding_published_v1(f.id)
                    and (f.rule_code<>'semantic.qw.file-acl-broad-write' or public.semantic_finding_in_domains_v265(f.id,null))
                    and (@domains::bigint[] is null or public.semantic_finding_in_domains_v265(f.id,@domains))
