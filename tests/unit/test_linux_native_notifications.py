@@ -26,8 +26,10 @@ def config():
 def test_native_install_provisions_notification_public_origin(name, port, origin):
     config = native_install.runtime_settings(site.parse_site(
         f'bind = "0.0.0.0"\nserver_name = "{name}"\nhttps_port = {port}'))
-    unit = runtime.dotnet_units("test", config)["sli-dotnet-notification-setup.service"]
-    assert f'Environment="SLI_PUBLIC_URL={origin}"\n' in unit
+    units = runtime.dotnet_units("test", config)
+    # The API shows the same link in the template preview.
+    for service in ("notification-setup", "api"):
+        assert f'Environment="SLI_PUBLIC_URL={origin}"\n' in units[f"sli-dotnet-{service}.service"]
 
 
 def test_notification_units_credentials_users_and_target(config):
