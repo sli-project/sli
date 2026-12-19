@@ -213,7 +213,33 @@ public sealed class UsersPostgresPerformanceTests
         }
     }
 
-    private static async Task SeedSnapshot(NpgsqlConnection db, DateTimeOffset at, int count, bool previous, CancellationToken ct)
+    [Fact]
+    public async Task Inventory_names_the_specific_flag_once_alongside_independent_checks()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        var at = DateTimeOffset.UtcNow.AddDays(-1);
+        await SeedSnapshot(db, at, 1, true, ct, reversible: true);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string,string?> { ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user") }).Build();
+        var store = new AdV2Store(new PostgresConnectionFactory(config), config);
+        var request = new AdV2Request("ad.users.v2", "view", null, [1],
+            Obj(new { period = new { from_utc = Iso(at.AddDays(-1)), to_utc = Iso(at.AddHours(1)) } }),
+            "all", null, false, 50, null, "UTC");
+        foreach (var (english, label) in new[] { (true, "Reversible password encryption allowed"), (false, "Разрешено обратимое шифрование пароля") })
+        {
+            var result = await store.ReadAsync(request with { English = english }, _ => true, ct);
+            var row = Assert.Single(result["items"]!.AsArray())!;
+            var reasons = row["reasons"]!.AsArray();
+            Assert.Equal(label, Assert.Single(reasons, reason => reason!["key"]!.ToString() == "sensitive_uac_flag")!["label"]!.ToString());
+            foreach (string key in new[] { "kerberos_no_preauth", "password_not_required", "password_never_expires" })
+                Assert.Single(reasons, reason => reason!["key"]!.ToString() == key);
+        }
+    }
+
+    private static async Task SeedSnapshot(NpgsqlConnection db, DateTimeOffset at, int count, bool previous, CancellationToken ct, bool reversible = false)
     {
         var members = new[] { new { group_id = 20001, group = "Synthetic administrators", relation = "direct" } };
         var snapshot = Obj(new
@@ -228,7 +254,7 @@ public sealed class UsersPostgresPerformanceTests
             {
                 entityId = n + 10000, domainId = 1, sid = SidPrefix + (n + 1000), enabled = previous || n != 1,
                 samAccountName = "synthetic-" + n, displayName = "Synthetic user " + n,
-                doesNotRequirePreAuth = n == 1,
+                doesNotRequirePreAuth = n == 1, userAccountControl = reversible ? (int?)4260514 : null,
                 privilegedMemberships = n == 11 ? members : [],
                 memberships = new { status = "observed" }
             })

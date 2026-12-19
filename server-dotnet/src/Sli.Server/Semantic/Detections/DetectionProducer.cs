@@ -51,6 +51,7 @@ public sealed class AttackPrecursorProducer
 public sealed partial class DetectionProducer(IdentityAttackProducer identities,AttackPrecursorProducer precursors)
 {
     internal SemanticWork? Work { get; init; }
+    internal Func<NpgsqlConnection, Task>? PublishFresh { get; init; }
     internal PasswordProducerRuntime? Runtime { get; init; }
     public Task<DetectionBatch> RunOnceAsync(NpgsqlConnection db,CancellationToken ct,JsonArray? discovered=null,bool refreshImport=true) =>
         RunOnceAsync(db,ct,discovered,refreshImport,live:null);
@@ -127,22 +128,30 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             return result with {ImportSummary=importSummary, DefaultSources=defaultSources};
         }
         int added=0,failed=0,completed=0;
-        foreach(var (source,identity) in sources) {
+        // Queue the DC change reader before the heavier identity passes.
+        foreach(var (source,identity) in sources.OrderBy(item => item.Identity)) {
             string key = PasswordJson.Hash(source["scope"]);
             async Task<DetectionBatch> RunSource(Func<NpgsqlConnection, DetectionDiagnostics, Task<int>> run)
             {
                 var sourceDiagnostics=new DetectionDiagnostics();
-                try { await using var sourceDb=await Runtime.OpenAsync(ct);int jobs=await run(sourceDb,sourceDiagnostics);return new DetectionBatch(1,jobs){Completed=1}; }
+                try {
+                    await using var sourceDb = await Runtime.OpenAsync(ct);
+                    int jobs = await run(sourceDb, sourceDiagnostics);
+                    // The source transaction has committed. Reuse its slot and connection
+                    // so publication cannot lose a race with the coordinator's risk poll.
+                    if (!identity && jobs > 0 && PublishFresh is not null) await PublishFresh(sourceDb);
+                    return new DetectionBatch(1,jobs){Completed=1};
+                }
                 catch(OperationCanceledException)when(ct.IsCancellationRequested){throw;}
                 catch(Exception error)when(SemanticWork.ConnectionWait(error)){throw;}
                 catch(Exception error){sourceDiagnostics.Add(error);sourceDiagnostics.Write("detections");return new DetectionBatch(1,0,1){FailureReasons=sourceDiagnostics.Counts};}
             }
             // A long identity or password pass must not occupy the Kerberos source's work key.
             var kerberos = live != false && HasLiveKerberos(source, identity)
-                ? await Work.Run("live_kerberos:" + key, () => RunSource((connection, diagnostic) => RunKerberos(connection, source, diagnostic)), ct)
+                ? await Work.Run("live_kerberos:" + key, () => RunSource((connection, diagnostic) => RunKerberos(connection, source, diagnostic)), ct, live: live == true)
                 : null;
             var batch = await Work.Run($"attack_source:{key}:{identity}:{live}",
-                () => RunSource((connection, diagnostic) => Run(connection, source, identity, diagnostic)), ct);
+                () => RunSource((connection, diagnostic) => Run(connection, source, identity, diagnostic)), ct, live: live == true);
             added += (batch?.Jobs ?? 0) + (kerberos?.Jobs ?? 0);
             failed += Math.Max(batch?.Failed ?? 0, kerberos?.Failed ?? 0);
             completed += Math.Max(batch?.Completed ?? 0, kerberos?.Completed ?? 0);
@@ -212,6 +221,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                        to_regprocedure('public.password_threshold_pass539(jsonb,text,timestamptz,boolean)') is not null as windowed,
                        to_regclass('public.failed_logon_cleanup535') is not null as failed_logon_counts,
                        to_regprocedure('public.ntlm_history620(jsonb,text[],timestamptz,timestamptz,bigint,boolean,text[],bigint)') is not null as ntlm,
+                       to_regprocedure('public.ntlm_resume702(jsonb,boolean)') is not null as ntlm_pages,
                        to_regprocedure('public.verify_password_success574(bigint,jsonb)') is not null as standalone_success
                 """, ct)).Single();
             bool batched = schema.Flag("batched"), lanes = schema.Flag("lanes");
@@ -224,6 +234,14 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     await tx.CommitAsync(ct);
                     return 0;
                 }
+            }
+            JsonObject? progress = null;
+            if (rule == PasswordAttacks.Spray && schema.Flag("ntlm_pages"))
+            {
+                progress = (await sql.Rows("select * from public.ntlm_resume702(@scope,@live)", ct,
+                    ("scope", scope.Document), ("live", live))).Single();
+                if (progress["pass_at"] is { } passAt) now = D.Time(passAt);
+                await sql.Execute("savepoint ntlm_pass", ct);
             }
             (string, object?)[] passArgs = [("scope", scope.Document), ("rule", rule), ("now", now)];
             string passQuery = windowed ? "select * from public.password_threshold_pass539(@scope,@rule,@now,@live)"
@@ -313,8 +331,12 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     ("scope", scope.Document), ("rule", rule), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds))))
                     .ToDictionary(row => D.Text(row["entity_key"]), row => PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject()) with
                     { ClosedAt = row["closed_at"] is { } closed ? D.Time(closed) : null });
-                if (ntlm && freshIds is not null)
-                    await PasswordAttacks.WarmNtlm(sql, scope, policy, rows, freshIds, active, Math.Max(end, cursor), live, ct);
+                if (ntlm && freshIds is not null && !await PasswordAttacks.WarmNtlm(sql, scope, policy, rows,
+                    freshIds, active, Math.Max(end, cursor), live, ct, progress, now))
+                {
+                    await tx.CommitAsync(ct);
+                    return 0;
+                }
                 var successes = new List<JsonObject>();
                 var ntlmStates = new Dictionary<string, JsonObject>();
                 var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now,
@@ -370,6 +392,8 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     }
                 }
             }
+            if (progress?["page"] is not null)
+                await PasswordAttacks.ClearNtlmPages(sql, scope, live, ct);
             if (live && (windows.Count > 0 || windowed && pass.Flag("advanced")))
                 await sql.Execute("select public.complete_password_threshold_live519(@scope,@rule,@end)", ct,
                     ("scope", scope.Document), ("rule", rule), ("end", end));

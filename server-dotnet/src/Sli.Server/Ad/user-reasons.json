@@ -85,10 +85,8 @@
   },
   "sensitive_uac_flag": {
     "key": "sensitive_uac_flag",
-    "label": "Наблюдался security-related флаг",
-    "summary": "Разрешено обратимое шифрование пароля; TrustedForDelegation = true; TrustedToAuthForDelegation = true; UseDESKeyOnly = true",
-    "observed": "Разрешено обратимое шифрование пароля; TrustedForDelegation = true; TrustedToAuthForDelegation = true; UseDESKeyOnly = true",
-    "condition": "Хотя бы один явно перечисленный security-related атрибут равен true",
+    "label": "Настройки безопасности учётной записи",
+    "condition": "Включено обратимое шифрование пароля, делегирование или использование только DES",
     "qualification": "Наблюдалась конкретная настройка учётной записи, требующая осознанной проверки.",
     "limitation": "Наличие флага не доказывает злоупотребление и не заменяет анализ назначения учётной записи.",
     "next": "Подтвердить владельца, назначение и допустимость каждого конкретного флага.",

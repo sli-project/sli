@@ -21,6 +21,10 @@ public sealed partial class AdDcImportPerformanceTests
     [Fact]
     public Task T109_import_publishes_both_pairs_once() => PublishT109(16, false);
 
+    [Fact]
+    public Task Live_AdminSDHolder_change_is_published_while_Sigma_and_history_are_busy() =>
+        PublishT109(16, false, contended: true);
+
     [Fact(Explicit = true)]
     public async Task T109_fifteen_day_proof_cost()
     {
@@ -28,7 +32,7 @@ public sealed partial class AdDcImportPerformanceTests
         await PublishT109(80_000, false);
     }
 
-    private async Task PublishT109(int history, bool predecessor)
+    private async Task PublishT109(int history, bool predecessor, bool contended = false)
     {
         var ct = TestContext.Current.CancellationToken;
         using var environment = new SemanticProducerPostgresTests.Admission();
@@ -133,6 +137,50 @@ public sealed partial class AdDcImportPerformanceTests
             var risk = await production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
             Assert.Equal(0, risk.Number("failed"));
             Assert.Equal(expected, risk.Number("published"));
+        }
+
+        if (contended)
+        {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var live = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(Environment.GetEnvironmentVariable),
+                SemanticRuntimeSettings.FindingsMode, 32, independent: true, concurrency: 3);
+            var release = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                foreach (string name in new[] { "sigma", "password_threshold_history_risk" })
+                {
+                    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    await live.Stage(name, worker, _ => { started.SetResult(); return release.Task; }, stop.Token);
+                    await started.Task.WaitAsync(ct);
+                }
+                // A third background request would consume the last slot in the old FIFO.
+                await live.Stage("risk", worker, _ => { waiting.SetResult(); return release.Task; }, stop.Token);
+                await Import(2, 1);
+                var watch = Stopwatch.StartNew();
+                await live.RunOnceAsync(worker, stop.Token, keepPump: true);
+                await using var visibleProblem = new NpgsqlCommand("""
+                    select exists(select from problem_queue_visible543
+                        where rule_code=@rule and target=@dn and severity='critical')
+                    """, owner);
+                visibleProblem.Parameters.AddWithValue("rule", "semantic." + DcAuditEvents.Admin);
+                visibleProblem.Parameters.AddWithValue("dn", AdminDn);
+                while (await visibleProblem.ExecuteScalarAsync(ct) is not true)
+                {
+                    Assert.False(waiting.Task.IsCompleted);
+                    Assert.True(watch.Elapsed < TimeSpan.FromMinutes(3), "One live pass did not publish the change");
+                    await Task.Delay(25, ct);
+                }
+                output.WriteLine($"Live discovery through visible problem = {watch.ElapsedMilliseconds} ms");
+                Assert.False(waiting.Task.IsCompleted);
+            }
+            finally
+            {
+                stop.Cancel();
+                release.TrySetResult(new());
+                await live.StopAsync(Task.CompletedTask, stop);
+            }
+            return;
         }
 
         var timer = Stopwatch.StartNew();

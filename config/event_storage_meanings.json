@@ -5945,6 +5945,10 @@
     },
     {
       "event_id": 7045,
+      "actor_fields": [
+        "$user_id"
+      ],
+      "actor_domain_fields": [],
       "channel": "System",
       "provider": "Service Control Manager",
       "kind": "Service installed",

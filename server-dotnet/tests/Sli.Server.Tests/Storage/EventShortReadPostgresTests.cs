@@ -47,6 +47,100 @@ public sealed class EventShortReadPostgresTests(ITestOutputHelper output)
             policies.Select(p=>JsonSerializer.SerializeToElement(new { capability_key="events.view",effect=p.Effect,scope_json=p.Scope })).ToArray(),[],[],[],[]));
 
     [Fact]
+    public async Task Policy_and_service_events_keep_their_objects_in_both_journal_languages()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await fixture.SeedOwnerAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        var dc = (Guid.NewGuid(), Guid.NewGuid(), 900001L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(db, dc.Item1, dc.Item2, dc.Item3, dc.Item4,
+            "dc.example.test", "Security", ct, "System", completePolicy: true);
+        await PostCollectionPostgres.Sql(db, """
+            update domains set netbios_name='EXAMPLE',fqdn='example.test' where id=1;
+            insert into storage_v2_entity_type(value) values('ad_user') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select 910,id,'sam:example:audited','EXAMPLE\audited',1,sha256('audited'::bytea)
+            from storage_v2_entity_type where value='ad_user';
+            insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status)
+            values(md5('inventory')::uuid,'synthetic','1',1,'full',now(),sha256('inventory'::bytea),'completed');
+            insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,last_observed_at_utc,content_sha256,attributes_json,source_run_id)
+            values(910,'directory_accounts',now(),now(),sha256('account'::bytea),
+                '{"identity":{"kind":"ad_user","object_sid":"S-1-5-21-100000001-200000002-300000003-1139"},"attributes":{"sam_account_name":"audited"}}',md5('inventory')::uuid);
+            insert into ad_context_entity_aliases(entity_id,domain_id,alias_type,alias_value,normalized_value,first_seen_utc,last_seen_utc,source_run_id)
+            select 910,1,'object_sid',sid,lower(sid),now(),now(),md5('inventory')::uuid
+            from (values('S-1-5-21-100000001-200000002-300000003-1139')) a(sid);
+            """, ct);
+        var at = DateTimeOffset.UtcNow.AddMinutes(-10);
+        int sequence = 0;
+        async Task Write(int[] codes, Dictionary<string, string> fields, string channel = "Security")
+        {
+            if (channel == "Security")
+            {
+                fields["SubjectUserName"] = "operator";
+                fields["SubjectUserSid"] = "S-1-5-21-100000001-200000002-300000003-1122";
+                fields["SubjectDomainName"] = "EXAMPLE";
+            }
+            sequence++;
+            var records = await ShortEventAdmissionPostgresTests.SeedAsync(db, ct, registered: dc, eventKinds: codes,
+                occurredAt: at.AddSeconds(sequence), nativeFields: fields, includeDefaultFields: false, eventChannel: channel,
+                packetId: Guid.NewGuid(), sequence: sequence, firstRecordId: sequence * 10);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, records, ct);
+        }
+        await Write([4739], new() { ["MinPasswordLength"] = "12" });
+        await Write([4616], new() { ["ProcessName"] = "clock.exe", ["PreviousTime"] = at.ToString("O"), ["NewTime"] = at.AddMinutes(2).ToString("O") });
+        await Write([4719], new() { ["AuditPolicyChanges"] = "%%8448" });
+        await Write([4741,4742], new() { ["TargetSid"] = "S-1-5-21-100000001-200000002-300000003-1140", ["TargetUserName"] = "client$", ["TargetDomainName"] = "EXAMPLE" });
+        await Write([4698,4699], new() { ["TaskName"] = @"\ExampleTask" });
+        await Write([4697], new() { ["ServiceName"] = "ExampleService" });
+        await Write([7045], new() { ["ServiceName"] = "ExampleService", ["AccountName"] = "LocalSystem" }, "System");
+        await Write([4912], new() { ["TargetUserSid"] = "S-1-5-21-100000001-200000002-300000003-1139" });
+
+        var config = Configuration(fixture.Dsn("adlog_user"), true);
+        var connections = new PostgresConnectionFactory(config);
+        await using var owner = new NpgsqlCommand("select id from auth_users where username='platform-owner'", db);
+        var principal = new Principal("session", Convert.ToInt64(await owner.ExecuteScalarAsync(ct)), "admin");
+        var repository = new AccessFactsRepository(connections);
+        var facts = await repository.LoadAsync(principal, ct);
+        var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+        var runner = new ReportRunner(new ReportDatabase(connections), config);
+        var semantic = new SemanticDatabase(connections);
+        var reader = new EventsJournalReader(runner, repository, semantic, new BuiltinReportExports(runner, repository, null!, semantic));
+        var parameters = JsonSerializer.SerializeToNode(new { period = new { from_utc = at.ToString("O"), to_utc = at.AddMinutes(1).ToString("O") }, collapse = "off" })!.AsObject();
+        var context = new ReportQueryContext(new ReportDefinitionRegistry().Get("events.journal")!, access, principal,
+            parameters, new(null,50,"UTC",null,"desc",null), ReportScope.All, null, "view", _ => true,
+            access.Reports.Single(r => r.ReportKey == "events.explorer").Grants);
+        foreach (var (code, en, ru) in new[] {
+            (4739,"Domain policy changed","Изменена политика домена"),
+            (4616,"System time changed","Изменено системное время"),
+            (4719,"Audit policy changed","Изменена политика аудита"),
+            (4741,"Computer account created","Учётная запись компьютера создана"),
+            (4742,"Computer account changed","Учётная запись компьютера изменена"),
+            (4697,"Service installed","Установлена служба"),
+            (4698,"Scheduled task created","Создана задача по расписанию"),
+            (4699,"Scheduled task deleted","Удалена задача по расписанию"),
+            (4912,"Per-user audit policy changed","Изменена политика аудита пользователя"),
+            (7045,"Service installed","Установка службы") })
+        {
+            parameters["event_code"] = code;
+            var page = await reader.QueryAsync(context, ct);
+            foreach (bool english in new[] { true, false })
+            {
+                EventsJournalReader.Localize(page, english);
+                var item = Assert.Single(Items(page));
+                Assert.Equal(english ? en : ru, item["title_text"]?.ToString());
+                if (code == 7045) Assert.Equal("ExampleService", item["journal_service_name"]?.ToString());
+                else Assert.Equal(@"EXAMPLE\operator", item["journal_initiator"]?.ToString());
+                if (code == 4739) Assert.Equal("example.test", item["journal_account"]?.ToString());
+                if (code == 4616) Assert.Equal("dc.example.test", item["journal_account"]?.ToString());
+                if (code == 4719) Assert.Equal(english ? "Audit policy" : "Политика аудита", item["journal_account"]?.ToString());
+                if (code == 4912) Assert.Equal(@"EXAMPLE\audited", item["journal_account"]?.ToString());
+            }
+        }
+    }
+
+    [Fact]
     public async Task Expanded_journal_opens_individual_logons_and_separates_unknown_account_counts()
     {
         var ct = TestContext.Current.CancellationToken;

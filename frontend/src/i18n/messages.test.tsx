@@ -65,7 +65,7 @@ describe("API message resolution", () => {
       // These catalog entries arrive as text already localized by the server.
       if (code.startsWith("notifications.message.") || code.startsWith("notifications.bot.")
         || code.startsWith("home.period.problem.") || code.startsWith("workstations.event.failure.")
-        || code.startsWith("workstations.event.file.")) {
+        || code.startsWith("workstations.event.file.") || code.startsWith("reports.ad.users.flag.")) {
         expect(Object.hasOwn(ru, code) || Object.hasOwn(en, code), code).toBe(false);
         continue;
       }

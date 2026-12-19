@@ -11,8 +11,9 @@ internal static partial class WorkstationEvaluators
         if(!Ws.IsHash(row.Text("id")))throw new WorkstationException("workstation_c05_observation_id_invalid");
         var o=row["observation"]!;var f=o["facts"]!;string kind=number is 4697 or 7045?"service":"task";
         string? Exact(string key,int limit=512)=>Bounded(f.Text(key),limit);
-        var actor=Account(station,null);
-        if(number!=7045){string? raw=Exact("process_user_sid");actor=Account(station,raw is not null&&System.Text.RegularExpressions.Regex.IsMatch(raw,@"\AS-1-\d+(?:-\d+)+\z",System.Text.RegularExpressions.RegexOptions.IgnoreCase)&&raw.ToUpperInvariant()!="S-1-0-0"?raw:null,Exact("process_user_name"),Exact("process_user_domain"));}
+        string? sid = Sid(Exact(number == 7045 ? "system_user_sid" : "process_user_sid", 184));
+        var actor = number == 7045 ? Account(station, sid)
+            : Account(station, sid, Exact("process_user_name"), Exact("process_user_domain"));
         string? content=Exact("task_content",8192);
         return new(){["id"]=row["id"]!.DeepClone(),["agent_key"]=row["agent_key"]!.DeepClone(),["event_id"]=number,["kind"]=kind,["name"]=Exact(kind+"_name"),["change"]=change,["at"]=Ws.Stamp(Ws.Time(row.Text("observed_at"))),["program"]=Exact("service_file",2048),["run_as"]=Exact("service_account"),["start_type"]=Exact("service_start_type"),["content_sha256"]=content is null?null:Ws.Hash(JsonValue.Create(content)),["actor"]=actor,["generation"]=Bounded(o.Text("generation"),512),["record_id"]=o["record_id"]?.GetValueKind()==System.Text.Json.JsonValueKind.Number&&o.Number("record_id")>=0?o["record_id"]!.DeepClone():null,["ref"]=Ref(row)};
     }
