@@ -198,7 +198,8 @@ it("shows actual capacity for each configured place and the action only for a pr
       { place: "inbox", path: "/fixture/inbox", free_bytes: 512 * 1024 ** 2, total_bytes: 12 * 1024 ** 3, forecast_days: 3 },
       { place: "backups", path: "/fixture/backups", free_bytes: 64 * 1024 ** 3, total_bytes: 80 * 1024 ** 3, forecast_days: null },
     ],
-    status_problems: [{ row_key: "inbox", title: "disk_forecast", subject: "" }],
+    status_problems: [{ row_key: "inbox", title: "disk_forecast", subject: "" },
+      { row_key: "backup_run", title: "backup_failed", subject: "2026-12-19T03:00:00Z|backupRuns.missed" }],
   } });
   renderPage();
   const table = within(await screen.findByRole("table", { name: "Storage" }));
@@ -213,6 +214,7 @@ it("shows actual capacity for each configured place and the action only for a pr
   expect(table.getAllByText("What to do: Free up space or move the directory")).toHaveLength(1);
   const backups = within(table.getByRole("row", { name: /Backups/ }));
   expect(backups.getByText("—")).toBeTruthy();
+  expect(screen.getByText(/Backup not created · .* · the scheduled run was missed/)).toBeTruthy();
 });
 
 it("keeps the capacity forecast in the Storage administration page", async () => {

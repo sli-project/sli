@@ -4,6 +4,7 @@ import sys
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from errno import ENOSPC
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -98,7 +99,17 @@ def capture_host(tmp_path, monkeypatch):
         native.shutil.rmtree(source.parent)
         return target
 
+    def list_archive(argv, **kwargs):
+        # The synthetic capture has no PostgreSQL dump. Keep the real listing check.
+        assert argv[:3] == ['pg_restore', '--list', '--format=directory']
+        archive = Path(argv[3])
+        assert archive.name == 'postgres'
+        assert (archive.parent / 'payload').read_bytes() == b'synthetic'
+        assert kwargs['stdout'] == kwargs['stderr'] == native.subprocess.DEVNULL
+        return SimpleNamespace(returncode=0)
+
     monkeypatch.setattr(backup, 'run_backup', capture)
+    monkeypatch.setattr(native.subprocess, 'run', list_archive)
     monkeypatch.setattr(native, 'companion', lambda path: path.mkdir())
     # Fake CLI privileges without changing the history reader's actual file owner.
     monkeypatch.setattr(native, 'os', SimpleNamespace(**(vars(native.os) | {
@@ -131,6 +142,8 @@ def test_capture_removes_crash_staging_before_disk_admission(capture_host, monke
 
     monkeypatch.setattr(backup, 'capture_admission', admit)
     path = native.capture()
+    manifest, _, _ = native.verify(path)
+    assert datetime.fromisoformat(manifest['archive_checked_at_utc']) == backup.utc_now()
     result = json.loads((root / f'.{path.name}.integrity.json').read_text())
     assert result['backup_id'] == path.name and result['status'] == 'passed'
 
@@ -218,6 +231,18 @@ def test_capture_preserves_untrusted_old_set_and_reports_warning(capture_host, c
     assert len(journal) == 1 and journal[0][0] == 4
     assert 'native_backup_old_set_untrusted' in journal[0][1] and old.name in journal[0][1]
     assert 'private-corruption-canary' not in output.out + output.err + journal[0][1]
+
+
+def test_unreadable_archive_cannot_replace_previous_backup(capture_host, monkeypatch):
+    root, _, _ = capture_host
+    old = write_set(root, '20261029T141917.000000Z')
+    monkeypatch.setattr(native.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=1))
+
+    with pytest.raises(RuntimeError, match='^native_backup_data_mismatch$'):
+        native.capture()
+
+    assert [path for path in root.iterdir() if path.is_dir()] == [old]
+    native.verify(old)
 
 
 def test_capture_rejects_corrupt_new_set_before_pruning(capture_host, monkeypatch, capsys):

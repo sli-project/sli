@@ -44,6 +44,13 @@ public sealed class ObjectProvenanceV4Tests
         public Task<JsonArray> ReadAsync(string sql, IReadOnlyDictionary<string, object> args, int seconds, CancellationToken ct)
         {
             Reads.Add(sql);
+            if (sql.Contains("with principals as", StringComparison.Ordinal))
+            {
+                Assert.False(RejectHydration, "Hidden entity must not be resolved");
+                Assert.Equal("ad_user", Type);
+                Assert.Equal(new long[] { Id }, Assert.IsType<long[]>(args["ids"]));
+                return Task.FromResult(new JsonArray());
+            }
             Assert.Equal(Id, Convert.ToInt32(args["id"]));
             if (sql.Contains("resolve_entity_identity_v2(@id)", StringComparison.Ordinal))
                 return Task.FromResult(new JsonArray(new JsonObject { ["id"] = Id, ["entity_type"] = Type, ["domain_id"] = 1, ["server_id"] = Server }));

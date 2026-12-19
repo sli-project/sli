@@ -71,7 +71,7 @@ internal static class DatabaseSizeHistory
 
         var files = new LifecycleFiles(dataRoot);
         var samples = new List<(DateTime Time, long Used, JsonObject Sample)>();
-        for (int offset = 0; offset <= 7 * 24; offset += 6)
+        for (int offset = 0; offset <= 8 * 24; offset += 6)
         {
             var sample = ReadSample(files, Slot(now.AddHours(-offset)));
             var disk = (storagePlace is null ? sample?["postgres_volume"] : sample?["storage_volumes"]?[storagePlace]) as JsonObject;
@@ -81,17 +81,21 @@ internal static class DatabaseSizeHistory
                 || !TryBytes(disk, "total_bytes", out long measuredTotal) || measuredTotal != total
                 || !TryBytes(disk, "used_bytes", out long used) || used > total
                 || !DateTimeOffset.TryParse(LifecycleJson.Text(sample, "observed_at_utc"), CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out var observed) || observed.UtcDateTime > now || now - observed.UtcDateTime > TimeSpan.FromDays(7))
+                    DateTimeStyles.None, out var observed) || observed.UtcDateTime > now || now - observed.UtcDateTime > TimeSpan.FromDays(8))
                 continue;
             samples.Add((observed.UtcDateTime, used, sample));
         }
         if (samples.Count < 2 || now - samples[0].Time > TimeSpan.FromHours(12)) return null;
         var latest = samples[0];
         var baseline = samples.Skip(1).Select(sample => (Elapsed: (latest.Time - sample.Time).TotalHours, sample.Used, sample.Sample))
-            .LastOrDefault(sample => sample.Elapsed >= 18);
+            .FirstOrDefault(sample => sample.Elapsed >= 7 * 24);
         if (baseline.Sample is null) return null;
-        if (free == 0) return 0;
+        // Ignore sub-MiB noise and rates consuming less than a tenth of
+        // the current headroom per year, including after hot retention levels off.
+        double minimumRate = Math.Max(1024 * 1024, free / 3650d);
         double diskPerDay = (latest.Used - baseline.Used) * 24 / baseline.Elapsed;
+        if (diskPerDay < minimumRate) return null;
+        if (free == 0) return 0;
         if (hotRetentionDays is null) return diskPerDay > 0 ? free / diskPerDay : null;
         if (!DateTimeOffset.TryParse(LifecycleJson.Text(latest.Sample, "oldest_hot_utc"), CultureInfo.InvariantCulture,
                 DateTimeStyles.None, out var oldest) || oldest.UtcDateTime > latest.Time) return null;
@@ -105,7 +109,7 @@ internal static class DatabaseSizeHistory
         double plateauDays = hotHeadroom / hotPerDay;
         double otherPerDay = diskPerDay - hotPerDay;
         if (diskPerDay > 0 && free / diskPerDay <= plateauDays) return free / diskPerDay;
-        return otherPerDay > 0 ? plateauDays + (free - diskPerDay * plateauDays) / otherPerDay : null;
+        return otherPerDay >= minimumRate ? plateauDays + (free - diskPerDay * plateauDays) / otherPerDay : null;
     }
 
     static bool TryBytes(JsonObject row, string key, out long bytes)

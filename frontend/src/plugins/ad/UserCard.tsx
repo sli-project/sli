@@ -138,9 +138,9 @@ function LogonStrip({ row }: { row: Row }) {
 }
 
 export function useUserCardDetail(id: string | null, domain: string | null, timeZone: string, enabled: boolean,
-  bounds: { from: string; to: string }, includeActivity: boolean) {
+  bounds: { from: string; to: string }, includeActivity: boolean | "recent" | "profile") {
   const zone = timeZone === "browser" ? browserTimeZone() : timeZone;
-  const params = new URLSearchParams({ tab: "all", tz: zone, period: "custom", ...bounds, ...(includeActivity ? {} : { include_activity: "no" }) });
+  const params = new URLSearchParams({ tab: "all", tz: zone, period: "custom", ...bounds, ...(includeActivity === true ? {} : { include_activity: includeActivity || "no" }) });
   if (domain) params.set("domain", domain);
   return useQuery({ queryKey: ["ad-user-card", id, params.toString()], enabled: !!id && enabled,
     queryFn: async ({ signal }) => {
@@ -153,7 +153,7 @@ export function useUserCardDetail(id: string | null, domain: string | null, time
 
 export function UserLogonActivity({ row, returnTo, showChart = true }: { row: Row; returnTo: string; showChart?: boolean }) {
   const events = objects(row.timeline).filter((event) => [4624, 4625].includes(Number(event.event_id)));
-  if (!events.length) return <p>{t(row.logon_totals === null ? "entities.card.periodEmpty" : "reports.ad.users.card.logons_not_collected")}</p>;
+  if (!events.length) return <p>{t(row.logon_totals === null || row.timeline === null ? "entities.card.periodEmpty" : "reports.ad.users.card.logons_not_collected")}</p>;
   return <>{showChart ? <LogonStrip row={row}/> : null}<Timeline rows={events} returnTo={returnTo}/></>;
 }
 

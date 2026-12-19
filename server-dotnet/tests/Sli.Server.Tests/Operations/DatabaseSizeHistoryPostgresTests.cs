@@ -47,12 +47,29 @@ public sealed class DatabaseSizeHistoryPostgresTests
             ["ADLOG_STORAGE_LIFECYCLE_DELETE_DSN"] = fixture.Dsn("sli_storage_lifecycle_delete_login"),
         };
 
-        async Task<long> Capture(DateTime at)
+        async Task<long> Capture(DateTime at, DateTime? expectedObservation = null)
         {
             await using var runtime = new LifecycleRuntime(key => workerSettings.GetValueOrDefault(key), files);
             var worker = new StorageLifecycleWorker(runtime, files, () => at);
             Assert.Equal(0, await worker.RunAsync(new(Once: true), _ => { }, ct));
-            return files.Read(StorageLifecycleWorker.DatabaseUsageFile)!["database_bytes"]!.GetValue<long>();
+            var sample = files.Read(StorageLifecycleWorker.DatabaseUsageFile);
+            if (sample is null) await fixture.AssertNoSqlErrorsAsync(ct);
+            Assert.NotNull(sample);
+            Assert.Equal(LifecycleJson.Iso(expectedObservation ?? at), (string?)sample["observed_at_utc"]);
+            var bytes = sample["database_bytes"];
+            Assert.NotNull(bytes);
+            return bytes.GetValue<long>();
+        }
+
+        // Measure the freshly copied cluster independently before the worker's
+        // bounded read. The first scan touches every relation file on Windows.
+        long initialBytes;
+        await using (var db = new NpgsqlConnection(workerSettings["ADLOG_PG_DSN"]))
+        {
+            await db.OpenAsync(ct);
+            await using var size = new NpgsqlCommand("select pg_catalog.pg_database_size(pg_catalog.current_database())", db);
+            initialBytes = Assert.IsType<long>(await size.ExecuteScalarAsync(ct));
+            Assert.True(initialBytes > 0);
         }
 
         long firstSize = await Capture(start);
@@ -72,10 +89,11 @@ public sealed class DatabaseSizeHistoryPostgresTests
         DateTime secondAt = start.AddHours(6);
         long secondSize = await Capture(secondAt);
         Assert.True(firstSize > 0 && secondSize > firstSize);
+        Assert.True(secondSize > initialBytes);
         var hotSample = files.Read(StorageLifecycleWorker.DatabaseUsageFile)!;
         Assert.True(hotSample["hot_bytes"]!.GetValue<long>() > 0);
         Assert.Equal(start, DateTimeOffset.Parse(hotSample["oldest_hot_utc"]!.GetValue<string>()).UtcDateTime);
-        Assert.Equal(secondSize, await Capture(secondAt.AddMinutes(1)));
+        Assert.Equal(secondSize, await Capture(secondAt.AddMinutes(1), expectedObservation: secondAt));
 
         var settings = new Dictionary<string, string?>
         {
