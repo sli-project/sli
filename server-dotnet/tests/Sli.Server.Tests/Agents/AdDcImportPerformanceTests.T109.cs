@@ -201,14 +201,16 @@ public sealed partial class AdDcImportPerformanceTests
         await using var source = new NpgsqlCommand("select source->'scope' from public.t109_detection_sources()", worker);
         string scope = (string)(await source.ExecuteScalarAsync(ct))!;
         await using var tx = await worker.BeginTransactionAsync(ct);
-        await using var plan = new NpgsqlCommand("explain (analyze,buffers,format json) select * from public.read_t109_native(@scope::jsonb)", worker, tx);
-        plan.Parameters.AddWithValue("scope", scope);
-        var result = JsonNode.Parse((string)(await plan.ExecuteScalarAsync(ct))!)![0]!;
+        // Unflushed calls of earlier transactions on this connection are counted too.
         await using var stats = new NpgsqlCommand("""
             select coalesce(sum(calls),0)::bigint from pg_stat_xact_user_functions
             where funcname='short_ref_allowed337'
             """, worker, tx);
-        long proofs = (long)(await stats.ExecuteScalarAsync(ct))!;
+        long before = (long)(await stats.ExecuteScalarAsync(ct))!;
+        await using var plan = new NpgsqlCommand("explain (analyze,buffers,format json) select * from public.read_t109_native(@scope::jsonb)", worker, tx);
+        plan.Parameters.AddWithValue("scope", scope);
+        var result = JsonNode.Parse((string)(await plan.ExecuteScalarAsync(ct))!)![0]!;
+        long proofs = (long)(await stats.ExecuteScalarAsync(ct))! - before;
         output.WriteLine($"predecessor={predecessor}, seen={seen}, pending={pending}, proof calls={proofs}, plan={result.ToJsonString()}");
         Assert.Equal(pending, result["Plan"]!["Actual Rows"]!.GetValue<double>());
         if (!predecessor) Assert.Equal(pending, proofs);
