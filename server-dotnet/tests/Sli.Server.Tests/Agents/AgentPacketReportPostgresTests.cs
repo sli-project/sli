@@ -596,8 +596,9 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
             string xml = $"""
                 <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{provider}"/><EventID>{kind}</EventID>
                 <EventRecordID>{record}</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(at)}"/>
-                <Channel>{channel}</Channel><Computer>{name}</Computer></System>
-                <EventData><Data Name="TargetUserName">station-fixture-user</Data><Data Name="LogonType">2</Data></EventData></Event>
+                <Channel>{channel}</Channel><Computer>{name}</Computer>
+                {(kind == 7045 ? "<Security UserID='S-1-5-21-100000001-200000002-300000003-1139'/>" : "")}</System>
+                <EventData>{(kind == 7045 ? "<Data Name='ServiceName'>ExampleService</Data><Data Name='AccountName'>LocalSystem</Data>" : "<Data Name='TargetUserName'>station-fixture-user</Data><Data Name='LogonType'>2</Data>")}</EventData></Event>
                 """;
             var collector = new WorkstationsModule(host.ToString("D"), policy, new WorkstationFixtureLog(channel, record, xml));
             return Assert.IsType<Sample>(collector.Collect(prior, now, channel).Sample);
@@ -789,6 +790,15 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         Assert.Equal(new[] { "4624", "5001" }, items.Select(item => item!["event_id"]!.ToString()).Order().ToArray());
         var serviceItems = (await GetReportAsync(analyst, period + "&view=service", ct))["items"]!.AsArray();
         Assert.Equal("7045", Assert.Single(serviceItems)!["event_id"]!.ToString());
+        foreach (var (language, title) in new[] { ("en", "Service installed"), ("ru", "Установка службы") })
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, period + "&view=all&event_code=7045&collapse=on");
+            request.Headers.AcceptLanguage.ParseAdd(language);
+            using var response = await analyst.SendAsync(request, ct);
+            var service = Assert.Single((await ReadAsync(response, ct))["items"]!.AsArray())!;
+            Assert.Equal(title, service["title_text"]!.ToString());
+            Assert.Equal("S-1-5-21-100000001-200000002-300000003-1139", service["journal_initiator"]!.ToString());
+        }
         await using var verify = new NpgsqlCommand("""
             select (select count(*) from event_hot where method#>>'{$origin,plugin_id}'='sli.workstations' and source_sha256 is null),
                    (select count(*) from event_cold_facts where method#>>'{$origin,plugin_id}'='sli.workstations'),

@@ -444,7 +444,7 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
         Assert.Null(Row(24025)["journal_address"]);
         Assert.Equal("192.0.2.253", Row(24025)["journal_workstation"]!.GetValue<string>());
         Assert.NotEqual(group["first_seen_utc"]!.ToString(), group["last_seen_utc"]!.ToString());
-        Assert.Null(Row(24011)["journal_initiator"]);
+        Assert.Equal(@"EXAMPLE\target-user", Row(24011)["journal_initiator"]!.ToString());
         Assert.Equal(@"EXAMPLE\credential-user", Row(24015)["journal_account"]!.GetValue<string>());
         Assert.Equal("success", Row(24016)["journal_result"]!.GetValue<string>());
         Assert.Null(Row(24008)["journal_account"]);

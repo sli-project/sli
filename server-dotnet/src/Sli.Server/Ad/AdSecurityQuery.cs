@@ -74,7 +74,7 @@ internal sealed class AdSecurityQuery
         {
             // A member is the affected object on a membership change.
             string member = q.Param(account);
-            selection += $" and ((not event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))}) and (lower({targetSid})=lower({member}) or lower({targetName})=lower({member}))) or lower(facts.membership_member_sid)=lower({member}) or lower(facts.membership_member_name)=lower({member}))";
+            selection += $" and ((not event.event_id=any({q.Param(AdHistory.Ids("SECURITY_EVENTS_GROUP_EVENT_IDS"))}) and (lower({targetSid})=lower({member}) or lower({targetName})=lower({member}) or lower({DomainChangeNames.ObjectDn})=lower({member}))) or lower(facts.membership_member_sid)=lower({member}) or lower(facts.membership_member_name)=lower({member}))";
         }
         else
         {
@@ -86,7 +86,7 @@ internal sealed class AdSecurityQuery
         if (f.Text("source_host") is {} host) selection += $" and lower(server.hostname)=lower({q.Param(host)})";
         if (f.Text("q") is {} text)
         {
-            string fields = changes ? ",event.fields::text, facts.account_name_before, facts.account_name_after"
+            string fields = changes ? $",{DomainChangeNames.ObjectDn},(event.fields-'ObjectDN'-'NewObjectDN')::text, facts.account_name_before, facts.account_name_after"
                 : counted is null ? "" : ",event.source,event.fields->'failed_logon_samples'";
             selection += $" and concat_ws(' ',{actorSid},{actorName},{targetSid},{targetName},facts.membership_member_sid,facts.membership_member_name,server.hostname{fields}) ilike {q.Param("%" + text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")}";
         }
@@ -94,7 +94,15 @@ internal sealed class AdSecurityQuery
         if (f["entity_id"] is not null)
         {
             string entity = q.Param(f.Int("entity_id"));
-            selection += " and " + EntityShortSql.Matches(entity);
+            string match = EntityShortSql.Matches(entity);
+            if (changes && q.selected.Any(id => AdSecurity.IsDirectoryChange(id)))
+                match = $"""
+                    ({match} or (event.event_id in (5136,5137,5139,5141) and exists(
+                        select 1 from ad_context_entity_aliases a
+                        where a.domain_id=event.domain_id and a.entity_id={entity} and a.alias_type='object_guid'
+                          and a.normalized_value=lower(btrim(event.target,chr(123)||chr(125))))))
+                    """;
+            selection += " and " + match;
         }
         if (f.Text("outcome") is {} outcome)
         {
@@ -312,23 +320,17 @@ internal sealed class AdSecurityQuery
             ? "select null::bigint as side_id,null::bigint as main_id,null::text as old_value where false"
             : $"""
             select side_id,main_id,old_value from (
-                select removed.event_db_id as side_id,added.event_db_id as main_id,
-                    removed.matches_filter and added.matches_filter as both_match,
-                    btrim(removed.operation_values->>'AttributeValue',{attributeWhitespace}) as old_value,
-                    btrim(added.operation_values->>'AttributeValue',{attributeWhitespace}) as new_value,
-                    count(*) over (partition by removed.event_db_id) as old_matches,
-                    count(*) over (partition by added.event_db_id) as new_matches
-                from candidates removed join candidates added
-                    on added.server_id=removed.server_id and added.domain_id=removed.domain_id
-                    and added.op_object_guid=removed.op_object_guid and added.object_field=removed.object_field
-                    and added.initiator_key=removed.initiator_key
-                    and added.op_correlation=removed.op_correlation
-                    and added.time_created_utc between removed.time_created_utc and removed.time_created_utc+interval '2 seconds'
-                where removed.op_type='%%14675' and added.op_type='%%14674'
-                    and removed.template_marker is null and added.template_marker is null
-                    and removed.object_field in ('description','displayname','userprincipalname','versionnumber','samaccountname','grouptype','gpoptions','useraccountcontrol')
-            ) pairs where old_matches=1 and new_matches=1
-                and both_match and {NativeValue("old_value")} and {NativeValue("new_value")}
+                select min(event_db_id) filter(where op_type='%%14675') as side_id,
+                    min(event_db_id) filter(where op_type='%%14674') as main_id,
+                    min(btrim(operation_values->>'AttributeValue',{attributeWhitespace})) filter(where op_type='%%14675') as old_value,
+                    min(btrim(operation_values->>'AttributeValue',{attributeWhitespace})) filter(where op_type='%%14674') as new_value
+                from candidates
+                where event_id=5136 and op_correlation is not null and op_object_guid is not null and object_field is not null
+                group by domain_id,server_id,op_correlation,op_object_guid,object_field
+                having count(*)=2 and bool_and(matches_filter is true and template_marker is null and initiator_key is not null)
+                    and count(distinct initiator_key)=1
+                    and min(time_created_utc) filter(where op_type='%%14675')<=min(time_created_utc) filter(where op_type='%%14674')
+            ) pairs where {NativeValue("old_value")} and {NativeValue("new_value")}
                 and old_value !~ '^%%[0-9]+$' and new_value !~ '^%%[0-9]+$'
             {CertificateTemplateChange.Pairs}
             """;
@@ -404,7 +406,6 @@ internal sealed class AdSecurityQuery
                     {selection} as matches_filter,
                     {auditProblem} as audit_problem_id,
                     case {category} end as change_view,
-                    case when event.event_id in ({string.Join(',', AdSecurity.DirectoryChangeEventIds)}) then nullif(event.fields->>'ObjectDN','') end as directory_object,
                     case when event.event_id in ({string.Join(',', AdSecurity.DirectoryChangeEventIds)}) then event.target end as directory_target,
                     case when {actorSid} ~* '^S-1-[0-9]+(-[0-9]+)+$' and {actorSid}<>'S-1-0-0' then
                         case when {actorSid} in ('S-1-5-18','S-1-5-19','S-1-5-20') then server.id||':' else '' end || upper({actorSid})
@@ -486,9 +487,9 @@ internal sealed class AdSecurityQuery
                         when 4781 then {NativeValue("account_name_after")}
                         when 4719 then audit_has_value
                         when 4739 then {NativeValue("fields->>'MinPasswordLength'")} or {NativeValue("fields->>'PasswordHistoryLength'")} or {NativeValue("fields->>'LockoutThreshold'")}
-                        when 5136 then template_origin is not null or lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber','samaccountname','grouptype','gpoptions','useraccountcontrol')
+                        when 5136 then template_origin is not null or op_type in ('%%14674','%%14675') or lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber','samaccountname','grouptype','gpoptions','useraccountcontrol')
                             and {NativeValue("fields->>'AttributeValue'")}
-                        else event_id in ({stableOperation})
+                        else event_id in ({stableOperation},5137,5139,5141)
                             or event_id in (4723,4724)
                             or (event_id in (4728,4729,4732,4733,4756,4757) and {namedMember} and {namedGroup})
                     end as has_value, event_id in (4723,4724)

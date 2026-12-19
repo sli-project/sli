@@ -18,6 +18,7 @@ public sealed class DcAuditEventPostgresTests
         new DetectionRef(new PasswordScope(Guid.Empty.ToString(), "sli.windows.ad-dc", "dc", "v1", ""), "core_event", "1", new string('a', 64)),
         DateTimeOffset.UtcNow.AddMinutes(-1), kind, "dc.example.test",
         new JsonObject { ["Channel"] = "Application", ["CrashOnAuditFailValue"] = "0",
+            ["TargetUserSid"] = "S-1-5-21-100000001-200000002-300000003-1139",
             ["PreviousTime"] = "2026-10-02T00:01:00Z", ["NewTime"] = "2026-10-02T00:11:00Z" })
     {
         Channel = kind == 104 ? "System" : "Security",
@@ -106,6 +107,7 @@ public sealed class DcAuditEventPostgresTests
         var at = DateTimeOffset.UtcNow.AddMinutes(-1);
         var fields = new Dictionary<string, string> {
             ["TaskName"] = @"\Operations\Nightly", ["CrashOnAuditFailValue"] = "0",
+            ["TargetUserSid"] = "S-1-5-21-100000001-200000002-300000003-1139",
             ["TaskContentNew"] = "<Task xmlns='http://schemas.microsoft.com/windows/2004/02/mit/task'><Actions><Exec><Command>synthetic.exe</Command></Exec></Actions></Task>",
             ["PreviousTime"] = "2026-10-02T00:01:00Z", ["NewTime"] = "2026-10-02T00:11:00Z",
             ["SubjectUserName"] = "operator", ["SubjectUserSid"] = "S-1-5-21-100000001-200000002-300000003-1111"
@@ -113,7 +115,7 @@ public sealed class DcAuditEventPostgresTests
         int[] security = [4794,4702,1104,1108,4612,4621,4906,4704,4705,4865,4866,4867,4907,4912,4616];
         await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
             await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: security, registered: dc,
-                nativeFields: fields, occurredAt: at), ct);
+                nativeFields: fields, occurredAt: at, includeDefaultFields: false), ct);
         await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
             await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [104], registered: dc, eventChannel: "System",
                 nativeFields: new Dictionary<string, string> { ["Channel"] = "Application" }, occurredAt: at,
@@ -184,6 +186,29 @@ public sealed class DcAuditEventPostgresTests
                 }
             }
             Assert.Equal(security.Append(104).Order(), copied.Keys.Order());
+            Assert.Equal(fields["TargetUserSid"], copied[4912]);
+            var audit = new JsonObject
+            {
+                ["rule_code"] = "semantic.qw.dc-user-audit-changed", ["target"] = copied[4912], ["deferred_until"] = null,
+                ["severity"] = "high", ["id"] = 1,
+                ["evidence"] = new JsonArray(new JsonObject { ["identity_domain_min"] = 1, ["identity_domain_max"] = 1 })
+            };
+            await ProblemRepository.AttachQueueNames(new JsonArray(audit), (family, domains, _) =>
+            {
+                Assert.Equal(1, Assert.Single(domains));
+                var snapshot = new JsonObject { ["users"] = new JsonArray(new JsonObject
+                    { ["sid"] = fields["TargetUserSid"], ["samAccountName"] = "audited" }) };
+                return Task.FromResult<List<JsonObject>>(family == "users_v2"
+                    ? [new JsonObject { ["domain_id"] = 1, ["snapshot"] = snapshot }] : []);
+            }, ct);
+            foreach (var language in new[] { "en", "ru" })
+            {
+                var card = ProblemPresentation.Finding(audit, ProblemLifecycleTests.Access("security.queue"), language, queue: true);
+                Assert.Equal("audited", card["queue_participant"]?.ToString());
+                Assert.Equal("audited", card["entity_text"]?.ToString());
+                var denied = ProblemLifecycleTests.Access("security.queue", fields: ["security"]);
+                Assert.DoesNotContain("audited", ProblemPresentation.Finding(audit, denied, language, queue: true).ToJsonString());
+            }
             Assert.Equal("Application", copied[104]);
             Assert.Equal(@"\Operations\Nightly", copied[4702]);
         }

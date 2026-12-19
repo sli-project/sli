@@ -12,7 +12,20 @@ namespace Sli.Server.Semantic;
 public sealed record SemanticProductionOptions(bool Once = false, int PollSeconds = 30, int Limit = 128);
 internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime, SemanticRuntimeSettings settings, string mode, int limit, string? repairDigest = null, bool development = false, bool independent = false, int? concurrency = null, Func<bool>? stopping = null, Sli.Server.Storage.Archive.ArchiveReader? authorizedArchive = null, long[]? exactSourceIds = null)
 {
-    private readonly SemanticWork work = new(independent, concurrency);
+    private readonly SemanticWork work = new(independent, concurrency, reserveLive: mode == SemanticRuntimeSettings.FindingsMode);
+    private readonly System.Collections.Concurrent.ConcurrentQueue<JsonObject> published = new();
+
+    private Task<Detections.DetectionBatch?> Detect(bool live, CancellationToken ct, JsonArray? sources = null) =>
+        work.Run(live ? "live_detections" : "password_producer", async () => {
+            if (Stopping) return null;
+            await using var detectorDb = await runtime.OpenAsync(ct);
+            var producer = new Detections.DetectionProducer(new(), new()) {
+                Work = work, Runtime = runtime,
+                PublishFresh = independent && live ? async db =>
+                    published.Enqueue(await ProcessRisk(db, ct, freshDetectionsOnly: true)) : null
+            };
+            return await producer.RunOnceAsync(detectorDb, ct, discovered: sources, refreshImport: false, live: live);
+        }, ct, live);
     private bool Stopping => stopping?.Invoke() == true;
     private async Task<T?> Source<T>(string key, NpgsqlConnection db, Func<NpgsqlConnection,Task<T>> run, CancellationToken ct) =>
         await work.Run(key, async () => {
@@ -20,7 +33,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             if (!independent) return await run(db);
             await using var connection = await runtime.OpenAsync(ct);
             return await run(connection);
-        }, ct);
+        }, ct, live: key is "fresh_detection_risk" or "fresh_password_risk");
     internal async Task<JsonObject> Stage(string key, NpgsqlConnection db, Func<NpgsqlConnection,Task<JsonObject>> run, CancellationToken ct) =>
         await Source(key, db, run, ct) ?? EmptyStage();
     private readonly SemanticQueueRate queueRate = new();
@@ -205,19 +218,13 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             : await work.Run("quarantine_replay", () => ReplayFixedQuarantineAsync(ct, pump.FirstSlice), ct) ?? EmptyStage();
         Detections.DetectionBatch? liveBatch = null;
         JsonObject? livePasswordRisk = null;
-        async Task<Detections.DetectionBatch?> Detect(bool live, JsonArray? sources = null) {
-            if (Stopping) return null;
-            await using var detectorDb = await runtime.OpenAsync(ct);
-            return await new Detections.DetectionProducer(new(), new()) { Work = work, Runtime = runtime }
-                .RunOnceAsync(detectorDb, ct, discovered: sources, refreshImport: false, live: live);
-        }
         if (mode == SemanticRuntimeSettings.FindingsMode && !Stopping)
         {
             step = "expire_semantic_suppressions_v160";
             await using (var tx = await db.BeginTransactionAsync(ct))
             { await new SemanticSession(db, tx).QueryAsync("select expire_semantic_suppressions_v160()", ct); await tx.CommitAsync(ct); }
             step = "live_detections";
-            liveBatch = await work.Run(step, () => Detect(live: true), ct);
+            liveBatch = await Detect(true, ct);
             if (liveBatch is { Jobs: > 0 })
             {
                 // Commit new password problems before backfill, default rules and Sigma.
@@ -226,7 +233,22 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             }
         }
         step = "producer_backfill";
-        var backfill = repairDigest is null && !Stopping ? await SemanticProducerBackfill.RunAsync(db,mode,SemanticProducerBackfill.WindowSize,ct) : new JsonObject { ["status"]=repairDigest is null ? "skipped" : "repair_only",["scanned"]=0,["queued"]=0 };
+        JsonObject backfill;
+        if (Stopping) backfill = new() { ["status"]="skipped", ["scanned"]=0, ["queued"]=0 };
+        else if (independent && mode == SemanticRuntimeSettings.FindingsMode)
+        {
+            // Commit the fresh page before history. A long semantic_pending_ids516
+            // scan must neither hold its coverage lock nor stall the next live poll.
+            int page = SemanticProducer.EnqueueBatchSize;
+            backfill = await SemanticProducerBackfill.RunAsync(db, mode, page, ct, liveOnly: true);
+            int remaining = page - (int)backfill.Number("scanned");
+            var history = await Stage("producer_history", db, connection =>
+                SemanticProducerBackfill.RunAsync(connection, mode, remaining, ct, liveOnly: false), ct);
+            foreach (string field in new[] { "scanned", "queued", "backfill_queued" })
+                backfill[field] = backfill.Number(field) + history.Number(field);
+            backfill["cursor"] = Math.Max(backfill.Number("cursor"), history.Number("cursor"));
+        }
+        else backfill = await SemanticProducerBackfill.RunAsync(db, mode, SemanticProducerBackfill.WindowSize, ct);
         step = "import_summary";
         var importSummary = await Stage("import_summary", db, connection => Detections.DetectionProducer.RefreshImportSummary(connection,ct), ct);
         step = "dispatch"; var dispatch = mode == SemanticRuntimeSettings.FactsMode || repairDigest is not null ? new JsonObject { ["completed"] = 0, ["failed"] = 0, ["relations"] = 0, ["claimed"] = 0 } : await Stage("dispatch", db, connection => ProcessDispatch(connection,ct), ct);
@@ -241,7 +263,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
             step = "fresh_detection_risk";
             var freshRisk = await Stage(step, db, connection => ProcessRisk(connection, ct, freshDetectionsOnly: true), ct);
             step = "password_producer";
-            var passwordBatch = await work.Run(step, () => Detect(live: false, discovered), ct);
+            var passwordBatch = await Detect(false, ct, discovered);
             result["password_producer"] = passwordBatch is null ? EmptyStage() : new JsonObject {
                 ["sources"] = passwordBatch.Sources, ["completed"] = passwordBatch.Completed, ["failed"] = passwordBatch.Failed,
                 ["jobs"] = passwordBatch.Jobs, ["skipped"] = 0, ["failure_reasons"] = passwordBatch.FailureReasons,
@@ -263,6 +285,13 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 risk[counter] = risk.Number(counter) + fileRisk.Number(counter) + freshRisk.Number(counter) + passwordHistoryRisk.Number(counter) + livePasswordRisk.Number(counter);
             if (risk["modes"] is JsonObject modes)
                 modes["enabled"] = modes.Number("enabled") + fileRisk["modes"].Number("enabled") + freshRisk["modes"].Number("enabled") + passwordHistoryRisk["modes"].Number("enabled") + (livePasswordRisk?["modes"]).Number("enabled");
+            while (published.TryDequeue(out var committed))
+            {
+                foreach (string counter in new[] { "claimed", "completed", "failed", "published" })
+                    risk[counter] = risk.Number(counter) + committed.Number(counter);
+                if (risk["modes"] is JsonObject totals)
+                    totals["enabled"] = totals.Number("enabled") + committed["modes"].Number("enabled");
+            }
             result["risk"] = risk; result["risk_queued"] = risk["queued"].Copy(); result["findings_created"] = risk.Number("published") + passwordRisk.Number("published");
             if (result["password_producer"].Number("completed") > 0 && result["password_producer"].Number("failed") == 0)
             {
@@ -430,6 +459,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
         || result?["processing"].Number("claimed") > 0 || result?["dispatch"].Number("claimed") > 0 || result?["risk"].Number("claimed") > 0
         || result?["password_producer"].Number("jobs") > 0 || result?["live_detections"].Number("jobs") > 0 || result?["password_risk"].Number("claimed") > 0
         || result?["sigma"].Number("events") > 0 || result?["sigma"].Number("jobs") > 0
+        || result?["sigma"].Flag("work_remaining") == true
         || result?["detections"].Flag("account_work_remaining") == true
         || result.Number("risk_queued") > 0 || result?["producer_backfill"].Number("scanned") > 0
         || result?["password_success_repair"].Number("scanned") > 0;
@@ -501,7 +531,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
                 }, async (status, result) => {
                     if (status == "stopped") return; // Record stopped only after every executing stage has drained.
                     if (result is not null) heartbeatInterval = Math.Clamp(options.PollSeconds + (int)Math.Ceiling(cycleStarted.Elapsed.TotalSeconds), 1, 86400);
-                    if (status == "idle" && production.work.Snapshot().Any(x => x.Text("operation") is not ("processing_outbox" or "live_dc_catalog"))) status = "running";
+                    if (status == "idle" && production.work.BackgroundActive) status = "running";
                     await Heartbeat(db, worker, mode, status, heartbeatInterval, workStop.Token, result, executing: production.work.Snapshot(), repairDigest: repair);
                 }, () => ct.IsCancellationRequested || StopRequested(started), Task.Delay, workStop.Token);
             } finally { await production.StopAsync(pulse, workStop); }

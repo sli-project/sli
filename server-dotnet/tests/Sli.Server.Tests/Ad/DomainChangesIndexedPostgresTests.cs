@@ -8,6 +8,56 @@ namespace Sli.Server.Tests.Ad;
 public sealed class DomainChangesIndexedPostgresTests(ITestOutputHelper output)
 {
     [Fact]
+    public async Task User_card_changes_match_the_exact_object_guid_in_the_domain()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 583);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        const string guid = "55555555-1111-4222-9000-555555555583";
+        const string dn = "CN=Test User,DC=example,DC=test";
+        await using (var seed = new NpgsqlCommand("""
+            insert into servers(id,domain_id,hostname,fqdn,role)
+                values(900001,1,'dc01','dc01.example.test','domain_controller');
+            insert into storage_v2_entity_type(value) values('ad_user') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select 910,id,'guid:'||@guid,'Test User',1,sha256('test-user'::bytea) from storage_v2_entity_type where value='ad_user';
+            insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status)
+                values(md5('snapshot')::uuid,'synthetic','1',1,'full',now(),sha256('snapshot'::bytea),'completed');
+            insert into ad_context_entity_aliases(entity_id,domain_id,alias_type,alias_value,normalized_value,first_seen_utc,last_seen_utc,source_run_id)
+                values(910,1,'object_guid',@guid,@guid,now(),now(),md5('snapshot')::uuid);
+            select create_event_storage_partitions(current_date-1,current_date);
+            """, owner))
+        {
+            seed.Parameters.AddWithValue("guid", guid);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        var now = DateTimeOffset.UtcNow;
+        foreach (var (id, target) in new[] { (811, guid), (812, "55555555-1111-4222-9000-555555555584") })
+        {
+            var row = DomainChangesColdFactsTests.DirectoryEvent("user", dn: dn, guid: target, attribute: "servicePrincipalName",
+                operation: "%%14674", value: "HTTP/app.example.test", domain: 1, server: 900001);
+            await using var insert = new NpgsqlCommand("""
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,actor,target,method,outcome,fields)
+                values($1,$2,5136,1,$3,$4,$5,$6::jsonb,$7::jsonb,$8::jsonb)
+                """, owner);
+            foreach (object value in new object[] { id, now.UtcDateTime.AddMinutes(-1), row.Computer, row.Actor!, row.Target!,
+                row.Method, row.Outcome, System.Text.Json.JsonSerializer.Serialize(row.Fields) })
+                insert.Parameters.Add(new() { Value = value });
+            await insert.ExecuteNonQueryAsync(ct);
+        }
+        await using var reader = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        var filters = new JsonObject { ["changes_view"] = "all", ["entity_id"] = 910, ["repeat_mode"] = "collapsed" };
+        var request = new AdReportRequest("security", false, false, 1, new(now.AddHours(-1), now), 50, filters, null);
+        var query = AdSecurityQuery.Create(request, indexedChanges: true);
+        var result = Assert.Single(await AdJson.ReadAsync(reader, query.SelectSql, ct, query.Args.ToArray()));
+        Assert.Equal(811, result.Int("event_db_id"));
+        Assert.Equal(dn, result.Text("directory_object"));
+        Assert.Equal("serviceprincipalname", result.Text("object_field"));
+        Assert.Equal("added", DomainChangeNames.Operation(result.Text("op_type")));
+    }
+
+    [Fact]
     public async Task Month_of_domain_changes_uses_the_projected_keys_and_keeps_the_same_exact_page()
     {
         var ct = TestContext.Current.CancellationToken;

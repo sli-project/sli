@@ -197,8 +197,8 @@ public static class AdSecurity
         string Cell(string? text) { text ??= ""; if (text.StartsWith('\t') || text.StartsWith('\r') || text.StartsWith('\n') || text.TrimStart().StartsWith('=') || text.TrimStart().StartsWith('+') || text.TrimStart().StartsWith('-') || text.TrimStart().StartsWith('@')) text = "'" + text; return text.IndexOfAny([',', '"', '\r', '\n']) >= 0 ? "\"" + text.Replace("\"", "\"\"") + "\"" : text; }
         void Write(IEnumerable<string?> cells) => output.AppendJoin(',', cells.Select(Cell)).Append('\n');
         Write([$"# has_more={more.ToString().ToLowerInvariant()}", $"incomplete={incomplete.ToString().ToLowerInvariant()}", "# category_coverage=" + Sli.Agent.Protocol.CanonicalJson.Serialize(payload["category_coverage"]??new JsonObject(),false)]);
-        string[] fields = ["event_db_id", "event_id", "event_family", "time_created_utc", "actor.sid", "actor.name", "affected_account.sid", "affected_account.name", "member.sid", "member.name", "group.sid", "group.name", "source_host.hostname", "caller_computer.hostname", "change.state", "change.kind", "change.observed_value", "outcome.state", "outcome.value", "outcome.result_code", "evidence.state"];
-        Write(["event_db_id", "event_id", "event_family", "time_created_utc", "actor_sid", "actor_name", "affected_account_sid", "affected_account_name", "member_sid", "member_name", "group_sid", "group_name", "source_host", "caller_computer", "change_state", "change_kind", "change_observed_value", "outcome_state", "outcome_value", "outcome_result_code", "evidence_state", "has_more", "incomplete"]);
+        string[] fields = ["event_db_id", "event_id", "event_family", "time_created_utc", "actor.sid", "actor.name", "affected_account.sid", "affected_account.name", "member.sid", "member.name", "group.sid", "group.name", "source_host.hostname", "caller_computer.hostname", "change.state", "change.kind", "change.observed_value", "outcome.state", "outcome.value", "outcome.result_code", "evidence.state", "affected_account.display_name", "affected_account.distinguished_name", "change.attribute", "change.operation"];
+        Write(["event_db_id", "event_id", "event_family", "time_created_utc", "actor_sid", "actor_name", "affected_account_sid", "affected_account_name", "member_sid", "member_name", "group_sid", "group_name", "source_host", "caller_computer", "change_state", "change_kind", "change_observed_value", "outcome_state", "outcome_value", "outcome_result_code", "evidence_state", "object_display_name", "object_dn", "attribute", "operation", "has_more", "incomplete"]);
         foreach (var row in items) Write(fields.Select(path => path.Split('.').Aggregate(row, (node, key) => node is JsonObject obj ? obj[key] : null)?.ToString()).Concat([more.ToString().ToLowerInvariant(), incomplete.ToString().ToLowerInvariant()]));
         return output.ToString();
     }
@@ -255,6 +255,8 @@ public static class AdSecurity
                 var directoryChange = new JsonObject { ["state"] = "observed", ["kind"] = "directory_attribute", ["attribute"] = attribute };
                 string? key = DomainChangeNames.AttributeKey(attribute);
                 directoryChange["attribute_key"] = key;
+                directoryChange["operation"] = row["directory_pair"]?.GetValue<bool>() == true ? "pair"
+                    : DomainChangeNames.Operation(fields.Text("OperationType"));
                 if (key is "description" or "display_name" or "user_principal_name" or "version_number"
                     or "sam_account_name" or "group_type" or "gpo_options" or "user_account_control")
                 {
@@ -263,6 +265,11 @@ public static class AdSecurity
                         directoryChange["observed_before"] = DomainChangeNames.DisplayText(previous);
                 }
                 row["source_native_change"] = directoryChange;
+            }
+            else if (query.ChangeCounts && row.Int("event_id") is 5137 or 5139 or 5141)
+            {
+                string operation = row.Int("event_id") switch { 5137 => "created", 5139 => "moved", _ => "deleted" };
+                row["source_native_change"] = Obj(new { state = "observed", kind = "directory_object", operation });
             }
             else if (query.ChangeCounts && row.Int("event_id") == 4739)
             {

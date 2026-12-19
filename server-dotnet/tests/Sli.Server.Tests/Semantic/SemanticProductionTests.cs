@@ -84,6 +84,38 @@ public sealed class SemanticProductionTests
         stop.Cancel(); blocker.SetResult("done"); await work.Drain(); Assert.Empty(work.Snapshot());
     }
 
+    [Fact]
+    public async Task Live_source_restarts_on_collection_without_overlapping_or_exceeding_capacity()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var work = new SemanticWork(independent: true, concurrency: 2, reserveLive: true);
+        var first = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var history = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int starts = 0;
+        Task<string> Read() => ++starts == 1 ? first.Task : release.Task;
+        await work.Run("sigma", () => release.Task, ct);
+        await work.Run("history", () => { history.SetResult(); return Task.FromResult("done"); }, ct);
+        Assert.Null(await work.Run("source", Read, ct, live: true));
+        Assert.Null(await work.Run("source", Read, ct, live: true));
+        Assert.Equal(1, starts);
+        first.SetResult("first");
+        string? result;
+        do
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Yield();
+            result = await work.Run("source", Read, ct, live: true);
+        } while (result is null);
+        Assert.Equal("first", result);
+        Assert.Equal(2, starts);
+        Assert.False(history.Task.IsCompleted);
+        work.SetConcurrency(1);
+        release.SetResult("done");
+        await work.Drain().WaitAsync(ct);
+        Assert.True(history.Task.IsCompletedSuccessfully);
+    }
+
     [Fact] public async Task Pump_task_remains_visible_when_running_completed_or_failed()
     {
         var work = new SemanticWork(independent: true);

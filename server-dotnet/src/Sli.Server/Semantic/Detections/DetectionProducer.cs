@@ -51,6 +51,7 @@ public sealed class AttackPrecursorProducer
 public sealed partial class DetectionProducer(IdentityAttackProducer identities,AttackPrecursorProducer precursors)
 {
     internal SemanticWork? Work { get; init; }
+    internal Func<NpgsqlConnection, Task>? PublishFresh { get; init; }
     internal PasswordProducerRuntime? Runtime { get; init; }
     public Task<DetectionBatch> RunOnceAsync(NpgsqlConnection db,CancellationToken ct,JsonArray? discovered=null,bool refreshImport=true) =>
         RunOnceAsync(db,ct,discovered,refreshImport,live:null);
@@ -127,22 +128,30 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             return result with {ImportSummary=importSummary, DefaultSources=defaultSources};
         }
         int added=0,failed=0,completed=0;
-        foreach(var (source,identity) in sources) {
+        // Queue the DC change reader before the heavier identity passes.
+        foreach(var (source,identity) in sources.OrderBy(item => item.Identity)) {
             string key = PasswordJson.Hash(source["scope"]);
             async Task<DetectionBatch> RunSource(Func<NpgsqlConnection, DetectionDiagnostics, Task<int>> run)
             {
                 var sourceDiagnostics=new DetectionDiagnostics();
-                try { await using var sourceDb=await Runtime.OpenAsync(ct);int jobs=await run(sourceDb,sourceDiagnostics);return new DetectionBatch(1,jobs){Completed=1}; }
+                try {
+                    await using var sourceDb = await Runtime.OpenAsync(ct);
+                    int jobs = await run(sourceDb, sourceDiagnostics);
+                    // The source transaction has committed. Reuse its slot and connection
+                    // so publication cannot lose a race with the coordinator's risk poll.
+                    if (!identity && jobs > 0 && PublishFresh is not null) await PublishFresh(sourceDb);
+                    return new DetectionBatch(1,jobs){Completed=1};
+                }
                 catch(OperationCanceledException)when(ct.IsCancellationRequested){throw;}
                 catch(Exception error)when(SemanticWork.ConnectionWait(error)){throw;}
                 catch(Exception error){sourceDiagnostics.Add(error);sourceDiagnostics.Write("detections");return new DetectionBatch(1,0,1){FailureReasons=sourceDiagnostics.Counts};}
             }
             // A long identity or password pass must not occupy the Kerberos source's work key.
             var kerberos = live != false && HasLiveKerberos(source, identity)
-                ? await Work.Run("live_kerberos:" + key, () => RunSource((connection, diagnostic) => RunKerberos(connection, source, diagnostic)), ct)
+                ? await Work.Run("live_kerberos:" + key, () => RunSource((connection, diagnostic) => RunKerberos(connection, source, diagnostic)), ct, live: live == true)
                 : null;
             var batch = await Work.Run($"attack_source:{key}:{identity}:{live}",
-                () => RunSource((connection, diagnostic) => Run(connection, source, identity, diagnostic)), ct);
+                () => RunSource((connection, diagnostic) => Run(connection, source, identity, diagnostic)), ct, live: live == true);
             added += (batch?.Jobs ?? 0) + (kerberos?.Jobs ?? 0);
             failed += Math.Max(batch?.Failed ?? 0, kerberos?.Failed ?? 0);
             completed += Math.Max(batch?.Completed ?? 0, kerberos?.Completed ?? 0);

@@ -13,6 +13,7 @@ import { useTimeZone } from "../../shared/time-zone";
 import { preserveNavigationView } from "../navigation";
 import { readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets, workspacePeriodSearch } from "../workspace-period";
 import { useRouter } from "@tanstack/react-router";
+import { directoryField, directoryOperation } from "../directory-change";
 import { CopyFactsButton } from "./DetailSection";
 import { ReportDenied } from "./ReportDenied";
 import { apiParams, paramOptions, searchFromValues, valuesFromSearch } from "./state";
@@ -145,7 +146,9 @@ function toChange(row: Row, timeZone: string): Change {
   if (paired) sideEvents.push({
     id: text(row.event_db_id), event, time: text(row.time_created_utc), record: text(row.event_record_id),
   });
-  const memberName = name(member, timeZone), groupName = name(group, timeZone), targetName = name(target, timeZone);
+  const memberName = name(member, timeZone), groupName = name(group, timeZone);
+  const targetName = name(target, timeZone) || (["5136", "5137", "5139", "5141"].includes(event)
+    ? text(target.object_guid) || (guid.test(text(target.name)) ? text(target.name) : "") : "");
   const added = ["created", "group_created", "member_added"].includes(kind) || event === "5137";
   const removed = ["deleted", "group_deleted", "member_removed"].includes(kind) || event === "5141";
   const attributes = object(change.attributes);
@@ -178,15 +181,17 @@ function toChange(row: Row, timeZone: string): Change {
   if (rename) fields.push({ label: t(`${prefix}name`), value: rename });
   if (groupType) fields.push({ label: t(`${prefix}group_type`), value: groupType });
   const attribute = text(change.attribute);
-  const attributeKey = `attribute.${text(change.attribute_key)}`;
-  const attributeLabel = labels(attributeKey);
+  const attributeLabel = directoryField(attribute, text(change.attribute_key));
   const observedValue = text(change.observed_value);
   const auditCodes = Array.isArray(change.observed_values) ? change.observed_values.map(text) : auditBatch ? [] : [observedValue];
   const auditValue = event === "4719" ? [...new Set(auditCodes.map(auditChange).filter(Boolean))].join(" · ") : "";
-  if (attributeLabel !== `${prefix}${attributeKey}`) {
-    const before = displayValue(change.observed_before, timeZone);
-    const after = displayValue(observedValue, timeZone);
-    fields.push({ label: attributeLabel, value: before ? `${before} → ${show(after)}` : after || labels("not_recorded") });
+  if (attributeLabel || kind === "directory_object") {
+    const permissions = change.attribute_key === "permissions" || attribute.toLowerCase() === "ntsecuritydescriptor";
+    const operation = directoryOperation(text(change.operation), permissions ? change.permissions : undefined);
+    const before = permissions ? "" : displayValue(change.observed_before, timeZone);
+    const after = permissions ? "" : displayValue(observedValue, timeZone);
+    const value = before ? `${before} → ${show(after)}` : [operation, after].filter(Boolean).join(" · ");
+    fields.push({ label: attributeLabel || labels("object"), value: value || labels("not_recorded") });
   }
   if (auditValue) fields.push({ label: labels("audit"), value: auditValue });
   const flags = accountFlags(attributes.old_user_account_control, attributes.new_user_account_control, attributes.user_account_control);
@@ -522,7 +527,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     { key: "object", label: labels("object"), minWidth: "calc(3 * var(--sli-space-8))", render: (row) => show(row.object) },
     { key: "field", label: labels("field"), hiddenByDefault: false, render: (row) => row.fields.map(({ label }) => label).join(" · ") || dash() },
     { key: "value", label: labels("value"), hiddenByDefault: false, render: (row) => row.fields.map(({ value }) => show(value)).join(" · ") || dash() },
-    { key: "initiator", label: labels("initiator"), hiddenByDefault: false, render: (row) => show(row.actor) },
+    { key: "initiator", label: labels("initiator"), hiddenByDefault: false, render: (row) => <span style={{ whiteSpace: "nowrap" }}>{show(row.actor)}</span> },
     { key: "dc", label: labels("dc"), minWidth: "calc(4.5 * var(--sli-space-8))", hiddenByDefault: true, render: (row) => show(row.host) },
     { key: "result", label: labels("result"), minWidth: "calc(3.5 * var(--sli-space-8))", hiddenByDefault: false, render: (row) =>
       row.result === "locked" && row.caller ? `${labels("locked")} · ${row.caller}` : <Result value={row.result}/> },

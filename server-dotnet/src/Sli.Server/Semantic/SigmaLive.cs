@@ -24,9 +24,14 @@ internal sealed partial class SemanticProduction
         await session.QueryAsync(SigmaLiveLock, ct);
         var rules = new List<(SigmaRule Rule, JsonNode Revision)>();
         int events = 0, rejected = 0, jobs = 0;
+        bool more = false;
         if (await SigmaPluginRunning(session, ct))
         {
-            var now = SigmaProjection.At((await session.QueryAsync("select clock_timestamp() as time", ct)).Single()!, "time");
+            var state = (await session.QueryAsync("""
+                select clock_timestamp() as time,
+                    to_regprocedure('public.read_admitted_sigma_events(integer,boolean)') is not null as resumable
+                """, ct)).Single()!;
+            var now = SigmaProjection.At(state, "time");
             var hour = new DateTimeOffset(now.Year, now.Month, now.Day, now.Hour, 0, 0, TimeSpan.Zero);
             foreach (var revision in await session.QueryAsync("select * from public.sigma_starter433() where enabled", ct))
             {
@@ -36,9 +41,15 @@ internal sealed partial class SemanticProduction
                 rules.Add((rule, revision!));
             }
             jobs += await PublishDeferredSigma(session, hour, ct);
-            var page = await session.QueryAsync("select * from public.read_admitted_sigma_events($1)", ct, 64);
+            var page = await session.QueryAsync(state.Flag("resumable")
+                ? "select * from public.read_admitted_sigma_events($1,true) order by key_id,key_at"
+                : "select * from public.read_admitted_sigma_events($1)", ct, 64);
+            long lastId = 0;
             foreach (var row in page.OfType<JsonObject>())
             {
+                if (row["source_event_id"] is null) continue;
+                events++;
+                lastId = row.Number("source_event_id");
                 var observed = ReadSigmaEvent(row);
                 if (observed is null) rejected++;
                 else
@@ -54,12 +65,27 @@ internal sealed partial class SemanticProduction
                 await session.QueryAsync("delete from public.sigma_live_inbox433 where event_id=$1 and occurred_at=$2", ct,
                     row.Number("source_event_id"), SigmaProjection.At(row, "occurred_at"));
             }
-            events = page.Count;
-            if (events > 0)
+            if (state.Flag("resumable"))
+            {
+                // Advance by inspected keys, even on an entirely denied page.
+                // An expired tail can also end the pass with an empty page.
+                var last = page.LastOrDefault();
+                more = last is not null && (last.Number("key_id") != last.Number("end_id")
+                    || last.Text("key_at") != last.Text("end_at"));
+                await session.QueryAsync("""
+                    update public.sigma_live_position433 set scan_id=$1::bigint,scan_at=$2::timestamptz,
+                        tail_id=$3::bigint,tail_at=$4::timestamptz,last_event_id=greatest(last_event_id,$5),
+                        processed=processed+$6,rejected=rejected+$7
+                    where singleton and (scan_id is not null or $1::bigint is not null or $6>0)
+                    """, ct, more ? last!.Number("key_id") : null, more ? SigmaProjection.At(last!, "key_at") : null,
+                    more ? last!.Number("end_id") : null, more ? SigmaProjection.At(last!, "end_at") : null,
+                    lastId, events, rejected);
+            }
+            else if (events > 0)
                 await session.QueryAsync("""
                     update public.sigma_live_position433 set last_event_id=greatest(last_event_id,$1),
                         processed=processed+$2,rejected=rejected+$3 where singleton
-                    """, ct, page.Max(row => row.Number("source_event_id")), events, rejected);
+                    """, ct, lastId, events, rejected);
         }
         // Keep the DC cursor independent. A station page uses the same pinned
         // rule revisions but has no right to publish a DC scenario.
@@ -81,7 +107,7 @@ internal sealed partial class SemanticProduction
             """, ct);
         await tx.CommitAsync(ct);
         return new JsonObject { ["policies"] = rules.Count, ["events"] = events, ["rejected"] = rejected, ["jobs"] = jobs,
-            ["failed"] = 0, ["last_data_at"] = events > 0 ? SemanticJson.Stamp(DateTimeOffset.UtcNow) : null };
+            ["work_remaining"] = more, ["failed"] = 0, ["last_data_at"] = events > 0 ? SemanticJson.Stamp(DateTimeOffset.UtcNow) : null };
     }
 
     private static async Task<bool> SigmaPluginRunning(ISemanticSession session, CancellationToken ct)

@@ -236,6 +236,9 @@ public static class ProblemPresentation
                 parameters["actor"] = Name(finding["presentation_facts"]?["actor"]) ?? parameters["actor"]?.DeepClone();
             parameters["account"] = Name(finding["presentation_facts"]?["account"] ?? finding["account"] ?? finding["target"]);
             parameters["target"] = Name(finding["target"]);
+            if (finding.Text("rule_code") == "semantic.qw.dc-user-audit-changed"
+                && finding["target"]?.ToString() is { } sid && ProblemRepository.Sid(sid) is not null)
+                parameters["target"] ??= Name(finding["_queue_names"]?[sid]);
             if (IsPasswordFinding(ProblemJson.Text(finding["rule_code"]))) {
                 parameters["account"] = DisplayAccount((string?)parameters["account"], language);
                 parameters["target"] = DisplayAccount((string?)parameters["target"], language);
@@ -786,6 +789,13 @@ public static class ProblemPresentation
                 row["entity_text"] = (parameters["target"] ?? parameters["member"] ?? parameters["computer"])?.DeepClone();
                 if (row["entity_text"] is not null) row.Remove("entity_messages");
             }
+        }
+        if (rule == "semantic.qw.dc-user-audit-changed"
+            && (parameters ?? RuleParameters(finding, access, language))["target"] is { } auditedAccount)
+        {
+            row["target"] = auditedAccount.DeepClone();
+            row["entity_text"] = auditedAccount.DeepClone();
+            row.Remove("entity_messages");
         }
         void Hide(string path, params string[] categories)
         {

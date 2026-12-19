@@ -19,6 +19,7 @@ public sealed record AdV2Request(string Key, string Action, string? Row, long[] 
 {
     public Principal? Principal {get;init;}
     public bool QualifyNames {get;init;}
+    internal bool English { get; init; }
     internal AccessFacts? Facts {get;init;}
     internal AccessDecision? Access {get;init;}
     internal long[] WorkgroupDomains { get; init; } = [];
@@ -256,7 +257,8 @@ public static class AdV2Endpoints
         }
         string? sort = First("sort");
         if (direction is not ("asc" or "desc") || sort is not null && !d["columns"]!.AsArray().Any(col => col!.Text("key") == sort && col!["sortable"]?.GetValue<bool>() == true)) throw new AdInputException("report_sort_invalid");
-        return new(key, action, request.RouteValues["row"]?.ToString(), selected is null ? domains : [selected.Value], p, tab, sort, direction == "desc", action == "export" ? key=="ad.users.v2"?100000:10000 : limit, action=="export"?null:First("cursor"), zone);
+        return new(key, action, request.RouteValues["row"]?.ToString(), selected is null ? domains : [selected.Value], p, tab, sort, direction == "desc", action == "export" ? key=="ad.users.v2"?100000:10000 : limit, action=="export"?null:First("cursor"), zone)
+            { English = DomainHttp.SelectEnglish(request.Headers.AcceptLanguage.ToString()) };
     }
     static long? SelectDomain(IQueryCollection query)
     {

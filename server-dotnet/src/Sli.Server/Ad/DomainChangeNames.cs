@@ -12,8 +12,24 @@ namespace Sli.Server.Ad;
 
 internal static class DomainChangeNames
 {
+    internal static string? Operation(string? value) => value switch
+    {
+        "%%14674" => "added",
+        "%%14675" => "removed",
+        _ => null,
+    };
+
     internal static string? AttributeKey(string attribute) => attribute.ToLowerInvariant() switch
     {
+        "ntsecuritydescriptor" => "permissions",
+        "serviceprincipalname" => "service_principal_names",
+        "msds-keycredentiallink" => "sign_in_keys",
+        "sidhistory" => "sid_history",
+        "member" => "members",
+        "msds-allowedtoactonbehalfofotheridentity" or "msds-allowedtodelegateto" => "delegation",
+        "pwdlastset" => "password_last_set",
+        "scriptpath" => "script_path",
+        "ms-mcs-admpwdexpirationtime" or "mslaps-passwordexpirationtime" => "laps_expiry",
         "versionnumber" => "version_number",
         "displayname" => "display_name",
         "description" => "description",
@@ -67,12 +83,19 @@ internal static class DomainChangeNames
         principal["display_name"] = name;
     }
 
+    internal const string ObjectDn = """
+        case when event.event_id in (5136,5137,5139,5141) then coalesce(
+            nullif(nullif(event.method#>>'{$principals,ObjectDN}','-'),''),
+            nullif(nullif(event.fields->>'ObjectDN','-'),''),
+            nullif(nullif(event.fields->>'NewObjectDN','-'),'')) end
+        """;
     // Keep the object GUID (event target) separate from the policy GUID (DN).
     // An empty CN still marks a template whose name was not retained.
-    internal const string Projection = """
-        case when event.event_id in (5136,5137,5141) then event.method#>>'{$gpo,ids,0}' end as policy_guid,
-        case when event.event_id in (5136,5137,5141) and (event.method ? '$template_cn'
-             or event.method ? '$certificate_template' or lower(event.fields->>'ObjectClass')='pkicertificatetemplate')
+    internal const string Projection = $$"""
+        {{ObjectDn}} as directory_object,
+        case when event.event_id in (5136,5137,5139,5141) then event.method#>>'{$gpo,ids,0}' end as policy_guid,
+        case when event.event_id in (5136,5137,5139,5141) and (event.method ? '$template_cn'
+             or event.method ? '$certificate_template' or lower(coalesce(nullif(nullif(event.method#>>'{$principals,ObjectClass}','-'),''),event.fields->>'ObjectClass'))='pkicertificatetemplate')
              then coalesce(event.method->>'$template_cn','') end as template_cn
         """;
 
@@ -112,9 +135,17 @@ internal static class DomainChangeNames
         await ResolveAsync(changes.Select(e => e.Source), domain, request.SecurityServers, request.IncludeChangeGpoNames,
             (sql, args) => ReadAsync(db, sql, ct, args));
         foreach (var (source, item) in changes)
+        {
             if (source.Text("directory_display") is { } display) item["display_name"] = display;
+            if (source["policy_guid"] is not null && item["distinguished_name"] is not null
+                && source.Text("directory_target") is { } target && Guid.TryParse(target, out _))
+                item["name"] = target;
+        }
 
-        if (!request.IncludeChangeGpoNames) return;
+        if (request.IncludeChangeSnapshotValues)
+            await DirectoryPermissions.AddAsync(db, domain, rows, sources, ct);
+
+        if (!request.IncludeChangeGpoNames && !request.IncludeChangeSnapshotValues) return;
         var objects = changes.Where(change => change.Source["template_cn"] is null && change.Item["display_name"] is null)
             .Select(change => change.Item)
             .Where(principal => principal.Text("object_guid") is not null)
@@ -124,10 +155,12 @@ internal static class DomainChangeNames
             select alias.normalized_value as guid,min(entity.display_name) as name
             from ad_context_entity_aliases alias
             join entities_v2 entity on entity.id=alias.entity_id and entity.domain_id=alias.domain_id
-            join storage_v2_entity_type kind on kind.id=entity.entity_type_id and kind.value='gpo'
+            join storage_v2_entity_type kind on kind.id=entity.entity_type_id
+                and (($3 and kind.value='gpo') or ($4 and kind.value in ('ad_user','user','group','ad_group')))
             where alias.domain_id=$1 and alias.alias_type='object_guid' and alias.normalized_value=any($2)
             group by alias.normalized_value having count(distinct entity.id)=1
-            """, ct, domain, objects.Select(group => group.Key).ToArray());
+            """, ct, domain, objects.Select(group => group.Key).ToArray(),
+            request.IncludeChangeGpoNames, request.IncludeChangeSnapshotValues);
         foreach (var match in names)
             foreach (var principal in objects[match.Text("guid")!])
                 if (DisplayText(match.Text("name")) is {} name && !Guid.TryParse(name, out _))
@@ -156,6 +189,12 @@ internal static class DomainChangeNames
             foreach (var (source, item) in admitted)
             {
                 if (source.Text("directory_display") is { } name) result.Add((item, name));
+                else if (source.Text("directory_object") is { } dn && source["template_cn"] is null)
+                {
+                    var principal = Obj(new { name = dn });
+                    AddDisplayName(principal);
+                    if (principal.Text("display_name") is { } display) result.Add((item, display));
+                }
                 else if (source.Text("directory_target") is { } target && Guid.TryParse(target, out _)) result.Add((item, target));
             }
         }

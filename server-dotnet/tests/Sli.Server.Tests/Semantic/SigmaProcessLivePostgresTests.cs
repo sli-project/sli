@@ -12,7 +12,7 @@ using Xunit;
 namespace Sli.Server.Tests.Semantic;
 
 [Collection("Semantic producer environment")]
-public sealed class SigmaProcessLivePostgresTests(ITestOutputHelper output)
+public sealed partial class SigmaProcessLivePostgresTests(ITestOutputHelper output)
 {
     private static readonly Guid Lsass = new("ffa6861c-4461-4f59-8a41-578c39f3f23e");
     private static readonly Guid Schtasks = new("89ca78fd-b37c-4310-b3d3-81a023f83936");
@@ -275,11 +275,11 @@ public sealed class SigmaProcessLivePostgresTests(ITestOutputHelper output)
             return rows;
         }
 
-        internal async Task AddAccountAsync(int record, string account)
+        internal async Task AddAccountAsync(int record, string account, int count = 1)
         {
-            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(Owner, ct, eventKinds: [4720], registered: dc,
+            var rows = await ShortEventAdmissionPostgresTests.SeedAsync(Owner, ct, eventKinds: Enumerable.Repeat(4720, count).ToArray(), registered: dc,
                 packetId: Guid.NewGuid(), sequence: record, firstRecordId: record, hostName: Host,
-                nativeAccounts: [account], nativeVersion: 0);
+                nativeAccounts: Enumerable.Repeat(account, count).ToArray(), nativeVersion: 0);
             await ShortEventAdmissionPostgresTests.WriteAsync(Database, rows, ct);
         }
 

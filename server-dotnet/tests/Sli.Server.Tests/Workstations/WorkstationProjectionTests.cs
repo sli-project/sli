@@ -73,6 +73,30 @@ public sealed class WorkstationProjectionTests
         var f=Reference();var r=f["admin"]!;var e=WorkstationEvaluators.AdminEvent(r["row"]!.AsObject(),f.Text("station")!);Equal(r["event"],e);
         Equal(r["expected"],WorkstationEvaluators.AdminFinding(e!,r["removed"]!.AsObject(),f.Text("station")!,Ws.Time(f.Text("now")),Ws.Time(f.Text("now"))));
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Service_install_prefers_the_security_subject_and_falls_back_to_the_system_sid(bool paired)
+    {
+        var fixture = Reference();
+        var station = fixture.Text("station")!;
+        var sample = Assert.Single(fixture["services"]!.AsArray(), group =>
+            group!["rows"]!.AsArray().Select(row => row!["event_id"]!.ToString()).Order()
+                .SequenceEqual(new[] { "4697", "7045" }));
+        var events = new List<JsonObject>();
+        const string sid = "S-1-5-21-100000001-200000002-300000003-1139";
+        foreach (var row in sample!["rows"]!.AsArray().OfType<JsonObject>())
+        {
+            if (row["event_id"]!.ToString() == "7045") row["observation"]!["facts"]!["system_user_sid"] = sid;
+            else if (!paired) continue;
+            events.Add(WorkstationEvaluators.ServiceEvent(row, station)!);
+        }
+        var group = Assert.Single(WorkstationEvaluators.ServiceEpisodes(events, station).Groups);
+        var finding = WorkstationEvaluators.ServiceFinding(group.Id, group.Items, group.Dedup, events, station, Ws.Time(fixture.Text("now")));
+        var expected = paired ? events.Single(e => e["event_id"]!.ToString() == "4697")["actor"]!["sid"]!.ToString() : sid;
+        Assert.Equal(expected, finding["reason_params"]!["actor_sid"]!.ToString());
+    }
+
     [Fact]public void Service_and_task_episodes_match_reference_including_exact_pair_and_ambiguity()
     {
         var f=Reference();foreach(var r in f["services"]!.AsArray())

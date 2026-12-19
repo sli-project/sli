@@ -91,24 +91,16 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                 var lookup = source.Copy();
                 lookup["provider_name"] = catalogKey.Provider;
                 lookup["channel"] = catalogKey.Channel;
-                if (identity.EventId is > 0 and <= 65535 && Sli.Agent.Core.WorkstationPolicy.MatchesProtection(
-                    (int)identity.EventId, catalogKey.Channel, catalogKey.Provider))
+                var names = EventListProjection.LocalizedTitle(lookup);
+                string? russian = names?.Russian ?? EventListProjection.ExactTitleEntry(lookup)?["title"]?.ToString();
+                if (!string.IsNullOrWhiteSpace(russian))
                 {
-                    string code = $"events.semantic.{catalogKey.Channel}:{catalogKey.Provider}:{identity.EventId}.title";
                     title = ReportResult.Message("events.catalog_title");
-                    var russian = ReportResult.Message(code, false).Text("text");
-                    title["params"] = new JsonObject { ["ru"] = russian, ["en"] = ReportResult.Message(code, true).Text("text") };
-                    title["text"] = russian;
-                }
-                else if (EventListProjection.ExactTitleEntry(lookup) is { } entry)
-                {
-                    string code = $"events.semantic.{entry["channel"]}:{entry["provider_name"]}:{identity.EventId}.title";
-                    string english = ReportResult.Message(code, true).Text("text");
-                    if (english == code) english = ReportResult.Message("events.unknown_type", true).Text("text");
-                    string russian = identity.EventId is 4104 or 4648 or 4776 or 4688 or 4778 or 4779 or 6416 or 7045 ? ReportResult.Message(code, false).Text("text") : code;
-                    if (russian == code) russian = entry["title"]!.GetValue<string>();
-                    title = ReportResult.Message("events.catalog_title");
-                    title["params"] = new JsonObject { ["ru"] = russian, ["en"] = english };
+                    title["params"] = new JsonObject
+                    {
+                        ["en"] = names?.English ?? ReportResult.Message("events.unknown_type", true).Text("text"),
+                        ["ru"] = russian
+                    };
                     title["text"] = russian;
                 }
                 localizedTitles.Add(catalogKey, title);
@@ -118,7 +110,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
 
         if (journal is not null)
         {
-            var workstationAccounts = new List<(JsonObject Event, string Account)>();
+            var accounts = new List<(long Domain, JsonObject Event, string Field, string Account)>();
             var countedFindings = new Dictionary<JsonObject, long>();
             foreach (var row in rows)
             {
@@ -171,18 +163,23 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                 bool exact = CanReadExact(domain, server, identity.Channel);
                 if (exact && journal.SourcePlugin == "sli.workstations" && domain == journal.Domain
                     && row["station_event"] is JsonObject stationEvent && stationEvent.Text("account").StartsWith("S-1-", StringComparison.OrdinalIgnoreCase))
-                    workstationAccounts.Add((stationEvent, stationEvent.Text("account")));
+                    accounts.Add((domain, stationEvent, "account", stationEvent.Text("account")));
                 if (exact && workstationEvent is not null)
                 {
                     var presented = PresentWorkstationEvent(row, workstationEvent, identity.EventId, true);
                     row["workstation_event"] = presented;
                     if (identity.EventId == 4688 && journal.SourcePlugin == "sli.workstations" && domain == journal.Domain)
-                        workstationAccounts.Add((presented, workstationEvent.Text("stored_account")));
+                        accounts.Add((domain, presented, "account", workstationEvent.Text("stored_account")));
                 }
                 if (exact)
                 {
                     ids.Add(id);
-                    if (origin["template_cn"] is not null || origin["policy_guid"] is not null)
+                    if (identity is { EventId: 4912, Channel: "Security" }
+                        && origin.Text("provider_name") == "Microsoft-Windows-Security-Auditing")
+                        accounts.Add((domain, row, "journal_account", row.Text("journal_account")));
+                    if (identity is { EventId: 7045, Channel: "System" } && origin.Text("provider_name") == "Service Control Manager")
+                        accounts.Add((domain, row, "journal_initiator", row.Text("journal_initiator")));
+                    if (origin["directory_object"] is not null || origin["template_cn"] is not null || origin["policy_guid"] is not null)
                         directoryEvents.Add((origin, row));
                     if (DomainChangeDomain(c.Access, origin) is { } changeDomain
                         && !(AdSecurity.IsDirectoryChange(identity.EventId)
@@ -204,8 +201,8 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                 }
                 else if (ids.Count > 0) evidence.Add(row, ids);
             }
-            if (workstationAccounts.Count > 0 && journal.Domain is { } workstationDomain)
-                await ResolveWorkstationAccountsAsync(workstationAccounts, workstationDomain, c.Access.Capabilities, ct);
+            foreach (var group in accounts.GroupBy(item => item.Domain))
+                await ResolveAccountsAsync(group, group.Key, c.Access.Capabilities, ct);
             if (countedFindings.Count > 0) await LinkCountedFindingsAsync(c, countedFindings, ct);
         }
         else if (identities.Count > 0)
@@ -226,7 +223,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                 foreach (var source in sources.OfType<JsonObject>())
                 {
                     AdmitTitle(source);
-                    if ((source["template_cn"] is not null || source["policy_guid"] is not null)
+                    if ((source["directory_object"] is not null || source["template_cn"] is not null || source["policy_guid"] is not null)
                         && Integer(source["id"], out var eventId) && exactAccess.Contains(eventId))
                         foreach (var item in rows.Where(r => r.Number("id") == eventId && r.ContainsKey("target_user_name")))
                             directoryEvents.Add((source, item));
@@ -251,7 +248,19 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
             row["title_text"] = title["text"]!.DeepClone(); row["participant"] = target ?? actor ?? ReportResult.Message("events.participant_unknown").Text("text");
             row["on_behalf"] = actor is not null && actor != (target ?? actor) ? actor : null;
             row["presentation_messages"] = new JsonObject { ["title_text"] = title };
-            if (target is null && actor is null) row["presentation_messages"]!["participant"] = ReportResult.Message("events.participant_unknown");
+            if (row.ContainsKey("journal_account") && row["event_id"]?.ToString() == "4719" &&
+                row.Text("channel") == "Security" && title.Text("code") == "events.catalog_title")
+            {
+                var policy = ReportResult.Message("events.journal.audit_policy");
+                row["journal_account"] = policy["text"]?.DeepClone();
+                row["presentation_messages"]!["journal_account"] = policy;
+            }
+            if (row.ContainsKey("journal_account"))
+            {
+                row["participant"] = row["journal_account"]?.DeepClone() ?? JsonValue.Create(target ?? "—");
+                if (row["journal_initiator"] is { } initiator) row["on_behalf"] = initiator.DeepClone();
+            }
+            else if (target is null && actor is null) row["presentation_messages"]!["participant"] = ReportResult.Message("events.participant_unknown");
             if (journal is not null || c.WorkstationServerId is not null)
                 row["journal_evidence_available"] = (c.WorkstationServerId is null || !row.Flag("journal_expandable"))
                     && row["event_link_available"]?.GetValue<bool>() != false
@@ -303,13 +312,13 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
         return result;
     }
 
-    private async Task ResolveWorkstationAccountsAsync(List<(JsonObject Event, string Account)> rows,
+    private async Task ResolveAccountsAsync(IEnumerable<(long Domain, JsonObject Event, string Field, string Account)> rows,
         long domain, CapabilityDecisionSet access, CancellationToken ct)
     {
         var accounts = rows.Where(row => row.Account.Length > 5 &&
                 row.Account.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase) &&
                 row.Account.AsSpan(4).IndexOfAnyExcept("0123456789-") < 0)
-            .GroupBy(row => row.Account.ToLowerInvariant(), row => row.Event, StringComparer.Ordinal)
+            .GroupBy(row => row.Account.ToLowerInvariant(), row => (row.Event, row.Field), StringComparer.Ordinal)
             .ToDictionary(group => group.Key);
         if (accounts.Count == 0) return;
 
@@ -321,7 +330,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
             from ad_context_entity_aliases alias
             join domains d on d.id=alias.domain_id and not d.is_archived
             join ad_context_entity_versions v on v.entity_id=alias.entity_id and v.valid_to_utc is null
-            join ad_context_runs run on run.run_id=v.source_run_id and run.status='completed'
+            join ad_context_runs run on run.run_id=v.source_run_id and run.domain_id=alias.domain_id and run.status='completed'
             where alias.domain_id=$1 and alias.alias_type='object_sid' and alias.normalized_value=any($2)
               and v.source_section='directory_accounts' and v.attributes_json#>>'{identity,kind}'='ad_user'
             """, ct, domain, accounts.Keys.ToArray());
@@ -332,7 +341,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
             if (account.Text("name") is not { Length: > 0 } name || !Integer(account["entity_id"], out long entity)) continue;
             IReadOnlyList<IReadOnlyList<AccessResource>> resources = [[new("entity", entity) { DomainId = domain }]];
             if (!ResourceAccessDecisions.Capability(access, "field.identity_basic", resources).Allowed) continue;
-            foreach (var row in events) row["account"] = name;
+            foreach (var (row, field) in events) row[field] = name;
         }
     }
 
@@ -548,16 +557,17 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
         foreach (var row in payload.Objects("items"))
         {
             if (row["presentation_messages"] is not JsonObject messages) continue;
-            foreach (string field in new[] { "title_text", "participant" })
+            foreach (string field in new[] { "title_text", "participant", "journal_account" })
             {
                 if (messages[field] is not JsonObject envelope) continue;
                 string code = envelope.Text("code");
                 if (code == "events.catalog_title" && field == "title_text")
                     envelope["text"] = envelope["params"]?[english ? "en" : "ru"]?.DeepClone();
-                else if (code is "events.unknown_type" or "events.participant_unknown")
+                else if (code is "events.unknown_type" or "events.participant_unknown" or "events.journal.audit_policy")
                     envelope["text"] = ReportResult.Message(code, english)["text"]!.DeepClone();
                 else continue;
                 row[field] = envelope["text"]?.DeepClone();
+                if (field == "journal_account") row["participant"] = row[field]?.DeepClone();
             }
         }
     }
