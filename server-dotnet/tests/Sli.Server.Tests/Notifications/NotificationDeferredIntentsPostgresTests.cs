@@ -194,8 +194,9 @@ public sealed class NotificationDeferredIntentsPostgresTests
         var job = await SeedAsync(fixture, ct);
         await using var admin = await fixture.Pg.OpenAsync(ct);
         await FillQueueAsync(admin, ct);
-        for (int i = 0; i < 3; i++)
-            Assert.Equal(0, await Admit(admin, job.ObjectId, "problem:" + Guid.NewGuid().ToString("D"), ct));
+        // Three independent reopen transitions must still be parked separately.
+        for (int i = 1; i <= 3; i++)
+            Assert.Equal(0, await Admit(admin, job.ObjectId, "reopen:" + i, ct));
 
         await PostCollectionPostgres.Sql(admin, """
             update notification_outbox set state='accepted',result_code='accepted'

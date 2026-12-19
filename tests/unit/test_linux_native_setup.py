@@ -400,7 +400,7 @@ def setup_host(tmp_path, monkeypatch):
     monkeypatch.setattr(setup.install, 'wait_api', lambda config: None)
     monkeypatch.setattr(runtime, 'configuration', lambda: {
         'health_url': 'https://127.0.0.1:443/api/health/ready'})
-    monkeypatch.setattr(setup.host, 'administrative_lock', nullcontext)
+    monkeypatch.setattr(setup.host, 'administrative_lock', lambda *, wait=False: nullcontext())
     monkeypatch.setattr(setup.host, 'run', lambda _: '192.0.2.10')
     monkeypatch.setattr(setup.socket, 'gethostname', lambda: 'localhost')
     monkeypatch.setattr(setup.socket, 'getfqdn', lambda: 'localhost')
@@ -738,9 +738,17 @@ def test_setup_fresh_then_repeat_preserves_site_and_never_reprovisions(setup_hos
     assert not any('ensure' in call for call in calls if isinstance(call, list))
 
 
-def test_setup_existing_passes_new_alias_to_legacy_staging(setup_host):
+def test_setup_existing_passes_new_alias_to_legacy_staging(setup_host, monkeypatch):
+    from contextlib import nullcontext
+
     setup, args, calls, _, path = setup_host
     setup.configure(args)
+    def receipt_lock(*, wait=False):
+        if not wait:
+            raise setup.host.HostError('native_host_busy')
+        return nullcontext()
+
+    monkeypatch.setattr(setup.host, 'administrative_lock', receipt_lock)
     saved = path.read_bytes()
     args.name = ['sli']
     calls.clear()
@@ -773,12 +781,13 @@ def test_health_schedule_checks_tls_once_daily_and_defers_during_upgrade(tmp_pat
     monkeypatch.setattr(install, 'atomic', atomic)
     monkeypatch.setattr(runtime, 'no_transaction', lambda: None)
     monkeypatch.setattr(native_backup, 'ROOT', tmp_path)
-    monkeypatch.setattr(native_host, 'administrative_lock', nullcontext)
+    monkeypatch.setattr(native_host, 'administrative_lock', lambda *, wait: nullcontext())
     (tmp_path / 'package-install.json').write_text('{"status":"configured"}')
     busy = True
 
     @contextmanager
-    def operation_lock(_):
+    def operation_lock(_, *, wait):
+        assert not wait
         if busy:
             raise RuntimeError('native_upgrade_operation_busy')
         yield
@@ -817,7 +826,7 @@ def test_health_checks_next_ca_with_fresh_daily_stamp(tmp_path, monkeypatch):
     monkeypatch.setattr(install, 'STATE', tmp_path)
     monkeypatch.setattr(runtime, 'RUN', tmp_path)
     monkeypatch.setattr(install, 'trusted_path', lambda path: path)
-    monkeypatch.setattr(install, 'certificate_lock', nullcontext)
+    monkeypatch.setattr(install, 'certificate_lock', lambda *, wait: nullcontext())
     monkeypatch.setattr(runtime, 'no_transaction', lambda: None)
     monkeypatch.setattr(native_host, 'credential', lambda name: 'fixture-runtime-password')
     (tmp_path / 'package-install.json').write_text('{"status":"configured"}')
@@ -862,6 +871,83 @@ def test_health_checks_next_ca_with_fresh_daily_stamp(tmp_path, monkeypatch):
     assert actions == [['systemctl', 'daemon-reload'], 'restart']
 
 
+@pytest.mark.parametrize('lock_name', ['host.lock', '.backup.lock'])
+def test_live_tls_waits_for_sli_process(tmp_path, monkeypatch, capsys, lock_name):
+    import subprocess
+    import sys
+
+    from deploy.linux import native_backup, native_host
+
+    pytest.importorskip('fcntl')
+    monkeypatch.setattr(native_backup, 'ROOT', tmp_path)
+    monkeypatch.setattr(native_host, 'ADMINISTRATIVE_LOCK', tmp_path / 'host.lock')
+    monkeypatch.setattr(native_host, 'ROOT_UID', os.getuid())
+    monkeypatch.setattr(install, 'STATE', tmp_path)
+    monkeypatch.setattr(install, 'SECRETS', tmp_path / 'unused')
+    monkeypatch.setattr(install, 'OFFLINE_CA_DIRECTORY', tmp_path)
+    monkeypatch.setattr(install, 'trusted', Path.read_bytes)
+    monkeypatch.setattr(install, 'trusted_path', lambda path: path)
+    monkeypatch.setattr(runtime, 'RUN', tmp_path)
+    monkeypatch.setattr(runtime, 'no_transaction', lambda: None)
+    (tmp_path / 'package-install.json').write_text('{"status":"configured"}')
+    holder = """
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print('locked', flush=True)
+time.sleep(2)
+"""
+    with subprocess.Popen([sys.executable, '-c', holder, str(tmp_path / lock_name)],
+                          stdout=subprocess.PIPE, text=True) as child:
+        assert child.stdout.readline().strip() == 'locked'
+        monkeypatch.setattr(native_host, 'sli_lock_owner', lambda pid: pid == child.pid)
+        monkeypatch.setattr(install, 'refresh_tls', lambda **kwargs: 'current')
+        assert install.refresh_live_tls(scheduled=True) == 'deferred'
+        assert install.refresh_live_tls() == 'current'
+        assert f'Waiting for SLI administrative operation (PID {child.pid})' in capsys.readouterr().out
+    assert child.returncode == 0
+
+
+@pytest.mark.parametrize(('reason', 'code', 'message'), [
+    ('tls: invalid_certificate_bundle', 'native_tls_invalid_certificate_bundle', 'certificate bundle is invalid'),
+    ('tls_ca_key_missing', 'native_tls_ca_key_missing', 'signing key is missing'),
+    ('native_host_busy', 'native_host_busy', 'administrative command'),
+    ('native_upgrade_operation_busy', 'native_upgrade_operation_busy', 'backup lock'),
+    ('native_tls_rollover_in_progress', 'native_tls_rollover_in_progress', 'native_tls_rollover_in_progress'),
+])
+def test_live_tls_setup_reports_reason(reason, code, message, monkeypatch, capsys):
+    import sys
+
+    from deploy.linux import native_setup as setup
+
+    child = """
+import sys
+from contextlib import nullcontext
+from deploy.linux import native_host, native_install, native_runtime, sli_secrets
+def refresh(**kwargs):
+    print(native_host.administrative_wait_message(123), flush=True)
+    print('private child details', file=sys.stderr)
+    if sys.argv[1].endswith('_busy'):
+        raise RuntimeError(sys.argv[1])
+    raise sli_secrets.SecretError(sys.argv[1])
+native_runtime.no_transaction = lambda: None
+native_install.OFFLINE_CA_DIRECTORY = native_install.Path('unused-test-directory')
+native_install.certificate_lock = lambda *, wait: nullcontext()
+native_install.refresh_tls = refresh
+native_install.refresh_live_tls_command([])
+"""
+    logged = []
+    monkeypatch.setattr(setup.diagnostics, 'log_code', logged.append)
+    with pytest.raises(RuntimeError, match=f'^{code}$') as failure:
+        setup.command([sys.executable, '-c', child, reason], code='native_setup_tls_refresh_failed')
+    setup.diagnostics.failure(failure.value)
+    output = capsys.readouterr()
+    assert logged == [code]
+    assert output.out.strip() == setup.host.administrative_wait_message(123)
+    assert message in output.err
+    assert 'private child details' not in output.err
+
+
 def test_live_tls_renews_without_backup_storage(tmp_path, monkeypatch):
     from contextlib import contextmanager
 
@@ -873,8 +959,10 @@ def test_live_tls_renews_without_backup_storage(tmp_path, monkeypatch):
     locked = False
 
     @contextmanager
-    def administrative_lock():
+    def administrative_lock(*, wait=False):
         nonlocal locked
+        if not wait:
+            raise native_host.HostError('native_host_busy')
         locked = True
         try:
             yield

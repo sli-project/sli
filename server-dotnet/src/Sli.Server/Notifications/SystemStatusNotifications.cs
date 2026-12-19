@@ -139,7 +139,7 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
             bool unseenFailure = cycle.LastFailure is { } failure && lastWorkerFailure.TryGetValue(component.Name, out var known)
                 && (known is null || failure > known);
             if (cycle.ConsecutiveSuccesses is not null) lastWorkerFailure[component.Name] = cycle.LastFailure;
-            if ((unseenFailure || cycle.ConsecutiveSuccesses == 0)
+            if ((unseenFailure && cycle.ConsecutiveSuccesses < 2 || cycle.ConsecutiveSuccesses == 0)
                 && !workerProblems.Any(problem => S(problem?["row_key"]) == component.Name))
                 workerProblems.Add(new JsonObject { ["row_key"] = component.Name, ["title"] = "worker_failed", ["subject"] = title });
         }
@@ -266,7 +266,7 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
             var requested = SetupCollectionHealth.Requested(agents);
             var streams = requested.Count == 0 ? new JsonArray()
                 : await queries.ReadAsync(StreamsSql, ct, ("requested", requested.ToJsonString()));
-            return SystemStatusProblems.Agents(domains, SetupCollectionHealth.View(agents, streams, observed));
+            return AgentIncidents(domains, SetupCollectionHealth.View(agents, streams, observed));
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
@@ -274,19 +274,47 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         }
     }
 
+    internal static JsonArray? AgentIncidents(JsonArray? domains, JsonObject health)
+    {
+        var problems = SystemStatusProblems.Agents(domains, health);
+        if (problems is null) return null;
+        var items = (health["items"] as JsonArray ?? []).OfType<JsonObject>()
+            .ToDictionary(item => S(item["id"]), StringComparer.OrdinalIgnoreCase);
+        foreach (var row in problems.OfType<JsonObject>())
+        {
+            if (!items.TryGetValue(S(row["row_key"]), out var agent)) continue;
+            var details = new JsonObject { ["name"] = S(row["subject"]) };
+            if (S(row["title"]) == "agent_offline")
+                details["last_seen"] = agent["last_seen"]?.DeepClone();
+            else
+            {
+                var failed = new JsonArray();
+                foreach (var module in (agent["modules"] as JsonArray ?? []).OfType<JsonObject>())
+                {
+                    string id = S(module["module_id"]);
+                    if (id is not ("sli.windows.ad-dc" or "sli.ad-snapshot" or "sli.gpo-snapshot")) continue;
+                    foreach (var channel in (module["channels"] as JsonArray ?? []).OfType<JsonObject>())
+                        if (S(channel["state"]) == "error")
+                            failed.Add(new JsonObject { ["module"] = id, ["channel"] = NotificationMessage.Line(S(channel["channel"]), 80) });
+                }
+                details["failed"] = failed;
+            }
+            row["subject"] = details.ToJsonString();
+        }
+        return problems;
+    }
+
     private async Task PublishAsync(NpgsqlConnection db, OperationsFiles files, string area, JsonArray problems,
         DateTimeOffset observed, CancellationToken ct)
     {
         string rows = problems.ToJsonString();
-        if (published.TryGetValue(area, out var previous) && previous == rows) return;
+        if (problems.Count == 0 && published.TryGetValue(area, out var previous) && previous == rows) return;
         Save(files);
         await using var command = new NpgsqlCommand(PublishSql, db);
         command.Parameters.AddWithValue("area", area);
         command.Parameters.AddWithValue("rows", NpgsqlDbType.Jsonb, rows);
         command.Parameters.AddWithValue("observed", observed);
-        // The database function retains its legacy reminder argument. The observer
-        // publishes incident transitions only, regardless of how long they last.
-        command.Parameters.AddWithValue("reminder", TimeSpan.MaxValue);
+        command.Parameters.AddWithValue("reminder", ProblemNotification.ResumptionInterval);
         await command.ExecuteScalarAsync(ct);
         published[area] = rows;
     }

@@ -207,6 +207,44 @@ it.each([
   expect(screen.getByText("0xC0000022")).toBeTruthy();
 });
 
+it.each(["en", "ru"] as const)("shows the folder action, path and subject in station rows and details in %s", async locale => {
+  setLocale(locale);
+  const messages = locale === "en" ? serverEn : serverRu;
+  const path = "C:\\Reports\\sales & orders.xlsx", account = "EXAMPLE\\alice";
+  const action = messages["workstations.event.file.write"];
+  const title = messages["workstations.event.file.access"] + " · " + action;
+  const respond = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, options) => {
+    const response = await respond(input, options);
+    if (!String(input).includes("detail_part=events")) return response;
+    const result = await response.json() as StationDetailResult;
+    result.detail!.events.items = [
+      { id: 301, channel: "Security", event_id: 4663, title_text: title, participant: path,
+        station_event: { account, path, action } },
+      { id: 302, channel: "Security", event_id: 4660, title_text: messages["workstations.event.file.deleted"],
+        station_event: { account, path: null, action: messages["workstations.event.file.delete"], handle: "0x99" } },
+      { id: 303, channel: "Security", event_id: 4670, title_text: messages["workstations.event.file.permissions_changed"],
+        station_event: { account, path, action: messages["workstations.event.file.permissions"] } },
+    ];
+    return Response.json(result);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
+  const table = await openAllEvents();
+  const access = within(table).getByRole("link", { name: title });
+  for (const link of [access, within(table).getByRole("link", { name: messages["workstations.event.file.permissions_changed"] })]) {
+    const row = within(link.closest("tr")!);
+    expect(row.getByTitle(path).textContent).toContain(path);
+    expect(row.getByRole("cell", { name: account })).toBeTruthy();
+  }
+  const deletion = within(table).getByRole("link", { name: messages["workstations.event.file.deleted"] });
+  expect(deletion.closest("tr")!.textContent).toContain(messages["workstations.event.file.delete"]);
+  expect(within(deletion.closest("tr")!).getByText(/— · .*0x99/)).toBeTruthy();
+  fireEvent.click(access);
+  const facts = within(await screen.findByRole("region", { name: t("workstations.workspace.event_facts") }));
+  for (const value of [account, path, action]) expect(facts.getByText(value)).toBeTruthy();
+});
+
 it("shows shared logon facts on an Important group", async () => {
   setLocale("ru");
   const respond = vi.mocked(fetch).getMockImplementation()!;

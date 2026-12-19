@@ -124,6 +124,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
             {
                 readRoots = new JsonArray(readRoots.Where(root => ResourceMatches(root!, Text(context.Params, "path_search"),
                     context.Params.Text("include_nested", "true") == "true")).Select(root => root!.DeepClone()).ToArray());
+                bool permissionFindings = context.Params.Text("deviations_only") == "true";
                 if (context.Params["source_kind"] is null || context.Params.Text("source_kind") == "server")
                 {
                     var audited = readRoots.Where(root => AuditedResource(root!)).ToArray();
@@ -133,11 +134,11 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                         ["audited"] = audited.Length,
                         ["shares"] = readRoots.Count,
                     };
-                    if (context.Params.Text("show_all_resources") != "true")
+                    if (!permissionFindings && context.Params.Text("show_all_resources") != "true")
                         readRoots = new JsonArray(audited.Select(root => root!.DeepClone()).ToArray());
                 }
-                overviewFacts = await OverviewFactsAsync(session, readRoots, from, to, discovery.Flag("scoped_mass_rows"), ct);
-                if (context.Params.Text("deviations_only") == "true")
+                overviewFacts = await OverviewFactsAsync(session, readRoots, from, to, discovery.Flag("scoped_mass_rows"), permissionFindings, ct);
+                if (permissionFindings)
                     readRoots = new JsonArray(readRoots.Where(root => overviewFacts.ContainsKey(ShareKey(root!))).Select(root => root!.DeepClone()).ToArray());
             }
             if (readRoots.Count == 0) data = new() { ["items"] = new JsonArray(), ["filtered_count"] = 0, ["has_more"] = false, ["after"] = null };
@@ -375,14 +376,15 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
         var result = ReportResult.Create(context.Definition.Key, roots.Count > 0 ? "partial" : "not_collected", items, coverage, collections, [new JsonObject { ["code"] = "coverage_unverified", ["text"] = "Полнота сбора за выбранный период не подтверждена." }]);
         result["filtered_count"] = roots.Count > 0 ? data["filtered_count"]?.DeepClone() : null; result["has_more"] = data["has_more"]?.DeepClone() ?? JsonValue.Create(false);
         result["next_cursor"] = data.Flag("has_more") ? data["after"]!.ToJsonString() : null;
+        var selectable = roots.Where(root => Text(root, "share_name")?.StartsWith("SLIFileAuditPilot", StringComparison.OrdinalIgnoreCase) != true);
         result["filter_options"] = new JsonObject
         {
-            ["share"] = new JsonArray(roots.Select(r => (JsonNode)new JsonObject { ["value"] = ShareKey(r!), ["label"] = Label(r), ["important"] = r!["important"]?.DeepClone() ?? JsonValue.Create(false) }).ToArray()),
+            ["share"] = new JsonArray(selectable.Select(r => (JsonNode)new JsonObject { ["value"] = ShareKey(r!), ["label"] = Label(r), ["important"] = r!["important"]?.DeepClone() ?? JsonValue.Create(false) }).ToArray()),
             ["source_instance_id"] = new JsonArray(roots.OfType<JsonObject>().GroupBy(r => Text(r, "source_instance_id")).Select(g => (JsonNode)new JsonObject { ["value"] = g.Key, ["label"] = SourceName(g.First()) ?? "—" }).ToArray()),
             ["device_id"] = new JsonArray(roots.OfType<JsonObject>().GroupBy(r => Text(r, "agent_id")).Select(g => (JsonNode)new JsonObject { ["value"] = g.Key, ["label"] = SourceName(g.First()) ?? "—" }).ToArray())
         };
         if (context.Params["source_instance_id"] is { } source)
-            result["filter_options"]!["share"] = new JsonArray(roots.Where(r => Text(r, "source_instance_id") == source.GetValue<string>())
+            result["filter_options"]!["share"] = new JsonArray(selectable.Where(r => Text(r, "source_instance_id") == source.GetValue<string>())
                 .Select(r => (JsonNode)new JsonObject { ["value"] = ShareKey(r!), ["label"] = Text(r, "share_name") ?? Text(r, "path") }).ToArray());
         result["window"] = context.Params["period"]!.DeepClone(); result["window"]!["timezone"] = context.Paging.Timezone;
         result["window"]!["export_row_limit"] = 10000;

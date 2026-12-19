@@ -223,7 +223,7 @@ internal static class AdLogonReports
         var inventory = Inventory(sources);
         static IEnumerable<string> Aliases(JsonObject row) => new[] { row.Text("display_name"), row.Text("dns_host_name") }
             .Where(value => !string.IsNullOrWhiteSpace(value))
-            .Select(value => value!.Trim().TrimEnd('.').ToLowerInvariant()).Where(value => value.Length > 0).Distinct();
+            .Select(value => value!.Trim().TrimEnd('.', '$').ToLowerInvariant()).Where(value => value.Length > 0).Distinct();
         var domains = request.Domains.Concat(request.WorkgroupDomains).Distinct().Order().ToArray();
         var workgroup = request.WorkgroupDomains.ToHashSet();
         var registeredStations = await ReadAsync(db, """
@@ -233,6 +233,8 @@ internal static class AdLogonReports
             """, ct, domains);
         var byAlias = inventory.SelectMany(row => Aliases(row).Select(alias => (row, alias)))
             .ToLookup(pair => (pair.row.Int("domain_id"), pair.alias), pair => pair.row);
+        var byHost = inventory.SelectMany(row => Aliases(row).Select(alias => (row, host: alias.Split('.')[0])))
+            .ToLookup(pair => pair.host, pair => pair.row);
         var stationsById = inventory.Where(IsWorkstation).GroupBy(row => row.Int("entity_id"))
             .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.Single());
         var bindings = new Dictionary<long, List<JsonObject>>();
@@ -240,8 +242,17 @@ internal static class AdLogonReports
         {
             long domain = registered.Int("domain_id");
             var matches = Aliases(registered).SelectMany(alias => byAlias[(domain, alias)]).Distinct().ToArray();
+            if (matches.Length == 0)
+            {
+                var hostNames = Aliases(registered).ToArray();
+                var qualified = hostNames.Where(name => name.Contains('.')).ToArray();
+                matches = hostNames.SelectMany(name => byHost[name.Split('.')[0]]).Distinct()
+                    .Where(row => workgroup.Contains(domain) || row.Int("domain_id") == domain)
+                    .Where(row => qualified.Length == 0 || qualified.Any(name => Aliases(row).Contains(name)
+                        || name.EndsWith("." + row.Text("domain_name"), StringComparison.OrdinalIgnoreCase))).ToArray();
+            }
             long id;
-            if (!workgroup.Contains(domain) && matches is [var directory] && directory.Int("entity_id") > 0
+            if (matches is [var directory] && directory.Int("entity_id") > 0
                 && directory.Text("computer_type") is "workstation" or "unknown")
             {
                 id = directory.Int("entity_id");
@@ -267,7 +278,7 @@ internal static class AdLogonReports
                 dns_host_name = outsideAd ? null : row.Text("dns_host_name"),
                 domain_name = outsideAd ? null : row.Text("domain_name") ?? servers.FirstOrDefault()?.Text("domain_name"),
                 outside_ad = outsideAd, aliases = Aliases(row).Concat(servers.SelectMany(Aliases)).Distinct().ToArray(),
-                server_ids = servers.Select(server => server.Int("server_id")).ToArray()
+                registrations = servers.Select(server => (Domain: server.Int("domain_id"), Id: server.Int("server_id"))).ToArray()
             };
         }).Where(row => detail ? row.entity_id == entity
             : search.Length == 0 || row.aliases.Any(alias => alias.Contains(search, StringComparison.OrdinalIgnoreCase))).ToArray();
@@ -280,10 +291,11 @@ internal static class AdLogonReports
             .Select(row => new { domain_id = source.Int("domain_id"), sid = row.Text("sid")!.ToUpperInvariant(), display_name = row.Text("displayName") }))
             .GroupBy(row => (row.domain_id, row.sid)).Where(group => group.Count() == 1).Select(group => group.Single())
             .ToDictionary(row => FormattableString.Invariant($"{row.domain_id}:{row.sid}"), row => row.display_name);
-        var destinations = stations.SelectMany(station => station.server_ids.Select(serverId => new
+        var destinations = stations.SelectMany(station => station.registrations.Select(registration => new
         {
-            station.domain_id, station.entity_id, station.aliases, station.outside_ad,
-            server_id = serverId.ToString(CultureInfo.InvariantCulture)
+            // The registration namespace still owns the events and their access checks.
+            domain_id = registration.Domain, station.entity_id, station.aliases, outside_ad = workgroup.Contains(registration.Domain),
+            server_id = registration.Id.ToString(CultureInfo.InvariantCulture)
         })).ToArray();
         string kind = detail ? "station-sign-in-observations" : "workstations";
         string binding = AdCursors.LogonBinding(kind, Obj(new

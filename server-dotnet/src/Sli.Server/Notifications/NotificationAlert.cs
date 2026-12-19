@@ -67,7 +67,7 @@ internal static class NotificationAlert
                     having count(distinct ip_address)=1) as source_address,
                 public.notification_server_zone(),
                 delivery.data->>'evidence_at',coalesce((delivery.data->>'resumed')::boolean,false),
-                kerberos.facts
+                kerberos.facts,coalesce((delivery.data->>'severity_raised')::boolean,false)
             from alert cross join lateral jsonb_to_record(finding) as f(id bigint,rule_code text)
             cross join delivery
             left join lateral (
@@ -101,6 +101,7 @@ internal static class NotificationAlert
         if (!rows.IsDBNull(5)) finding["notification_evidence_at"] = rows.GetString(5);
         job = job with { Resumed = rows.GetBoolean(6) };
         if (!rows.IsDBNull(7)) finding["presentation_facts"] = JsonNode.Parse(rows.GetString(7));
+        finding["severity_raised"] = rows.GetBoolean(8);
         await rows.DisposeAsync();
         string rule = ProblemJson.Text(finding["rule_code"]);
         if (ProblemPresentation.IsSigmaProcessFinding(rule))

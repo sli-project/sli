@@ -254,6 +254,10 @@ public sealed class AdReviewChecksTests : IClassFixture<AdReviewChecksTests.Data
     {
         await using var db = await Open();
         var overlapping = User(1, 512 | 128 | 65536);
+        overlapping["memberships"]!["effective"] = JsonNode.Parse("""
+            [{"sid":"S-1-5-21-100000001-200000002-300000003-512","name":"Renamed admins","relation":"nested"},
+             {"sid":"S-1-5-21-100000001-200000002-300000003-1400","name":"Interactive","relation":"direct"}]
+            """);
         await Seed(db, true, [overlapping, overlapping, User(2, 512 | 65536)]);
         await Seed(db, true, [overlapping], domain: 2);
         var request = new AdV2Request("ad.users.v2", "view", null, [1, 2], new() { ["account_rows"] = "yes" },
@@ -261,6 +265,12 @@ public sealed class AdReviewChecksTests : IClassFixture<AdReviewChecksTests.Data
         var sources = await AdV2Store.Snapshots(db, "users_v2", request.Domains, Ct);
         Task<JsonObject> Query(AdV2Request query) => AdReviewChecks.ReadAsync(db, query, sources, Ct, Legacy);
         var first = await Query(request);
+        Assert.Equal(3, first["coverage"].Int("affected_objects"));
+        Assert.Null(first["coverage"]!["tier0_groups"]);
+        var permitted = await AdReviewChecks.ReadAsync(db, request, sources, Ct, Legacy, fieldsPrivilege: true);
+        Assert.Equal(2, permitted["coverage"].Int("tier0_accounts"));
+        Assert.All(permitted["coverage"]!["tier0_groups"]!.AsArray(), group => Assert.EndsWith("Renamed admins", group.Text("name")));
+        Assert.Equal(2, permitted["coverage"]!["tier0_groups"]!.AsArray().Sum(group => group.Int("count")));
         var row = Assert.Single(first["items"]!.AsArray())!;
         Assert.StartsWith("reversible_password", row["review_reasons"]![0].Text("key"));
         Assert.Contains(row["review_reasons"]!.AsArray(), reason => reason.Text("key") == "password_never_expires");

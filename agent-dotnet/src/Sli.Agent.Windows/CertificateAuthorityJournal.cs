@@ -14,7 +14,15 @@ namespace Sli.Agent.Windows;
 public sealed class CertificateAuthorityJournal(Func<string?> productType, string source) : IJournal
 {
     // Test the local CA service, its active configuration and Security metadata before any sample.
-    public Role Inspect() => Inspect(productType(), source, () => NativeServiceState.Query("CertSvc"), ActiveName, CheckAccess);
+    public Role Inspect()
+    {
+        var product = productType();
+        string? name = null;
+        var role = Inspect(product, source, () => NativeServiceState.Query("CertSvc"), () => name = ActiveName(), CheckAccess);
+        if (product != "LanmanNT" || role.Status != "available") return role;
+        var settings = CertificateAuthoritySettings.Read(name!);
+        return ActiveName() == name ? role with { Settings = settings } : new("changed");
+    }
 
     internal static Role Inspect(string? product, string sourceId, Func<string> service, Func<string?> activeName, Action checkAccess)
     {

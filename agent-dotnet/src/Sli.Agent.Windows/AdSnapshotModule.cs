@@ -60,6 +60,8 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
             if (kind == "domain")
             {
                 attrs["display_name"] = dns;
+                if (OperatingSystem.IsWindows() && raw["pki_acls"] is JsonArray pki)
+                    attrs["pki_broad_writes"] = CertificateAuthoritySettings.PkiWrites(pki);
                 foreach (var name in "pdc_emulator rid_master infrastructure_master schema_master domain_naming_master".Split(' ')) attrs[name] = Copy(raw["fsmo"]?[name]);
                 attrs["forest_name"] = string.Join('.', Text(domain["forest_nc"]).Split(',').Where(s => s.StartsWith("DC=", StringComparison.OrdinalIgnoreCase)).Select(s => s[3..]));
                 foreach (var field in new[] { "ldap_signing_requirement", "ldap_channel_binding_requirement" })

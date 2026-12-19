@@ -130,10 +130,8 @@ export function userTableColumns(columns: ReportColumnDto[], onSelect: (row: Row
         const value = raw ? userDisplayText(entityProfileValue("ou", raw, String)) : null;
         return value && value.length <= 24 ? <span style={{ whiteSpace: "nowrap" }}>{value}</span> : value ?? missing();
       }
-      if (key === "activity" && row.activity_at) {
-        const source = userActivitySource(row.activity_source);
-        return <><span style={{ whiteSpace: "nowrap" }}>{formatCell(row.activity_at, "datetime", timeZone)}</span>{source ? ` · ${source}` : null}</>;
-      }
+      if (key === "activity") return row.activity_at
+        ? <span style={{ whiteSpace: "nowrap" }}>{formatCell(row.activity_at, "datetime", timeZone)}</span> : "—";
       if (key === "privilege_basis") {
         const direct = groups(row.privilege_basis);
         const represented = new Set<string>();

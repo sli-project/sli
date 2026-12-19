@@ -52,7 +52,16 @@ internal static partial class CertificateAuthorityControl
 
     internal static void ValidateObservation(JsonObject observation, JsonObject request, DateTimeOffset sent)
     {
-        if (!JsonRead.HasExactly(observation, "observed_at", "from_utc", "channel", "provider", "authority", "events", "status")
+        string[] fields = ["observed_at", "from_utc", "channel", "provider", "authority", "events", "status"];
+        if (observation.ContainsKey("configuration"))
+        {
+            if (observation["configuration"] is not JsonObject config ||
+                !JsonRead.HasExactly(config, "applicant_san", "broad_management", "unsafe_web") ||
+                config.Any(p => p.Value is not null && (p.Value is not JsonValue v || !v.TryGetValue<bool>(out _))) ||
+                observation["status"]?.ToString() is not ("available" or "read" or "partial")) throw Invalid();
+            fields = [.. fields, "configuration"];
+        }
+        if (!JsonRead.HasExactly(observation, fields)
             || observation["channel"]?.ToString() != Channel || observation["provider"]?.ToString() != Provider
             || !JsonRead.TryString(observation["observed_at"], out var stamp) || !Iso8601.TryParseUtc(stamp, out var observed)
             || stamp != Iso8601.Format(observed) || observed < sent || observed - sent > TimeSpan.FromMinutes(2)

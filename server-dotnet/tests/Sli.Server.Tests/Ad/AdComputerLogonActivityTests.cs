@@ -255,6 +255,17 @@ public sealed class AdComputerLogonActivityTests(ITestOutputHelper output)
             {"domain_id":3,"snapshot":{"users":[{"sid":"S-1-5-21-100000001-200000002-300000003-1101","displayName":"Other identity"}]}}
             """)!.AsObject();
         Task<JsonObject> Read(AdV2Request input) => AdLogonReports.ReadStoredAsync(db, input, [], [conflictingName], ct, boundary);
+        var directory = Obj(new {
+            domain_id = 1, fqdn = "example.test", observed_at_utc = Iso(boundary), source_state = "complete",
+            entity_ids = new { synthetic = 800 }, snapshot = new { objects = new[] {
+                new { objectGuid = "synthetic", name = "user-пк$", dnsHostName = "user-пк.example.test", userAccountControl = 4096 }
+            } }
+        });
+        var joined = await AdLogonReports.ReadStoredAsync(db, request, [directory], [], ct, boundary);
+        var station = Assert.Single(joined["items"]!.AsArray(), row => row.Int("entity_id") == 800);
+        Assert.False(station!["outside_ad"]!.GetValue<bool>());
+        Assert.Equal(1, station.Int("domain_id"));
+        Assert.Equal(30 * 1998 + 2, station.Int("login_count"));
         var timings = new List<TimeSpan>();
         foreach (int days in new[] { 30, 7 })
         {

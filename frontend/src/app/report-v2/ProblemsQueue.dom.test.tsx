@@ -113,6 +113,22 @@ it("links the event initiator and computer independently of the reporting host",
   expect(card.getByRole("link", { name: "dc01" }).getAttribute("href")).toBe("/app/entities/502?computer=true");
 });
 
+it.each([true, false])("uses only confirmed computer links for a password workstation (matched %s)", async (matched) => {
+  const user = userEvent.setup();
+  renderQueue(() => page([{ ...problem, title_text: "Workstation sign-in failures", actor_text: null,
+    entity_text: "station-5", queue_attack: { accounts: ["operator-5"], addresses: [], workstation: "station-5" },
+    queue_links: [
+      { label: "operator-5", entity_id: 513, entity_type: "ad_user" },
+      ...(matched ? [{ label: "station-5", entity_id: 514, entity_type: "ad_computer" }] : []),
+    ] }]));
+  await user.click(await screen.findByRole("link", { name: "Workstation sign-in failures" }));
+  const card = within(await problemPage("Workstation sign-in failures"));
+  expect((await card.findByRole("link", { name: "operator-5" })).getAttribute("href")).toBe("/app/entities/513");
+  const station = card.getByText("station-5");
+  if (matched) expect(station.closest("a")?.getAttribute("href")).toBe("/app/entities/514?computer=true");
+  else expect(station.closest("a")).toBeNull();
+});
+
 it("shows the source and published totals and labels the missing account names on the card", async () => {
   const user = userEvent.setup();
   renderQueue(() => page([{ ...problem, rule_code: "semantic.qw.password-brute-force",

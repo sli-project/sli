@@ -46,6 +46,12 @@ public sealed class GpoSnapshotPostgresTests
         {
             DomainId = domain, PolicyId = "synthetic-policy", ComparePolicySnapshots = (first, third),
         };
+        // Modification dates alone are not change records for the period.
+        var changes = await GpoReport.QueryAsync(store, [domain], request with {
+            Tab = "changes", PolicyId = null, ComparePolicySnapshots = null
+        }, ct);
+        Assert.Equal("not_collected", changes.Text("state"));
+        Assert.Empty(changes["collections"].Rows("changes"));
         var history = await GpoSnapshotComparison.QueryAsync(store, request with { ComparePolicySnapshots = null }, ct);
         Assert.Equal(new[] { third, first }, history["collections"].Rows("snapshots").Select(row => Guid.Parse(row.Text("id"))));
         var result = await GpoSnapshotComparison.QueryAsync(store, request, ct);

@@ -69,7 +69,13 @@ public static class AdContextBundle
             Require(patch is null or JsonObject);
             if (patch is JsonObject measured) ValidatePatch(measured);
         }
+        bool hasPki = attrs.Remove("pki_broad_writes", out var pki);
+        if (hasPki)
+            Require(kind == "domain" && section == "domain_posture" && pki is JsonArray names && names.Count <= 256 &&
+                names.All(item => item is JsonValue value && value.TryGetValue<string>(out var name) &&
+                    name.Length is > 0 and <= 254 && !name.Any(char.IsControl)));
         GpoGovernanceAttributes.Validate(attrs);
+        if (hasPki) attrs["pki_broad_writes"] = pki;
         if (hasPatch) attrs["dc_patch"] = patch;
     }
 

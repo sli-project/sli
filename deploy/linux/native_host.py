@@ -331,8 +331,14 @@ def sli_lock_owner(pid):
             and ADMINISTRATIVE_SCRIPT.fullmatch(argv[3]) is not None)
 
 
+def administrative_wait_message(pid):
+    return (f'Waiting for SLI administrative operation (PID {pid}). / '
+            f'Ожидаем завершения операции SLI (PID {pid}).')
+
+
 def acquire_administrative_flock(fd, *, wait, busy):
     last_report = None
+    made_progress = None
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -351,12 +357,19 @@ def acquire_administrative_flock(fd, *, wait, busy):
                 if flock_owner(info) != pid:
                     continue
                 raise HostError(busy) from None
-        from deploy.linux.operation_wait import made_progress
+        if made_progress is None:
+            try:
+                from deploy.linux.operation_wait import made_progress
+            except ModuleNotFoundError:  # Installed sli-setup runs under python -I.
+                spec = importlib.util.spec_from_file_location(
+                    'sli_operation_wait', Path(__file__).with_name('operation_wait.py'))
+                operation_wait = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(operation_wait)
+                made_progress = operation_wait.made_progress
 
         now = time.monotonic()
         if last_report is None or pid != last_report[0] or now - last_report[1] >= 15:
-            print(f'Waiting for SLI administrative operation (PID {pid}). / '
-                  f'Ожидаем завершения операции SLI (PID {pid}).', flush=True)
+            print(administrative_wait_message(pid), flush=True)
             last_report = (pid, now)
         made_progress()
         time.sleep(1)

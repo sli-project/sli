@@ -24,58 +24,7 @@ public static class NotificationMessage
         if (job.Kind == "test_problem") return $"{M("test")}\n{baseUrl}/report/notifications.deliveries";
         if (job.Kind == "system_status" && finding is not null)
         {
-            string title = ProblemJson.Text(finding["title"]) switch
-            {
-                "agent_offline" => M("system.agent_offline"),
-                "collection_failed" => M("system.collection_failed"),
-                "worker_failed" => M("system.worker_failed"),
-                "notification_counter_unreadable" => M("system.notification_counter_unreadable"),
-                "backup_failed" => M("system.backup_failed"),
-                "update_failed" => M("system.update_failed"),
-                "update_available" => M("system.update_available"),
-                "disk_full" => M("system.disk_full"),
-                "disk_forecast" => M("system.disk_forecast"),
-                _ => throw new FormatException()
-            };
-            string subject = ProblemJson.Text(finding["subject"]);
-            string kind = ProblemJson.Text(finding["title"]);
-            if (kind is "disk_full" or "disk_forecast" && subject.StartsWith('{'))
-            {
-                var storageFacts = JsonNode.Parse(subject)!.AsObject();
-                string place = ProblemJson.Text(storageFacts["place"]);
-                if (place is not ("database" or "inbox" or "backups")) throw new FormatException();
-                string free = Operations.OpsJson.Human(ProblemJson.Long(storageFacts["free_bytes"]));
-                var culture = CultureInfo.GetCultureInfo(language == "ru" ? "ru-RU" : "en-US");
-                string forecast = storageFacts["forecast_days"] is JsonValue value && value.TryGetValue<double>(out var days)
-                    ? days.ToString("0.#", culture) : "—";
-                title = M("system.storage", new()
-                {
-                    ["title"] = title, ["place"] = M("system.storage." + place),
-                    ["path"] = Line(ProblemJson.Text(storageFacts["path"]), 512), ["free"] = free, ["forecast"] = forecast,
-                });
-                subject = "";
-            }
-            if (kind == "backup_failed")
-            {
-                var parts = subject.Split('|', 2);
-                if (parts.Length != 2 || !parts[1].StartsWith("backupRuns.", StringComparison.Ordinal)
-                    || !DateTimeOffset.TryParse(parts[0], CultureInfo.InvariantCulture, DateTimeStyles.None, out var at))
-                    throw new FormatException();
-                subject = LocalTime(at) + " · " + ProblemJson.Text(ProblemPresentation.Message(parts[1], language)["text"]);
-            }
-            if (kind == "worker_failed")
-                subject = ProblemJson.Text(ProblemPresentation.Message(subject, language)["text"]);
-            subject = Line(subject, 200);
-            if (subject.Length > 0) title += " · " + subject;
-            else if (ProblemJson.Text(finding["title"]) is "agent_offline" or "collection_failed") title += " · " + M("system.unknown_computer");
-            var args = new JsonObject { ["title"] = title };
-            title = ProblemJson.Text(finding["transition"]) switch
-            {
-                "failed" => title,
-                "recovered" => M("system.recovered", args),
-                "reminder" => M("system.reminder", args),
-                _ => throw new FormatException()
-            };
+            string title = SystemHeadline(finding, language, zone);
             return $"{title}\n{baseUrl}/admin/status";
         }
         if (job.Kind != "semantic_finding" || finding is null || access is null || ProblemJson.Long(finding["id"]) is not > 0)
@@ -86,8 +35,7 @@ public static class NotificationMessage
         string rule = ProblemJson.Text(finding["rule_code"]);
         var facts = new List<string>();
         var parameters = ProblemPresentation.RuleParameters(finding, access, language);
-        string LocalTime(DateTimeOffset at) =>
-            TimeZoneInfo.ConvertTime(at, zone ?? TimeZoneInfo.Local).ToString("dd.MM HH:mm", CultureInfo.InvariantCulture);
+        string LocalTime(DateTimeOffset at) => FormatTime(at, zone);
         bool hasEvidenceTime = ProblemJson.Stamp(finding["notification_evidence_at"], out var evidence);
         string headline = Headline(finding, row, parameters, language, resumed: job.Resumed);
         if (job.Reason == "repeat")
@@ -142,6 +90,89 @@ public static class NotificationMessage
         return string.Join('\n', lines);
     }
 
+    static string FormatTime(DateTimeOffset at, TimeZoneInfo? zone) =>
+        TimeZoneInfo.ConvertTime(at, zone ?? TimeZoneInfo.Local).ToString("dd.MM HH:mm", CultureInfo.InvariantCulture);
+
+    internal static string SystemHeadline(JsonObject finding, string language, TimeZoneInfo? zone = null)
+    {
+        string M(string key, JsonObject? args = null) => ProblemJson.Text(ProblemPresentation.Message("notifications.message." + key, language, args)["text"]);
+        string title = ProblemJson.Text(finding["title"]) switch
+        {
+            "agent_offline" => M("system.agent_offline"),
+            "collection_failed" => M("system.collection_failed"),
+            "worker_failed" => M("system.worker_failed"),
+            "notification_counter_unreadable" => M("system.notification_counter_unreadable"),
+            "backup_failed" => M("system.backup_failed"),
+            "update_failed" => M("system.update_failed"),
+            "update_available" => M("system.update_available"),
+            "disk_full" => M("system.disk_full"),
+            "disk_forecast" => M("system.disk_forecast"),
+            _ => throw new FormatException()
+        };
+        string subject = ProblemJson.Text(finding["subject"]);
+        string kind = ProblemJson.Text(finding["title"]);
+        if (kind is "disk_full" or "disk_forecast" && subject.StartsWith('{'))
+        {
+            var storageFacts = JsonNode.Parse(subject)!.AsObject();
+            string place = ProblemJson.Text(storageFacts["place"]);
+            if (place is not ("database" or "inbox" or "backups")) throw new FormatException();
+            string free = Operations.OpsJson.Human(ProblemJson.Long(storageFacts["free_bytes"]));
+            var culture = CultureInfo.GetCultureInfo(language == "ru" ? "ru-RU" : "en-US");
+            string forecast = storageFacts["forecast_days"] is JsonValue value && value.TryGetValue<double>(out var days)
+                ? days.ToString("0.#", culture) : "—";
+            title = M("system.storage", new()
+            {
+                ["title"] = title, ["place"] = M("system.storage." + place),
+                ["path"] = Line(ProblemJson.Text(storageFacts["path"]), 512), ["free"] = free, ["forecast"] = forecast,
+            });
+            subject = "";
+        }
+        if (kind is "agent_offline" or "collection_failed" && subject.StartsWith('{'))
+        {
+            JsonObject? details;
+            try { details = JsonNode.Parse(subject) as JsonObject; }
+            catch (JsonException) { details = null; } // Older rows contain a plain host name.
+            if (details?["name"] is JsonValue name && name.TryGetValue<string>(out var host))
+            {
+                subject = host;
+                if (ProblemJson.Stamp(details["last_seen"], out var last))
+                    title = M("system.offline_since", new() { ["time"] = last.UtcDateTime.ToString("dd.MM HH:mm 'UTC'", CultureInfo.InvariantCulture) });
+                if (details["failed"] is JsonArray failed)
+                {
+                    var names = failed.OfType<JsonObject>().Select(row => ProblemJson.Text(row["module"]) switch
+                    {
+                        "sli.ad-snapshot" => M("system.ad"),
+                        "sli.gpo-snapshot" => M("system.gpo"),
+                        _ => Line(ProblemJson.Text(row["channel"]), 80)
+                    }).Where(value => value.Length > 0).Distinct();
+                    title += " · " + Line(string.Join(", ", names), 240);
+                }
+            }
+        }
+        if (kind == "backup_failed")
+        {
+            var parts = subject.Split('|', 2);
+            if (parts.Length != 2 || !parts[1].StartsWith("backupRuns.", StringComparison.Ordinal)
+                || !DateTimeOffset.TryParse(parts[0], CultureInfo.InvariantCulture, DateTimeStyles.None, out var at))
+                throw new FormatException();
+            subject = FormatTime(at, zone) + " · " + ProblemJson.Text(ProblemPresentation.Message(parts[1], language)["text"]);
+        }
+        if (kind == "worker_failed")
+            subject = ProblemJson.Text(ProblemPresentation.Message(subject, language)["text"]);
+        subject = Line(subject, 200);
+        if (subject.Length > 0) title += " · " + subject;
+        else if (ProblemJson.Text(finding["title"]) is "agent_offline" or "collection_failed") title += " · " + M("system.unknown_computer");
+        var args = new JsonObject { ["title"] = title };
+        title = ProblemJson.Text(finding["transition"]) switch
+        {
+            "failed" => title,
+            "recovered" => M("system.recovered", args),
+            "reminder" => M("system.reminder", args),
+            _ => throw new FormatException()
+        };
+        return title;
+    }
+
     internal static string ProblemHeadline(JsonObject finding, string? severity, ProblemAccess access, string language)
     {
         ApplySeverity(finding, severity);
@@ -161,7 +192,8 @@ public static class NotificationMessage
         string rule = ProblemJson.Text(finding["rule_code"]);
         string title = ProblemPresentation.HasRuleMessage(rule, "title", language) ? ProblemJson.Text(row["title_text"]) : "";
         if (title.Length == 0) title = ProblemJson.Text(ProblemPresentation.Message("notifications.message.problem", language)["text"]);
-        if (resumed)
+        title = SeverityTitle(finding, title, language);
+        if (resumed && finding["severity_raised"]?.GetValue<bool>() != true)
             title = ProblemJson.Text(ProblemPresentation.Message("notifications.message.resumed", language, new() { ["title"] = title })["text"]);
         string label = ProblemJson.Text(row["severity_message"]?["text"]);
         if (label.Length == 0) label = ProblemJson.Text(ProblemPresentation.Message("notifications.message.info", language)["text"]);
@@ -173,6 +205,11 @@ public static class NotificationMessage
             .Distinct(StringComparer.OrdinalIgnoreCase).Where(value => !title.Contains(value, StringComparison.OrdinalIgnoreCase)).Take(2);
         return Line(string.Join(" · ", new[] { label, title }.Concat(subjects)), 384);
     }
+
+    internal static string SeverityTitle(JsonObject finding, string title, string language) =>
+        finding["severity_raised"]?.GetValue<bool>() == true
+            ? ProblemJson.Text(ProblemPresentation.Message("notifications.message.raised", language, new() { ["title"] = title })["text"])
+            : title;
 
     internal static string Line(string value, int limit)
     {

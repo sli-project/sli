@@ -34,7 +34,7 @@ it("shows one OS build and keeps directory identifiers out of the visible quick 
   expect(screen.queryByRole("tablist")).toBeNull();
 });
 
-it("shows observed computer facts and uses dashes for missing inventory cells", () => {
+it("shows observed computer facts and distinguishes missing role, OS and logon", () => {
   const logon = "2026-01-12T10:49:00Z";
   const keys = ["display_name", "computer_type", "operating_system", "last_logon_utc"];
   const columns = keys.map((key): ReportColumnDto => ({ key, path: key, label: key, kind: "text" }));
@@ -48,7 +48,7 @@ it("shows observed computer facts and uses dashes for missing inventory cells", 
   expect(filled.getByText("Windows 11 Pro")).toBeTruthy();
   expect(filled.getByText(formatDateTime(logon, true, "UTC"))).toBeTruthy();
   const empty = within(screen.getByRole("row", { name: /PC-EMPTY/ }));
-  expect(empty.getAllByRole("cell").slice(1).map((cell) => cell.textContent)).toEqual(["—", "—", "—"]);
+  expect(empty.getAllByRole("cell").slice(1).map((cell) => cell.textContent)).toEqual([t("reports.v2.ad.computers.v6.params.type.options.unknown"), t("reports.ad.state.not_collected"), "—"]);
 });
 it("keeps missing, failed and denied DNS and LAPS facts local to their cells", () => {
   const columns = ["display_name", "operating_system", "ip_addresses", "laps_state"].map((key): ReportColumnDto =>
@@ -149,13 +149,14 @@ it("links to the exact computer's domain changes and uses the destination report
   expect(screen.queryByRole("tab", { name: /changes|изменения/i })).toBeNull();
 });
 
-it("hides value-less columns and highlights the field that matched the inventory search", () => {
+it("shows missing role and OS and highlights the field that matched the inventory search", () => {
   const rows = [{ ...workstation, computer_type: "unknown", dns_host_name: "pc-test.example.test" }];
   const columns = ["display_name", "computer_type", "operating_system"].map((key): ReportColumnDto =>
     ({ key, path: key, label: key, kind: "text" }));
   render(<DataTable caption="Computers" columns={computerInventoryColumns(columns, "UTC", vi.fn(), "example")}
     rows={rows} rowKey={() => "7"}/>);
-  expect(screen.getAllByRole("columnheader")).toHaveLength(1);
+  expect(screen.getByText(t("reports.v2.ad.computers.v6.params.type.options.unknown"))).toBeTruthy();
+  expect(screen.getByText(t("reports.ad.state.not_collected"))).toBeTruthy();
   expect(screen.getByText("example", { selector: "mark" })).toBeTruthy();
 });
 

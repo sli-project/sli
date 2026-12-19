@@ -38,6 +38,59 @@ public sealed class CertificateAuthorityAuditTests
         else Assert.Null(role.Fingerprint);
     }
 
+    [Theory]
+    [InlineData("probe")]
+    [InlineData("read")]
+    public void Signed_configuration_contains_only_nullable_facts(string command)
+    {
+        var journal = new Journal { Current = new("available", Authority, new(true, false, null)) };
+        var sample = Sample(journal, Input(command))!;
+        Assert.True(sample["configuration"]!["applicant_san"]!.GetValue<bool>());
+        Assert.False(sample["configuration"]!["broad_management"]!.GetValue<bool>());
+        Assert.Null(sample["configuration"]!["unsafe_web"]);
+        journal.Heads = 0;
+        journal.Changed = true;
+        Assert.Null(Sample(journal)!["configuration"]);
+    }
+
+    [Fact]
+    public void Policy_and_web_checks_require_the_exposed_setting()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.True(CertificateAuthoritySettings.ApplicantSan(0x40002));
+        Assert.False(CertificateAuthoritySettings.ApplicantSan(0x20002));
+        Assert.True(CertificateAuthoritySettings.UnsafeWeb(true, 0, 2));
+        Assert.True(CertificateAuthoritySettings.UnsafeWeb(true, 8, 1));
+        Assert.False(CertificateAuthoritySettings.UnsafeWeb(true, 8, 2));
+        Assert.False(CertificateAuthoritySettings.UnsafeWeb(false, 0, 0));
+    }
+
+    [Theory]
+    [InlineData("D:(A;;0x1;;;AU)", true, true)]
+    [InlineData("D:(A;;0x2;;;WD)", true, false)]
+    [InlineData("D:(A;;GA;;;BU)", true, true)]
+    [InlineData("D:(A;;0x20;;;S-1-5-21-100000001-200000002-300000003-513)", false, true)]
+    [InlineData("D:(A;;WD;;;AU)", false, true)]
+    [InlineData("D:(A;;GA;;;BA)", false, false)]
+    [InlineData("D:(A;;GR;;;AU)", false, false)]
+    [InlineData("D:(A;CIIO;GA;;;AU)", false, false)]
+    [InlineData("D:(D;;GA;;;WD)(A;;GA;;;AU)", false, false)]
+    public void Only_broad_applicable_writes_are_exposed(string sddl, bool ca, bool directory)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var descriptor = new System.Security.AccessControl.RawSecurityDescriptor(sddl);
+        Assert.Equal(ca, CertificateAuthoritySettings.BroadAccess(descriptor, 3));
+        var bytes = new byte[descriptor.BinaryLength];
+        descriptor.GetBinaryForm(bytes, 0);
+        foreach (var name in new[] { "Public Key Services", "NTAuthCertificates", "Enrollment Services", "ca.example.test" })
+        {
+            var rows = CertificateAuthoritySettings.PkiWrites(new JsonArray(new JsonObject
+                { ["name"] = name, ["acl"] = Convert.ToBase64String(bytes) }));
+            if (directory) Assert.Equal(name, Assert.Single(rows)!.ToString());
+            else Assert.Empty(rows);
+        }
+    }
+
     private sealed class Journal : IJournal
     {
         internal Role Current = new("available", Authority);

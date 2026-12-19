@@ -201,7 +201,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         if (module is AgentAdDcValidator.Live or AgentAdDcValidator.History && flag.GetBoolean()
             && (AgentDcAuditConsent.NeedsUpgrade(config, agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true,
                 AgentDcAuditPlanService.SupportsOptionalLogs(agent), AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent),
-                AgentDcFirewallSupport.Supported(agent))
+                AgentDcFirewallSupport.Supported(agent), agent["rights_probe"]?[DcAuditPlan.PrintCapability]?.GetValue<bool>() == true)
                 || config["allow_event_ids"] is JsonArray allowed
                     && AgentDcAuditConsent.UnavailableExplicitIds(agent) is { Length: > 0 } unavailable
                     && allowed.Any(id => id is JsonValue value && value.TryGetValue<int>(out var code) && unavailable.Contains(code)

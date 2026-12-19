@@ -1090,7 +1090,7 @@ def purge_old_release_packages(version):
         from deploy.linux.native_restore import previous_update
         from deploy.linux.native_setup import setup_lock
 
-        with setup_lock(), operation_lock(native.ROOT):
+        with setup_lock(), operation_lock(native.ROOT, wait=True):
             journal = latest_package_transaction(version)
             if journal is None or journal.value['status'] != 'committed' or not finished_transaction(journal):
                 return

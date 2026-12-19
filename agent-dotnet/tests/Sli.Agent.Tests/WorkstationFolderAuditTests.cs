@@ -567,6 +567,7 @@ public sealed class WorkstationFolderAuditTests : IDisposable
         Assert.True(policy.ChannelEnabled(0));
         var query = EventQueries.BuildWorkstation("Security", new ChannelProgress(1, "bm", Helpers.HostId), policy);
         Assert.Contains("EventID=4660", query);
+        Assert.Contains("EventID=4658", query);
         Assert.Contains("EventID=4663", query);
         Assert.Contains("EventID=4670", query);
 
@@ -581,15 +582,77 @@ public sealed class WorkstationFolderAuditTests : IDisposable
             SecurityEvent(8, 4670, @"C:\Finance\Reports\q4.xlsx", "S-1-5-21-1-2-3-50", "WS01$", null), // admit: machine$ perm change
             SecurityEvent(9, 4663, @"C:\Finance\Reports\old.xlsx", "S-1-5-21-1-2-3-1001", "alice", "0x10000", handleId: "0x99"), // admit: delete intent
             SecurityEvent(10, 4660, null, "S-1-5-21-1-2-3-1001", "alice", null, handleId: "0x99"),     // admit: correlated 4660
-            SecurityEvent(11, 4660, null, "S-1-5-21-1-2-3-1001", "alice", null, handleId: "0x123"),    // reject: uncorrelated 4660
+            SecurityEvent(11, 4660, null, accessMask: null, handleId: "0x123"),                         // admit without a path
             SecurityEvent(12, 4663, @"C:\Windows\System32\drivers\etc\hosts"),                         // reject: unrelated system path
         ]);
 
         var module = new WorkstationsModule(Helpers.HostId, policy, source);
         var sample = module.Collect(null, Helpers.Now).Sample!;
         var keptIds = sample.Payload["records"]!.AsArray().Select(r => r!["record_id"]!.GetValue<long>()).ToArray();
-        Assert.Equal([1L, 3L, 7L, 8L, 9L, 10L], keptIds);
-        Assert.Equal(6L, sample.FilteredCount);
+        Assert.Equal([1L, 3L, 7L, 8L, 9L, 10L, 11L], keptIds);
+        Assert.Equal(5L, sample.FilteredCount);
+    }
+
+    private static Sample CollectAudit(Sample? previous, List<EventRow> rows, int seconds = 0)
+    {
+        var policy = WorkstationPolicy.Parse(new JsonObject { ["folder_audit_targets"] = new JsonArray(TargetJson()) });
+        return new WorkstationsModule(Helpers.HostId, policy, new RowsSource(rows)).Collect(
+            previous is null ? null : new CapturedPosition(previous.Generation, previous.CursorAfter),
+            Helpers.Now.AddSeconds(seconds), "Security").Sample!;
+    }
+
+    private static string? Field(Sample sample, int index, string name) =>
+        EventXml.ParseBounded(sample.Payload["records"]![index]!["payload"]!["xml"]!.GetValue<string>())
+            .Descendants(XName.Get("Data", EventXml.Namespace)).SingleOrDefault(x => x.Attribute("Name")?.Value == name)?.Value;
+
+    [Fact]
+    public void DeleteSurvivesCursorRestartAndUnknownHandleKeepsItsIdentity()
+    {
+        const string path = @"C:\Finance\Reports\q4 & q3.xlsx";
+        var first = CollectAudit(null, [SecurityEvent(29386, 4663, path, accessMask: "0x10000")]);
+        var second = CollectAudit(first, [SecurityEvent(29387, 4660, null), SecurityEvent(29388, 4660, null, handleId: "0x55")], 1);
+        Assert.Equal(path, Field(second, 0, "ObjectName"));
+        Assert.Null(Field(second, 1, "ObjectName"));
+        Assert.Equal("0x55", Field(second, 1, "HandleId"));
+        Assert.Equal(0L, second.FilteredCount);
+        Assert.Equal(0L, second.LostCount);
+        Assert.Null(Field(CollectAudit(second, [SecurityEvent(29389, 4660, null)], 2), 0, "ObjectName"));
+    }
+
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 300)]
+    public void ClosedAndExpiredHandlesDoNotAttributeDeletes(bool close, int seconds)
+    {
+        var first = CollectAudit(null, [SecurityEvent(1, 4663, @"C:\Finance\Reports\old.txt", accessMask: "0x10000")]);
+        if (close) first = CollectAudit(first, [SecurityEvent(2, 4658, null)]);
+        var last = CollectAudit(first, [SecurityEvent(3, 4660, null)], seconds);
+        Assert.Null(Field(last, 0, "ObjectName"));
+        Assert.Equal(0L, last.LostCount);
+    }
+
+    [Fact]
+    public void OversizedFolderEventCountsAsALossAndAdvancesTheCursor()
+    {
+        var batch = CollectAudit(null, [SecurityEvent(1, 4660, null, subjectName: new string('x', 24000)),
+            SecurityEvent(2, 4660, "-")]);
+        Assert.Equal(1L, batch.LostCount);
+        Assert.Equal("1", batch.Payload["context"]!["workstations"]!["dropped_by_event_id"]!["4660"]!.ToString());
+        Assert.Equal("2", Assert.Single(batch.Payload["records"]!.AsArray())!["record_id"]!.ToString());
+        Assert.Equal("gap", batch.ContinuityState);
+    }
+
+    [Fact]
+    public void OnlyOldestHandleIsEvictedWhenTableFills()
+    {
+        int last = WorkstationFolderAudit.MaxDeleteHandles + 1;
+        var first = CollectAudit(null, Enumerable.Range(1, last).Select(i =>
+            SecurityEvent(i, 4663, $@"C:\Finance\Reports\{i}.txt", accessMask: "0x10000", handleId: $"{i}")).ToList());
+        var second = CollectAudit(first, [SecurityEvent(last + 1, 4660, null, handleId: "1"),
+            SecurityEvent(last + 2, 4660, null, handleId: "2"), SecurityEvent(last + 3, 4660, null, handleId: $"{last}")]);
+        Assert.Null(Field(second, 0, "ObjectName"));
+        Assert.Equal(@"C:\Finance\Reports\2.txt", Field(second, 1, "ObjectName"));
+        Assert.Equal($@"C:\Finance\Reports\{last}.txt", Field(second, 2, "ObjectName"));
     }
 
     [Fact]

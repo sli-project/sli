@@ -62,6 +62,7 @@ public sealed class ComputersV6SourceContractTests
     [InlineData(4096, "Windows 11 Pro", "workstation", "enabled")]
     [InlineData(4098, "Windows Server 2022", "server", "disabled")]
     [InlineData(8192, null, "domain_controller", "enabled")]
+    [InlineData(4096, null, "unknown", "enabled")]
     [InlineData(4098, null, "unknown", "disabled")]
     [InlineData(null, null, "unknown", "unknown")]
     public void Report_preserves_directory_facts_for_precreated_and_joined_accounts(int? uac, string? os, string role, string state)

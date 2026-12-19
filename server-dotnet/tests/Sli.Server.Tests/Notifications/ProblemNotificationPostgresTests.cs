@@ -343,6 +343,138 @@ public sealed class ProblemNotificationPostgresTests(ITestOutputHelper output)
         await AssertDeliveries("medium", "critical", "critical");
     }
 
+    [Fact]
+    public async Task Admission_limits_an_hour_of_updates_and_preserves_history_across_upgrade()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 659);
+        var migration = MigrationDirectory.Read(667).Single(row => row.Version == 667).Path;
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        var job = await TelegramUpdatePostgresTests.SeedAlertAsync(fixture, new(
+            Guid.NewGuid(), Guid.NewGuid(), 1, "test_problem", Guid.NewGuid(), 1, 1, Guid.NewGuid(), DateTime.UtcNow, null, "live", 0), ct);
+        await PostCollectionPostgres.Sql(db, """
+            update notification_outbox set state='cancelled',lease_token=null,lease_until=null,result_code='historical_replay',
+                delivery_reason='historical_replay',evidence_at=now()-interval '2 days';
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'smtp',true);
+            """, ct);
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        var repository = new NotificationAdministrationRepository(new Factory(fixture), new NotificationRecipientsStub());
+        var principal = new Principal("session", 1, "admin", "platform-owner");
+        foreach (var channel in (await repository.ChannelsAsync(ct)).OfType<JsonObject>())
+        {
+            string kind = channel["kind"]!.ToString();
+            if (kind is not ("smtp" or "telegram")) continue;
+            var body = new JsonObject {
+                ["enabled"] = channel["enabled"]!.DeepClone(), ["tls_mode"] = channel["tls_mode"]!.DeepClone(),
+                ["secret_ref"] = channel["secret_ref"]!.DeepClone(), ["revision"] = channel["revision"]!.DeepClone(),
+                ["minimum_severity"] = kind == "smtp" ? "critical" : "high", ["previous_minimum_severity"] = "low"
+            };
+            NotificationInput.Channel(kind, body);
+            await repository.UpdateChannelAsync(principal, kind, body, ct);
+            var stale = await Assert.ThrowsAsync<NotificationException>(() => repository.UpdateChannelAsync(principal, kind, body, ct));
+            Assert.Equal(409, stale.Status);
+        }
+
+        await PostCollectionPostgres.Sql(db, "set role adlog_storage_owner", ct);
+        async Task<int> Admit(string severity, string reason, int hours = 0)
+        {
+            await using var cmd = new NpgsqlCommand("""
+                select public.insert_problem_notification423($1,'problem:'||gen_random_uuid(),$2,$3,now()-$4*interval '1 hour')
+                """, db);
+            cmd.Parameters.AddWithValue(job.ObjectId);
+            cmd.Parameters.AddWithValue(severity);
+            cmd.Parameters.AddWithValue(reason);
+            cmd.Parameters.AddWithValue(hours);
+            return Assert.IsType<int>(await cmd.ExecuteScalarAsync(ct));
+        }
+        Assert.Equal(0, await Admit("critical", "live", 25));
+        Assert.Equal(0, await Admit("critical", "repeat", 25));
+        Assert.Equal(0, await Admit("medium", "live"));
+        Assert.Equal(1, await Admit("high", "live", 1));
+        await using (var burst = new NpgsqlCommand("""
+            select sum(public.insert_problem_notification423($1,'problem:'||gen_random_uuid(),'high','repeat',
+                now()-i*interval '3.6 seconds')) from generate_series(999,1,-1) i
+            """, db))
+        {
+            burst.Parameters.AddWithValue(job.ObjectId);
+            Assert.Equal(0L, await burst.ExecuteScalarAsync(ct));
+        }
+        await using var rows = new NpgsqlCommand("select array_agg(channel order by channel) from notification_outbox where state='pending'", db);
+        Assert.Equal(new[] { "telegram" }, Assert.IsType<string[]>(await rows.ExecuteScalarAsync(ct)));
+        for (int interval = 0; interval < 2; interval++)
+        {
+            await PostCollectionPostgres.Sql(db, "update notification_problem667 set notified_at=now()-interval '24 hours'", ct);
+            Assert.Equal(1, await Admit("high", "repeat"));
+            Assert.Equal(0, await Admit("high", "repeat"));
+        }
+        Assert.Equal(2, await Admit("critical", "live"));
+        Assert.Equal(0, await Admit("critical", "live"));
+        await using var check = new NpgsqlCommand("""
+            select count(*)=6 and count(*) filter(where severity_raised)=2
+              and count(*) filter(where state='cancelled' and evidence_at<now()-interval '24 hours')=1
+              and count(*) filter(where delivery_reason='repeat')=2 from notification_outbox
+            """, db);
+        Assert.Equal(true, await check.ExecuteScalarAsync(ct));
+        await PostCollectionPostgres.Sql(db, "reset role", ct);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(0, await Admit("critical", "live"));
+    }
+
+    [Fact]
+    public async Task Ten_flaps_produce_one_named_failure_then_reminders_and_recovery()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            update notification_channels set enabled=true where kind='smtp';
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled,object_kind)
+              values(gen_random_uuid(),1,1,'smtp',true,'system_status');
+            """, ct);
+        var incidents = new SystemStatusIncidents();
+        var start = DateTimeOffset.UtcNow.AddDays(-3);
+        var minute = TimeSpan.FromMinutes(1);
+        var health = JsonNode.Parse("""
+            {"items":[{"id":"00000000-0000-0000-0000-000000000001","name":"dc.example.test",
+              "connection":"offline","last_seen":"2026-12-17T01:15:00Z"}]}
+            """)!.AsObject();
+        var failure = SystemStatusNotifications.AgentIncidents([], health)!;
+        async Task<int> Publish(JsonArray problems, DateTimeOffset at)
+        {
+            await using var cmd = new NpgsqlCommand("select public.publish_system_status534('agents',$1::jsonb,$2,$3)", db);
+            cmd.Parameters.AddWithValue(problems.ToJsonString());
+            cmd.Parameters.AddWithValue(at);
+            cmd.Parameters.AddWithValue(ProblemNotification.ResumptionInterval);
+            return Assert.IsType<int>(await cmd.ExecuteScalarAsync(ct));
+        }
+        for (int i = 0; i < 20; i++)
+        {
+            var at = start + i * minute;
+            Assert.Equal(i == 0 ? 1 : 0, await Publish(incidents.Observe(i % 2 == 0 ? failure : [], at, minute), at));
+        }
+        Assert.Equal(1, await Publish(failure, start.AddDays(1)));
+        Assert.Equal(0, await Publish(failure, start.AddDays(1) + minute));
+        Assert.Equal(1, await Publish(failure, start.AddDays(2)));
+        Assert.Equal(1, await Publish([], start.AddDays(2) + minute));
+        var repository = new NotificationAdministrationRepository(new Factory(fixture), new NotificationRecipientsStub());
+        var actor = new Principal("session", 1, "admin", "platform-owner");
+        var query = new NotificationWorkspaceQuery(7, "smtp", null, null, null, null) { Collapse = true };
+        var hidden = await repository.WorkspaceAsync(actor, query, null, true, "en", ct);
+        Assert.DoesNotContain("dc.example.test", hidden.ToJsonString());
+        var visible = await repository.WorkspaceAsync(actor, query with { ShowSystemStatus = true }, null, true, "en", ct);
+        Assert.NotEmpty(visible["items"]!.AsArray());
+        Assert.All(visible["items"]!.AsArray(), item =>
+        {
+            Assert.Contains("dc.example.test", item!["problem_title"]!.ToString());
+            Assert.Contains("17.12 01:15 UTC", item["problem_title"]!.ToString());
+            Assert.Null(item["system_status"]);
+        });
+    }
+
     private sealed class Factory(SqlPostgresFixture fixture) : IPostgresConnectionFactory
     {
         public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");
