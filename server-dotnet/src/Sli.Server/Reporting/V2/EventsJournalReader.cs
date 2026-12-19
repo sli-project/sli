@@ -179,7 +179,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                         accounts.Add((domain, row, "journal_account", row.Text("journal_account")));
                     if (identity is { EventId: 7045, Channel: "System" } && origin.Text("provider_name") == "Service Control Manager")
                         accounts.Add((domain, row, "journal_initiator", row.Text("journal_initiator")));
-                    if (origin["template_cn"] is not null || origin["policy_guid"] is not null)
+                    if (origin["directory_object"] is not null || origin["template_cn"] is not null || origin["policy_guid"] is not null)
                         directoryEvents.Add((origin, row));
                     if (DomainChangeDomain(c.Access, origin) is { } changeDomain
                         && !(AdSecurity.IsDirectoryChange(identity.EventId)
@@ -223,7 +223,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                 foreach (var source in sources.OfType<JsonObject>())
                 {
                     AdmitTitle(source);
-                    if ((source["template_cn"] is not null || source["policy_guid"] is not null)
+                    if ((source["directory_object"] is not null || source["template_cn"] is not null || source["policy_guid"] is not null)
                         && Integer(source["id"], out var eventId) && exactAccess.Contains(eventId))
                         foreach (var item in rows.Where(r => r.Number("id") == eventId && r.ContainsKey("target_user_name")))
                             directoryEvents.Add((source, item));

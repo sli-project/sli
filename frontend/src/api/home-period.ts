@@ -103,7 +103,8 @@ export type HomeChange = {
   href?: string | null;
   before_at?: string | null;
 } & (
-  | { event_id: number; initiator: string | null; value: string | null; before?: string | null; after?: string | null }
+  | { event_id: number; initiator: string | null; value: string | null;
+      attribute?: string | null; attribute_key?: string | null; operation?: string | null; permissions?: unknown; before?: string | null; after?: string | null }
   | { kind: "password"; field: string; before: string | null; after: string | null }
   | { kind: "gpo"; operation: string; label: string | null; before: string | null; after: string | null }
 );
