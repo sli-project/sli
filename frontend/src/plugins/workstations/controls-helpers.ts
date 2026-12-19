@@ -1,3 +1,4 @@
+import { t } from "../../i18n";
 import type {
   ControlsPeriod,
   FleetPostureRow,
@@ -113,6 +114,20 @@ export function isPrivRiskStation(
 
 export function stationDisplayName(row: { display_name?: string | null; host_name?: string | null; station_id: string }): string {
   return row.display_name || row.host_name || row.station_id;
+}
+
+export function sessionLabel(session: RemoteSessionRow): string {
+  switch (session.kind) {
+    case "rdp_failed": return t("workstations.flagship.threats.status_rdp_failed");
+    case "network_failed": return t("workstations.flagship.threats.network_failed");
+    case "network": return t("workstations.flagship.threats.network");
+    case "rdp_reconnect": return t("workstations.flagship.threats.rdp_reconnect");
+    case "rdp_disconnect": return t("workstations.flagship.threats.rdp_disconnect");
+    case "smb": return t("workstations.flagship.threats.smb");
+    case "winrm": return t("workstations.flagship.threats.winrm");
+    case "rmm": return t("workstations.flagship.threats.rmm");
+    default: return t("workstations.flagship.threats.rdp");
+  }
 }
 
 export function remoteSessionSeverity(session: RemoteSessionRow, postureRow?: FleetPostureRow): SeverityLevel | "ok" {
@@ -286,10 +301,7 @@ export function collectionPlan(controls: WorkstationControlsDto | null, locale: 
   return [
     {
       id: "core",
-      name:
-        locale === "en"
-          ? "Security & 4688 CmdLine (4688, 4624/4625, 4732, 7045)"
-          : "Security и 4688 CmdLine (4688, 4624/4625, 4732, 7045)",
+      name: t("workstations.flagship.controls.core_events"),
       channel: "Security + System",
       load: "medium" as const,
       covered: auditApplied,
@@ -325,10 +337,7 @@ export function collectionPlan(controls: WorkstationControlsDto | null, locale: 
     },
     {
       id: "folders",
-      name:
-        locale === "en"
-          ? "Workstation Folder Audit SACL (4663 / 4660 / 4670)"
-          : "Аудит папок на станциях SACL (4663 / 4660 / 4670)",
+      name: t("workstations.flagship.controls.folder_events"),
       channel: "Security (Object Access)",
       load: "medium" as const,
       covered: new Set(folders.map((f) => f.station_key)).size,
@@ -351,10 +360,7 @@ export function collectionPlan(controls: WorkstationControlsDto | null, locale: 
     },
     {
       id: "usb",
-      name:
-        locale === "en"
-          ? "USB & PnP Blocks (6416 / 6423 / 6424)"
-          : "USB и блокировки PnP (6416 / 6423 / 6424)",
+      name: t("workstations.flagship.controls.device_events"),
       channel: "Security + Kernel-PnP",
       load: "low" as const,
       covered: auditApplied,

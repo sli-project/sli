@@ -1,6 +1,11 @@
 import type { SoftwareEntryDto, SoftwareFilter, SoftwareItemDto, SoftwareMode, SoftwareWindow } from "../../api/workstation-software-types";
 import { sourceText, WORKSTATIONS_KEY } from "./model";
 
+export function softwareProfileName(value?: string | null) {
+  const name = sourceText(value);
+  return name && !/^(?:user:|appx:)?S-1-/i.test(name.trim()) ? name : null;
+}
+
 export type SoftwareView = {
   mode: SoftwareMode;
   window: SoftwareWindow;
@@ -46,7 +51,7 @@ export function softwareRow(item: SoftwareItemDto) {
     current: item.after ? entryFields(item.after) : item.kind ? null : entry,
     checkedAt: item.checked_at_utc, previousAt: item.previous_check_utc,
     area: item.source.type === "appx" ? "store" as const : item.scope === "machine" ? "computer" as const : "profile" as const,
-    profile: sourceText(item.source.profile_name), registryView: item.source.registry_view,
+    profile: softwareProfileName(item.source.profile_name), registryView: item.source.registry_view,
   };
 }
 
