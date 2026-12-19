@@ -5307,6 +5307,7 @@ export const ru = {
   "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:1117.title": "Действие Defender над угрозой",
   "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:1118.title": "Defender не смог устранить угрозу",
   "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:1119.title": "Критическая ошибка устранения угрозы Defender",
+  "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:5004.title": "Изменены настройки защиты Defender в реальном времени",
   "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:5007.title": "Изменены настройки Defender",
   "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:5013.title": "Защита от изменений заблокировала изменение Defender",
   "events.semantic.Microsoft-Windows-AppLocker/EXE and DLL:Microsoft-Windows-AppLocker:8002.title": "AppLocker разрешил запуск EXE или DLL",
