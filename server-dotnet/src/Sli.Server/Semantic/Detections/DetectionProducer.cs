@@ -601,7 +601,8 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
         }else{
             string instance=D.Text(source["instance_name"]);var services=AttackPrecursors.AgentServices.Concat(new[]{instance==""?"sliagent":"sli-agent-"+instance.ToLowerInvariant(),instance==""?"sli agent":"sli agent ("+instance+")"});
             var healthRows=await sql.Rows("select public.read_t109_agent_health(@scope::jsonb) as context",ct,("scope",scope.Document));var context=healthRows.Single()["context"];
-            var native = await ExcludeAgentUpdateStops(sql, scope, DetectionNative.ParseEvents(scope, rows),
+            var events = DetectionNative.ParseEvents(scope, rows).Where(row => !WindowsOwnTasks.Match(row)).ToArray();
+            var native = await ExcludeAgentUpdateStops(sql, scope, events,
                 now, policy, context?["agent"]?["collection_policy"], pendingStops, ct);
             var detected = AttackPrecursors.DetectEvents(native,now,policy,services).ToList();
             foreach (var row in native.Where(r => r.EventId == 5156 && r.At <= now && scope.PluginId == "sli.windows.ad-dc"))
