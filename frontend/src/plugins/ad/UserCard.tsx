@@ -3,7 +3,7 @@ import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import type { ReportColumnDto } from "../../api/report-v2-types";
-import { Chart, Checkbox, DataTable, DetailDrawer, FactList, SeverityBadge, StateView, Tabs, TabList, TabPanel, periodBounds } from "../../design-system";
+import { Chart, Checkbox, DataTable, DetailDrawer, FactList, StateView, Tabs, TabList, TabPanel, periodBounds } from "../../design-system";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { eventEvidenceHref, exactNavigationId } from "../../app/event-presentation";
 import { CopyFactsButton, rowFactsText } from "../../app/report-v2/DetailSection";
@@ -12,7 +12,7 @@ import { t } from "../../i18n";
 import { browserTimeZone } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { entityProfileValue } from "../../app/entity-profile";
-import { userActivitySource, userDeviations, userDisplayText, UserStateMark, userObject as object, userObjects as objects, userText as text } from "./UserChecks";
+import { DeviationList, userActivitySource, userDeviations, userDisplayText, UserStateMark, userObject as object, userObjects as objects, userText as text } from "./UserChecks";
 import { useEntityOpenProblems } from "./EntityCardReports";
 
 type Row = Record<string, unknown>;
@@ -227,9 +227,7 @@ export function UserCard({ selected, columns, timeZone, initialTab, historical, 
             </a></li> : null}
           </ul> : null}
           {deviations.length ? <Section title={t("reports.ad.users.list.deviation")}>
-            <ul className="sli-ds-path">{deviations.map((reason) => <li key={reason.key}>
-              {reason.severity ? <><SeverityBadge severity={reason.severity}/> </> : null}{reason.label}
-            </li>)}</ul>
+            <DeviationList reasons={deviations}/>
           </Section> : Array.isArray(row.reasons) ? <p>{cardText("no_deviations")}</p> : null}
           <UserRawData row={row}/>
         </> : tab === "account" ? <>
