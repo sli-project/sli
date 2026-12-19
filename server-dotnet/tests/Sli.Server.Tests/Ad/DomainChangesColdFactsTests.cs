@@ -273,6 +273,31 @@ public sealed partial class DomainChangesColdFactsTests
         }), false, ct);
         Assert.Equal(7003L, AdJson.Int(Assert.Single(groupSide["items"]!.AsArray()), "event_db_id"));
 
+        var pairStart = Period.Start.AddDays(239);
+        await AdJson.ReadAsync(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
+            select 7100+n,$1::timestamptz,kind,domain_id,'S-1-5-18',target,source,computer,
+                   jsonb_set(method,'{$principals,SubjectDomainName}','"EXAMPLE"'),outcome,fields,30000+n
+            from event_cold_facts cross join (values (1,4728),(2,4729)) v(n,kind) where event_id=3
+            """, ct, pairStart.UtcDateTime);
+        var pairWindow = new AdPeriod(pairStart, pairStart.AddSeconds(1));
+        var pairRequest = Request(filters: changes) with { Period = pairWindow };
+        var paired = await current.ReadAsync(pairRequest, false, ct);
+        var primary = Assert.Single(paired["items"]!.AsArray())!;
+        Assert.Equal(4729L, AdJson.Int(primary, "event_id"));
+        Assert.Equal(7101L, AdJson.Int(Assert.Single(primary["side_events"]!.AsArray()), "event_db_id"));
+        Assert.Equal("operator", AdJson.Text(primary["actor"], "name"));
+        Assert.Equal("EXAMPLE", AdJson.Text(primary["actor"], "domain"));
+        Assert.Equal(1L, AdJson.Int(paired, "filtered_count"));
+        Assert.Equal(1L, AdJson.Int(paired["change_counts"], "all"));
+        Assert.Equal(1L, AdJson.Int(paired["change_counts"], "groups"));
+        var individualPair = await current.ReadAsync(pairRequest with
+        {
+            Filters = new JsonObject { ["changes_view"] = "groups", ["repeat_mode"] = "individual" }
+        }, false, ct);
+        Assert.Equal(2L, AdJson.Int(individualPair, "filtered_count"));
+        Assert.Equal(2L, AdJson.Int(individualPair["change_counts"], "groups"));
+
         var largeStart = Period.Start.AddDays(240).AddHours(1);
         var largeWindow = new AdPeriod(largeStart, largeStart.AddHours(1));
         await AdJson.ReadAsync(db, """
@@ -500,6 +525,8 @@ public sealed partial class DomainChangesColdFactsTests
         }, false, ct);
         var attributeRows = pairedAttribute["items"]!.AsArray();
         Assert.Equal(11, attributeRows.Count);
+        Assert.Equal(11L, AdJson.Int(pairedAttribute, "filtered_count"));
+        Assert.Equal(11L, AdJson.Int(pairedAttribute["change_counts"], "all"));
         var replacement = Assert.Single(attributeRows, item => AdJson.Int(item, "event_db_id") == 6301)!;
         Assert.Equal("2", AdJson.Text(replacement["change"], "observed_before"));
         Assert.Equal("3", AdJson.Text(replacement["change"], "observed_value"));

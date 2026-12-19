@@ -6,6 +6,26 @@ using Xunit;
 namespace Sli.Server.Tests.Storage;
 public sealed class EventReportBoundaryTests
 {
+    [Fact]
+    public void Detail_includes_native_principals_and_stored_script_without_internal_metadata()
+    {
+        var row = new JsonObject
+        {
+            ["event_id"] = 4648,
+            ["method"] = JsonNode.Parse("""{"$principals":{"SubjectUserName":"operator","TargetUserName":"example"},"$server_id":7}"""),
+            ["event_data_json"] = new JsonObject { ["ProcessName"] = "example.exe" }
+        };
+        var data = EventDetailProjection.Normalize(row, [])["event_data"]!;
+        Assert.Equal("operator", data["SubjectUserName"]!.ToString());
+        Assert.Equal("example", data["TargetUserName"]!.ToString());
+        Assert.Equal("example.exe", data["ProcessName"]!.ToString());
+        Assert.Null(data["$server_id"]);
+        row = new JsonObject { ["event_id"] = 4104, ["fields"] = new JsonObject { ["ScriptBlockText"] = "Get-Date" } };
+        Assert.Equal("Get-Date", EventDetailProjection.Normalize(row, [])["event_data"]!["ScriptBlockText"]!.ToString());
+        row["source_payload_state"] = "expired";
+        Assert.Null(EventDetailProjection.Normalize(row, [])["event_data"]!["ScriptBlockText"]);
+    }
+
     [Theory]
     [InlineData(3)] [InlineData(21)]
     public async Task Relation_anchor_and_rules_use_configured_hot_retention(int days)

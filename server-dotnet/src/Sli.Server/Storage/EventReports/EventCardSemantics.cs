@@ -94,6 +94,10 @@ internal static class EventCardSemantics
         else
         {
             string action=Or(card["action"],Or(entry!["title"],"Event ID "+Text(item["event_id"])));
+            if (Code("title") is "Security:Microsoft-Windows-Security-Auditing:4648.title"
+                or "Security:Microsoft-Windows-Security-Auditing:4776.title"
+                or "Microsoft-Windows-PowerShell/Operational:Microsoft-Windows-PowerShell:4104.title")
+                action = EventListProjection.Label(item);
             Fact("Событие",action);
             var factLabels=new Dictionary<string,string> { ["object"]=Or(card["object_label"],"Объект изменения"),["initiator"]="Кто выполнил изменение",["account"]="Учётная запись",["result"]="Результат" };
             var order=Strings(card["fact_order"]).ToArray(); if(order.Length==0) order=["object","initiator","account"];
