@@ -8,8 +8,9 @@ public sealed class NotificationDeliveryWorker(NotificationDatabase database,Smt
 {
     public const string ClaimSql="""
         select id,subscription_id,subscription_revision,object_kind,object_id,recipient_user_id,
-            attempts,lease_token,created_at,object_severity,delivery_reason,delay_minutes,channel
-        from public.notification_claim_fair()
+            attempts,lease_token,created_at,object_severity,delivery_reason,delay_minutes,channel,
+            to_jsonb(j)->>'rule_stage'
+        from public.notification_claim_fair() j
         """;
     public async Task<bool> ProcessAsync(CancellationToken ct)
     {
@@ -17,8 +18,10 @@ public sealed class NotificationDeliveryWorker(NotificationDatabase database,Smt
         await using(var db=await database.OpenAsync(ct)) {
             await using var tx=await db.BeginTransactionAsync(ct);await using var cmd=new NpgsqlCommand(ClaimSql,db,tx);
             await using(var r=await cmd.ExecuteReaderAsync(ct)) {
-                if(await r.ReadAsync(ct))job=new(r.GetGuid(0),r.GetGuid(1),r.GetInt64(2),r.GetString(3),r.GetGuid(4),r.GetInt64(5),r.GetInt32(6),r.GetGuid(7),r.GetDateTime(8),r.IsDBNull(9)?null:r.GetString(9),r.GetString(10),r.GetInt32(11)){Channel=r.GetString(12)};
+                if(await r.ReadAsync(ct))job=new(r.GetGuid(0),r.GetGuid(1),r.GetInt64(2),r.GetString(3),r.GetGuid(4),r.GetInt64(5),r.GetInt32(6),r.GetGuid(7),r.GetDateTime(8),r.IsDBNull(9)?null:r.GetString(9),r.GetString(10),r.GetInt32(11)){Channel=r.GetString(12),RuleStage=r.IsDBNull(13)?null:r.GetString(13)};
             }
+            if (job is { RuleStage: "digest", Channel: "telegram" or "smtp" })
+                job = await NotificationDigest.ClaimAsync(db, tx, job, ct);
             await tx.CommitAsync(ct);
         }
         if(job is null)return false;

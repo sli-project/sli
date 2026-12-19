@@ -11,6 +11,8 @@ public sealed record NotificationJob(Guid Id,Guid Subscription,long Revision,str
     public long? ReportChannelRevision {get;init;}
     internal bool Abandoned {get;init;}
     internal bool Resumed {get;init;}
+    internal string? RuleStage {get;init;}
+    internal NotificationJob[] Digest {get;init;} = [];
 }
 public static class NotificationMessage
 {
