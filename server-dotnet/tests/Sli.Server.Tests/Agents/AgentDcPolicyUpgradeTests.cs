@@ -26,7 +26,22 @@ public sealed class AgentDcPolicyUpgradeTests
     })!.AsObject();
 
     private static AgentPolicy Deliver(JsonObject agent) => AgentPolicy.Parse(
-        AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true), agent["id"]!.ToString(), EventCatalog.Load());
+        AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true, netlogonEvents: true), agent["id"]!.ToString(), EventCatalog.Load());
+
+    [Fact]
+    public void Netlogon_ids_are_delivered_only_to_supported_dc_catalogs()
+    {
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        var catalog = EventCatalog.Load();
+        var legacy = AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true),
+            agent["id"]!.ToString(), catalog);
+        var oldIds = AdDcConfig.Parse(legacy.AdDc, catalog).AllowEventIds!;
+        Assert.Contains(104, oldIds);
+        Assert.Empty(oldIds.Intersect(DcAuditPlan.NetlogonEvents));
+        var current = AdDcConfig.Parse(Deliver(agent).AdDc, catalog);
+        Assert.True(current.Channels["System"]);
+        Assert.Empty(DcAuditPlan.NetlogonEvents.Except(current.AllowEventIds!));
+    }
 
     [Fact]
     public void CheckIn_subscribes_confirmed_controllers_once_without_changing_windows_consent()
