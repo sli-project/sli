@@ -48,7 +48,8 @@ type Change = {
   caller: string;
   ip: string;
   sourceFacts: { label: string; value: string }[];
-  sideEvents: { id: string; event: string; time: string }[];
+  paired: boolean;
+  sideEvents: { record: string; id: string; event: string; time: string }[];
   problemId: string;
   severity: string;
 };
@@ -136,6 +137,14 @@ function toChange(row: Row, timeZone: string): Change {
   const problem = object(row.change_problem);
   const kind = text(change.kind);
   const membership = kind === "member_added" ? "added" : kind === "member_removed" ? "removed" : "";
+  const sideEvents = Array.isArray(row.side_events) ? row.side_events.map(object).map((item) => ({
+    id: text(item.event_db_id), event: text(item.event_id), time: text(item.time_created_utc), record: text(item.event_record_id),
+  })) : [];
+  const paired = !!membership && sideEvents.some(({ event }) =>
+    ["4728", "4729", "4732", "4733", "4756", "4757"].includes(event));
+  if (paired) sideEvents.push({
+    id: text(row.event_db_id), event, time: text(row.time_created_utc), record: text(row.event_record_id),
+  });
   const memberName = name(member, timeZone), groupName = name(group, timeZone), targetName = name(target, timeZone);
   const added = ["created", "group_created", "member_added"].includes(kind) || event === "5137";
   const removed = ["deleted", "group_deleted", "member_removed"].includes(kind) || event === "5141";
@@ -182,7 +191,10 @@ function toChange(row: Row, timeZone: string): Change {
   if (auditValue) fields.push({ label: labels("audit"), value: auditValue });
   const flags = accountFlags(attributes.old_user_account_control, attributes.new_user_account_control, attributes.user_account_control);
   if (flags) fields.push({ label: labels("attribute.user_account_control"), value: flags });
-  if (memberName && groupName && membership) fields.push({ label: groupName, value: `${added ? "+" : "−"} ${memberName}` });
+  if (memberName && groupName && membership) {
+    const sign = paired ? (added ? "− → +" : "+ → −") : added ? "+" : "−";
+    fields.push({ label: groupName, value: `${sign} ${memberName}` });
+  }
   if (!fields.length && Object.hasOwn(lifecycleLabels, kind)) {
     const field = kind.startsWith("group_") ? "group" : ["created", "deleted"].includes(kind) ? "account" : "account_state";
     fields.push({ label: labels(field), value: labels(lifecycleLabels[kind]) });
@@ -215,7 +227,7 @@ function toChange(row: Row, timeZone: string): Change {
     id: text(row.event_db_id), domain: text(row.domain_id), event,
     time: text(row.time_created_utc), first: text(row.first_seen_utc),
     count: typeof row.repeat_count === "number" ? row.repeat_count : 1,
-    title: text(row.change_text) || labels("change"),
+    title: paired ? labels(added ? "removed_then_added" : "added_then_removed") : text(row.change_text) || labels("change"),
     sign: added ? "+" : removed ? "−" : "↻",
     object: memberName || targetName || groupName || (text(row.event_family) === "audit_configuration" ? host : ""),
     target: targetName, member: memberName, group: groupName, actor: actorDisplay, membership,
@@ -224,9 +236,7 @@ function toChange(row: Row, timeZone: string): Change {
     fields, host, result: event === "4740" ? "locked" : auditBatch ? "" : text(row.outcome_code),
     record: text(row.event_record_id), channel: text(row.channel), sourceFacts: sourceFacts.filter(({ value }) => value),
     caller: displayValue(object(row.caller_computer).hostname, timeZone), ip: displayValue(row.source_ip, timeZone),
-    sideEvents: Array.isArray(row.side_events) ? row.side_events.map(object).map((item) => ({
-      id: text(item.event_db_id), event: text(item.event_id), time: text(item.time_created_utc),
-    })) : [],
+    paired, sideEvents,
     problemId: /^[1-9]\d*$/.test(text(problem.id)) ? text(problem.id) : "", severity: text(problem.severity),
   };
 }
@@ -251,7 +261,7 @@ function ChangeDetails({ change, query, timeZone, problemHref, close, pivot }: {
   const [wide, setWide] = useState(false);
   const tabs = ["change", "participants"];
   const when = formatDateTime(change.time, timeZone, { seconds: true });
-  const title = change.membership ? [
+  const title = change.paired ? [change.title, change.member, change.group, change.actor, when].filter(Boolean).join(" · ") : change.membership ? [
     t(change.membership === "added" ? `${prefix}member_added_summary` : `${prefix}member_removed_summary`, {
       member: change.member || labels("unnamed_member"), group: change.group || labels("unnamed_group"),
     }),
@@ -327,6 +337,7 @@ function ChangeDetails({ change, query, timeZone, problemHref, close, pivot }: {
         const label = t(key);
         return <li key={event.id}><a href={eventHref(event.id)}>
           {label === key ? labels("change") : label}{", "}{formatDateTime(event.time, timeZone, { timeOnly: true, seconds: true })}
+          {event.record && ` · ${labels("record")} ${event.record}`}
         </a></li>;
       })}</ul>
     </section> : null}
@@ -499,9 +510,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const columns: TableColumn<Change>[] = [
     { key: "time", label: labels("time"), minWidth: "calc(5 * var(--sli-space-8))", sortable: true, render: rangeTime },
     { key: "change", label: labels("change"), minWidth: "calc(4.5 * var(--sli-space-8))", render: (row) => {
-      const prior = row.membership && row.sideEvents.find(({ event }) =>
-        ["4728", "4729", "4732", "4733", "4756", "4757"].includes(event));
-      if (prior) return `${t(`security.events.action.${prior.event}` as MessageKey)} → ${row.title}`;
+      if (row.paired) return row.title;
       if (row.count <= 1) return `${row.sign} ${row.title}`;
       const summary = `${row.title} ×${formatNumber(row.count)}`;
       return <span className="sli-ds-table__toolbar-choice">
