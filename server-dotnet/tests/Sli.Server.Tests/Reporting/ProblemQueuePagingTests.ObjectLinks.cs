@@ -56,6 +56,57 @@ public sealed partial class ProblemQueuePagingTests
     }
 
     [Fact]
+    public async Task UpgradeLinksOpenProblemsWhenAnotherRoleOwnsTheTablesAndNetBiosIsUnknown()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        var migrations = MigrationDirectory.Read();
+        var repair = migrations.Single(m => m.Version == 706);
+        await fixture.StartAsync(ct, throughVersion: 687);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        // Native installations keep these tables under the migration role.
+        await PostCollectionPostgres.Sql(db, """
+            create role synthetic_table_owner nologin;
+            alter table finding_entities owner to synthetic_table_owner;
+            alter table domains owner to synthetic_table_owner;
+            grant select,insert,update,delete on finding_entities,domains to adlog_user;
+            grant usage on sequence finding_entities_id_seq to adlog_user;
+            """, ct);
+        await fixture.Pg.ApplyMigrationsAsync([.. migrations.Where(m => m.Version is > 687 and < 706).Select(m => m.Path)], ct);
+        await SeedPopulation(db, ct);
+        await PostCollectionPostgres.Sql(db, """
+            update domains set netbios_name=null,domain_sid='S-1-5-21-100000001-200000002-300000003' where fqdn='example.test';
+            insert into storage_v2_entity_type(value) values('ad_user'),('ad_computer') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select v.id,t.id,'synthetic-'||v.id,v.label,d.id,sha256(v.label::bytea)
+            from (values(501,'ad_user','Alice'),(503,'ad_computer','dc01')) v(id,kind,label)
+            join storage_v2_entity_type t on t.value=v.kind cross join domains d where d.fqdn='example.test';
+            insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status)
+            select md5('links')::uuid,'synthetic','1',id,'full',now(),sha256('snapshot'::bytea),'completed'
+            from domains where fqdn='example.test';
+            insert into ad_context_entity_aliases(entity_id,domain_id,alias_type,alias_value,normalized_value,first_seen_utc,last_seen_utc,source_run_id)
+            select 501,d.id,a.kind,a.name,lower(a.name),now(),now(),md5('links')::uuid
+            from domains d cross join (values('sam_account_name','alice'),
+                ('object_sid','S-1-5-21-100000001-200000002-300000003-501')) a(kind,name) where d.fqdn='example.test';
+            update finding_event_copies337 set method=case finding_id
+                when 1 then '{"$principals":{"SubjectUserName":"Alice","SubjectDomainName":"EXAMPLE","SubjectUserSid":"S-1-5-21-100000001-200000002-300000003-501"}}'::jsonb
+                else '{"$principals":{"SubjectUserName":"Alice","SubjectDomainName":"OTHER","SubjectUserSid":"S-1-5-21-9-9-9-501"}}'::jsonb end
+                where finding_id in (1,2);
+            insert into finding_entities(finding_id,entity_type,display_name,entity_role)
+            values(1,'account','Alice','actor'),(1,'host','dc01','source_host'),(2,'account','Alice','actor');
+            """, ct);
+        const string links = "select finding_id,entity_id from finding_entities where entity_id is not null order by entity_id";
+        Assert.Empty(await Rows(db, links));
+
+        await fixture.Pg.ApplyMigrationsAsync([repair.Path], ct);
+        // The account of a foreign domain with the same name stays unlinked.
+        Assert.Equal([(1, 501), (1, 503)], (await Rows(db, links)).Select(row => (row.Int("finding_id"), row.Int("entity_id"))));
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(repair.Path, ".rollback.sql"), null, ct);
+        Assert.Equal(2, (await Rows(db, links)).Count());
+        await fixture.Pg.ApplyMigrationsAsync([repair.Path], ct);
+    }
+
+    [Fact]
     public async Task ObjectLinksSurviveUpgradeAndOpenTheSameQueueForUsersAndComputers()
     {
         var ct = TestContext.Current.CancellationToken;
