@@ -8,10 +8,11 @@ import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { formatDate, formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { downloadOperationsExport } from "../operations-actions";
-import { statusAdDcImportIssue, statusAdPublicationIssues, statusAuditChecks, statusPasswordRules, statusServices, statusSourceHosts, statusSources } from "./status-view";
+import { overdueSnapshots, statusAdDcImportIssue, statusAdPublicationIssues, statusAuditChecks, statusPasswordRules, statusServices, statusSourceHosts, statusSources } from "./status-view";
 import { RestoreAgentAction } from "./agent-restore-action";
-import { useAgentSetup } from "./agent-state";
+import { agentCounts, useAgentSetup } from "./agent-state";
 import { securityEventAgeFacts, validSecurityEventAge } from "./agent-event-age-view";
+import "./status.css";
 import { daysLabel } from "./disk-forecast";
 import { formatByteSize } from "../../shared/byte-size";
 import { diagnosticsQuery, installedReleaseVersion } from "../installed-release";
@@ -227,7 +228,7 @@ function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLab
     <h2 id={id} className="sli-ds-section-title">{title}</h2>
     {pending ? <LoadingRegion><TableSkeleton columns={columns.length}/></LoadingRegion>
       : retry ? <p role="status">{t("systemStatus.failed", { table: title })} <Button onClick={() => void retry()}>{t("systemStatus.retry")}</Button></p>
-      : rows.length ? <DataTable columns={columns} rows={rows} rowKey={(row) => row.id} labelledBy={id} showFooter={false}
+      : rows.length ? <DataTable wrapCells columns={columns} rows={rows} rowKey={(row) => row.id} labelledBy={id} showFooter={false}
         onRowClick={(row) => setSelectedId(row.id)} selectedKey={selectedId}/>
       : empty ? <p>{empty}</p> : null}
     {selected && !retry ? <DetailDrawer open title={selected.name} onClose={() => setSelectedId(undefined)} footer={selected.action}>
@@ -424,9 +425,15 @@ export function SystemStatusPage() {
   const importIssue = statusAdDcImportIssue(workers?.items ?? []);
   if (importIssue) services.push({ id: "import", name: t("systemStatus.collect.events"), state: importIssue });
   services.push(...statusAdPublicationIssues(workers?.items ?? [], timeZone));
-  const certificateExpiry = formatDate(workers?.server_certificate_expires_at_utc, timeZone);
+  const expiry = workers?.server_certificate_expires_at_utc;
+  const certTs = Date.parse(expiry ?? "");
+  const checkedTs = Date.parse(operations.data?.generated_at_utc ?? "");
+  const certDays = Number.isFinite(certTs) ? Math.floor((certTs - (Number.isFinite(checkedTs) ? checkedTs : Date.now())) / 86_400_000) : null;
+  const certificateExpiry = certDays === null ? EMPTY_VALUE : t("systemStatus.serverCertificateExpiry", {
+    date: formatDate(expiry, timeZone), days: formatNumber(certDays),
+  });
   if (certificateExpiry !== EMPTY_VALUE) services.push({ id: "server-certificate", name: t("systemStatus.serverCertificate"),
-    state: t("systemStatus.serverCertificateExpiry", { date: certificateExpiry }),
+    state: certificateExpiry,
     checked: checkedAt(operations.data?.generated_at_utc, timeZone) });
   const admission = workers?.event_import_authorization_expiry;
   const admissionExpiry = checkedAt(admission?.expires_at_utc, timeZone, { withYear: true });
@@ -498,20 +505,18 @@ export function SystemStatusPage() {
 
   const workerItems = statusServices(workers?.items ?? [], timeZone, workers?.status_problems);
   const healthyWorkers = workerItems.filter((item) => item.healthy).length;
-  const connectedSources = sources.filter((source) => source.connected).length;
+  const counts = setup.isError ? null : agentCounts(collection);
   const primaryStorage = storageRows.find((row) => row.place === "database") ?? storageRows[0];
   const primaryUsedPct = primaryStorage && typeof primaryStorage.total_bytes === "number" && primaryStorage.total_bytes > 0
     && typeof primaryStorage.free_bytes === "number"
     ? Math.min(100, Math.max(0, Math.round(((primaryStorage.total_bytes - primaryStorage.free_bytes) / primaryStorage.total_bytes) * 100)))
     : null;
-  const certTs = workers?.server_certificate_expires_at_utc ? Date.parse(workers.server_certificate_expires_at_utc) : Number.NaN;
-  const certDays = Number.isFinite(certTs) ? Math.floor((certTs - Date.now()) / 86_400_000) : null;
-  const showTelemetryStrip = (canViewOperations && (workerItems.length > 0 || storageRows.length > 0 || certDays !== null)) || sources.length > 0;
+  const showTelemetryStrip = (canViewOperations && (workerItems.length > 0 || storageRows.length > 0 || certDays !== null)) || !!counts?.total;
 
   const versionLine = diagnostics.isError ? <span role="status">{t("systemStatus.versionUnavailable")} <Button onClick={() => void diagnostics.refetch()}>{t("systemStatus.retry")}</Button></span>
       : version ? t(installed === EMPTY_VALUE ? "systemStatus.versionOnly" : "systemStatus.version", { version, date: installed })
       : diagnostics.isPending ? null : t("systemStatus.versionUnavailable");
-  return <section className="sli-ds-report">
+  return <section className="sli-ds-report" data-system-status>
     <PageHeader title={t("shell.adminNav.status")} actions={<>
       {consoleUrl ? <a className="sli-ds-button" href={consoleUrl} target="_blank" rel="noopener noreferrer">{t("systemStatus.serverConsole")}</a> : null}
       <Button disabled={exporting} onClick={() => {
@@ -532,8 +537,8 @@ export function SystemStatusPage() {
         </div>
         <div className="sli-ds-stat-tile">
           <span className="sli-ds-stat-tile__label">{t("flagship.status.agents")}</span>
-          <span className="sli-ds-stat-tile__val" data-tone={sources.length > 0 && connectedSources < sources.length ? "warning" : undefined}>
-            {sources.length > 0 ? `${formatNumber(connectedSources)} / ${formatNumber(sources.length)}` : EMPTY_VALUE}
+          <span className="sli-ds-stat-tile__val" data-tone={counts && counts.online < counts.total ? "warning" : undefined}>
+            {counts ? `${formatNumber(counts.online)} / ${formatNumber(counts.total)}` : t("systemStatus.notCollected")}
           </span>
         </div>
         <div className="sli-ds-stat-tile">
@@ -549,10 +554,10 @@ export function SystemStatusPage() {
             </div>
           ) : null}
         </div>
-        <div className="sli-ds-stat-tile" title={certificateExpiry !== EMPTY_VALUE ? certificateExpiry : undefined}>
+        <div className="sli-ds-stat-tile">
           <span className="sli-ds-stat-tile__label">{t("flagship.status.cert")}</span>
           <span className="sli-ds-stat-tile__val" data-tone={certDays !== null && certDays <= 7 ? "danger" : certDays !== null && certDays <= 30 ? "warning" : undefined}>
-            {certDays !== null ? `${formatNumber(certDays)}d` : EMPTY_VALUE}
+            {certificateExpiry}
           </span>
         </div>
       </section>
@@ -572,7 +577,7 @@ export function SystemStatusPage() {
       ]}/> : null}
     <StatusArea id="status-sources" title={t("systemStatus.sources")} nameLabel={t("systemStatus.computer")} timeLabel={t("systemStatus.lastData")} showDetails
       pending={setup.isPending} retry={sourcesReady ? undefined : setup.refetch} empty={t("systemStatus.noSources")}
-      rows={[...adIssues, ...hosts.map((host) => {
+      rows={[...adIssues, ...overdueSnapshots(health, domains, timeZone), ...hosts.map((host) => {
         const agent = host.eventAgeAgent;
         const sample = agent && ageSamples.get(agent.id);
         const age = sample?.policy_revision === agent?.policy_revision ? validSecurityEventAge(sample, snapshot?.checked_at_utc) : undefined;
@@ -627,8 +632,11 @@ export function SystemStatusPage() {
       retry={operations.isError || !workers || workers.status === "unavailable" ? operations.refetch : undefined}
       empty={t("systemStatus.noServices")} rows={services}/> : null}
     {auditChecks.length ? <StatusArea id="status-audit-checks" title={t("systemStatus.auditChecks")} nameLabel={t("systemStatus.computer")}
-      rows={auditChecks.map((check) => ({ ...check, checked: lastCheck, state: check.check,
-        action: <a className="sli-ds-button" href={check.href}>{check.action}</a>,
+      rows={auditChecks.map((check) => ({ ...check, checked: lastCheck,
+        facts: [{ label: t("systemStatus.auditChecks"), value: <ul>
+          {check.checks.map((label, index) => <li key={index}>{label}</li>)}
+        </ul> }],
+        action: canViewAgents ? <a className="sli-ds-button" href={check.href}>{t("systemStatus.auditOpen")}</a> : null,
       }))}/> : null}
     {canViewOperations ? <section className="sli-ds-home-section" aria-labelledby="status-storage">
       <h2 id="status-storage" className="sli-ds-section-title">{t("operations.page.title")}</h2>

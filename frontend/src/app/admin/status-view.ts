@@ -1,5 +1,5 @@
 import type { AgentCollectionHealth, PasswordDetectionStatus, RuntimeWorker, SetupDomain, SystemStatusProblem } from "../../api/client";
-import { t, type MessageKey } from "../../i18n";
+import { pluralKey, t, type MessageKey } from "../../i18n";
 import { ru } from "../../i18n/ru";
 import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
@@ -166,39 +166,73 @@ function detectionName(rule: string) {
   return label && !/\{\w+\}/u.test(label) ? label : t("systemStatus.auditChecks");
 }
 
+const auditCauses: Record<string, MessageKey> = {
+  managed_by_gpo: "systemStatus.auditPolicy", missing: "systemStatus.auditOff",
+  unavailable: "agents.auditPlan.unavailable", conflict: "agents.auditPlan.conflict",
+  access_denied: "agents.auditPlan.access_denied", unsupported: "systemStatus.auditUnavailable",
+  read_error: "systemStatus.auditReadError",
+};
+
 export function statusAuditChecks(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[]) {
-  const archived = new Set(domains.filter((domain) => domain.is_archived).map((domain) => domain.fqdn.toLowerCase()));
-  return (health?.items ?? []).filter((agent) => !agent.domains.length || !agent.domains.every((domain) => archived.has(domain.toLowerCase())))
-    .flatMap((agent) => {
-      const missing = missingAudit(agent);
-      const checks = new Set(missing.flatMap((row) => [...(row.detections ?? []).map(String), ...(row.domain_changes ? ["domain"] : [])]));
-      const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
-      const href = `/app/agents?agent_id=${encodeURIComponent(agent.id)}&configure=audit`;
-      const legacy = [...checks].filter(check => !agent.dc_detection_gaps || check === "domain").map((check) => ({ id: `${agent.id}:${check}`, name,
-        check: check === "domain" ? t("agents.auditDomainChanges") : auditDetectionName(Number(check)),
-        action: t("systemStatus.auditEnable", { name }), href }));
-      if (["disabled", "paused"].includes(agent.state)) return legacy;
-      const covered = new Set<string>();
-      const gaps = (agent.dc_detection_gaps ?? []).map(gap => {
-        const bySetting = new Map<string, number[]>();
-        for (const input of gap.missing) {
-          covered.add(input.name);
-          const ids = bySetting.get(input.name) ?? [];
-          ids.push(input.event_id);
-          bySetting.set(input.name, ids);
-        }
-        const events = [...bySetting].map(([setting, ids]) => {
-          const label = setting === "unavailable" ? t("systemStatus.auditUnavailable") : auditPlanLabel(setting);
-          return `${ids.join(", ")} (${label})`;
-        }).join(" · ");
-        return { id: `${agent.id}:${gap.rule}`, name, href, action: t("systemStatus.auditOpen", { name }),
-          check: t("systemStatus.auditMissingEvents", { rule: detectionName(gap.rule), events }) };
-      });
-      return [...legacy, ...gaps, ...(agent.audit_plan_issues ?? []).filter(issue => !covered.has(issue.name)).map((issue) => ({
-        id: `${agent.id}:${issue.group}:${issue.name}`, name, href, action: t("systemStatus.auditOpen", { name }),
-        check: [issue.group, issue.name, issue.state].map(auditPlanLabel).join(" · "),
-      }))];
+  return activeSourceAgents(health, domains).flatMap(agent => {
+    if (["disabled", "paused"].includes(agent.state)) return [];
+    const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
+    const href = `/app/agents?agent_id=${encodeURIComponent(agent.id)}&configure=audit`;
+    const groups = new Map<string, Map<string, string>>();
+    const add = (cause: string, id: string, label: string) => {
+      const checks = groups.get(cause) ?? new Map<string, string>();
+      checks.set(id, label);
+      groups.set(cause, checks);
+    };
+    const missing = missingAudit(agent);
+    for (const row of missing) {
+      const cause = row.state === "managed_by_gpo" ? row.state : "missing";
+      if (!agent.dc_detection_gaps) for (const number of row.detections ?? []) {
+        const label = auditDetectionName(number).replace(/^\d+\. /, "");
+        add(cause, String(number), label === EMPTY_VALUE ? t("systemStatus.auditCheck") : label);
+      }
+      if (row.domain_changes) add(cause, "domain", t("agents.auditDomainChanges"));
+    }
+    const covered = new Set<string>();
+    for (const gap of agent.dc_detection_gaps ?? []) {
+      for (const input of gap.missing) {
+        covered.add(input.name);
+        const cause = input.cause ?? agent.audit_plan_issues?.find(issue => issue.name === input.name)?.state
+          ?? missing.find(row => row.subcategory === input.name)?.state ?? "missing";
+        add(cause, gap.rule, detectionName(gap.rule));
+      }
+    }
+    for (const issue of agent.audit_plan_issues ?? []) {
+      if (covered.has(issue.name)) continue;
+      const label = auditPlanLabel(issue.name);
+      add(issue.state, issue.name, label === issue.name && /[_/]/.test(label) ? auditPlanLabel(issue.group) : label);
+    }
+    return [...groups].map(([cause, checks]) => ({
+      id: `${agent.id}:${cause}`, name, href, checks: [...checks.values()],
+      state: [t(Object.hasOwn(auditCauses, cause) ? auditCauses[cause] : "systemStatus.auditUnavailable"),
+        pluralKey("systemStatus.auditCount", checks.size)].join(" · "),
+    }));
+  });
+}
+
+export function overdueSnapshots(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[], timeZone: string) {
+  if (!health || health.diagnostics || health.state === "unavailable") return [];
+  const now = Date.parse(health.checked_at_utc);
+  return activeSourceAgents(health, domains).flatMap(agent => agent.modules.flatMap(module => {
+    if (module.module_id !== "sli.ad-snapshot" && module.module_id !== "sli.gpo-snapshot") return [];
+    const source = t(module.module_id === "sli.ad-snapshot" ? "systemStatus.directory" : "systemStatus.collect.gpo");
+    return module.channels.flatMap(channel => {
+      const period = channel.snapshot_period_seconds;
+      const last = channel.gpo_observed_at ?? channel.last_packet_at;
+      if (!last || !period || ["paused", "disabled", "unknown"].includes(channel.state)) return [];
+      const elapsed = now - Date.parse(last);
+      if (!Number.isFinite(elapsed) || elapsed <= period * 1000) return [];
+      const minutes = Math.floor(elapsed / 60000);
+      const age = t("systemStatus.gap.hours", { hours: Math.floor(minutes / 60), minutes: minutes % 60 });
+      return [{ id: `${agent.id}:${module.module_id}`, name: agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer"),
+        state: t("systemStatus.snapshotAge", { module: source, age }), checked: formatDateTime(last, timeZone, { withYear: false }) }];
     });
+  }));
 }
 
 function activeSourceAgents(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[]) {

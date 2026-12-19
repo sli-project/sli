@@ -316,6 +316,14 @@ describe("AppShell", () => {
     expect(within(nav).getAllByRole("link").filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.getAttribute("href"))).toEqual([path.startsWith("/admin/plugins/") ? path : "/settings"]);
   });
 
+  it.each(["en", "ru"] as const)("offers a way back to Problems on an unknown admin page (%s)", async locale => {
+    setLocaleQuiet(locale);
+    await renderShell("/admin/updates");
+    const main = within(screen.getByRole("main"));
+    expect(main.getByRole("heading", { name: locale === "ru" ? "404 · Страница не найдена" : "404 · Page not found" })).toBeTruthy();
+    expect(main.getByRole("link", { name: locale === "ru" ? "Проблемы" : "Problems" }).getAttribute("href")).toBe("/");
+  });
+
   it.each([...placeholderPages, ["/admin/status"], ["/plugins"]])("keeps a direct visit to %s denied without admin grants", async (path) => {
     await renderShell(path);
     const main = screen.getByRole("main");
