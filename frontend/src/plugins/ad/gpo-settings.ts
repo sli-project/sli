@@ -83,7 +83,14 @@ const account = (row: Setting) => row.category === "Account Policy" || row.categ
 
 function formatValue(value?: string, format?: DisplayFormat): string | undefined {
   if (!value) return undefined;
-  const flag = value.toLowerCase();
+  const flag = value.trim().toLowerCase();
+  if (format === "day" && /^(?:-1|never|unlimited)$/i.test(flag)) return t("reports.values.never");
+  if (!format && /^(true|false)$/.test(flag))
+    return t(flag === "true" ? "entities.profile.yes" : "entities.profile.no");
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value))) {
+    if (value.startsWith("9999-12-31")) return t("reports.values.never");
+    return new Intl.DateTimeFormat(getLocale(), { dateStyle: "long", timeZone: "UTC" }).format(new Date(value));
+  }
   if ((format === "flag" || format === "inverted") && /^(true|false|0|1)$/.test(flag)) {
     const enabled = (flag === "true" || flag === "1") !== (format === "inverted");
     return t(enabled ? "reports.gpo.configured_enabled" : "reports.gpo.configured_disabled");
@@ -93,6 +100,10 @@ function formatValue(value?: string, format?: DisplayFormat): string | undefined
   if (!Number.isSafeInteger(quantity)) return value;
   const units = (value: number, unit: "day" | "hour" | "minute" | "second") =>
     formatNumber(value, { style: "unit", unit, unitDisplay: "short" });
+  if (quantity && (format === "seconds" || format === "minute" || format === "hour")) {
+    const perDay = format === "seconds" ? 86400 : format === "minute" ? 1440 : 24;
+    if (quantity % perDay === 0) return units(quantity / perDay, "day");
+  }
   if (format === "seconds") {
     const minutes = Math.floor(quantity / 60);
     const seconds = quantity % 60;
@@ -156,7 +167,8 @@ export function displaySetting(row: Setting) {
   const format = known?.[1] ?? (name?.toLowerCase() === "boolean" ? "flag" : undefined);
   const principals = row.category === "User Rights Assignment" && rawValue && !masked
     ? [...new Set(rawValue.split(/\r?\n/).map((principal) => principal.trim()).filter(Boolean))] : [];
-  const displayValue = key === "purpose" && value === efsRecoveryPurposeOid
+  const displayValue = key === "maximumpasswordage" && value === "0" ? t("reports.values.never")
+    : key === "purpose" && value === efsRecoveryPurposeOid
     ? t("reports.gpo.security.efs") : key === "purpose" && /^\d+(?:\.\d+)+$/.test(value ?? "") ? undefined : value;
   return { ...row, category, setting_name: known ? t(known[0]) : certificate ? t(certificate) : settingName || category, path, principals,
     value_display: masked ? t(registry ? "reports.gpo.masked_registry" : "reports.gpo.masked_setting")

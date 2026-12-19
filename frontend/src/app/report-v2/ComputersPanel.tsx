@@ -106,8 +106,8 @@ export function computerInventoryColumns(columns: ReportColumnDto[], timeZone: s
             }}>{label}</button>}
             {matchesDns && dns ? <small className="sli-ds-muted">{matchText(dns, q)}</small> : null}</>;
         } },
-        computer_type: { label: t("reports.ad.computers.role"), render: (row) => computerRole(row.computer_type) },
-        operating_system: { render: (row) => computerOs(row) ?? dash() },
+        computer_type: { label: t("reports.ad.computers.role"), render: (row) => row.computer_type === "unknown" ? t("reports.v2.ad.computers.v6.params.type.options.unknown") : computerRole(row.computer_type) },
+        operating_system: { render: (row) => computerOs(row) ?? t("reports.ad.state.not_collected") },
         last_logon_utc: { label: t("reports.computers.last_logon"),
           render: (row) => computerLastLogon(row, (stamp) => formatZonedDateTime(stamp, timeZone)) },
         ip_addresses: { label: t("reports.computers.dns"), render: (row) => {

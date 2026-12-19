@@ -112,8 +112,13 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
                    encode(s.payload_sha256,'hex') as payload_sha256,snap.payload_json::text as payload,snap.{scope}::text as scope,
                    $3 and exists(select 1 from ad_snapshot_manifest_sources member
                        where member.manifest_id=m.manifest_id and member.family='ad_context_base') as has_directory_context
-            from domains d left join lateral(select manifest_id,coverage_state from ad_snapshot_manifests where domain_id=d.id
-                order by slot_start_utc desc,manifest_id desc limit 1) m on true
+            from domains d left join lateral(
+                select latest.manifest_id, latest.coverage_state
+                from (select manifest_id, coverage_state from ad_snapshot_manifests where domain_id=d.id
+                      order by slot_start_utc desc fetch first 1 row with ties) latest
+                left join ad_snapshot_manifest_sources member on member.manifest_id=latest.manifest_id and member.family=$2
+                order by member.observed_at_utc desc nulls last, latest.manifest_id desc limit 1
+            ) m on true
             left join ad_snapshot_manifest_sources s on s.manifest_id=m.manifest_id and s.family=$2
             left join {table} snap on snap.domain_id=d.id and snap.{identifier}::text=s.source_id and snap.payload_sha256=s.payload_sha256
             where d.id=any($1) order by d.id
@@ -425,8 +430,16 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         result["coverage"]!["population"]=allRows.Count;
         result["summary"] = Obj(new { total_computers = allRows.Count });
         result["metrics"]=ComputerMetrics(allRows);
+        var enabled = allRows.Where(row => AdInventoryRows.Bool(row["enabled"]) == true).ToArray();
+        result["coverage"]!["agents"] = Obj(new {
+            enabled = enabled.Length,
+            installed = enabled.Count(row => row["sli_agent"].Text("state") == "installed"),
+            silent = enabled.Count(row => row["sli_agent"].Text("state") == "silent"),
+            absent = enabled.Count(row => row["sli_agent"].Text("state") == "absent"),
+            roles = enabled.GroupBy(row => row.Text("computer_type")).Select(group => new { role = group.Key, count = group.Count() })
+        });
         foreach (var (key, field) in new[] { ("type", "computer_type"), ("enabled", "account_state") })
-            result["filter_options"]![key] = Array(allRows.GroupBy(row => row.Text(field)).Where(group => group.Key is not null && (key != "type" || group.Key != "unknown"))
+            result["filter_options"]![key] = Array(allRows.GroupBy(row => row.Text(field)).Where(group => group.Key is not null)
                 .Select(group => new { value = group.Key, label = group.Key, count = group.Count() }));
         var activityParameter = AdV2Endpoints.Definitions[request.Key]!["declaration"]!["params"]!.AsArray()
             .OfType<JsonObject>().Single(parameter => parameter.Text("key") == "activity");

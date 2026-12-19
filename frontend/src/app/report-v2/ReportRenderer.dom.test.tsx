@@ -148,7 +148,7 @@ it.each([
   expect(within(panel).getByRole("link", { name: basis.title }).getAttribute("href")).toBe(basis.url);
   expect(table.querySelector("details, tr[data-detail]")).toBeNull();
   const header = container.querySelector("header")!;
-  const time = within(header).getByText(locale === "ru" ? /^Данные на / : /^Data as of /);
+  const time = within(header).getByText(locale === "ru" ? /^Данные AD на / : /^AD data as of /);
   expect(time.getAttribute("datetime")).toBe(observedAt);
   expect(header.textContent).not.toMatch(/Incomplete data|Data is stale|Неполные данные|Данные устарели/);
   expect(header.querySelector(".sli-ds-header__snapshot-status")).toBeNull();

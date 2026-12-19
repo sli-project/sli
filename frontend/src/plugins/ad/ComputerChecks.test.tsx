@@ -119,7 +119,9 @@ it.each(["ru", "en"] as const)("omits missing assessments and removes data comme
   expect(container.querySelector(".sli-ds-review-list__heading")?.textContent).toBe([
     "severity", "title", "status_text", "new_count", "total",
   ].map((key) => t(`reports.ad.checks.column.${key}` as Parameters<typeof t>[0])).join(""));
-  expect(container.textContent).not.toMatch(/Не оценено|Not evaluated|Компьютер может попадать|A computer may/);
+  expect(summary.textContent).toContain(check.status_text);
+  expect(summary.textContent).not.toContain("2026");
+  expect(container.textContent).not.toMatch(/Компьютер может попадать|A computer may/);
   expect(container.textContent).not.toContain("Synthetic removed limitation");
   expect(screen.queryByText(t("reports.passport.more"))).toBeNull();
   expect(container.querySelectorAll(".sli-ds-state--banner, .sli-ds-callout")).toHaveLength(0);
@@ -176,7 +178,8 @@ it("opens inventory in the same domain without a preselected computer and search
   expect(requests.at(-1)?.get("q")).toBe("example");
   expect(requests.at(-1)?.get("cursor")).toBeNull();
   expect(requests.every((request) => (request.get("domain") ?? request.get("domain_id")) === "8")).toBe(true);
-  expect(screen.queryByRole("columnheader", { name: "ОС" })).toBeNull();
+  expect(screen.getByRole("columnheader", { name: "ОС" })).toBeTruthy();
+  expect(screen.getByText(t("reports.ad.state.not_collected"))).toBeTruthy();
 });
 
 it("retains cursor pagination on inventory and never shows another tab's rows", async () => {
@@ -273,8 +276,10 @@ it("does not infer a complete review from zeros in a partial computer result", (
 it("shows server filter counts and reloads the inventory with the selected role", async () => {
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?domain_id=8&tab=computers");
   respond = (params) => page({ state: "ok", items: [{ ...host, display_name: params.has("type") ? "synthetic-matching-host" : host.display_name }],
+    coverage: { agents: { enabled: 43, installed: 1, silent: 0, absent: 42 } },
     filter_options: { type: [{ value: "domain_controller", label: "Controller", count: 4 }] } });
   show();
+  expect(await screen.findByText("1/43")).toBeTruthy();
   await chooseOption(await screen.findByLabelText("Тип", { selector: "button" }), "domain_controller");
   expect(screen.getByLabelText("Тип", { selector: "button" }).textContent).toContain("Контроллер домена (4)");
   await screen.findByRole("button", { name: "synthetic-matching-host" });
@@ -378,7 +383,7 @@ it.each(["en", "ru"] as const)("shows a local account with either domain scope i
   window.history.replaceState(null, "", "/app/report/ad.computers.v6?nav_view=logons&domain=9");
   show({ reportKey: logons.key });
   const row = await screen.findByRole("row", { name: /TEST-PC21/ });
-  const label = locale === "en" ? "Not in a domain" : "Вне домена";
+  const label = locale === "en" ? "No AD match" : "Не сопоставлен с AD";
   expect(within(row).getByRole("cell", { name: label })).toBeTruthy();
   expect(requests[0].get("domain")).toBe("9");
   fireEvent.click(row);

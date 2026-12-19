@@ -89,7 +89,9 @@ internal static class AdReviewChecks
         long entityFilter = request.Params.Int("entity_id");
         if(request.Params.Text("check") is {} requested&&!Templates[kind]!.AsObject().ContainsKey(requested))throw new AdInputException("report_check_invalid");
         var matched=Templates[kind]!.AsObject().ToDictionary(p=>p.Key,_=>new List<JsonObject>());var unknown=matched.Keys.ToDictionary(k=>k,_=>0);int population=0;
-        int noAgentPopulation = 0;
+        int noAgentAssessed = 0;
+        int enabledAccounts = 0, disabledAccounts = 0, privilegedAccounts = 0;
+        var privilegedGroups = new Dictionary<(long Domain, string Sid), (string Name, int Count)>();
         var oldCounts=matched.Keys.ToDictionary(k=>k,_=>0);var baseCounts=matched.Keys.ToDictionary(k=>k,_=>0);
         var matchedIdentities=matched.Keys.ToDictionary(k=>k,_=>new HashSet<(long,string)>());var baseIdentities=matched.Keys.ToDictionary(k=>k,_=>new HashSet<(long,string)>());
         var oldKnown=matched.Keys.ToDictionary(k=>k,_=>true);var baseKnown=matched.Keys.ToDictionary(k=>k,_=>true);
@@ -187,10 +189,25 @@ internal static class AdReviewChecks
                 population++;var at=source.Time("observed_at_utc");string identity=Identity(raw);var related=Related(raw,users,source.Int("domain_id"),eventIndex);
                 var computer = PrepareComputer(raw, source, false);
                 bool inInventory = inventoryIdentities?.Contains(identity) != false;
-                if (computer is not null && inInventory && AdInventoryRows.Bool(computer["enabled"]) != false) noAgentPopulation++;
                 var assessments=Evaluate(users,raw,at,before.GetValueOrDefault(identity),Complete(previous,users),related,exceptions,computer);
                 if (accountRows)
                 {
+                    if (AdInventoryRows.Bool(raw["enabled"]) == true) enabledAccounts++;
+                    if (AdInventoryRows.Bool(raw["enabled"]) == false) disabledAccounts++;
+                    if (fieldsPrivilege && raw["memberships"]?["effective"] is JsonArray memberships)
+                    {
+                        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var group in memberships.OfType<JsonObject>())
+                        {
+                            if (group.Text("sid") is not { } sid || group.Text("name") is not { } name ||
+                                !System.Text.RegularExpressions.Regex.IsMatch(sid,
+                                    @"\AS-1-5-(?:21-\d+-\d+-\d+-(?:512|518|519|520)|32-(?:544|548|549|550|551))\z",
+                                    System.Text.RegularExpressions.RegexOptions.IgnoreCase) || !seen.Add(sid)) continue;
+                            var key = (source.Int("domain_id"), sid.ToUpperInvariant());
+                            privilegedGroups[key] = (name, privilegedGroups.GetValueOrDefault(key).Count + 1);
+                        }
+                        if (seen.Count > 0) privilegedAccounts++;
+                    }
                     var privileged = fieldsPrivilege && AdInventoryRows.Privileged(raw);
                     var reasons = assessments.Where(pair => pair.Value == true &&
                         (pair.Key != "password_never_expires" || assessments["privileged_password_never_expires"] != true)).Select(pair =>
@@ -227,7 +244,11 @@ internal static class AdReviewChecks
                 }
                 foreach(var (key,value) in assessments)
                 {
-                    if (key == "no_sli_agent" && !inInventory) continue;
+                    if (key == "no_sli_agent")
+                    {
+                        if (!inInventory || AdInventoryRows.Bool(computer?["enabled"]) == false) continue;
+                        if (AdInventoryRows.Bool(computer?["enabled"]) == true && value.HasValue) noAgentAssessed++;
+                    }
                     if(value is null){unknown[key]++;unassessed.Add((source.Int("domain_id"),identity));continue;}if(value!=true)continue;
                     affected.Add((source.Int("domain_id"),identity));
                     matchedIdentities[key].Add((source.Int("domain_id"),identity));
@@ -251,15 +272,15 @@ internal static class AdReviewChecks
             if (entityFilter > 0 && matched[key].Count == 0) continue;
             var row=(JsonObject)template!.DeepClone();row["id"]=kind+":"+key;row["key"]=key;row["section"]=row.Text("severity")=="low"?"hygiene":"review";
             bool uncertain=missing||unknown[key]>0||key=="no_sli_agent"&&computerInventoryTruncated;
-            int checkPopulation = key == "no_sli_agent" ? noAgentPopulation : population;
-            int? total=checkPopulation-unknown[key]>0||matched[key].Count>0||allComplete&&!uncertain?matched[key].Count:null;
+            int assessed = key == "no_sli_agent" ? noAgentAssessed : population - unknown[key];
+            int? total=assessed>0||matched[key].Count>0||allComplete&&!uncertain?matched[key].Count:null;
             if (key == "no_sli_agent" && total == 0 && (uncertain || !allComplete)) total = null;
             int? old=oldKnown[key]&&!uncertain?oldCounts[key]:null;int? delta=old.HasValue?matched[key].Count-old.Value:null;
             string status=delta is null?total is null?"not_evaluated":"no_comparison":delta>0?"new":delta<0?"decreased":"unchanged";
             row["total"]=total;row["new_count"]=baseKnown[key]&&!uncertain?JsonValue.Create(matchedIdentities[key].Except(baseIdentities[key]).Count()):null;row["previous_total"]=old;row["delta"]=delta;row["status"]=status;
             var envelope=Message("status."+status,Math.Abs(delta??0));row["status_text"]=envelope["text"]!.DeepClone();row["presentation_messages"]!["status_text"]=envelope;
             foreach(var (field,code) in new[]{("severity_text","severity."+row.Text("severity")),("section_text",row.Text("severity")=="low"?"hygiene":"tab")}){var msg=Message(code);row[field]=msg["text"]!.DeepClone();row["presentation_messages"]![field]=msg;}
-            row["not_evaluated_count"]=missing?null:JsonValue.Create(unknown[key]);row["assessed_count"]=checkPopulation-unknown[key];row["is_lower_bound"]=!allComplete||uncertain;row["objects"]=Array(request.Params.Text("check")==key?matched[key]:matched[key].Take(3));row["remaining_objects"]=Math.Max(0,matched[key].Count-3);row["last_seen_utc"]=matched[key].Select(o=>o.Text("observed_at_utc")).Order().LastOrDefault();row["change"]=matched[key].Select(o=>o["change"]).Where(o=>o is not null).OrderBy(o=>o!.Text("at_utc")).LastOrDefault()?.DeepClone();rows.Add(row);
+            row["not_evaluated_count"]=missing?null:JsonValue.Create(unknown[key]);row["assessed_count"]=assessed;row["is_lower_bound"]=!allComplete||uncertain;row["objects"]=Array(request.Params.Text("check")==key?matched[key]:matched[key].Take(3));row["remaining_objects"]=Math.Max(0,matched[key].Count-3);row["last_seen_utc"]=matched[key].Select(o=>o.Text("observed_at_utc")).Order().LastOrDefault();row["change"]=matched[key].Select(o=>o["change"]).Where(o=>o is not null).OrderBy(o=>o!.Text("at_utc")).LastOrDefault()?.DeepClone();rows.Add(row);
         }
         if(!accountRows && request.Params.Text("check") is {} check)rows=matched[check];
         rows=rows.OrderBy(r=>r.Text("severity") switch{"high"=>0,"medium"=>1,_=>2}).ThenByDescending(r=>r.Int("new_count")).ThenByDescending(r=>r.Int("total")).ThenBy(r=>r.Text("id"),StringComparer.Ordinal).ToList();
@@ -268,6 +289,17 @@ internal static class AdReviewChecks
         coverage["events_truncated"]=eventRead.Truncated;coverage["os_support_policy_version"]="microsoft-lifecycle-2026-10-16";
         if (accountRows)
         {
+            coverage["enabled_accounts"] = enabledAccounts;
+            coverage["disabled_accounts"] = disabledAccounts;
+            if (fieldsPrivilege)
+            {
+                coverage["tier0_accounts"] = privilegedAccounts;
+                coverage["tier0_groups"] = Array(privilegedGroups.OrderByDescending(pair => pair.Value.Count)
+                    .ThenBy(pair => pair.Value.Name).Take(5).Select(pair => new {
+                        name = request.QualifyNames ? UseDomain(sources.First(s => s.Int("domain_id") == pair.Key.Domain).Text("fqdn"),
+                            pair.Key.Domain, pair.Value.Name) : pair.Value.Name, count = pair.Value.Count
+                    }));
+            }
             var resultAccounts = AdV2Store.Result(request.Key, state == "ok" && accounts.Count == 0 ? "empty" : state, coverage: coverage);
             resultAccounts["filter_options"]!["check"] = Array(Templates[kind]!.AsObject()
                 .Where(pair => accountCounts.ContainsKey(pair.Key)).OrderBy(pair => SeverityOrder(pair.Value.Text("severity")))
@@ -281,6 +313,8 @@ internal static class AdReviewChecks
         var result=AdV2Store.Result(request.Key,state,rows,coverage);AdV2Store.Page(result,request,rows);result["collections"]!["checks"]=result["items"]!.DeepClone();
         return result;
     }
+
+    static string UseDomain(string? name, long id, string login) => $"{name ?? id.ToString(System.Globalization.CultureInfo.InvariantCulture)}\\{login}";
 
     static JsonObject ReviewAccount(JsonObject raw, JsonObject source, bool qualifyNames, string identity, DateTimeOffset at)
     {
@@ -303,7 +337,6 @@ internal static class AdReviewChecks
             .Select(group => group?.ToString()).Where(group => !string.IsNullOrWhiteSpace(group)).Distinct(StringComparer.OrdinalIgnoreCase));
         return row;
 
-        static string UseDomain(string? name, long id, string login) => $"{name ?? id.ToString(System.Globalization.CultureInfo.InvariantCulture)}\\{login}";
     }
     static bool Complete(JsonObject? source,bool users)
     {
