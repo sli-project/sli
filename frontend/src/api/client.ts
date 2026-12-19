@@ -130,6 +130,7 @@ export type AgentItem = {
   dc_auth_smb_v1?: boolean;
   dc_dpapi_audit_v1?: boolean;
   dc_adws_v1?: boolean;
+  admin_events_v1?: boolean;
   dc_dpapi_backup_key_v1?: boolean;
   dc_certificate_templates_v1?: boolean;
   dc_firewall_audit_v1?: boolean;

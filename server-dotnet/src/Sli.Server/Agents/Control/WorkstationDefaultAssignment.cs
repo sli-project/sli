@@ -16,6 +16,43 @@ internal static class WorkstationDefaultAssignment
         && agent["collection_policy"]?["state"]?.ToString() == "active"
         && AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), WorkstationsModule.ModuleId) is null;
 
+    // Upgrade only a server-issued default, never a manually reduced profile.
+    internal static bool LegacyDefault(JsonObject config)
+    {
+        if (config["allow_event_ids"] is not JsonArray ids || ids.Count != WorkstationJournalAdmission.LegacyEventIds.Length)
+            return false;
+        var previous = AgentModuleAssignmentRules.NormalizeWorkstation(new JsonObject
+        {
+            ["policy_revision"] = config["policy_revision"]?.DeepClone()
+        }, true, WorkstationJournalAdmission.LegacyEventIds);
+        return JsonNode.DeepEquals(previous, config);
+    }
+
+    internal static async Task<bool> UpgradeAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonObject agent,
+        IAgentControlAudit audit, CancellationToken ct)
+    {
+        if (agent["machine_role"]?.ToString() != "workstation" || agent["collection_policy"]?["state"]?.ToString() != "active"
+            || agent["rights_probe"]?["windows_product_type"]?.ToString() != "WinNT" || agent["template_id"] is not null
+            || AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), WorkstationsModule.ModuleId)
+                is not JsonObject module || module["enabled"]?.GetValue<bool>() != true
+            || module["config"] is not JsonObject config || !LegacyDefault(config)
+            || !await WorkstationJournalAdmission.AdminAsync(db, tx, ct)) return false;
+        await using var check = new NpgsqlCommand("""
+            select actor=@actor or actor like 'enrollment:%' from sli_agent_audit
+            where target=@agent and action='module_assign' and details->>'module_id'='sli.workstations'
+            order by id desc limit 1
+            """, db, tx);
+        check.Parameters.AddWithValue("actor", Actor);
+        check.Parameters.AddWithValue("agent", agent["id"]!.ToString());
+        if (await check.ExecuteScalarAsync(ct) is not true) return false;
+        await new AgentModuleAssignmentService(audit).AssignAsync(db, tx, JsonSerializer.SerializeToElement(new
+        {
+            agent_id = agent["id"], expected_revision = agent["policy_revision"], module_id = WorkstationsModule.ModuleId,
+            enabled = true, config = new { allow_event_ids = WorkstationJournalAdmission.EventIds }
+        }), Actor, ct, upgradeDefault: true);
+        return true;
+    }
+
     // Enrollment and authenticated check-in both own the agent row. Use the same
     // assignment transaction and grant checks as an operator-initiated enable.
     internal static async Task<bool> ReconcileAsync(NpgsqlConnection db, NpgsqlTransaction tx, Guid agent,

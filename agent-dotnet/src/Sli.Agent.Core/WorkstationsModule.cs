@@ -12,7 +12,8 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
     public static readonly string[] Channels = ["Security", "System", "Microsoft-Windows-Windows Defender/Operational",
         "Microsoft-Windows-TaskScheduler/Operational", "Microsoft-Windows-DriverFrameworks-UserMode/Operational", "Microsoft-Windows-Kernel-PnP/Configuration", "Microsoft-Windows-PowerShell/Operational"];
     public static readonly string[] FirewallChannels = [.. Channels, DcFirewallAudit.Channel];
-    public static readonly int[] DefenderIds = [1116, 1117, 1118, 1119, 5001, 5007, 5010, 5012, 5013];
+    public static readonly int[] LocalAccountIds = [4720, 4722, 4725, 4726, 4781];
+    public static readonly int[] DefenderIds = [1116, 1117, 1118, 1119, 5001, 5004, 5007, 5010, 5012, 5013];
     public static readonly int[] AppIds = WorkstationAppControl.JournalLogs.SelectMany(log => log.Ids).ToArray();
     public static readonly int[] AdditionalIds = [1116, 1117, 1118, 1119, 5007, 5013, .. AppIds];
     public static bool MatchesProtection(int id, string channel, string provider) =>
@@ -38,12 +39,12 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
         "Microsoft-Windows-TaskScheduler", "Microsoft-Windows-DriverFrameworks-UserMode", "Microsoft-Windows-Kernel-PnP", "Microsoft-Windows-PowerShell",
         DcFirewallAudit.OperationalProvider, .. WorkstationAppControl.JournalLogs.Select(log => log.Provider)];
     public static readonly int[][] ChannelEvents = [[1102,4624,4625,4634,4647,4688,4697,4698,4699,4700,4701,4702,4732,4733,4719,6416,
-            .. HostIntegrityAudit.EventIds, .. WorkstationSessions.EventIds, .. DcFirewallAudit.SecurityIds],
+            .. LocalAccountIds, .. HostIntegrityAudit.EventIds, .. WorkstationSessions.EventIds, .. DcFirewallAudit.SecurityIds],
         [7036,7040,7045], DefenderIds, [106,140,141,142], [2003,2100,2101], [400,410,420], [4104], DcFirewallAudit.OperationalIds, .. WorkstationAppControl.JournalLogs.Select(log => log.Ids)];
     public static readonly IReadOnlyDictionary<string, int[]> FamilyEvents = new Dictionary<string, int[]>
     {
         ["logons"] = [4624,4625,4634,4647, .. WorkstationSessions.EventIds], ["processes"] = [4688], ["usb"] = [6416,2003,2100,2101,400,410,420],
-        ["local_admins"] = [4732,4733], ["protection"] = [1102,7036,7040,4104,4697,4698,4699,4700,4701,4702,4719,7045, .. DefenderIds, .. AppIds,106,140,141,142,
+        ["local_admins"] = [4732,4733, .. LocalAccountIds], ["protection"] = [1102,7036,7040,4104,4697,4698,4699,4700,4701,4702,4719,7045, .. DefenderIds, .. AppIds,106,140,141,142,
             .. HostIntegrityAudit.EventIds, .. DcFirewallAudit.EventIds],
     };
 
@@ -68,7 +69,7 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
     }
 
     internal bool EventEnabled(int id, string family) => FamilyEnabled(family)
-        && (!HostIntegrityAudit.EventIds.Contains(id) && !WorkstationSessions.EventIds.Contains(id) && !WorkstationFirewall.IsEvent(id) && !AdditionalIds.Contains(id)
+        && (!LocalAccountIds.Contains(id) && id != 5004 && !HostIntegrityAudit.EventIds.Contains(id) && !WorkstationSessions.EventIds.Contains(id) && !WorkstationFirewall.IsEvent(id) && !AdditionalIds.Contains(id)
             || Value["allow_event_ids"] is JsonArray)
         && (!DcFirewallAudit.OperationalIds.Contains(id) || WorkstationFirewall.HasOperationalBookmark(Value))
         && MatchesEventFilter(Value, id)
@@ -79,6 +80,7 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
         && (filter?["deny_event_ids"] is not JsonArray deny || !deny.Any(item => item!.GetValue<int>() == id));
 
     public bool EventEnabledForIntegrity(int id) => HostIntegrityAudit.EventIds.Contains(id) && EventEnabled(id, "protection");
+    public bool DefenderEnabled(int id) => DefenderIds.Contains(id) && EventEnabled(id, "protection");
     public bool SessionEnabled(int id) => WorkstationSessions.EventIds.Contains(id) && EventEnabled(id, WorkstationSessions.Family);
     public bool FirewallEventEnabled(int id) => WorkstationFirewall.IsEvent(id) && EventEnabled(id, WorkstationFirewall.Family);
     public bool UsesFirewallWire => WorkstationFirewall.HasOperationalBookmark(Value) || DcFirewallAudit.SecurityIds.Any(FirewallEventEnabled);

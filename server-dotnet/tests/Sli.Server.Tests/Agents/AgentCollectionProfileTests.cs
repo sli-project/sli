@@ -63,7 +63,7 @@ public sealed class AgentCollectionProfileTests
                 ["dc_audit_groups"] = JsonSerializer.SerializeToNode(DcAuditPlan.CoreGroups) },
         };
         AgentPolicy Receive(bool current) => AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false,
-            dcAuditClientV1: current, optionalLogs: current, dcLdapAuditClientV1: current, dcCertificatesClientV1: current, ntlm: current, netlogonEvents: current), Host.ToString(), catalog);
+            dcAuditClientV1: current, optionalLogs: current, dcLdapAuditClientV1: current, dcCertificatesClientV1: current, ntlm: current, netlogonEvents: current, adminEvents: current), Host.ToString(), catalog);
         var original = modules.ToJsonString();
         var legacy = AdDcConfig.Parse(Assert.IsType<JsonObject>(Receive(false).AdDc), catalog);
         Assert.Equal(DcCursor.Channels, legacy.RotationChannels);
@@ -74,6 +74,7 @@ public sealed class AgentCollectionProfileTests
         Assert.Empty(ids.Intersect(new[] { 1058, 1988, 2042, 2087, 2088, 2095, 2213, 4012, 4602, 4604, 4930, 6144, 6145,
             513, 514, 515, 516, 517, 518, 519, 520, 10031, 10043, 10044 }));
         Assert.Empty(ids.Intersect(DcAuditPlan.NtlmEvents));
+        Assert.Empty(ids.Intersect(DcAuditPlan.ShareIds));
         Assert.DoesNotContain(4773, ids);
         Assert.DoesNotContain(ids, DcAuditPlan.ExplicitEventIds.Contains);
         var currentConfig = AdDcConfig.Parse(Receive(true).AdDc, catalog);
@@ -261,6 +262,11 @@ public sealed class AgentCollectionProfileTests
     [InlineData(4794,true,true)]
     [InlineData(5137,true,true)]
     [InlineData(5141,true,true)]
+    [InlineData(5142,true,true)]
+    [InlineData(5143,true,true)]
+    [InlineData(5144,true,true)]
+    [InlineData(5140,false,false)]
+    [InlineData(5145,false,false)]
     [InlineData(4634,true,true)]
     [InlineData(4772,false,false)]
     [InlineData(4663,false,false)]

@@ -114,6 +114,15 @@ internal static class AgentDcAuditConsent
                 ids.RemoveAt(index);
     }
 
+    internal static void LimitAdminGroups(JsonObject control)
+    {
+        if (control["dc_audit_groups"] is JsonArray dc)
+            foreach (var item in dc.Where(node => node?.ToString() == DcAuditPlan.Shares).ToArray()) dc.Remove(item);
+        if (control[WorkstationAuditPlan.GroupsKey] is JsonArray ws)
+            foreach (var item in ws.Where(node => node?.ToString() is WorkstationAuditPlan.Accounts or WorkstationAuditPlan.Services).ToArray())
+                ws.Remove(item);
+    }
+
     internal static bool Suspended(JsonObject agent)
     {
         var live = AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), AgentAdDcValidator.Live);

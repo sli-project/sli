@@ -41,6 +41,8 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
                 new("ActionStatus", ["Action Status", "ActionStatus"], 64)
             ]) { ActorFields = ["Detection User", "Remediation User", "TargetUser", "User", "UserName", "UserId", "$user_id"], ActorDomainFields = [] };
         }
+        if (workstation && projection.EventKind == 4781 && meaning is not null)
+            meaning = meaning with { TargetFields = ["NewTargetUserName", "TargetUserName", "TargetSid"] };
         bool session = WorkstationSessions.EventIds.Contains(projection.EventKind);
         if (session)
         {
@@ -60,6 +62,8 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         if (meaning is null || meaning.Layer == "not_collected") return null;
         int limit = catalog.Common.MaxLength;
         var data = new Dictionary<string, string>(projection.Data, StringComparer.Ordinal);
+        if (workstation && projection.EventKind == 4781 && data.TryGetValue("NewTargetUserName", out var renamed))
+            data["TargetUserName"] = renamed;
         if (session) data = data.Where(pair => pair.Key == "SessionKind" && pair.Value is "console" or "rdp_label" or "unknown")
             .ToDictionary(StringComparer.Ordinal);
         bool ldap = DcLdapAudit.Matches(projection.EventKind, projection.Channel, projection.Provider);
@@ -202,6 +206,14 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             return JsonSerializer.Serialize(values);
         }
         var fields = meaning.Fields.ToDictionary(f => f.Name, f => Pick(f.Sources, f.MaxLength), StringComparer.Ordinal);
+        string? changedSetting = null;
+        if (protection && projection.EventKind is 5004 or 5007)
+        {
+            string? before = Pick(["Old Value", "OldValue"], 512);
+            string? after = Pick(["New Value", "NewValue"], 512);
+            changedSetting = DefenderSetting(before, after);
+            fields = new() { ["OldValue"] = before, ["NewValue"] = after };
+        }
         if (protection && projection.EventKind == 1117)
         {
             string? error = fields["ActionError"];
@@ -252,12 +264,36 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             principals["ObjectDN"] = Pick(["ObjectDN", "NewObjectDN"], 512);
             principals["ObjectClass"] = Pick(["ObjectClass"], limit);
         }
+        string? target = Bound(changedSetting, limit) ?? Account(meaning.TargetFields ?? catalog.Common.TargetFields,
+            meaning.TargetDomainFields ?? catalog.Common.TargetDomainFields);
+        if (protection && projection.EventKind is 5001 or 5004 or 5007 or 5010 or 5012)
+            target ??= machine;
+        if (DcAuditPlan.ShareIds.Contains(projection.EventKind) && fields.GetValueOrDefault("ShareLocalPath") is { } sharePath)
+            target = Bound(target is null ? sharePath : target + " · " + sharePath, limit);
         return new ShortEventRow(eventId, DirectEventTime.Utc(row["time_created"]!.GetValue<string>()), projection.EventKind,
             workstation && projection.EventKind == 4688 ? "fact" : meaning.Layer, Account(meaning.ActorFields ?? catalog.Common.ActorFields,
                 meaning.ActorDomainFields ?? catalog.Common.ActorDomainFields),
-            Account(meaning.TargetFields ?? catalog.Common.TargetFields, meaning.TargetDomainFields ?? catalog.Common.TargetDomainFields),
-            Pick(catalog.Common.SourceFields, limit), computer, domainId,
+            target, Pick(catalog.Common.SourceFields, limit), computer, domainId,
             method.ToJsonString(), Dimensions(catalog.Common.OutcomeFields, keywords: true), fields);
+    }
+
+    private static string? DefenderSetting(string? before, string? after)
+    {
+        static string? Exclusion(string? value)
+        {
+            const string prefix = @"\Exclusions\";
+            int start = value?.IndexOf(prefix, StringComparison.OrdinalIgnoreCase) ?? -1;
+            if (start < 0) return null;
+            string item = value![(start + prefix.Length)..];
+            int separator = item.LastIndexOf(" = ", StringComparison.Ordinal);
+            return separator > 0 ? item[..separator] : item;
+        }
+        var removed = Exclusion(before);
+        var added = Exclusion(after);
+        if (added is not null && removed is null) return @"+ Exclusions\" + added;
+        if (removed is not null && added is null) return @"− Exclusions\" + removed;
+        // An old value alone cannot establish the current protection setting.
+        return after;
     }
 
     private static bool ContainsGuid(string? properties, string guid)

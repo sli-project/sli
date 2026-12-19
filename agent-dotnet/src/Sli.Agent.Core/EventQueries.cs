@@ -29,8 +29,10 @@ public static class EventQueries
         foreach (var id in catalog.EventIds(channel).Where(id => channel != "Security" || id != 5156 && !DcFirewallAudit.SecurityIds.Contains(id)))
         {
             // Keep 4662 separate so its neighbouring file-access events never widen the DC query.
+            // Keep share administration separate from high-volume 5140/5145 access events.
             // An ordinary range must not span an opt-in Firewall event.
             if (groups.Count > 0 && id - groups[^1][^1] <= 16 && id != 4662 && groups[^1][^1] != 4662
+                && (id < 5142 || groups[^1][^1] >= 5142) && (id <= 5144 || groups[^1][^1] > 5144)
                 && (channel != "Security" || !DcFirewallAudit.SecurityIds.Append(5156).Any(optional => optional > groups[^1][^1] && optional < id)))
                 groups[^1].Add(id);
             else groups.Add([id]);

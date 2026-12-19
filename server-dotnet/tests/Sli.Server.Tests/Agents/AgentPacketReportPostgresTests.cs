@@ -50,17 +50,22 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
     public Task Signed_workstation_replay_before_the_hot_cutoff_is_quarantined_without_changing_history()
         => VerifySignedPacketsAsync(WorkstationScenario.Retirement);
 
-    private enum WorkstationScenario { Reports, LoadOn413, Retirement }
+    [Fact]
+    public Task SignedAdminEventsReachTheJournalAndStationCard()
+        => VerifySignedPacketsAsync(WorkstationScenario.Admin);
+
+    private enum WorkstationScenario { Reports, LoadOn413, Retirement, Admin }
 
     private async Task VerifySignedPacketsAsync(WorkstationScenario scenario)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 409);
+        await fixture.StartAsync(ct, throughVersion: scenario == WorkstationScenario.Admin ? null : 409);
         string root = PostCollectionPostgres.Repository();
         var prerequisites = MigrationDirectory.Read(410).Where(migration => migration.Version < 413).ToArray();
         Assert.Equal(new[] { 410, 411, 412 }, prerequisites.Select(migration => migration.Version));
-        foreach (var migration in prerequisites) await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
+        if (scenario != WorkstationScenario.Admin)
+            foreach (var migration in prerequisites) await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
         string upgrade = Path.Combine(root, "config/postgres_migrations/413_workstation_journal_admission.sql");
         using var environment = new SemanticProducerPostgresTests.Admission(mode: null);
         environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "post-collection.lock"));
@@ -137,6 +142,129 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         await using var runtime = new DirectAdDcRuntime(NpgsqlDataSource.Create(fixture.Dsn("sli_storage_login")), catalog);
         var connections = app.Services.GetRequiredService<IPostgresConnectionFactory>();
         var consumer = new AgentWorkstationInboxConsumer(connections, runtime);
+
+        if (scenario == WorkstationScenario.Admin)
+        {
+            const string machine = "ws-admin";
+            using var wsKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var (ws, host, certificate, policy) = await EnrollPackagedWorkstationAsync(fixture, owner, certificates.Ca, wsKey, machine, ct);
+            using var stationCertificate = certificate;
+            using var station = Client(stationCertificate);
+            const string actor = "fixture-admin";
+            const string provider = "Microsoft-Windows-Security-Auditing";
+            const string sid = "S-1-5-21-100000001-200000002-300000003-1139";
+            EventRow Native(int kind, int record, string computer, string fields, bool defender = false) => new($"""
+                <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{(defender ? WorkstationDefender.Provider : provider)}"/>
+                <EventID>{kind}</EventID><EventRecordID>{record}</EventRecordID>
+                <TimeCreated SystemTime="{Iso8601.Format(eventTime)}"/><Channel>{(defender ? WorkstationDefender.Channel : "Security")}</Channel>
+                <Computer>{computer}</Computer><Security UserID="{sid}"/></System><EventData>
+                {(defender ? "" : $"<Data Name='SubjectUserName'>{actor}</Data>")}{fields}</EventData></Event>
+                """, $"bookmark-{record}");
+            int[] security = [4720,4722,4725,4726,4781,4697,4698,4699,4700,4701,4702];
+            int[] protection = [5001,5004,5007,5010,5012];
+            EventRow Security(int code, int index) => Native(code, index+1, machine, code switch
+            {
+                4697 => "<Data Name='ServiceName'>FixtureService</Data>",
+                >=4698 and <=4702 => @"<Data Name='TaskName'>\FixtureTask</Data>",
+                4781 => "<Data Name='TargetDomainName'>ws-admin</Data><Data Name='OldTargetUserName'>local</Data><Data Name='NewTargetUserName'>renamed</Data>",
+                _ => "<Data Name='TargetDomainName'>ws-admin</Data><Data Name='TargetUserName'>local</Data>"
+            });
+            var wsSigner = new EcdsaPacketSigner(wsKey);
+            var first = new WorkstationsModule(host.ToString("D"), policy, new PackagedWorkstationLog(security.Select(Security).ToArray()))
+                .Collect(null, now, "Security").Sample!;
+            var system = new WorkstationsModule(host.ToString("D"), policy, new PackagedWorkstationLog([]))
+                .Collect(new(first.Generation, first.CursorAfter), now, "System").Sample!;
+            const string exclusion = @"HKLM\Defender\Exclusions\Paths\C:\Fixture = 0x0";
+            const string disabled = @"HKLM\Defender\Real-Time Protection\DisableRealtimeMonitoring = 0x1";
+            var changes = protection.Select((code,i) => Native(code,i+1,machine,
+                code == 5007 ? $"<Data Name='New Value'>{exclusion}</Data>" : "", true))
+                .Append(Native(5007,6,machine,$"<Data Name='Old Value'>{exclusion}</Data>", true))
+                .Append(Native(5007,7,machine,$"<Data Name='New Value'>{disabled}</Data>", true));
+            var second = new WorkstationsModule(host.ToString("D"), policy, new PackagedWorkstationLog(changes.ToArray()))
+                .Collect(new(system.Generation, system.CursorAfter), now, WorkstationDefender.Channel).Sample!;
+            var dcConfig = AgentAdDcValidator.NormalizePolicy(new JsonObject {
+                ["source_name"] = source, ["connect_address"] = source,
+                ["channels"] = new JsonObject { ["Security"] = true, ["System"] = true, ["Directory Service"] = true }
+            }, false);
+            var dcCatalog = EventCatalog.Load();
+            var shares = new AdDcModule(hostId.ToString("D"), AdDcConfig.Parse(dcConfig,dcCatalog),
+                new PackagedWorkstationLog(DcAuditPlan.ShareIds.Select((code,i) => Native(code,i+1,source,
+                    @"<Data Name='ShareName'>\\*\Fixture</Data><Data Name='ShareLocalPath'>C:\Fixture</Data>")).ToArray()), dcCatalog)
+                .Collect(null,now,"Security").Sample!;
+            foreach (var (http, signed) in new[] {
+                (station, Packets.Make(wsSigner, ws.ToString("D"), 1, first, now)),
+                (station, Packets.Make(wsSigner, ws.ToString("D"), 2, system, now)),
+                (station, Packets.Make(wsSigner, ws.ToString("D"), 3, second, now)),
+                (agentClient, Packets.Make(signer, agent.ToString("D"), 1, shares, now)) })
+            {
+                var admitted = await PostAsync(http, signed, ct);
+                Assert.True(admitted["status"]?.ToString() == "committed", signed.Envelope.ModuleId + " " + signed.Envelope.Sequence + ": " + admitted.ToJsonString());
+                var imported = await consumer.RunOnceAsync(10, ct);
+                Assert.True(imported.Imported == 1, string.Join(", ", imported.PendingReasons));
+            }
+            await using var check = new NpgsqlCommand("""
+                select count(*) from event_hot where event_kind in (5142,5143,5144)
+                and fields->>'ShareLocalPath'='C:\Fixture' and fields->>'ShareName'='\\*\Fixture'
+                """, owner);
+            Assert.Equal(3L, await check.ExecuteScalarAsync(ct));
+            string detailPath = $"/api/v2/reports/workstations.overview/rows/{ws:D}/detail?period=custom&from={eventTime.AddMinutes(-1).UtcDateTime:O}&to={now.AddMinutes(1).UtcDateTime:O}";
+            foreach (string language in new[] { "en", "ru" })
+            {
+                analyst.DefaultRequestHeaders.AcceptLanguage.Clear();
+                analyst.DefaultRequestHeaders.AcceptLanguage.ParseAdd(language);
+                var journal = (await GetReportAsync(analyst, report + "&view=all&collapse=off", ct))["items"]!.AsArray();
+                var stationDetail = (await GetReportAsync(analyst, detailPath + "&detail_part=events", ct))["detail"]!;
+                var card = stationDetail["events"]!["items"]!.AsArray();
+                var activity = (await GetReportAsync(analyst, detailPath + "&detail_part=activity", ct))["detail"]!["activity"]!;
+                var notable = activity["notable"]!.AsArray();
+                foreach (string action in new[] { "created", "enabled", "disabled", "renamed", "deleted" })
+                {
+                    var fact = Assert.Single(notable, item => item?["fact"]?.ToString() == "local_account_" + action)!;
+                    Assert.Equal(actor, fact["initiator"]?.ToString());
+                    Assert.Contains(action == "renamed" ? "renamed" : "local", fact["object"]?.ToString());
+                }
+                foreach (int code in security.Concat(protection).Concat(DcAuditPlan.ShareIds))
+                {
+                    bool defender = protection.Contains(code);
+                    var identity = new JsonObject { ["event_id"] = code, ["channel"] = defender ? WorkstationDefender.Channel : "Security",
+                        ["provider_name"] = defender ? WorkstationDefender.Provider : provider };
+                    var title = Sli.Server.Storage.EventReports.EventListProjection.LocalizedTitle(identity);
+                    Assert.True(title.HasValue);
+                    foreach (var list in DcAuditPlan.ShareIds.Contains(code) ? new[] { journal } : new[] { journal, card })
+                    {
+                        var matches = list.OfType<JsonObject>().Where(entry => entry["event_id"]!.ToString() == code.ToString()).ToArray();
+                        if (code == 5007)
+                        {
+                            foreach (string setting in new[] { @"+ Exclusions\Paths\C:\Fixture", @"− Exclusions\Paths\C:\Fixture", disabled })
+                                Assert.Contains(matches, change => change["journal_account"]?.ToString() == setting);
+                        }
+                        var item = code == 5007 ? matches.Single(change => change["journal_account"]!.ToString().StartsWith("+ ")) : Assert.Single(matches);
+                        Assert.Equal(language == "en" ? title.Value.English : title.Value.Russian, item["title_text"]?.ToString());
+                        Assert.Equal(defender ? sid : actor, item["journal_initiator"]?.ToString());
+                        string expectedObject = code switch
+                        {
+                            4697 => "FixtureService", >=4698 and <=4702 => @"\FixtureTask", 4781 => "renamed",
+                            4720 or 4722 or 4725 or 4726 => "local", 5007 => @"C:\Fixture",
+                            5142 or 5143 or 5144 => @"\\*\Fixture", _ => machine
+                        };
+                        if (DcAuditPlan.ShareIds.Contains(code)) Assert.Contains(@"C:\Fixture", item["journal_account"]?.ToString());
+                        if (list == card)
+                        {
+                            Assert.Equal(defender ? sid : actor, item["station_event"]?["initiator"]?.ToString());
+                            string field = WorkstationPolicy.LocalAccountIds.Contains(code) ? "account" : "object";
+                            Assert.Contains(expectedObject, item["station_event"]?[field]?.ToString());
+                        }
+                        if (expectedObject == machine)
+                        {
+                            Assert.Equal(machine, item["journal_computer"]?.ToString());
+                            Assert.Equal(machine, item["target"]?.ToString());
+                        }
+                        else Assert.Contains(expectedObject, item["journal_account"]?.ToString());
+                    }
+                }
+            }
+            return;
+        }
 
         using (var unauthenticated = await client.PostAsync(Intake, new StringContent(packet.ToCanonical(), Encoding.UTF8, "application/json"), ct))
             Assert.Equal(HttpStatusCode.Unauthorized, unauthenticated.StatusCode);
@@ -632,7 +760,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
         Assert.Equal(2L, enabled["policy_revision"]!.GetValue<long>());
         var initial = enabled["assigned_modules"]![0]!["config"]!.AsObject();
         Assert.True(JsonNode.DeepEquals(expected.Value["allow_event_ids"], initial["allow_event_ids"]));
-        Assert.Equal(new[] { 1102, 4624, 4625, 4688, 4698, 4732, 4733, 5001, 5010, 5012, 6416, 7036, 7040, 7045 },
+        Assert.Equal(WorkstationJournalAdmission.EventIds,
             initial["allow_event_ids"]!.AsArray().Select(id => id!.GetValue<int>()));
         Assert.True(initial["families"]!["processes"]!.GetValue<bool>());
         Assert.True(initial["families"]!["usb"]!.GetValue<bool>());
@@ -676,7 +804,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
             Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
             var error = JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))!;
             Assert.Equal("workstation_journal_profile_unsupported", error["error"]?.GetValue<string>());
-            Assert.Equal(WorkstationJournalAdmission.EventIds.Concat(WorkstationPolicy.AdditionalIds),
+            Assert.Equal(WorkstationJournalAdmission.EventIds.Union(WorkstationPolicy.AdditionalIds),
                 error["allowed_event_ids"]!.AsArray().Select(id => id!.GetValue<int>()));
         }
         using (var response = await AssignRole(legacyAgent, true, 1,
@@ -851,7 +979,7 @@ public sealed class AgentPacketReportPostgresTests(ITestOutputHelper output)
             Assert.True(scope.InstallerScope);
             Assert.Equal(hostName, scope.Computer);
             var control = new Sli.Server.Agents.ClientControl.AgentClientControlService(new AgentControlAudit(), TimeProvider.System);
-            var checkIn = await control.CheckInAsync(db, tx, await auth.AuthenticateAsync(db, tx, certificate, false, ct), ct);
+            var checkIn = await control.CheckInAsync(db, tx, await auth.AuthenticateAsync(db, tx, certificate, false, ct), ct, adminEvents: true);
             Assert.True(checkIn["collection_policy"]!["manage_windows_audit"]!.GetValue<bool>());
             Assert.False(checkIn["collection_policy"]!["audit_process_command_line"]!.GetValue<bool>());
             var assignment = Assert.Single(checkIn["assigned_modules"]!.AsArray())!;

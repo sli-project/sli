@@ -97,7 +97,9 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
       const selectedLogon = selected ? logon(selected) : null;
       const action = selected?.action === "service_installed"
         ? selected.name && t("workstations.activity.action_service_installed", { service: selected.name, time: time(selected.last) })
-        : selected && t(`workstations.activity.action_${selected.action}`);
+        : selected && selected.action !== "local_account_enabled" && selected.action !== "local_account_disabled"
+          && selected.action !== "local_account_deleted" && selected.action !== "local_account_renamed"
+          && t(`workstations.activity.action_${selected.action}`);
       const toggle = (id: string) => setExpanded(current => current === id ? null : id);
       const expand = (id: string, label: string) => <Button variant="ghost" aria-expanded={expanded === id}
         onClick={event => { event.stopPropagation(); toggle(id); }}>{label}</Button>;
@@ -127,6 +129,7 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
         {selected ? <DetailDrawer open inline inlineDialog title={selected.title} subtitle={selected.name}
           onClose={() => setExpanded(null)}>
           <FactList facts={[
+            ...("initiator" in selected && selected.initiator ? [{ label: t("workstations.workspace.initiator"), value: selected.initiator }] : []),
             ...(selectedLogon ? [
               { label: t("workstations.workspace.source"), value: logonSource(selected) ?? "—" },
               { label: t("workstations.workspace.logon_type"), value: stationLogonTypeLabel(selectedLogon.logon_type ?? null) ?? "—" },

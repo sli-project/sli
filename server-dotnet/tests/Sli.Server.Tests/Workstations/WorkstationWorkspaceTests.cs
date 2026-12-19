@@ -126,6 +126,9 @@ public sealed class WorkstationWorkspaceTests(ITestOutputHelper output)
     [Fact]
     public void Event_admission_does_not_borrow_overview_or_separate_field_grants()
     {
+        Assert.True(WorkstationWorkspaceReader.CanReadLocalAccounts(Access(AuthorizedFacts()), Station()));
+        Assert.False(WorkstationWorkspaceReader.CanReadLocalAccounts(Access(AuthorizedFacts(exact: false)), Station()));
+        Assert.False(WorkstationWorkspaceReader.CanReadLocalAccounts(Access(AuthorizedFacts(journal: false)), Station()));
         Assert.True(WorkstationWorkspaceReader.CanReadEvents(Access(AuthorizedFacts(exact: false)), Station()));
         Assert.False(WorkstationWorkspaceReader.CanReadEvents(Access(AuthorizedFacts(journal: false)), Station()));
         var facts = AuthorizedFacts();
@@ -136,6 +139,7 @@ public sealed class WorkstationWorkspaceTests(ITestOutputHelper output)
             return JsonSerializer.SerializeToElement(grant);
         }
         facts = facts with { ReportAssignments = [facts.ReportAssignments[0], Partial("security"), Partial("technical")] };
+        Assert.False(WorkstationWorkspaceReader.CanReadLocalAccounts(Access(facts), Station()));
         Assert.False(WorkstationWorkspaceReader.CanReadEvents(Access(facts), Station()));
         var withoutBinding = Station(); withoutBinding["server_id"] = null;
         Assert.False(WorkstationWorkspaceReader.CanReadEvents(Access(AuthorizedFacts()), withoutBinding));

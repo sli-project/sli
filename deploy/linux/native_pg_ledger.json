@@ -918,6 +918,8 @@
     "config/postgres_migrations/688_problem_object_links.sql": "76c4ccdad07e618f16cb7c518a24600f0037cf45e5ac04212af281fd888c31d0",
     "config/postgres_migrations/689_sigma_inbox.rollback.sql": "9e62d1d032a4a0b2a7a8cd1f78272b2e69b9baa73d0155ce685e9d202c11da36",
     "config/postgres_migrations/689_sigma_inbox.sql": "9a232f12f603896e3fc13796fa80adb9073ffa72ad745d6a625649f1f3128ed2",
+    "config/postgres_migrations/704_workstation_admin_events.rollback.sql": "bf01211e85d59c84259c52073d02e965b2a8d3637cb4ac5481ba93b2590bb436",
+    "config/postgres_migrations/704_workstation_admin_events.sql": "9b95b15e7e0944cfed08811ae6ae72651e478dd8ddc3e0acfbe16ad96065ee9d",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
