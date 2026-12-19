@@ -135,10 +135,10 @@ public sealed partial class SecurityProblemsV2Tests
         await using var pg = await Pg.Start();
         await pg.Sql("""
             create table finding_queue_deferrals(finding_id bigint, until_at timestamptz);
-            create view public.findings as select id,target,rule_code,evidence_count from findings_active;
+            create view public.findings as select id,target,rule_code,evidence_count,repeat_count from findings_active;
             delete from findings_active;
-            insert into findings_active(id,last_seen_utc,created_at)
-            select id, stamp, stamp::timestamptz from (values
+            insert into findings_active(id,last_seen_utc,created_at,target,repeat_count)
+            select id, stamp, stamp::timestamptz, 'synthetic-object', case when id=2 then 2 else 0 end from (values
                 (1, '2026-10-01T10:00:00.249Z'),
                 (2, '2026-10-01T10:00:00.250Z'),
                 (3, '2026-10-01T10:00:00.749Z'),
@@ -157,6 +157,10 @@ public sealed partial class SecurityProblemsV2Tests
         Assert.Equal(DateTimeOffset.Parse(from), chart["from"]!.GetValue<DateTimeOffset>());
         Assert.Equal(DateTimeOffset.Parse(to), chart["to"]!.GetValue<DateTimeOffset>());
         Assert.Equal(2, Assert.Single(chart["items"]!.AsArray())!["low"]!.GetValue<long>());
+        var subject = Assert.Single(chart["top_objects"]!.AsArray())!;
+        Assert.Equal("synthetic-object", subject["name"]!.ToString());
+        Assert.Equal(2, subject["count"]!.GetValue<long>());
+        Assert.Equal(4, subject["events"]!.GetValue<long>());
     }
 
     [Theory]

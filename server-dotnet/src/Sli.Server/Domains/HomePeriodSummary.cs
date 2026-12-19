@@ -276,8 +276,8 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 var scope = access.Scope("security.queue").Domains();
                 var ids = scope is null ? queueIds : scope.Intersect(queueIds).ToArray();
                 if (ids.Length == 0) return [];
-                var raw = await problemStore!.FindingsAsync(new(null, null, null, null,
-                    null, null, null, ids, query.QueueLimit, false) {
+                var raw = await problemStore!.FindingsAsync(new(null, null, null, HomeWindow.Iso(window.From),
+                    HomeWindow.Iso(window.To), null, null, ids, query.QueueLimit, false) {
                     Population = "open",
                     QueueView = query.QueueFilter == "in_work" ? "active" : "open",
                     PageQueue = true, QueueList = true, GroupQueue = true,

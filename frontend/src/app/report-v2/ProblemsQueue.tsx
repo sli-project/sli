@@ -22,7 +22,7 @@ import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../
 import { statusLabel } from "../problem-lifecycle";
 import { automaticClosureReason } from "../security-problems-report";
 import { SecurityProblemAclEvidence } from "../security-problem-acl-evidence";
-import { passwordAttackSummary } from "../password-attack-facts";
+import { passwordAttackDetails, passwordAttackSummary } from "../password-attack-facts";
 import { defaultWorkspacePeriod, readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets, workspacePeriodSearch } from "../workspace-period";
 import "./ProblemsQueue.css";
 
@@ -138,11 +138,10 @@ function QueueOptions({ comfortable, visible, toggle }: ReturnType<typeof useQue
 }
 
 function duration(row: Problem) {
-  const s = Math.floor((Date.parse(row.last) - Date.parse(row.first)) / 1000);
+  const s = Math.floor((Date.parse(row.attack?.last || row.last) - Date.parse(row.attack?.first || row.first)) / 1000);
   if (!Number.isFinite(s) || s < 0) return EMPTY_VALUE;
   const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
-  const time = h >= 24 ? t("problems.queue.daysHours", { d: Math.floor(h / 24), h: h % 24 })
-    : h ? t("problems.queue.hoursMinutes", { h, m }) : m ? t("problems.queue.minutes", { m }) : t("problems.queue.seconds", { s });
+  const time = h ? t("problems.queue.hoursMinutes", { h, m }) : m ? t("problems.queue.minutes", { m }) : t("problems.queue.seconds", { s });
   return t("problems.queue.duration", { time });
 }
 
@@ -172,7 +171,7 @@ function problemRow(row: RecordRow, isMember = false) {
   const sources = distinctNames(attack.addresses);
   const sourceCounts = new Map((Array.isArray(attack.address_counts) ? attack.address_counts : [])
     .map(record).map((item) => [hostText(item.address), asCount(item.count)] as const));
-  const sourceAddress = sources[0] || hostText(row.queue_source) || hostText(row.actor_text);
+  const sourceAddress = sources[0] || hostText(attack.workstation) || hostText(row.queue_source) || hostText(row.actor_text);
   const accountCount = asCount(attack.account_count);
   const rule = asText(row.rule_code);
   const messages = record(row.presentation_messages);
@@ -204,9 +203,21 @@ function problemRow(row: RecordRow, isMember = false) {
   const entities = distinctNames(Array.isArray(row.entity_messages)
     ? row.entity_messages.map((value) => typeof value === "string" ? value : record(value).text) : []).filter((value) => !technicalIdentity.test(value));
   const named = (value: string) => !technicalIdentity.test(value) && value !== t("security.problems.actor.unknown");
-  const objects = accounts.length ? accounts : distinctNames([participant, group, ...(entities.length ? entities : [entity])]).filter(named);
+  const origins = sources.length ? sources : [sourceAddress].filter(Boolean);
+  const links = new Map<string, string>();
+  for (const entry of Array.isArray(row.queue_links) ? row.queue_links : []) {
+    const link = record(entry);
+    const id = asCount(link.entity_id);
+    if (!id) continue;
+    const computer = ["ad_computer", "computer", "server", "domain_controller"].includes(asText(link.entity_type));
+    links.set(hostText(link.label).toLowerCase(), "/app/entities/" + id + (computer ? "?computer=true" : ""));
+  }
+  const objects = isAttack ? origins : distinctNames([participant, group, ...(entities.length ? entities : [entity])]).filter(named);
   const what = record(messages.what_happened);
-  const parameters = record(what.params);
+  const computer = hostText(record(what.params).computer);
+  const related = distinctNames([computer, hostText(row.queue_source)])
+    .filter(value => links.has(value.toLowerCase()) && ![...objects, ...accounts, hostText(row.actor_text)]
+      .some(name => name.toLowerCase() === value.toLowerCase()));
   const nextCode = record(messages.next_text).code;
   const action = nextCode === "security.problems.presentation.default_next"
     ? ""
@@ -215,17 +226,15 @@ function problemRow(row: RecordRow, isMember = false) {
   const cohort = row.problem_cohort;
   return {
     id: Number(row.id), state: stateOf(asText(row.status)), severity: row.severity, category: category(rule), title, cardTitle, guessGroup, isMember,
-    objects,
-    actors: sources.length ? sources : [sourceAddress].filter(Boolean),
-    objectCount: accounts.length ? readableCount : null, addressCount, sourceCounts,
+    objects, accounts, links, related, accountCount, addressCount, sourceCounts,
+    actors: isAttack ? origins : [hostText(row.actor_text)].filter(Boolean),
+    objectCount: isAttack ? addressCount : null,
     assignee: asText(row.assigned_to), cohort: Array.isArray(cohort) && cohort.length ? JSON.stringify(cohort) : asText(cohort),
     isAttack, ntlm, fileEpisode: rule === "semantic.qw.file-ransom",
     evidence: asCount(isAttack ? attack.event_count : row.evidence_total), occurrences: asCount(row.occurrence_count) ?? 1,
     first, last, until: asText(row.deferred_until),
-    object: objects.join(", "),
     groupTitle: [title, group || objects[0]].filter((value, i) => value && (i === 0 || !title.toLowerCase().includes(value.toLowerCase()))).join(" · "),
     originalIdentities: technicalIdentity.test(asText(row.entity_identifiers)) ? hostText(row.entity_identifiers) : "",
-    source: (isAttack && (addressCount ?? sources.length) > 1 ? "" : isAttack ? sourceAddress : "") || hostText(parameters.source) || hostText(parameters.computer),
     mainFact: asText(row.queue_fact),
     factAt: asText(row.queue_fact_at_utc),
     description: displayText(row.what_happened, what.code),
@@ -241,6 +250,25 @@ function problemRow(row: RecordRow, isMember = false) {
     history: Array.isArray(row.status_history) ? row.status_history.map(record).filter((entry) =>
       !(entry.changed_by === "semantic-worker" && entry.note === "created from enabled semantic scenario")) : [],
   };
+}
+
+function attackFact(row: Problem) {
+  if (!row.attack) return "";
+  const details = passwordAttackDetails(row.attack, row.first, row.last, { omitUnknown: true });
+  const accounts = row.accountCount, attempts = row.attack.event_count;
+  if (accounts == null || attempts == null) return Object.values(details).filter(Boolean).join(" · ");
+  return [t(`problems.queue.attackAccounts.${quantityForm(accounts)}`, { count: formatNumber(accounts) }),
+    t(`problems.queue.attackAttempts.${quantityForm(attempts)}`, { count: formatNumber(attempts) }),
+    details.duration, details.signIns].filter(Boolean).join(" · ");
+}
+
+function cardValues(row: Problem, values: string[], total: number | null = null) {
+  const extra = (total ?? 0) - values.length;
+  if (!values.length && extra <= 0) return EMPTY_VALUE;
+  return <>{values.map((name, index) => {
+    const href = row.links.get(name.toLowerCase());
+    return <span key={name}>{index > 0 && ", "}{href ? <a href={href}>{name}</a> : name}</span>;
+  })}{extra > 0 && " " + t("problems.drawer.more", { count: formatNumber(extra) })}</>;
 }
 
 function timeLabel(value: string, zone: string, compact = false) {
@@ -339,11 +367,10 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   const chosenPeriodFields = useMemo(() => workspacePeriodSearch(queuePath, { preset, from, to }, timeZone,
     Number.isFinite(savedAnchor) && savedAnchor <= Date.now() ? new Date(savedAnchor) : refreshAt),
     [preset, from, to, savedAnchor, refreshAt, timeZone]);
-  const periodFields = exactReport && !route.has("period") && linkedFrom && linkedTo
+  const periodFields = ((exactReport && !route.has("period")) || (historicalLink && route.get("period") === "custom")) && linkedFrom && linkedTo
     ? { time_from: linkedFrom, time_to: linkedTo } : chosenPeriodFields;
   const fold = route.get("collapse") !== "off" && route.get("fold") !== "false";
   const [tableSettingsTarget, setTableSettingsTarget] = useState<HTMLDivElement | null>(null);
-  const groupsOnly = startScreen && fold && route.get("groups") === "1";
   const [narrow, setNarrow] = useState(false);
   const observeHome = useCallback((toolbar: HTMLDivElement | null) => {
     const report = toolbar?.closest(".sli-ds-report");
@@ -428,7 +455,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     params.set("activity_to", activityTo);
   }
   setOpenEntityScope(params, openEntity);
-  if (!historicalLink && periodFields?.time_from && periodFields.time_to) {
+  if (periodFields?.time_from && periodFields.time_to) {
     params.set("time_from", periodFields.time_from);
     params.set("time_to", periodFields.time_to);
   }
@@ -504,7 +531,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     } });
   const detailRow = details.data ? problemRow(details.data.item) : null;
   const active = detailRow && listed && groupedDetails && !details.data?.grouped
-    ? { ...listed, history: detailRow.history, originalIdentities: detailRow.originalIdentities, action: detailRow.action || listed.action }
+    ? { ...listed, links: detailRow.links, related: detailRow.related, history: detailRow.history, originalIdentities: detailRow.originalIdentities, action: detailRow.action || listed.action }
     : detailRow ?? listed;
   const position = listed ? detailRows.indexOf(listed) : -1;
   const denied = list.error instanceof ApiResponseError && [401, 403].includes(list.error.status) || result?.state === "denied";
@@ -519,6 +546,33 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   contextParams?.set("section", "context");
   const startEnabled = startScreen && !denied && definition.access?.allowed !== false && (preview || selected === null);
   const home = useHomeContext(contextParams, startEnabled);
+  const login = home.context.data?.since_previous_login;
+  // Count exactly the same admitted queue rows that the two links will open.
+  const since = useQuery({
+    queryKey: ["report-v2", "data", definition.key, "since", base, login?.from, login?.to, access],
+    enabled: startEnabled && !!login && !historicalLink && !exactReport && !home.context.isError,
+    retry: false,
+    queryFn: async () => {
+      if (!login) return null;
+      const read = async (field: "created" | "closed") => {
+        const filter = new URLSearchParams(base);
+        filter.delete("page");
+        filter.set("queue_view", field === "created" ? "all" : "resolved");
+        filter.set(field + "_from", login.from);
+        filter.set(field + "_to", login.to);
+        filter.set("limit", "1");
+        const response = await api.reportV2Data(definition.key, filter);
+        if (response.state !== "ok" && response.state !== "empty") return null;
+        filter.delete("limit");
+        if (!domain) filter.set("scope", "all");
+        filter.set("period", "custom");
+        return { count: asCount(response.filtered_count), href: "/app" + queuePath + "?" + filter };
+      };
+      const [created, closed] = await Promise.all([read("created"), read("closed")]);
+      if (created?.count == null || closed?.count == null) return null;
+      return { ...login, new_count: created.count, closed_count: closed.count, new_href: created.href, closed_href: closed.href };
+    },
+  });
   const user = access?.subject?.id ?? access?.subject?.username;
   const setBadges = useContext(SidebarCountsContext);
   const trendKey = user == null ? null : `sli.problems.trend.hidden.${access?.subject?.type}.${user}`;
@@ -545,7 +599,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     // Dedicated navigation counts describe the main, unfiltered destination. A narrowed queue has its own tab counts.
     const queueParams = new URLSearchParams(base);
     const filtered = [...queueParams.keys()].some(key => !["tz", "limit", "direction", "queue_view", "sort", "domain", "fold", "time_from", "time_to", "page"].includes(key));
-    const ready = startEnabled && !list.isError && !list.isFetching && (result?.state === "ok" || result?.state === "empty") && !filtered && !groupsOnly;
+    const ready = startEnabled && !list.isError && !list.isFetching && (result?.state === "ok" || result?.state === "empty") && !filtered;
     const contextResult = startEnabled && !home.context.isError && !home.context.isFetching ? home.context.data : undefined;
     const reportDomain = contextResult?.domain_id ?? undefined;
     // All-domain home context can still contain a preview for a single domain.
@@ -560,7 +614,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
       "ad-report": adFailuresState && adFailures === 0 ? undefined : adFailures,
     } });
     return () => setBadges({});
-  }, [setBadges, startScreen, startEnabled, domain, fold, groupsOnly, base, list.isError, list.isFetching, result,
+  }, [setBadges, startScreen, startEnabled, domain, fold, base, list.isError, list.isFetching, result,
     home.context.data, home.context.isError, home.context.isFetching, sidebarSearch, access]);
   const changeBucket = (index: number) => {
     if (index < 0 || index === bucketIndex) {
@@ -603,7 +657,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     } else {
       void list.refetch();
       if (startEnabled) void trend.refetch();
-      if (startEnabled) home.refresh();
+      if (startEnabled) { home.refresh(); if (since.isEnabled) void since.refetch(); }
     }
   };
 
@@ -678,7 +732,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     return `/app${queuePath}?${query}`;
   };
   const canExpand = (row: Problem) => fold && !row.isMember && Boolean(row.cohort) && row.occurrences > 1;
-  const openRow = (row: Problem, events = false) => !groupsOnly && !(startScreen && events) && canExpand(row)
+  const openRow = (row: Problem, events = false) => !(startScreen && events) && canExpand(row)
     ? setExpanded((current) => current === row.id ? null : row.id) : select(row.id, events, row.isMember);
   useEffect(() => {
     if (selected !== null) {
@@ -704,11 +758,15 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         onClick={(event) => { event.stopPropagation(); openRow(row, true); }}>{formatNumber(row.evidence)}</button>;
     },
   };
+  const actorLabel = rows.some(row => row.isAttack)
+    ? t(rows.every(row => row.isAttack) ? "problems.queue.accounts" : "problems.queue.actorAccounts")
+    : t("problems.queue.actor");
+  const actorCell = (row: Problem) => row.isAttack ? queueValues(row.accounts, row.accountCount, 1) : queueValues(row.actors, null, 1);
   const columns: TableColumn<Problem>[] = [
     ...(canManage ? [selectColumn] : []),
     { key: "severity", label: t("problems.queue.severity"), sortable: true, width: "calc(var(--sli-space-10) * 2 + var(--sli-space-6))", render: (row) => <SeverityBadge severity={row.severity}/> },
     { key: "title", label: t("problems.queue.title"), render: (row) => {
-      const detail = row.ntlm ? row.mainFact : row.attack ? passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true }) : "";
+      const detail = row.ntlm ? row.mainFact : attackFact(row);
       const grouped = canExpand(row);
       return <>
         {grouped ? <><Button variant="ghost" aria-expanded={expanded === row.id} aria-label={t(expanded === row.id ? "problems.queue.collapse" : "problems.queue.expand", { id: row.id })} onClick={(event) => { event.stopPropagation(); openRow(row); }}>{expanded === row.id ? "⌄" : "›"}</Button>
@@ -728,8 +786,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         }}> · {detail}</span> : null}
       </>;
     } },
-    { key: "entities", label: t("problems.queue.object"), width: "11.5%", render: (row) => queueValues(row.objects, row.objectCount) },
-    { key: "actor", label: t(rows.some((row) => row.isAttack) ? "problems.queue.sources" : "problems.queue.actor"), width: "calc(var(--sli-space-10) * 4)", render: (row) => queueValues(row.actors, row.addressCount, 1) },
+    { key: "entities", label: t("problems.queue.object"), width: "11.5%", render: (row) => queueValues(row.objects, row.objectCount, row.isAttack ? 1 : 2) },
+    { key: "actor", label: actorLabel, width: "calc(var(--sli-space-10) * 4)", render: actorCell },
     { key: "last_seen_utc", label: t("problems.queue.latest"), width: "11%", sortable: true, wrap: true, render: (row) => timeLabel(row.last, timeZone, true) },
     evidenceColumn,
     { key: "state", label: t("problems.queue.status"), width: "8%", render: (row) => stateName(row.state) },
@@ -763,11 +821,11 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         changeFilter("q", search === row.objects[0] ? "" : row.objects[0]);
       }}>{queueValues(row.objects, row.objectCount, 1)}</button> : EMPTY_VALUE },
     { key: "title", label: t("problems.queue.fact"), minWidth: "var(--sli-home-fact-width, clamp(220px, 22cqw, 334px))", render: (row) => {
-      const attack = !row.ntlm && row.attack && passwordAttackSummary(row.attack, row.first, row.last, { omitUnknown: true });
+      const attack = !row.ntlm && attackFact(row);
       const at = formatDateTime(row.factAt, timeZone, { withYear: false, seconds: true });
       const fact = attack || [row.mainFact, at !== EMPTY_VALUE ? `${t("home.time")}: ${at}` : ""].filter(Boolean).join(" · ")
         || (row.description !== row.title ? row.description : "");
-      const source = narrow && !preferences.visible("actor") && row.actors[0];
+      const source = narrow && !preferences.visible("actor") && !row.isAttack && row.actors[0];
       const extra = Math.max(row.actors.length, row.addressCount ?? 0) - 1;
       return <div data-queue-problem>
         <div>
@@ -785,7 +843,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
       </div>;
     } },
     { key: "rule", label: t("problems.queue.category"), width: "var(--sli-home-category-width, clamp(84px, 10cqw, 162px))", render: (row) => <small title={row.category}>{row.category}</small> },
-    { key: "actor", label: t("problems.queue.sources"), width: "var(--sli-home-source-width, clamp(98px, 10.5cqw, 176px))", render: (row) => queueValues(row.actors, row.addressCount, 1) },
+    { key: "actor", label: actorLabel, width: "var(--sli-home-source-width, clamp(98px, 10.5cqw, 176px))", render: actorCell },
     { ...evidenceColumn, label: t("problems.queue.attempts"), width: "var(--sli-home-attempts-width, clamp(75px, 6.7cqw, 94px))", wrap: false },
     { key: "state", label: t("problems.queue.status"), width: "var(--sli-home-state-width, clamp(82px, 7.4cqw, 104px))", render: (row) => {
       const label = stateName(row.state);
@@ -823,14 +881,6 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         route.delete("fold"); route.delete("groups");
         changeFilter("collapse", event.target.checked ? "" : "off");
       }}>{t("problems.queue.fold")}</Checkbox>
-      <Button aria-label={t("problems.queue.groupUnit")} title={t("problems.queue.groupUnit")}
-        aria-pressed={groupsOnly} onClick={() => {
-        route.delete("fold"); route.delete("collapse");
-        changeFilter("groups", groupsOnly ? "" : "1");
-      }}>
-        <span aria-hidden="true" data-queue-groups-label="full">{t("problems.queue.groupUnit")}</span>
-        <span aria-hidden="true" data-queue-groups-label="short">{t("problems.queue.groupUnitShort")}</span>
-      </Button>
       <QueueOptions {...preferences}/>
     </form>
   </div>;
@@ -950,7 +1000,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
           setPriorPeriod(period);
           changePeriod({ preset: "custom", from: new Date(from - (to - from)).toISOString(), to: new Date(from).toISOString() });
         }}>‹ {t("problems.trend.previous")}</Button>
-        <SinceLastLogin delta={context?.since_previous_login ?? null}/>
+        <SinceLastLogin delta={since.isError || home.context.isError ? null : since.data ?? null}/>
         <div className="sli-ds-header-right">
           <span className="sli-ds-updated-stamp">{updated ? t("home.updated", { time: updated.time }) + " · " + updated.zone : EMPTY_VALUE}</span>
           <Button icon="refresh" disabled={list.isFetching} onClick={refresh}>{t("shell.header.refresh")}</Button>
@@ -1214,13 +1264,7 @@ function ProblemPreview({ row, domain, domainName, zone, openEntity, canManage, 
   const hasEvents = canEvidence && evidence.data?.pages[0]?.items.some((item) => asCount(item.event_db_id));
   const first = row.attack?.first || row.first;
   const last = row.attack?.last || row.last;
-  const seconds = Math.floor((Date.parse(last) - Date.parse(first)) / 1000);
-  const duration = seconds >= 0 ? [
-    seconds >= 3600 && t("problems.drawer.hours", { count: Math.floor(seconds / 3600) }),
-    seconds >= 60 ? t("problems.drawer.minutes", { count: Math.floor(seconds / 60) % 60 }) : t("problems.drawer.seconds", { count: seconds }),
-  ].filter(Boolean).join(" ") : EMPTY_VALUE;
-  const sources = row.actors.slice(0, 2);
-  const extra = (row.addressCount ?? row.actors.length) - sources.length;
+  const elapsed = duration(row);
   const actions = [
     ["new", t("problems.queue.state.new")], ["active", t("problems.drawer.take")],
     ["deferred", t("problems.drawer.defer")], ["closed", t("problems.drawer.resolve")],
@@ -1238,11 +1282,13 @@ function ProblemPreview({ row, domain, domainName, zone, openEntity, canManage, 
     </section>}
     <section><h3>{t("problems.drawer.facts")}</h3>
       <FactList columns={2} facts={[
-        { label: t("problems.queue.object"), value: row.object ? row.object + (domainName ? ` (${domainName})` : "") : EMPTY_VALUE },
+        { label: t("problems.queue.object"), value: <>{cardValues(row, row.objects.slice(0, 2), row.objectCount)}{row.objects.length > 0 && domainName && " (" + domainName + ")"}</> },
         { label: t("problems.queue.rule"), value: row.rule },
         { label: t("problems.drawer.first"), value: formatDateTime(first, zone, { withYear: false }) },
-        { label: t("problems.drawer.last"), value: last ? `${formatDateTime(last, zone, { withYear: false })} (${duration})` : EMPTY_VALUE },
-        { label: t("problems.queue.sources"), value: sources.length ? sources.join(", ") + (extra > 0 ? " " + t("problems.drawer.more", { count: formatNumber(extra) }) : "") : row.source || EMPTY_VALUE },
+        { label: t("problems.drawer.last"), value: last ? `${formatDateTime(last, zone, { withYear: false })} (${elapsed})` : EMPTY_VALUE },
+        { label: t(row.isAttack ? "problems.queue.accounts" : "problems.queue.actor"),
+          value: row.isAttack ? cardValues(row, row.accounts, row.accountCount) : cardValues(row, row.actors) },
+        ...(row.related.length ? [{ label: t("problems.queue.source"), value: cardValues(row, row.related) }] : []),
         { label: t("problems.drawer.count"), value: row.evidence === null ? EMPTY_VALUE : formatNumber(row.evidence) },
       ]}/>
     </section>
@@ -1266,14 +1312,16 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
   const evidence = useProblemEvidence(row.id, domain, zone, canEvidence, openEntity);
   const eventRows = evidence.data?.pages[0]?.items.filter((item) => item.storage_kind !== "file_audit_snapshot");
   const event = eventRows?.find((item) => asCount(item.event_db_id));
-  const firstAt = asText(eventRows?.[0]?.time_created_utc) || row.attack?.first || row.first;
+  const firstAt = row.attack?.first || row.first;
   const first = timeLabel(firstAt, zone, true);
   const last = timeLabel(row.attack?.last || row.last, zone, true);
   const observations = row.attack && passwordAttackSummary({ ...row.attack, first: firstAt }, firstAt, row.last,
     { showAddressCount: false, omitUnknown: true });
   const sourceLabel = (address: string) => {
     const count = row.sourceCounts.get(address);
-    return count == null ? address : t("problems.queue.sourceCount", { address, count: formatNumber(count) });
+    const label = count == null ? address : t("problems.queue.sourceCount", { address, count: formatNumber(count) });
+    const href = row.links.get(address.toLowerCase());
+    return href ? <a href={href}>{label}</a> : label;
   };
   const remaining = row.actors.slice(3);
   const attackSources = <>
@@ -1304,9 +1352,11 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
       {canManage ? <Button variant="ghost" onClick={() => onChange("assign")}>{t("problems.queue.action.assign")}</Button> : null}</div> : null}
     <Panel title={t("problems.queue.grounds")}>
       <FactList facts={[
-        { label: t("problems.queue.object"), value: row.object || EMPTY_VALUE },
+        { label: t(row.isAttack ? "problems.queue.accounts" : "problems.queue.object"),
+          value: row.isAttack ? cardValues(row, row.accounts, row.accountCount) : cardValues(row, row.objects) },
         { label: t(row.isAttack ? "problems.queue.sources" : "problems.queue.actor"),
-          value: row.isAttack && (row.actors.length > 0 || row.addressCount != null) ? attackSources : row.actors.join(", ") || row.source || EMPTY_VALUE },
+          value: row.isAttack && (row.actors.length > 0 || row.addressCount != null) ? attackSources : cardValues(row, row.actors) },
+        ...(row.related.length ? [{ label: t("problems.queue.source"), value: cardValues(row, row.related) }] : []),
         { label: t("problems.queue.first"), value: first },
         { label: t("problems.queue.latest"), value: last },
         ...(observations ? [{ label: t("problems.queue.observations"), value: observations }] : []),
