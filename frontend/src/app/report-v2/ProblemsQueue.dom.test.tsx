@@ -98,12 +98,43 @@ it.each(["en", "ru"] as const)("keeps the NTLM workstation title and fact in %s"
   expect(link.closest("td")?.textContent).toContain(fact);
 });
 
+it("links the event initiator and computer independently of the reporting host", async () => {
+  const user = userEvent.setup();
+  renderQueue(() => page([{ ...second, title_text: "Security log cleared", entity_text: "dc01",
+    actor_text: "EXAMPLE\\hcadmin", queue_source: "dc01", queue_links: [
+      { label: "EXAMPLE\\hcadmin", entity_id: 501, entity_type: "ad_user" },
+      { label: "dc01", entity_id: 502, entity_type: "ad_computer" },
+    ] }]));
+  const title = await screen.findByRole("link", { name: "Security log cleared" });
+  expect(within(title.closest("tr")!).getByText("EXAMPLE\\hcadmin")).toBeTruthy();
+  await user.click(title);
+  const card = within(await problemPage("Security log cleared"));
+  expect((await card.findByRole("link", { name: "EXAMPLE\\hcadmin" })).getAttribute("href")).toBe("/app/entities/501");
+  expect(card.getByRole("link", { name: "dc01" }).getAttribute("href")).toBe("/app/entities/502?computer=true");
+});
+
+it("shows the source and published totals and labels the missing account names on the card", async () => {
+  const user = userEvent.setup();
+  renderQueue(() => page([{ ...problem, rule_code: "semantic.qw.password-brute-force",
+    queue_attack: { accounts: Array.from({ length: 20 }, (_, i) => "account-" + i), account_count: 499,
+      event_count: 1266499, addresses: ["192.0.2.83"], source_attack: true },
+    queue_links: [{ label: "192.0.2.83", entity_id: 503, entity_type: "ip_address" }] }]));
+  const title = await screen.findByRole("link", { name: "Password spray" });
+  const row = within(title.closest("tr")!);
+  expect(row.getByText("192.0.2.83")).toBeTruthy();
+  expect(row.getByText(/499 accounts · 1,266,499 attempts/)).toBeTruthy();
+  await user.click(title);
+  const card = within(await problemPage());
+  expect(await card.findByText(/and 479 more/)).toBeTruthy();
+  expect(card.getByRole("link", { name: "192.0.2.83" }).getAttribute("href")).toBe("/app/entities/503");
+});
+
 it("keeps the problem link and its complete details in one cell", async () => {
   renderQueue(() => page([{ ...problem, queue_attack: { ...problem.queue_attack, address_count: 23,
     first: "2026-11-21T00:00:00Z", last: "2026-11-21T18:01:00Z", successful_sign_in_count: 0 } }]));
   const link = await screen.findByRole("link", { name: "Password spray" });
   const cell = link.closest("td")!;
-  const full = "Addresses: 23 · Attempts: 64 · 18 hr 1 min · Successful sign-ins from these addresses: 0";
+  const full = "12 accounts · 64 attempts · 18 hr 1 min · Successful sign-ins from these addresses: 0";
   const details = within(cell).getByText("· " + full);
   expect(cell.title).toBe(full);
   expect(details.getAttribute("title")).toBe(full);
@@ -307,7 +338,7 @@ it("shows a 14-account spray and a distinct brute-force problem with 38 sources"
   expect(bruteRow.getAllByText("Administrator")).toHaveLength(1);
   expect(bruteRow.getByRole("button", { name: "Attempts: 880,435" })).toBeTruthy();
   expect(bruteRow.getByText(/Successful sign-ins from these addresses: 0/)).toBeTruthy();
-  expect(screen.getByRole("columnheader", { name: "Sources" })).toBeTruthy();
+  expect(screen.getByRole("columnheader", { name: "Accounts" })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: "Assignee" })).toBeNull();
   await user.click(bruteLink);
   const panel = await problemPage();
@@ -370,9 +401,9 @@ it("keeps a loaded card usable when the grouped detail request fails", async () 
   expect(screen.getAllByText("Events", { exact: true })).toHaveLength(1);
 });
 
-it("uses the first event time and distinguishes listed sources from the total", async () => {
+it("keeps the published interval independent of the evidence sample and distinguishes listed sources from the total", async () => {
   const user = userEvent.setup();
-  renderQueue(() => page([{ ...problem, first_seen_utc: "2026-11-22T11:53:59Z",
+  renderQueue(() => page([{ ...problem, first_seen_utc: "2026-11-22T10:53:59Z",
     queue_attack: { accounts: ["Operator.One", "operator.one"], address_count: 67,
       addresses: ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"] } }]));
   const link = await screen.findByRole("link", { name: "Password spray" });
@@ -380,7 +411,8 @@ it("uses the first event time and distinguishes listed sources from the total", 
   await user.click(link);
   const table = await screen.findByRole("table", { name: "Events" });
   const firstTime = within(within(table).getAllByRole("row")[1]).getAllByRole("cell")[0].textContent!;
-  expect(screen.getByText(t("problems.queue.first")).nextElementSibling?.textContent).toBe(firstTime);
+  expect(screen.getByText(t("problems.queue.first")).nextElementSibling?.textContent).not.toBe(firstTime);
+  expect(screen.getByText(t("problems.queue.first")).nextElementSibling?.textContent).toContain("10:53");
   expect(screen.getByText("Showing 4 of 67 addresses")).toBeTruthy();
   expect(screen.queryByText(/Attempts: —|Successful sign-ins from these addresses: —/)).toBeNull();
   expect(screen.queryByText("operator.one", { exact: true })).toBeNull();

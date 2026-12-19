@@ -25,7 +25,7 @@ public sealed partial class ProblemRepository
         var step = hourly ? TimeSpan.FromHours(1) : TimeSpan.FromDays(1);
         var starts = Enumerable.Range(0, (int)Math.Ceiling((window.To - window.From) / step))
             .Select(index => (window.From + step * index).ToUniversalTime()).ToArray();
-        var query = new FindingQuery(null, null, null, null, null, null, null, domains, 50, false) {
+        var query = new FindingQuery(null, null, null, HomeWindow.Iso(window.From), HomeWindow.Iso(window.To), null, null, domains, 50, false) {
             QueueView = "open", QueueList = true, PageQueue = true, GroupQueue = request.FoldTrend,
             IncludeWorkgroup = request.Domain.HasValue, Timezone = request.TimeZone,
             QueueAssigneesVisible = request.FoldTrend && access.Fields("identity_basic")
@@ -45,6 +45,7 @@ public sealed partial class ProblemRepository
         args["bucket_starts"] = starts;
         bool showObjects = access.Fields("identity_basic");
         args["show_objects"] = showObjects;
+        args["show_sources"] = access.Fields("identity_basic", "technical");
         var data = await One(tx, sql, args, ct) ?? throw new InvalidOperationException("problem_trend_missing");
         await tx.CommitAsync(ct);
 
