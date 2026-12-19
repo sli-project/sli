@@ -80,7 +80,7 @@ export function NotificationRules({ onRefresh, onTemplates, ...directory }: Dire
     { key: "who", label: t("notify.who"), minWidth: "120px", render: ({ options }) =>
       options.recipients.map((recipient, index) => <div key={index} className={index ? "sli-ds-muted" : undefined}>
         {recipientLabel(directory, recipient)}</div>) },
-    { key: "when", label: t("notify.timing"), render: ({ options }) => <>
+    { key: "when", label: t("notify.timing"), minWidth: "96px", render: ({ options }) => <>
       {options.schedule === "always" ? t("notify.always") : t("notify.working") + ", " +
         (options.outside === "digest" ? t("notify.night", { time: options.digest_time }) : t("notify.criticalOnly"))}
       {compact && <div className="sli-ds-muted">{repeats(options, directory)}</div>}

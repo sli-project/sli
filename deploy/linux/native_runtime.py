@@ -348,6 +348,8 @@ def environment(service, config, *, dotnet=False):
         if config.get("owner_setup"):
             env["SLI_OWNER_SETUP"] = "1"
         env["SLI_TELEGRAM_SETUP_SOCKET"] = "/run/sli/notification-setup/control.sock"
+        if dotnet and config.get("public_url"):
+            env["SLI_PUBLIC_URL"] = config["public_url"]
         if config.get("ad_credentials"):
             secrets["SLI_AD_CREDENTIALS_MASTER_KEY"] = "ad_credentials_master_key"
         secrets.update(ADLOG_TLS_CERT="tls_certificate", ADLOG_TLS_KEY="tls_key", SLI_TLS_CA="tls_ca")
