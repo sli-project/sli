@@ -18,6 +18,7 @@ public static partial class SetupCollectionHealth
         yield return (DcAuditEvents.Admin, [5136]);
         yield return (DcAuditEvents.History, [4765, 4766, 5136]);
         yield return (DcAuditEvents.Laps, [4662]);
+        yield return (DcAuditEvents.Print, [.. DcAuditPlan.PrintIds, 4697, 7045]);
         yield return ("l1-dc-scheduled-task-created", [4698]);
         yield return ("l1-dc-service-installed", [4697, 7045]);
         yield return ("l1-audit-policy-changed", [4719]);
@@ -30,6 +31,11 @@ public static partial class SetupCollectionHealth
         yield return ("qw.account-watch", SemanticProduction.AccountWatch);
         yield return ("qw.kerberoasting", [4769]);
         yield return ("qw.asrep-roasting", [4768]);
+        // All ticket rules require continuous 4768 and 4769 coverage on every DC.
+        yield return (IdentityAttacks.GoldenTicket, [4768, 4769]);
+        yield return (IdentityAttacks.GoldenEncryption, [4768, 4769]);
+        yield return (IdentityAttacks.GoldenSid, [4624, 4768, 4769]);
+        yield return (IdentityAttacks.PassTicket, [4768, 4769]);
         yield return ("qw.logon-fanout", [4624]);
         yield return (IdentityAttacks.DcSync, [4662]);
         yield return (IdentityAttacks.NewAdmin, [4720, 4728, 4732, 4756]);
@@ -111,9 +117,12 @@ public static partial class SetupCollectionHealth
             var missing = new JsonArray();
             foreach (int code in events)
             {
-                var channel = code switch { 104 or 7036 or 7040 or 7045 or >= 5827 and <= 5831 => "System", 4104 => DcAuditPlan.PowerShell, _ => "Security" };
+                var channel = code switch { 104 or 7036 or 7040 or 7045 or >= 5827 and <= 5831 => "System", 4104 => DcAuditPlan.PowerShell,
+                    316 or 808 => DcCursor.PrintAdmin, _ => "Security" };
                 var group = DcAuditPlan.Groups.FirstOrDefault(pair => pair.Value.EventIds.Contains(code)
                     && pair.Value.Channels.Contains(channel)).Key;
+                // The print log comes with the process group on agents that can read it.
+                if (DcAuditPlan.PrintIds.Contains(code)) group = "processes";
                 // Only backup key reads require backup key consent.
                 if (rule == DcAuditEvents.BackupKey) group = DcAuditPlan.DpapiBackupKey;
                 if (rule is IdentityAttacks.DcSync or DcAuditEvents.Laps) group = "directory_changes";

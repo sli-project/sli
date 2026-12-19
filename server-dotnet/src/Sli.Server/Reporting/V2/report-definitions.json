@@ -2197,6 +2197,18 @@
         ]
       },
       {
+        "key": "failure_reason",
+        "label": "Failure reason",
+        "kind": "choice",
+        "options": [
+          { "value": "wrong_password", "label": "Wrong password" },
+          { "value": "unknown_account", "label": "Account does not exist" },
+          { "value": "locked", "label": "Account locked" },
+          { "value": "expired_password", "label": "Password expired" },
+          { "value": "hours", "label": "Outside allowed logon hours" }
+        ]
+      },
+      {
         "key": "result",
         "label": "Result",
         "kind": "choice",

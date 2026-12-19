@@ -1,4 +1,5 @@
 using System.Globalization;
+using Sli.Server.Agents.Control;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Sli.Server.Access;
 using Sli.Server.Auth;
@@ -37,9 +38,15 @@ public static class AdHardeningEndpoints
             }
             string? query=First("q"),severity=First("severity"),rule=First("rule_code");if(query?.Length>512||severity!=null&&severity is not ("high" or "medium" or "info"))throw new ArgumentException("report_parameter_invalid:ad-hardening");
             if(query!=null){var identities=Domains(access,new HashSet<string>{"identity_basic"});bool allowed=domains==null?identities.Kind==DomainGrantKind.All:identities.Kind==DomainGrantKind.All||domains.All(identities.DomainIds.Contains);if(!allowed){await DomainHttp.WriteAsync(context,new{error="report_field_categories_not_allowed"},403,ct);return;}}
-            var snapshots=await services.GetRequiredService<IAdHardeningSource>().LoadAsync(domains,ct);
+            var source = services.GetRequiredService<IAdHardeningSource>();
+            var snapshots = await source.LoadAsync(domains, ct);
+            var authorities = domains is null && source is AdHardeningSource postgres &&
+                CertificateAuthorityControl.CanRead(auth.Principal!, access) &&
+                ResourceAccessDecisions.ReportAction(access, "security.queue", "view", null,
+                    new HashSet<string> { "security", "identity_basic", "technical" }).Allowed
+                ? await postgres.AuthorityChecksAsync(ct) : null;
             bool Fields(long domain,string category)=>ResourceAccessDecisions.ReportAction(access,"security.queue","view",[[new("domain",domain)]],new HashSet<string>{"security",category}).Allowed;
-            await DomainHttp.WriteAsync(context,AdHardeningReport.Render(snapshots,DateTimeOffset.UtcNow,DomainHttp.SelectEnglish(context.Request.Headers.AcceptLanguage.ToString()),severity,query,rule,Fields),200,ct);
+            await DomainHttp.WriteAsync(context,AdHardeningReport.Render(snapshots,DateTimeOffset.UtcNow,DomainHttp.SelectEnglish(context.Request.Headers.AcceptLanguage.ToString()),severity,query,rule,Fields,authorities),200,ct);
         }
         catch(ArgumentException e){await DomainHttp.WriteAsync(context,new{error=e.Message.StartsWith("report_parameter_invalid",StringComparison.Ordinal)?e.Message:"report_parameter_invalid"},400,ct);}
         catch(DomainScopeCompositionException){await DomainHttp.WriteAsync(context,new{error="invalid_scope_dimension"},400,ct);}

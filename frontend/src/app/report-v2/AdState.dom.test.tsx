@@ -90,7 +90,7 @@ it.each(["partial", "stale"] as const)("shows AD deviations and observation time
   const check = await screen.findByRole("button", { name: "Lockout threshold" });
   expect(check.closest("table")).toBe(screen.getByRole("table", { name: "Parameters" }));
   const header = container.querySelector("header")!;
-  const time = within(header).getByText(/^Data as of /);
+  const time = within(header).getByText(/^AD data as of /);
   expect(time.getAttribute("datetime")).toBe(new Date(observed).toISOString());
   expect(header.textContent).not.toMatch(/Incomplete data|Data is stale/);
   expect(header.querySelector(".sli-ds-header__snapshot-status")).toBeNull();
@@ -121,7 +121,7 @@ it("opens with deviations first, hides snapshot period controls and retains the 
   expect(within(table).getByRole("button", { name: "Lockout threshold" })).toBeTruthy();
   expect(within(table).getByRole("button", { name: "Minimum password length" })).toBeTruthy();
   expect(screen.getByRole("tab", { name: /AD changes/ })).toBeTruthy();
-  expect(screen.getByText(/^Data as of /).closest("header")).toBeTruthy();
+  expect(screen.getByText(/^AD data as of /).closest("header")).toBeTruthy();
   expect(screen.getByText("OS version")).toBeTruthy();
 });
 
@@ -211,6 +211,9 @@ it("opens the DNS panel beside the four-column table and keeps the selected chec
   expect(within(table).getByText("Нет записи в DNS")).toBeTruthy();
   fireEvent.click(within(table).getByRole("cell", { name: "Нет записи в DNS" }));
   const panel = await screen.findByRole("dialog", { name: "DNS · dc01.example.test" });
+  expect(panel.getAttribute("aria-modal")).toBe("true");
+  expect(table.closest(".sli-ds-report__side")).toBeNull();
+  expect(panel.textContent).not.toContain(dnsBasis.excerpt);
   expect(table.contains(panel)).toBe(false);
   expect(toggle.closest("tr")?.hasAttribute("data-selected")).toBe(true);
   expect(within(panel).getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual(
@@ -380,14 +383,14 @@ it("names the missing portion of an empty privileged membership period", async (
   expect(screen.queryByRole("table", { name: "Privileged membership" })).toBeNull();
 });
 
-it.each(["replication_events", "ldap_audit", "ntlm_events", "dpapi_activity"])("reports the access limit when %s has no visible observations", async tab => {
+it.each(["replication_events", "ldap_audit", "ntlm_events", "dpapi_activity"])("shows just the empty result when %s has no visible observations", async tab => {
   window.history.replaceState(null, "", `/app/report/ad.infrastructure?domain=2&tab=${tab}`);
   vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === tab
     ? { ...result([], { [tab]: [] }), state: "partial", coverage: { scope_limited: true } }
     : result(controls));
   renderReport();
-  expect(await screen.findByText("The report covers sources you can access. Coverage for other sources is undetermined.")).toBeTruthy();
-  expect(screen.queryByText(/No replication events were received|No LDAP observations were received|No NTLM observations for this period/)).toBeNull();
+  expect(await screen.findByText(/No (replication events|LDAP observations|NTLM observations|DPAPI records)/)).toBeTruthy();
+  expect(screen.queryByText(/The report covers sources/)).toBeNull();
   expect(screen.queryByRole("table")).toBeNull();
 });
 
@@ -416,7 +419,7 @@ it("shows replication observations separately from current checks and only loads
   expect(within(screen.getByText("DFSR завершила начальную синхронизацию SYSVOL").closest("tr")!).getByText("Сведения")).toBeTruthy();
   expect(within(screen.getByText("DFSR инициализировала SYSVOL").closest("tr")!).getByText("Сведения")).toBeTruthy();
   expect(screen.getByText(/DFSR остановила репликацию SYSVOL/)).toBeTruthy();
-  expect(screen.getByText(/Сбор событий репликации может быть неполным/)).toBeTruthy();
+  expect(screen.queryByText(/Сбор событий репликации может быть неполным/)).toBeNull();
   const table = screen.getByRole("table", { name: "Репликация" });
   expect(table.closest("[data-wrap]")?.getAttribute("data-wrap")).toBe("words");
   expect(within(table).getByText("dc3.example.test")).toBeTruthy();
@@ -445,11 +448,10 @@ it("opens LDAP observations on demand and keeps missing diagnostics separate fro
   expect(within(table).getByText("192.0.2.14")).toBeTruthy();
   expect(within(table).getByText("SASL-привязка без подписи")).toBeTruthy();
   expect(within(table).getByText("Совместимость: CBT отсутствует")).toBeTruthy();
-  expect(screen.getByText(/Текущие настройки сбора или диагностики подтверждены не для всех доступных контроллеров/)).toBeTruthy();
+  expect(screen.queryByText(/Текущие настройки сбора или диагностики подтверждены не для всех доступных контроллеров/)).toBeNull();
   expect(screen.queryByRole("link", { name: /CSV|Аудит Windows/ })).toBeNull();
-  await userEvent.click(screen.getByText("Текущее состояние сбора и диагностики"));
-  expect(screen.getByText(/dc.example.test · уровень диагностики ниже 2/)).toBeTruthy();
-  expect(screen.getByText("Получено записей за период — 3.")).toBeTruthy();
+  expect(screen.queryByText(/dc.example.test · уровень диагностики ниже 2/)).toBeNull();
+  expect(screen.queryByText("Получено записей за период — 3.")).toBeNull();
   expect(screen.queryByText(/16 LDAP Interface Events/)).toBeNull();
   await chooseOption(screen.getByLabelText("Период", { selector: "button" }), "30d");
   expect(await screen.findByText("За выбранный период не получено наблюдений LDAP.")).toBeTruthy();
@@ -472,11 +474,11 @@ it("loads NTLM by request and keeps four signing states distinct from event leve
   expect(screen.getAllByText("Приём на контроллере")).toHaveLength(2);
   for (const state of ["SIGN отсутствует", "Флаги не разобраны", "Нет покрытия", "4023", "8004"])
     expect(screen.getByText(state)).toBeTruthy();
-  expect(screen.getByText(/Покрытие неполное/)).toBeTruthy();
+  expect(screen.queryByText(/Покрытие неполное/)).toBeNull();
   expect(screen.getByRole("link", { name: /CSV/ }).getAttribute("href")).toContain("tab=ntlm_events");
 });
 
-it("separates stale NTLM settings from received records and opens only the permitted agent", async () => {
+it("omits NTLM collection details even for administrators", async () => {
   setLocale("ru");
   vi.spyOn(appContext, "useEffectiveAccess").mockReturnValue({ capabilities: ["access.manage"], subject: { coarse_role: "admin" } } as ReturnType<typeof appContext.useEffectiveAccess>);
   const id = "d12d0459-eed3-471c-92ae-142bf03234c7";
@@ -490,14 +492,9 @@ it("separates stale NTLM settings from received records and opens only the permi
     : result(controls));
   renderReport();
   await userEvent.click(await screen.findByRole("tab", { name: "NTLM" }));
-  expect(await screen.findByText("Получено записей за период — 8.")).toBeTruthy();
-  await userEvent.click(screen.getByText("Текущее состояние сбора и диагностики"));
-  expect(screen.getByText(/dc.example.test · нет свежей проверки/)).toBeTruthy();
-  expect(screen.getByText(/dc2.example.test · сбор назначен · журнал выключен/)).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Агенты → Аудит Windows" }).getAttribute("href"))
-    .toBe(`/app/agents?agent_id=${id}&configure=audit`);
-  await userEvent.click(screen.getByText("Как настроить источник и проверить результат"));
-  expect(screen.getByText(/Log Enhanced Domain-wide NTLM Logs/)).toBeTruthy();
+  expect(await screen.findByText("peer.example.test")).toBeTruthy();
+  expect(screen.queryByRole("link", { name: /Аудит Windows/ })).toBeNull();
+  expect(screen.queryByText(/Текущее состояние сбора/)).toBeNull();
 });
 
 it("opens scoped DPAPI counts without export, names, event links or an attribution claim", async () => {
@@ -516,6 +513,6 @@ it("opens scoped DPAPI counts without export, names, event links or an attributi
     expect(within(table).getByText(label)).toBeTruthy();
   expect(within(table).queryByRole("link")).toBeNull();
   expect(screen.queryByRole("link", { name: /CSV|Аудит Windows/ })).toBeNull();
-  await userEvent.click(screen.getByText("Что подтверждают эти записи"));
-  expect(screen.getByText(/Чтение резервного ключа домена выявляется отдельно по событию 4662/)).toBeTruthy();
+  expect(screen.queryByText("Что подтверждают эти записи")).toBeNull();
+  expect(screen.queryByText(/Чтение резервного ключа домена выявляется отдельно по событию 4662/)).toBeNull();
 });

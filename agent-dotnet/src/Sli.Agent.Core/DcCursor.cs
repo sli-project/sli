@@ -28,10 +28,12 @@ public sealed class DcCursor
     public const string Ntlm = "Microsoft-Windows-NTLM/Operational";
     public const string AuthenticationPolicy = "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController";
     public const string SmbAudit = "Microsoft-Windows-SMBServer/Audit";
+    public const string PrintAdmin = "Microsoft-Windows-PrintService/Admin";
     private static readonly IReadOnlyList<string> AuthSmbRotation = [.. SupportedChannels, Ntlm, AuthenticationPolicy, SmbAudit];
-    public static readonly IReadOnlyList<string> Extensions = [Ntlm, AuthenticationPolicy, SmbAudit, DcFirewallAudit.Channel];
+    private static readonly IReadOnlyList<string> FirewallRotation = [.. AuthSmbRotation, DcFirewallAudit.Channel];
+    public static readonly IReadOnlyList<string> Extensions = [Ntlm, AuthenticationPolicy, SmbAudit, DcFirewallAudit.Channel, PrintAdmin];
     public static bool AuthSmbLog(string? channel) => channel is AuthenticationPolicy or SmbAudit;
-    public static bool FixedPositionLog(string? channel) => AuthSmbLog(channel) || channel == DcFirewallAudit.Channel;
+    public static bool FixedPositionLog(string? channel) => AuthSmbLog(channel) || channel is DcFirewallAudit.Channel or PrintAdmin;
     public static readonly IReadOnlyList<string> AllChannels = [.. SupportedChannels, .. Extensions];
     public static bool NineChannelLog(string? channel) => channel is Laps or DnsAudit;
     public static bool Optional(string? channel) => NineChannelLog(channel) || channel == Ntlm || FixedPositionLog(channel);
@@ -39,7 +41,7 @@ public sealed class DcCursor
     // The first extension used a contiguous rotation relative to its signed core.
     // New extension positions are fixed, including gaps for unassigned logs.
     public static IReadOnlyList<string> Rotation(IReadOnlyList<string> signedShape) =>
-        signedShape.Contains(DcFirewallAudit.Channel) ? AllChannels : signedShape.Any(AuthSmbLog) ? AuthSmbRotation : signedShape;
+        signedShape.Contains(PrintAdmin) ? AllChannels : signedShape.Contains(DcFirewallAudit.Channel) ? FirewallRotation : signedShape.Any(AuthSmbLog) ? AuthSmbRotation : signedShape;
 
     public int Next { get; set; }
 

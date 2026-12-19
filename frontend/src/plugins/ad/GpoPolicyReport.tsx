@@ -10,7 +10,7 @@ import { t } from "../../i18n";
 import { withReturnTo } from "../../app/report-v2/legacy";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../../app/first-ad-source";
-import { GpoPolicyCard, PolicyChanges, policyTabs, type Change, type GpoDefinition, type PolicyRow, type PolicyTab } from "./GpoPolicyCard";
+import { GpoPolicyCard, PolicyChanges, visibleChanges, policyTabs, type Change, type GpoDefinition, type PolicyRow, type PolicyTab } from "./GpoPolicyCard";
 import { hasMismatch } from "./GpoSnapshotComparison";
 import { GpoChangePeriod, PolicyLinks, PolicyParts, periods, sides, type GpoPeriod, type LinkRow } from "./GpoPolicyTables";
 import { boundedGpoText } from "./gpo-settings";
@@ -78,11 +78,13 @@ function PolicyInventory({ definition, domain, initial }: { definition: GpoDefin
   const effectiveDomain = domain || (typeof snapshotDomain === "number" ? String(snapshotDomain) : "");
   const snapshot = data.data?.coverage.snapshot_id;
   const snapshotId = typeof snapshot === "string" ? snapshot : undefined;
+  const branch = tab === "linked_scopes" ? tab : "changes";
   const branches = useQuery({
-    ...queryOptions, queryKey: ["report-v2", "gpo-inventory", tab, domain, tab === "changes" ? period : null],
-    queryFn: () => api.reportV2Data(definition.key, new URLSearchParams({ tab,
-      ...(domain ? { domain } : {}), ...(tab === "changes" ? { period } : {}) })),
-    enabled: tab !== "gpos" && definition.views.find((view) => view.key === tab)?.access?.allowed !== false,
+    ...queryOptions, queryKey: ["report-v2", "gpo-inventory", branch, domain, branch === "changes" ? period : null],
+    queryFn: () => api.reportV2Data(definition.key, new URLSearchParams({ tab: branch,
+      ...(domain ? { domain } : {}), ...(branch === "changes" ? { period } : {}) })),
+    enabled: (tab !== "gpos" || policies.length > 0)
+      && definition.views.some(view => view.key === branch && view.access?.allowed !== false),
   });
   const active = tab === "gpos" ? data : branches;
   const activeCoverage = active.data?.coverage;
@@ -205,7 +207,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: GpoDefin
   exportParams.set("sort", sortKeys[sort]);
   exportParams.set("direction", direction);
   if (search.trim()) exportParams.set("q", search.trim());
-  const refresh = () => { void active.refetch(); };
+  const refresh = () => { void active.refetch(); if (tab === "gpos" && branches.isEnabled) void branches.refetch(); };
   const selected = rows.find((row) => row.guid === previewId && canOpen(row));
   const windowRows = rows.slice(start, start + pageSize);
   const previewCandidate = selected ?? windowRows.find((row) => row.guid === focusId && canOpen(row)) ?? windowRows.find(canOpen);
@@ -220,15 +222,14 @@ function PolicyInventory({ definition, domain, initial }: { definition: GpoDefin
   const healthyGpoCount = Math.max(0, policies.length - Math.max(attentionAllCount, mismatchCount));
   const totalLinks = policies.reduce((sum, row) => sum + (typeof row.link_count === "number" ? row.link_count : 0), 0);
   const totalSettings = policies.reduce((sum, row) => sum + (typeof row.setting_count === "number" ? row.setting_count : 0), 0);
-  const recentPolicies = [...policies]
-    .filter((row) => row.modification_time && Number.isFinite(Date.parse(row.modification_time)))
-    .sort((a, b) => Date.parse(b.modification_time!) - Date.parse(a.modification_time!))
-    .slice(0, 4);
+  const policyNames = new Map(policies.flatMap(row => [row.id, ...(row.guid ? [row.guid] : [])].map(id => [id, row.display_name] as const)));
+  const recentChanges = !branches.isError && branches.data && ["ok", "partial", "stale", "empty"].includes(branches.data.state) && branches.data.collections?.changes
+    ? visibleChanges(branches.data.collections.changes as Change[]) : undefined;
 
   return <Tabs active={tab} items={items} onChange={(key) => changeTab(key as InventoryTab)}>
   <ReportLayout title={caption()} domain={domain || (initial.get("scope") === "all" ? undefined : effectiveDomain || undefined)}
     meta={!domain && initial.get("scope") === "all" && typeof observedDomain === "string" ? observedDomain : undefined}
-    controls={{ updatedAt: typeof observed === "string" ? observed : undefined, onRefresh: refresh, refreshing: active.isFetching }}
+    controls={{ dataAsOf: tab !== "changes" && typeof observed === "string" ? observed : undefined, onRefresh: refresh, refreshing: active.isFetching }}
     tabs={<TabList label={caption()}/>}
     actions={tab === "gpos" && definition.export && data.data && !failed ? <a className="sli-ds-button" download
       href={`/api/v2/reports/${encodeURIComponent(definition.key)}/export.csv?${exportParams}`}><Icon name="download"/>{t("reports.renderer.export_csv")}</a> : undefined}>
@@ -247,7 +248,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: GpoDefin
               : boundedGpoText(row.gpo_name) || "—";
           }}/>
         : tab === "changes" ? <PolicyChanges changes={(active.data?.collections?.changes ?? []) as Change[]}
-          policyNames={new Map(policies.flatMap((row) => [row.id, ...(row.guid ? [row.guid] : [])].map((id) => [id, row.display_name])))}/>
+          policyNames={policyNames}/>
         : <>
           {policies.length > 0 ? (
             <section className="sli-ds-flagship-grid-3" data-gpo-noc-strip>
@@ -299,22 +300,19 @@ function PolicyInventory({ definition, domain, initial }: { definition: GpoDefin
                 </div>
               </FlagshipCard>
 
-              <FlagshipCard title={t("flagship.gpo.recent")} count={formatNumber(recentPolicies.length)}>
+              {recentChanges && <FlagshipCard title={t("flagship.gpo.recent")} count={formatNumber(recentChanges.length)}>
                 <div className="sli-ds-matrix">
-                  {recentPolicies.length > 0 ? recentPolicies.map((row) => {
-                    const name = boundedGpoText(row.display_name) ?? "—";
-                    const shortName = name.length > 26 ? `${name.slice(0, 25)}…` : name;
-                    const stamp = row.modification_time ? formatDateTime(row.modification_time) : "—";
-                    return (
-                      <button key={row.id} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
-                        title={name} disabled={!canOpen(row)}
-                        onClick={() => canOpen(row) && setPreviewId(row.guid ?? null)}>
-                        <span className="sli-ds-matrix__label">{`${shortName} · ${stamp}`}</span>
-                      </button>
-                    );
-                  }) : <div className="sli-ds-muted">{t("table.noValue")}</div>}
+                  {recentChanges.slice(0, 4).map(change => {
+                    const id = change.object_type === "gpo" ? change.object_id : change.related_object_id;
+                    const name = boundedGpoText(id ? policyNames.get(id) : undefined) ?? t("reports.gpo.unnamed_policy");
+                    return <button key={change.id} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
+                      title={name} onClick={() => changeTab("changes")}>
+                      <span className="sli-ds-matrix__label">{name} · {formatDateTime(change.observed_at)}</span>
+                    </button>;
+                  })}
+                  {!recentChanges.length && <span>{t("reports.gpo.changes_empty")}</span>}
                 </div>
-              </FlagshipCard>
+              </FlagshipCard>}
             </section>
           ) : null}
           <div ref={list}>

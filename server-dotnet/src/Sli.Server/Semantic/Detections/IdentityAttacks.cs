@@ -20,7 +20,8 @@ public static partial class IdentityAttacks
     public static readonly IReadOnlyDictionary<string,string> Rules=new Dictionary<string,string>{
         ["qw.kerberoasting"]="kerberoasting",["qw.asrep-roasting"]="asrep",["qw.ad-preauth-disabled"]="preauth",
         ["qw.logon-fanout"]="fanout",["qw.privileged-group-addition"]="privilege",
-        [DcSync]="dcsync", [NewAdmin]="new_admin"};
+        [GoldenTicket]="golden_ticket", [GoldenEncryption]="golden_encryption", [GoldenSid]="golden_sid",
+        [PassTicket]="pass_ticket", [DcSync]="dcsync", [NewAdmin]="new_admin"};
     internal static bool IsRoasting(string rule) => rule is "qw.kerberoasting" or "qw.asrep-roasting";
     private static bool Match(string s,string pattern)=>Regex.IsMatch(s,"\\A(?:"+pattern+")\\z",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
     private static string Text(string s)=>s.Length<=512?UnicodeCaseFold.TrimAndFold(s):"";
@@ -37,7 +38,7 @@ public static partial class IdentityAttacks
             rule == "qw.ad-preauth-disabled" ? entity.DeepClone() : IsRoasting(rule)
             ? JsonValue.Create(ordered[^1].At.UtcDateTime.Date.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture))!
             : JsonValue.Create(long.Parse(ordered[0].Ref.NativeId))!;
-        return DetectionSignal.Create(rule,"threshold",D.Text(Execution(scope,rule,policy)["rule_sha256"]),D.Hash(entity),D.Hash(new JsonArray(JsonValue.Create(rule),entity.DeepClone(),seed)),ordered.Select(r=>r.Ref),ordered[^1].At,now,rule=="qw.ad-preauth-disabled"?"medium":"high","identity_context",new(){["version"]=1,["policy"]=policy.Document,["count"]=count??ordered.Length},reasons,ordered.Length);
+        return DetectionSignal.Create(rule,"threshold",D.Text(Execution(scope,rule,policy)["rule_sha256"]),D.Hash(entity),D.Hash(new JsonArray(JsonValue.Create(rule),entity.DeepClone(),seed)),ordered.Select(r=>r.Ref),ordered[^1].At,now,Severity(rule),"identity_context",new(){["version"]=1,["policy"]=policy.Document,["count"]=count??ordered.Length},reasons,ordered.Length);
     }
     public static IReadOnlyList<JsonObject> Evaluate(PasswordScope scope,IReadOnlyList<DetectionRow> rows,DateTimeOffset now,IdentityAttackPolicy? policy=null)
     {
@@ -104,13 +105,21 @@ public static partial class IdentityAttacks
     public static IdentityAttackPolicy Validate(JsonObject signal)
     {
         DetectionSignal.ValidateEnvelope(signal);var context=signal["identity_context"]!.AsObject();var policy=IdentityAttackPolicy.Read(context["policy"]);string rule=D.Text(signal["rule_id"]);var scope=DetectionRef.Read(signal["evidence_refs"]![0]).Scope;
-        bool snapshot=rule=="qw.ad-preauth-disabled";string severity=snapshot?"medium":"high";var reasons=signal["severity_reasons"]!.AsArray().Select(D.Text).ToArray();
+        bool snapshot=rule=="qw.ad-preauth-disabled";string severity=Severity(rule);var reasons=signal["severity_reasons"]!.AsArray().Select(D.Text).ToArray();
         D.Require(context.Count==3&&context["version"]!.GetValue<int>()==1&&context["count"]!.GetValue<int>() is >=1 and <=10000&&JsonNode.DeepEquals(DetectionSignal.Execution(signal),Execution(scope,rule,policy))&&scope.PluginId==(snapshot?"sli.ad-snapshot":"sli.windows.ad-dc")&&scope.CollectionScopeId==""&&D.Text(signal["quality"])=="good"&&D.Text(signal["base_severity"])==severity&&D.Text(signal["effective_severity"])==severity&&signal["evidence_total"]!.GetValue<int>()==signal["evidence_refs"]!.AsArray().Count&&(reasons.Length==0||rule=="qw.privileged-group-addition"&&reasons.SequenceEqual(new[]{"new_account_privileged"}))&&signal["evidence_refs"]!.AsArray().Select(DetectionRef.Read).All(r=>r.Kind==(snapshot?"ad_directory_observation":"core_event")),"identity_attack_signal_invalid");return policy;
     }
+    private static string Severity(string rule) => rule switch
+    {
+        GoldenTicket or GoldenEncryption or GoldenSid => "critical",
+        "qw.ad-preauth-disabled" => "medium",
+        _ => "high"
+    };
+
     public static JsonObject PolicyDefinition(PasswordScope scope,string rule,IdentityAttackPolicy? policy=null)
     {
-        bool snapshot=rule=="qw.ad-preauth-disabled";string prefix="security.problems.presentation."+Rules[rule];
-        var definition = new JsonObject {["type"]="scenario_policy",["source_selector"]=new JsonObject{["rule_id"]=rule,["execution"]=Execution(scope,rule,policy)},["scenario_kind"]=rule,["result_class"]="security_incident",["merge_window_seconds"]=rule is DcSync or NewAdmin ? 3600 : 600,["title"]=DetectionMessages.Text(prefix+"_title"),["explanation"]=DetectionMessages.Text(prefix+"_what"),["risk"]=new JsonObject{["class"]=snapshot?"medium":"high",["raw_score"]=snapshot?"25":"60",["display_points"]=snapshot?25:60,["rationale"]=DetectionMessages.Text(prefix+"_why")}};
+        int score = Severity(rule) switch { "critical" => 80, "medium" => 25, _ => 60 };
+        string prefix="security.problems.presentation."+Rules[rule];
+        var definition = new JsonObject {["type"]="scenario_policy",["source_selector"]=new JsonObject{["rule_id"]=rule,["execution"]=Execution(scope,rule,policy)},["scenario_kind"]=rule,["result_class"]="security_incident",["merge_window_seconds"]=rule is DcSync or NewAdmin ? 3600 : 600,["title"]=DetectionMessages.Text(prefix+"_title"),["explanation"]=DetectionMessages.Text(prefix+"_what"),["risk"]=new JsonObject{["class"]=Severity(rule),["raw_score"]=score.ToString(System.Globalization.CultureInfo.InvariantCulture),["display_points"]=score,["rationale"]=DetectionMessages.Text(prefix+"_why")}};
         if (rule == NewAdmin) definition["expected_evidence_count"] = 2;
         return definition;
     }
