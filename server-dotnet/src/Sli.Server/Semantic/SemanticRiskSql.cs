@@ -202,6 +202,8 @@ internal static class SemanticRiskSql
                 on conflict(finding_id,event_id,evidence_role) do nothing
                 returning event_id
         """;
+    // Migration 688 resolves these roles before the deferred queue refresh, once
+    // all witnesses (including those from other publications) establish the domain.
     internal const string publish_enabled_scenario_finding10 = """
         insert into finding_entities(
                         finding_id,entity_type,display_name,entity_role

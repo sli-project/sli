@@ -296,15 +296,28 @@ public sealed class AdUsersFiveTabsTests
         var failure = await store.ReadAsync(Request("all", Obj(new { account_rows = "yes" })), fields => !fields.Contains("technical"), Ct);
         Assert.Empty(Ids(failure)); Assert.Equal("error", failure.Text("state"));
     }
+    internal const string OpenFindingTables = """
+        create table findings_active(id bigint,status text,rule_code text,published boolean,suppressed boolean,
+            title text,severity text,summary text,why_it_matters text,recommended_action text,last_seen_utc timestamptz,
+            last_evidence_event_id bigint,repeat_count integer,evidence_count integer);
+        create table finding_entities(finding_id bigint,entity_id bigint);
+        create table finding_queue_deferrals(finding_id bigint,until_at timestamptz);
+        create table semantic_suppressions(id bigint,finding_id bigint,kind text,state text,expires_at timestamptz,responsible_user_id bigint);
+        create table finding_event_copies337(finding_id bigint,event_id bigint,event_kind integer,method jsonb,fields jsonb,domain_id bigint);
+        create table if not exists auth_users(id bigint,username text);
+        create table if not exists servers(id bigint,domain_id bigint,hostname text,role text);
+        create function semantic_finding_in_domains_v265(bigint,bigint[]) returns boolean language sql as 'select 1=any($2)';
+        create function is_semantic_finding_published_v1(bigint) returns boolean language sql as 'select published from findings_active where id=$1';
+        create function semantic_finding_suppressed_v160(bigint,text) returns boolean language sql as 'select suppressed from findings_active where id=$1';
+        """;
+
     [Fact] public async Task Semantic_SQL_counts_only_exact_open_published_unsuppressed_links_and_reports_reader_failure()
     {
         await using var pg = new PostCollectionPostgres(canonicalSchema: true); await pg.StartAsync(Ct); await using var db = await pg.OpenAsync(Ct);
         await Seed(db, Snapshot(Account(1), Account(2)));
-        await PostCollectionPostgres.Sql(db, """
-            create table findings_active(id bigint,status text,rule_code text,published boolean,suppressed boolean);
-            create table finding_entities(finding_id bigint,entity_id bigint);
-            create function is_semantic_finding_published_v1(bigint) returns boolean language sql as 'select published from findings_active where id=$1';
-            create function semantic_finding_suppressed_v160(bigint,text) returns boolean language sql as 'select suppressed from findings_active where id=$1';
+        await PostCollectionPostgres.Sql(db, OpenFindingTables + """
+            create table entities_v2_active(id bigint,domain_id bigint);
+            insert into entities_v2_active values (1,1),(99,1);
             insert into findings_active values(1,'new','synthetic',true,false),(2,'review','synthetic',true,false),
                 (3,'closed','synthetic',true,false),(4,'active','synthetic',false,false),(5,'confirmed','synthetic',true,true),(6,'active','synthetic',true,false);
             insert into finding_entities values(1,1),(1,1),(2,1),(3,1),(4,1),(5,1),(6,99);

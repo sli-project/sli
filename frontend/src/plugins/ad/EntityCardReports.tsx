@@ -15,11 +15,11 @@ export function useEntityReportAccess(key: string) {
 }
 
 export function useEntityOpenProblems(scope: EntityScope | null, allowed: boolean, limit = 1) {
-  const filter = { ...scope, population: "open" };
+  const filter = { ...scope, population: "open", queue_view: "all", fold: "false" };
   const query = useQuery({
     queryKey: ["report-v2", "entity-open-problems", scope, limit],
     enabled: allowed && scope !== null,
-    queryFn: ({ signal }) => api.reportV2Data("security.problems", new URLSearchParams({ ...filter, queue_view: "all", fold: "false", limit: String(limit) }), signal),
+    queryFn: ({ signal }) => api.reportV2Data("security.problems", new URLSearchParams({ ...filter, limit: String(limit) }), signal),
     retry: false,
   });
   const counts = query.data?.coverage.open_by_severity;
