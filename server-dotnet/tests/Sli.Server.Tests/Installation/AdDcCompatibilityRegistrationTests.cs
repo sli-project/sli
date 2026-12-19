@@ -114,6 +114,7 @@ public sealed class AdDcCompatibilityRegistrationTests
         Assert.Equal(new[] { "DFS Replication", "DNS Server", "Directory Service",
             "Microsoft-Windows-Authentication/AuthenticationPolicyFailures-DomainController", "Microsoft-Windows-DNSServer/Audit",
             "Microsoft-Windows-LAPS/Operational", "Microsoft-Windows-NTLM/Operational", "Microsoft-Windows-PowerShell/Operational",
+            "Microsoft-Windows-PrintService/Admin",
             "Microsoft-Windows-SMBServer/Audit", "Microsoft-Windows-TaskScheduler/Operational",
             "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall", "Security", "System" },
             entries.Select(e => T(e!["stream"])).Distinct().Order(StringComparer.Ordinal));

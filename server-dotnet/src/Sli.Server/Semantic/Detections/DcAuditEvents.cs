@@ -9,6 +9,7 @@ namespace Sli.Server.Semantic.Detections;
 // channel in its payload. Security clears already have their own QW rule.
 internal static class DcAuditEvents
 {
+    internal const string Print = "qw.dc-printnightmare";
     internal const string NtlmV1 = "qw.dc-ntlmv1";
     internal const string Zerologon = "qw.dc-zerologon";
     private static readonly Rule VulnerableChannel = new(Zerologon, "Vulnerable Netlogon connection attempt (Zerologon)");
@@ -48,7 +49,31 @@ internal static class DcAuditEvents
         [4912] = new("qw.dc-user-audit-changed", "Per-user audit policy changed"),
         [4616] = new("qw.dc-time-changed", "System clock changed"),
     };
+    private static bool PrintDriver(DetectionRow row)
+    {
+        if (row.EventId is 808 or 316)
+            return row.Channel == DcCursor.PrintAdmin && row.Provider == "Microsoft-Windows-PrintService";
+        var path = (row.EventId, row.Channel, row.Provider) switch
+        {
+            (4697, "Security", Audit) => row.Get("ServiceFileName"),
+            (7045, "System", "Service Control Manager") => row.Get("ImagePath"),
+            _ => ""
+        };
+        if (path.Length is 0 or > 1024 || path.Any(char.IsControl)) return false;
+        path = path.Trim().Replace('/', '\\');
+        // A service argument mentioning the spool directory is not its driver path.
+        if (path.StartsWith('"'))
+        {
+            int end = path.IndexOf('"', 1);
+            if (end < 0) return false;
+            path = path[1..end];
+        }
+        else if (path.IndexOf(' ') is var space && space >= 0) path = path[..space];
+        return ("\\" + path).Contains(@"\spool\drivers\", StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static readonly IReadOnlyDictionary<string, Rule> Rules = Events.Values.Distinct().Concat([
+        new Rule(Print, "Suspicious print driver activity on a domain controller", "critical"),
         new Rule(Shadow, "Passwordless sign-in key added (Shadow Credentials)"),
         new Rule(Admin, "AdminSDHolder permissions changed", "critical"),
         new Rule(History, "SID history change or attempted addition", "critical"),
@@ -80,6 +105,7 @@ internal static class DcAuditEvents
             row.Ref.Scope.CollectionScopeId != "")
             return null;
 
+        if (PrintDriver(row)) return (Print, "dc_printnightmare");
         if (row.EventId is >= 5827 and <= 5831)
             return row.Channel == "System" && row.Provider.Equals("NETLOGON", StringComparison.OrdinalIgnoreCase)
                 ? (Zerologon, "dc_zerologon") : null;

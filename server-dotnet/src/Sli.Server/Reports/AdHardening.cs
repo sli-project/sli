@@ -7,6 +7,24 @@ namespace Sli.Server.Reports;
 // Evaluates saved directory facts only; callers are responsible for loading an authorized published snapshot.
 public static class AdHardening
 {
+    internal static JsonArray AuthorityChecks(JsonObject configuration, string host, JsonNode observed)
+    {
+        var rows = new JsonArray();
+        void Add(string check)
+        {
+            rows.Add(new JsonObject
+            {
+                ["check"] = check, ["rule_code"] = "qw.ad-hardening." + check, ["severity"] = "high",
+                ["count"] = 1, ["objects"] = new JsonArray(host), ["objects_truncated"] = false,
+                ["observed_at_utc"] = observed.DeepClone(), ["member_counts"] = new JsonArray()
+            });
+        }
+        if (configuration["applicant_san"]?.GetValue<bool>() == true) Add("esc6");
+        if (configuration["broad_management"]?.GetValue<bool>() == true) Add("esc7");
+        if (configuration["unsafe_web"]?.GetValue<bool>() == true) Add("esc8");
+        return rows;
+    }
+
     public static JsonArray Evaluate(JsonObject snapshot, int servicePasswordDays = 365, int adminGroupMembers = 5, int inactiveDays = 90, int objectLimit = 20)
     {
         if (servicePasswordDays is < 1 or > 36500 || adminGroupMembers is < 1 or > 10000 || inactiveDays is < 1 or > 36500 || objectLimit is < 1 or > 1000)
@@ -40,6 +58,9 @@ public static class AdHardening
         foreach (var (key, obj) in objects) {
             var kind = Kind(obj);
             var a = (JsonObject)obj["attributes"]!;
+            if (kind == "domain")
+                foreach (var name in Strings(a["pki_broad_writes"]))
+                    if (name.Length is > 0 and <= 254 && !name.Any(char.IsControl)) Add("esc5", name, "high");
             if (kind == "domain" && Number(a["machine_account_quota"]) is > 0) Add("machine_account_quota", key, "low");
             if (kind == "password_policy" && Number(a["lockout_threshold"]) == 0) Add("lockout_threshold", key, "low");
             if (kind is not ("ad_user" or "ad_computer")) continue;
@@ -67,11 +88,13 @@ public static class AdHardening
         foreach (var (key, entries) in members) if (Admin(objects[key]) && entries.Count > adminGroupMembers) Add("admin_group_size", key, "high");
         foreach (var (check, entry) in found) {
             var keys = entry.Keys.Order(StringComparer.Ordinal).ToArray(); bool allLapsMissing = check == "laps" && !lapsObserved;
-            bool domainPosture = check is "machine_account_quota" or "lockout_threshold";
+            bool domainPosture = check is "esc5" or "machine_account_quota" or "lockout_threshold";
             var observed = domainPosture ? Instant(snapshot["posture_at"]) ?? at : at;
             var run = domainPosture ? snapshot["posture_run"] ?? snapshot["run_id"] : snapshot["run_id"];
             var labels = new JsonArray();
-            if (!allLapsMissing) foreach (var key in keys.Take(objectLimit)) { var a = objects[key]["attributes"]!; var label = S(a["sam_account_name"]); if (label == "") label = S(a["display_name"]); if (label == "") label = key; labels.Add(label[..Math.Min(label.Length, 160)]); }
+            if (check == "esc5")
+                foreach (var name in keys.Take(objectLimit)) labels.Add(name);
+            else if (!allLapsMissing) foreach (var key in keys.Take(objectLimit)) { var a = objects[key]["attributes"]!; var label = S(a["sam_account_name"]); if (label == "") label = S(a["display_name"]); if (label == "") label = key; labels.Add(label[..Math.Min(label.Length, 160)]); }
             var counts = new JsonArray(); if (check == "admin_group_size") foreach (var key in keys.Take(objectLimit)) counts.Add(members[key].Count);
             result.Add(new JsonObject { ["check"] = check, ["rule_code"] = "qw.ad-hardening." + check.Replace('_', '-'), ["severity"] = entry.Severity, ["count"] = keys.Length, ["objects"] = labels, ["objects_truncated"] = !allLapsMissing && keys.Length > objectLimit, ["laps_none_found"] = allLapsMissing, ["observed_at_utc"] = observed.ToUniversalTime().ToString("O"), ["domain_id"] = snapshot["domain_id"]?.DeepClone(), ["source_run_id"] = run?.DeepClone(), ["threshold"] = check switch { "old_service_password" => servicePasswordDays, "inactive_privileged" => inactiveDays, "admin_group_size" => adminGroupMembers, _ => (int?)null }, ["member_counts"] = counts });
         }

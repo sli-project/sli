@@ -86,10 +86,10 @@ internal static class AgentDcAuditConsent
             .. (dpapi ? [] : DcDpapiAudit.EventIds), .. (hostIntegrity ? [] : HostIntegrityAudit.EventIds),
             .. (firewall ? [] : DcFirewallAudit.EventIds), .. (adws ? Array.Empty<int>() : [5156])];
 
-    internal static bool NeedsUpgrade(JsonObject config, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb = false, bool firewall = false)
+    internal static bool NeedsUpgrade(JsonObject config, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb = false, bool firewall = false, bool printService = false)
     {
         if (config["channels"] is JsonObject channels &&
-            (!authSmb && channels.Any(p => DcCursor.AuthSmbLog(p.Key)) || !firewall && channels.ContainsKey(DcFirewallAudit.Channel)
+            (!printService && channels.ContainsKey(DcCursor.PrintAdmin) || !authSmb && channels.Any(p => DcCursor.AuthSmbLog(p.Key)) || !firewall && channels.ContainsKey(DcFirewallAudit.Channel)
              || !ntlm && channels.ContainsKey(DcCursor.Ntlm) || !optionalLogs && channels.Any(row => DcCursor.Optional(row.Key))
              || !supportsPlan && channels.ContainsKey(DcCursor.DfsReplication))) return true;
         var unavailable = UnavailableIds(supportsPlan, optionalLogs, ntlm, authSmb);
@@ -97,9 +97,9 @@ internal static class AgentDcAuditConsent
             && ids.Any(value => value is not null && unavailable.Contains(value.GetValue<int>()));
     }
 
-    private static bool Incompatible(JsonObject module, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb, bool firewall) =>
+    private static bool Incompatible(JsonObject module, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb, bool firewall, bool printService) =>
         module["module_id"]?.ToString() is AgentAdDcValidator.Live or AgentAdDcValidator.History
-        && module["config"] is JsonObject config && NeedsUpgrade(config, supportsPlan, optionalLogs, ntlm, authSmb, firewall);
+        && module["config"] is JsonObject config && NeedsUpgrade(config, supportsPlan, optionalLogs, ntlm, authSmb, firewall, printService);
 
     // An older MSI can still receive the original subset of the core plan.
     // Manual IDs, historical assignments and optional logs keep their gates.
@@ -125,15 +125,16 @@ internal static class AgentDcAuditConsent
             LimitCoreIds(agent, live);
         }
         return Incompatible(live, supported, AgentDcAuditPlanService.SupportsOptionalLogs(agent),
-            AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent), AgentDcFirewallSupport.Supported(agent));
+            AgentDcAuditPlanService.SupportsNtlm(agent), AgentDcAuditPlanService.SupportsAuthSmb(agent), AgentDcFirewallSupport.Supported(agent),
+            agent["rights_probe"]?[DcAuditPlan.PrintCapability]?.GetValue<bool>() == true);
     }
 
     // Never rewrite a signed channel map or checkpoint to emulate a narrower
     // cursor. Only the response is filtered, so a compatible client can resume.
-    internal static void LimitChannels(JsonObject response, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb = false, bool firewall = false)
+    internal static void LimitChannels(JsonObject response, bool supportsPlan, bool optionalLogs, bool ntlm, bool authSmb = false, bool firewall = false, bool printService = false)
     {
         var modules = response["assigned_modules"]!.AsArray();
-        foreach (var module in modules.OfType<JsonObject>().Where(m => Incompatible(m, supportsPlan, optionalLogs, ntlm, authSmb, firewall)).ToArray())
+        foreach (var module in modules.OfType<JsonObject>().Where(m => Incompatible(m, supportsPlan, optionalLogs, ntlm, authSmb, firewall, printService)).ToArray())
         {
             if (response["runtime_handoff"]?["cursors"] is JsonObject cursors)
                 cursors.Remove(module["module_id"]!.GetValue<string>());

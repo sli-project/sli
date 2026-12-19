@@ -17,6 +17,7 @@ public static class DcOptionalEvent
         XElement? Field(string key) => system.Elements(ns + key).Take(2).ToArray() is [var e] && !e.HasElements ? e : null;
         if (!int.TryParse(Field("EventID")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int id)) return null;
         string? expected = (channel, id) switch {
+            (DcCursor.PrintAdmin, 316 or 808) => "Microsoft-Windows-PrintService",
             (DcCursor.Laps, 10031 or 10043 or 10044) => "Microsoft-Windows-LAPS",
             (DcCursor.DnsAudit, >= 513 and <= 520) => "Microsoft-Windows-DNSServer",
             (DcCursor.Ntlm, 4022 or 4023 or 8001 or 8002 or 8003) => "Microsoft-Windows-NTLM",

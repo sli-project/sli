@@ -176,7 +176,7 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
                 if (reduced is null) allowed = false;
                 else parsed = EventXml.Parse(reduced, Config.SourceName, Config.ConnectAddress, channel);
             }
-            if (channel == DcFirewallAudit.Channel && Config.AllowEventIds is null) allowed = false;
+            if (channel is DcFirewallAudit.Channel or DcCursor.PrintAdmin && Config.AllowEventIds is null) allowed = false;
             bool ldap = code is int ldapId && DcLdapAudit.Matches(ldapId, channel, provider);
             bool certificates = code is int certificateId && DcKerberosCertificateAudit.Matches(certificateId, channel, provider);
             if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed, backupKeys, out var matchedKey,
