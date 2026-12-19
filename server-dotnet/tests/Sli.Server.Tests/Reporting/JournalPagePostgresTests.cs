@@ -411,14 +411,14 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
         Assert.False(saved["event_link_available"]!.GetValue<bool>());
 
         var options = new JournalOptions(true, null, null, "all", "", "", null);
-        var failures = await Read(options with { Collapse = false, FailureReason = "wrong_password" },
+        var wrongPasswordPage = await Read(options with { Collapse = false, FailureReason = "wrong_password" },
             limit: 200, start: from.AddHours(1).AddMinutes(3), end: from.AddHours(1).AddMinutes(4), includePeriodMetadata: true);
-        var wrongPasswords = failures["items"]!.AsArray().OfType<JsonObject>().ToArray();
+        var wrongPasswords = wrongPasswordPage["items"]!.AsArray().OfType<JsonObject>().ToArray();
         Assert.Contains(wrongPasswords, row => row["id"]!.GetValue<long>() == 24001);
         Assert.Contains(wrongPasswords, row => row["id"]!.GetValue<long>() == 24020);
         Assert.DoesNotContain(wrongPasswords, row => row["id"]!.GetValue<long>() == 24000);
         Assert.All(wrongPasswords, row => Assert.Equal("0xc000006a", row["journal_status"]!.ToString()));
-        Assert.Equal(wrongPasswords.LongLength, failures["filtered_count"]!.GetValue<long>());
+        Assert.Equal(wrongPasswords.LongLength, wrongPasswordPage["filtered_count"]!.GetValue<long>());
 
         var first = await Read(options, budgetMs: 2000);
         var firstCounts = (await Read(options, includePeriodMetadata: true))["journal_counts"];
