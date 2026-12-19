@@ -82,12 +82,12 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         var native = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "ws-audit"), new PhysicalDurableFiles(), native);
 
-        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false, bool sessions = false, bool firewallPlan = false, bool appControl = false, int clockOffset = 0, bool outlook = false, bool smb = false)
+        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false, bool sessions = false, bool firewallPlan = false, bool appControl = false, int clockOffset = 0, bool outlook = false, bool smb = false, bool adminEvents = false)
         {
             await using var tx = await db.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(db, tx, ct);
             var identity = await identities.AuthenticateAsync(db, tx, certificate, false, ct);
-            var wire = await control.CheckInAsync(db, tx, identity, ct, agentClock: appControl ? DateTimeOffset.UtcNow.AddSeconds(clockOffset) : null, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender, sessions: sessions, firewallPlan: firewallPlan, appControl: appControl, outlookNtlm: outlook, smbClient: smb);
+            var wire = await control.CheckInAsync(db, tx, identity, ct, agentClock: appControl ? DateTimeOffset.UtcNow.AddSeconds(clockOffset) : null, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender, sessions: sessions, firewallPlan: firewallPlan, appControl: appControl, outlookNtlm: outlook, smbClient: smb, adminEvents: adminEvents);
             var policy = AgentPolicy.Parse(wire, id.ToString("D"), catalog);
             if (report)
             {
@@ -266,12 +266,8 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         await Assert.ThrowsAsync<AgentControlException>(()=>Assign(changedProfile.Policy.Revision, extendedIds, []));
         var integrityHint = await Assert.ThrowsAsync<AgentControlException>(() => Assign(changedProfile.Policy.Revision, [4104], []));
         Assert.Equal("workstation_journal_profile_unsupported", integrityHint.Message);
-        int[] expectedIntegrityIds = [
-            1102, 4624, 4625, 4688, 4698, 4732, 4733, 5001, 5010, 5012, 6416, 7036, 7040, 7045,
-            1116, 1117, 1118, 1119, 5007, 5013,
-            8002, 8003, 8004, 8005, 8006, 8007, 8028, 8029, 8021, 8022, 8023, 8024, 8025, 3076, 3077, 3089,
-            4826, 5038, 6423, 6424
-        ];
+        int[] expectedIntegrityIds = [.. WorkstationJournalAdmission.EventIds.Union(WorkstationPolicy.AdditionalIds),
+            .. HostIntegrityAudit.EventIds];
         Assert.Equal(expectedIntegrityIds, integrityHint.AllowedEventIds);
         await CheckIn(true, integrity:true, sessions:true);
         var sessionHint = await Assert.ThrowsAsync<AgentControlException>(() => Assign(changedProfile.Policy.Revision, [4104], []));
@@ -479,6 +475,24 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
             Assign, CommitFirewallPacket, () => Journal(ownerToken, HttpStatusCode.OK, station: true),
             unknown => native.UnknownFirewallOwner = unknown,
             sample, now, machine, ct);
+
+        var beforeAdmin = await CheckIn(false, integrity: true, sessions: true, firewallPlan: true);
+        long adminRevision = await Assign(beforeAdmin.Policy.Revision, WorkstationJournalAdmission.EventIds, []);
+        var legacyAdmin = await CheckIn(false, firewallPlan: true);
+        Assert.DoesNotContain(legacyAdmin.Policy.Workstations!["allow_event_ids"]!.AsArray(), id => id!.ToString() == "4720");
+        await CheckIn(true, adminEvents: true, firewallPlan: true);
+        var adminRequest = Request(adminRevision, [WorkstationAuditPlan.Accounts, WorkstationAuditPlan.Services, "scheduled_tasks"]);
+        var adminPreview = await Send(adminRequest);
+        Assert.True(adminPreview["can_apply"]!.GetValue<bool>());
+        Assert.Contains(adminPreview["defender_event_ids"]!.AsArray(), id => id!.ToString() == "5007");
+        adminRequest["plan_sha256"] = adminPreview["plan_sha256"]!.ToString();
+        await Send(adminRequest, apply: true);
+        await CheckIn(true, adminEvents: true, firewallPlan: true);
+        foreach (string group in new[] { WorkstationAuditPlan.Accounts, WorkstationAuditPlan.Services, "scheduled_tasks" })
+        {
+            var requirement = Assert.Single(WorkstationAuditPlan.Requirements(group));
+            Assert.Equal(1, native.Query([requirement.Guid])[requirement.Guid]);
+        }
     }
 
     private static async Task<(Guid, X509Certificate2)> EnrollAsync(NpgsqlConnection db, WriteSqlPostgresTests.Certificates certificates,

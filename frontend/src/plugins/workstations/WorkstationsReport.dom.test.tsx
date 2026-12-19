@@ -207,6 +207,31 @@ it.each([
   expect(screen.getByText("0xC0000022")).toBeTruthy();
 });
 
+it.each(["en", "ru"] as const)("separates local targets from initiators and explains Defender changes in %s", async locale => {
+  setLocale(locale);
+  const respond = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, options) => {
+    const response = await respond(input, options);
+    if (!String(input).includes("detail_part=events")) return response;
+    const result = await response.json() as StationDetailResult;
+    result.detail!.events.items = [
+      { id: 311, channel: "Security", event_id: 4781, station_event: { account: "renamed", initiator: "fixture-admin" } },
+      ...["+ Exclusions\\Paths\\C:\\Fixture", "− Exclusions\\Paths\\C:\\Fixture", "HKLM\\Defender\\DisableRealtimeMonitoring = 0x1"].map((account, i) => ({
+        id: 312 + i, channel: "Microsoft-Windows-Windows Defender/Operational", event_id: 5007, station_event: { object: account },
+      })),
+    ];
+    return Response.json(result);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
+  const table = within(await openAllEvents());
+  const rename = table.getByRole("link", { name: t("workstations.workspace.event_4781") }).closest("tr")!;
+  expect(within(rename).getByText("renamed")).toBeTruthy();
+  expect(within(rename).getByText("fixture-admin")).toBeTruthy();
+  for (const key of ["exclusion_added", "exclusion_removed", "realtime_disabled"] as const)
+    expect(table.getByRole("link", { name: t(`workstations.workspace.${key}`) })).toBeTruthy();
+});
+
 it.each(["en", "ru"] as const)("shows the folder action, path and subject in station rows and details in %s", async locale => {
   setLocale(locale);
   const messages = locale === "en" ? serverEn : serverRu;

@@ -69,6 +69,7 @@ export type WorkstationSigmaPlan = {
 };
 
 export type WorkstationAuditPlan = {
+  defender_event_ids?: number[];
   plan_sha256: string;
   can_apply: boolean;
   blocking_reason: string | null;

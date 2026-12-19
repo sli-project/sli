@@ -105,7 +105,7 @@ internal static class AgentWorkstationEvidence
         if (!WorkstationPolicy.ChannelEvents[index].Contains(id) || !JsonRead.TryString(row["provider_name"],out var actual)
             || UnicodeCaseFold.Fold(actual)!=UnicodeCaseFold.Fold(provider)) return false;
         string family=WorkstationPolicy.FamilyEvents.First(pair=>pair.Value.Contains(id)).Key;
-        if (WorkstationPolicy.AdditionalIds.Contains(id) && policy.Value["allow_event_ids"] is not JsonArray) return false;
+        if ((WorkstationPolicy.AdditionalIds.Contains(id) || WorkstationPolicy.LocalAccountIds.Contains(id) || id == 5004) && policy.Value["allow_event_ids"] is not JsonArray) return false;
         if (WorkstationSessions.EventIds.Contains(id) && !policy.SessionEnabled(id)) return false;
         if (HostIntegrityAudit.EventIds.Contains(id) && !policy.EventEnabledForIntegrity(id)) return false;
         if (!policy.FamilyEnabled(family) || id is 4732 or 4733 && data.GetValueOrDefault("TargetSid")!="S-1-5-32-544") return false;

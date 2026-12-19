@@ -5582,6 +5582,90 @@
       "target_domain_fields": []
     },
     {
+      "event_id": 5142,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Network share created",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ShareName",
+          "sources": [
+            "ShareName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "ShareLocalPath",
+          "sources": [
+            "ShareLocalPath",
+            "LocalPath"
+          ],
+          "max_length": 1024
+        }
+      ],
+      "target_fields": [
+        "ShareName"
+      ],
+      "target_domain_fields": []
+    },
+    {
+      "event_id": 5143,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Network share modified",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ShareName",
+          "sources": [
+            "ShareName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "ShareLocalPath",
+          "sources": [
+            "ShareLocalPath",
+            "LocalPath"
+          ],
+          "max_length": 1024
+        }
+      ],
+      "target_fields": [
+        "ShareName"
+      ],
+      "target_domain_fields": []
+    },
+    {
+      "event_id": 5144,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Network share deleted",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ShareName",
+          "sources": [
+            "ShareName"
+          ],
+          "max_length": 256
+        },
+        {
+          "name": "ShareLocalPath",
+          "sources": [
+            "ShareLocalPath",
+            "LocalPath"
+          ],
+          "max_length": 1024
+        }
+      ],
+      "target_fields": [
+        "ShareName"
+      ],
+      "target_domain_fields": []
+    },
+    {
       "event_id": 5141,
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",

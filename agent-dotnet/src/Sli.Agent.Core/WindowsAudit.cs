@@ -185,6 +185,9 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         var profile = policy.AdDc is not null ? policy.Control.DcAuditGroups : null;
         if (profile is not null)
             required["domain_controller"] = DcAuditPlan.Requirements(profile);
+        if (ws is not null && WorkstationAuditPlan.Allows(ws, WorkstationAuditPlan.Accounts)
+            && required.TryGetValue("local_admins", out var admins))
+            required["local_admins"] = [.. admins, WorkstationAuditPlan.AccountRequirement];
         var workstationTargets = workstationProfile?.Where(group => ws is not null && WorkstationAuditPlan.Allows(ws, group)
             && (group != WorkstationSessions.Group || policy.SessionReport)).ToArray() ?? [];
         var unavailable = workstationProfile?.Except(workstationTargets).SelectMany(WorkstationAuditPlan.Requirements).Select(item => item.Guid).ToHashSet();

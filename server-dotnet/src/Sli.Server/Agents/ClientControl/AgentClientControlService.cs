@@ -25,10 +25,12 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
         bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool appControl = false, bool outlookNtlm = false, bool smbClient = false, bool workstationSigma = false,
         bool certificateAuthority = false, bool workstationSysmon = false, bool backupKey = false, bool adws = false, bool templates = false,
-        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false)
+        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false, bool adminEvents = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
+        if (adminEvents && workstationAdmitted && await WorkstationDefaultAssignment.UpgradeAsync(db, tx, agent, audit, ct))
+            agent = await ReadAsync(db, tx, identity.Id, ct);
         if (WorkstationDefaultAssignment.IsCandidate(agent)
             && await WorkstationDefaultAssignment.ReconcileAsync(db, tx, identity.Id, audit, ct))
         {
@@ -87,7 +89,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
             && await WorkstationJournalAdmission.SessionsAsync(db,tx,ct);
         var folderAuditTargets = await WorkstationFolderAuditControl.LoadActiveTargetsAsync(db, tx, agent, ct);
         var result=AgentClientPolicy.CheckIn(agent,fileHook,dcAuditClientV1,workstationAuditClientV1,workstationAdmitted,optionalLogs,
-            dcLdapAuditClientV1,dcCertificatesClientV1,ntlm,authSmb,authSmbManagement && authSmb,dpapi,hostIntegrity,sessions,firewall,firewallPlan,backupKey,adws,templates,caSubscribed,folderAuditTargets,ntlmAudit,netlogonEvents,printService);
+            dcLdapAuditClientV1,dcCertificatesClientV1,ntlm,authSmb,authSmbManagement && authSmb,dpapi,hostIntegrity,sessions,firewall,firewallPlan,backupKey,adws,templates,caSubscribed,folderAuditTargets,ntlmAudit,netlogonEvents,printService,adminEvents);
         result[AgentPolicy.ModuleReportingSupported] = true;
         if (agent["rights_probe"]?["windows_product_type"] is null) result["windows_product_type_required"] = true;
         if (agent["rights_probe"]?["windows_product_type"]?.ToString() is null or "WinNT") result["windows_product_requested"] = true;
@@ -139,6 +141,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         TrackAuditSupport("dc_ntlm_v1", ntlm);
         TrackAuditSupport(DcAuditPlan.AuthSmbCapability, authSmb);
         TrackAuditSupport(DcAuthSmbSettings.Capability, authSmbManagement && authSmb);
+        TrackAuditSupport(WorkstationAuditPlan.AdminCapability, adminEvents);
         TrackAuditSupport(DcAuditPlan.PrintCapability, printService);
         TrackAuditSupport(DcAuditPlan.AdwsCapability, adws);
         TrackAuditSupport(DcAuditPlan.TemplateCapability, templates);

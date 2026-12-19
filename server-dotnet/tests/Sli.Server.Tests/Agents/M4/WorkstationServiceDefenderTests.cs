@@ -32,12 +32,21 @@ public sealed class WorkstationServiceDefenderTests
             var projection = new Direct4624Projection("test", id, null, [], new Dictionary<string, string>
             {
                 ["FilePath"] = "sample.exe", ["Threat Name"] = "Example", ["Detection User"] = "alice",
+                ["Old Value"] = "before", ["New Value"] = "after",
                 ["Error Code"] = failed ? "0x80070005" : "0x00000000"
             }) { Channel = log.Channel, Provider = log.Provider };
             var native = new JsonObject { ["computer_name"] = "ws.example.test", ["time_created"] = "2026-12-15T01:00:00Z" };
             var row = Assert.IsType<ShortEventRow>(ShortEventRow.Create(1, 1, native, projection, 1, workstation: true));
-            Assert.Equal("sample.exe", row.Fields["SourceFile"]);
-            Assert.Equal("Example", row.Fields["ThreatName"]);
+            if (id is 5004 or 5007)
+            {
+                Assert.Equal("before", row.Fields["OldValue"]);
+                Assert.Equal("after", row.Fields["NewValue"]);
+            }
+            else
+            {
+                Assert.Equal("sample.exe", row.Fields["SourceFile"]);
+                Assert.Equal("Example", row.Fields["ThreatName"]);
+            }
             Assert.Equal("alice", row.Actor);
             string key = $"events.semantic.{log.Channel}:{log.Provider}:{id}.title";
             var english = ReportResult.Message(key, true)["text"]!.ToString();

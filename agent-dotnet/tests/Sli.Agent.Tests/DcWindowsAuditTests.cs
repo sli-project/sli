@@ -722,6 +722,16 @@ public sealed class DcWindowsAuditTests : IDisposable
     }
 
     [Fact]
+    public void ShareChangesRequestFileShareSuccessWithoutDetailedAccess()
+    {
+        var report = Run(Profile(DcAuditPlan.Shares));
+        var required = report["families"]!["domain_controller"]!["required"]!.AsArray();
+        Assert.Contains(required, row => row!["subcategory"]!.ToString() == "file_share");
+        Assert.Equal(1, _api.Masks[FileServerSpn.FileShare]);
+        Assert.DoesNotContain(required, row => row!["subcategory"]!.ToString() == "detailed_file_share");
+    }
+
+    [Fact]
     public void Explicit_profiles_never_inherit_legacy_root_consent_and_scope_new_settings_independently()
     {
         var profile = Profile("directory_changes","group_policy","powershell");

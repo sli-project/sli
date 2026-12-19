@@ -422,7 +422,7 @@ public class AgentEnrollmentTests
         {
             await using var query = new NpgsqlCommand("select to_jsonb(a) from sli_agents a where id=@id", db);
             query.Parameters.AddWithValue("id", Guid.Parse((string)enrolled["agent_id"]!));
-            return AgentClientPolicy.CheckIn(JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)!.AsObject(), false, dcAuditClientV1: true);
+            return AgentClientPolicy.CheckIn(JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)!.AsObject(), false, dcAuditClientV1: true, adminEvents: true);
         }
 
         using var key1 = ECDsa.Create(ECCurve.NamedCurves.nistP256);

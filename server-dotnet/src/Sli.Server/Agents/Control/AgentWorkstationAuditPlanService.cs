@@ -53,7 +53,8 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
         bool integrity = scope?.HostIntegrity == true && AgentDcAuditConsent.SupportsHostIntegrity(agent);
         int[] admitted = integrity ? WorkstationJournalAdmission.IntegrityEventIds
             : scope is not null && await WorkstationJournalAdmission.ExpandedAsync(db, tx, ct)
-                ? WorkstationJournalAdmission.EventIds : WorkstationJournalAdmission.PreviousEventIds;
+                ? WorkstationJournalAdmission.LegacyEventIds : WorkstationJournalAdmission.PreviousEventIds;
+        if (scope?.AdminEvents == true) admitted = [.. admitted, .. WorkstationJournalAdmission.AdminEventIds];
         var workstation = scope is not null && WorkstationJournalAdmission.SupportsConfig(scope.Config,
             scope.Firewall ? WorkstationJournalAdmission.FirewallEventIds : WorkstationJournalAdmission.SessionEventIds)
             ? WorkstationPolicy.Parse(scope.Config) : null;
@@ -66,10 +67,13 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
             : controls["state"]?.ToString() != "active" ? "collection_paused"
             : !supported ? "agent_upgrade" : !roleObserved ? "role_unconfirmed" : !observed ? "agent_check_pending" : null;
 
-        var options = WorkstationAuditPlan.Groups.Select(entry => new GroupOption(entry.Key, entry.Value.EventIds,
+        bool adminEvents = agent["rights_probe"]?[WorkstationAuditPlan.AdminCapability]?.GetValue<bool>() == true;
+        var options = WorkstationAuditPlan.Groups.Select(entry => new GroupOption(entry.Key,
+            entry.Key == "scheduled_tasks" && scope?.AdminEvents != true ? [4698] : entry.Value.EventIds,
             workstation is null ? "scope_unavailable" : HostIntegrityAudit.Groups.Contains(entry.Key) && !integrity ? "agent_upgrade"
                 : entry.Key == WorkstationSessions.Group && !sessions ? "agent_upgrade"
-                : entry.Key != WorkstationSessions.Group && !entry.Value.EventIds.All(admitted.Contains) ? "not_admitted"
+                : entry.Key is WorkstationAuditPlan.Accounts or WorkstationAuditPlan.Services && !adminEvents ? "agent_upgrade"
+                : entry.Key != WorkstationSessions.Group && !entry.Value.EventIds.Any(admitted.Contains) ? "not_admitted"
                 : !WorkstationAuditPlan.Allows(workstation, entry.Key) ? "excluded_by_profile" : null,
             WorkstationAuditPlan.Requirements(entry.Key).Select(item => Observe(observed ? report : null, entry.Value.Family, item)).ToArray())).ToArray();
         var unavailable = requested.Except(options.Where(option => option.unavailable is null).Select(option => option.group)).ToArray();
@@ -98,6 +102,8 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
                 agent_id = id, expected_revision = expected, plan_sha256 = digest,
                 can_apply = pending is null && unavailable.Length == 0 && changed,
                 blocking_reason = pending, unavailable_groups = unavailable, groups = options,
+                defender_event_ids = workstation is null ? [] : new[] { 5001, 5004, 5007, 5010, 5012 }
+                    .Where(code => (code != 5004 || adminEvents) && workstation.DefenderEnabled(code)).ToArray(),
                 active_groups = previous, command_line = previousCommand, resulting_groups = chosen, resulting_command_line = command,
                 command_line_enabled = observed ? report?["command_line_enabled"] : null,
                 powershell = observed ? report?["powershell_logging"] : null, powershell_unavailable = "not_admitted",

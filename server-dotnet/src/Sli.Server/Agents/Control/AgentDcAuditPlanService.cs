@@ -57,6 +57,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         supported &= !ldap || agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcKerberosCertificateAudit.Group)
             || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
+        supported &= !requested.Contains(DcAuditPlan.Shares) || agent["rights_probe"]?[WorkstationAuditPlan.AdminCapability]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcAuditPlan.Adws) || agent["rights_probe"]?[DcAuditPlan.AdwsCapability]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcDpapiAudit.Group) || AgentDcAuditConsent.SupportsDpapi(agent);
         supported &= !requested.Contains(DcAuditPlan.CertificateTemplates)

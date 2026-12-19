@@ -13,7 +13,7 @@ internal static class AgentClientPolicy
 {
     internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false,
         bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool backupKey = false, bool adws = false, bool templates = false, bool caSubscribed = false, JsonArray? folderAuditTargets = null,
-        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false)
+        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false, bool adminEvents = false)
     {
         dcLdapAuditClientV1 &= dcAuditClientV1;
         dcCertificatesClientV1 &= dcAuditClientV1;
@@ -29,6 +29,7 @@ internal static class AgentClientPolicy
         // Keep the observation and rollback path when the CA subscription stops.
         if (!caSubscribed) effective.Remove(DcAuditPlan.TemplateConsent);
         AgentWorkstationAuditConsent.Limit(effective, agent, workstationAuditClientV1, workstationAdmitted, hostIntegrity, sessions);
+        if (!adminEvents) AgentDcAuditConsent.LimitAdminGroups(effective);
         var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(JsonSerializer.SerializeToElement(effective)).GetRawText())!.AsObject();
         AgentFirewallAuditConsent.RemovePrivateKeys(control);
         control.Remove(FirewallAuditPlan.Selection);
@@ -63,10 +64,11 @@ internal static class AgentClientPolicy
                 result[FirewallAuditPlan.Selection] = JsonSerializer.SerializeToNode(selected);
         }
         if (sessions) result[WorkstationSessions.Capability] = true;
-        if ((!hostIntegrity || !sessions || !workstationFirewall) &&
+        if ((!adminEvents || !hostIntegrity || !sessions || !workstationFirewall) &&
             AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(),WorkstationsModule.ModuleId)?["config"] is JsonObject config)
         {
-            int[] hidden = [.. hostIntegrity ? Array.Empty<int>() : HostIntegrityAudit.EventIds,
+            int[] hidden = [.. adminEvents ? Array.Empty<int>() : [.. WorkstationPolicy.LocalAccountIds, 5004],
+                .. hostIntegrity ? Array.Empty<int>() : HostIntegrityAudit.EventIds,
                 .. sessions ? Array.Empty<int>() : WorkstationSessions.EventIds,
                 .. workstationFirewall ? Array.Empty<int>() : DcFirewallAudit.EventIds];
             RemoveUnavailableIds(config,hidden);
@@ -78,6 +80,7 @@ internal static class AgentClientPolicy
         if (dcLdapAuditClientV1) result["dc_ldap_audit_report_v1"] = true;
         var unavailable = AgentDcAuditConsent.UnavailableExplicitIds(dcLdapAuditClientV1, dcCertificatesClientV1, dpapi, hostIntegrity, firewall,
             adws && effective[DcAuditPlan.AdwsConsent]?.GetValue<bool>() == true && effective["manage_windows_audit"]?.GetValue<bool>() == true);
+        if (!adminEvents) unavailable = [.. unavailable, .. DcAuditPlan.ShareIds];
         if (!netlogonEvents) unavailable = [.. unavailable, .. DcAuditPlan.NetlogonEvents];
         // The original NTLM catalog accepts 8004 but rejects an entire policy containing 8001-8003.
         if (ntlm && !ntlmAudit) unavailable = [.. unavailable, 8001, 8002, 8003];
