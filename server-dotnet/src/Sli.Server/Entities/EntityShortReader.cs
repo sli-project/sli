@@ -46,7 +46,7 @@ public sealed partial class EntityReader
         }
         return await Read(EntityShortSql.Cte("@boundary", "@id", exactFilter: exactFilter, dailyFilter: dailyFilter,
             computerEvents: computerEvents, directoryEvents: directoryEvents) + $"""
-            select e.id as event_db_id,s.id as server_id,e.domain_id,e.channel,e.summary_key,e.time_created_utc
+            select e.id as event_db_id,s.id as server_id,e.domain_id,e.channel,e.summary_key{(computerEvents || directoryEvents ? ",e.time_created_utc" : "")}
             from short_events e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
             {(filters.Count==0 ? "" : "where "+string.Join(" and ",filters))}
             order by e.time_created_utc desc,coalesce(e.id,0) desc,e.summary_key desc limit @limit
