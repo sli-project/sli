@@ -243,7 +243,11 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         return _lapsAttributes;
     }
 
-    private static JsonObject DomainRootRequest(JsonObject request)
+    private static readonly DirectoryReads Reads = new(() => Environment.TickCount64);
+
+    private static JsonObject DomainRootRequest(JsonObject request) => Reads.Run(request, RunDomainRootRequest);
+
+    private static JsonObject RunDomainRootRequest(JsonObject request)
     {
         bool backup = request["listBackupKeys"] is not null || request["backupKey"] is not null;
         if (backup) request["secretPattern"] = DcBackupKeyAudit.SecretPattern;
