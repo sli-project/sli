@@ -671,6 +671,34 @@ it("shows rule sources and severity and starts a new rule on a connected channel
   expect(dialog.queryByLabelText("Важность от", { selector: "button" })).toBeNull();
 });
 
+it.each(["telegram", "smtp"] as const)("saves the minimum in the %s dialog without changing the binding", async kind => {
+  const data = kind === "smtp" ? fixture() : telegramFixture();
+  data.channels[0].minimum_severity = "medium";
+  mock.list.mockImplementation(async () => structuredClone(data));
+  mock.update.mockImplementation(async () => { data.channels[0].minimum_severity = "critical"; });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: t("notify.edit") }));
+  const dialog = within(screen.getByRole("dialog"));
+  const threshold = await dialog.findByLabelText(t("notify.severityFrom"), { selector: "button" });
+  await waitFor(() => expect(threshold).toHaveProperty("disabled", false));
+  expect(threshold.textContent).toContain(t("shell.severity.medium"));
+  await chooseOption(threshold, "critical");
+  expect(mock.update).not.toHaveBeenCalled();
+  fireEvent.click(dialog.getByRole("button", { name: t("notify.save") }));
+  await waitFor(() => expect(mock.update).toHaveBeenCalledWith(kind, expect.objectContaining({
+    minimum_severity: "critical", previous_minimum_severity: "medium", revision: 3
+  })));
+  await waitFor(() => expect(threshold.textContent).toContain(t("shell.severity.critical")));
+  expect(mock.save).not.toHaveBeenCalled();
+  expect(mock.smtpSave).not.toHaveBeenCalled();
+  if (kind === "smtp") {
+    const connection = dialog.getByRole("button", { name: t("notify.smtp.connection") });
+    await waitFor(() => expect(connection).toHaveProperty("disabled", false));
+    fireEvent.click(connection);
+    expect(await screen.findByLabelText(t("notify.smtp.host"))).toBeTruthy();
+  }
+});
+
 it("saves the channel threshold with the rule and hides the recipient ID", async () => {
   const data = fixture();
   mock.list.mockResolvedValue({

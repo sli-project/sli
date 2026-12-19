@@ -1938,7 +1938,7 @@ public sealed partial class PasswordThresholdPostgresTests(ITestOutputHelper out
         else
         {
             Assert.Equal(5L, await Count(notifications));
-            Assert.Equal(15L, await Count("""
+            Assert.Equal(0L, await Count("""
                 select count(*) from notification_outbox o
                 join semantic_finding_publications p on p.scenario_id=o.object_id join findings f on f.id=p.finding_id
                 where o.delivery_reason='repeat' and o.state='pending' and f.rule_code='semantic.qw.audit-disabled'

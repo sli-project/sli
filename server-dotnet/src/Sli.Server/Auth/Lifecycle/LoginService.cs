@@ -14,22 +14,22 @@ public sealed class LoginService(IPostgresConnectionFactory connections, IPasswo
         try { credential = await AuthenticatePasswordAsync(command, identity.SecureTransport, ct); }
         catch (LoginThrottledException error)
         {
-            await audit.WriteAsync(new("anonymous", null, "login", "throttled", identity.RemoteAddress), ct);
+            await audit.WriteAsync(new("anonymous", null, "login", "throttled", identity.RemoteAddress, LoginName: Strip(command.Username)), ct);
             return new(null, null, error.RetryAfterSeconds);
         }
         if (credential is null)
         {
-            await audit.WriteAsync(new("anonymous", null, "login", "failed", identity.RemoteAddress), ct);
+            await audit.WriteAsync(new("anonymous", null, "login", "failed", identity.RemoteAddress, LoginName: Strip(command.Username)), ct);
             return new(null, null);
         }
         var (principal, hash) = credential.Value;
         bool pending = InitialAdminPassword.IsPending(hash);
         if (pending && !identity.SecureTransport)
         {
-            await audit.WriteAsync(new("anonymous", null, "login", "failed", identity.RemoteAddress), ct);
+            await audit.WriteAsync(new("anonymous", null, "login", "failed", identity.RemoteAddress, LoginName: Strip(command.Username)), ct);
             return new(null, null, PasswordChangeRequired: true);
         }
-        await audit.WriteAsync(new("session", principal.Id, "login", RemoteAddress: identity.RemoteAddress), ct);
+        await audit.WriteAsync(new("session", principal.Id, "login", RemoteAddress: identity.RemoteAddress, LoginName: Strip(command.Username)), ct);
         string? token = await sessions.IssueForPasswordAsync(principal, hash, command.Remember, ct);
         return new(principal, token, PasswordChangeRequired: pending);
     }

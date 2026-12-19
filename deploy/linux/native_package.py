@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 ID = re.compile(r"[a-z0-9][a-z0-9.+-]{0,63}")
 VERSION = re.compile(r"[0-9][a-zA-Z0-9.+~]*-[0-9]+~deb13")
 HELPERS = ("native_host.py", "native_runtime.py", "native_install.py", "native_backup.py", "native_upgrade.py",
-           "operation_wait.py", "native_remove.py",
+           "operation_wait.py", "native_remove.py", "native_update.py",
            "native_clickhouse_endpoint.py", "native_setup.py", "native_diagnostics.py", "native_preinstall.py", "native_pins.json", "secrets-manifest.json", "backup_policy.py")
 
 
@@ -41,6 +41,22 @@ def control(root, name, version, depends, description):
     write(root, "DEBIAN/control", f"Package: {name}\nVersion: {version}\nArchitecture: amd64\n"
           "Maintainer: SoftAIengineering <softaiengineering@gmail.com>\nSection: admin\nPriority: optional\n"
           + (f"Depends: {depends}\n" if depends else "") + f"Description: {description}\n")
+
+
+def update_units(host):
+    write(host, "usr/lib/systemd/system/sli-dotnet.target.d/50-update.conf",
+          "[Unit]\nWants=sli-upgrade.path sli-upgrade.timer\n")
+    # The coordinator must outlive the application target it is replacing.
+    write(host, "usr/lib/systemd/system/sli-upgrade.service",
+        "[Unit]\nDescription=Check or install the signed SLI update\n"
+        "[Service]\nType=oneshot\nUser=root\nStateDirectory=sli-upgrade\n"
+        "TimeoutStartSec=infinity\nExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_update.py\n")
+    write(host, "usr/lib/systemd/system/sli-upgrade.path",
+        "[Unit]\nDescription=SLI update request\nPartOf=sli-dotnet.target\n"
+        "[Path]\nPathExists=/run/sli/api/upgrade.json\nUnit=sli-upgrade.service\n")
+    write(host, "usr/lib/systemd/system/sli-upgrade.timer",
+        "[Unit]\nDescription=Daily SLI repository check\nPartOf=sli-dotnet.target\n"
+        "[Timer]\nOnActiveSec=1min\nOnCalendar=*-*-* 04:00:00\nPersistent=true\nUnit=sli-upgrade.service\n")
 
 
 def maintainer_header():
@@ -166,6 +182,7 @@ def build(source, output, release, version, runtime_version, previous=None, *, c
         write(host, 'DEBIAN/preinst', '#!/bin/sh\nset -eu\numask 022\ncase "$1" in\n install|upgrade)\n'
               f"/usr/bin/python3 -I -B - --host-preinstall {manifest['runtime_helper_sha256']} <<'SLI_PREINSTALL'\n" + preinstall +
               '\nSLI_PREINSTALL\n ;;\n abort-upgrade) ;;\n *) exit 1 ;;\nesac\n', 0o755)
+        update_units(host)
         for name in HELPERS:
             body = runtime_helper if name == 'native_runtime.py' else (helpers / name).read_text(encoding='utf-8')
             write(host, "usr/lib/sli/" + name, body, 0o640 if name.endswith(".json") else 0o644)

@@ -180,7 +180,7 @@ def verify_upgrade_certificates(work):
         public_ca = work / 'tls-ca.crt'
         public_ca.write_bytes(before['tls_ca'])
         (work / 'package-install.json').write_text('{"status":"configured"}')
-        with patch.object(native_install, 'certificate_lock', nullcontext), \
+        with patch.object(native_install, 'certificate_lock', lambda *, wait: nullcontext()), \
                 patch.object(native_runtime, 'no_transaction'), \
                 patch.object(native_install, 'tls_rollover_ready', return_value=True), \
                 patch.object(native_install, 'PUBLIC_TLS_CA', public_ca), \

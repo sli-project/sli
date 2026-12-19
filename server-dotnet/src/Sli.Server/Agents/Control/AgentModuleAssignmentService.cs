@@ -315,7 +315,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
                 changes.Add(new JsonObject { ["setting"] = "family_filters", ["redacted"] = true });
             if (wasEnabled != flag.GetBoolean())
                 changes.Add(new JsonObject { ["setting"] = "enabled", ["previous"] = wasEnabled, ["value"] = flag.GetBoolean() });
-            await AgentControlAudit.AppendSettingsAsync(tx, actor, id, agent, changes, ct, module);
+            await AgentControlAudit.AppendSettingsAsync(audit, tx, actor, id, agent, changes, ct, module);
         }
         return JsonSerializer.SerializeToElement(new { agent_id=id,assigned_modules=modules,policy_revision=revision });
     }

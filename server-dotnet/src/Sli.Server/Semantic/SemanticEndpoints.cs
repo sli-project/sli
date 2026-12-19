@@ -69,7 +69,7 @@ public static class SemanticEndpoints
             if (leaf == "sigma-live-rules")
             {
                 if (!caps.IsOwner) { await Error(context, "platform_owner_required", 403); return; }
-                var response = await services.GetRequiredService<SigmaProjection>().LiveRulesAsync(context, principal, mutation, ct);
+                var response = await services.GetRequiredService<SigmaProjection>().LiveRulesAsync(context, principal, mutation, ct, policy.Resolve(context).Address);
                 await DomainHttp.WriteAsync(context, response, 200, ct);
                 return;
             }
