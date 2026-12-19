@@ -25,6 +25,8 @@ public static class DcAuditPlan
     public const string AuthSmbHeader = "X-SLI-DC-Auth-Smb-Audit";
     public const string AuthSmbCapability = "dc_auth_smb_v1";
     public const string NtlmHeader = "X-SLI-DC-NTLM";
+    public const string NetlogonHeader = "X-SLI-DC-Netlogon-5827-5831";
+    public static readonly int[] NetlogonEvents = [5827,5828,5829,5830,5831];
     public const string NtlmAuditHeader = "X-SLI-DC-NTLM-8001-8004";
     public const string ChannelsHeader = "X-SLI-DC-Optional-Logs";
     public const string PowerShell = "Microsoft-Windows-PowerShell/Operational";
@@ -85,7 +87,7 @@ public static class DcAuditPlan
         ["replication"] = new(["Security",DirectoryService], [1988,2042,2087,2088,2095,4930],
             [Item("detailed_directory_service_replication","923e",3)]),
         ["policy_changes"] = new(["Security","System"], [104,1102,1104,1108,4608,4612,4616,4621,4704,4705,4706,4707,
-            4713,4716,4719,4739,4865,4866,4867,4906,4907,4912],
+            4713,4716,4719,4739,4865,4866,4867,4906,4907,4912, .. NetlogonEvents],
             [Item("security_state_change","9210",1), Item("system_integrity","9212",3),
              Item("audit_policy_change","922f",1,[8]), Item("authentication_policy_change","9230",1),
              Item("authorization_policy_change","9231",1)]),

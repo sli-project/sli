@@ -898,6 +898,8 @@
     "config/postgres_migrations/659_workstation_folder_audit_journal.sql": "0c30d8ebc04ee5b461321b947819c176e45f5348e64d93566e11e4c3c23b6360",
     "config/postgres_migrations/660_ad_backdoors.rollback.sql": "ef7a6ef66d8d8776ef06e00b4c1d32cd7cff7e6179ed7f54e42142723d319ef7",
     "config/postgres_migrations/660_ad_backdoors.sql": "14dc4ff3340f079b9d7f1c2292db320dd73e3cd150c4910c1da19bd236829596",
+    "config/postgres_migrations/661_dc_hygiene.rollback.sql": "3d2ae1c1d753d2cad8a3a3992648bc7c9ac53d77c95a157b71a7b40d866f2007",
+    "config/postgres_migrations/661_dc_hygiene.sql": "15f3470191483f01046f0e2ec46602587f4e4866f9ea706aa804d7c2ad42d2bd",
     "config/postgres_migrations/673_action_journal.rollback.sql": "8945f0b063854c937ffd65734aa1e7b3f234dfab21e81e2d960acbb5eb2bba8b",
     "config/postgres_migrations/673_action_journal.sql": "5abdd3464ffaabace66e33db7c57422728d964f72a4bc8259fb9cebe1340e919",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",

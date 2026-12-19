@@ -3,9 +3,9 @@
 | Status | Threats |
 | --- | ---: |
 | Verified in the lab | 7 |
-| In product, unverified | 160 |
-| Partial | 27 |
-| Not covered | 12 |
+| In product, unverified | 163 |
+| Partial | 28 |
+| Not covered | 8 |
 
 Verification applies only to the scenario shown. Journal and report entries can require manual review. Sigma rules require activation.
 
@@ -46,7 +46,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Pass-the-ticket<br>T1550.003 | — | DC Security, Workstation | Not covered | No ticket replay correlation. |
 | Local Kerberos relay over LDAP<br>T1548 | Potential Privilege Escalation via Local Kerberos Relay over LDAP<br>Sigma `749c9f5e-b353-4b90-a9c1-05243357ca4b`<br>Events 4624 | DC Security | Partial | Sigma checks the logon pattern only. |
 | NTLM relay<br>T1557.001 | NTLM<br>`ad.infrastructure`<br>Events 4022, 4023, 4030, 4031, 4032, 4033, 8004 | Other DC logs | Partial | The NTLM report shows negotiated signing where available. No relay correlation. |
-| NTLMv1 authentication | — | Other DC logs | Not covered | The NTLM signing report does not identify version 1. |
+| NTLMv1 authentication | Sign-in using obsolete NTLMv1<br>`qw.dc-ntlmv1`<br>Events 4624<br>`LmPackageName` | DC Security | In product, unverified | — |
 | Unconstrained delegation abuse | Unconstrained delegation<br>`computers.unconstrained_delegation`, `ad_hardening.unconstrained`, `computer.unconstrained_delegation`<br>`userAccountControl` | AD snapshot | Partial | Checks delegation settings only. No detection of their misuse. |
 | Constrained delegation abuse | Review delegation to sensitive services<br>`ad_hardening.constrained`<br>`msDS-AllowedToDelegateTo` | AD snapshot | Partial | Checks delegation settings only. No detection of their misuse. |
 | Resource-based delegation abuse (RBCD) | Delegation to this computer<br>`computers.rbcd`<br>`msDS-AllowedToActOnBehalfOfOtherIdentity` | AD snapshot | Partial | Checks delegation settings only. No detection of their misuse. |
@@ -61,7 +61,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | AdminSDHolder or SDProp abuse<br>T1098 | AdminSDHolder permissions changed<br>`qw.dc-adminsdholder`<br>Events 5136<br>`nTSecurityDescriptor`<br>Changes to AdminSDHolder only. Its ACL is absent from the AD snapshot. | DC Security | In product, unverified | — |
 | SID history injection<br>T1134.005 | SID history change or attempted addition<br>`qw.dc-sid-history`<br>Events 4765, 4766, 5136<br>`sIDHistory`<br>Includes failed additions (4766). The AD snapshot omits SID history. | DC Security | In product, unverified | — |
 | Shadow Credentials<br>T1098 | Passwordless sign-in key added (Shadow Credentials)<br>`qw.dc-shadow-credentials`<br>Events 5136<br>`msDS-KeyCredentialLink`<br>Value added on a user or computer. | DC Security | In product, unverified | — |
-| Overdue krbtgt password reset | — | AD snapshot | Not covered | No check of the two krbtgt resets or their spacing. |
+| Overdue krbtgt password reset | krbtgt password older than 180 days<br>`domain.krbtgt`<br>`pwdLastSet` | AD snapshot | In product, unverified | — |
 | Possible theft of the domain DPAPI backup key<br>T1555 | Domain DPAPI backup key was read<br>`qw.dc-dpapi-backup-key`<br>Events 4662<br>Read access only. No drill because of risk to the DC pair. | DC Security | In product, unverified | — |
 | DPAPI backup or recovery attempts | DPAPI<br>`ad.infrastructure`<br>Events 4692, 4693 | DC Security | Partial | Hourly counts only. Actor and target are unavailable. |
 | New account immediately added to administrators<br>T1136.002, T1098.007 | New account added to an administrators group shortly after creation<br>`qw.new-account-admin`<br>Events 4720, 4728, 4732, 4756 | DC Security | Verified in the lab<br>2026-12-18, round 5<br>New account added to Domain Admins. | — |
@@ -123,9 +123,9 @@ Verification applies only to the scenario shown. Journal and report entries can 
 
 | Threat | How SLI sees it | Data needed | Status | Gap |
 | --- | --- | --- | --- | --- |
-| Zerologon (CVE-2020-1472)<br>T1210 | — | Other DC logs | Not covered | No Zerologon-specific detector. |
+| Zerologon (CVE-2020-1472)<br>T1210 | Vulnerable Netlogon connection attempt (Zerologon)<br>`qw.dc-zerologon`<br>Events 5827, 5828, 5829, 5830, 5831 | Other DC logs | In product, unverified | — |
 | PrintNightmare<br>T1210 | — | Other DC logs | Not covered | No print driver exploit detector. |
-| Print Spooler running on a DC | — | Other DC logs | Not covered | The DC services check does not test Spooler exposure. |
+| Print Spooler running on a DC | Print Spooler is running on a domain controller<br>`dc.spooler`<br>Events 7036, 7040 | Other DC logs | Partial | Only a recorded state transition establishes the last state. A startup type change alone does not show whether the service is running. |
 | Missing DC security update | Domain controller security updates<br>`dc.security_updates`<br>`dc_patch` | AD snapshot | Verified in the lab<br>2026-12-18<br>Stand, missing November update. | — |
 | Weak AD settings across domain controllers | Verified AD settings score<br>`ad-controls-v1`<br>`domain_posture`, `domain_health` | AD snapshot | Verified in the lab<br>2026-12-18, round 4<br>Score on two DCs. | — |
 | LDAP signing not required | LDAP signing requirement<br>`domain.ldap_signing`<br>`ldap_signing_requirement` | AD snapshot | In product, unverified | — |

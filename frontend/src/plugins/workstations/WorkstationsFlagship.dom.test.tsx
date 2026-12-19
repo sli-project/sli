@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import * as app from "../../app/App";
@@ -654,24 +656,76 @@ describe("Workstations Flagship 5-tab workspace", () => {
       unobserve() {}
       disconnect() {}
     });
-    mount();
+    const view = mount();
     const fleet = await screen.findByRole("table", { name: t("workstations.overview.stations") });
     await within(fleet).findAllByText("AC");
     const search = new URLSearchParams(window.location.search);
     expect(search.get("ws_preset")).toBe("30d");
     expect(Date.parse(search.get("to")!) - Date.parse(search.get("from")!)).toBe(30 * 86400000);
+    const style = document.createElement("style");
+    style.textContent = readFileSync(resolve(import.meta.dirname, "workstations.css"), "utf8");
+    document.head.append(style);
+    const tabs = screen.getByRole("tablist", { name: t("workstations.flagship.tabs_aria") });
+    const summary = () => screen.getByRole("region", { name: t("workstations.flagship.noc_aria") });
+    const checkCards = () => {
+      for (const key of ["bitlocker", "defender", "secureboot", "sig_exec", "sig_network", "sig_device", "priv_risk", "unwanted_sw", "audited_folders"] as const) {
+        const label = within(summary()).getByText(t(`workstations.flagship.noc.${key}`));
+        expect(getComputedStyle(label).whiteSpace).toBe("normal");
+        expect(getComputedStyle(label).overflow).toBe("visible");
+      }
+    };
     resize(1000);
+    expect(getComputedStyle(tabs).flexWrap).toBe("nowrap");
+    expect(summary().textContent).toContain("Нежелательное ПО 2");
+    expect(summary().textContent).toContain("Папки 1");
+    expect(within(summary()).queryByText("Защита парка")).toBeNull();
+    fireEvent.click(within(summary()).getByRole("button", { name: "Показать сводку" }));
+    checkCards();
+    fireEvent.click(within(summary()).getByRole("button", { name: "Скрыть сводку" }));
     for (const name of ["ОС", "Вход", "Защита", "IP / пользователь"]) {
       expect(within(fleet).getByRole("columnheader", { name })).toBeTruthy();
     }
     expect(within(fleet).queryByRole("columnheader", { name: "Оборудование" })).toBeNull();
     const row = within(fleet).getByText("IT-WS-014").closest("tr")!;
+    const link = within(row).getByRole("link", { name: "IT-WS-014" });
+    const cell = link.parentElement!;
+    expect(within(cell).getByRole("button", { name: t("workstations.flagship.fleet.expand_row") })).toBeTruthy();
+    expect(getComputedStyle(cell).flexWrap).toBe("nowrap");
+    expect(getComputedStyle(within(link).getByText("IT-WS-014").parentElement!).display).toBe("grid");
     expect(within(row).getByText("Windows 10 22H2").classList.contains("sli-ws-nowrap")).toBe(true);
     expect(within(row).getByText("17.12 07:45")).toBeTruthy();
-    expect(within(row).getByRole("link", { name: "IT-WS-014" }).classList.contains("sli-ws-nowrap")).toBe(true);
+    expect(link.classList.contains("sli-ws-nowrap")).toBe(true);
     for (const chip of ["BL", "DF", "SB", "FW", "AC"]) expect(within(row).getByText(chip)).toBeTruthy();
     resize(1440);
+    checkCards();
+    expect(getComputedStyle(tabs).flexWrap).toBe("nowrap");
+    style.remove();
     expect(within(fleet).getByRole("columnheader", { name: "Оборудование" })).toBeTruthy();
+    resize(1000);
+    fireEvent.click(within(summary()).getByRole("button", { name: "Показать сводку" }));
+    view.unmount();
+    mount();
+    await screen.findByText("Защита парка");
+    resize(1000);
+    expect(within(summary()).getByRole("button", { name: "Скрыть сводку" })).toBeTruthy();
+  });
+
+  it("counts incomplete plan rows and affected agents once, hiding a healthy badge", async () => {
+    setLocale("en");
+    const label = t("workstations.flagship.tab.controls");
+    // Core, USB, folders and Sysmon lack coverage. One agent is blocked by GPO.
+    const view = mount();
+    expect(await screen.findByRole("tab", { name: label + " 5" })).toBeTruthy();
+    view.unmount();
+    const station = controlsState.fleet_posture[0];
+    station.audit_status = "applied";
+    station.gpo_conflict = false;
+    const targets = controlsState.folder_audits.targets;
+    targets.push({ ...targets[0], station_key: station.station_id, target_id: "folder-2" });
+    controlsState.promoted_signals.push({ ...controlsState.promoted_signals[0], signal_key: "sysmon", count: 1 });
+    mount();
+    await screen.findByText(t("workstations.flagship.noc.posture_title"));
+    expect(screen.getByRole("tab", { name: label })).toBeTruthy();
   });
 
   it("keeps the selected section through a controls timeout and retry", async () => {
