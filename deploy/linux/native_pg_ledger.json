@@ -928,6 +928,8 @@
     "config/postgres_migrations/704_workstation_admin_events.sql": "9b95b15e7e0944cfed08811ae6ae72651e478dd8ddc3e0acfbe16ad96065ee9d",
     "config/postgres_migrations/706_problem_object_grants.rollback.sql": "fad7b6651d02f9a233a596b0663e9281127db60290606caa95aa947e0ff2169e",
     "config/postgres_migrations/706_problem_object_grants.sql": "8c9f877f0556ee2ee8607c71a4b25be778af7776768ff29a2b12e42f5c85e181",
+    "config/postgres_migrations/707_detection_read_cost.rollback.sql": "28df0fe4e43f746d1ae10f9a39d5859e32175c9443e7adb43c26756f86892ade",
+    "config/postgres_migrations/707_detection_read_cost.sql": "1536969a72a824accbb60c36280c94d5aba04440316152942641b0ee2782be03",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

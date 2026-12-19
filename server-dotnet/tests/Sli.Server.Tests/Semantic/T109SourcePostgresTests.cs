@@ -15,6 +15,82 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
     [Fact(Explicit = true)]
     public Task Workstation_volume_does_not_drive_dc_read() => Measure(2_500_000, 80_000);
 
+    [Fact]
+    public async Task Upgrade_reads_only_new_events_between_hourly_complete_passes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var migrations = MigrationDirectory.Read();
+        var migration = migrations.Single(m => m.Version == 707);
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: migrations.Last(m => m.Version < migration.Version).Version);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var dc = (Guid.NewGuid(), Guid.NewGuid(), 900001L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc.Item1, dc.Item2, dc.Item3, dc.Item4,
+            "dc.example.test", "Security", ct, completePolicy: true);
+        var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [5136], registered: dc,
+            nativeFields: new Dictionary<string,string> { ["AttributeLDAPDisplayName"] = "nTSecurityDescriptor" },
+            occurredAt: DateTimeOffset.UtcNow.AddMinutes(-1), packetId: Guid.NewGuid(), sequence: 1, firstRecordId: 1);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
+        await using var worker = new NpgsqlConnection(fixture.Dsn("sli_semantic_login"));
+        await worker.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(worker, "set role adlog_semantic_worker", ct);
+        const string sources = "select source->'scope' from t109_detection_sources()";
+        await using var discover = new NpgsqlCommand(sources, worker);
+        string scope = Assert.IsType<string>(await discover.ExecuteScalarAsync(ct));
+        const int history = 5_000;
+        const string copy = """
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields,source_sha256)
+            select {0}+g,time_created_utc-g*interval '1 millisecond',event_kind,domain_id,computer,method,outcome,fields,sha256(int8send({0}+g))
+            from event_hot h cross join generate_series(1::bigint,{1}) g
+            where event_id=(select max(event_id) from event_hot);
+            """;
+        await PostCollectionPostgres.Sql(owner, $"""
+            begin;
+            set local session_replication_role='replica';
+            update event_hot set event_id=event_id+900000;
+            {string.Format(copy, 1000, history)}
+            insert into semantic_t109_seen(source_key,native_id,scope_json,storage_kind)
+            select repeat('a',64),event_id::text,(method->'$origin')-'agent_id'-'log_source_id','core_event' from event_hot where event_id<900000;
+            commit;
+            analyze event_hot;
+            """, ct);
+
+        await using var count = new NpgsqlCommand("select count(*) from read_t109_native(@scope::jsonb)", worker);
+        count.Parameters.AddWithValue("scope", scope);
+        Assert.True(await Fetched(discover) > 0);
+        Assert.True(await Fetched(count) >= history);
+        await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
+        Assert.Equal(scope, await discover.ExecuteScalarAsync(ct));
+        Assert.Equal(0, await Fetched(discover));
+        long unseen = (long)(await count.ExecuteScalarAsync(ct))!;
+        Assert.InRange(await Fetched(count), 0, 100);
+        Assert.Equal(unseen, await count.ExecuteScalarAsync(ct));
+
+        // The hourly pass reads everything again.
+        await PostCollectionPostgres.Sql(owner, "update t109_read_position707 set full_read_at=now()-interval '2 hours'", ct);
+        Assert.True(await Fetched(count) >= history);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration.Path, ".rollback.sql"), null, ct);
+        Assert.Equal(unseen, await count.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
+
+        async Task<long> Fetched(NpgsqlCommand read)
+        {
+            await using var tx = await worker.BeginTransactionAsync(ct);
+            await using var scans = new NpgsqlCommand("""
+                select coalesce(sum(seq_tup_read + idx_tup_fetch),0)::bigint from pg_stat_xact_user_tables
+                where relid in (select inhrelid from pg_inherits where inhparent='public.event_hot'::regclass)
+                """, worker, tx);
+            long earlier = (long)(await scans.ExecuteScalarAsync(ct))!;
+            read.Transaction = tx;
+            await read.ExecuteScalarAsync(ct);
+            long fetched = (long)(await scans.ExecuteScalarAsync(ct))! - earlier;
+            await tx.CommitAsync(ct);
+            read.Transaction = null;
+            output.WriteLine($"{read.CommandText}: {fetched}");
+            return fetched;
+        }
+    }
+
     private async Task Measure(int foreign, int local)
     {
         var ct = TestContext.Current.CancellationToken;
