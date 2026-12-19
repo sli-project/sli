@@ -19,7 +19,7 @@ public static class AccessReadEndpoints
 
     public static IEndpointRouteBuilder MapAccessReadEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        foreach (string leaf in new[] { "effective", "subjects", "grant-options", "audit" })
+        foreach (string leaf in new[] { "effective", "subjects", "grant-options", "audit", "journal" })
         {
             string route = "/api/v1/access/" + leaf;
             endpoints.MapGet(route, async (HttpContext context, AccessReadService service, IPrincipalAuthenticator auth,
@@ -41,6 +41,28 @@ public static class AccessReadEndpoints
                     if (!rawPath.StartsWith(route, StringComparison.Ordinal))
                     { await ErrorAsync(context, "route_policy_unclassified", 403, ct); return; }
                     var loaded = await service.LoadAsync(principal, ct);
+                    if (leaf == "journal")
+                    {
+                        if (rawPath != route || !ActionJournal.CanRead(principal, loaded.Capabilities))
+                        { await ErrorAsync(context, "insufficient_permissions", 403, ct); return; }
+                        var now = DateTimeOffset.UtcNow;
+                        bool Period(string key, DateTimeOffset fallback, out DateTimeOffset value)
+                        {
+                            value = fallback;
+                            return !context.Request.Query.ContainsKey(key) ||
+                                DateTimeOffset.TryParse(context.Request.Query[key], CultureInfo.InvariantCulture,
+                                    DateTimeStyles.AssumeUniversal, out value);
+                        }
+                        if (!Period("to", now, out var end) || !Period("from", end.AddDays(-1), out var start) ||
+                            start >= end || !int.TryParse(context.Request.Query["page"].FirstOrDefault() ?? "0", out var page) || page < 0)
+                        { await ErrorAsync(context, "invalid_journal_period", 400, ct); return; }
+                        context.Response.Headers.CacheControl = "no-store";
+                        var journal = await service.JournalAsync(start.UtcDateTime, end.UtcDateTime, page,
+                            Values(context, "actor"), context.Request.Query["section"].ToString(),
+                            context.Request.Query["result"].ToString(), context.Request.Query["q"].ToString(), ct);
+                        await DomainHttp.WriteAsync(context, journal, 200, ct);
+                        return;
+                    }
                     string capability = leaf switch { "effective" => "workspace.view", "grant-options" => "reports.assign", _ => "access.manage" };
                     if (!await RequireAsync(context, loaded.Capabilities, capability, ct)) return;
                     if (rawPath != route) { await ErrorAsync(context, "not_found", 404, ct); return; }

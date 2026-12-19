@@ -13,6 +13,7 @@ public sealed class InstallationException(string code, int status = 400) : Excep
 // Every mutation and its audit use the same connection and transaction.
 public interface IInstallationSession
 {
+    internal NpgsqlTransaction? Transaction => null;
     Task<JsonArray> QueryAsync(string sql, CancellationToken ct, params object?[] args);
 }
 public interface IInstallationDatabase
@@ -37,6 +38,7 @@ public sealed class InstallationDatabase(IPostgresConnectionFactory connections)
     }
     private sealed class Session(NpgsqlConnection db, NpgsqlTransaction? tx) : IInstallationSession
     {
+        public NpgsqlTransaction? Transaction => tx;
         public async Task<JsonArray> QueryAsync(string sql, CancellationToken ct, params object?[] args)
         {
             SqlArguments.Validate(args);

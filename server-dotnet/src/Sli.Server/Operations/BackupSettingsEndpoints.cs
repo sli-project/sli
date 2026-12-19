@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Http.Features;
 using Sli.Server.Access;
+using Sli.Server.Access.Administration;
+using Sli.Server.Infrastructure;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Domains;
@@ -71,6 +73,7 @@ internal static class BackupSettingsEndpoints
                 return;
             }
 
+            if (handle == RunBackup) context.Items[typeof(BackupRun)] = principal;
             await handle(context, services.GetRequiredService<BackupSettingsClient>(), ct);
         }
         catch (AuthInputException error)
@@ -123,6 +126,16 @@ internal static class BackupSettingsEndpoints
             return;
         }
         var reply = await request(ct);
+        if (context.Items[typeof(BackupRun)] is Principal actor)
+        {
+            await using var db = await context.RequestServices.GetRequiredService<IPostgresConnectionFactory>().OpenAsync(CancellationToken.None);
+            await using var tx = await db.BeginTransactionAsync(CancellationToken.None);
+            await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username,
+                context.RequestServices.GetRequiredService<AuthRequestPolicy>().Resolve(context).Address,
+                "storage", "backup", "backup", "manual", "SLI", "/app/operations", new(), CancellationToken.None,
+                reply.Data is null ? "error" : "done");
+            await tx.CommitAsync(CancellationToken.None);
+        }
         if (reply.Data is { } data) await DomainHttp.WriteAsync(context, data, status, ct);
         else
         {

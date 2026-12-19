@@ -27,7 +27,7 @@ public interface IAccountAttempt : IAsyncDisposable
 }
 
 public sealed record AuthAuditEvent(string ActorType, long? ActorId, string Action,
-    string Outcome = "ok", string? RemoteAddress = null);
+    string Outcome = "ok", string? RemoteAddress = null, string? LoginName = null, string? OldRole = null, string? NewRole = null);
 
 public interface IAuthAudit
 {

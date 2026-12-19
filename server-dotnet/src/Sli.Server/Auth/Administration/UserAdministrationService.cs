@@ -106,7 +106,7 @@ public sealed class UserAdministrationService(IPostgresConnectionFactory connect
         var result = Row(updated);
         if (!nextActive) await RevokeSessionsAsync(connection, transaction, userId, ct);
         if (currentRole != nextRole)
-            await AppendAuditAsync(transaction, actor, "user_role_changed", result, ct);
+            await AppendAuditAsync(transaction, actor, "user_role_changed", result, ct, currentRole);
         if (currentActive != nextActive)
             await AppendAuditAsync(transaction, actor, nextActive ? "user_enabled" : "user_disabled", result, ct);
         await transaction.CommitAsync(ct);
@@ -166,10 +166,11 @@ public sealed class UserAdministrationService(IPostgresConnectionFactory connect
         return result;
     }
 
-    private Task AppendAuditAsync(NpgsqlTransaction transaction, UserAdministrationActor actor, string action, JsonElement user, CancellationToken ct) =>
+    private Task AppendAuditAsync(NpgsqlTransaction transaction, UserAdministrationActor actor, string action, JsonElement user, CancellationToken ct, string? oldRole = null) =>
         audit.AppendAsync(transaction, new(actor.Type, actor.Id,
             action + ":" + user.GetProperty("id").GetInt64().ToString(CultureInfo.InvariantCulture) + ":" + user.GetProperty("username").GetString(),
-            RemoteAddress: actor.RemoteAddress), ct);
+            RemoteAddress: actor.RemoteAddress, OldRole: oldRole,
+            NewRole: user.TryGetProperty("role", out var role) ? role.GetString() : null), ct);
 
     private static async Task RevokeSessionsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, long id, CancellationToken ct)
     {
