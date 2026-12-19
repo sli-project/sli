@@ -66,8 +66,10 @@ export async function fetchWorkstationControls(
   domain: string | null,
   period: ControlsPeriod,
   signal?: AbortSignal,
+  collection = "all",
 ): Promise<WorkstationControlsDto | null> {
   const query = new URLSearchParams({ period });
+  if (collection && collection !== "all") query.set("collection", collection);
   if (domain && /^[1-9]\d*$/.test(domain)) query.set("domain", domain);
   const response = await fetch(`${BASE}/controls?${query.toString()}`, {
     credentials: "same-origin",

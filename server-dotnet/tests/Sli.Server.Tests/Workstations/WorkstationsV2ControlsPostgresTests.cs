@@ -211,6 +211,15 @@ public sealed class WorkstationsV2ControlsPostgresTests
             insert into public.workstation_software_scopes566(server_id, domain_id, source_id, scope, status, attempted_at, successful_at)
             values(@server, @domain, @source, 'user:' || @user_sid, 'complete', @now - interval '5 minutes', @now - interval '4 minutes');
 
+            insert into public.workstation_software_changes566
+                (server_id,domain_id,source_id,scope,entry_id,kind,before_entry,after_entry,previous_at,checked_at)
+            select @server,@domain,@source,'user:' || @user_sid,id,kind,old_entry,new_entry,@now - interval '1 hour',@now - interval '5 minutes'
+            from (values
+                ('agent-old','not_found','{"name":"SLI Agent .NET"}'::jsonb,null::jsonb),
+                ('agent-new','appeared',null,'{"name":"SLI Agent .NET"}'::jsonb),
+                ('other','appeared',null,'{"name":"Other Agent"}'::jsonb)
+            ) changes(id,kind,old_entry,new_entry);
+
             insert into public.workstation_software_entries566(server_id, domain_id, source_id, scope, entry_id, entry)
             values
                 (@server, @domain, @source, 'user:' || @user_sid, 'ollama-1', '{"name":"Ollama","version":"0.4.1","publisher":"Ollama","location":"C:\\Program Files\\Ollama\\ollama.exe"}'::jsonb),
@@ -426,7 +435,13 @@ public sealed class WorkstationsV2ControlsPostgresTests
         Assert.Contains(sessions, s => s.Text("kind") == "rdp" && s.Number("event_id") == 4624);
         Assert.Contains(sessions, s => s.Text("kind") == "winrm" && s.Number("event_id") == 4688);
 
+        Assert.Equal("Other Agent", Assert.Single(controls["software_changes"]!.AsArray())!.Text("name"));
         var software = controls["fleet_software"]!.AsArray().OfType<JsonObject>().ToArray();
+        Assert.Contains(software, s => s.Text("category_id") == "unsigned_user" && s.Text("severity") == "medium");
+        using var disabled = await host.Client.GetAsync($"{ControlsRoute}?domain={domainId}&collection=disabled", ct);
+        var empty = JsonNode.Parse(await disabled.Content.ReadAsStringAsync(ct))!.AsObject();
+        Assert.Empty(empty["fleet_posture"]!.AsArray());
+        Assert.Equal(0, empty["posture_summary"]!.Number("promoted_signals_count"));
         Assert.Contains(software, s => s.Text("name") == "Ollama" && s["excepted"]!.GetValue<bool>() == false && s.Text("severity") == "critical");
         Assert.Contains(software, s => s.Text("name") == "Cursor" && s["excepted"]!.GetValue<bool>() == true);
 

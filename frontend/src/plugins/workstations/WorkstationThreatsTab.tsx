@@ -9,6 +9,7 @@ import {
   formatDurationSeconds,
   remoteSessionPowerShell,
   remoteSessionSeverity,
+  sessionLabel,
   severityRank,
   signalCategoryOf,
 } from "./controls-helpers";
@@ -68,7 +69,6 @@ export function WorkstationThreatsTab({
           const hay = [
             title,
             sig.signal_key,
-            sig.event_ids.join(" "),
             ...sig.sample_events.map((s) =>
               [
                 s.station_name,
@@ -115,7 +115,7 @@ export function WorkstationThreatsTab({
             s.source_ip,
             s.source_host,
             s.session_id,
-            s.detail,
+            sessionLabel(s),
             s.process_name,
             s.share_name,
           ]
@@ -149,7 +149,6 @@ export function WorkstationThreatsTab({
             <th style={{ width: "36px" }} />
             <th>{t("workstations.flagship.threats.col_severity")}</th>
             <th>{t("workstations.flagship.threats.col_signal")}</th>
-            <th>{t("workstations.flagship.threats.col_events")}</th>
             <th data-align="end">{t("workstations.flagship.threats.col_count")}</th>
             <th data-align="end">{t("workstations.flagship.threats.col_stations")}</th>
             <th>{t("workstations.flagship.threats.col_latest")}</th>
@@ -158,7 +157,7 @@ export function WorkstationThreatsTab({
         <tbody>
           {rows.length === 0 ? (
             <tr>
-              <td colSpan={7} className="sli-ws-empty-cell">
+              <td colSpan={6} className="sli-ws-empty-cell">
                 {t("workstations.flagship.threats.signals_empty")}
               </td>
             </tr>
@@ -190,7 +189,6 @@ export function WorkstationThreatsTab({
                     <td>
                       <strong>{title}</strong>
                     </td>
-                    <td className="sli-ws-mono">{sig.event_ids.join(", ")}</td>
                     <td data-align="end" className="sli-ws-mono">
                       <strong>{formatNumber(sig.count)}</strong>
                     </td>
@@ -203,7 +201,7 @@ export function WorkstationThreatsTab({
                   </tr>
                   {exp ? (
                     <tr className="sli-ws-subrow">
-                      <td colSpan={7}>
+                      <td colSpan={6}>
                         {sig.sample_events.length > 0 ? (
                           <div className="sli-ws-subrow__section">
                             <div className="sli-ws-section-label">{t("workstations.flagship.threats.sample_events")}</div>
@@ -226,7 +224,6 @@ export function WorkstationThreatsTab({
                                       >
                                         {ev.station_name || ev.station_id}
                                       </button>
-                                      <span className="sli-ws-mono sli-ws-muted">#{ev.event_kind}</span>
                                       <strong className="sli-ws-mono">{primaryLabel}</strong>
                                       {resolvedActor ? (
                                         <span className="sli-ws-mono">{resolvedActor}</span>
@@ -326,7 +323,7 @@ export function WorkstationThreatsTab({
                         type="button"
                         className="sli-ds-table__disclosure"
                         aria-expanded={exp}
-                        aria-label={s.detail}
+                        aria-label={sessionLabel(s)}
                         onClick={() => setExpandedId(exp ? null : key)}
                       >
                         <Icon name="chevron-right" />
@@ -351,12 +348,9 @@ export function WorkstationThreatsTab({
                           }`}
                         />
                         {s.kind === "rdp_failed" || s.event_id === 4625 ? (
-                          <Badge tone="danger">{t("workstations.flagship.threats.status_rdp_failed")}</Badge>
+                          <Badge tone="danger">{sessionLabel(s)}</Badge>
                         ) : (
-                          <>
-                            <strong>{s.kind.toUpperCase()}</strong>
-                            <span className="sli-ws-mono sli-ws-muted">({s.event_id})</span>
-                          </>
+                          <strong>{sessionLabel(s)}</strong>
                         )}
                       </div>
                       <div className="sli-ws-muted sli-ws-text-xs">
@@ -405,7 +399,6 @@ export function WorkstationThreatsTab({
                       ) : null}
                     </td>
                     <td>
-                      <div>{s.detail}</div>
                       {s.process_name || s.share_name ? (
                         <div className="sli-ws-mono sli-ws-muted sli-ws-text-xs">
                           {s.process_name || s.share_name}

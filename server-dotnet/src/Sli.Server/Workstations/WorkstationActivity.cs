@@ -180,7 +180,13 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                 }
                 else if (row.Signed != true && location == ProgramLocation.Other && row.First - firstProcess.Value >= ProgramHistory
                     && to - row.First <= ProgramHistory && ReferenceEquals(row, firstProgramStart[key]))
-                    Flag(row with { Last = row.First, Count = 1 }, "new_program", Medium, row.Path, key);
+                {
+                    // Group before the Important tab is paged. Keep the individual paths for drilldown.
+                    string path = row.Path!.Replace('/', '\\');
+                    int separator = path.LastIndexOf('\\');
+                    string folder = separator > 0 ? path[..separator] : path;
+                    Flag(row with { Last = row.First, Count = 1 }, "new_program", Medium, folder, path: row.Path);
+                }
             }
         }
         var mediumLaunches = writablePrograms.Where(item => item.Value.Priority == Medium).ToArray();
