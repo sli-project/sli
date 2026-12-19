@@ -48,7 +48,7 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
             long owner=0;bool valid=false;
             await using(var cmd=new NpgsqlCommand("select owner_user_id,recipient_user_id,revision,enabled,channel from notification_subscriptions where id=@id for share",db,tx)) {
                 cmd.Parameters.AddWithValue("id",job.Subscription);await using var r=await cmd.ExecuteReaderAsync(ct);
-                if(await r.ReadAsync(ct)){owner=r.GetInt64(0);valid=r.GetInt64(1)==job.Recipient && r.GetInt64(2)==job.Revision && r.GetBoolean(3) && r.GetString(4)==job.Channel && (!outbound || job.Kind is "test_problem" or "semantic_finding");}
+                if(await r.ReadAsync(ct)){owner=r.GetInt64(0);valid=r.GetInt64(1)==job.Recipient && r.GetInt64(2)==job.Revision && r.GetBoolean(3) && r.GetString(4)==job.Channel && (!outbound || job.Kind is "test_problem" or "semantic_finding" or "system_status");}
             }
             await using(var cmd=new NpgsqlCommand("select id from notification_outbox where id=@id and state='sending' and lease_token=@token and lease_until>clock_timestamp() for update",db,tx)) {
                 cmd.Parameters.AddWithValue("id",job.Id);cmd.Parameters.AddWithValue("token",job.Lease);
@@ -89,7 +89,8 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
                         if(job.ReportChannelRevision is {} expectedRevision && expectedRevision!=channelRevision)throw new UnauthorizedAccessException();
                         if(cooling) {
                             await using var defer=new NpgsqlCommand("update notification_outbox set state='retry',result_code='telegram_rate_limited',attempts=attempts-1,lease_token=null,lease_until=null,available_at=(select next_delivery_at from notification_channels where kind='telegram'),updated_at=clock_timestamp() where id=@id and lease_token=@token",db,tx);
-                            defer.Parameters.AddWithValue("id",job.Id);defer.Parameters.AddWithValue("token",job.Lease);await defer.ExecuteNonQueryAsync(ct);await tx.CommitAsync(ct);return true;
+                            defer.Parameters.AddWithValue("id",job.Id);defer.Parameters.AddWithValue("token",job.Lease);await defer.ExecuteNonQueryAsync(ct);
+                            await NotificationDigest.FinishAsync(db,tx,job,ct,rateLimited:true);await tx.CommitAsync(ct);return true;
                         }
                         TelegramOutcome outcome;
                         if(!enabled || tls!="tls" || secret!="SLI_NOTIFY_TELEGRAM_TOKEN") outcome=new("telegram_not_configured");
@@ -113,6 +114,7 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
             await using(var done=new NpgsqlCommand("update notification_outbox set state=@state,result_code=@code,lease_token=null,lease_until=null,available_at=clock_timestamp()+(@delay * interval '1 second'),updated_at=clock_timestamp() where id=@id and state='sending' and lease_token=@token returning id",db,tx)) {
                 done.Parameters.AddWithValue("state",state);done.Parameters.AddWithValue("code",code);done.Parameters.AddWithValue("delay",delay);done.Parameters.AddWithValue("id",job.Id);done.Parameters.AddWithValue("token",job.Lease);
                 if(await done.ExecuteScalarAsync(ct) is not null) {
+                    await NotificationDigest.FinishAsync(db,tx,job,ct);
                     await using var attempt=new NpgsqlCommand("insert into notification_attempts(job_id,attempt,state,result_code) values(@id,@attempt,@state,@code)",db,tx);
                     attempt.Parameters.AddWithValue("id",job.Id);attempt.Parameters.AddWithValue("attempt",job.Attempts);attempt.Parameters.AddWithValue("state",state);attempt.Parameters.AddWithValue("code",code);await attempt.ExecuteNonQueryAsync(ct);
                 }

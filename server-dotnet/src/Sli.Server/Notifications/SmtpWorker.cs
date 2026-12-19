@@ -101,6 +101,7 @@ public sealed class SmtpWorker(NotificationDatabase database,SmtpSender sender,I
             await using(var done=new NpgsqlCommand("update notification_outbox set state=@state,result_code=@code,lease_token=null,lease_until=null,available_at=clock_timestamp()+(@delay * interval '1 second'),updated_at=clock_timestamp() where id=@id and state='sending' and lease_token=@token returning id",db,tx)) {
                 done.Parameters.AddWithValue("state",state);done.Parameters.AddWithValue("code",code);done.Parameters.AddWithValue("delay",delay);done.Parameters.AddWithValue("id",job.Id);done.Parameters.AddWithValue("token",job.Lease);
                 if(await done.ExecuteScalarAsync(ct) is not null) {
+                    await NotificationDigest.FinishAsync(db,tx,job,ct);
                     recorded=true;
                     await using var attempt=new NpgsqlCommand("insert into notification_attempts(job_id,attempt,state,result_code) values(@id,@attempt,@state,@code)",db,tx);
                     attempt.Parameters.AddWithValue("id",job.Id);attempt.Parameters.AddWithValue("attempt",job.Attempts);attempt.Parameters.AddWithValue("state",state);attempt.Parameters.AddWithValue("code",code);await attempt.ExecuteNonQueryAsync(ct);

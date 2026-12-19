@@ -157,6 +157,14 @@
   gap: 2px;
   min-width: 0;
 }
+@media (min-width: 1321px) {
+  .sli-ds-matrix--fit {
+    contain: size;
+    flex: 1;
+    min-height: var(--sli-control-height);
+  }
+  .sli-ds-matrix--fit > * { flex-shrink: 0; }
+}
 .sli-ds-matrix__row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(40px, 84px) auto;

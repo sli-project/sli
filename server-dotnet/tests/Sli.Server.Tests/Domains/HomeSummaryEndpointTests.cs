@@ -19,6 +19,19 @@ namespace Sli.Server.Tests.Domains;
 public sealed partial class HomeSummaryEndpointTests
 {
     [Fact]
+    public void Directory_change_uses_the_object_name_before_the_guid()
+    {
+        const string guid = "{00000000-0000-0000-0000-000000000001}";
+        var account = new JsonObject { ["name"] = guid, ["distinguished_name"] = "CN=AdminSDHolder,CN=System,DC=example,DC=test" };
+        var change = new JsonObject { ["event_id"] = 5136, ["affected_account"] = account, ["target_text"] = guid };
+        Assert.Equal("AdminSDHolder", HomePeriodSummary.ChangeName(change));
+        account.Remove("distinguished_name");
+        Assert.Equal(guid, HomePeriodSummary.ChangeName(change));
+        account["display_name"] = "Directory name";
+        Assert.Equal("Directory name", HomePeriodSummary.ChangeName(change));
+    }
+
+    [Fact]
     public async Task Weak_spots_cap_results_and_represent_each_allowed_check_screen()
     {
         var ad = new WeakSpotAdStore();

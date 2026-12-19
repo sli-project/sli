@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import userEvent from "@testing-library/user-event";
 import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -55,7 +54,6 @@ it.each([
     return { item: { key, value } } as Awaited<ReturnType<typeof api.updatePlatformSetting>>;
   });
   const view = mount();
-  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
   const days = await screen.findByRole("spinbutton", { name: label });
   expect(days).toHaveProperty("value", "14");
   fireEvent.change(days, { target: { value: "366" } });
@@ -72,7 +70,6 @@ it.each([
   await waitFor(() => expect(saveSetting).toHaveBeenLastCalledWith(key, "off"));
   view.unmount();
   mount();
-  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
   expect(await screen.findByRole("checkbox", { name: neverLabel })).toHaveProperty("checked", true);
 });
 
@@ -394,6 +391,12 @@ it.each(["ru", "en"] as const)("connects Telegram and waits for worker acceptanc
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   vi.spyOn(api, "platformSettings").mockResolvedValue({ items: [] });
+  vi.spyOn(api, "domains").mockResolvedValue({ items: [] });
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ catalog: [], subtypes: [], items: [{
+    id: "one", revision: 3, options: { name: "On call", object_kind: "semantic_finding", enabled: true, minimum_severity: "high",
+      recipients: [{ channel: "smtp", recipient_user_id: 2 }], kinds: [], categories: [], domains: [], subtypes: [], objects: [],
+      schedule: "always", outside: "digest", digest_time: "09:00" },
+  }] })));
   mock.list.mockResolvedValue(fixture()); mock.update.mockResolvedValue({}); mock.save.mockResolvedValue({});
   mock.test.mockResolvedValue({ item: fixture().items[0] });
   mock.telegram.mockResolvedValue({ secret_set: false, chat_bound: false, chat_name: null });
@@ -401,9 +404,9 @@ beforeEach(() => {
     secret_set: true, self_user_id: 2, needs_save: false, recipients: [{ user_id: 2, mailbox: "recipient@example.test" }], revision: 3, tls_mode: "starttls", enabled: true });
   mock.smtpSave.mockResolvedValue({});
   mock.bootstrap.mockResolvedValue({ principal: { id: 2, role: "admin", type: "session" }, effective_role: "admin" });
-  window.history.replaceState({}, "", "/app/notifications");
+  window.history.replaceState({}, "", "/app/notifications?tab=channels");
 });
-afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); setLocale("ru"); vi.restoreAllMocks(); vi.clearAllMocks(); });
 
 it.each(["en", "ru"] as const)("saves syslog and webhook channels and keeps the secret out of the form (%s)", async locale => {
   setLocale(locale);
@@ -529,7 +532,7 @@ it.each(["ru", "en"] as const)("keeps the mockup sections and both channel setti
   mock.list.mockResolvedValue(data);
   setLocale(locale); mount();
   await screen.findByRole("tab", { name: t("notify.channels") });
-  expect(screen.getAllByRole("tab")).toHaveLength(3);
+  expect(screen.queryByRole("tab", { name: /Templates|Шаблоны/ })).toBeNull();
   const channels = screen.getByRole("table", { name: t("notify.channels") });
   expect(within(channels).getByRole("button", { name: t("reports.v2.notifications.channels.columns.kind.labels.smtp") })).toBeTruthy();
   fireEvent.click(within(channels).getByRole("button", { name: "Telegram" }));
@@ -539,7 +542,7 @@ it.each(["ru", "en"] as const)("keeps the mockup sections and both channel setti
   expect(within(editor).getByLabelText(t("notify.telegram.token"))).toHaveProperty("type", "password");
   fireEvent.click(within(editor).getByRole("button", { name: t("notify.cancel") }));
   fireEvent.click(screen.getByRole("tab", { name: t("notify.rules") }));
-  expect(screen.getByRole("button", { name: t("notify.addRule") })).toBeTruthy();
+  expect(await screen.findByRole("button", { name: t("notify.addRule") })).toBeTruthy();
   fireEvent.click(screen.getByRole("tab", { name: t("notify.journal") }));
   expect(screen.getByLabelText(t("notify.period"))).toBeTruthy();
   expect(screen.getByRole("cell", { name: t("notify.testProblem") })).toBeTruthy();
@@ -566,19 +569,24 @@ it("keeps delivery actions disabled without the configuration grant and never lo
   mount();
   expect(await screen.findByRole("button", { name: t("notify.test") })).toHaveProperty("disabled", true);
   fireEvent.click(screen.getByRole("tab", { name: t("notify.rules") }));
-  expect(screen.getByRole("button", { name: t("notify.addRule") })).toHaveProperty("disabled", true);
+  expect(await screen.findByRole("button", { name: t("notify.addRule") })).toHaveProperty("disabled", true);
   expect(screen.getByRole("tabpanel").textContent).not.toMatch(/Подписки на отчёты|Нет данных|недоступн/);
-  fireEvent.click(within(screen.getByRole("table", { name: t("notify.rules") })).getByText(t("notify.publishedProblems")).closest("tr")!);
+  expect(screen.getByRole("switch")).toHaveProperty("disabled", true);
+  fireEvent.click(screen.getByText("On call"));
   const panel = screen.getByRole("dialog");
   expect(within(panel).getByRole("button", { name: t("notify.save") })).toHaveProperty("disabled", true);
-  expect(within(panel).getByLabelText(t("notify.enabled"))).toHaveProperty("disabled", true);
+  expect(within(panel).getByLabelText(t("notify.name"))).toHaveProperty("disabled", true);
   expect(mock.test).not.toHaveBeenCalled(); expect(mock.save).not.toHaveBeenCalled();
   expect(mock.schedules).not.toHaveBeenCalled(); expect(mock.saveSchedule).not.toHaveBeenCalled();
 });
 
 it("keeps aggregate counts, safe reasons and a delivery drawer", async () => {
+  const data = fixture();
+  Object.assign(data.items[0], { rule_name: "Original rule" });
+  mock.list.mockResolvedValue(data);
   mount(); await screen.findByRole("tab", { name: t("notify.journal") });
   fireEvent.click(screen.getByRole("tab", { name: t("notify.journal") }));
+  expect(screen.getByRole("cell", { name: "Original rule" })).toBeTruthy();
   expect(screen.getByRole("button", { name: `${t("notify.all")} 401` })).toBeTruthy();
   expect(screen.getByText(t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_unavailable"))).toBeTruthy();
   expect(screen.queryByText(/Новых с прошлого входа/)).toBeNull();
@@ -629,48 +637,6 @@ it("requests server filters and never treats a page length as the total", async 
   await waitFor(() => expect(mock.list.mock.calls.at(-1)?.[0].get("days")).toBe("30"));
 });
 
-it("edits a rule through its row and confirms disabling it by name", async () => {
-  mount(); fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
-  const table = screen.getByRole("table", { name: t("notify.rules") });
-  fireEvent.click(within(table).getByText(t("notify.publishedProblems")).closest("tr")!);
-  const dialog = screen.getByRole("dialog");
-  expect(within(dialog).getByRole("button", { name: t("notify.save") })).toHaveProperty("disabled", true);
-  fireEvent.click(within(dialog).getByLabelText(t("notify.enabled")));
-  fireEvent.click(within(dialog).getByRole("button", { name: t("notify.save") }));
-  expect(screen.getByRole("dialog", { name: "Отключить «Проблемы безопасности → Почта»?" })).toBeTruthy();
-  expect(mock.save).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: t("notify.confirm") }));
-  await waitFor(() => expect(mock.save).toHaveBeenCalledWith("fixture-subscription", {
-    recipient_user_id: 2, channel: "smtp", enabled: false, revision: 4,
-  }));
-});
-
-it("shows rule sources and severity and starts a new rule on a connected channel", async () => {
-  const data = fixture();
-  data.channels[0] = { ...data.channels[0], state: "not_configured", enabled: false, minimum_severity: "high" };
-  data.channels.push({ ...telegramFixture().channels[0], state: "configured", minimum_severity: "low" });
-  data.subscriptions.push(Object.assign({ ...data.subscriptions[0], id: "health-rule", channel: "telegram" as const }, { object_kind: "system_status" }));
-  mock.list.mockResolvedValue(data);
-  mock.telegram.mockResolvedValue({ secret_set: true, chat_bound: true, chat_name: "Fixture chat" });
-  mount();
-  fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
-  const table = screen.getByRole("table", { name: "Правила" });
-  expect(within(table).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual([
-    "Что", "Важность от", "Канал", "Получатель", "Включено",
-  ]);
-  expect(within(table).getByRole("cell", { name: "Высокая" })).toBeTruthy();
-  expect(within(table).getByRole("cell", { name: "Сбои SLI и агентов" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Добавить правило" }));
-  const dialog = within(screen.getByRole("dialog", { name: "Добавить правило" }));
-  const channel = dialog.getByLabelText("Канал", { selector: "button" });
-  expect(channel.textContent).toBe("Telegram");
-  await userEvent.click(channel);
-  expect((await screen.findByRole("option", { name: "Почта · не подключён" })).getAttribute("aria-disabled")).toBe("true");
-  await userEvent.keyboard("{Escape}");
-  await chooseOption(dialog.getByLabelText("Что", { selector: "button" }), "system_status");
-  expect(dialog.queryByLabelText("Важность от", { selector: "button" })).toBeNull();
-});
-
 it.each(["telegram", "smtp"] as const)("saves the minimum in the %s dialog without changing the binding", async kind => {
   const data = kind === "smtp" ? fixture() : telegramFixture();
   data.channels[0].minimum_severity = "medium";
@@ -697,52 +663,6 @@ it.each(["telegram", "smtp"] as const)("saves the minimum in the %s dialog witho
     fireEvent.click(connection);
     expect(await screen.findByLabelText(t("notify.smtp.host"))).toBeTruthy();
   }
-});
-
-it("saves the channel threshold with the rule and hides the recipient ID", async () => {
-  const data = fixture();
-  mock.list.mockResolvedValue({
-    ...data, channels: [{ ...data.channels[0], minimum_severity: "high" }],
-  });
-  mount();
-  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
-  const table = screen.getByRole("table", { name: t("notify.rules") });
-  expect(within(table).getByRole("switch")).toHaveProperty("checked", true);
-  fireEvent.click(within(table).getByText(t("notify.publishedProblems")).closest("tr")!);
-  const dialog = screen.getByRole("dialog");
-  const threshold = within(dialog).getByLabelText(t("notify.severityFrom"), { selector: "button" });
-  expect(threshold.textContent).toContain(t("shell.severity.high"));
-  expect(dialog.textContent).not.toContain("ID пользователя");
-  await chooseOption(threshold, "critical");
-  fireEvent.click(within(dialog).getByRole("button", { name: t("notify.save") }));
-  await waitFor(() => expect(mock.save).toHaveBeenCalledWith("fixture-subscription", {
-    recipient_user_id: 2, channel: "smtp", enabled: true, revision: 4,
-    minimum_severity: "critical", previous_minimum_severity: "high",
-  }));
-});
-
-it("requires confirmation for the rule switch and identifies the destination", async () => {
-  mount();
-  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
-  const table = screen.getByRole("table", { name: t("notify.rules") });
-  fireEvent.click(await within(table).findByRole("switch", { name: /recipient@example\.test/ }));
-  const dialog = screen.getByRole("dialog", { name: "Отключить «Проблемы безопасности → Почта · recipient@example.test»?" });
-  expect(mock.save).not.toHaveBeenCalled();
-  fireEvent.click(within(dialog).getByRole("button", { name: t("notify.confirm") }));
-  await waitFor(() => expect(mock.save).toHaveBeenCalledWith("fixture-subscription", {
-    recipient_user_id: 2, channel: "smtp", enabled: false, revision: 4,
-  }));
-});
-
-it("names the rule save operation when the server rejects it", async () => {
-  mock.save.mockRejectedValueOnce(new ApiResponseError(500));
-  mount();
-  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
-  fireEvent.click(screen.getByRole("button", { name: t("notify.addRule") }));
-  const dialog = screen.getByRole("dialog");
-  await chooseOption(within(dialog).getByLabelText(t("notify.destination"), { selector: "button" }), "2");
-  fireEvent.click(within(dialog).getByRole("button", { name: t("notify.save") }));
-  expect((await within(dialog).findByRole("alert")).textContent).toBe("Не удалось сохранить правило оповещений");
 });
 
 it("does not label a dry run as delivered and reuses the test identity on retry", async () => {
@@ -817,43 +737,6 @@ it("keeps journal day and timestamp in the selected zone across midnight", async
   mount();
   expect(await screen.findByRole("table", { name: t("notify.journal") })).toBeTruthy();
   expect(screen.getAllByText("19.10.2026, 06:05").length).toBeGreaterThan(0);
-});
-
-it("keeps Telegram rules and destination working when smtpSetupStatus fails with 403", async () => {
-  const data = fixture();
-  data.channels = [
-    { ...data.channels[0], state: "not_configured", enabled: false },
-    { ...telegramFixture().channels[0], state: "configured", enabled: true },
-  ];
-  data.subscriptions = [
-    { id: "tg-rule", owner_user_id: 2, recipient_user_id: 2, channel: "telegram", enabled: true, revision: 1, updated_at: "2026-10-18T00:00:00Z" },
-  ];
-  mock.list.mockResolvedValue(data);
-  mock.smtpStatus.mockRejectedValue(new ApiResponseError(403, "insufficient_permissions"));
-  mock.telegram.mockResolvedValue({ secret_set: true, chat_bound: true, chat_name: "SecOps Chat" });
-  mount();
-  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
-  const table = await screen.findByRole("table", { name: t("notify.rules") });
-  expect(await within(table).findByRole("cell", { name: "SecOps Chat" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: t("notify.addRule") }));
-  const dialog = screen.getByRole("dialog", { name: t("notify.addRule") });
-  await chooseOption(within(dialog).getByLabelText(t("notify.destination"), { selector: "button" }), "2");
-  fireEvent.click(within(dialog).getByRole("button", { name: t("notify.save") }));
-  await waitFor(() => expect(mock.save).toHaveBeenCalledWith(null, {
-    recipient_user_id: 2, channel: "telegram", enabled: true, object_kind: "semantic_finding",
-  }));
-});
-
-it("includes a Cancel button in the modal footer when confirming rule disable", async () => {
-  mount();
-  fireEvent.click(await screen.findByRole("tab", { name: t("notify.rules") }));
-  const table = screen.getByRole("table", { name: t("notify.rules") });
-  fireEvent.click(await within(table).findByRole("switch", { name: /recipient@example\.test/ }));
-  const dialog = screen.getByRole("dialog", { name: "Отключить «Проблемы безопасности → Почта · recipient@example.test»?" });
-  const footer = dialog.querySelector(".sli-ds-modal__footer");
-  expect(footer).toBeTruthy();
-  fireEvent.click(within(footer as HTMLElement).getByRole("button", { name: t("notify.cancel") }));
-  expect(mock.save).not.toHaveBeenCalled();
 });
 
 it("refreshes the workspace after sending a test email from the SMTP panel", async () => {

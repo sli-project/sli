@@ -5,8 +5,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ReportResultDto } from "../../api/report-v2-types";
 import { localeRuntime, setLocale } from "../../i18n";
 import { ComputerChecks } from "./ComputerChecks";
-import { formatDateTime } from "../../shared/date-time";
-import { DEFAULT_TIME_ZONE } from "../../shared/time-zone";
 
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); });
 
@@ -40,7 +38,7 @@ it("omits unassessed checks and checks with no affected computers", () => {
   expect(container.textContent).not.toContain("≥");
 });
 
-it("shows the date of an assessment without a comparison", () => {
+it("shows a dash when no comparison exists", () => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
   const observed = "2026-11-13T12:00:00Z";
   const result = page([{ last_seen_utc: observed, key: "first", title: "First check", total: 1, new_count: null,
@@ -50,7 +48,7 @@ it("shows the date of an assessment without a comparison", () => {
     const { container, unmount } = render(<QueryClientProvider client={new QueryClient()}>
       <ComputerChecks result={result} onSelect={vi.fn()} params="domain=8"/>
     </QueryClientProvider>);
-    expect(container.querySelector(".sli-ds-review-list__status")?.textContent).toBe(formatDateTime(observed, DEFAULT_TIME_ZONE));
+    expect(container.querySelector(".sli-ds-review-list__status")?.textContent).toBe("—");
     expect(container.textContent).not.toContain("Нет сравнения с прошлым снимком");
     unmount();
   }

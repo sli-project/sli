@@ -284,6 +284,9 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
         Assert.Equal("synthetic", preview["ou_path"]!.ToString());
         Assert.Equal(2, preview["domain_id"]!.GetValue<long>());
         var inventory = await data.Read(Request("computers", domains: [2, 3]));
+        var member = inventory["items"]!.AsArray().Single(row => row?["domain_id"]?.ToString() == "2")!;
+        var delegationReason = member["reasons"]!.AsArray().Single(item => item?["code"]?.ToString() == "unconstrained_delegation")!;
+        Assert.Equal(check["severity"]!.ToString(), delegationReason["severity"]!.ToString());
         var controllerRow = inventory["items"]!.AsArray().Single(row => row?["computer_type"]?.ToString() == "domain_controller")!;
         Assert.True(controllerRow["delegation"]!["unconstrained"]!.GetValue<bool>());
         Assert.DoesNotContain(controllerRow["reasons"]!.AsArray(), reason => reason?["code"]?.ToString() == "unconstrained_delegation");

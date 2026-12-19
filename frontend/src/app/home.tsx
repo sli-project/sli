@@ -115,7 +115,7 @@ function WeakSpots({ data, zone, fetching, retry }: {
       ? t("home.context.previewCount", { shown: formatNumber(shown), total: formatNumber(total) }) : formatNumber(shown)}</span>
     {data.href && link(data.href, t("home.adState"))}
   </>}>
-    {expanded && <p className="sli-home-context__description">{t("home.weakSpots.summaryScope")}
+    {expanded && sources.size > 0 && <p className="sli-home-context__description">
       {[...sources].map(([report, href]) => <span key={report} className="sli-home-context__source">
         {link(href, t(`home.checkScreen.${report}`))}
       </span>)}
@@ -174,7 +174,6 @@ function Changes({ data, zone, pending, fetching, retry }: {
       <span data-context-count>{count}</span>
       {data?.href && link(data.href, t("home.domainChanges"))}
     </>}>
-    {expanded && items.length > 0 && <p className="sli-home-context__description">{t("home.changes.summaryScope")}</p>}
     {expanded && <DataTable caption={title} showEmptyColumns rows={items.slice(0, 6)} rowKey={(row) => String(items.indexOf(row))}
       emptyContent={<div data-context-empty>{status}</div>}
       density="compact" stickyHeader={false} showFooter={false} columns={[
