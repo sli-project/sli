@@ -4,13 +4,14 @@ import { useRouter } from "@tanstack/react-router";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import {
-  Button, Chart, DataTable, DetailDrawer, FactList, FilterBar, FlagshipCard, ReportLayout, SeverityBadge,
+  Button, Chart, DataTable, DetailDrawer, FactList, FilterBar, ReportLayout, SeverityBadge,
   TabList, TabPanel, Tabs, type FilterField, type FilterValues, type PeriodValue, type TableColumn,
 } from "../../design-system";
 import { plural, t } from "../../i18n";
 import { dayKey, formatClockWithOffset, formatDateTime, isValidTimeZone } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
+import { logonFailureReason } from "../event-presentation";
 import { preserveNavigationView } from "../navigation";
 import { safeInvestigationReturnTo } from "../investigation-context";
 import { readWorkspacePeriod, useWorkspacePeriod, workspacePeriodPresets } from "../workspace-period";
@@ -57,6 +58,7 @@ type JournalRow = {
   address: string;
   workstation: string;
   result: string;
+  reason: string;
   channel: string;
   logonType: string;
   findingId: string;
@@ -140,6 +142,7 @@ function decode(row: Record<string, unknown>): JournalRow {
     account, reportedAccount: reportedAccount === "S-1-0-0" ? "" : reportedAccount,
     initiator: initiator === "S-1-0-0" ? "" : initiator,
     computer: value("journal_computer"), multipleComputers: row.journal_multiple_computers === true,
+    reason: logonFailureReason(code, row.journal_status, row.journal_substatus),
     address: value("journal_address"), result: value("journal_result"),
     workstation: value("journal_workstation"), channel: value("channel"),
     logonType: logonType ? journalText(`logon_type.${logonType}`) : "",
@@ -220,17 +223,15 @@ function eventTitle(row: JournalRow) {
   return !row.failedLogonCount && row.count > 1 ? <>{name}{" "}<span>×{formatNumber(row.sourceCount)}</span></> : name;
 }
 
-function eventTime(row: JournalRow, zone: string, details = false, showDate = false) {
-  const format = (value: string, dates: boolean) => {
+function eventTime(row: JournalRow, zone: string, details = false) {
+  const format = (value: string) => {
     if (!value || !Number.isFinite(Date.parse(value))) return EMPTY_VALUE;
-    if (dates || (zone !== "browser" && !isValidTimeZone(zone))) return formatDateTime(value, zone, { seconds: true, withYear: details });
-    return formatClockWithOffset(new Date(value), zone, true).time;
+    if (details || (zone !== "browser" && !isValidTimeZone(zone))) return formatDateTime(value, zone, { seconds: true });
+    const date = dayKey(value, zone)!.split("-");
+    return `${date[2]}.${date[1]} ${formatClockWithOffset(new Date(value), zone, true).time}`;
   };
-  if (row.count > 1 && row.first && row.last) {
-    const dates = details || dayKey(row.first, zone) !== dayKey(row.last, zone);
-    return `${format(row.first, dates || showDate)} – ${format(row.last, dates)}`;
-  }
-  return format(row.last || row.time, details || showDate);
+  return row.count > 1 && row.first && row.last
+    ? `${format(row.first)} – ${format(row.last)}` : format(row.last || row.time);
 }
 
 function pivotLink(value: string, type: Pivot, href: (type: Pivot, value: string) => string, onPivot: (type: Pivot, value: string) => void, label = value) {
@@ -297,6 +298,21 @@ function RepeatRows({ params, row, columns, onSelect, restoredMember, restoredPa
   </>;
 }
 
+export function useLogonCards(id: string | undefined, code: string) {
+  const { data } = useQuery({
+    queryKey: ["event-entities", id],
+    queryFn: ({ signal }) => api.eventEntities(Number(id), signal),
+    enabled: Number.isSafeInteger(Number(id)) && Number(id) > 0 && ["4625", "4776"].includes(code),
+    retry: false,
+  });
+  const unique = (role: string, key: RegExp) => {
+    const matches = data?.items?.filter((entry) => entry.link_role === role && key.test(entry.natural_key)) ?? [];
+    return matches.length === 1 && Number.isSafeInteger(matches[0].id) && matches[0].id > 0
+      ? "/app/entities/" + matches[0].id : undefined;
+  };
+  return { account: unique("target", /^(sid|account|user|sam|name):/i), source: unique("source", /^(workstation|computer|server):/i) };
+}
+
 function JournalDetail({ row, params, zone, onClose, onSelect, onExpand, inline, link, pivot, eventHref }: {
   row: JournalRow; params: URLSearchParams; zone: string; onClose: () => void;
   onSelect: (row: JournalRow) => void; onExpand?: () => void; inline: boolean;
@@ -317,17 +333,20 @@ function JournalDetail({ row, params, zone, onClose, onSelect, onExpand, inline,
     retry: false,
   });
   const event = source.data?.item;
+  const cards = useLogonCards(row.expandable ? undefined : row.id, row.code);
+  const workstation = row.workstation || event?.card_facts?.workstation || "";
   const related = earlier.data?.items ?? [];
   const authentication = event?.event_data?.AuthenticationPackageName;
   const packageName = typeof authentication === "string" ? authentication.slice(0, 256) : "";
   const facts = [
     { label: journalText("result"), text: row.result === "success" || row.result === "failure" ? journalText(`result.${row.result}`) : "" },
+    { label: journalText("params.failure_reason.label"), text: row.reason || logonFailureReason(row.code, event?.event_data?.Status, event?.event_data?.SubStatus) },
     { label: journalText("service_name"), text: row.service || event?.card_facts?.service || "" },
-    { label: journalText("account"), text: principalLabel(row.account), value: pivotLink(row.account, "account", link, pivot) },
+    { label: journalText("account"), text: principalLabel(row.account), value: cards.account ? <a href={cards.account}>{principalLabel(row.account)}</a> : pivotLink(row.account, "account", link, pivot) },
     { label: journalText("reported_account"), text: row.reportedAccount !== row.account ? principalLabel(row.reportedAccount) : "" },
     { label: journalText("initiator"), text: principalLabel(row.initiator) },
     { label: journalText("address"), text: row.address, value: pivotLink(row.address, "address", link, pivot) },
-    { label: journalText("workstation"), text: row.workstation },
+    { label: journalText("workstation"), text: workstation, value: cards.source ? <a href={cards.source}>{workstation}</a> : workstation },
     { label: journalText("computer"), text: row.multipleComputers ? journalText("multiple_computers") : row.computer,
       value: row.multipleComputers ? journalText("multiple_computers") : pivotLink(row.computer, "computer", link, pivot) },
     { label: journalText("logon_type"), text: row.logonType },
@@ -470,7 +489,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const valid = valuesReady(definition, values);
   const params = apiParams(definition, { ...values, view: active, collapse: collapse ? "on" : "off" }, { timeZone, limit: size });
   const overview = active === "all" && !String(values.q ?? "").trim() && !finding
-    && !["source_instance_id", "expand", "before", "hide_open_problem_evidence", "pivot", "event_code", "source_ip", "computer"].some((key) => params.has(key));
+    && !["source_instance_id", "expand", "before", "hide_open_problem_evidence", "pivot", "failure_reason", "event_code", "source_ip", "computer"].some((key) => params.has(key));
   const period = values.period as PeriodValue;
   const longPeriod = period?.preset === "custom" ? Date.parse(period.to ?? "") - Date.parse(period.from ?? "") > 86_400_000
     : ["7d", "30d", "90d"].includes(period?.preset ?? "");
@@ -511,7 +530,6 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const result = data.data?.pages[page];
   const rows = result?.items.map(decode) ?? [];
   const windowBounds = pageWindow(first);
-  const multiDay = !!windowBounds && Date.parse(windowBounds.to) - Date.parse(windowBounds.from) > 86_400_000;
   const fixedParams = followup(params, windowBounds);
   const overviewLinks = new URLSearchParams(windowBounds ? {
     period: "custom", ...windowBounds, ...(typeof values.domain === "string" ? { domain: values.domain } : {}),
@@ -577,8 +595,14 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const firstAdSource = useFirstAdSource(currentSearch, !finding && !hasExplicitScope && page === 0 && active === "all"
     && searchFromValues(definition, values).toString() === searchFromValues(definition, defaults).toString()
     && definition.access?.allowed !== false && data.isSuccess && !data.isFetching && isEmptyFirstAdReportResult(first));
-  const filterDefinitions: FilterField[] = filterFields(definition).filter((field) => ["q", "result", "source_ip", "computer", "event_code"].includes(field.key)).map((field) => (
+  const filterDefinitions: FilterField[] = filterFields(definition).filter((field) => ["q", "result", "failure_reason", "source_ip", "computer", "event_code"].includes(field.key)).map((field) => (
     field.key === "q" && field.kind === "text" ? { ...field, immediate: true, placeholder: journalText("search") }
+      : field.key === "failure_reason" && field.kind === "select" ? { ...field, immediate: true, hideLabel: true,
+        label: journalText("params.failure_reason.label"), options: [
+          { value: "", label: journalText("params.failure_reason.any") },
+          ...(["wrong_password", "unknown_account", "locked", "expired_password", "hours"] as const).map((value) =>
+            ({ value, label: journalText(`params.failure_reason.options.${value}`) })),
+        ] }
       : field.key === "result" && field.kind === "select" ? { ...field, label: journalText("result"), immediate: true, hideLabel: true, options: [
           { value: "", label: journalText("result.any") },
           { value: "success", label: journalText("result.success") },
@@ -595,7 +619,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     `${key}.${plural(count, { one: "one", few: "few", many: "many" }) as "one" | "few" | "many"}`, { count: formatNumber(count) });
   const serviceOnly = active === "service" || (rows.length > 0 && rows.every((row) => row.service));
   const columns = ([
-    { key: "time", label: journalText("columns.time.label"), kind: "datetime", render: (row) => eventTime(row, timeZone, false, multiDay) },
+    { key: "time", label: journalText("columns.time.label"), kind: "datetime", render: (row) => eventTime(row, timeZone) },
     { key: "title", label: journalText("columns.event.label"), wrap: true, render: (row) => row.problem ? <>
         <SeverityBadge severity={row.problem.severity}/>{" "}
         {journalText("problem_totals", { title: row.problem.title, attempts: quantity("attempts", row.count),
@@ -622,7 +646,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       render: (row) => row.problem ? null : row.address ? pivotLink(row.address, "address", link, pivot) : row.workstation || EMPTY_VALUE },
     { key: "computer", label: journalText("computer"),
       render: (row) => row.problem ? null : row.multipleComputers ? journalText("multiple_computers") : pivotLink(row.computer, "computer", link, pivot) },
-    { key: "result", label: journalText("result"), render: (row) => row.problem ? null : resultLabel(row.result) },
+    { key: "result", label: journalText("result"), render: (row) => row.problem ? null : row.reason || resultLabel(row.result) },
   ] satisfies TableColumn<JournalRow>[]).filter((column) => {
     if (!serviceOnly) return true;
     switch (column.key) {
@@ -676,29 +700,8 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   const loadFailure = journalText(values.q ? "search_failed" : "load_failed");
   const failed = data.isError && !data.isFetchNextPageError || first?.state === "error";
   const histogram = overview && first?.state !== "empty" && first?.items.length ? first.histogram : undefined;
-  const facets = failed || first?.state === "denied" || summaryFailed ? undefined
-    : (needsSummary ? summary.data : first)?.journal_facets;
-  const codeTitles = new Map<string, string>();
-  const hosts = new Set<string>();
-  for (const row of rows) {
-    if (row.code && !codeTitles.has(row.code)) codeTitles.set(row.code, row.title || row.code);
-    if (row.computer && !row.multipleComputers) hosts.add(row.computer);
-  }
-  const topFacets = (counts: Record<string, number> | undefined, labels: Iterable<string>) => counts
-    ? Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 5)
-    : Array.from(labels).slice(0, 5).map((label) => [label, undefined] as const);
-  const topCodes = topFacets(facets?.event_codes, codeTitles.keys());
-  const topHosts = topFacets(facets?.computers, hosts);
-  const showFacets = rows.length > 0 && !finding && (topCodes.length > 0 || topHosts.length > 0);
   return <Tabs items={tabs} active={active} onChange={(key) => change({ ...values, view: key })}>
     <ReportLayout title={definition.title} domain={typeof values.domain === "string" ? values.domain : undefined}
-      metrics={histogram?.buckets?.length ? <Chart height={120}
-        title={journalText(histogram.interval === "hour" ? "events_by_hour" : "events_by_day")}
-        spec={{ kind: "timeseries", stacked: true, bars: true, bucket: histogram.interval, series: (["success", "failure"] as const).map((outcome) => ({
-          name: resultLabel(outcome), points: histogram.buckets.map((bucket) => ({
-            x: histogram.interval === "day" ? bucket.at.slice(0, 10) : bucket.at, y: bucket[outcome],
-          })),
-        })) }}/> : undefined}
       controls={{
         period: finding ? undefined : {
           value: period?.preset === "custom" && windowBounds ? { preset: "custom", ...windowBounds } : period,
@@ -722,13 +725,22 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
         {definition.export && windowBounds && valid && !params.has("expand") && !params.has("before") ? <Button icon="download" disabled={csv.isPending}
           onClick={() => csv.mutate(fixedParams)}>{journalText("export_csv")}</Button> : null}
       </>}
-      filters={<><TabList label={journalText("params.view.label")}/><FilterBar layout="inline" fields={filterDefinitions} primaryKeys={["q", "result", "collapse", "show_problem_attempts"]} values={values} applyInline
+      filters={<><TabList label={journalText("params.view.label")}/><FilterBar layout="inline" fields={filterDefinitions} primaryKeys={["q", "result", "failure_reason", "collapse", "show_problem_attempts"]} values={values} applyInline
         defaults={{ ...defaults, domain: values.domain, period: values.period }}
         onApply={(next) => change({ ...next, pivot: next.q === values.q ? values.pivot : undefined })}/></>}
       state={data.isLoading ? "loading" : failed ? "error" : "ok"}
       stateView={failed ? <div role="alert">{loadFailure} <Button onClick={() => void data.refetch()}>{t("state.retry")}</Button></div> : undefined}
       busy={data.isFetching && !data.isLoading} drawer={!wide ? drawer : undefined} inlineDrawer={wide ? drawer : undefined}>
-      <TabPanel>{overview && windowBounds && typeof first?.journal_change_count === "number" && first.journal_change_count > 0
+      <TabPanel>
+        {content}
+        {histogram?.buckets?.length ? <Chart height={120}
+          title={journalText(histogram.interval === "hour" ? "events_by_hour" : "events_by_day")}
+          spec={{ kind: "timeseries", stacked: true, bars: true, bucket: histogram.interval, formatAxis: (value) => formatNumber(value).replace(/[,\u00a0\u202f]/g, " "), series: (["success", "failure"] as const).map((outcome) => ({
+            name: resultLabel(outcome), points: histogram.buckets.map((bucket) => ({
+              x: histogram.interval === "day" ? bucket.at.slice(0, 10) : bucket.at, y: bucket[outcome],
+            })),
+          })) }}/> : null}
+        {overview && windowBounds && typeof first?.journal_change_count === "number" && first.journal_change_count > 0
         ? <div className="sli-ds-link-list">
           <span>{journalText("changes_in_period", { count: formatNumber(first.journal_change_count) })}</span>
           <a href={`/app/report/security.events.chains?${overviewLinks}`}>{journalText("open_changes")}</a>
@@ -736,42 +748,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
         {(overview || active === "authentication" || active === "failures") && !finding && windowBounds && !failed &&
           <JournalValidationEvidence domain={typeof values.domain === "string" ? values.domain : ""}
             from={windowBounds.from} to={windowBounds.to}/>}
-        {showFacets ? (
-          <section className="sli-ds-flagship-grid-2" data-journal-facets aria-label={t("flagship.journal.facets")}>
-            <FlagshipCard title={t("flagship.journal.eventIds")} count={facets?.event_codes ? formatNumber(Object.keys(facets.event_codes).length) : EMPTY_VALUE}>
-              <div className="sli-ds-matrix">
-                {topCodes.map(([code, count]) => {
-                  const title = codeTitles.get(code) ?? code;
-                  const pressed = String(values.event_code ?? "") === code;
-                  return (
-                    <button key={code} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
-                      aria-pressed={pressed} title={title !== code ? `${code} — ${title}` : code}
-                      onClick={() => change({ ...values, event_code: pressed ? "" : code })}>
-                      <span className="sli-ds-matrix__label sli-ds-mono">{`ID ${code}`}</span>
-                      <span className="sli-ds-matrix__num">{formatNumber(count)}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </FlagshipCard>
-            <FlagshipCard title={t("flagship.journal.hosts")} count={facets?.computers ? formatNumber(Object.keys(facets.computers).length) : EMPTY_VALUE}>
-              <div className="sli-ds-matrix">
-                {topHosts.map(([host, cnt]) => {
-                  const pressed = String(values.computer ?? "") === host;
-                  const shortHost = host.split(".")[0];
-                  return (
-                    <button key={host} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
-                      aria-pressed={pressed} title={host}
-                      onClick={() => change({ ...values, computer: pressed ? "" : host })}>
-                      <span className="sli-ds-matrix__label">{`${shortHost} · ${formatNumber(cnt)}`}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </FlagshipCard>
-          </section>
-        ) : null}
-        {content}{data.isFetchNextPageError ? <div role="alert">{loadFailure}</div> : null}
+        {data.isFetchNextPageError ? <div role="alert">{loadFailure}</div> : null}
         {summaryFailed ? <div role="status">{journalText("summary_failed")} <Button onClick={() => void summary.refetch()}>{t("state.retry")}</Button></div> : null}
         {csv.data?.truncated && csv.data.input === fixedParams.toString() ? <span role="status">{journalText("export_truncated")}</span> : null}
         {csv.isError && csv.variables?.toString() === fixedParams.toString() ? <span role="alert">{journalText("export_failed")}</span> : null}

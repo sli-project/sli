@@ -105,7 +105,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                     string code = $"events.semantic.{entry["channel"]}:{entry["provider_name"]}:{identity.EventId}.title";
                     string english = ReportResult.Message(code, true).Text("text");
                     if (english == code) english = ReportResult.Message("events.unknown_type", true).Text("text");
-                    string russian = identity.EventId is 4688 or 4778 or 4779 or 6416 or 7045 ? ReportResult.Message(code, false).Text("text") : code;
+                    string russian = identity.EventId is 4104 or 4648 or 4776 or 4688 or 4778 or 4779 or 6416 or 7045 ? ReportResult.Message(code, false).Text("text") : code;
                     if (russian == code) russian = entry["title"]!.GetValue<string>();
                     title = ReportResult.Message("events.catalog_title");
                     title["params"] = new JsonObject { ["ru"] = russian, ["en"] = english };
@@ -349,6 +349,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
             ? id : throw new ReportRequestException("report_parameter_invalid:" + key);
         long? expand = Id("expand"), before = Id("before"), domain = Id("domain"), finding = Id("finding");
         long? eventCode = Id("event_code");
+        string reason = c.Params.Text("failure_reason");
         if (eventCode > int.MaxValue) throw new ReportRequestException("report_parameter_invalid:event_code");
         string? computer = c.Params["computer"]?.ToString().Trim();
         string? sourceIp = c.Params["source_ip"]?.ToString().Trim();
@@ -385,8 +386,8 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
         bool defaultOverview = c.Action == "view" && view == "all" && !finding.HasValue && !expand.HasValue && !before.HasValue
             && c.WorkstationServerId is null && source is null && part == JournalPart.Overview
             && c.Params["hide_open_problem_evidence"] is null && c.Params.Text("q").Trim().Length == 0 && pivot.Length == 0
-            && !eventCode.HasValue && string.IsNullOrEmpty(computer) && string.IsNullOrEmpty(sourceIp);
-        bool interactive = defaultOverview || finding.HasValue || eventCode.HasValue || !string.IsNullOrEmpty(computer) || !string.IsNullOrEmpty(sourceIp) ||
+            && reason.Length == 0 && !eventCode.HasValue && string.IsNullOrEmpty(computer) && string.IsNullOrEmpty(sourceIp);
+        bool interactive = reason.Length > 0 || defaultOverview || finding.HasValue || eventCode.HasValue || !string.IsNullOrEmpty(computer) || !string.IsNullOrEmpty(sourceIp) ||
             c.Params["hide_open_problem_evidence"] is not null || part != JournalPart.Full;
         bool useJournal = c.Params.Text("q").Trim().Length > 0 || interactive || source is not null || c.WorkstationServerId.HasValue || c.Params["collapse"] is not null || expand.HasValue || before.HasValue || result.Length > 0 ||
             pivot.Length > 0 || view is "groups" or "audit" or "failures" or "service";
@@ -397,7 +398,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
                     StationPageChannels = c.WorkstationPageChannels,
                     WorkstationFailures = c.WorkstationFailures,
                     SourceExport = c.Action == "export",
-                    EventCode = eventCode, Computer = string.IsNullOrEmpty(computer) ? null : computer,
+                    FailureReason = reason, EventCode = eventCode, Computer = string.IsNullOrEmpty(computer) ? null : computer,
                     SourceIp = string.IsNullOrEmpty(sourceIp) ? null : sourceIp,
                     IncludePeriodMetadata = interactive, Part = part,
                     Overview = defaultOverview ? new(c.Access, c.Params.Text("show_problem_attempts") == "on") : null,

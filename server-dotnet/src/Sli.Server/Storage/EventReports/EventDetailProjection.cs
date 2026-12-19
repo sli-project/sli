@@ -15,6 +15,23 @@ internal static class EventDetailProjection
     {
         var row=(JsonObject)input.DeepClone();
         JsonObject data=ParseObject(input["event_data_json"]);
+        if (input["source_payload_state"]?.ToString() != "expired" && input["event_id"]?.ToString() is ("4648" or "4104"))
+        {
+            // Only native fields already retained for this authorized detail.
+            foreach (string section in new[] { "fields", "method", "outcome" })
+                foreach (var (key, value) in ParseObject(input[section]))
+                    if (!key.StartsWith('$') && !data.ContainsKey(key)) data[key] = value?.DeepClone();
+            if (ParseObject(input["method"])["$principals"] is JsonObject principals)
+                foreach (var (key, value) in principals)
+                    if (!key.StartsWith('$') && !data.ContainsKey(key)) data[key] = value?.DeepClone();
+            foreach (var (sourceKey, fieldName) in new[] { ("computer", "Computer"), ("channel", "Channel"),
+                ("provider_name", "Provider"), ("event_id", "EventID"), ("ip_address", "IpAddress") })
+                if (input[sourceKey] is { } item && data[fieldName] is null) data[fieldName] = item.DeepClone();
+            foreach (var (role, prefix) in new[] { ("subject", "Subject"), ("target", "Target") })
+                foreach (var (field, suffix) in new[] { ("user_name", "UserName"), ("domain_name", "DomainName"), ("user_sid", "UserSid") })
+                    if (input[role + "_" + field] is { } value && !data.ContainsKey(prefix + suffix))
+                        data[prefix + suffix] = value.DeepClone();
+        }
         string message=Value(input["message_text"]).Trim();
         row["subject"]=Principal(input,"subject"); row["target"]=Principal(input,"target");
         string[] source=[Value(input["ip_address"]).Trim(),Value(input["workstation_name"]).Trim(),Value(input["computer"]).Trim()];

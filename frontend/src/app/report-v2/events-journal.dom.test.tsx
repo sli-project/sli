@@ -50,6 +50,11 @@ function journal({
     const url = new URL(String(input), window.location.origin);
     if (url.pathname === "/api/v1/table-views/events.journal") return Response.json({ item: {} });
     requests.push(url);
+    if (url.pathname.endsWith("/22/entities")) return Response.json({ items: [
+      { id: 71, link_role: "target", natural_key: "sam:example:synthetic.user" },
+      { id: 72, link_role: "source", natural_key: "workstation:ws01" },
+      { id: 73, link_role: "source", natural_key: "ip:192.0.2.10" },
+    ] });
     if (url.pathname.endsWith("/validation-evidence")) return Response.json({ state: "available",
       from_utc: windowBounds.from_utc, to_utc: windowBounds.to_utc_exclusive, as_of_utc: windowBounds.to_utc_exclusive,
       readable_recorders: recorders, counted_state: "restricted", buckets: [
@@ -101,29 +106,26 @@ const validationSummary = {
   journal_facets: { event_codes: { "4776": 167930 }, computers: { "dc01.example.test": 167930 } },
 };
 
-it.each(["ok", "error"])("shows dashes until the 4776 period summary resolves with %s", async (state) => {
-  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&period=24h&q=4776");
-  let finish!: (response: Response) => void;
-  journal({ items: validationRows, facetSummary: new Promise((resolve) => { finish = resolve; }) });
-  const cards = within(await screen.findByRole("region", { name: "Journal facets" }));
-  expect(cards.getByRole("button", { name: "ID 4776 —" })).toBeTruthy();
-  expect(cards.getByRole("button", { name: "dc01 · —" })).toBeTruthy();
-  finish(Response.json({ ...validationSummary, state }));
-  if (state === "error") await screen.findByText(/Could not count events for this period/);
-  const count = state === "ok" ? "167,930" : "—";
-  expect(await cards.findByRole("button", { name: `ID 4776 ${count}` })).toBeTruthy();
-  expect(cards.getByRole("button", { name: `dc01 · ${count}` })).toBeTruthy();
+it("places the journal table before analytics without page-only facets", async () => {
+  journal({ overview: true, items: validationRows, facetSummary: Promise.resolve(Response.json(validationSummary)) });
+  const table = await screen.findByRole("table");
+  expect(screen.queryByRole("region", { name: "Journal facets" })).toBeNull();
+  const diagnostics = await screen.findByText(t("journal.validation.title"));
+  expect(table.compareDocumentPosition(diagnostics) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(table.textContent).toMatch(/22\.11 \d{2}:30:05/);
 });
 
-it("uses overview totals even for journal hosts outside the loaded page", async () => {
-  journal({ items: validationRows, facetSummary: Promise.resolve(Response.json({
-    ...validationSummary, journal_facets: { event_codes: { "4776": 167930 },
-      computers: { "dc01.example.test": 150000, "dc02.example.test": 17930 } },
-  })) });
-  const cards = within(await screen.findByRole("region", { name: "Journal facets" }));
-  expect(cards.getByRole("button", { name: "ID 4776 167,930" })).toBeTruthy();
-  expect(cards.getByRole("button", { name: "dc01 · 150,000" })).toBeTruthy();
-  expect(cards.getByRole("button", { name: "dc02 · 17,930" })).toBeTruthy();
+it("filters the full journal by failure reason", async () => {
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&failure_reason=wrong_password");
+  const requests = journal({ items: [event(22, "Failure example", {
+    event_id: 4625, journal_workstation: "ws01", journal_result: "failure", journal_status: "0xc000006d", journal_substatus: "0xC000006A",
+  })] });
+  expect(within(await screen.findByRole("table")).getByText("Wrong password")).toBeTruthy();
+  expect(requests.some((url) => url.searchParams.get("failure_reason") === "wrong_password")).toBe(true);
+  fireEvent.click(screen.getByText("Failure example"));
+  const drawer = within(await screen.findByRole("dialog"));
+  expect((await drawer.findByRole("link", { name: "ws01" })).getAttribute("href")).toBe("/app/entities/72");
+  expect(drawer.getByRole("link", { name: "EXAMPLE\\synthetic.user" }).getAttribute("href")).toBe("/app/entities/71");
 });
 
 it("loads 4776 diagnostics only when requested and withholds restricted counts", async () => {
@@ -512,7 +514,7 @@ it("shows distinct subjects and links findings and changes by exact ID", async (
     journal_computer: "dc02.example.test", journal_initiator: "EXAMPLE\\other.operator" });
   journal({ items: [exact, group, changed] });
   const row = within((await screen.findByText("×18")).closest("tr")!);
-  expect(row.getByText(/(\d{2}):15:00 – \1:20:00/)).toBeTruthy();
+  expect(row.getByText(/22\.11 (\d{2}):15:00 – 22\.11 \1:20:00/)).toBeTruthy();
   expect(row.getByRole("link", { name: "EXAMPLE\\synthetic.user" })).toBeTruthy();
   expect(row.getByRole("link", { name: "EXAMPLE\\operator" })).toBeTruthy();
   expect(row.getByRole("link", { name: "192.0.2.10" })).toBeTruthy();

@@ -54,8 +54,10 @@ internal sealed class AdSecurityQuery
             if (f.Text(name) is not {} filter) return;
             string p = q.Param(filter); selection += $" and (lower(coalesce({sid},''))=lower({p}) or lower(coalesce({value},''))=lower({p}))";
         }
-        string actorName = changes ? "coalesce(event.method->'$principals'->>'SubjectUserName',event.subject_user_name)" : "event.subject_user_name";
-        string actorSid = changes ? "coalesce(event.method->'$principals'->>'SubjectUserSid',event.subject_user_sid)" : "event.subject_user_sid";
+        string actorName = changes
+            ? "coalesce(nullif(nullif(btrim(event.method#>>'{$principals,SubjectUserName}'),''),'-'),nullif(nullif(btrim(event.fields->>'SubjectUserName'),''),'-'),event.subject_user_name)"
+            : "event.subject_user_name";
+        string actorSid = changes ? "coalesce(nullif(event.method#>>'{$principals,SubjectUserSid}','-'),nullif(event.fields->>'SubjectUserSid','-'),event.subject_user_sid)" : "event.subject_user_sid";
         string targetName = changes ? $"coalesce(event.method->'$principals'->>'TargetUserName',{TargetName})" : TargetName;
         string targetSid = changes
             ? $"coalesce({TargetSid},nullif(event.method->'$principals'->>'TargetSid','-'),nullif(event.method->'$principals'->>'TargetUserSid','-'))"
@@ -201,9 +203,9 @@ internal sealed class AdSecurityQuery
         string category = string.Join(" ", categories.Select(pair => $"when event.event_id=any({pair.Codes}) then '{pair.Name}'"));
         string counts = string.Join(", ", AdSecurity.ChangeViews.Select(name =>
             $"count(*) filter (where tab='{name}' and group_anchor=event_db_id) as \"{name}\""));
-        const string requiresField = "4719,4728,4729,4732,4733,4756,4757,5136";
+        const string requiresField = "4719,4728,4729,4732,4733,4756,4757";
         string groupId = request.Filters.Text("repeat_mode") == "collapsed"
-            ? $"case when template_marker is not null or initiator_key is null or object_key is null or (event_id in ({requiresField}) and object_field is null) then event_db_id else 0 end"
+            ? $"case when event_id=5136 or event_db_id in (select main_id from membership_pairs) or initiator_key is null or object_key is null or (event_id in ({requiresField}) and object_field is null) then event_db_id else 0 end"
             : "event_db_id";
         string filter = request.Filters["batch"] is not null
             ? $"group_anchor={Param(request.Filters.Int("batch"))}"
@@ -287,6 +289,26 @@ internal sealed class AdSecurityQuery
             group by side.event_db_id having count(*)=1
             """;
         const string attributeWhitespace = """U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'""";
+        // The source contains Windows events only. Preserve the earlier record as
+        // evidence and never infer a pair from the member and timestamp alone.
+        string membershipPairs = request.Export || request.Filters.Text("repeat_mode") != "collapsed"
+            ? "select null::bigint as side_id,null::bigint as main_id where false"
+            : """
+            select (ids)[1] as side_id,(ids)[2] as main_id from (
+                select array_agg(event_db_id order by event_record_id) as ids
+                from candidates
+                where event_id in (4728,4729,4732,4733,4756,4757)
+                  and event_record_id>0 and initiator_key is not null and object_key is not null
+                  and object_field is not null and object_field not in ('s-1-0-0','—')
+                group by domain_id,server_id,initiator_key,object_key,object_field,
+                         date_trunc('second',time_created_utc)
+                having count(*)=2 and bool_and(matches_filter)
+                   and (min(event_id),max(event_id)) in ((4728,4729),(4732,4733),(4756,4757))
+                   and max(event_record_id)-min(event_record_id) between 1 and 2
+                   and bool_and(coalesce(audit_keywords,'') not ilike '%failure%')
+                   and min(coalesce(audit_keywords,''))=max(coalesce(audit_keywords,''))
+            ) paired
+            """;
         string directoryPairs = request.Export || request.Filters.Text("repeat_mode") != "collapsed" || !selected.Contains(5136)
             ? "select null::bigint as side_id,null::bigint as main_id,null::text as old_value where false"
             : $"""
@@ -305,7 +327,7 @@ internal sealed class AdSecurityQuery
                     and added.time_created_utc between removed.time_created_utc and removed.time_created_utc+interval '2 seconds'
                 where removed.op_type='%%14675' and added.op_type='%%14674'
                     and removed.template_marker is null and added.template_marker is null
-                    and removed.object_field in ('description','displayname','userprincipalname','versionnumber')
+                    and removed.object_field in ('description','displayname','userprincipalname','versionnumber','samaccountname','grouptype','gpoptions','useraccountcontrol')
             ) pairs where old_matches=1 and new_matches=1
                 and both_match and {NativeValue("old_value")} and {NativeValue("new_value")}
                 and old_value !~ '^%%[0-9]+$' and new_value !~ '^%%[0-9]+$'
@@ -369,6 +391,7 @@ internal sealed class AdSecurityQuery
                 select event.id as event_db_id,event.domain_id,event.server_id,event.event_record_id,event.event_id,event.time_created_utc,
                     server.hostname as source_host,channel.value as event_channel,keywords.value as audit_keywords,
                     {actorSid} as subject_user_sid, {actorName} as subject_user_name,
+                    coalesce(event.method->'$principals'->>'SubjectDomainName',event.fields->>'SubjectDomainName') as subject_domain_name,
                     {targetSid} as target_user_sid,{targetName} as target_user_name,
                     facts.membership_member_sid,facts.membership_member_name,facts.account_name_before,facts.account_name_after,
                     facts.result_code,event.source_core_sha256,facts.source_facts_sha256,
@@ -388,6 +411,8 @@ internal sealed class AdSecurityQuery
                         case when {actorSid} in ('S-1-5-18','S-1-5-19','S-1-5-20') then server.id||':' else '' end || upper({actorSid})
                          when event.event_id=4740 and lower(split_part({actorName},chr(92),-1))=lower(split_part(server.hostname,'.',1)||'$')
                          then 'controller:'||server.id
+                         when event.event_id=5136 and {actorName} is not null then
+                            'subject:'||lower(nullif(event.method->'$principals'->>'SubjectDomainName','-'))||chr(92)||lower({actorName})
                     end as initiator_key,
                     case when event.event_id in ({string.Join(',', AdSecurity.DirectoryChangeEventIds)}) then 'directory:'||lower(nullif(btrim(event.target,chr(123)||chr(125)),''))
                          when event.event_id=4719 then 'audit:'||server.id
@@ -410,7 +435,13 @@ internal sealed class AdSecurityQuery
                     case when event.event_id=5136 then event.fields->>'OperationType' end as op_type
                 {joins} {auditJoin} {scope} and {sourceFilter} and event.day is null and event.id>0
             ), directory_pairs as materialized ({directoryPairs}
-            ), side_links as materialized ({sideEvents} union all select side_id,main_id from directory_pairs
+            ), membership_pairs as materialized ({membershipPairs}
+            ), companion_records as ({sideEvents}
+            ), side_links as materialized (
+                select companion.side_id,coalesce(pair.main_id,companion.main_id) as main_id
+                from companion_records companion left join membership_pairs pair on pair.side_id=companion.main_id
+                union all select side_id,main_id from directory_pairs
+                union all select side_id,main_id from membership_pairs
             ), matched_side_ids as materialized (
                 select side_links.side_id
                 from side_links
@@ -454,7 +485,7 @@ internal sealed class AdSecurityQuery
                         when 4781 then {NativeValue("account_name_after")}
                         when 4719 then audit_has_value
                         when 4739 then {NativeValue("fields->>'MinPasswordLength'")} or {NativeValue("fields->>'PasswordHistoryLength'")} or {NativeValue("fields->>'LockoutThreshold'")}
-                        when 5136 then template_origin is not null or lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber')
+                        when 5136 then template_origin is not null or lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber','samaccountname','grouptype','gpoptions','useraccountcontrol')
                             and {NativeValue("fields->>'AttributeValue'")}
                         else event_id in ({stableOperation})
                             or event_id in (4723,4724)
