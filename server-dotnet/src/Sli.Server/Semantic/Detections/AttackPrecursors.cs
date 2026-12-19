@@ -61,12 +61,20 @@ public static class AttackPrecursors
         if(eid is 4688 or 4104){string c=row.Get(eid==4688?"CommandLine":"ScriptBlockText");if(ServiceCommand(Normalize(c),agentServices))return(Rules[3],"agent_service_stopped");if(PrecursorReason(c,policy) is {} reason)return(Rules[0],reason);}
         return null;
     }
+    private static string Severity(string rule, string reason) => rule switch
+    {
+        DcAuditEvents.NtlmV1 => "medium",
+        DcAuditEvents.Zerologon => "critical",
+        DcAuditEvents.Adws when reason == "adws_new" => "medium",
+        _ => DcAuditEvents.Severity(rule)
+    };
+
     private static JsonObject Signal(string rule,IReadOnlyList<DetectionRow> rows,PrecursorPolicy policy,DateTimeOffset now,string reason,string? entity=null)
     {
         var refs=rows.Select(r=>r.Ref).Distinct().OrderBy(r=>r.SortKey,StringComparer.Ordinal).ToArray();entity??=D.Hash(new JsonArray(refs[0].Scope.Document,JsonValue.Create(rows[0].Host)));
         var context=new JsonObject{["version"]=1,["policy"]=policy.Document,["host"]=SafeLabel(rows[0].Host),["reason"]=reason,["count"]=rows.Select(r=>r.Record?.ContainsKey("path")==true?D.Text(r.Record["path"]):r.Ref.NativeId).Distinct().Count(),["shares"]=rows.Select(r=>D.Text(r.Record?["share_name"])).Where(s=>s!="").Distinct().Count(),["first"]=D.Stamp(rows.Min(r=>r.At)),["last"]=D.Stamp(rows.Max(r=>r.At))};
         if(rule==Rules[6])context["anchor_ref"]=refs[0].Document;
-        var result=DetectionSignal.Create(rule,rule==Rules[0]||rule==Rules[5]?"ransom":"threshold",D.Hash(new JsonArray("t109b.v1",rule,policy.Document)),entity,D.Hash(new JsonArray(rule,entity,refs[0].Params)),refs,rows.Max(r=>r.At),now,DcAuditEvents.Severity(rule),"attack_context",context,[reason]);result.Remove("evidence_total");return result;
+        var result=DetectionSignal.Create(rule,rule==Rules[0]||rule==Rules[5]?"ransom":"threshold",D.Hash(new JsonArray("t109b.v1",rule,policy.Document)),entity,D.Hash(new JsonArray(rule,entity,refs[0].Params)),refs,rows.Max(r=>r.At),now,Severity(rule,reason),"attack_context",context,[reason]);result.Remove("evidence_total");return result;
     }
     internal static JsonObject AdwsSignal(DetectionRow row, PrecursorPolicy policy, DateTimeOffset now, string severity)
     {
@@ -90,6 +98,11 @@ public static class AttackPrecursors
         {
             if (EventReason(row, policy, agentServices) is not { } match) continue;
             string? entity = null, episode = null;
+            if (match.Rule == DcAuditEvents.NtlmV1)
+            {
+                entity = DcAuditEvents.LogonEntity(row);
+                episode = D.Hash(new JsonArray(match.Rule, entity));
+            }
             if (match.Rule is DcAuditEvents.BackupKey or DcAuditEvents.Laps)
             {
                 entity = match.Rule == DcAuditEvents.Laps && row.Get("SubjectUserSid") is not ("" or "-")
@@ -131,7 +144,7 @@ public static class AttackPrecursors
     public static PrecursorPolicy Validate(JsonObject signal)
     {
         DetectionSignal.ValidateEnvelope(signal);var c=signal["attack_context"]!.AsObject();var p=PrecursorPolicy.Read(c["policy"]);string rule=D.Text(signal["rule_id"]);string[] keys=["version","policy","host","reason","count","shares","first","last","health","anchor_ref"];
-        string severity = rule == DcAuditEvents.Adws && D.Text(c["reason"]) == "adws_new" ? "medium" : DcAuditEvents.Severity(rule);
+        string severity = Severity(rule, D.Text(c["reason"]));
         D.Require((Rules.Contains(rule)||DcAuditEvents.Rules.ContainsKey(rule))&&!c.Select(v=>v.Key).Except(keys).Any()&&c["version"]!.GetValue<int>()==1&&D.Text(c["host"]).Length<=960&&!D.Text(c["host"]).Any(ch=>"<>\"'".Contains(ch))&&c["count"]!.GetValue<int>() is >=1 and <=32768&&c["shares"]!.GetValue<int>() is >=0 and <=32768&&D.Time(c["first"])<=D.Time(c["last"])&&D.Text(signal["rule_sha256"])==D.Hash(new JsonArray("t109b.v1",rule,p.Document))&&D.Text(signal["base_severity"])==severity&&D.Text(signal["effective_severity"])==severity&&JsonNode.DeepEquals(signal["severity_reasons"],new JsonArray(D.Text(c["reason"])))&&D.Text(signal["kind"])==(rule==Rules[0]||rule==Rules[5]?"ransom":"threshold"),"t109_signal_invalid");
         if(rule==Rules[6])D.Require(JsonNode.DeepEquals(c["anchor_ref"],signal["evidence_refs"]![0]),"t109_signal_invalid");return p;
     }

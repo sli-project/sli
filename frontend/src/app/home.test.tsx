@@ -350,12 +350,12 @@ it("adapts Home to its report width and keeps explicit analytics and column choi
   show();
   await screen.findByRole("button", { name: "Chart bar" });
   const table = document.querySelector<HTMLTableElement>("[data-home-list] table")!;
-  const headers = ["category", "sources", "status"] as const;
+  const headers = ["category", "accounts", "status"] as const;
   const word = t("problems.queue.critical");
   resize!(959);
   for (const key of headers) expect(within(table).queryByText(t(`problems.queue.${key}`))).toBeNull();
   expect(screen.queryByRole("button", { name: "Chart bar" })).toBeNull();
-  expect(table.querySelector("[data-queue-problem] > span")?.textContent).toMatch(/^192\.0\.2\.1 \+1/);
+  expect(within(table).getByText("192.0.2.1").closest("td")?.textContent).toBe("192.0.2.1+1");
   expect(table.querySelector("td [title] .sli-ds-sr-only")?.parentElement?.title).toBe(word);
   expect(table.querySelector("td .sli-ds-sr-only")?.textContent).toBe(word);
   expect(table.querySelector("th .sli-ds-sr-only")?.textContent).toBe(t("problems.queue.severity"));
@@ -371,7 +371,7 @@ it("adapts Home to its report width and keeps explicit analytics and column choi
   resize!(1000);
   resize!(745);
   expect(screen.getByRole("button", { name: "Chart bar" })).toBeTruthy();
-  expect(within(table).getByText(t("problems.queue.sources"))).toBeTruthy();
+  expect(within(table).getByText(t("problems.queue.accounts"))).toBeTruthy();
   expect(table.querySelector("[data-queue-problem]")?.textContent).not.toContain("192.0.2.1");
 });
 
@@ -497,14 +497,18 @@ it("keeps the changes table visible while loading and offers a retry on failure"
   expect(await table.findByText(t("home.changes.empty"))).toBeTruthy();
 });
 
-it("keeps since-last-login links and applies previous period independently of the open queue", async () => {
+it("counts since-login links within the same queue window and updates the previous period", async () => {
+  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => ({
+    ...queue, filtered_count: params.has("closed_from") ? 0 : 1,
+  }));
   show();
-  const link = await screen.findByRole("link", { name: /\+3 new/ });
+  const link = await screen.findByRole("link", { name: /\+1 new/ });
   expect(new URL(link.getAttribute("href")!, "http://localhost").searchParams.get("created_from")).toBe(example.since_previous_login.from);
-  expect(await screen.findByRole("link", { name: /2 closed/ })).toBeTruthy();
+  expect(await screen.findByRole("link", { name: /0 closed/ })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Previous period" }));
   await waitFor(() => expect(vi.mocked(api.problemsTrend).mock.calls.at(-1)?.[0].get("to")).toBe("2026-11-21T02:00:00.000Z"));
-  expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("queue_view")).toBe("current");
+  await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.some(([, params]) =>
+    params.get("queue_view") === "current" && params.get("time_to") === "2026-11-21T02:00:00.000Z")).toBe(true));
 });
 
 it("formats TimeSpan durations, zero policy thresholds, and numeric policy counts in home context tables", async () => {
@@ -538,6 +542,34 @@ it("formats TimeSpan durations, zero policy thresholds, and numeric policy count
   expect(changes.getByRole("cell", { name: /Отключено → 5 попыток/ })).toBeTruthy();
 });
 
+it("uses the same attack interval and sample in the row and preview", async () => {
+  vi.mocked(api.reportV2Data).mockResolvedValue({ ...queue, items: [{
+    ...queue.items[0], rule_code: "semantic.qw.password-spray", first_seen_utc: "2026-11-21T23:32:00Z",
+    last_seen_utc: "2026-11-22T00:19:00Z", queue_attack: {
+      first: "2026-11-20T18:00:00Z", last: "2026-11-22T00:19:00Z", accounts: ["operator.one"],
+      account_count: 300, addresses: ["192.0.2.83"], event_count: 1200,
+    }, queue_links: [{ label: "192.0.2.83", entity_type: "ip_address", entity_id: 503 }],
+  }] });
+  show();
+  const title = await screen.findByRole("link", { name: "Password spray" });
+  expect(title.closest("tr")?.textContent).toContain("lasting 30 h 19 min");
+  fireEvent.click(title);
+  const card = within(await screen.findByRole("dialog"));
+  expect(card.getByText(/lasting 30 h 19 min/)).toBeTruthy();
+  expect(card.getByText(/and 299 more/)).toBeTruthy();
+  expect(card.getByRole("link", { name: "192.0.2.83" }).getAttribute("href")).toBe("/app/entities/503");
+});
+
+it("offers only the server-backed repeat switch on the start queue", async () => {
+  show();
+  const fold = await screen.findByRole("checkbox", { name: t("problems.queue.fold") });
+  expect(screen.queryByRole("button", { name: t("problems.queue.groupUnit") })).toBeNull();
+  fireEvent.click(fold);
+  await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("fold")).toBe("false"));
+  fireEvent.click(fold);
+  await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].has("fold")).toBe(false));
+});
+
 it("clears Home selections on tab changes and starts work on the visible selection only", async () => {
   vi.mocked(shell.useEffectiveAccess).mockReturnValue({
     subject: { type: "user", id: 17 }, capabilities: ["investigations.manage"], reports: [],
@@ -551,8 +583,8 @@ it("clears Home selections on tab changes and starts work on the visible selecti
   show();
   fireEvent.click(await screen.findByRole("checkbox", { name: "Select all on page" }));
   expect(screen.getByText("Selected:").textContent).toContain("2");
-  fireEvent.click(screen.getByRole("button", { name: "New 1" }));
-  await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("queue_view")).toBe("open"));
+  fireEvent.click(screen.getByRole("button", { name: "Awaiting review 1" }));
+  await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.filter(([, p]) => !p.has("created_from") && !p.has("closed_from")).at(-1)?.[1].get("queue_view")).toBe("open"));
   expect(screen.queryByText("Start work")).toBeNull();
   fireEvent.click(await screen.findByRole("checkbox", { name: "Select problem #12" }));
   fireEvent.click(screen.getByText("Start work"));

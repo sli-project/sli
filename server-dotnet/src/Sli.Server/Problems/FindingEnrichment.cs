@@ -9,6 +9,52 @@ namespace Sli.Server.Problems;
 
 public sealed partial class ProblemRepository
 {
+    private static async Task AttachQueueLinks(NpgsqlTransaction tx, JsonObject card, ProblemAccess access, CancellationToken ct)
+    {
+        var evidence = ProblemJson.Array(card["evidence"]).OfType<JsonObject>().FirstOrDefault();
+        long domain = ProblemJson.Long(evidence?["identity_domain_min"]);
+        if (domain <= 0 || domain != ProblemJson.Long(evidence?["identity_domain_max"]) ||
+            !ProblemJson.Bool((await One(tx, "select to_regclass('public.entities_v2_active') is not null as available", null, ct))?["available"])) return;
+
+        var facts = card["presentation_facts"];
+        var names = new List<JsonNode?> { card["actor"], card["target"], facts?["actor"], facts?["account"], facts?["computer"], facts?["member"] };
+        names.AddRange(ProblemJson.Array(card["entities"]).OfType<JsonObject>().Select(e => e["display_name"]));
+        names.AddRange(ProblemJson.Array(facts?["accounts"] ?? card["queue_attack_aliases"]?["accounts"]));
+        if (access.Fields("technical")) {
+            names.AddRange([card["source"], facts?["source"], facts?["workstation"]]);
+            names.AddRange(ProblemJson.Array(facts?["address_members"] ?? facts?["addresses"] ?? card["queue_attack_aliases"]?["addresses"]));
+            names.AddRange(ProblemJson.Array(card["queue_attack_addresses"]));
+        }
+        var labels = names.Select(value => ProblemJson.Text(value).Trim()).Where(value => value.Length is > 0 and <= 256 && value != "-")
+            .Distinct(StringComparer.OrdinalIgnoreCase).Take(256).ToArray();
+        if (labels.Length == 0) return;
+        var matches = await Rows(tx, """
+            with requested as (
+                select label,lower(regexp_replace(label,'^[^\\]+\\','')) as name from unnest(@labels::text[]) label
+            ), candidates as (
+                select e.id,e.domain_id,e.server_id,t.value,lower(e.display_name) as display,lower(e.natural_key) as key_name
+                from entities_v2_active e join storage_v2_entity_type t on t.id=e.entity_type_id
+                where e.domain_id=@domain and t.value in ('ad_user','user','account','service_account','computer','ad_computer','server','domain_controller','ip','ip_address')
+            )
+            select distinct r.label,c.id,c.domain_id,c.server_id,c.value from requested r join candidates c
+                on c.display=r.name or c.key_name=r.name or c.display=lower(r.label)
+            union
+            select r.label,c.id,c.domain_id,c.server_id,c.value from requested r
+                join ad_context_entity_aliases a on a.domain_id=@domain and a.normalized_value=r.name
+                join candidates c on c.id=a.entity_id
+            """, new() { ["labels"] = labels, ["domain"] = domain }, ct);
+        var links = new JsonArray();
+        foreach (var group in matches.OfType<JsonObject>().GroupBy(row => ProblemJson.Text(row["label"]))) {
+            if (group.Count() != 1) continue;
+            var entity = group.Single();
+            if (!Entities.EntityReader.Allows(access.Decision.Capabilities, "objects.view", entity)) continue;
+            if (entity.Text("value") is "ip" or "ip_address" && !access.Fields("technical")) continue;
+            links.Add(new JsonObject { ["label"] = group.Key, ["entity_id"] = entity["id"]?.DeepClone(),
+                ["entity_type"] = entity["value"]?.DeepClone() });
+        }
+        card["queue_links"] = links;
+    }
+
     internal static async Task AttachQueueNames(JsonArray rows,
         Func<string, long[], CancellationToken, Task<List<JsonObject>>> readSnapshots, CancellationToken ct)
     {
@@ -45,7 +91,7 @@ public sealed partial class ProblemRepository
         }
     }
     private static bool HasDetectionFacts(string rule) => ProblemPresentation.CatalogDetection(rule) ||
-        rule is "semantic.security.audit_controls_changed" or "semantic.security.dc_scheduled_task_created";
+        rule is "semantic.security.audit_controls_changed" or "semantic.security.dc_scheduled_task_created" or "semantic.security.scheduled_task_created";
 
     private const string DnValue = """(?:\\[,=+<>#;"\\ ]|[^\\,=+<>;"\x00-\x1f])+""";
     private static readonly Regex MemberDistinguishedName = new(
@@ -88,7 +134,7 @@ public sealed partial class ProblemRepository
             var witness = observations.FirstOrDefault(e => ProblemJson.Long(e["finding_id"]) == ProblemJson.Long(row["id"]) &&
                 (rule == "semantic.qw.dcsync" ? ProblemJson.Long(e["event_id"]) == 4662 :
                  rule is "semantic.qw.privileged-group-addition" or "semantic.qw.new-account-admin" ? ProblemJson.Long(e["event_id"]) is 4728 or 4732 or 4756 :
-                 rule == "semantic.security.dc_scheduled_task_created" ? ProblemJson.Long(e["event_id"]) == 4698 :
+                 rule is "semantic.security.dc_scheduled_task_created" or "semantic.security.scheduled_task_created" ? ProblemJson.Long(e["event_id"]) == 4698 :
                  rule is "semantic.qw.audit-disabled" or "semantic.security.audit_controls_changed" ? ProblemJson.Long(e["event_id"]) == 4719 : ProblemJson.Long(e["event_id"]) is 1102 or 104));
             if (witness is null) continue;
             string? Clean(JsonNode? value) => ProblemJson.Text(value).Trim() is var text && text is not ("" or "-" or "—") ? text[..Math.Min(text.Length, 512)] : null;

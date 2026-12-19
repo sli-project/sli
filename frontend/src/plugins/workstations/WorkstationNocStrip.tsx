@@ -1,4 +1,5 @@
-import { CardSkeleton, FlagshipCard, SegmentedHealthBar } from "../../design-system";
+import { useState } from "react";
+import { Button, CardSkeleton, FlagshipCard, SegmentedHealthBar } from "../../design-system";
 import { t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { computeStationSeverity, countVisibleHwUsbEvents, isPrivRiskStation, signalCategoryOf } from "./controls-helpers";
@@ -13,6 +14,8 @@ import type {
 } from "./controls-types";
 
 export interface WorkstationNocStripProps {
+  narrow: boolean;
+  preferenceKey: string;
   controls: WorkstationControlsDto | null;
   loading: boolean;
   period: ControlsPeriod;
@@ -28,6 +31,8 @@ export interface WorkstationNocStripProps {
 }
 
 export function WorkstationNocStrip({
+  narrow,
+  preferenceKey,
   controls,
   loading,
   period,
@@ -41,6 +46,16 @@ export function WorkstationNocStrip({
   onJumpToSoftware,
   onJumpToFolders,
 }: WorkstationNocStripProps) {
+  const [expanded, setExpanded] = useState(() => {
+    try { return localStorage.getItem(preferenceKey) === "true"; }
+    catch { return false; }
+  });
+  function toggleSummary() {
+    setExpanded(!expanded);
+    try { localStorage.setItem(preferenceKey, String(!expanded)); }
+    catch { /* Keep the in-memory choice when storage is unavailable. */ }
+  }
+
   if (loading && !controls) {
     return (
       <section className="sli-ws-noc sli-ds-flagship-grid-3" aria-label={t("workstations.flagship.noc_aria")}>
@@ -80,6 +95,30 @@ export function WorkstationNocStrip({
   const maxSignal = Math.max(1, ...signalRows.map((item) => item.count));
   const totalSignals = signalRows.reduce((acc, item) => acc + item.count, 0);
 
+  const toggle = narrow && (
+    <Button variant="ghost" aria-expanded={expanded} onClick={toggleSummary}>
+      {expanded ? t("workstations.flagship.noc.hide") : t("workstations.flagship.noc.show")}
+    </Button>
+  );
+  if (narrow && !expanded) {
+    const totalLabel = formatNumber(summary.total_stations);
+    return (
+      <section className="sli-ws-summary" aria-label={t("workstations.flagship.noc_aria")}>
+        <div className="sli-ws-summary__counts">
+          <span>{t("workstations.flagship.noc.protection", {
+            bitlocker: formatNumber(summary.bitlocker_ok),
+            defender: formatNumber(summary.defender_ok),
+            total: totalLabel,
+          })}</span>
+          <span>{t("workstations.flagship.noc.signals")} <strong>{formatNumber(totalSignals)}</strong></span>
+          <span>{t("workstations.flagship.noc.software")} <strong>{formatNumber(summary.unwanted_software_hits)}</strong></span>
+          <span>{t("workstations.flagship.noc.folders")} <strong>{formatNumber(folders.targets.length)}</strong></span>
+        </div>
+        {toggle}
+      </section>
+    );
+  }
+
   let okCount = 0;
   let warnCount = 0;
   let critCount = 0;
@@ -97,6 +136,7 @@ export function WorkstationNocStrip({
 
   return (
     <section className="sli-ws-noc sli-ds-flagship-grid-3" aria-label={t("workstations.flagship.noc_aria")}>
+      {toggle}
       <FlagshipCard
         title={t("workstations.flagship.noc.posture_title")}
         count={t("workstations.flagship.noc.posture_count", { count: formatNumber(summary.total_stations) })}
