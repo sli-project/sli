@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -312,6 +314,46 @@ it.each([
   expect(screen.queryByText(label)).toBeNull();
 });
 
+it.each([1000, 1366, 1600])("counts online agents independently of source scope at %i px", async width => {
+  vi.stubGlobal("innerWidth", width);
+  const workstation = { ...agent, id: "ws", name: "WS", host_id: "ws", modules: [
+    { ...agent.modules[0], module_id: "sli.workstations" },
+  ] };
+  vi.mocked(api.setupStatus).mockResolvedValue({ ...setup([agent, workstation]), ad_snapshot_issues: [
+    { domain: "example.test", observed_at_utc: agent.last_seen!, sections: ["computers_v6", "exact_last_logon"] },
+  ] });
+  renderPage();
+  const tile = await screen.findByText(t("flagship.status.agents"));
+  await waitFor(() => expect(tile.parentElement?.textContent).toContain("2 / 2"));
+  const sources = within(screen.getByRole("table", { name: t("systemStatus.sources") }));
+  expect(sources.queryByText("WS")).toBeNull();
+  const state = sources.getByText(/Неполные сведения AD/);
+  expect(state.textContent).toContain(t("systemStatus.adSection.lastLogon"));
+  const details = within(state.closest("tr")!).getByRole("button");
+  const style = document.createElement("style");
+  style.textContent = readFileSync(resolve(import.meta.dirname, "status.css"), "utf8");
+  document.head.append(style);
+  try {
+    expect(getComputedStyle(details).whiteSpace).toBe("nowrap");
+    expect(getComputedStyle(state.closest("td")!).whiteSpace).toBe("normal");
+  } finally { style.remove(); }
+  fireEvent.click(details);
+  expect(within(screen.getByRole("dialog")).getByText(state.textContent!)).toBeTruthy();
+});
+
+it.each([6, 10, 12])("uses the %i hour snapshot period even when DC events are fresh", async period => {
+  const last = "2026-11-13T15:16:00Z";
+  const modules = ["sli.ad-snapshot", "sli.gpo-snapshot"].map(module_id => ({ module_id,
+    channels: [{ ...agent.modules[0].channels[0], channel: null, last_packet_at: last, snapshot_period_seconds: period * 3600 }] }));
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, modules: [...agent.modules, ...modules] }]));
+  renderPage();
+  const sources = within(await screen.findByRole("table", { name: t("systemStatus.sources") }));
+  for (const module of [t("systemStatus.directory"), t("systemStatus.collect.gpo")]) {
+    const label = t("systemStatus.snapshotAge", { module, age: t("systemStatus.gap.hours", { hours: 10, minutes: 0 }) });
+    expect(Boolean(sources.queryByText(label))).toBe(period < 10);
+  }
+});
+
 it.each(["en", "ru"] as const)("shows the server certificate expiry in one services row (%s)", async (locale) => {
   setLocale(locale);
   const expiry = "2027-11-20T08:00:00Z";
@@ -321,9 +363,11 @@ it.each(["en", "ru"] as const)("shows the server certificate expiry in one servi
   renderPage();
   const name = t("systemStatus.serverCertificate");
   const row = (await screen.findByText(name)).closest("tr")!;
-  expect(within(row).getByText(t("systemStatus.serverCertificateExpiry", {
-    date: formatDateTime(expiry, "UTC", { withTime: false }),
-  }))).toBeTruthy();
+  const label = t("systemStatus.serverCertificateExpiry", {
+    date: formatDateTime(expiry, "UTC", { withTime: false }), days: 351,
+  });
+  expect(within(row).getByText(label)).toBeTruthy();
+  expect(screen.getByText(t("flagship.status.cert")).parentElement?.textContent).toContain(label);
   expect(within(row).getByText(formatDateTime(checked, "UTC", { withYear: false }))).toBeTruthy();
   expect(screen.getAllByText(name)).toHaveLength(1);
 });
@@ -602,7 +646,7 @@ beforeEach(() => {
   vi.spyOn(api, "telegramSetup").mockResolvedValue({ secret_set: true, chat_bound: true });
   vi.spyOn(api, "smtpSetupStatus").mockRejectedValue(new Error("not requested"));
 });
-afterEach(() => { cleanup(); clients.splice(0).forEach((client) => client.clear()); vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale("ru"); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); clients.splice(0).forEach((client) => client.clear()); vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale("ru"); vi.restoreAllMocks(); });
 
 it.each([
   ["en", "Nov 21, 2026"],
@@ -663,7 +707,7 @@ it.each(["ru", "en"] as const)("names checks blocked by missing DC auditing in %
   const checks = await screen.findByRole("table", { name: locale === "ru" ? "Неработающие проверки" : "Checks not running" });
   expect(checks.textContent).toContain("LAB-DC01");
   expect(openRow(within(checks).getAllByRole("cell", { name: agent.name })[0])
-    .getByRole("link", { name: t("systemStatus.auditEnable", { name: agent.name }) })).toBeTruthy();
+    .getByRole("link", { name: t("systemStatus.auditOpen") })).toBeTruthy();
   expect(screen.getByRole("table", { name: t("systemStatus.sources") }).textContent).toContain(locale === "ru" ? "Аудит Windows выключен" : "Windows auditing is off");
 });
 
@@ -1197,7 +1241,7 @@ it("shows unified compact dates and visible actions in first-run, agents and aud
   expect(agentsTable.getByText(expectedDate)).toBeTruthy();
 
   const checksTable = within(screen.getByRole("table", { name: t("systemStatus.auditChecks") }));
-  expect(checksTable.getByRole("link", { name: t("systemStatus.auditEnable", { name: agent.name }) }).getAttribute("href"))
+  expect(checksTable.getByRole("link", { name: t("systemStatus.auditOpen") }).getAttribute("href"))
     .toBe(`/app/agents?agent_id=${agent.id}&configure=audit`);
   expect(checksTable.getByText(expectedDate)).toBeTruthy();
 });
@@ -1226,28 +1270,31 @@ it.each(["en", "ru"] as const)("renders DC detection names without unresolved pa
   }]));
   renderPage();
   const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
-  expect(table.getByText(locale === "en" ? /New ADWS clients/ : /Новые клиенты ADWS/)).toBeTruthy();
-  expect(table.getByText(/4662/).textContent).toContain(t("security.problems.presentation.dcsync_title"));
-  expect(table.getByText(/4720/).textContent).toContain(t("security.problems.presentation.new_admin_title"));
-  const rows = table.getAllByText(/5156/);
-  expect(rows).toHaveLength(rules.length);
-  for (const row of rows) expect(row.textContent).not.toContain("{");
+  const drawer = openRow(table.getByText(agent.name));
+  expect(drawer.getByText(locale === "en" ? /New ADWS clients/ : /Новые клиенты ADWS/)).toBeTruthy();
+  expect(drawer.getByText(t("security.problems.presentation.dcsync_title"))).toBeTruthy();
+  expect(drawer.getByText(t("security.problems.presentation.new_admin_title"))).toBeTruthy();
+  expect(drawer.queryByText(/4662|4720|5156|\{/)).toBeNull();
 });
 
-it("shows one row per affected DC detection and opens the matching agent audit settings", async () => {
-  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent,
-    dc_detection_gaps: [{ rule: "qw.dc-sacl-changed", missing: [{ event_id: 4907, name: "policy_changes" }] },
-      { rule: "qw.agent-tamper", missing: [{ event_id: 7040, name: "System" }, { event_id: 7045, name: "System" }] }],
-  }]));
+it("groups checks by cause per computer and keeps a single action for each group", async () => {
+  const missing = [{ event_id: 4907, name: "policy_changes", cause: "managed_by_gpo" }];
+  const source = { ...agent, dc_detection_gaps: [
+    { rule: "qw.dc-sacl-changed", missing },
+    { rule: "qw.agent-tamper", missing: [...missing, ...missing] },
+    { rule: "qw.dcsync", missing: [{ event_id: 4662, name: "directory_changes", cause: "access_denied" }] },
+  ] };
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([source, { ...source, name: "DC2", id: "other", host_id: "other" }]));
   renderPage();
   const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
-  const gap = table.getByText(t("systemStatus.auditMissingEvents", {
-    rule: t("security.problems.presentation.t109.dc-sacl-changed.title"),
-    events: `4907 (${t("agents.auditPlan.policy_changes")})`,
-  }));
-  expect(openRow(gap).getByRole("link", { name: t("systemStatus.auditOpen", { name: agent.name }) }).getAttribute("href"))
-    .toBe(`/app/agents?agent_id=${agent.id}&configure=audit`);
-  expect(table.getAllByText(/7040, 7045 \(System\)/u)).toHaveLength(1);
+  const row = table.getByRole("row", { name: /LAB-DC01.*групповой политикой · 2 проверки/ });
+  expect(within(row).getByRole("link").getAttribute("href")).toBe(`/app/agents?agent_id=${agent.id}&configure=audit`);
+  expect(table.getByRole("row", { name: /DC2.*групповой политикой · 2 проверки/ })).toBeTruthy();
+  expect(table.getByRole("row", { name: /LAB-DC01.*1 проверка/ })).toBeTruthy();
+  const drawer = openRow(row);
+  expect(drawer.getByText(t("security.problems.presentation.t109.dc-sacl-changed.title"))).toBeTruthy();
+  expect(drawer.getByText(t("security.problems.presentation.t109.agent-tamper.title"))).toBeTruthy();
+  expect(drawer.queryByText(/4907|4662/)).toBeNull();
 });
 
 it("links current plan shortfalls and legacy detector checks to the audit tab without exposing policy names", async () => {
@@ -1260,9 +1307,11 @@ it("links current plan shortfalls and legacy detector checks to the audit tab wi
   }]));
   renderPage();
   const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
-  const issue = table.getByText(`${t("agents.auditPlan.dns")} · DNS Server · ${t("agents.auditPlan.unavailable")}`);
-  expect(openRow(issue).getByRole("link", { name: t("systemStatus.auditOpen", { name: agent.name }) }).getAttribute("href"))
+  const issue = table.getByText(/Недоступно · 1 проверка/);
+  const drawer = openRow(issue);
+  expect(drawer.getByText("DNS Server")).toBeTruthy();
+  expect(drawer.getByRole("link", { name: t("systemStatus.auditOpen") }).getAttribute("href"))
     .toBe(`/app/agents?agent_id=${agent.id}&configure=audit`);
-  expect(table.getAllByText(/1\. .*парол/iu)).toHaveLength(1);
+  expect(table.getByText(/групповой политикой · 1 проверка/)).toBeTruthy();
   expect(table.queryByText(/Private domain GPO|synthetic-private-id/)).toBeNull();
 });

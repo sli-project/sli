@@ -1308,7 +1308,7 @@ export type AgentCollectionHealth = {
     delivery_fallback?: { agent_id: string; last_packet_at: string; since: string | null; can_restore: boolean } | null;
     windows_audit?: AgentWindowsAudit | null;
     audit_plan_issues?: Array<{ group: string; name: string; state: DcAuditSetting["state"] }> | null;
-    dc_detection_gaps?: Array<{ rule: string; missing: Array<{ event_id: number; name: string }> }> | null;
+    dc_detection_gaps?: Array<{ rule: string; missing: Array<{ event_id: number; name: string; cause?: string }> }> | null;
     eventlog_diagnostics?: AgentItem["eventlog_diagnostics"];
     collection_interval_seconds?: number;
     data_gaps?: Array<{ module_id?: string; channel?: string; from_utc: string; to_utc: string }>;
@@ -1334,6 +1334,7 @@ export type AgentCollectionHealth = {
       import_failure_at?: string | null;
       gpo_failed_sources?: string[];
       gpo_observed_at?: string;
+      snapshot_period_seconds?: number;
       last_packet_at: string | null; last_import_at: string | null; import_lag_seconds: number | null; budget_seconds: number;
     }> }>;
   }>;
