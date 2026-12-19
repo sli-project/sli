@@ -712,7 +712,8 @@ def test_cli_reports_database_deadline(monkeypatch, capsys):
     assert diagnostic.endswith("native_runtime_failed reason=native_databases_not_ready\n")
 
 
-def test_configure_retires_legacy_writers_before_reload_without_starting(config, tmp_path, monkeypatch):
+@pytest.mark.parametrize("timer_installed", [True, False])
+def test_configure_retires_legacy_writers_before_reload_without_starting(config, tmp_path, monkeypatch, timer_installed):
     from deploy.linux import native_preinstall
 
     calls = []
@@ -733,7 +734,16 @@ def test_configure_retires_legacy_writers_before_reload_without_starting(config,
     monkeypatch.setattr(native.subprocess, "run", lambda argv, **kw: calls.append(argv))
     monkeypatch.setattr(native, "systemd", lambda service, **kw: {
         "LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0", "ControlGroup": ""})
+    timer = "/usr/lib/systemd/system/sli-backup.timer"
+    if timer_installed:
+        machine.path(timer).parent.mkdir(parents=True, exist_ok=True)
+        machine.path(timer).write_text("existing schedule")
     native.configure(config)
+    if timer_installed:
+        assert timer not in files
+    else:
+        assert "Unit=sli-backup.service" in files[timer][0]
+        assert "Persistent=true" in files[timer][0]
     stopped = ["systemctl", "stop", *map(native.unit_name, native.SERVICES)]
     disabled = ["systemctl", "disable", *map(native.unit_name, native.SERVICES)]
     assert calls.index(stopped) < calls.index(disabled) < calls.index(["systemctl", "daemon-reload"])
@@ -741,6 +751,8 @@ def test_configure_retires_legacy_writers_before_reload_without_starting(config,
                        if name.startswith("/usr/lib/systemd/system/")
                        for line in body.splitlines() if " launch " in line]
     assert launch_commands == [
+        ("/usr/lib/systemd/system/sli-backup.service",
+         "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_backup.py launch scheduled-capture"),
         ("/usr/lib/systemd/system/sli-backup-settings.service",
          "ExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_backup.py launch settings"),
     ]

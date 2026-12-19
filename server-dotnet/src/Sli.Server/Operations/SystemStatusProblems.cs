@@ -58,9 +58,15 @@ internal static class SystemStatusProblems
             problems.Add(Row("notification_delivery", "worker_failed", "systemStatus.service.notifications"));
     }
 
-    internal static JsonArray? Storage(JsonObject storage)
+    internal static JsonArray? Storage(JsonObject storage, JsonObject? backupHealth = null)
     {
         var problems = new JsonArray();
+        if (S(backupHealth?["status"]) == "failed" && Time(backupHealth?["at_utc"]) is { } at)
+        {
+            string reason = S(backupHealth?["reason_code"]);
+            string code = reason == "backup_missed" ? "backupRuns.missed" : BackupSettingsClient.MessageFor(reason).Code;
+            problems.Add(Row("backup_run", "backup_failed", $"{Stamp(at)}|{code}"));
+        }
         foreach (var row in (storage["places"] as JsonArray ?? []).OfType<JsonObject>())
         {
             string place = S(row["place"]);

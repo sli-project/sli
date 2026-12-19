@@ -19,6 +19,43 @@ IDENTITY = {"uuid": "archive-uuid", "target": "/mnt/sli-archives", "fsroot": "/"
 DEFAULT_IDENTITY = {"uuid": "system-uuid", "target": "/", "fsroot": "/"}
 STORAGE_IDENTITY = settings.storage_identity
 READ_BACKUP_SCHEDULE = install.backup_schedule
+WRITE_SCHEDULE = settings.write_schedule
+
+
+def test_health_uses_local_schedule_and_reports_failures_even_without_archive(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    due = datetime(2026, 12, 19, 3).astimezone(timezone.utc)
+    state = dict(settings.initial_policy(), enabled=True)
+    unit = {"ActiveState": "inactive", "Result": "success"}
+    before = due - timedelta(days=1)
+    monkeypatch.setattr(settings, "POLICY", tmp_path / "policy.json")
+    settings.POLICY.touch()
+    settings.os.utime(settings.POLICY, (before.timestamp(), before.timestamp()))
+    monkeypatch.setattr(settings, "STATUS", tmp_path / "settings.json")
+    monkeypatch.setattr(settings, "read_policy", lambda: state)
+    monkeypatch.setattr(settings, "capture_unit_state", lambda: unit)
+    monkeypatch.setattr(settings.native_host, "Host", lambda: SimpleNamespace(backup_trusted=lambda p: None))
+    clock = due - timedelta(minutes=1)
+    monkeypatch.setattr(settings.backup, "utc_now", lambda: clock)
+    health = tmp_path / "health.json"
+
+    def check():
+        settings.publish_health()
+        return json.loads(health.read_text())
+
+    settings.record_run(None)
+    assert check()["status"] == "ok"
+    clock = due + timedelta(minutes=2)
+    unit["ActiveState"] = "active"
+    assert check()["status"] == "ok"
+    unit["ActiveState"] = "inactive"
+    assert check()["reason_code"] == "backup_missed"
+    assert check()["at_utc"] == due.isoformat()
+    settings.record_run(RuntimeError("native_backup_root_mount_mismatch"))
+    assert check()["reason_code"] == "native_backup_root_mount_mismatch"
+    settings.record_run(None)
+    assert check()["status"] == "ok"
 
 
 def test_settings_service_sigterm_shuts_down_cleanly(monkeypatch, capsys):
@@ -44,6 +81,7 @@ def coordinator(monkeypatch):
     state, timer = {}, []
     monkeypatch.setattr(settings, "read_policy", lambda: state.copy() or None)
     monkeypatch.setattr(settings, "save_policy", state.update)
+    monkeypatch.setattr(settings, "publish_storage_path", lambda value: None)
     monkeypatch.setattr(settings, "operation", nullcontext)
     monkeypatch.setattr(install, "backup_schedule", lambda **kwargs: "enabled" if timer and timer[-1] else "disabled")
     monkeypatch.setattr(settings.clickhouse, "site_configuration", lambda: {})
@@ -79,6 +117,44 @@ def test_settings_report_the_effective_systemd_schedule(coordinator, monkeypatch
     assert settings.handle({"action": "get"})["enabled"] is enabled
 
 
+def test_upgrade_timer_dispatches_capture_at_saved_local_time(coordinator, tmp_path, monkeypatch):
+    from datetime import datetime
+
+    state, timer = coordinator
+    state.update(settings.initial_policy(), enabled=True, revision="saved", path=PATH, identity=IDENTITY,
+                 time="04:35", copies=4)
+    override = tmp_path / "override.conf"
+    monkeypatch.setattr(settings, "TIMER_OVERRIDE", override)
+    monkeypatch.setattr(settings.native_runtime, "ensure_directory", lambda path: None)
+    monkeypatch.setattr(backup, "command", lambda args: None)
+    monkeypatch.setattr(settings, "write_schedule", WRITE_SCHEDULE)
+    assert settings.bootstrap()
+    assert timer == [True]
+    units = backup.units()
+    base = units[install.BACKUP_TIMER]
+    service = next(row.split("=")[1] for row in base.splitlines() if row.startswith("Unit="))
+    action = next(row.split()[-1] for row in units[service].splitlines() if row.startswith("ExecStart="))
+    schedule = dict(row.split("=", 1) for row in (base + override.read_text()).splitlines() if "=" in row)
+    planned = datetime.strptime(schedule["OnCalendar"], "*-*-* %H:%M:%S").time()
+    assert schedule["RandomizedDelaySec"] == "0"
+    calls = []
+    monkeypatch.setattr(backup.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(backup.os, "umask", lambda mode: None)
+    monkeypatch.setattr(backup.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(settings.backup, "backup_lock", lambda path: nullcontext())
+    monkeypatch.setattr(settings.native_host, "administrative_lock", nullcontext)
+    monkeypatch.setattr(settings.native_runtime, "no_transaction", lambda: None)
+    monkeypatch.setattr(settings, "manual_revision", lambda: None)
+    monkeypatch.setattr(settings, "capture_activity", nullcontext)
+    monkeypatch.setattr(settings, "selected_storage", lambda *args, **kwargs: nullcontext((tmp_path, lambda: None)))
+    monkeypatch.setattr(settings, "STATUS", tmp_path / "settings.json")
+    monkeypatch.setattr(backup, "capture_locked", lambda root, **kwargs: calls.append((now, kwargs["copies"])) or root)
+    for now in (datetime(2026, 12, 19, 4, 34), datetime(2026, 12, 19, 4, 35), datetime(2026, 12, 20, 4, 35)):
+        if now.time() == planned:
+            assert backup.main([action]) == 0
+    assert calls == [(datetime(2026, 12, 19, 4, 35), 4), (datetime(2026, 12, 20, 4, 35), 4)]
+
+
 def test_enabled_timer_uses_the_configured_time(monkeypatch, tmp_path):
     path = tmp_path / "timer.d" / "50-settings.conf"
     commands = []
@@ -105,11 +181,38 @@ def test_malformed_schedule_is_rejected_before_side_effects(coordinator, fields)
     assert not any(coordinator)
 
 
-def test_fresh_default_is_ready_with_the_schedule_off(coordinator):
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_untouched_default_starts_daily_backups(coordinator, upgrade):
     state, timer = coordinator
+    if upgrade:
+        state.update(settings.initial_policy(), path=DEFAULT_PATH, identity=DEFAULT_IDENTITY)
+    assert settings.bootstrap()
+    assert state["enabled"] and timer == [True]
+    assert state["time"] == "03:00" and state["copies"] == 7
+    assert settings.bootstrap()
+    assert timer == [True]
+
+
+@pytest.mark.parametrize("mode", ["disabled", "inactive", "masked", "masked-runtime"])
+def test_upgrade_reconciles_enabled_policy_without_unmasking(coordinator, monkeypatch, mode):
+    state, timer = coordinator
+    state.update(settings.initial_policy(), enabled=True, revision="saved", path=PATH, identity=IDENTITY,
+                 time="05:38", copies=4)
+    monkeypatch.setattr(install, "backup_schedule", lambda active_only=False:
+                        "enabled" if mode == "inactive" and not active_only else mode)
+    monkeypatch.setattr(settings, "timer_command", timer.append)
+    assert settings.bootstrap()
+    assert timer == ({"inactive": ["start"], "disabled": [True]}.get(mode, []))
+    assert (state["time"], state["copies"]) == ("05:38", 4)
+
+
+def test_successful_save_of_disabled_schedule_survives_upgrade(coordinator):
+    state, timer = coordinator
+    revision = save("0", False, DEFAULT_PATH)["revision"]
+    timer.clear()
     assert settings.bootstrap()
     assert settings.handle({"action": "get"}) == {
-        "ok": True, "enabled": False, "path": DEFAULT_PATH, "revision": "0",
+        "ok": True, "enabled": False, "path": DEFAULT_PATH, "revision": revision,
         "storage_status": "ready", "time": "03:00", "copies": 7,
     }
     assert state["identity"] == DEFAULT_IDENTITY and not timer
@@ -306,6 +409,8 @@ def test_changed_mount_is_unavailable_without_selecting_or_creating_new_storage(
 
 def test_enable_with_insufficient_space_never_changes_schedule(coordinator, monkeypatch):
     state, timer = coordinator
+    revision = save("0", False, DEFAULT_PATH)["revision"]
+    timer.clear()
     assert settings.bootstrap()
 
     def full(path, *, capacity, allow_local):
@@ -314,7 +419,7 @@ def test_enable_with_insufficient_space_never_changes_schedule(coordinator, monk
         raise settings.native_host.HostError("native_backup_root_insufficient_space")
 
     monkeypatch.setattr(settings, "storage_identity", full)
-    assert save("0", True) == {"ok": False, "error": "native_backup_root_insufficient_space"}
+    assert save(revision, True) == {"ok": False, "error": "native_backup_root_insufficient_space"}
     assert not state["enabled"] and not timer
 
 
@@ -425,6 +530,21 @@ def test_run_refuses_before_starting(archive_control, monkeypatch, condition, re
     assert not settings.MANUAL_RUN.exists()
 
 
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_postgres_archive_must_be_listable_without_exposing_its_contents(tmp_path, monkeypatch, exit_code):
+    def listing(args, **kwargs):
+        assert args == ["pg_restore", "--list", "--format=directory", str(tmp_path / "postgres")]
+        assert kwargs["stdout"] == kwargs["stderr"] == backup.subprocess.DEVNULL
+        return SimpleNamespace(returncode=exit_code)
+
+    monkeypatch.setattr(backup.subprocess, "run", listing)
+    if exit_code:
+        with pytest.raises(RuntimeError, match="native_backup_data_mismatch"):
+            backup.check_archive_listing(tmp_path)
+    else:
+        backup.check_archive_listing(tmp_path)
+
+
 def test_list_uses_only_completed_metadata_and_binds_the_restore_drill(archive_control):
     root, _, _, _ = archive_control
     older = "20261203T101200.000000Z"
@@ -436,7 +556,7 @@ def test_list_uses_only_completed_metadata_and_binds_the_restore_drill(archive_c
         settings.backup.write_json(copy / "manifest.json", {
             "schema_version": 1, "status": "backup_created", "backup_id": stamp,
             "created_at_utc": f"2026-12-0{day}T10:12:01Z", "size_bytes": size,
-            "data_path": "/private/archive",
+            "data_path": "/private/archive", "archive_checked_at_utc": f"2026-12-0{day}T10:12:02Z",
         })
     (root / ".20261204T121200.000000Z.partial").mkdir()
     settings.backup.write_json(root / "restore-verified.json", {
@@ -458,7 +578,7 @@ def test_list_uses_only_completed_metadata_and_binds_the_restore_drill(archive_c
              "size_bytes": None, "status": "failed", "verified_at_utc": None,
              "reason_code": "native_backup_root_insufficient_space"},
             {"backup_id": newer, "finished_at_utc": "2026-12-04T10:12:01.000000+00:00",
-             "size_bytes": 4567, "status": "created", "verified_at_utc": None},
+             "size_bytes": 4567, "status": "created", "verified_at_utc": "2026-12-04T10:12:02.000000+00:00"},
             {"backup_id": older, "finished_at_utc": "2026-12-03T10:12:01.000000+00:00",
              "size_bytes": 1234, "status": "created", "verified_at_utc": "2026-12-04T10:30:00.000000+00:00"},
         ],

@@ -36,6 +36,29 @@ public sealed class OperationsStorageViewTests
         Assert.Empty(storage["status_problems"]!.AsArray());
     }
 
+    [Theory]
+    [InlineData("backup_missed", "пропущен запуск по расписанию")]
+    [InlineData("native_backup_root_insufficient_space", "мало места")]
+    public async Task BackupFailureReachesStorageAndTechnicalMessage(string code, string reason)
+    {
+        using var state = new Sli.Server.Tests.Storage.StorageLifecycleTests.State();
+        var path = Directory.CreateDirectory(Path.Combine(state.Path, "backup-status"));
+        File.WriteAllText(Path.Combine(path.FullName, "health.json"), new JsonObject
+        {
+            ["status"] = "failed", ["at_utc"] = "2026-12-19T03:00:00Z", ["reason_code"] = code
+        }.ToJsonString());
+        using var app = await OperationsEndpointTests.Start(settings: new() { ["Sli:DataDirectory"] = state.Path });
+        using var response = await app.Client.GetAsync("/api/v1/operations/overview?view=storage", TestContext.Current.CancellationToken);
+        var storage = (await OperationsEndpointTests.Body(response))["storage"]!;
+        var issue = storage["status_problems"]!.AsArray().OfType<JsonObject>().Single(row => (string?)row["row_key"] == "backup_run");
+        issue["transition"] = "failed";
+        var job = new Sli.Server.Notifications.NotificationJob(Guid.Empty, Guid.Empty, 1, "system_status", Guid.Empty, 1,
+            1, Guid.Empty, DateTime.UtcNow, null, "live", 0);
+        var message = Sli.Server.Notifications.NotificationMessage.Format(job, "https://sli.example.test", issue, null, "ru", TimeZoneInfo.Utc);
+        Assert.Contains("Резервная копия не создана · 19.12 03:00 · ", message);
+        Assert.Contains(reason, message);
+    }
+
     [Fact]
     public void NativeIntakeCountsOperationalFilesBesidePrivateHostState()
     {
@@ -109,11 +132,13 @@ public sealed class OperationsStorageViewTests
     }
 
     [Theory]
-    [InlineData(24, 22, 26, 100, 18d)]
+    [InlineData(168, 22, 26, 100, 126d)]
+    [InlineData(167, 22, 26, 100, null)]
+    [InlineData(24, 22, 26, 100, null)]
     [InlineData(6, 22, 26, 100, null)]
-    [InlineData(24, 26, 26, 100, null)]
-    [InlineData(24, 30, 26, 100, null)]
-    [InlineData(24, 22, 26, 120, null)]
+    [InlineData(168, 26, 26, 100, null)]
+    [InlineData(168, 30, 26, 100, null)]
+    [InlineData(168, 22, 26, 120, null)]
     public void ForecastUsesMeasuredGrowthOnTheSameVolume(
         int elapsedHours, int previousUsed, int latestUsed, int previousTotal, double? expected)
     {
@@ -123,7 +148,7 @@ public sealed class OperationsStorageViewTests
             var files = new LifecycleFiles(root);
             var now = OperationsEndpointTests.Now.UtcDateTime;
             static JsonObject Volume(long total, long used, long free) => new()
-            { ["mount_point"] = "/fixture/history", ["total_bytes"] = total, ["used_bytes"] = used, ["free_bytes"] = free };
+            { ["mount_point"] = "/fixture/history", ["total_bytes"] = total << 30, ["used_bytes"] = used << 30, ["free_bytes"] = free << 30 };
             DatabaseSizeHistory.Record(files, now.AddHours(-elapsedHours), 10, Volume(previousTotal, previousUsed, 70));
             DatabaseSizeHistory.Record(files, now, 10, Volume(100, latestUsed, 74));
             Assert.Equal(expected, DatabaseSizeHistory.VolumeForecastDays(root, now, Volume(100, latestUsed + 2, 72)));
@@ -143,28 +168,33 @@ public sealed class OperationsStorageViewTests
             var files = new LifecycleFiles(root);
             var now = OperationsEndpointTests.Now.UtcDateTime;
             static JsonObject Volume(long used, long free) => new()
-                { ["mount_point"] = "/fixture/history", ["total_bytes"] = used + free,
-                  ["used_bytes"] = used, ["free_bytes"] = free };
-            DatabaseSizeHistory.Record(files, now.AddDays(-1), 45, Volume(52, free + 5), 45, now.AddDays(-10));
-            DatabaseSizeHistory.Record(files, now, 50, Volume(57, free), 50, now.AddDays(-10));
+                { ["mount_point"] = "/fixture/history", ["total_bytes"] = (used + free) << 30,
+                  ["used_bytes"] = used << 30, ["free_bytes"] = free << 30 };
+            DatabaseSizeHistory.Record(files, now.AddDays(-7), 15, Volume(22, free + 35), 15L << 30, now.AddDays(-10));
+            DatabaseSizeHistory.Record(files, now, 50, Volume(57, free), 50L << 30, now.AddDays(-10));
             Assert.Equal(expected, DatabaseSizeHistory.VolumeForecastDays(root, now, Volume(57, free), 16));
         }
         finally { Directory.Delete(root, recursive: true); }
     }
 
     [Fact]
-    public void InboxForecastUsesTheOldestMatchingSampleWithinSevenDays()
+    public void InboxForecastUsesAFullWeekAndRejectsNegligibleGrowth()
     {
         using var state = new Sli.Server.Tests.Storage.StorageLifecycleTests.State();
         var now = OperationsEndpointTests.Now.UtcDateTime;
         static JsonObject Volume(string path, long used) => new()
-        { ["path"] = path, ["mount_point"] = "/fixture", ["total_bytes"] = 1000L, ["used_bytes"] = used, ["free_bytes"] = 100L };
+        { ["path"] = path, ["mount_point"] = "/fixture", ["total_bytes"] = 1000L << 30, ["used_bytes"] = used << 30, ["free_bytes"] = 100L << 30 };
         foreach (var (age, used) in new[] { (8, 100), (7, 400), (1, 500), (0, 540) })
             DatabaseSizeHistory.Record(state.Files, now.AddDays(-age), 10,
                 storageVolumes: new JsonObject { ["inbox"] = Volume("/fixture/inbox", used) });
 
         Assert.Equal(5d, DatabaseSizeHistory.VolumeForecastDays(state.Path, now, Volume("/fixture/inbox", 540), storagePlace: "inbox"));
         Assert.Null(DatabaseSizeHistory.VolumeForecastDays(state.Path, now, Volume("/fixture/moved", 540), storagePlace: "inbox"));
+        var next = now.AddDays(7);
+        var quiet = Volume("/fixture/inbox", 540);
+        quiet["used_bytes"] = (540L << 30) + 123;
+        DatabaseSizeHistory.Record(state.Files, next, 10, storageVolumes: new JsonObject { ["inbox"] = quiet });
+        Assert.Null(DatabaseSizeHistory.VolumeForecastDays(state.Path, next, quiet, storagePlace: "inbox"));
     }
 
     sealed class VolumeFiles(IConfiguration config) : OperationsFiles(config)
