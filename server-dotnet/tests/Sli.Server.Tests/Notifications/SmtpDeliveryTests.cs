@@ -21,6 +21,22 @@ public class SmtpDeliveryTests
         env.Remove("SLI_NOTIFICATION_SMTP_PASSWORD");
         Assert.Throws<FormatException>(()=>SmtpSettingsReader.Read(8,3,k=>env.GetValueOrDefault(k),Read));
     }
+    [Fact]
+    public async Task Template_text_stays_in_the_plain_body()
+    {
+        var session = new FakeSession("ok");
+        var sender = new SmtpSender(new FakeFactory(session));
+        var settings = new SmtpSettings("mail.example.test", 465, "svc", "svc@example.test", "to@example.test",
+            "https://example.test", "synthetic", "");
+        var job = new NotificationJob(Guid.NewGuid(), Guid.NewGuid(), 1, "semantic_finding", Guid.NewGuid(), 7, 1,
+            Guid.NewGuid(), DateTime.UtcNow, "high", "live", 0);
+        const string message = "<b>literal</b>\nBcc: injected";
+        await sender.SendAsync(settings, "tls", job, message, TestContext.Current.CancellationToken);
+        Assert.Empty(session.Message!.Bcc);
+        Assert.Null(session.Message.HtmlBody);
+        Assert.Equal(message, session.Message.TextBody.Replace("\r\n", "\n"));
+    }
+
     [Theory] [InlineData(450,"smtp_unavailable")] [InlineData(550,"smtp_rejected")]
     public void RepliesDistinguishTransientAndPermanent(int status,string expected)=>Assert.Equal(expected,SmtpOutcome.Reply(status,false));
     [Theory] [InlineData(454,"smtp_unavailable")] [InlineData(535,"smtp_auth_failed")]

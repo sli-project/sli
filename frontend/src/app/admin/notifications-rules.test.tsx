@@ -25,7 +25,7 @@ const data: NotificationWorkspace = {
   counts: { total: 0, new_count: null, accepted: 0, errors: 0, waiting: 0, other: 0 },
 };
 const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
-function mount(items = [rule]) {
+function mount(items = [rule], onTemplates?: (kind: string) => void) {
   request.mockImplementation(async url => {
     if (url.endsWith("/preview")) return Response.json({ count: 1, items: [
       { time: rule.fired_at, problem_title: "Sign-in", object: "<fixture>" },
@@ -35,7 +35,7 @@ function mount(items = [rule]) {
     ], subtypes: ["disk_full"] });
   });
   return render(<QueryClientProvider client={new QueryClient()}><OverlayProvider>
-    <NotificationRules data={data} selfUserId={2} telegram="On-call chat" onRefresh={async () => {}} smtp={{
+    <NotificationRules onTemplates={onTemplates} data={data} selfUserId={2} telegram="On-call chat" onRefresh={async () => {}} smtp={{
       host: "", port: 587, tls_mode: "tls", enabled: true, username: "", sender: "", revision: 1, needs_save: false,
       secret_set: true, self_user_id: 2, recipients: [{ user_id: 3, mailbox: "ops@example.test" }],
     }}/>
@@ -50,6 +50,18 @@ beforeEach(() => {
   vi.stubGlobal("fetch", request);
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); request.mockReset(); });
+
+it("localizes migrated names, keeps custom names and opens the selected template", async () => {
+  setLocale("ru");
+  const onTemplates = vi.fn();
+  mount([{ ...rule, legacy: true, options: { ...rule.options, name: "Security problems · telegram" } },
+    { ...rule, id: "second", migrated: true, options: { ...rule.options, name: "Custom" } }], onTemplates);
+  fireEvent.click(await screen.findByText("Проблемы безопасности · Telegram"));
+  expect(screen.getByText("Custom")).toBeTruthy();
+  expect(screen.getByLabelText(t("notify.name"))).toHaveProperty("value", "Проблемы безопасности · Telegram");
+  fireEvent.click(screen.getByText(t("notify.templates")));
+  expect(onTemplates).toHaveBeenCalledWith("qw.password-spray");
+});
 
 it.each(["en", "ru"] as const)("shows saved conditions, destination, last trigger and a named disable confirmation in %s", async locale => {
   setLocale(locale);

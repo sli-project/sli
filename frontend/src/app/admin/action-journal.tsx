@@ -6,6 +6,7 @@ import { t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
 import { auditActionLabel } from "../report-labels";
+import { migratedName } from "./notifications-rule-model";
 import "./action-journal.css";
 
 const smtpServerLabel: MessageKey = "notify.smtp.host";
@@ -51,7 +52,8 @@ type Section = keyof typeof icons;
 const sectionName = (key: string) => Object.hasOwn(icons, key) ? t(('actions.' + key) as MessageKey) : "SLI";
 const resultName = (value: ActionItem["result"]) => t(('actions.' + value) as MessageKey);
 const fieldName = (field: string) => t(Object.hasOwn(settingLabels, field) ? settingLabels[field] : "actions.setting");
-const objectName = (item: ActionItem) => item.object_kind === "platform_setting" ? fieldName(item.object_key) : item.object_name;
+const objectName = (item: ActionItem) => item.object_kind === "platform_setting" ? fieldName(item.object_key)
+  : item.object_kind === "notification_migrated_rule" ? migratedName(item.object_name) : item.object_name;
 const who = (item: ActionItem) => item.actor_kind === "telegram" ? "Telegram: " + item.actor_name : item.actor_name;
 const actionName = (item: ActionItem) => {
   if (item.action === "login") return item.result === "done" ? t("actions.loginOk")

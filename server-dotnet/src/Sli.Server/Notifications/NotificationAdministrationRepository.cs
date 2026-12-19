@@ -443,6 +443,7 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         string source = query.Collapse || query.GroupId is not null ? "grouped" : "notification_outbox";
         string fields = JobFields + $",object_kind,object_severity,available_at,to_jsonb({source})->'severity_raised' as severity_raised";
         fields += $",to_jsonb({source})->>'rule_name' as rule_name,to_jsonb({source})->>'rule_stage' as rule_stage";
+        fields += $",exists(select 1 from notification_subscriptions s where s.id=(to_jsonb({source})->>'rule_id')::uuid) as migrated";
         if (query.ShowSystemStatus) fields += $",to_jsonb({source})->'system_status' as system_status";
         string pageSql = "select " + fields + "," + finding + " as finding_id from notification_outbox where " + where + before;
         if (query.Collapse || query.GroupId is not null)

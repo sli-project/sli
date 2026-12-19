@@ -9,22 +9,39 @@ export type Options = {
   recipients: Recipient[]; schedule: "always" | "working_hours"; outside: "digest" | "critical_only";
   digest_time: string; reminder_hours?: number | null; escalation?: (Recipient & { minutes: number }) | null;
 };
-export type Rule = { id: string; revision: number; options: Options; fired_at?: string; problem_title?: string };
+export type Rule = { legacy?: boolean; migrated?: boolean; id: string; revision: number; options: Options; fired_at?: string; problem_title?: string };
 export type Catalog = { catalog: { kind: string; category: string }[]; subtypes: string[] };
 export type Directory = {
   data: NotificationWorkspace; smtp?: SmtpSetup; selfUserId?: number; telegram: string;
 };
 export type Preview = { count: number; items: { time: string; problem_title: string; object?: string }[] };
 
-export async function requestRules<T>(suffix: string, body?: Options & { revision?: number }, signal?: AbortSignal): Promise<T> {
+export async function requestRules<T>(suffix: string, body?: (Options & { revision?: number }) | Template, signal?: AbortSignal): Promise<T> {
   const response = await fetch("/api/v1/notification-rules" + suffix, {
     method: body ? "POST" : "GET", credentials: "same-origin", signal,
     headers: { Accept: "application/json", "Accept-Language": getLocale(), ...(body && { "Content-Type": "application/json" }) },
     body: body && JSON.stringify(body),
   });
-  if (!response.ok) throw new ApiResponseError(response.status);
+  if (!response.ok) {
+    if (response.status === 400 && suffix.startsWith("/templates")) {
+      const data = await response.json().catch(() => null);
+      if (typeof data?.macro === "string") throw new Error(t("notify.unknownMacro", { macro: data.macro }));
+      throw new Error(t("notify.invalidTemplate"));
+    }
+    throw new ApiResponseError(response.status);
+  }
   return response.json();
 }
+
+export type Template = { kind: string; language: "en" | "ru"; body: string };
+
+export function migratedName(name: string) {
+  const match = /^(Security problems|SLI failures) · (telegram|smtp|syslog|webhook)$/.exec(name);
+  return match ? t(match[1] === "Security problems" ? "notify.publishedProblems" : "notify.failures")
+    + " · " + channelLabel(match[2] as NotificationKind) : name;
+}
+
+export const ruleName = (rule: Rule) => rule.legacy || rule.migrated ? migratedName(rule.options.name) : rule.options.name;
 
 export const saveRule = (item: Rule | null, options: Options) => item
   ? requestRules("/" + encodeURIComponent(item.id), { ...options, revision: item.revision })

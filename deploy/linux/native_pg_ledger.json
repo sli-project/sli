@@ -914,6 +914,8 @@
     "config/postgres_migrations/681_notification_rules.sql": "ced0ee619078ef0707a1015d6602b3a51fdff7b68d65fd1ea74f99e57c165dee",
     "config/postgres_migrations/684_semantic_pending_blocks.rollback.sql": "47aa2922a3c78e36c8b78c538dc7e2f255d643f7000936b82c2e4ce2b2e51852",
     "config/postgres_migrations/684_semantic_pending_blocks.sql": "84abf37f97dcc898f5aa24d187145a685971ca8256d737e0097b44d7d6dd7fca",
+    "config/postgres_migrations/703_notification_templates.rollback.sql": "fff4ff2a9a449b3cadb3545f1b6ea41b5e247caa96b81178817345d4e8824857",
+    "config/postgres_migrations/703_notification_templates.sql": "92e0e858978bf25e8ca0bf3c4b53fd3a5f33b7210cde1d891587258f3ad2bbe5",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
