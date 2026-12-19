@@ -11787,6 +11787,8 @@ export const en: Record<MessageKey, string> = {
   "reports.domain_changes.unlocked": "Unlocked",
   "reports.domain_changes.participants": "Participants",
   "reports.domain_changes.source_data": "Source data",
+  "reports.domain_changes.added_then_removed": "Added to group and then removed",
+  "reports.domain_changes.removed_then_added": "Removed and added back to group",
   "reports.domain_changes.member_added_summary": "{member} added to {group}",
   "reports.domain_changes.member_removed_summary": "{member} removed from {group}",
   "reports.domain_changes.unnamed_member": "Member name unavailable",

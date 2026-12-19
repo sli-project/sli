@@ -298,6 +298,52 @@ public sealed partial class DomainChangesColdFactsTests
         Assert.Equal(2L, AdJson.Int(individualPair, "filtered_count"));
         Assert.Equal(2L, AdJson.Int(individualPair["change_counts"], "groups"));
 
+        foreach (var gap in new[] { 1, 3, 4, 23, 25 })
+        {
+            await AdJson.ReadAsync(db, "update event_cold_facts set event_record_id=30001+$1 where event_id=7102", ct, gap);
+            var result = await current.ReadAsync(pairRequest, false, ct);
+            var last = Assert.Single(result["items"]!.AsArray())!;
+            var first = Assert.Single(last["side_events"]!.AsArray())!;
+            Assert.Equal(7101L, AdJson.Int(first, "event_db_id"));
+            Assert.Equal(7102L, AdJson.Int(last, "event_db_id"));
+            Assert.Equal(30001L, AdJson.Int(first, "event_record_id"));
+            Assert.Equal(30001L + gap, AdJson.Int(last, "event_record_id"));
+            Assert.Equal(1L, AdJson.Int(result["change_counts"], "all"));
+            Assert.Equal(1L, AdJson.Int(result["change_counts"], "groups"));
+        }
+        var onlyRemoval = await current.ReadAsync(pairRequest with
+        {
+            Filters = new JsonObject { ["changes_view"] = "groups", ["repeat_mode"] = "collapsed", ["event_id"] = 4729 }
+        }, false, ct);
+        Assert.Empty(Assert.Single(onlyRemoval["items"]!.AsArray())!["side_events"]?.AsArray() ?? new JsonArray());
+
+        await PostCollectionPostgres.Sql(db, "insert into servers(id,domain_id,hostname,role) values (75,7,'dc75.example.test','domain_controller')", ct);
+        await AdJson.ReadAsync(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
+            select event_id+n*10,time_created_utc+n*interval '1 second',event_kind,domain_id,actor,
+                case when n=3 and event_id=7102 then $1::text else target end,source,computer,
+                case when n=1 and event_id=7102 then jsonb_set(method,'{$principals,SubjectUserSid}',to_jsonb($1::text))
+                     when n=4 and event_id=7102 then jsonb_set(method,'{$server_id}','75') else method end,
+                case when n=5 and event_id=7102 then '{"keywords":"AuditFailure"}'::jsonb else outcome end,
+                case when n=2 and event_id=7102 then jsonb_set(fields,'{MemberSid}',to_jsonb($1::text)) else fields end,
+                event_record_id+n*100
+            from event_cold_facts cross join generate_series(1,6) n where event_id in (7101,7102);
+            """, ct, "S-1-5-21-100000001-200000002-300000003-1004");
+        await PostCollectionPostgres.Sql(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields,event_record_id)
+            select 7163,time_created_utc,4728,domain_id,actor,target,source,computer,method,outcome,fields,30640
+            from event_cold_facts where event_id=7161;
+            """, ct);
+        for (int n = 1; n <= 6; n++)
+        {
+            var separate = await current.ReadAsync(pairRequest with
+                { Period = new AdPeriod(pairStart.AddSeconds(n), pairStart.AddSeconds(n + 1)) }, false, ct);
+            int expected = n == 6 ? 3 : 2;
+            Assert.Equal(expected, separate["items"]!.AsArray().Count);
+            Assert.Equal(expected, AdJson.Int(separate["change_counts"], "all"));
+            Assert.Equal(expected, AdJson.Int(separate["change_counts"], "groups"));
+        }
+
         var largeStart = Period.Start.AddDays(240).AddHours(1);
         var largeWindow = new AdPeriod(largeStart, largeStart.AddHours(1));
         await AdJson.ReadAsync(db, """

@@ -11781,6 +11781,8 @@ export const ru = {
   "reports.domain_changes.unlocked": "Разблокирована",
   "reports.domain_changes.participants": "Участники",
   "reports.domain_changes.source_data": "Исходные данные",
+  "reports.domain_changes.added_then_removed": "Добавлен и удалён из группы",
+  "reports.domain_changes.removed_then_added": "Удалён и снова добавлен",
   "reports.domain_changes.member_added_summary": "{member} добавлен в группу {group}",
   "reports.domain_changes.member_removed_summary": "{member} удалён из группы {group}",
   "reports.domain_changes.unnamed_member": "Имя участника не указано",
