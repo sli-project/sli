@@ -255,7 +255,8 @@ public static class AdSecurity
                 var directoryChange = new JsonObject { ["state"] = "observed", ["kind"] = "directory_attribute", ["attribute"] = attribute };
                 string? key = DomainChangeNames.AttributeKey(attribute);
                 directoryChange["attribute_key"] = key;
-                if (key is "description" or "display_name" or "user_principal_name" or "version_number")
+                if (key is "description" or "display_name" or "user_principal_name" or "version_number"
+                    or "sam_account_name" or "group_type" or "gpo_options" or "user_account_control")
                 {
                     directoryChange["observed_value"] = DomainChangeNames.DisplayText(fields.WindowsText("AttributeValue"));
                     if (row.WindowsText("directory_previous_value") is {} previous)
@@ -310,6 +311,8 @@ public static class AdSecurity
                         item["audit_batch_same_actor"] = source["audit_batch_same_actor"]?.DeepClone();
                     }
                 }
+                if (source.WindowsText("subject_domain_name") is { } actorDomain && item["actor"]?["name"] is not null)
+                    item["actor"]!["domain"] = DomainChangeNames.DisplayText(actorDomain);
                 item["channel"] = source["event_channel"]?.DeepClone();
                 if (source.Text("side_events") is {} sideEvents)
                     item["side_events"] = JsonNode.Parse(sideEvents);

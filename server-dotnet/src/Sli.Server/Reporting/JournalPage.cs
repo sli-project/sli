@@ -30,6 +30,7 @@ internal sealed record JournalOptions(bool Collapse, long? Expand, long? Before,
     internal bool SourceExport { get; init; }
     internal string? SourceIp { get; init; }
     internal string? Computer { get; init; }
+    internal string FailureReason { get; init; } = "";
     internal long? EventCode { get; init; }
     internal AccessDecision? HideOpenEvidenceFor { get; init; }
     internal JournalOverview? Overview { get; init; }
@@ -103,6 +104,23 @@ internal static partial class JournalPage
             return page;
         }
         sql.Definition(Dataset, definition, 90);
+        if (options.FailureReason.Length > 0)
+        {
+            static string Reason(string field) => $"""
+                case lower(btrim(coalesce(event.outcome->>'{field}',event.fields->>'{field}')))
+                    when '0xc000006a' then 'wrong_password'
+                    when '0xc0000064' then 'unknown_account'
+                    when '0xc0000234' then 'locked'
+                    when '0xc0000071' then 'expired_password'
+                    when '0xc000006f' then 'hours'
+                end
+                """;
+            sql.Predicates.Add(security && technical ? $"""
+                event.channel='Security' and event.provider_name='Microsoft-Windows-Security-Auditing'
+                and event.event_id in (4625,4776)
+                and coalesce({Reason("SubStatus")},{Reason("Status")})={sql.Parameter(options.FailureReason)}
+                """ : "false");
+        }
         bool hasDefinitionFilters = sql.Predicates.Count != 0;
         string server = query.GetValueOrDefault("server", "");
         if (technical && server.Length > 0) filters["server"] = server;
@@ -1144,6 +1162,8 @@ internal static partial class JournalPage
                                count(*) + count(companion_id) as source_count,
                                count(journal_initiator)=count(*) and min(lower(journal_initiator))=max(lower(journal_initiator)) as same_initiator,
                                min(lower(journal_computer))=max(lower(journal_computer)) as same_computer,
+                               min(coalesce(journal_status,''))=max(coalesce(journal_status,''))
+                                 and min(coalesce(journal_substatus,''))=max(coalesce(journal_substatus,'')) as same_status,
                                case when min(action_workstation)=max(action_workstation)
                                     then min(action_workstation) end as group_workstation
                         from actions where repeat_key is not null group by repeat_key
@@ -1155,12 +1175,12 @@ internal static partial class JournalPage
                                 case when g.same_initiator then a.journal_initiator end as group_initiator,
                                 case when g.same_computer then a.journal_computer end as group_computer,
                                 not g.same_computer as group_multiple_computers,g.group_workstation,
-                                g.source_count>1 as journal_expandable
+                                g.same_status,g.source_count>1 as journal_expandable
                          from repeat_groups g join actions a on a.repeat_key=g.repeat_key and a.time_created_utc=g.group_anchor_time
                          order by a.repeat_key,a.id desc)
                         union all
                         select *,null,null,1,case when companion_id is null then 1 else 2 end,
-                               journal_initiator,journal_computer,false,action_workstation,companion_id is not null
+                               journal_initiator,journal_computer,false,action_workstation,true,companion_id is not null
                         from actions where repeat_key is null
                     )
                     """;
@@ -1392,7 +1412,7 @@ internal static partial class JournalPage
         statement += "\n" + (overview is not null ? OverviewResultSql(includeMembers, overviewPageLimit!) : summaryOnly ? "select meta.* from meta" : $"""
             select meta.*,(
                 select coalesce(jsonb_agg(
-                    (to_jsonb(page)-array['repeat_key','journal_account_sid','journal_account_match','journal_service','action_service','is_companion','journal_search_match','journal_process','journal_parent_process','journal_process_context','journal_service_change','journal_status','journal_substatus','companion_time','previous_rank','action_key','bucket','service_boundary'])
+                    (to_jsonb(page)-array['repeat_key','journal_account_sid','journal_account_match','journal_service','action_service','is_companion','journal_search_match','journal_process','journal_parent_process','journal_process_context','journal_service_change','companion_time','previous_rank','action_key','bucket','service_boundary'])
                     {(includeMembers ? "||jsonb_build_object('_journal_members',page_members.members)" : "")}
                     {(identity && options.Finding is not null ? """
                     ||jsonb_build_object('event_link_available',
@@ -1539,6 +1559,13 @@ internal static partial class JournalPage
             if (security)
                 foreach (string field in new[] { "day", "summary_key", "event_count", "first_seen_utc", "last_seen_utc", "journal_result" })
                     item[field] = row[field]?.DeepClone();
+            if (security && technical && storedRow["same_status"]?.GetValue<bool>() != false
+                && storedRow["event_id"]?.ToString() is ("4625" or "4776")
+                && storedRow.Text("channel") == "Security" && storedRow.Text("provider_name") == "Microsoft-Windows-Security-Auditing")
+            {
+                foreach (string key in new[] { "journal_status", "journal_substatus" })
+                    if (storedRow.Text(key) is { Length: <= 10 } status) item[key] = status;
+            }
             if (storedRow.Flag("journal_failed_logon_count"))
             {
                 item["journal_failed_logon_count"] = true;
