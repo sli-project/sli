@@ -581,6 +581,7 @@ it.each(["ru", "en"] as const)("shows an unresolved password detection domain wi
 });
 
 beforeEach(() => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}));
   access.subject.coarse_role = "admin";
   access.platform_owner = true;
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
@@ -860,20 +861,78 @@ it("excludes archived domains and hidden modules and services", async () => {
   expect(screen.queryByText(/archived-host|hidden-host|Hidden service/)).toBeNull();
 });
 
-it.each(["ru", "en"] as const)("localizes the page and copies the update command in %s", async (locale) => {
-  vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale(locale);
-  const writeText = vi.fn().mockResolvedValue(undefined);
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-  const { container } = renderPage();
-  await screen.findByText(t("systemStatus.service.running"));
-  const copy = screen.getByRole("button", { name: t("systemStatus.copy") });
-  expect(copy.getAttribute("title")).toBe("sudo apt update && sudo apt upgrade");
-  expect(container.textContent).not.toContain("sudo apt update");
-  fireEvent.click(copy);
-  await screen.findByRole("button", { name: t("systemStatus.copied") });
-  expect(writeText).toHaveBeenCalledWith("sudo apt update && sudo apt upgrade");
-  expect(container.textContent).not.toContain("01.11"); // Build time is not installation time.
-  if (locale === "en") expect(container.textContent).not.toMatch(/[А-Яа-яЁё]/);
+it.each(["ru", "en"] as const)("checks the repository and confirms only the displayed candidate in %s", async locale => {
+  setLocale(locale);
+  const next = { installed: "beta1-a", candidate: "2-1~deb13", available: "beta1-b", notes: ["USB"] };
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ installed: "beta1-a", checked: "2026-12-19T01:02:03Z" }))
+    .mockResolvedValueOnce(Response.json({ pending: true })).mockImplementation(async () => Response.json(next));
+  renderPage();
+  fireEvent.click(await screen.findByRole("button", { name: t("systemUpdate.check") }));
+  await screen.findByRole("button", { name: t("systemUpdate.apply") });
+  expect(fetch).toHaveBeenCalledWith("/api/v1/operations/system-update", expect.objectContaining({ method: "POST", body: '{"expected":null}' }));
+  fireEvent.click(screen.getByText(t("systemUpdate.news", { count: 1 })));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("USB")).toBeTruthy();
+  expect(dialog.getByText("beta1-a → beta1-b")).toBeTruthy();
+  fireEvent.click(dialog.getByRole("button", { name: t("systemUpdate.apply") }));
+  await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/v1/operations/system-update",
+    expect.objectContaining({ method: "POST", body: '{"expected":"2-1~deb13"}' })));
+});
+
+it("hides missing notes and cancels without installing", async () => {
+  vi.mocked(fetch).mockImplementation(async () => Response.json({ installed: "beta1-a", candidate: "2-1~deb13", available: "beta1-b" }));
+  renderPage();
+  fireEvent.click(await screen.findByRole("button", { name: t("systemUpdate.apply") }));
+  expect(screen.queryByText(t("systemUpdate.news", { count: 0 }))).toBeNull();
+  fireEvent.click(screen.getByText(t("agents.cancel")));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(fetch).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ method: "POST" }));
+});
+
+const progress = { installed: "beta1-a", requested: "beta1-b", running: true, step: "database",
+  steps: { download: "2026-12-19T01:02:03Z", database: "2026-12-19T01:03:04Z" } };
+
+it("retains the last step during restart and shows completion on reconnect", async () => {
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json(progress)).mockRejectedValueOnce(new Error("offline"))
+    .mockImplementation(async () => Response.json({ ...progress, running: false, installed: "beta1-b", result: "success", duration: 252 }));
+  renderPage();
+  const step = await screen.findByText(t("systemUpdate.database"));
+  expect(step.closest("li")?.getAttribute("aria-current")).toBe("step");
+  expect(screen.queryByRole("button", { name: t("systemUpdate.apply") })).toBeNull();
+  await clients.at(-1)!.invalidateQueries({ queryKey: ["system-update"] });
+  await screen.findByText(t("systemUpdate.reconnect"));
+  expect(step.isConnected).toBe(true);
+  await clients.at(-1)!.invalidateQueries({ queryKey: ["system-update"] });
+  expect(await screen.findByText(t("systemUpdate.done", { version: "beta1-b",
+    duration: t("systemUpdate.duration", { minutes: 4, seconds: "12" }) }))).toBeTruthy();
+});
+
+it("opens the failed step log and distinguishes a console update from an administrator", async () => {
+  const row = { previous: "beta1-a", target: "beta1-b", result: "rollback", step: "database", duration: 100 };
+  vi.mocked(fetch).mockImplementation(async () => Response.json({ ...progress, running: false, result: "rollback",
+    reason: "space", log: [{ event: "recovering", at: "2026-12-19T01:03:05Z" },
+      { event: "rollback", at: "2026-12-19T01:04:05Z" }], history: [{ ...row, who: "admin", when: "2026-12-19T01:02:03Z" },
+      { ...row, who: null, when: "2026-12-18T01:02:03Z", result: "success" }] }));
+  renderPage();
+  const log = await screen.findByRole("button", { name: t("systemUpdate.log") });
+  expect(screen.getByRole("alert").textContent).toContain(t("systemUpdate.restored", { version: "beta1-a" }));
+  fireEvent.click(log);
+  expect(screen.getByRole("dialog").textContent).toContain(t("systemUpdate.space"));
+  expect(screen.getByRole("dialog").textContent).toContain(t("systemUpdate.recovering"));
+  fireEvent.click(within(screen.getByRole("dialog")).getByText(t("drawer.close")));
+  fireEvent.click(screen.getByText(t("systemUpdate.history", { count: 2 })));
+  expect(screen.getByText(t("systemUpdate.console"))).toBeTruthy();
+  expect(screen.getByText("admin")).toBeTruthy();
+});
+
+it("shows only the installed version to non-admins", async () => {
+  access.platform_owner = false;
+  access.subject.coarse_role = "viewer";
+  renderPage();
+  await screen.findByText(/1\.0\.0/);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(screen.queryByText(t("systemUpdate.check"))).toBeNull();
+  expect(screen.queryByText(t("systemUpdate.apply"))).toBeNull();
 });
 
 it("downloads the existing diagnostics export", async () => {

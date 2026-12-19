@@ -152,6 +152,12 @@ async function installStandardFixtures(page: Page, count = 60, firstProblemEvide
         { worker_name: 'notification_delivery', state: 'active', status: 'running', started_at: observed },
       ] } };
     else if (pathname === '/api/v1/operations/security-log-full') body = { items: [] };
+    else if (preferences.systemStatus && pathname === '/api/v1/operations/system-update'
+      && route.request().method() === 'GET' && searchParams.size === 0) body = {
+      installed: '26.0.385', available: null, candidate: null, checked: observed,
+      checking: false, checkError: null, pending: false, running: false,
+      notes: null, requested: null, steps: null, step: null, result: null, duration: null, reason: null, log: null, history: null,
+    };
     else if (pathname === '/api/v1/notification-channels/workspace') body = {
       can_configure: false, channels: [{ kind: 'telegram', enabled: true, last_accepted_at: observed }],
     };
@@ -347,6 +353,7 @@ test.describe('author footer at 1456px', () => {
       await expect(footer).toHaveText(signIn ? '© 2026 SoftAIengineering' : 'SLI 26.0.385 · © 2026 SoftAIengineering', { timeout: 30_000 });
       await expect(footer.getByRole('link', { name: 'SoftAIengineering' })).toHaveAttribute('href', 'mailto:softaiengineering@gmail.com');
       const rows = column.locator('table tbody tr');
+      if (systemStatus) await expect(column.getByRole('button', { name: 'Проверить', exact: true })).toBeEnabled();
       if (!signIn) {
         await expect(rows.first()).toBeVisible();
         if (!systemStatus) await column.locator('table').first().locator('tbody tr').last().scrollIntoViewIfNeeded();
