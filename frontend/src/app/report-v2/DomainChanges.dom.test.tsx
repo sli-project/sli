@@ -303,7 +303,8 @@ it("requests batch members only after expansion and opens their source event and
 });
 
 it("keeps source, participants and related records distinct in the event card", async () => {
-  const change = { ...groupChange, caller_computer: { hostname: "client.example.test" }, source_ip: "192.0.2.24",
+  const change = { ...groupChange, actor: { ...groupChange.actor, entity_id: 24 },
+    member: { ...groupChange.member, entity_id: 25 }, caller_computer: { hostname: "client.example.test" }, source_ip: "192.0.2.24",
     side_events: [{ event_db_id: 28, event_record_id: 111, event_id: 4737, time_created_utc: groupChange.time_created_utc }] };
   const response = { contract_id: "sli.report-result.v2", report_key: key, state: "ok", items: [change],
     change_counts: { all: 1, accounts: 0, groups: 1, passwords: 0, audit: 0 }, filtered_count: 1,
@@ -314,13 +315,15 @@ it("keeps source, participants and related records distinct in the event card", 
   render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={key}/></QueryClientProvider>);
   const row = (await screen.findByText("example.user")).closest("tr")!;
   expect(row.textContent).not.toContain("OU=Users");
+  expect(screen.queryByText(/Who changed the domain|Change activity|Change categories/)).toBeNull();
+  expect(window.location.search).not.toMatch(/min_repeats|failure_window|revocation_window|identity_scope/);
   fireEvent.click(row);
   const details = within(screen.getByRole("complementary", { name: /example.user added to Administrators · operator/ }));
   const side = details.getByRole("link", { name: /Group changed, \d{2}:30:20/ });
   expect(new URL(side.getAttribute("href")!, window.location.origin).pathname).toBe("/app/events/28");
   fireEvent.click(details.getByRole("tab", { name: "Participants" }));
-  expect(details.getByText("operator")).toBeTruthy();
-  expect(details.getByText("example.user")).toBeTruthy();
+  expect(details.getByRole("link", { name: "operator" }).getAttribute("href")).toBe("/app/entities/24");
+  expect(details.getByRole("link", { name: "example.user" }).getAttribute("href")).toBe("/app/entities/25");
   expect(details.getByText("Administrators", { selector: "dd" })).toBeTruthy();
   expect(details.getByText(groupChange.member.name).closest("details")?.open).toBe(false);
   expect(details.getByText(groupChange.actor.sid).closest("details")?.open).toBe(false);
