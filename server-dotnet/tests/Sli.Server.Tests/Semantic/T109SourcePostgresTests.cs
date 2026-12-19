@@ -87,16 +87,19 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
             await using var tx = await worker.BeginTransactionAsync(ct);
             await using var cmd = new NpgsqlCommand("explain (analyze,buffers,format json) select * from read_t109_native(@scope::jsonb)", worker, tx) { CommandTimeout = 0 };
             cmd.Parameters.AddWithValue("scope", scope);
+            // The view also holds reads of earlier transactions that this session has
+            // not flushed yet, so only the difference belongs to this statement.
+            await using var scans = new NpgsqlCommand("""
+                select coalesce(sum(seq_tup_read + idx_tup_fetch),0)::bigint from pg_stat_xact_user_tables
+                where relid in (select inhrelid from pg_inherits where inhparent='public.event_hot'::regclass)
+                """, worker, tx);
+            long earlier = (long)(await scans.ExecuteScalarAsync(ct))!;
             var result = JsonNode.Parse((string)(await cmd.ExecuteScalarAsync(ct))!)![0]!;
             var plan = result["Plan"]!;
             long hits = plan["Shared Hit Blocks"]!.GetValue<long>(), reads = plan["Shared Read Blocks"]!.GetValue<long>();
             // EXPLAIN of the security-definer function hides its nested plan.
             // Inspect this transaction's actual scans on the hot partitions.
-            await using var scans = new NpgsqlCommand("""
-                select coalesce(sum(seq_tup_read + idx_tup_fetch),0)::bigint from pg_stat_xact_user_tables
-                where relid in (select inhrelid from pg_inherits where inhparent='public.event_hot'::regclass)
-                """, worker, tx);
-            long fetched = (long)(await scans.ExecuteScalarAsync(ct))!;
+            long fetched = (long)(await scans.ExecuteScalarAsync(ct))! - earlier;
             await tx.CommitAsync(ct);
             output.WriteLine($"{stage} foreign={foreign} local={local} hits={hits} reads={reads} hotRowsFetched={fetched} ms={result["Execution Time"]}");
             // Allow proof and document lookups for every pending row. Even a
