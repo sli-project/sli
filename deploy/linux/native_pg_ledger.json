@@ -906,6 +906,8 @@
     "config/postgres_migrations/665_dc_print_driver.sql": "e102c17704f957774bd81bd314da011ab92e480e2796440eef6d1b504dff59a6",
     "config/postgres_migrations/667_notification_incidents.rollback.sql": "804e2405f2dcd5b8f30591ae2019202d4b4c31ec6e36da0b690a6f1e500ef735",
     "config/postgres_migrations/667_notification_incidents.sql": "530a4229e060ccd763e4502d92c23dbddfa4c0595193dee1995ae1d7eaa1cf47",
+    "config/postgres_migrations/684_semantic_pending_blocks.rollback.sql": "47aa2922a3c78e36c8b78c538dc7e2f255d643f7000936b82c2e4ce2b2e51852",
+    "config/postgres_migrations/684_semantic_pending_blocks.sql": "84abf37f97dcc898f5aa24d187145a685971ca8256d737e0097b44d7d6dd7fca",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
