@@ -11,23 +11,44 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 STATE = Path('/var/lib/sli-upgrade')
 REQUEST = Path('/run/sli/api/upgrade.json')
-SOURCE = Path('/etc/apt/sources.list.d/sli.sources')
+SOURCE = Path('/etc/apt/sources.list.d/sli.list')
+KEYRING = '/usr/share/keyrings/sli-archive-keyring.gpg'
 TRANSACTIONS = Path('/var/lib/sli/transactions')
 CURRENT = Path('/opt/sli/current')
 VERSION = re.compile(r'[0-9][a-zA-Z0-9.+~]*-[0-9]+~deb13')
-APT = ['-o', 'Dir::Etc::sourcelist=' + str(SOURCE), '-o', 'Dir::Etc::sourceparts=-',
-       '-o', 'Dir::State::lists=' + str(STATE / 'lists'), '-o', 'Dir::Cache::pkgcache=',
-       '-o', 'Dir::Cache::srcpkgcache=', '-o', 'APT::Update::Error-Mode=any',
-       '-o', 'Acquire::AllowInsecureRepositories=false', '-o', 'APT::Get::AllowUnauthenticated=false']
+PACKAGE = re.compile(r'[a-z0-9][a-z0-9+.-]+')
+DEB_VERSION = re.compile(r'(?:[0-9]+:)?[0-9][a-zA-Z0-9.+~-]*')
 PHASES = {'preflight': 'stop', 'fenced': 'stop', 'checkpoint_verified': 'install',
           'migrating': 'database', 'candidate_testing': 'start', 'committed': 'verify'}
 
 
 class Refused(Exception):
     pass
+
+
+def repository_options():
+    info = SOURCE.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise Refused('repository')
+    match = re.fullmatch(r'deb \[signed-by=' + re.escape(KEYRING) + r'\] (https://[!-~]+) \./\n?',
+                         SOURCE.read_text(encoding='ascii', errors='replace'))
+    if not match:
+        raise Refused('repository')
+    try:
+        url = urlsplit(match[1])
+        if not url.hostname or url.username is not None or url.fragment or url.port == 0:
+            raise Refused('repository')
+    except ValueError as error:
+        raise Refused('repository') from error
+    return ['-o', 'Dir::Etc::sourcelist=' + str(SOURCE), '-o', 'Dir::Etc::sourceparts=-',
+            '-o', 'Dir::State::lists=' + str(STATE / 'lists'), '-o', 'Dir::Cache::pkgcache=',
+            '-o', 'Dir::Cache::srcpkgcache=', '-o', 'APT::Update::Error-Mode=any',
+            '-o', 'Acquire::Check-Valid-Until=true', '-o', 'Acquire::AllowInsecureRepositories=false',
+            '-o', 'APT::Get::AllowUnauthenticated=false']
 
 
 def now():
@@ -109,11 +130,11 @@ def changes(text):
             if line.strip().lstrip('*•- ') and line.strip().isprintable()][:100]
 
 
-def changelog(version):
+def changelog(version, options):
     # Only the tiny installer package, never apt-get changelog's external service.
     with tempfile.TemporaryDirectory(dir=STATE) as tmp:
-        run('/usr/bin/apt-get', *APT, 'download', 'sli=' + version, cwd=tmp)
-        package = next(Path(tmp).glob('sli_*.deb'))
+        run('/usr/bin/apt-get', *options, 'download', 'sli=' + version, cwd=tmp)
+        package, = Path(tmp).glob('*.deb')
         run('/usr/bin/dpkg-deb', '--extract', str(package), tmp)
         for name in ('changelog.Debian.gz', 'changelog.gz', 'changelog'):
             path = Path(tmp) / 'usr/share/doc/sli' / name
@@ -125,24 +146,19 @@ def changelog(version):
 
 
 def refresh(expected):
-    info = SOURCE.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
-            or not re.fullmatch(r'Types: deb\nURIs: (?:https://|file:/)\S+\nSuites: sli-debian13\n'
-                                r'Components: (?:candidate|main)\nArchitectures: amd64\n'
-                                r'Signed-By: /etc/apt/keyrings/sli-archive.gpg\nCheck-Valid-Until: yes\n?', SOURCE.read_text())):
-        raise Refused('repository')
+    options = repository_options()
     (STATE / 'lists/partial').mkdir(parents=True, exist_ok=True)
-    run('/usr/bin/apt-get', *APT, 'update')
-    version = candidate(run('/usr/bin/apt-cache', *APT, 'policy', 'sli'), expected)
+    run('/usr/bin/apt-get', *options, 'update')
+    version = candidate(run('/usr/bin/apt-cache', *options, 'policy', 'sli'), expected)
     if not version:
         return None, None, []
-    metadata = run('/usr/bin/apt-cache', *APT, 'show', 'sli=' + version)
+    metadata = run('/usr/bin/apt-cache', *options, 'show', 'sli=' + version)
     release = re.search(r'(?m)^Depends: .*?\bsli-release-([a-z0-9][a-z0-9.+-]{0,63}) \(= '
                         + re.escape(version) + r'\)', metadata)
     if not release:
         raise Refused('metadata')
     notes = re.search(r'(?mi)^X-SLI-Release-Notes: ([^\n]*(?:\n [^\n]*)*)', metadata)
-    return version, release[1], changes(notes[1]) if notes else changelog(version)
+    return version, release[1], changes(notes[1]) if notes else changelog(version, options)
 
 
 def transactions():
@@ -200,25 +216,34 @@ def mark(state, step, stamp=None):
         publish(state)
 
 
-def verify(archives, version, release):
+def verify(archives, version, release, packages, options):
     names = []
+    remaining = set(packages)
     payload = None
     for path in sorted(archives.glob('*.deb')):
         package = run('/usr/bin/dpkg-deb', '-f', str(path), 'Package').strip()
         actual = run('/usr/bin/dpkg-deb', '-f', str(path), 'Version').strip()
-        if not re.fullmatch(r'sli(?:-[a-z0-9.+-]+)?', package) or not VERSION.fullmatch(actual):
+        spec = package + '=' + actual
+        if spec not in remaining:
             raise Refused('metadata')
+        remaining.remove(spec)
         if package == 'sli' and actual != version:
             raise Refused('changed')
-        metadata = run('/usr/bin/apt-cache', *APT, 'show', package + '=' + actual)
+        metadata = run('/usr/bin/apt-cache', *options, 'show', spec)
         with path.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         if not re.search(r'(?m)^SHA256: ' + digest + '$', metadata):
             raise Refused('signature')
-        names.append('./' + path.name)
+        # APT may escape epochs in local filenames. Pass only validated package names to the coordinator.
+        local = archives / (package + '.deb')
+        if path != local:
+            if local.exists():
+                raise Refused('metadata')
+            path.rename(local)
+        names.append('./' + local.name)
         if package == 'sli-release-' + release and actual == version:
             payload = names[-1]
-    if not payload:
+    if remaining or not payload:
         raise Refused('metadata')
     return payload, names
 
@@ -238,24 +263,27 @@ def observe(state, row, version):
 
 
 def install(state, row, version):
+    options = repository_options()
     with tempfile.TemporaryDirectory(dir=STATE) as tmp:
         archives = Path(tmp)
-        # APT can leave file: archives in the repository with --download-only.
-        # Download the exact SLI package plan into private storage in either case.
-        plan = run('/usr/bin/apt-get', *APT, '--simulate', '--no-remove', 'install', 'sli=' + version)
+        plan = run('/usr/bin/apt-get', *options, '--simulate', '--no-remove', 'install', 'sli=' + version)
         packages = []
         for line in plan.splitlines():
             if not line.startswith('Inst '):
                 continue
-            match = re.match(r'Inst (sli(?:-[a-z0-9.+-]+)?)(?::amd64)? (?:\[[^]]+\] )?\(([^ )]+)', line)
-            if not match or not VERSION.fullmatch(match[2]):
+            match = re.match(r'Inst ([^ :]+)(?::amd64)? (?:\[[^]]+\] )?\(([^ )]+)', line)
+            if not match or not PACKAGE.fullmatch(match[1]):
                 raise Refused('metadata')
-            packages.append(match[1] + '=' + match[2])
+            name, planned = match.groups()
+            pattern = VERSION if name == 'sli' or name.startswith('sli-') else DEB_VERSION
+            if not pattern.fullmatch(planned):
+                raise Refused('metadata')
+            packages.append(name + '=' + planned)
         if 'sli=' + version not in packages:
             raise Refused('missing')
-        run('/usr/bin/apt-get', *APT, 'download', *packages, cwd=tmp)
+        run('/usr/bin/apt-get', *options, 'download', *packages, cwd=tmp)
         mark(state, 'signature')
-        payload, names = verify(archives, version, row['target'])
+        payload, names = verify(archives, version, row['target'], packages, options)
         mark(state, 'backup')
         run('/usr/sbin/sli-backup')
         if CURRENT.resolve().name != row['previous']:

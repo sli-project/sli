@@ -1204,6 +1204,12 @@ def install_kit_upgrade(version, package, *packages, repository=False):
             and re.fullmatch(local_deb, package)
             and all(re.fullmatch(local_deb, name) or re.fullmatch(apt_candidate, name) for name in packages),
             'native_upgrade_package_invalid')
+    source = []
+    if repository:
+        from deploy.linux.native_update import repository_options
+
+        require(all(re.fullmatch(local_deb, name) for name in packages), 'native_upgrade_package_invalid')
+        source = [*repository_options(), '--no-download']
     with operation_lock(Path('/run'), name='sli-beta-kit.lock'):
         old = runtime.release()[0] if native_preinstall.recovery_required() else None
         upgrading = old is not None and package_metadata(old)['version'] != version
@@ -1216,9 +1222,6 @@ def install_kit_upgrade(version, package, *packages, repository=False):
                 if status:
                     return status
             status = 1  # Preserve recovery when launching APT raises an exception.
-            source = ['-o', 'Dir::Etc::sourcelist=/etc/apt/sources.list.d/sli.sources',
-                      '-o', 'Dir::Etc::sourceparts=-', '-o', 'Dir::State::lists=/var/lib/sli-upgrade/lists',
-                      '-o', 'APT::Get::AllowUnauthenticated=false'] if repository else []
             status = subprocess.run(
                 ['/usr/bin/apt-get', *source, '--assume-yes', '-o', 'APT::Get::allow-Downgrades=false',
                  '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold',
