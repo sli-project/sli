@@ -208,7 +208,12 @@ def archive_root(path):
 
 
 def allows_local_copy(state):
-    return not state["enabled"] and state["path"] == DEFAULT_PATH
+    return state.get("path") == DEFAULT_PATH and (not state["enabled"] or local_install())
+
+
+def local_install():
+    # Same admission policy as native_backup.capture_volume_admission.
+    return bool(clickhouse.database_directory()) and "backup_root" not in clickhouse.site_configuration()
 
 
 def storage_identity(value, *, capacity=False, allow_local=False, create=False):
@@ -241,7 +246,7 @@ def storage_identity(value, *, capacity=False, allow_local=False, create=False):
         require(not any(item.exists() and item.samefile(native_backup.ROOT)
                         for item in (path, *path.parents) if native_backup.ROOT.is_dir()),
                 "native_backup_root_invalid")
-        identity = mount_identity(path, allow_root=local)
+        identity = mount_identity(path, allow_root=local or value == DEFAULT_PATH)
         if archives.is_symlink() or archives.exists():
             machine.backup_trusted(archives)
             require(archives.is_dir() and not archives.stat().st_mode & 0o077,
@@ -298,17 +303,29 @@ def operation():
 
 def bootstrap():
     try:
-        state = read_policy()
-        if state is None or needs_default(state):
-            with operation():
-                state = load_or_migrate()
-                if write_schedule(state["time"]) and state["enabled"]:
-                    timer_command("try-restart")
-        else:
+        # Wait out the upgrade fence before restoring the boot link.
+        with operation():
+            state = load_or_migrate()
+            mode = native_install.backup_schedule()
+            if mode in {"masked", "masked-runtime"}:
+                return True
+            # Every explicit save rotates the revision, including disabling the schedule.
+            if (state["revision"] == "0" and not state["enabled"] and state["path"] == DEFAULT_PATH
+                    and state["identity"] is not None and mode not in native_install.ENABLED_BACKUP_SCHEDULES):
+                identity = storage_identity(DEFAULT_PATH, capacity=True, allow_local=local_install())
+                require(identity == state["identity"], "native_backup_root_mount_mismatch")
+                state = dict(state, enabled=True)
+                save_policy(state)
             publish_storage_path(state)
-            if write_schedule(state["time"]) and state["enabled"]:
-                timer_command("try-restart")
-        return not needs_default(state)
+            changed = write_schedule(state["time"])
+            if state["enabled"]:
+                if mode != "enabled":
+                    apply_schedule(True)
+                elif changed:
+                    timer_command("restart")
+                elif native_install.backup_schedule(active_only=True) == "inactive":
+                    timer_command("start")
+            return not needs_default(state)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         return False
 
@@ -333,7 +350,7 @@ def update(state, request):
         path = state["path"]
     identity = state["identity"]
     if enabled or path != state["path"]:
-        identity = storage_identity(path, capacity=enabled, allow_local=path == DEFAULT_PATH and not enabled)
+        identity = storage_identity(path, capacity=enabled, allow_local=path == DEFAULT_PATH and (not enabled or local_install()))
         if path == state["path"] and state["identity"] is not None:
             require(identity == state["identity"], "native_backup_root_mount_mismatch")
     updated = dict(state, enabled=enabled, path=path, identity=identity, revision=secrets.token_hex(16),
@@ -466,10 +483,10 @@ def read_archive_metadata(path):
         with os.fdopen(descriptor, "rb") as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size > METADATA_LIMIT:
-                return {}, None
+                return {}, None, b""
             data = stream.read(METADATA_LIMIT + 1)
             if len(data) > METADATA_LIMIT:
-                return {}, None
+                return {}, None, b""
             document = json.loads(data)
         if isinstance(document, dict) and document.get("schema_version") == 1:
             return document, datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(timespec="microseconds"), data
@@ -499,6 +516,68 @@ def failure_reason(code):
     if code in ("insufficient_backup_disk_space", "native_backup_root_insufficient_space"):
         return "native_backup_root_insufficient_space"
     return code if isinstance(code, str) and code in FAILURE_REASONS else "native_backup_failed"
+
+
+def record_run(error):
+    """Keep the outcome on the host even when the archive volume is unavailable."""
+    path = STATUS.with_name("last-run.json")
+    with suppress(OSError, RuntimeError):
+        code = "insufficient_backup_disk_space" if getattr(error, "errno", None) == ENOSPC else str(error)
+        backup.write_json(path, {"schema_version": 1, "finished_at_utc": backup.utc_now().isoformat(),
+                                 "reason_code": failure_reason(code) if error else None})
+
+
+def backup_problem(state, configured, unit, last, now):
+    finished = utc_time(last.get("finished_at_utc"))
+    completed = datetime.fromisoformat(finished) if finished else None
+    if completed and last.get("reason_code"):
+        return completed, failure_reason(last["reason_code"])
+    if unit_running(unit):
+        return None
+    if unit.get("Result") not in (None, "", "success"):
+        ended = unit_time(unit, "ExecMainExitTimestampMonotonic")
+        if ended and (not completed or datetime.fromisoformat(ended) > completed):
+            code = {"watchdog": "operation_stalled", "timeout": "operation_deadline_exceeded"}
+            return datetime.fromisoformat(ended), code.get(unit["Result"], "native_backup_failed")
+    if not state["enabled"] and state["revision"] != "0":
+        return None
+    # systemd OnCalendar uses host civil time. Convert each date separately across DST.
+    local = now.astimezone().replace(tzinfo=None)
+    hour, minute = map(int, state["time"].split(":"))
+    due = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if local < due:
+        due -= timedelta(days=1)
+    due = due.astimezone(timezone.utc)
+    if due >= configured and now >= due + timedelta(minutes=1) and (not completed or completed < due):
+        return due, "backup_missed" if state["enabled"] else "native_backup_storage_unconfigured"
+    return None
+
+
+def publish_health():
+    """Run from the independent health timer, including when the backup timer is absent."""
+    path = STATUS.with_name("health.json")
+    try:
+        state = read_policy()
+        if state is None:
+            return
+        configured = datetime.fromtimestamp(POLICY.stat().st_mtime, timezone.utc)
+        last, _, _ = read_archive_metadata(STATUS.with_name("last-run.json"))
+        try:
+            unit = capture_unit_state()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            # A missing service must not hide an overdue schedule.
+            unit = {"ActiveState": "unknown"}
+        problem = backup_problem(state, configured, unit, last, backup.utc_now())
+        result = {"schema_version": 1, "status": "ok"}
+        if problem:
+            result.update(status="failed", at_utc=problem[0].isoformat(), reason_code=problem[1])
+        previous, _, _ = read_archive_metadata(path)
+        if previous != result:
+            backup.write_json(path, result)
+            path.chmod(0o644)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        # Never make server readiness depend on a backup status probe.
+        return
 
 
 def record_capture_failure(root, stamp, error, *, regular):
@@ -548,6 +627,7 @@ def archive_list(root):
                                                     "reason_code": "native_backup_hash_mismatch"})
             elif (manifest.get("status") == "backup_created" and manifest.get("backup_id") == path.name
                   and type(size) is int and 0 <= size <= 2**63 - 1 and finished):
+                verified_at = verified_at or utc_time(manifest.get("archive_checked_at_utc"))
                 entries.setdefault(path.name, {"backup_id": path.name, "finished_at_utc": finished, "size_bytes": size,
                                                 "status": "created", "verified_at_utc": verified_at})
     add_failure(last, modified, last.get("backup_id"))

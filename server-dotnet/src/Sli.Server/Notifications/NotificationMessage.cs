@@ -24,7 +24,7 @@ public static class NotificationMessage
         if (job.Kind == "test_problem") return $"{M("test")}\n{baseUrl}/report/notifications.deliveries";
         if (job.Kind == "system_status" && finding is not null)
         {
-            string title = SystemHeadline(finding, language);
+            string title = SystemHeadline(finding, language, zone);
             return $"{title}\n{baseUrl}/admin/status";
         }
         if (job.Kind != "semantic_finding" || finding is null || access is null || ProblemJson.Long(finding["id"]) is not > 0)
@@ -35,8 +35,7 @@ public static class NotificationMessage
         string rule = ProblemJson.Text(finding["rule_code"]);
         var facts = new List<string>();
         var parameters = ProblemPresentation.RuleParameters(finding, access, language);
-        string LocalTime(DateTimeOffset at) =>
-            TimeZoneInfo.ConvertTime(at, zone ?? TimeZoneInfo.Local).ToString("dd.MM HH:mm", CultureInfo.InvariantCulture);
+        string LocalTime(DateTimeOffset at) => FormatTime(at, zone);
         bool hasEvidenceTime = ProblemJson.Stamp(finding["notification_evidence_at"], out var evidence);
         string headline = Headline(finding, row, parameters, language, resumed: job.Resumed);
         if (job.Reason == "repeat")
@@ -91,7 +90,10 @@ public static class NotificationMessage
         return string.Join('\n', lines);
     }
 
-    internal static string SystemHeadline(JsonObject finding, string language)
+    static string FormatTime(DateTimeOffset at, TimeZoneInfo? zone) =>
+        TimeZoneInfo.ConvertTime(at, zone ?? TimeZoneInfo.Local).ToString("dd.MM HH:mm", CultureInfo.InvariantCulture);
+
+    internal static string SystemHeadline(JsonObject finding, string language, TimeZoneInfo? zone = null)
     {
         string M(string key, JsonObject? args = null) => ProblemJson.Text(ProblemPresentation.Message("notifications.message." + key, language, args)["text"]);
         string title = ProblemJson.Text(finding["title"]) switch
@@ -100,6 +102,7 @@ public static class NotificationMessage
             "collection_failed" => M("system.collection_failed"),
             "worker_failed" => M("system.worker_failed"),
             "notification_counter_unreadable" => M("system.notification_counter_unreadable"),
+            "backup_failed" => M("system.backup_failed"),
             "disk_full" => M("system.disk_full"),
             "disk_forecast" => M("system.disk_forecast"),
             _ => throw new FormatException()
@@ -143,6 +146,14 @@ public static class NotificationMessage
                     title += " · " + Line(string.Join(", ", names), 240);
                 }
             }
+        }
+        if (kind == "backup_failed")
+        {
+            var parts = subject.Split('|', 2);
+            if (parts.Length != 2 || !parts[1].StartsWith("backupRuns.", StringComparison.Ordinal)
+                || !DateTimeOffset.TryParse(parts[0], CultureInfo.InvariantCulture, DateTimeStyles.None, out var at))
+                throw new FormatException();
+            subject = FormatTime(at, zone) + " · " + ProblemJson.Text(ProblemPresentation.Message(parts[1], language)["text"]);
         }
         if (kind == "worker_failed")
             subject = ProblemJson.Text(ProblemPresentation.Message(subject, language)["text"]);

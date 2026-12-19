@@ -74,7 +74,7 @@ it.each(["ru", "en"] as const)("localizes entity tabs and known warnings while p
 });
 
 it("mounts watch controls for the exact AD account card only", async () => {
-  expect(await render("overview", workspace({ entity: { ...workspace().entity, type: "ad_user" } }))).toContain('data-watch-entity="7"');
+  expect(await render("overview", workspace({ entity: { ...workspace().entity, type: "ad_user", watchable: true } }))).toContain('data-watch-entity="7"');
   expect(await render("overview", workspace({ entity: { ...workspace().entity, type: "ad_group" } }),
     { ...object, object: { ...object.object, object_type: "ad_group" } })).not.toContain("data-watch-entity");
 });

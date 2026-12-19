@@ -738,6 +738,15 @@ def configure(config, *, fresh_archive=None):
             body = host.units()[name]
             release_rendered_unit(Path("/etc/systemd/system") / name, body, saved_directory="local-units")
             machine.write("/etc/systemd/system/" + name, body, 0o644)
+        # Older upgrade coordinators call only the candidate runtime configure.
+        # Restore absent units here, leaving installed budgets and masks intact.
+        from deploy.linux import native_backup
+        backup_units = native_backup.units()
+        for name in ("sli-backup.timer", "sli-backup.service"):
+            unit = "/usr/lib/systemd/system/" + name
+            path = machine.path(unit)
+            if not path.exists() and not path.is_symlink():
+                machine.write(unit, backup_units[name], 0o644)
         for name, body in units(config).items():
             release_rendered_unit(Path("/usr/lib/systemd/system") / name, body)
             machine.write("/usr/lib/systemd/system/" + name, body, 0o644)
@@ -980,6 +989,8 @@ def health():
     from deploy.linux import native_host as host
     from deploy.linux import native_install as install
 
+    from deploy.linux import native_backup_settings
+    native_backup_settings.publish_health()
     tls_result = install.refresh_live_tls(scheduled=True)
 
     config = configuration()

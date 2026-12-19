@@ -11,7 +11,7 @@ type Bounds = { from: string; to: string };
 export function useEntityReportAccess(key: string) {
   const access = useEffectiveAccess();
   return !access || access.reports.some((report) => report.allowed
-    && (report.report_key === key || report.target_path === `/app/report/${key}`));
+    && (report.report_key === key || key === "security.problems" && report.report_key === "security.queue" || report.target_path === `/app/report/${key}`));
 }
 
 export function useEntityOpenProblems(scope: EntityScope | null, allowed: boolean, limit = 1) {
@@ -19,7 +19,7 @@ export function useEntityOpenProblems(scope: EntityScope | null, allowed: boolea
   const query = useQuery({
     queryKey: ["report-v2", "entity-open-problems", scope, limit],
     enabled: allowed && scope !== null,
-    queryFn: ({ signal }) => api.reportV2Data("security.problems", new URLSearchParams({ ...filter, queue_view: "all", limit: String(limit) }), signal),
+    queryFn: ({ signal }) => api.reportV2Data("security.problems", new URLSearchParams({ ...filter, queue_view: "all", fold: "false", limit: String(limit) }), signal),
     retry: false,
   });
   const counts = query.data?.coverage.open_by_severity;

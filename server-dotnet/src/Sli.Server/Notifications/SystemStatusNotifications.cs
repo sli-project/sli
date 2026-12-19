@@ -117,6 +117,7 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         {
             var measured = places.OfType<JsonObject>().Where(row => row["free_bytes"] is not null)
                 .Select(row => S(row["place"])).ToHashSet(StringComparer.Ordinal);
+            if (S(disk["backup_status"]) == "ok") measured.Add("backup_run");
             await PublishAsync(db, files, "storage", storage.Observe(diskProblems, observed, StatusInterval,
                 key => measured.Contains(key) ? new(StatusInterval, observed) : new(StatusInterval, null, Unavailable: true)), observed, ct);
         }

@@ -245,7 +245,7 @@ public static class AdV2Endpoints
         }
         if (userDetail && First("include_activity") is {} includeActivity)
         {
-            if (q["include_activity"].Count != 1 || includeActivity is not ("yes" or "no"))
+            if (q["include_activity"].Count != 1 || includeActivity is not ("yes" or "no" or "recent" or "profile"))
                 throw new AdInputException("report_parameter_invalid:include_activity");
             p["include_activity"] = includeActivity;
         }

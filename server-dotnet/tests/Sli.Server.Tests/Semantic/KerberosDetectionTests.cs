@@ -311,13 +311,21 @@ public sealed class KerberosDetectionTests
         await using var check = new NpgsqlCommand("""
             select count(*)=4 and count(*) filter(where j.resumed and j.state='pending' and j.channel='telegram')=1
                 and count(distinct f.id)=3
-                and (select count(*) from semantic_risk_evaluation_jobs where evaluation_status='queued')=1
-                and bool_and(j.created_at-f.created_at between interval '0 seconds' and interval '30 seconds')
+                and (select count(*) from semantic_risk_evaluation_jobs where evaluation_status='queued')=1,
+                array_agg(extract(epoch from j.created_at-f.created_at))
                     filter(where f.rule_code='semantic.qw.kerberoasting' and f.severity='high' and f.evidence_count=10)
             from public.notification_outbox j join public.semantic_finding_publications p on p.scenario_id=j.object_id
             join public.findings f on f.id=p.finding_id
             """, owner);
-        Assert.Equal(true, await check.ExecuteScalarAsync(ct));
+        await using (var result = await check.ExecuteReaderAsync(ct))
+        {
+            Assert.True(await result.ReadAsync(ct));
+            Assert.True(result.GetBoolean(0));
+            var delays = result.GetFieldValue<decimal[]>(1);
+            Assert.NotEmpty(delays);
+            Assert.All(delays, seconds => Assert.InRange(seconds, 0m, 30m));
+            TestContext.Current.TestOutputHelper?.WriteLine($"Maximum Kerberos notification delay: {delays.Max():F6} s");
+        }
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
         await using var preserved = new NpgsqlCommand("select count(*) from public.notification_outbox", owner);
@@ -325,9 +333,11 @@ public sealed class KerberosDetectionTests
     }
 
     [Theory]
-    [InlineData(4768)]
-    [InlineData(4769)]
-    public async Task A_distinct_kerberos_burst_alerts_again_after_the_quiet_window(int kind)
+    [InlineData(4768, 23, false)]
+    [InlineData(4769, 23, false)]
+    [InlineData(4768, 24, true)]
+    [InlineData(4769, 24, true)]
+    public async Task A_distinct_kerberos_burst_alerts_again_after_the_quiet_window(int kind, int hoursSinceAlert, bool expectRepeat)
     {
         var ct = TestContext.Current.CancellationToken;
         using var environment = new SemanticProducerPostgresTests.Admission();
@@ -352,10 +362,16 @@ public sealed class KerberosDetectionTests
 
         await Evaluate(1, start);
         Assert.Equal(new[] { "live" }, await outbox.ExecuteScalarAsync(ct));
+        // Age the notification independently of the ten-minute Kerberos evidence window.
+        await using (var age = new NpgsqlCommand("update notification_problem667 set notified_at=now()-make_interval(hours => $1)", owner))
+        {
+            age.Parameters.AddWithValue(hoursSinceAlert);
+            Assert.Equal(1, await age.ExecuteNonQueryAsync(ct));
+        }
         await Evaluate(2, start.AddMinutes(1));
         Assert.Equal(new[] { "live" }, await outbox.ExecuteScalarAsync(ct));
         await Evaluate(3, start.AddMinutes(12));
-        Assert.Equal(new[] { "live", "repeat" }, await outbox.ExecuteScalarAsync(ct));
+        Assert.Equal(expectRepeat ? new[] { "live", "repeat" } : new[] { "live" }, await outbox.ExecuteScalarAsync(ct));
         await using var findings = new NpgsqlCommand("select count(*) from public.findings", owner);
         Assert.Equal(1L, await findings.ExecuteScalarAsync(ct));
 
