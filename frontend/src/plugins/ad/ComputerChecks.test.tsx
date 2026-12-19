@@ -351,6 +351,9 @@ it("opens every open state for the computer and keeps the scope in the queue req
     expect(params?.get("domain")).toBe("8");
     expect(params?.get("population")).toBe("open");
     expect(params?.get("queue_view")).toBe("all");
+    expect(params?.get("fold")).toBe("false");
+    expect(params?.has("time_from")).toBe(false);
+    expect(params?.has("time_to")).toBe(false);
   }
 });
 

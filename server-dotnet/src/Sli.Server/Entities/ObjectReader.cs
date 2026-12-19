@@ -79,6 +79,11 @@ public sealed partial class EntityReader
             && (Text(row, "object_type") is not ("computer" or "server" or "domain_controller" or "asset")
                 || row["domain_id"] is null || !canonical.Contains((Text(row, "domain_id"), Host(row))))).ToArray();
     }
+    internal const string ObjectFindingsSql = $"""
+        select distinct finding.id,finding.title,finding.severity,finding.status,finding.summary,finding.last_seen_utc,finding.last_evidence_event_id as evidence_event_id
+        from ({Problems.ProblemRepository.OpenObjectFindings}) finding where finding.entity_id=@id
+        order by finding.last_seen_utc desc nulls last,finding.id desc limit 20
+        """;
     public static void ValidateObjectType(string type)
     {
         if (type.Length is 0 or > 64 || !type.All(c => char.IsLetterOrDigit(c) || c is '_' or '-')) throw new EntityInputException("unsupported_object_type");
@@ -103,11 +108,7 @@ public sealed partial class EntityReader
             from object_identity_links where(source_object_type=@type and source_object_id=@id) or(target_object_type=@type and target_object_id=@id)
             order by observed_at desc,id desc limit 50
             """, new() { ["type"] = actual, ["id"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture) }, ct);
-        JsonArray findings = security && !directoryOnly ? await Read("""
-            select distinct finding.id,finding.title,finding.severity,finding.status,finding.summary,finding.last_seen_utc,finding.last_evidence_event_id as evidence_event_id
-            from findings_active finding join finding_entities link on link.finding_id=finding.id where link.entity_id=@id
-            order by finding.last_seen_utc desc nulls last,finding.id desc limit 20
-            """, new() { ["id"] = id }, ct) : new();
+        JsonArray findings = security && !directoryOnly ? await Read(ObjectFindingsSql, new() { ["id"] = id }, ct) : new();
         var entity = (JsonObject)detail["entity"]!; var safe = Pick(entity, "display_name", "first_seen_utc", "last_seen_utc");
         safe["object_type"] = actual; safe["object_id"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
         safe["natural_key"] = technical ? entity["natural_key"]?.DeepClone() : null; safe["latest_state"] = security ? entity["latest_state"]?.DeepClone() : null;

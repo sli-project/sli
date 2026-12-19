@@ -62,18 +62,26 @@ public sealed partial class ProblemRepository
         var matches = await Rows(tx, """
             with requested as (
                 select label,lower(regexp_replace(label,'^[^\\]+\\','')) as name from unnest(@labels::text[]) label
+            ), linked as (
+                select r.label,l.entity_id from requested r join finding_entities l
+                    on l.finding_id=@finding and l.entity_type in ('account','user','ad_user','host','computer','ad_computer','object','group','ad_group')
+                    and lower(l.display_name) in (r.name,lower(r.label))
             ), candidates as (
                 select e.id,e.domain_id,e.server_id,t.value,lower(e.display_name) as display,lower(e.natural_key) as key_name
                 from entities_v2_active e join storage_v2_entity_type t on t.id=e.entity_type_id
                 where e.domain_id=@domain and t.value in ('ad_user','user','account','service_account','computer','ad_computer','server','domain_controller','ip','ip_address')
             )
-            select distinct r.label,c.id,c.domain_id,c.server_id,c.value from requested r join candidates c
+            select l.label,c.id,c.domain_id,c.server_id,c.value from linked l join candidates c on c.id=l.entity_id
+            union
+            select r.label,c.id,c.domain_id,c.server_id,c.value from requested r join candidates c
                 on c.display=r.name or c.key_name=r.name or c.display=lower(r.label)
+            where not exists(select 1 from linked l where l.label=r.label)
             union
             select r.label,c.id,c.domain_id,c.server_id,c.value from requested r
                 join ad_context_entity_aliases a on a.domain_id=@domain and a.normalized_value=r.name
                 join candidates c on c.id=a.entity_id
-            """, new() { ["labels"] = labels, ["domain"] = domain }, ct);
+            where not exists(select 1 from linked l where l.label=r.label)
+            """, new() { ["labels"] = labels, ["domain"] = domain, ["finding"] = ProblemJson.Long(card["id"]) }, ct);
         var links = new JsonArray();
         foreach (var group in matches.OfType<JsonObject>().Where(row => roles[ProblemJson.Text(row["label"])] == Role(row.Text("value")))
             .GroupBy(row => ProblemJson.Text(row["label"]))) {
