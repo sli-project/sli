@@ -219,9 +219,13 @@ public sealed partial class SecurityProblemsV2Tests
                 string ip = $"192.0.2.{id}";
                 Assert.Equal(ip, row["actor_text"]!.ToString());
                 int accounts = week ? id == 80 ? 9500 : id <= 75 ? 1900 : 2000 : 2000;
-                Assert.Equal($"{ip} ({accounts} accounts)", row["entity_text"]!.ToString());
-                if (findings >= 73) {
+                if (findings == 50) {
+                    Assert.Equal($"{ip} ({accounts} accounts)", row["entity_text"]!.ToString());
+                } else {
+                    Assert.Equal(ip, row["entity_text"]!.ToString());
+                    Assert.Equal(ip, row["queue_participant"]!.ToString());
                     var attack = row["queue_attack"]!.AsObject();
+                    Assert.Equal(accounts, attack["account_count"]!.GetValue<int>());
                     Assert.Equal(ip, Assert.Single(attack["addresses"]!.AsArray())!.ToString());
                     Assert.Equal(new[] { "user-1", "user-10", "user-100", "user-1000", "user-1001", "user-1002", "user-1003", "user-1004" },
                         attack["accounts"]!.AsArray().Select(name => name!.ToString()));
