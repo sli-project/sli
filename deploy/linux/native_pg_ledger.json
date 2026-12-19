@@ -904,6 +904,8 @@
     "config/postgres_migrations/664_kerberos_tickets.sql": "267260187ea5cdc13650af353a70b9a8808750d0014b11c599b5016a4600b566",
     "config/postgres_migrations/665_dc_print_driver.rollback.sql": "c66acb0eaad2e3767af4db703f5fee3e497d66cc498aac355511ac426c336070",
     "config/postgres_migrations/665_dc_print_driver.sql": "e102c17704f957774bd81bd314da011ab92e480e2796440eef6d1b504dff59a6",
+    "config/postgres_migrations/678_t109_unseen_before_proof.rollback.sql": "71d60c0005921796de7776ebc65f495d63a26a6e4a8cceb732f1edb918309ecd",
+    "config/postgres_migrations/678_t109_unseen_before_proof.sql": "8c71583947b75871d7cf80f832a7754f0af81ed8338e1732b046124980392432",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
