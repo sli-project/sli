@@ -19,9 +19,9 @@ public sealed partial class EntityReader
         bool scoped = caps.Policies.Any(p => p.CapabilityKey == "objects.view") || caps.ResourceCapabilities.Contains("objects.view");
         bool computers = type == "computer";
         bool directorySearch = EntityReadInput.First(query, "search_scope") == "directory";
-        int scan = scoped ? 500 : computers ? Math.Min(500, (limit + 1) * 5) : limit + 1;
+        int scan = scoped ? 500 : computers || type is "user" or "ad_user" ? Math.Min(500, (limit + 1) * 5) : limit + 1;
         var args = new Dictionary<string, object> { ["limit"] = scan }; var conditions = new List<string>();
-        if (q.Length > 0) { conditions.Add("(lower(entity.display_name) like lower(@q) or lower(entity.natural_key) like lower(@q))"); args["q"] = "%" + q + "%"; }
+        if (q.Length > 0) { conditions.Add("(lower(entity.display_name) like lower(@q) or lower(entity.natural_key) like lower(@q) " + AccountSearch + ")"); args["account"] = q; args["q"] = "%" + q.Replace("\\", "\\\\", StringComparison.Ordinal) + "%"; }
         if (type.Length > 0) { conditions.Add("entity_type.value=any(@types)"); args["types"] = Aliases.GetValueOrDefault(type, []).Append(type).Distinct().Order(StringComparer.Ordinal).ToArray(); }
         if (directorySearch && type == "user")
             conditions.Add(@"entity_type.value='ad_user' and coalesce(entity.display_name,'') !~ '\$(?:@|$)' and coalesce(entity.natural_key,'') !~ '\$(?:@|$)'");
@@ -35,13 +35,14 @@ public sealed partial class EntityReader
             order by {preferred}entity.last_seen_utc desc nulls last,entity.id desc limit @limit
             """, args, ct, 5);
         var allowed = rows.OfType<JsonObject>().Where(r => Allows(caps, "objects.view", r)).ToArray();
+        await ResolveAccounts(allowed, ct);
         var distinct = computers ? DistinctComputers(allowed, directorySearch)
             : directorySearch && type == "user" ? allowed.Where(r => !IsMachineAccount(r)).ToArray() : allowed;
         var items = new JsonArray();
-        foreach (var row in distinct.Take(limit))
+        foreach (var row in distinct.DistinctBy(row => Number(row, "id")).Take(limit))
         {
             string display = Text(row, "display_name"); if (display.Length == 0) display = Text(row, "natural_key"); if (display.Length == 0) display = Text(row, "id");
-            items.Add(new JsonObject { ["object_type"] = Text(row, "object_type"), ["object_id"] = Text(row, "id"), ["display_name"] = display,
+            items.Add(new JsonObject { ["local_account"] = row["local_account"]?.DeepClone(), ["object_type"] = Text(row, "object_type"), ["object_id"] = Text(row, "id"), ["display_name"] = display,
                 ["natural_key"] = Allows(caps, "field.technical", row) ? Text(row, "natural_key") : null,
                 ["first_seen_utc"] = row["first_seen_utc"]?.DeepClone(), ["last_seen_utc"] = row["last_seen_utc"]?.DeepClone(), ["source"] = "Storage V2", ["freshness"] = row["last_seen_utc"] is null ? "unknown" : "observed" });
         }
@@ -82,26 +83,27 @@ public sealed partial class EntityReader
     {
         if (type.Length is 0 or > 64 || !type.All(c => char.IsLetterOrDigit(c) || c is '_' or '-')) throw new EntityInputException("unsupported_object_type");
     }
-    public async Task<JsonObject?> Object(JsonObject preflight, string requestedType, int eventLimit, CapabilityDecisionSet caps, CancellationToken ct)
+    public async Task<JsonObject?> Object(JsonObject preflight, string requestedType, int eventLimit, CapabilityDecisionSet caps, CancellationToken ct, bool directoryOnly = false)
     {
         string actual = Text(preflight, "entity_type", "entity");
         if (requestedType != actual && requestedType != "entity" && !Aliases.GetValueOrDefault(requestedType, []).Contains(actual)) throw new EntityInputException("object_type_mismatch");
-        var detail = await Detail(preflight, new(Math.Clamp(eventLimit, 1, 100)), caps, true, ct);
+        directoryOnly &= actual is "ad_user" or "ad_computer" or "ad_group" or "group";
+        var detail = await Detail(preflight, new(Math.Clamp(eventLimit, 1, 100), View: directoryOnly ? "directory" : null), caps, true, ct);
         if (detail is null) return null;
         int id = checked((int)Number(preflight, "id"));
         bool Can(string key) => Allows(caps, key, preflight);
         bool technical = Can("field.technical"), security = Can("field.security"), evidence = Can("evidence.exact"), privilege = Can("field.privilege") && Can("objects.privileges");
-        var observed = await Read(EntityShortSql.Cte("@boundary","@id") + """
+        JsonArray observed = directoryOnly ? [] : await Read(EntityShortSql.Cte("@boundary","@id") + """
             select e.domain_id,e.server_id,max(e.last_seen_utc) as storage_v2_observed_at_utc
             from short_events e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
             group by e.domain_id,e.server_id order by storage_v2_observed_at_utc desc limit 1
             """,new() { ["id"]=id,["boundary"]=Boundary },ct);
-        var links = await Read("""
+        JsonArray links = directoryOnly ? [] : await Read("""
             select source_object_type,source_object_id,target_object_type,target_object_id,relation_type,source_name,match_method,confidence,observed_at,valid_from,valid_until
             from object_identity_links where(source_object_type=@type and source_object_id=@id) or(target_object_type=@type and target_object_id=@id)
             order by observed_at desc,id desc limit 50
             """, new() { ["type"] = actual, ["id"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture) }, ct);
-        JsonArray findings = security ? await Read("""
+        JsonArray findings = security && !directoryOnly ? await Read("""
             select distinct finding.id,finding.title,finding.severity,finding.status,finding.summary,finding.last_seen_utc,finding.last_evidence_event_id as evidence_event_id
             from findings_active finding join finding_entities link on link.finding_id=finding.id where link.entity_id=@id
             order by finding.last_seen_utc desc nulls last,finding.id desc limit 20

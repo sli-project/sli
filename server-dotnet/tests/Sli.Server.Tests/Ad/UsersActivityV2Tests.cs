@@ -324,6 +324,9 @@ public sealed class UsersActivityV2Tests
         var result = Assert.Single(await AdJson.ReadAsync(db,
             AdAccountEvents.Source(config) + AdUserCard.ActivitySql, Ct, new[] { 4624, 4625 }, today.AddDays(-30),
             today, 1L, Sid, new[] { "test-user@example.test" }, "Asia/Bangkok"));
+        var page = Assert.Single(await AdJson.ReadAsync(db, AdUserCard.RecentSql(config), Ct,
+            new[] { 4624, 4625 }, today.AddDays(-30), today, 1L, Sid, new[] { "test-user@example.test" }));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(result.Text("timeline")!), JsonNode.Parse(page.Text("timeline")!)));
         var totals = JsonNode.Parse(result.Text("logon_totals")!)!;
         Assert.Equal(4, totals.Int("successes"));
         Assert.Equal(5, totals.Int("failures"));
@@ -347,6 +350,15 @@ public sealed class UsersActivityV2Tests
         Assert.Equal([1L], parsed.Domains);
         Assert.Equal(12L, parsed.Params.Int("entity_id"));
         Assert.True(AdReviewChecks.UsesAccountRows(parsed));
+
+        request.RouteValues["row"] = "12";
+        request.QueryString = new("?tab=all&domain=1&include_activity=recent");
+        var card = AdV2Endpoints.Parse(request, "ad.users.v2", "detail", [1, 2]);
+        Assert.Equal("12", card.Row);
+        Assert.Equal([1L], card.Domains);
+        Assert.Equal("recent", card.Params.Text("include_activity"));
+        request.QueryString = new("?tab=all&domain=1&include_activity=unknown");
+        Assert.Throws<AdInputException>(() => AdV2Endpoints.Parse(request, "ad.users.v2", "detail", [1, 2]));
 
         request.QueryString = new("?tab=all&domain=1&entity_id=12");
         Assert.Throws<AdInputException>(() => AdV2Endpoints.Parse(request, "ad.users.v2", "view", [1, 2]));

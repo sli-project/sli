@@ -78,12 +78,13 @@ public sealed class EntityDirectoryReader(IEntityReadStore store, IHostEnvironme
         limit @limit
         
         """;
-    public async Task<JsonObject> ReadAsync(int id, CancellationToken ct)
+    public async Task<JsonObject> ReadAsync(int id, CancellationToken ct, bool allowAlias = true)
     {
         if (!new FileAuditHookAdmission(host).Present("sli.ad")) throw new InvalidOperationException("plugin_not_installed");
         using var admission = AgentAssignmentPluginAdmission.Enter("sli.ad", Environment.GetEnvironmentVariable("SLI_PLUGIN_RUNTIME_DIR"), Environment.GetEnvironmentVariable("SLI_PLUGIN_LOCK_DIR"));
         var direct = await Context(id, ct);
         if (((JsonArray)direct["items"]!).Count > 0) { direct["ad_context_entity_id"] = id; direct["resolution"] = "shared_entity_id"; return direct; }
+        if (!allowAlias) return direct;
         var runtime = (await store.ReadAsync("""
             select entity.id,entity.domain_id,entity.natural_key,entity.display_name,details.attributes_json
             from entities_v2 entity left join entity_details_v2 details on details.entity_id=entity.id where entity.id=@id limit 1

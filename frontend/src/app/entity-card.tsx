@@ -140,13 +140,13 @@ export function EntityCardPage() {
     if (!computerPage) parameters.set("view", "card");
     return api.entityWorkspace(entityId, parameters, signal);
   }, enabled: !entityRequest.error, staleTime: 30_000, refetchOnWindowFocus: false, retry: computerPage ? false : undefined });
-  const object = useQuery({ queryKey: ["v4", "object", "entity", entityId], queryFn: () => api.v4Object("entity", entityId),
-    enabled: !entityRequest.error && (!computerPage || Boolean(detail.data) &&
-      (detail.data?.entity.type !== "ad_computer" || ["properties", "overview", "groups"].includes(requestedTab))),
+  const adCard = ["ad_user", "ad_computer", "ad_group", "group"].includes(detail.data?.entity.type ?? "");
+  const object = useQuery({ queryKey: ["v4", "object", "entity", entityId, ...(adCard ? ["directory"] : [])],
+    queryFn: () => api.v4Object("entity", entityId, adCard),
+    enabled: !entityRequest.error && Boolean(detail.data) && (!computerPage || ["properties", "overview", "groups"].includes(requestedTab)),
     staleTime: 30_000, refetchOnWindowFocus: false, retry: false });
   const serverTabs = new Set((object.data?.tabs ?? []).filter((tab) => tab.available).map((tab) => tab.id));
   const entityType = object.data?.object.object_type ?? detail.data?.entity.type ?? null;
-  const adCard = detail.data?.entity.type === "ad_user" || detail.data?.entity.type === "ad_computer";
   const tabs = TAB_ORDER.filter((tab) => (!SERVER_TABS.includes(tab) || serverTabs.has(tab)) && !entityTypeLacksTab(entityType, tab));
   const wanted = (TAB_ALIASES[requestedTab] ?? requestedTab) as TabId;
   const active: TabId = tabs.includes(wanted) || (object.isLoading && SERVER_TABS.includes(wanted)) ? wanted : "overview";
