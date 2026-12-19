@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
@@ -120,7 +121,7 @@ internal static class WorkstationControlsReader
         DateTimeOffset boundary,
         DateTimeOffset now,
         CancellationToken ct,
-        string? eventSql = null)
+        string? eventSql = null, string? collection = null)
     {
         var scope = WorkstationAgentScope.Build(facts, access, reportKey: WorkstationWorkspaceReader.Key, workspace: true);
         bool hasHardware = await TableExistsAsync(db, tx, "public.workstation_hardware_latest465", ct);
@@ -137,7 +138,7 @@ internal static class WorkstationControlsReader
         bool hasAdVersions = await TableExistsAsync(db, tx, "public.ad_context_entity_versions", ct);
         bool hasStationSummary = await TableExistsAsync(db, tx, "sli_plugin_workstations.station_summary", ct);
 
-        var stations = await LoadStationsAsync(db, tx, scope, domainId, hasHardware, hasDefender, hasAdVersions, hasStationSummary, ct);
+        var stations = await LoadStationsAsync(db, tx, scope, domainId, collection, hasHardware, hasDefender, hasAdVersions, hasStationSummary, ct);
         var stationById = stations.ToDictionary(s => s.Text("station_id")!, StringComparer.Ordinal);
         string[] stationKeys = stations.Select(s => s.Text("station_id")!).ToArray();
         Guid[] agentIds = stations
@@ -174,10 +175,10 @@ internal static class WorkstationControlsReader
             : (new List<JsonObject>(), new List<JsonObject>());
 
         var softwareChanges = hasSoftwareChanges
-            ? await LoadSoftwareChangesAsync(db, tx, stations, ct)
+            ? await LoadSoftwareChangesAsync(db, tx, stations, hasSoftwareScopes, ct)
             : [];
 
-        // Also match 4688 unsigned user-profile launches against unsigned_user / rmm / ai categories if present
+        // Also match 4688 user-profile launches against unsigned_user / rmm / ai categories if present
         var processHits = MatchProcessEvents(events, stationById, categories, exceptions);
         var allSoftwareHits = DeduplicateUnwantedHits(softwareHits.Concat(processHits), categories);
 
@@ -406,6 +407,7 @@ internal static class WorkstationControlsReader
         NpgsqlTransaction tx,
         WorkstationPredicate scope,
         long? domainId,
+        string? collection,
         bool hasHardware,
         bool hasDefender,
         bool hasAdVersions,
@@ -418,6 +420,12 @@ internal static class WorkstationControlsReader
         {
             predicate += " and (a.ad_domain_id=@domain_filter or a.outside_ad)";
             parameters.Add(new("domain_filter", domainId.Value));
+        }
+
+        if (collection is "enabled" or "disabled" or "unbound")
+        {
+            predicate += " and a.collection_state=@collection";
+            parameters.Add(new("collection", collection));
         }
 
         string hwSelect = hasHardware ? "hw.inventory as hw_inventory, hw.observed_at as hw_observed_at" : "null::jsonb as hw_inventory, null::timestamptz as hw_observed_at";
@@ -506,9 +514,9 @@ internal static class WorkstationControlsReader
         await using var cmd = new NpgsqlCommand("""
             select jsonb_build_object(
                 'category_id', category_id,
-                'display_name_en', display_name_en,
-                'display_name_ru', display_name_ru,
-                'severity', severity,
+                'display_name_en', case when category_id='unsigned_user' then 'Software in the user profile (AppData / Temp)' else display_name_en end,
+                'display_name_ru', case when category_id='unsigned_user' then 'ПО в профиле пользователя (AppData / Temp)' else display_name_ru end,
+                'severity', case when category_id='unsigned_user' then 'medium' else severity end,
                 'enabled', enabled,
                 'action_mode', action_mode,
                 'patterns', patterns,
@@ -657,6 +665,9 @@ internal static class WorkstationControlsReader
         return await Ws.Rows(cmd, ct);
     }
 
+    internal static string ProfileSeverity(string? signature) =>
+        signature?.Trim().ToLowerInvariant() is "unsigned" or "notsigned" or "invalid" or "hashmismatch" ? "high" : "medium";
+
     private static async Task<(List<JsonObject> Hits, List<JsonObject> Inventory)> LoadAndMatchFleetSoftwareAsync(
         NpgsqlConnection db,
         NpgsqlTransaction tx,
@@ -757,7 +768,8 @@ internal static class WorkstationControlsReader
                         ["category_id"] = cat.Id,
                         ["category_name_en"] = cat.NameEn,
                         ["category_name_ru"] = cat.NameRu,
-                        ["severity"] = cat.Severity,
+                        ["severity"] = cat.Id == "unsigned_user"
+                            ? ProfileSeverity(entry?.Text("signature_status") ?? entry?.Text("signature")) : cat.Severity,
                         ["matched_pattern"] = matched,
                         ["excepted"] = exception is not null,
                         ["exception_id"] = exception?["exception_id"]?.DeepClone(),
@@ -803,11 +815,14 @@ internal static class WorkstationControlsReader
         NpgsqlConnection db,
         NpgsqlTransaction tx,
         List<JsonObject> stations,
+        bool hasScopes,
         CancellationToken ct)
     {
         var scoped = ScopedSources(stations);
         if (scoped.Length == 0) return [];
-        await using var cmd = new NpgsqlCommand("""
+        string profileJoin = hasScopes
+            ? "left join public.workstation_software_scopes566 sc using(server_id, domain_id, source_id, scope)" : "";
+        await using var cmd = new NpgsqlCommand($$"""
             select jsonb_build_object(
                 'change_id', c.id::text,
                 'station_id', p.station_id,
@@ -818,11 +833,14 @@ internal static class WorkstationControlsReader
                 'new_version', c.after_entry->>'version',
                 'publisher', coalesce(c.after_entry->>'publisher', c.before_entry->>'publisher'),
                 'scope', c.scope,
+                'profile_name', {{(hasScopes ? "sc.profile_name" : "null::text")}},
                 'observed_at_utc', c.checked_at
             )::text
             from unnest(@servers::bigint[], @domains::bigint[], @sources::uuid[], @station_ids::text[], @station_names::text[])
                 as p(server_id, domain_id, source_id, station_id, station_name)
             join public.workstation_software_changes566 c using(server_id, domain_id, source_id)
+            {{profileJoin}}
+            where {{WorkstationSoftwareReader.VisibleChange}}
             order by c.checked_at desc
             limit 200
             """, db, tx);
@@ -903,10 +921,9 @@ internal static class WorkstationControlsReader
             .GroupBy(e => (e.Text("station_key")!, e.Text("category_id")!))
             .ToDictionary(g => g.Key, g => g.ToList());
 
-        // Events are newest first. Identical launches cannot add another hit,
-        // but a signed launch must not mask an older unsigned one.
-        var checkedPaths = new HashSet<(string Station, string Path, bool Signed)>();
-        var seen = new HashSet<(string Station, string Category, string Path)>();
+        // Keep a single hit per path, retaining explicit signature failures across launches.
+        var checkedPaths = new HashSet<(string Station, string Path, string Severity)>();
+        var seen = new Dictionary<(string Station, string Category, string Path), JsonObject>();
         var hits = new List<JsonObject>();
 
         foreach (var ev in events)
@@ -917,24 +934,33 @@ internal static class WorkstationControlsReader
             string? path = fields?.Text("NewProcessName");
             if (string.IsNullOrWhiteSpace(path)) continue;
             string? sig = fields?.Text("ProcessSignatureStatus");
-            bool signed = string.Equals(sig, "signed", StringComparison.OrdinalIgnoreCase);
-            if (!checkedPaths.Add((stationId, path, signed))) continue;
+            string severity = ProfileSeverity(sig);
+            if (!checkedPaths.Add((stationId, path, severity))) continue;
             string fileName = ExtractFileName(path);
 
             foreach (var cat in enabledCategories)
             {
-                if (cat.Id == "unsigned_user" && signed)
-                    continue;
                 string? matched = WorkstationUnwantedSoftwareMatcher.FindMatch(cat.Patterns, fileName, path);
                 if (matched is null) continue;
-                if (!seen.Add((stationId, cat.Id, path.ToLowerInvariant()))) continue;
+                var key = (stationId, cat.Id, path.ToLowerInvariant());
+                if (seen.TryGetValue(key, out var previous))
+                {
+                    if (cat.Id == "unsigned_user" && severity == "high" && previous.Text("severity") != "high")
+                    {
+                        previous["severity"] = severity;
+                        previous["entry_id"] = "4688:" + EventIdText(ev);
+                        previous["observed_at_utc"] = ev["time_created_utc"]?.DeepClone();
+                        previous["publisher"] = fields?.Text("ProcessSigner");
+                    }
+                    continue;
+                }
 
                 exByStationCat.TryGetValue((stationId, cat.Id), out var stationEx);
                 var exception = stationEx?.FirstOrDefault(e =>
                     WorkstationUnwantedSoftwareMatcher.MatchesException(e.Text("pattern") ?? "", matched, fileName, path));
 
                 stationById.TryGetValue(stationId, out var station);
-                hits.Add(new JsonObject
+                var hit = new JsonObject
                 {
                     ["station_id"] = stationId,
                     ["station_name"] = station?["display_name"]?.DeepClone() ?? station?["host_name"]?.DeepClone(),
@@ -942,18 +968,20 @@ internal static class WorkstationControlsReader
                     ["entry_id"] = "4688:" + EventIdText(ev),
                     ["name"] = fileName,
                     ["version"] = null,
-                    ["publisher"] = sig,
+                    ["publisher"] = fields?.Text("ProcessSigner"),
                     ["location"] = path,
                     ["category_id"] = cat.Id,
                     ["category_name_en"] = cat.NameEn,
                     ["category_name_ru"] = cat.NameRu,
-                    ["severity"] = cat.Severity,
+                    ["severity"] = cat.Id == "unsigned_user" ? severity : cat.Severity,
                     ["matched_pattern"] = matched,
                     ["excepted"] = exception is not null,
                     ["exception_id"] = exception?["exception_id"]?.DeepClone(),
                     ["source_type"] = "process",
                     ["observed_at_utc"] = ev["time_created_utc"]?.DeepClone(),
-                });
+                };
+                seen.Add(key, hit);
+                hits.Add(hit);
             }
         }
         return hits;
@@ -1464,7 +1492,35 @@ internal static class WorkstationControlsReader
         return !remainder.Contains('\\');
     }
 
-    private static List<JsonObject> BuildRemoteSessions(
+    private static bool IsRemoteSource(string? address, string? host, JsonObject? station)
+    {
+        string? source = string.IsNullOrWhiteSpace(address) || address == "-" ? host : address;
+        if (string.IsNullOrWhiteSpace(source)) return false;
+        source = source.Trim().TrimStart('\\').TrimEnd('.');
+        if (IPAddress.TryParse(source, out var ip))
+        {
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            return !IPAddress.IsLoopback(ip) && !ip.Equals(IPAddress.Any) && !ip.Equals(IPAddress.IPv6Any)
+                && !ip.Equals(IPAddress.Broadcast)
+                && !ip.ToString().Equals(station?.Text("ip_address"), StringComparison.OrdinalIgnoreCase);
+        }
+        string name = source.Split('.', 2)[0];
+        return name.Length > 0 && name != "-" && !name.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            && !name.Equals(station?.Text("host_name")?.Split('.', 2)[0], StringComparison.OrdinalIgnoreCase)
+            && !name.Equals(station?.Text("display_name")?.Split('.', 2)[0], StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsRemoteTransition(JsonObject ev, JsonObject? station)
+    {
+        var fields = ev["fields"];
+        string? kind = fields.Text("SessionKind");
+        if (string.Equals(kind, "console", StringComparison.OrdinalIgnoreCase)) return false;
+        return string.Equals(kind, "rdp", StringComparison.OrdinalIgnoreCase)
+            || IsRemoteSource(ev["method"]?["$principals"].Text("ClientAddress") ?? fields.Text("ClientAddress"),
+                ev.Text("source"), station);
+    }
+
+    internal static List<JsonObject> BuildRemoteSessions(
         List<JsonObject> events,
         Dictionary<string, JsonObject> stationById,
         DateTimeOffset now)
@@ -1476,7 +1532,7 @@ internal static class WorkstationControlsReader
         {
             int kind = (int)Ws.Number(ev, "event_kind");
             string stationId = ev.Text("station_id")!;
-            if (kind == 4779)
+            if (kind == 4779 && IsRemoteTransition(ev, stationById.GetValueOrDefault(stationId)))
                 disconnectedStations.Add(stationId);
             else if (kind == 4634)
             {
@@ -1502,16 +1558,28 @@ internal static class WorkstationControlsReader
             var observedAt = Ws.Time(ev.Text("time_created_utc"));
             bool recent = now - observedAt <= TimeSpan.FromHours(2);
 
-            if (kind == 4624)
+            string? address = principals?.Text("IpAddress") ?? fields?.Text("IpAddress");
+            string? sourceHost = principals?.Text("WorkstationName") ?? principals?.Text("Workstation")
+                ?? fields?.Text("WorkstationName");
+            if (string.IsNullOrWhiteSpace(sourceHost) || sourceHost == "-") sourceHost = ev.Text("source");
+            string? source = string.IsNullOrWhiteSpace(address) || address == "-" ? ev.Text("source") : address;
+            if (IPAddress.TryParse(source, out _)) address = source;
+            if (kind is 4624 or 4625)
             {
-                string? logonType = outcome?.Text("LogonType") ?? ev["method"]?.Text("LogonType") ?? fields?.Text("LogonType");
-                if (logonType != "10") continue;
+                string? logonType = (outcome?["LogonType"] ?? ev["method"]?["LogonType"] ?? fields?["LogonType"])?.ToString();
+                bool network = logonType == "3";
+                if (network ? !IsRemoteSource(address, sourceHost, station) : logonType != "10") continue;
+                string? user = principals?.Text("TargetUserName") ?? ev.Text("target") ?? ev.Text("actor");
+                if (kind == 4625)
+                {
+                    sessions.Add(SessionRow(stationId, stationName, network ? "network_failed" : "rdp_failed", kind,
+                        user, source, network ? "Network sign-in failed" : "RDP sign-in failed",
+                        null, null, ev["time_created_utc"], false, sourceHost: sourceHost));
+                    continue;
+                }
                 string? sessionId = NormalizeHexId(fields?.Text("TargetLogonId") ?? fields?.Text("LogonId"));
                 if (sessionId == "0x0") sessionId = null;
-                string? sourceHost = principals?.Text("WorkstationName") ?? principals?.Text("Workstation")
-                    ?? fields?.Text("WorkstationName") ?? ev.Text("source");
-
-                bool active = recent && !disconnectedStations.Contains(stationId);
+                bool active = recent && (network || !disconnectedStations.Contains(stationId));
                 long? durationSec = null;
                 if (sessionId is not null && logoffsBySession.TryGetValue((stationId, sessionId), out var logoffs))
                 {
@@ -1523,25 +1591,13 @@ internal static class WorkstationControlsReader
                     }
                 }
 
-                sessions.Add(SessionRow(stationId, stationName, "rdp", 4624,
-                    principals?.Text("TargetUserName") ?? ev.Text("target") ?? ev.Text("actor"),
-                    principals?.Text("IpAddress") ?? ev.Text("source"),
-                    "RDP LogonType 10", null, null, ev["time_created_utc"], active,
+                sessions.Add(SessionRow(stationId, stationName, network ? "network" : "rdp", kind, user,
+                    source, network ? "Network sign-in" : "RDP sign-in", null, null, ev["time_created_utc"], active,
                     sessionId, durationSec, sourceHost));
-            }
-            else if (kind == 4625)
-            {
-                string? logonType = outcome?.Text("LogonType") ?? ev["method"]?.Text("LogonType") ?? fields?.Text("LogonType");
-                string? sourceHost = principals?.Text("WorkstationName") ?? principals?.Text("Workstation")
-                    ?? fields?.Text("WorkstationName") ?? ev.Text("source");
-                sessions.Add(SessionRow(stationId, stationName, "rdp_failed", 4625,
-                    principals?.Text("TargetUserName") ?? ev.Text("target") ?? ev.Text("actor"),
-                    principals?.Text("IpAddress") ?? ev.Text("source"),
-                    logonType is not null ? $"Failed Logon (Type {logonType})" : "Failed Logon",
-                    null, null, ev["time_created_utc"], false, null, null, sourceHost));
             }
             else if (kind is 4778 or 4779)
             {
+                if (!IsRemoteTransition(ev, station)) continue;
                 string sessionKind = fields?.Text("SessionKind") ?? "rdp";
                 sessions.Add(SessionRow(stationId, stationName, kind == 4778 ? "rdp_reconnect" : "rdp_disconnect", kind,
                     principals?.Text("AccountName") ?? ev.Text("actor"),
@@ -1550,17 +1606,18 @@ internal static class WorkstationControlsReader
             }
             else if (kind is 5140 or 5145)
             {
+                if (!IsRemoteSource(address, sourceHost, station)) continue;
                 string? share = fields?.Text("ShareName") ?? ev.Text("target");
                 sessions.Add(SessionRow(stationId, stationName, "smb", kind,
                     principals?.Text("SubjectUserName") ?? ev.Text("actor"),
-                    principals?.Text("IpAddress") ?? ev.Text("source"),
+                    source,
                     "SMB Share Access", null, share, ev["time_created_utc"], recent));
             }
             else if (kind == 4688)
             {
                 string? proc = fields?.Text("NewProcessName");
                 if (string.IsNullOrWhiteSpace(proc)) continue;
-                string lower = proc.ToLowerInvariant();
+                string lower = ExtractFileName(proc).ToLowerInvariant();
                 if (lower.Contains("wsmprovhost", StringComparison.Ordinal) || lower.Contains("winrshost", StringComparison.Ordinal))
                 {
                     sessions.Add(SessionRow(stationId, stationName, "winrm", 4688,
@@ -1568,7 +1625,9 @@ internal static class WorkstationControlsReader
                         ev.Text("source"),
                         "WinRM Remote Host", proc, null, ev["time_created_utc"], recent));
                 }
-                else if (RmmKeywords.Any(k => lower.Contains(k, StringComparison.Ordinal)))
+                else if (lower.EndsWith(".exe", StringComparison.Ordinal)
+                    && RmmKeywords.Any(k => lower.StartsWith(k + ".", StringComparison.Ordinal)
+                        || lower.StartsWith(k + "_", StringComparison.Ordinal) || lower.StartsWith(k + "-", StringComparison.Ordinal)))
                 {
                     sessions.Add(SessionRow(stationId, stationName, "rmm", 4688,
                         principals?.Text("SubjectUserName") ?? ev.Text("actor"),

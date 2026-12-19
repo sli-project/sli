@@ -505,7 +505,6 @@ export function WorkstationControlsTab({
                                     <th>{t("workstations.workspace.account")}</th>
                                     <th>{t("workstations.activity.program")}</th>
                                     <th>{t("workstations.workspace.source_file")}</th>
-                                    <th>{t("workstations.workspace.event_code")}</th>
                                     <th>{t("workstations.workspace.result")}</th>
                                   </tr>
                                 </thead>
@@ -524,7 +523,6 @@ export function WorkstationControlsTab({
                                         <td>{ev.actor || "—"}</td>
                                         <td className="sli-ws-mono">{ev.process_name || "—"}</td>
                                         <td className="sli-ws-mono">{ev.file_path || ev.path}</td>
-                                        <td className="sli-ws-mono">{ev.event_kind}</td>
                                         <td className="sli-ws-nowrap">{folderEventOutcomeLabel(ev.outcome)}</td>
                                       </tr>
                                     );
@@ -576,7 +574,7 @@ export function WorkstationControlsTab({
                       <div className="sli-ws-muted sli-ws-text-xs">{categoryActionModeLabel(cat.action_mode)}</div>
                     </td>
                     <td>
-                      {canMutate ? (
+                      {canMutate && cat.category_id !== "unsigned_user" ? (
                         <button
                           type="button"
                           className="sli-ws-sev-btn"

@@ -86,11 +86,13 @@ internal static class WorkstationSoftwareReader
         ), station_rows as (
 
         """;
-    private const string CurrentRows = """
+    internal const string VisibleChange =
+        "lower(trim(coalesce(c.after_entry->>'name', c.before_entry->>'name', ''))) <> 'sli agent .net'";
+    private const string CurrentRows = $"""
         select e.scope,e.entry_id,e.entry,c.id,c.kind,c.before_entry,c.after_entry,c.reviewed_at,c.reviewed_by,
             c.previous_at,c.checked_at
         from public.workstation_software_entries566 e
-        left join public.workstation_software_changes566 c on c.id=e.latest_change
+        left join public.workstation_software_changes566 c on c.id=e.latest_change and {VisibleChange}
             and (c.server_id,c.domain_id,c.source_id,c.scope,c.entry_id)=(e.server_id,e.domain_id,e.source_id,e.scope,e.entry_id)
         where e.server_id=@server and e.domain_id=@domain and e.source_id=@source
         """;
@@ -98,9 +100,8 @@ internal static class WorkstationSoftwareReader
         select c.scope,c.entry_id,coalesce(c.after_entry,c.before_entry) as entry,c.id,c.kind,c.before_entry,c.after_entry,
             c.reviewed_at,c.reviewed_by,c.previous_at,c.checked_at
         from public.workstation_software_changes566 c
-        where c.server_id=@server and c.domain_id=@domain and c.source_id=@source and
-
-        """;
+        where c.server_id=@server and c.domain_id=@domain and c.source_id=@source
+        """ + " and " + VisibleChange + " and ";
     private const string LatestChanges = Changes + "c.checked_at=(select compared_at from latest)";
     private const string OpenChanges = Changes + "c.reviewed_at is null";
     private const string Result = """
