@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using Sli.Agent.Core;
 
@@ -15,7 +16,51 @@ internal static class WindowsSmbAuditSettings
         _ => null
     };
 
-    internal static int Read(string name) => RunAsync(Script(name, null, null)).GetAwaiter().GetResult();
+    private const string ConfigurationClass = "MSFT_SmbServerConfiguration";
+
+    // Ask WMI directly. Loading the SmbShare module writes hundreds of script-block
+    // events (4104) into the PowerShell log that SLI collects from this controller.
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    internal static int Read(string name)
+    {
+        var property = Property(name) ?? throw new NotSupportedException();
+        var held = new List<object>();
+        dynamic Hold(object? item)
+        {
+            if (item is null) throw new NotSupportedException();
+            held.Add(item);
+            return item;
+        }
+        try
+        {
+            var locator = Hold(Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator")!));
+            var service = Hold(locator.ConnectServer(".", @"root\Microsoft\Windows\SMB"));
+            // EPA has a documented audit policy but no supported writer in SLI.
+            if (name != DcAuthSmbSettings.Spn)
+            {
+                var definition = Hold(service.Get(ConfigurationClass));
+                var method = Hold(Hold(definition.Methods_).Item("SetConfiguration"));
+                Hold(Hold(Hold(method.InParameters).Properties_).Item(property));
+            }
+            var result = Hold(service.ExecMethod(ConfigurationClass, "GetConfiguration"));
+            var output = Hold(Hold(Hold(result.Properties_).Item("Output")).Value);
+            object? value = Hold(Hold(output.Properties_).Item(property)).Value;
+            return value is bool enabled ? enabled ? 1 : 0 : throw new NotSupportedException();
+        }
+        catch (COMException error) when (error.HResult is unchecked((int)0x80041003) or unchecked((int)0x80070005))
+        {
+            throw new UnauthorizedAccessException();
+        }
+        catch (COMException error)
+        {
+            throw new NotSupportedException("agent_smb_setting_unavailable", error);
+        }
+        finally
+        {
+            for (int index = held.Count - 1; index >= 0; index--)
+                if (Marshal.IsComObject(held[index])) Marshal.ReleaseComObject(held[index]);
+        }
+    }
 
     internal static void Write(string name, int expected, int value)
     {
@@ -24,22 +69,15 @@ internal static class WindowsSmbAuditSettings
     }
 
     // The only substitutions are a locally selected property and two boolean literals.
-    internal static string Script(string name, int? expected, int? target)
+    internal static string Script(string name, int expected, int target)
     {
         var property = Property(name) ?? throw new NotSupportedException();
         const string setup = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; ";
         string read = $"$cfg=SmbShare\\Get-SmbServerConfiguration; $p=$cfg.PSObject.Properties['{property}']; "
             + "if ($null -eq $p -or $p.Value -isnot [bool]) { 'unavailable'; exit }; ";
-        if (expected is null && target is null)
-        {
-            // EPA has a documented audit policy but no supported writer in SLI.
-            if (name != DcAuthSmbSettings.Spn)
-                read = $"$cmd=Get-Command 'SmbShare\\Set-SmbServerConfiguration'; if (!$cmd.Parameters.ContainsKey('{property}')) {{ 'unavailable'; exit }}; " + read;
-            return setup + "try { " + read + "if ($p.Value) { '1' } else { '0' } }" + ErrorStatus;
-        }
         if (name == DcAuthSmbSettings.Spn || expected is not (0 or 1) || target is not (0 or 1))
             throw new NotSupportedException();
-        static string Boolean(int? value) => value == 1 ? "$true" : "$false";
+        static string Boolean(int value) => value == 1 ? "$true" : "$false";
         return setup + "try { " + read + $"if ($p.Value -ne {Boolean(expected)}) {{ 'conflict'; exit }}; "
             + $"SmbShare\\Set-SmbServerConfiguration -{property} {Boolean(target)} -Confirm:$false; "
             + read + "if ($p.Value) { '1' } else { '0' } }" + ErrorStatus;

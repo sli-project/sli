@@ -20,6 +20,16 @@ function mount() {
   render(<QueryClientProvider client={new QueryClient()}><ActionJournalPage/></QueryClientProvider>);
 }
 
+it("localizes generated notification rule names and preserves administrator names", async () => {
+  vi.spyOn(api, "actionJournal").mockResolvedValue({ items: [
+    { ...row, object_kind: "notification_migrated_rule", object_name: "SLI failures · telegram" },
+    { ...row, id: 2, object_kind: "notification_rule", object_name: "Ops team" },
+  ], actors: [], more: false });
+  mount();
+  expect(await screen.findByText(t("notify.failures") + " · Telegram")).toBeTruthy();
+  expect(screen.getByText("Ops team")).toBeTruthy();
+});
+
 it("expands only the selected row, summarizes changes and escapes untrusted data", async () => {
   const query = vi.spyOn(api, "actionJournal").mockResolvedValue({ items: [row], actors: [row.actor_name], more: false });
   mount();

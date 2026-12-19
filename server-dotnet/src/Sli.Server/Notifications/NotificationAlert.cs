@@ -27,36 +27,49 @@ internal static class NotificationAlert
     }
 
     internal static async Task<string> FormatAsync(NpgsqlConnection db, NpgsqlTransaction tx, NotificationJob job,
-        string baseUrl, ProblemAccess? access, TelegramSettings? telegram, CancellationToken ct)
+        string baseUrl, ProblemAccess? access, TelegramSettings? telegram, CancellationToken ct) =>
+        (await RenderAsync(db, tx, job, baseUrl, access, telegram, ct)).Text;
+
+    internal static async Task<(string Text, bool Custom)> RenderAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+        NotificationJob job, string baseUrl, ProblemAccess? access, TelegramSettings? telegram, CancellationToken ct)
     {
         if (job.Digest.Length > 0)
         {
             var lines = new List<string>();
+            bool custom = false;
+            int budget = (NotificationTemplate.Limit - 2 * job.Digest.Length) / (job.Digest.Length + 1);
             foreach (var member in job.Digest.Prepend(job with { Digest = [] }))
             {
-                string text = await FormatAsync(db, tx, member, baseUrl, access, telegram, ct);
-                lines.Add(NotificationMessage.Line(text.Split('\n')[0], 320) + "\n" + text.Split('\n')[^1]);
+                var rendered = await RenderAsync(db, tx, member, baseUrl, access, telegram, ct);
+                custom |= rendered.Custom;
+                string[] parts = rendered.Text.Split('\n');
+                lines.Add(rendered.Custom ? NotificationTemplate.Bound(rendered.Text, budget) :
+                    NotificationMessage.Line(parts[0], 320) + "\n" + parts[^1]);
             }
-            return string.Join("\n\n", lines);
+            return (NotificationTemplate.Bound(string.Join("\n\n", lines)), custom);
         }
-        if (job.Kind == "report_schedule") return NotificationMessage.Format(job, baseUrl, null, null);
+        if (job.Kind == "report_schedule") return (NotificationMessage.Format(job, baseUrl, null, null), false);
 
         string language = await NotificationLanguages.ReadAsync(db, tx, job.Recipient, telegram, ct);
-        if (job.Kind == "test_problem") return NotificationMessage.Format(job, baseUrl, null, null, language);
-        if (job.Kind == "system_status")
-        {
-            await using var status = new NpgsqlCommand("""
-                select system_status from public.notification_outbox
-                where id=@job and lease_token=@lease and object_kind='system_status'
-                """, db, tx);
-            status.Parameters.AddWithValue("job", job.Id);
-            status.Parameters.AddWithValue("lease", job.Lease);
-            if (await status.ExecuteScalarAsync(ct) is not string raw) throw new FormatException();
-            return NotificationMessage.Format(job, baseUrl, JsonNode.Parse(raw)!.AsObject(), null, language);
-        }
+        if (job.Kind == "test_problem") return (NotificationMessage.Format(job, baseUrl, null, null, language), false);
+        var (finding, zone, resumed) = job.Kind == "system_status"
+            ? (await StatusAsync(db, tx, job, ct), null, false)
+            : await LoadAsync(db, tx, job, access, ct);
+        string? template = await NotificationTemplate.ReadAsync(db, tx, finding, language, ct);
+        string text = NotificationMessage.Format(job with { Resumed = resumed }, baseUrl, finding, access, language, zone, template);
+        return (NotificationTemplate.Bound(text), template is not null);
+    }
 
-        var (finding, zone, resumed) = await LoadAsync(db, tx, job, access, ct);
-        return NotificationMessage.Format(job with { Resumed = resumed }, baseUrl, finding, access, language, zone);
+    internal static async Task<JsonObject> StatusAsync(NpgsqlConnection db, NpgsqlTransaction tx, NotificationJob job, CancellationToken ct)
+    {
+        await using var status = new NpgsqlCommand("""
+            select system_status from public.notification_outbox
+            where id=@job and lease_token=@lease and object_kind='system_status'
+            """, db, tx);
+        status.Parameters.AddWithValue("job", job.Id);
+        status.Parameters.AddWithValue("lease", job.Lease);
+        if (await status.ExecuteScalarAsync(ct) is not string raw) throw new FormatException();
+        return JsonNode.Parse(raw)!.AsObject();
     }
 
     internal static async Task<(JsonObject Finding, TimeZoneInfo? Zone, bool Resumed)> LoadAsync(
@@ -77,7 +90,8 @@ internal static class NotificationAlert
                     having count(distinct ip_address)=1) as source_address,
                 public.notification_server_zone(),
                 delivery.data->>'evidence_at',coalesce((delivery.data->>'resumed')::boolean,false),
-                kerberos.facts,coalesce((delivery.data->>'severity_raised')::boolean,false)
+                kerberos.facts,coalesce((delivery.data->>'severity_raised')::boolean,false),
+                (select min(hostname) from events where hostname not in ('','-') having count(distinct hostname)=1)
             from alert cross join lateral jsonb_to_record(finding) as f(id bigint,rule_code text)
             cross join delivery
             left join lateral (
@@ -112,6 +126,7 @@ internal static class NotificationAlert
         job = job with { Resumed = rows.GetBoolean(6) };
         if (!rows.IsDBNull(7)) finding["presentation_facts"] = JsonNode.Parse(rows.GetString(7));
         finding["severity_raised"] = rows.GetBoolean(8);
+        if (!rows.IsDBNull(9)) finding["controller"] = rows.GetString(9);
         await rows.DisposeAsync();
         string rule = ProblemJson.Text(finding["rule_code"]);
         if (ProblemPresentation.IsSigmaProcessFinding(rule))

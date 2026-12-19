@@ -221,6 +221,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                        to_regprocedure('public.password_threshold_pass539(jsonb,text,timestamptz,boolean)') is not null as windowed,
                        to_regclass('public.failed_logon_cleanup535') is not null as failed_logon_counts,
                        to_regprocedure('public.ntlm_history620(jsonb,text[],timestamptz,timestamptz,bigint,boolean,text[],bigint)') is not null as ntlm,
+                       to_regprocedure('public.ntlm_resume702(jsonb,boolean)') is not null as ntlm_pages,
                        to_regprocedure('public.verify_password_success574(bigint,jsonb)') is not null as standalone_success
                 """, ct)).Single();
             bool batched = schema.Flag("batched"), lanes = schema.Flag("lanes");
@@ -233,6 +234,14 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     await tx.CommitAsync(ct);
                     return 0;
                 }
+            }
+            JsonObject? progress = null;
+            if (rule == PasswordAttacks.Spray && schema.Flag("ntlm_pages"))
+            {
+                progress = (await sql.Rows("select * from public.ntlm_resume702(@scope,@live)", ct,
+                    ("scope", scope.Document), ("live", live))).Single();
+                if (progress["pass_at"] is { } passAt) now = D.Time(passAt);
+                await sql.Execute("savepoint ntlm_pass", ct);
             }
             (string, object?)[] passArgs = [("scope", scope.Document), ("rule", rule), ("now", now)];
             string passQuery = windowed ? "select * from public.password_threshold_pass539(@scope,@rule,@now,@live)"
@@ -322,8 +331,12 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     ("scope", scope.Document), ("rule", rule), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds))))
                     .ToDictionary(row => D.Text(row["entity_key"]), row => PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject()) with
                     { ClosedAt = row["closed_at"] is { } closed ? D.Time(closed) : null });
-                if (ntlm && freshIds is not null)
-                    await PasswordAttacks.WarmNtlm(sql, scope, policy, rows, freshIds, active, Math.Max(end, cursor), live, ct);
+                if (ntlm && freshIds is not null && !await PasswordAttacks.WarmNtlm(sql, scope, policy, rows,
+                    freshIds, active, Math.Max(end, cursor), live, ct, progress, now))
+                {
+                    await tx.CommitAsync(ct);
+                    return 0;
+                }
                 var successes = new List<JsonObject>();
                 var ntlmStates = new Dictionary<string, JsonObject>();
                 var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now,
@@ -379,6 +392,8 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     }
                 }
             }
+            if (progress?["page"] is not null)
+                await PasswordAttacks.ClearNtlmPages(sql, scope, live, ct);
             if (live && (windows.Count > 0 || windowed && pass.Flag("advanced")))
                 await sql.Execute("select public.complete_password_threshold_live519(@scope,@rule,@end)", ct,
                     ("scope", scope.Document), ("rule", rule), ("end", end));

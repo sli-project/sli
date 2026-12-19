@@ -45,7 +45,9 @@ public sealed class StorageLifecycleTests
         public Task<bool> TryLockAsync(string name, CancellationToken ct) => Task.FromResult(ProcessLock);
         public Task EnsureLocksAsync(CancellationToken ct) { if (LostLock) throw new LifecycleBlocked("storage_lifecycle_lock_lost"); return Task.CompletedTask; }
         public Task ReleaseLockAsync(string name, CancellationToken ct) => Task.CompletedTask;
+        internal int FailedBeats;
         public Task HeartbeatAsync(string status, string phase, int interval, JsonObject details, CancellationToken ct) {
+            if (status != "starting" && FailedBeats > 0) throw FailedBeats-- % 2 == 0 ? new Npgsql.NpgsqlException("synthetic connection failure") : new InvalidOperationException("synthetic failure");
             Beats.Add((status, phase, interval, (JsonObject)details.DeepClone())); return Task.CompletedTask;
         }
         public Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct,
@@ -363,6 +365,43 @@ public sealed class StorageLifecycleTests
             await stop.CancelAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
         }
+    }
+    [Fact]
+    public async Task Failed_heartbeats_are_retried_and_do_not_stop_retention()
+    {
+        using var state = new State();
+        var ct = TestContext.Current.CancellationToken;
+        var session = new Session { FailedBeats = 2 };
+        var batches = Channel.CreateUnbounded<TaskCompletionSource<JsonObject>>();
+        session.Inbox = stop =>
+        {
+            var batch = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Assert.True(batches.Writer.TryWrite(batch));
+            return batch.Task.WaitAsync(stop);
+        };
+        var ticks = Channel.CreateUnbounded<TaskCompletionSource>();
+        var worker = new StorageLifecycleWorker(session, state.Files, () => Now, heartbeatDelay: (_, stop) =>
+        {
+            var tick = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Assert.True(ticks.Writer.TryWrite(tick));
+            return tick.Task.WaitAsync(stop);
+        });
+        var run = worker.RunAsync(new(Once: true), _ => { }, ct);
+        (await batches.Reader.ReadAsync(ct)).SetResult(Session.Page("last_scanned_packet_id", Guid.NewGuid(), "partial"));
+        var last = await batches.Reader.ReadAsync(ct);
+        var pulse = await ticks.Reader.ReadAsync(ct);
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            pulse.SetResult();
+            pulse = await ticks.Reader.ReadAsync(ct);
+        }
+        // Two failed attempts, then the same progress is published.
+        Assert.Equal(0, session.FailedBeats);
+        Assert.Equal(["starting", "running"], session.Beats.Select(beat => beat.Status));
+        session.FailedBeats = 1;
+        last.SetResult(Session.Page("last_scanned_packet_id", Guid.NewGuid()));
+        Assert.Equal(0, await run);
+        Assert.Contains("partitions", session.Phases);
     }
     [Fact]
     public async Task Shutdown_cancels_pending_partition_work_without_writing_success()

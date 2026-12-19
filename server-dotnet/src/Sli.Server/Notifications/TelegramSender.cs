@@ -6,7 +6,7 @@ namespace Sli.Server.Notifications;
 
 public sealed class TelegramSender(IHttpClientFactory clients,TelegramRequestState state)
 {
-    public async Task<TelegramOutcome> SendAsync(TelegramSettings settings,string text,CancellationToken ct)
+    public async Task<TelegramOutcome> SendAsync(TelegramSettings settings,string text,CancellationToken ct,bool custom=false)
     {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
         state.Begin(settings.Proxy,deadline);
@@ -14,8 +14,12 @@ public sealed class TelegramSender(IHttpClientFactory clients,TelegramRequestSta
             using var request=new HttpRequestMessage(HttpMethod.Post,$"https://api.telegram.org/bot{settings.Token}/sendMessage");
             request.Version=HttpVersion.Version11;request.VersionPolicy=HttpVersionPolicy.RequestVersionExact;
             request.Headers.ConnectionClose=true;
-            // Telegram renders this as plain text when parse_mode is omitted.
-            request.Content=JsonContent.Create(new { chat_id=settings.Chat,text,link_preview_options=new {is_disabled=true},protect_content=true });
+            text = NotificationTemplate.Bound(text);
+            // Escape after truncation so an HTML entity can never be split. Markdown is inert in HTML mode.
+            request.Content = custom
+                ? JsonContent.Create(new { chat_id=settings.Chat, text=WebUtility.HtmlEncode(text), parse_mode="HTML",
+                    link_preview_options=new {is_disabled=true}, protect_content=true })
+                : JsonContent.Create(new { chat_id=settings.Chat,text,link_preview_options=new {is_disabled=true},protect_content=true });
             using var response=await clients.CreateClient("notification-telegram").SendAsync(request,HttpCompletionOption.ResponseHeadersRead,deadline.Token);
             if((int)response.StatusCode is >=300 and <400)return new("telegram_rejected");
             int retry=0;
