@@ -68,6 +68,7 @@ internal static class AdInfrastructure
     {
         ("domain", "ldap_signing_requirement" or "ldap_channel_binding_requirement") when attrs.Text("ldap_policy_dc") is not null => "registry",
         ("domain_controller", "dc_patch") => "registry",
+        ("domain_controller", "spooler_state") => "service_manager",
         ("replication_link", _) or ("domain_controller", "replication_state") => "replication_neighbors",
         ("domain_controller", _) when attrs.Text("dc_diagnostic_source") == "windows_dc" => field switch
         {
@@ -149,6 +150,14 @@ internal static class AdInfrastructure
         return lowestMaximum < 7 && maximums.Contains(10) ? null : lowestMaximum;
     }
 
+    private static string DayForm(long days) => (days % 100, days % 10) switch
+    {
+        (>= 11 and <= 14, _) => "",
+        (_, 1) => "_one",
+        (_, >= 2 and <= 4) => "_few",
+        _ => ""
+    };
+
     static void AddFinding(JsonObject row, JsonObject attrs, JsonObject messages, int maxAgeDays, int? functionalLevel, string? kb)
     {
         string control = row.Text("control_id")!;
@@ -197,6 +206,7 @@ internal static class AdInfrastructure
         {
             string variant = (control, field) switch
             {
+                ("domain.krbtgt", "finding") => DayForm(row.Int("actual_value")),
                 ("dc.dns", "finding" or "action") when !dnsDomainKnown => "_without_domain",
                 ("domain.ldap_signing" or "domain.ldap_channel_binding", "finding") when string.IsNullOrWhiteSpace(ldapController) => "_without_controller",
                 ("password.lockout_threshold", "finding" or "threat") when disabled => "_disabled",
@@ -208,6 +218,26 @@ internal static class AdInfrastructure
             messages[field] = message;
             row[field] = message["text"]!.DeepClone();
         }
+    }
+
+    static void CertificateTemplateChecks(JsonObject attrs)
+    {
+        if (attrs["publishing_cas"] is not JsonArray { Count: > 0 }) return;
+        if (attrs["write_trustees"] is JsonArray { Count: > 0 } writers)
+            attrs["esc4"] = TextValue(writers);
+        if (attrs["enroll_trustees"] is not JsonArray { Count: > 0 } enrollees ||
+            attrs["extended_key_usage"] is not JsonArray usages) return;
+
+        string? trustees = TextValue(enrollees);
+        bool unrestricted = usages.Count == 0 || usages.Any(oid => oid?.ToString() == "2.5.29.37.0");
+        bool clientAuth = unrestricted || usages.Any(oid => oid?.ToString() is
+            "1.3.6.1.5.5.7.3.2" or "1.3.6.1.4.1.311.20.2.2" or "1.3.6.1.5.2.3.4");
+        if (clientAuth && (attrs.Int("certificate_name_flags") & 1) != 0 &&
+            attrs["enrollment_flags"] is not null && (attrs.Int("enrollment_flags") & 2) == 0 &&
+            attrs["ra_signatures"] is not null && attrs.Int("ra_signatures") == 0)
+            attrs["esc1"] = trustees;
+        if (unrestricted) attrs["esc2"] = trustees;
+        if (usages.Any(oid => oid?.ToString() == "1.3.6.1.4.1.311.20.2.1")) attrs["esc3"] = trustees;
     }
 
     public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters, int? passwordMaxAgeDays = null,
@@ -233,6 +263,7 @@ internal static class AdInfrastructure
         foreach (var entity in entities)
         {
             var record = JsonNode.Parse(entity.Text("record")!)!; var attrs = record["attributes"]!.AsObject(); string kind = entity.Text("entity_type")!;
+            if (kind == "certificate_template") CertificateTemplateChecks(attrs);
             if (kind == "ad_computer") {if(entity.Text("source_section")!="domain_health"||attrs.Text("infrastructure_role")!="domain_controller")continue;kind="domain_controller";}
             const string ntds = "CN=NTDS Settings,CN=";
             string? dcHost = kind == "domain_controller" && attrs.Text("distinguished_name") is { } dn
@@ -258,6 +289,9 @@ internal static class AdInfrastructure
                 };
                 string qualification = template.Text("authority") == "not_defined" ? "policy_not_defined" : field switch
                 {
+                    "krbtgt_password_days" => int.TryParse(value, out int age) && age >= 0
+                        ? age > 180 ? "failed" : "passed" : "not_evaluated",
+                    "spooler_state" => value switch { "running" => "failed", "stopped" => "passed", _ => "not_evaluated" },
                     "dc_patch" => patch.Result,
                     "ldap_signing_requirement" => value == "require_signing" ? "passed" : value == "not_required" ? "failed" : "not_evaluated",
                     "ldap_channel_binding_requirement" => value == "always" ? "passed" : value is "when_supported" or "never" ? "failed" : "not_evaluated",
@@ -287,6 +321,8 @@ internal static class AdInfrastructure
                 }
                 row["row_id"] = entity.Int("entity_id").ToString(CultureInfo.InvariantCulture) + ":" + template.Text("control_id");
                 foreach (string key in new[] { "entity_id", "domain_id", "domain_name", "source_section", "observed_at_utc" }) row[key] = entity[key]?.DeepClone();
+                if (field is "krbtgt_password_days" or "spooler_state")
+                    row["observed_at_utc"] = entity[field + "_at"]?.DeepClone();
                 if (field == "dc_patch" && entity["dc_patch_checked_at"] is { } checkedAt) row["observed_at_utc"] = checkedAt.DeepClone();
                 row["entity_type"] = kind; row["entity_name"] = entity["display_name"]?.DeepClone();
                 if (dcHost is not null)
@@ -303,6 +339,15 @@ internal static class AdInfrastructure
                 if(row.Text("expected_condition")=="Сборщик должен вернуть passed")row["expected_condition"]="Проверка репликации должна завершиться успешно";
                 bool unset=row.Text("authority")=="not_defined",zero=row.Text("control_id") is "replication.result_code" or "replication.consecutive_failures";
                 var messages= row["presentation_messages"] as JsonObject ?? new();foreach(var(target,code)in new[]{("label","controls."+row.Text("control_id")+".label"),("expected_condition","controls."+(unset?"policy_unset":zero?"zero.expected":row.Text("control_id")+".expected")),("authority_text","authority."+row.Text("authority"))})if(AdPresentation.Message("reports.v2.ad.infrastructure."+code) is {} message)messages[target]=message;
+                if (field is "krbtgt_password_days" or "spooler_state" && value is not null)
+                {
+                    string key = field == "krbtgt_password_days"
+                        ? "domain.krbtgt.days" + (value == "1" ? "_single" : DayForm(row.Int("actual_value")))
+                        : "dc.spooler." + value;
+                    var fact = AdPresentation.Message("reports.v2.ad.infrastructure.controls." + key, Obj(new { value }))!;
+                    messages["actual_text"] = fact;
+                    row["actual_text"] = fact["text"]!.DeepClone();
+                }
                 if (field == "password_max_age")
                 {
                     row["expected_condition"] = $"1–{days} дней";
@@ -315,7 +360,17 @@ internal static class AdInfrastructure
                     row["expected_condition"] = $"Windows Server {version}";
                     messages.Remove("expected_condition");
                 }
-                if (qualification == "failed") AddFinding(row, attrs, messages, days, functionalLevel, patch.Level?.Kb);
+                if (kind == "certificate_template")
+                {
+                    var fact = AdPresentation.Message($"reports.v2.ad.infrastructure.controls.{row.Text("control_id")}.fact", Obj(new { trustees = value }))!;
+                    // AD State reads string facts from actual_value, including on export.
+                    foreach (var target in new[] { "actual_value", "actual_text", "finding" })
+                    {
+                        messages[target] = fact.DeepClone();
+                        row[target] = fact["text"]!.DeepClone();
+                    }
+                }
+                else if (qualification == "failed") AddFinding(row, attrs, messages, days, functionalLevel, patch.Level?.Kb);
                 if (field == "dns_state" && (qualification is "passed" or "failed"))
                 {
                     var message = AdPresentation.Message($"reports.v2.ad.infrastructure.controls.dc.dns.fact.{qualification}")!;

@@ -3,9 +3,9 @@
 | Status | Threats |
 | --- | ---: |
 | Verified in the lab | 7 |
-| In product, unverified | 157 |
-| Partial | 27 |
-| Not covered | 15 |
+| In product, unverified | 168 |
+| Partial | 30 |
+| Not covered | 1 |
 
 Verification applies only to the scenario shown. Journal and report entries can require manual review. Sigma rules require activation.
 
@@ -39,14 +39,14 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Kerberoasting<br>T1558.003 | An account requested tickets for many services<br>`qw.kerberoasting`<br>Events 4769<br>Successful RC4 requests for distinct services. | DC Security | In product, unverified | — |
 | AS-REP roasting<br>T1558.004 | Ticket requested for an account without pre-authentication<br>`qw.asrep-roasting`<br>Events 4768<br>Success with PreAuthType 0. | DC Security | In product, unverified | — |
 | Kerberos pre-authentication disabled<br>T1558.004 | Kerberos pre-authentication is disabled on an account<br>`qw.ad-preauth-disabled`<br>`users.kerberos_no_preauth`, `user.kerberos_no_preauth`<br>`userAccountControl` | AD snapshot | In product, unverified | — |
-| Forged Kerberos ticket (Golden Ticket)<br>T1558.001 | — | DC Security | Not covered | No check for forged ticket-granting tickets. |
+| Forged Kerberos ticket (Golden Ticket)<br>T1558.001 | Possible forged Kerberos ticket<br>`qw.golden-ticket`, `qw.golden-ticket-encryption`, `qw.golden-ticket-sid`<br>Events 4768, 4769, 4624<br>`objectSid`, `sAMAccountName`, `msDS-SupportedEncryptionTypes`<br>All DCs must report. No TGT in 10 hours, RC4 with AES-only DCs, or a Kerberos sign-in name that disagrees with its SID. | DC Security, AD snapshot | Partial | The RC4 check needs msDS-SupportedEncryptionTypes for every DC. The computer collector does not request this attribute. |
 | Forged service ticket (Silver Ticket)<br>T1558.002 | — | Workstation | Not covered | No validation against service-side logons. |
 | Overpass-the-hash<br>T1550.002 | Successful Overpass the Hash Attempt<br>Sigma `192a0330-c20b-4356-90b6-7b7049ae0b87`<br>Events 4624 | DC Security | Partial | Sigma matches a logon pattern. It cannot establish how the ticket was obtained. |
 | Pass-the-hash<br>T1550.002 | Pass the Hash Activity 2<br>Sigma `8eef149c-bd26-49f2-9e5a-9b00e3af499b`<br>Events 4624 | DC Security | Partial | Sigma matches logon fields only. No proof of hash reuse. |
-| Pass-the-ticket<br>T1550.003 | — | DC Security, Workstation | Not covered | No ticket replay correlation. |
+| Pass-the-ticket<br>T1550.003 | Possible Kerberos ticket reuse<br>`qw.pass-ticket`<br>Events 4768, 4769<br>All DCs must report. Service ticket requests from two addresses within five minutes, with a TGT issued only to one in the preceding 10 hours. | DC Security, AD snapshot | In product, unverified | — |
 | Local Kerberos relay over LDAP<br>T1548 | Potential Privilege Escalation via Local Kerberos Relay over LDAP<br>Sigma `749c9f5e-b353-4b90-a9c1-05243357ca4b`<br>Events 4624 | DC Security | Partial | Sigma checks the logon pattern only. |
 | NTLM relay<br>T1557.001 | NTLM<br>`ad.infrastructure`<br>Events 4022, 4023, 4030, 4031, 4032, 4033, 8004 | Other DC logs | Partial | The NTLM report shows negotiated signing where available. No relay correlation. |
-| NTLMv1 authentication | — | Other DC logs | Not covered | The NTLM signing report does not identify version 1. |
+| NTLMv1 authentication | Sign-in using obsolete NTLMv1<br>`qw.dc-ntlmv1`<br>Events 4624<br>`LmPackageName` | DC Security | In product, unverified | — |
 | Unconstrained delegation abuse | Unconstrained delegation<br>`computers.unconstrained_delegation`, `ad_hardening.unconstrained`, `computer.unconstrained_delegation`<br>`userAccountControl` | AD snapshot | Partial | Checks delegation settings only. No detection of their misuse. |
 | Constrained delegation abuse | Review delegation to sensitive services<br>`ad_hardening.constrained`<br>`msDS-AllowedToDelegateTo` | AD snapshot | Partial | Checks delegation settings only. No detection of their misuse. |
 | Resource-based delegation abuse (RBCD) | Delegation to this computer<br>`computers.rbcd`<br>`msDS-AllowedToActOnBehalfOfOtherIdentity` | AD snapshot | Partial | Checks delegation settings only. No detection of their misuse. |
@@ -58,17 +58,17 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | --- | --- | --- | --- | --- |
 | Directory replication by a non-DC (DCSync)<br>T1003.006 | Directory replication requested by a non-domain controller<br>`qw.dcsync`<br>Events 4662<br>`userAccountControl`, `primaryGroupID`<br>No drill because of risk to the DC pair. | DC Security, AD snapshot | In product, unverified | — |
 | Rogue domain controller (DCShadow)<br>T1207 | Replication<br>`ad.infrastructure`<br>Events 4930 | DC Security | Partial | Replication source changes are visible. No rogue controller identification. |
-| AdminSDHolder or SDProp abuse<br>T1098 | — | AD snapshot, DC Security | Not covered | No comparison of protected permissions with AdminSDHolder. |
-| SID history injection<br>T1134.005 | — | DC Security, AD snapshot | Not covered | No rule for additions to sIDHistory. |
-| Shadow Credentials<br>T1098 | — | DC Security | Not covered | No rule for changes to msDS-KeyCredentialLink. |
-| Overdue krbtgt password reset | — | AD snapshot | Not covered | No check of the two krbtgt resets or their spacing. |
+| AdminSDHolder or SDProp abuse<br>T1098 | AdminSDHolder permissions changed<br>`qw.dc-adminsdholder`<br>Events 5136<br>`nTSecurityDescriptor`<br>Changes to AdminSDHolder only. Its ACL is absent from the AD snapshot. | DC Security | In product, unverified | — |
+| SID history injection<br>T1134.005 | SID history change or attempted addition<br>`qw.dc-sid-history`<br>Events 4765, 4766, 5136<br>`sIDHistory`<br>Includes failed additions (4766). The AD snapshot omits SID history. | DC Security | In product, unverified | — |
+| Shadow Credentials<br>T1098 | Passwordless sign-in key added (Shadow Credentials)<br>`qw.dc-shadow-credentials`<br>Events 5136<br>`msDS-KeyCredentialLink`<br>Value added on a user or computer. | DC Security | In product, unverified | — |
+| Overdue krbtgt password reset | krbtgt password older than 180 days<br>`domain.krbtgt`<br>`pwdLastSet` | AD snapshot | In product, unverified | — |
 | Possible theft of the domain DPAPI backup key<br>T1555 | Domain DPAPI backup key was read<br>`qw.dc-dpapi-backup-key`<br>Events 4662<br>Read access only. No drill because of risk to the DC pair. | DC Security | In product, unverified | — |
 | DPAPI backup or recovery attempts | DPAPI<br>`ad.infrastructure`<br>Events 4692, 4693 | DC Security | Partial | Hourly counts only. Actor and target are unavailable. |
 | New account immediately added to administrators<br>T1136.002, T1098.007 | New account added to an administrators group shortly after creation<br>`qw.new-account-admin`<br>Events 4720, 4728, 4732, 4756 | DC Security | Verified in the lab<br>2026-12-18, round 5<br>New account added to Domain Admins. | — |
 | New privileged group member<br>T1098.007 | An account was added to an administrators group<br>`qw.privileged-group-addition`, `security.privileged_group_member_added`<br>`users.new_privileged`<br>Events 4728, 4732, 4756<br>`member` | DC Security, AD snapshot | In product, unverified | — |
 | Brief membership in a monitored group<br>T1098.007 | Brief membership in monitored groups<br>`user.temporary_membership`<br>Events 4728, 4729, 4732, 4733, 4756, 4757 | DC Security | In product, unverified | — |
 | Group Policy changed or misused<br>T1484.001 | Domain changes / Group policies<br>`security.events.chains`, `ad.gpo.v2`<br>Events 5136, 5137, 5141<br>`gPLink`, `gPOptions`, `versionNumber` | DC Security, AD snapshot | Partial | Changes and permissions are visible. No verdict on malicious intent. |
-| LAPS password read<br>T1552 | — | DC Security | Not covered | LAPS checks cover deployment and expiry only. |
+| LAPS password read<br>T1552 | LAPS password read<br>`qw.dc-laps-read`<br>Events 4662<br>`ms-Mcs-AdmPwd`, `msLAPS-Password`<br>One alert per reader and DC per five-minute window. | DC Security | Partial | Requires successful Directory Service Access auditing and a success SACL for Read Property / Control Access on the LAPS password attributes of computer objects. SLI does not set this SACL. |
 | Account password reset attempt<br>T1098 | Domain changes<br>`security.events.chains`<br>Events 4724 | DC Security | In product, unverified | — |
 | Account deleted<br>T1531 | Domain changes<br>`security.events.chains`<br>Events 4726 | DC Security | In product, unverified | — |
 | PowerShell Request to Replicate All AD Accounts<br>T1003.006 | PowerShell Request to Replicate All AD Accounts<br>Sigma `060c3ef1-fd0a-4091-bf46-e7d625f60b73`<br>Events 4104 | Other DC logs | In product, unverified | — |
@@ -80,10 +80,10 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Certificate template changed<br>T1649 | Certificate template change<br>`security.events.chains`<br>Events 5136 | DC Security | Verified in the lab<br>2026-12-18, round 5<br>Template change, event 5136. | — |
 | Certificate issued | Event journal<br>`events.journal`<br>Events 4886, 4887 | CA Security | Partial | Delivery verified on 2026-12-18. Journal row fixed in #975/#978. Awaiting round 10. |
 | Certificate revoked | Event journal<br>`events.journal`<br>Events 4870 | CA Security | Partial | Delivery verified on 2026-12-18. Journal row fixed in #975/#978. Awaiting round 10. |
-| ESC1 · Applicant chooses another identity<br>T1649 | — | AD snapshot | Not covered | No check of subject choice, enrolment rights and authentication uses together. |
-| ESC2 · Certificate usable for any purpose<br>T1649 | — | AD snapshot | Not covered | No check of unrestricted template uses and enrolment rights. |
-| ESC3 · Enrolment on behalf of another user<br>T1649 | — | AD snapshot | Not covered | No evaluation of enrolment agent restrictions. |
-| ESC4 · Excessive rights to edit templates<br>T1649 | — | AD snapshot | Not covered | No template permission analysis. |
+| ESC1 · Applicant chooses another identity<br>T1649 | AD State · ESC1 · Applicant-supplied subject<br>`adcs.esc1`<br>`msPKI-Certificate-Name-Flag`, `msPKI-Enrollment-Flag`, `msPKI-RA-Signature`, `pKIExtendedKeyUsage`, `nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
+| ESC2 · Certificate usable for any purpose<br>T1649 | AD State · ESC2 · Unrestricted certificate purposes<br>`adcs.esc2`<br>`pKIExtendedKeyUsage`, `nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
+| ESC3 · Enrolment on behalf of another user<br>T1649 | AD State · ESC3 · Enrollment agent certificate<br>`adcs.esc3`<br>`pKIExtendedKeyUsage`, `nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
+| ESC4 · Excessive rights to edit templates<br>T1649 | AD State · ESC4 · Certificate template permissions<br>`adcs.esc4`<br>`nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
 | ESC5 · Excessive rights over certificate infrastructure<br>T1649 | ESC5 · Broad write access to PKI objects<br>`ad_hardening.esc5`<br>`nTSecurityDescriptor`, `dNSHostName` | AD snapshot | In product, unverified | — |
 | ESC6 · CA accepts applicant-supplied alternative names<br>T1649 | ESC6 · CA accepts applicant-supplied alternative names<br>`ad_hardening.esc6`<br>`EDITF_ATTRIBUTESUBJECTALTNAME2` | CA settings | In product, unverified | — |
 | ESC7 · Excessive CA management rights<br>T1649 | ESC7 · Broad CA management permissions<br>`ad_hardening.esc7`<br>`ManageCA`, `ManageCertificates` | CA settings | In product, unverified | — |
@@ -123,9 +123,9 @@ Verification applies only to the scenario shown. Journal and report entries can 
 
 | Threat | How SLI sees it | Data needed | Status | Gap |
 | --- | --- | --- | --- | --- |
-| Zerologon (CVE-2020-1472)<br>T1210 | — | Other DC logs | Not covered | No Zerologon-specific detector. |
+| Zerologon (CVE-2020-1472)<br>T1210 | Vulnerable Netlogon connection attempt (Zerologon)<br>`qw.dc-zerologon`<br>Events 5827, 5828, 5829, 5830, 5831 | Other DC logs | In product, unverified | — |
 | PrintNightmare<br>T1210 | Possible PrintNightmare activity on a domain controller<br>`qw.dc-printnightmare`<br>Events 316, 808, 4697, 7045 | DC Security, Other DC logs | In product, unverified | — |
-| Print Spooler running on a DC | — | Other DC logs | Not covered | The DC services check does not test Spooler exposure. |
+| Print Spooler running on a DC | Print Spooler is running on a domain controller<br>`dc.spooler`<br>Events 7036, 7040 | Other DC logs | Partial | Only a recorded state transition establishes the last state. A startup type change alone does not show whether the service is running. |
 | Missing DC security update | Domain controller security updates<br>`dc.security_updates`<br>`dc_patch` | AD snapshot | Verified in the lab<br>2026-12-18<br>Stand, missing November update. | — |
 | Weak AD settings across domain controllers | Verified AD settings score<br>`ad-controls-v1`<br>`domain_posture`, `domain_health` | AD snapshot | Verified in the lab<br>2026-12-18, round 4<br>Score on two DCs. | — |
 | LDAP signing not required | LDAP signing requirement<br>`domain.ldap_signing`<br>`ldap_signing_requirement` | AD snapshot | In product, unverified | — |

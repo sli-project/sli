@@ -48,7 +48,7 @@ public sealed class AttackPrecursorProducer
 {
     internal Task<int> RunAsync(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct)=>DetectionProducer.RunPrecursors(sql,source,now,ct);
 }
-public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPrecursorProducer precursors)
+public sealed partial class DetectionProducer(IdentityAttackProducer identities,AttackPrecursorProducer precursors)
 {
     internal SemanticWork? Work { get; init; }
     internal PasswordProducerRuntime? Runtime { get; init; }
@@ -424,13 +424,15 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
     {
         var scope=PasswordScope.Read(source["scope"]);bool snapshot=scope.PluginId=="sli.ad-snapshot";var policy=new IdentityAttackPolicy();var enabled=new HashSet<string>();
         // Migration 633 extends the policy allowlist. Earlier schemas reject these rules and abort the transaction.
-        bool directoryDefaults = !snapshot && !kerberosLive && (await sql.Rows("""
-            select exists(select 1 from public.schema_migrations where version=633 and name='directory_defaults') as directory_defaults
-            """, ct)).Single().Flag("directory_defaults");
+        var defaults = snapshot || kerberosLive ? null : (await sql.Rows("""
+            select exists(select 1 from public.schema_migrations where version=633 and name='directory_defaults') as directory_defaults,
+                   exists(select 1 from public.schema_migrations where version=664 and name='kerberos_tickets') as ticket_defaults
+            """, ct)).Single();
         foreach (var rule in IdentityAttacks.Rules.Keys.Where(rule => kerberosLive ? IdentityAttacks.IsRoasting(rule)
             : (rule == "qw.ad-preauth-disabled") == snapshot))
         {
-            if (!directoryDefaults && rule is IdentityAttacks.DcSync or IdentityAttacks.NewAdmin) continue;
+            if (defaults?.Flag("ticket_defaults") != true && IdentityAttacks.IsTicket(rule)) continue;
+            if (defaults?.Flag("directory_defaults") != true && rule is IdentityAttacks.DcSync or IdentityAttacks.NewAdmin) continue;
             var definition = IdentityAttacks.PolicyDefinition(scope, rule, policy);
             bool admitted = skipFreshKerberos && IdentityAttacks.IsRoasting(rule)
                 ? (await sql.Rows(LiveAdmission, ct, ("id", DetectionSignal.PolicyId(definition["source_selector"]!["execution"]!.AsObject())))).Single().Flag("enabled")
@@ -454,14 +456,17 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             signals = signals.Where(s => s.Text("rule_id") != "qw.privileged-group-addition" ||
                 !grants.Contains(D.Text(s["entity_key"]))).Concat(directory).ToArray();
         }
+        if (enabled.Any(IdentityAttacks.IsTicket))
+            signals = signals.Concat(await TicketSignals(sql, scope, now, policy, ct)).ToArray();
         int jobs = 0;
+        IReadOnlyList<JsonObject>? ticketProof = null;
         foreach (var signal in signals)
         {
             string rule = D.Text(signal["rule_id"]);
             var at = D.Time(signal["occurred_at_utc"]);
             if (!enabled.Contains(rule) || kerberosLive && at < fresh || skipFreshKerberos && IdentityAttacks.IsRoasting(rule) && at >= fresh)
                 continue;
-            if (rule is not (IdentityAttacks.DcSync or IdentityAttacks.NewAdmin) &&
+            if (!IdentityAttacks.IsTicket(rule) && rule is not (IdentityAttacks.DcSync or IdentityAttacks.NewAdmin) &&
                 (!IdentityAttacks.IsRoasting(rule) || !(kerberosLive || skipFreshKerberos)))
             {
                 var episode = await sql.Rows("select public.identity_attack_episode_v301(@scope::jsonb,@rule,@entity,@at,@seed) as episode", ct,
@@ -469,7 +474,14 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
                 D.Require(episode.Count == 1 && PasswordJson.Hex(D.Text(episode[0]["episode"])), "identity_attack_episode_invalid");
                 signal["episode_key"] = episode[0]["episode"]!.DeepClone();
             }
-            await VerifyIdentity(sql, signal, ct);
+            if (IdentityAttacks.IsTicket(rule))
+            {
+                // Recheck the whole domain, including late TGTs, once for this batch.
+                ticketProof ??= await TicketSignals(sql, scope, now, policy, ct);
+                IdentityAttacks.Validate(signal);
+                if (!ticketProof.Any(item => JsonNode.DeepEquals(item, signal))) continue;
+            }
+            else await VerifyIdentity(sql, signal, ct);
             jobs += await Enqueue(sql, signal, ct);
         }return jobs;
     }
@@ -530,6 +542,12 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
     {
         var policy=IdentityAttacks.Validate(signal);var refs=signal["evidence_refs"]!.AsArray().Select(DetectionRef.Read).ToArray();var scope=refs[0].Scope;
         string rule = D.Text(signal["rule_id"]);
+        if (IdentityAttacks.IsTicket(rule))
+        {
+            var matches = await TicketSignals(sql, scope, D.Time(signal["received_at_utc"]), policy, ct);
+            D.Require(matches.Any(item => JsonNode.DeepEquals(item, signal)), "identity_attack_native_proof_invalid");
+            return;
+        }
         if (rule is IdentityAttacks.DcSync or IdentityAttacks.NewAdmin)
         {
             var rebuilt = await DirectorySignals(sql, scope, D.Time(signal["received_at_utc"]), policy,
@@ -581,9 +599,9 @@ public sealed class DetectionProducer(IdentityAttackProducer identities,AttackPr
             var item = await BindEpisode(sql, original, ct);
             if (!await Admit(sql, AttackPrecursors.PolicyDefinition(item), ct)) continue;
             await VerifyPrecursors(sql, item, source, now, ct);
-            if (item.Text("rule_id") == DcAuditEvents.BackupKey)
+            if (item.Text("rule_id") is DcAuditEvents.BackupKey or DcAuditEvents.Laps)
             {
-                // Different objects (preferred pointer and key) can arrive in
+                // Reads of different objects can arrive in
                 // separate batches. Claim one verified witness per account/window.
                 var claimed = await sql.Rows("""
                     insert into public.semantic_t109_episodes(execution_key,episode_key,scope_json,storage_kind,anchor_ref,first_seen,last_seen)

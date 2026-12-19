@@ -2,7 +2,11 @@ using Sli.Agent.Protocol;
 
 namespace Sli.Agent.Core;
 
-public sealed record DcAuditGroup(string[] Channels, int[] EventIds, AuditRequirement[] Requirements);
+public sealed record DcAuditGroup(string[] Channels, int[] EventIds, AuditRequirement[] Requirements)
+{
+    // Reading existing events does not grant permission to manage the Windows log.
+    public string[] AuditChannels { get; init; } = Channels;
+}
 
 // This catalog is shared by policy preview, application and readback. It is
 // separate from the legacy profile so updating an MSI never expands consent.
@@ -24,6 +28,8 @@ public static class DcAuditPlan
     public const string AuthSmbHeader = "X-SLI-DC-Auth-Smb-Audit";
     public const string AuthSmbCapability = "dc_auth_smb_v1";
     public const string NtlmHeader = "X-SLI-DC-NTLM";
+    public const string NetlogonHeader = "X-SLI-DC-Netlogon-5827-5831";
+    public static readonly int[] NetlogonEvents = [5827,5828,5829,5830,5831];
     public const string NtlmAuditHeader = "X-SLI-DC-NTLM-8001-8004";
     public const string ChannelsHeader = "X-SLI-DC-Optional-Logs";
     public const string PowerShell = "Microsoft-Windows-PowerShell/Operational";
@@ -84,15 +90,16 @@ public static class DcAuditPlan
         ["replication"] = new(["Security",DirectoryService], [1988,2042,2087,2088,2095,4930],
             [Item("detailed_directory_service_replication","923e",3)]),
         ["policy_changes"] = new(["Security","System"], [104,1102,1104,1108,4608,4612,4616,4621,4704,4705,4706,4707,
-            4713,4716,4719,4739,4865,4866,4867,4906,4907,4912],
+            4713,4716,4719,4739,4865,4866,4867,4906,4907,4912, .. NetlogonEvents],
             [Item("security_state_change","9210",1), Item("system_integrity","9212",3),
              Item("audit_policy_change","922f",1,[8]), Item("authentication_policy_change","9230",1),
              Item("authorization_policy_change","9231",1)]),
         ["scheduled_tasks"] = new(["Security",Scheduler], [100,101,102,106,107,108,110,118,119,129,140,142,200,201,
             301,310,311,314,317,318,319,324,325,329,332,706,709,4698,4699,4700,4701,4702],
             [Item("other_object_access","9227",1,[10])]),
-        ["processes"] = new(["Security","System"], [4688,4689,4697,7036,7040,7045],
-            [Item("process_creation","922b",1), Item("process_termination","922c",1), Item("security_system_extension","9211",1)]),
+        ["processes"] = new(["Security","System",PowerShell], [4104,4688,4689,4697,7036,7040,7045],
+            [Item("process_creation","922b",1), Item("process_termination","922c",1), Item("security_system_extension","9211",1)])
+            { AuditChannels = ["Security","System"] },
         ["powershell"] = new([PowerShell], [4100,4103,4104,40961,40962,53504], []),
         ["dns"] = new([DnsServer], [4016,5504], []),
         ["dfsr"] = new([DcCursor.DfsReplication], [2213,4012,4602,4604], []),
@@ -129,6 +136,9 @@ public static class DcAuditPlan
         Selected(groups).SelectMany(group => group.Requirements).DistinctBy(item => item.Guid).ToArray();
 
     public static string[] Channels(IEnumerable<string> groups) =>
+        Selected(groups).SelectMany(group => group.AuditChannels).Distinct().ToArray();
+
+    public static string[] CollectionChannels(IEnumerable<string> groups) =>
         Selected(groups).SelectMany(group => group.Channels).Distinct().ToArray();
 
     public static int[] EventIds(IEnumerable<string> groups) =>

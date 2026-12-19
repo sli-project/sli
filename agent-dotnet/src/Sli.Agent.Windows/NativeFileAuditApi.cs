@@ -20,7 +20,7 @@ public sealed class NativeFileAuditApi : IFileAuditApi
     public string AuditOwnership => _audit.Ownership();
     public Dictionary<string,int> QueryMasks(IReadOnlyCollection<string> guids) => _audit.Query(guids);
     public string? GlobalSaclState { get; private set; }
-    // The workstation folder manager uses the single-argument entry point.
+    // The single-argument entry point is for legacy workstation file-audit commands.
     public string Preflight(JsonArray roots) => Preflight(roots, false, allowMissing: false);
     public string Preflight(JsonArray roots, bool describeReadErrors) => Preflight(roots, describeReadErrors, allowMissing: true);
     public string CheckPreflight(JsonArray roots, bool describeReadErrors) => Preflight(roots, describeReadErrors);

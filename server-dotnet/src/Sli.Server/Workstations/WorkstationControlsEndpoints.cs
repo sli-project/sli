@@ -416,7 +416,21 @@ internal static class WorkstationControlsEndpoints
             if (rawStation.Length is 0 or > 128)
                 throw new WorkstationException("folder_audit_request_invalid", 400);
 
-            string normalizedPath = WorkstationFolderAuditPathValidator.ValidateAndNormalize(pathEl.GetString());
+            string path = pathEl.GetString()!.Trim();
+            string normalizedPath;
+            try
+            {
+                normalizedPath = WorkstationFolderAuditPathValidator.ValidateAndNormalize(path);
+            }
+            catch (WorkstationException e) when (e.Message is "folder_audit_path_root_forbidden" or "folder_audit_path_system_forbidden")
+            {
+                string kind = e.Message == "folder_audit_path_root_forbidden" ? "drive root" : "system folder";
+                return (400, new JsonObject
+                {
+                    ["error"] = e.Message,
+                    ["message"] = $"Folder auditing is not allowed on the {kind} {path}."
+                });
+            }
 
             bool BoolFlag(string key, bool fallback)
             {
@@ -590,6 +604,7 @@ internal static class WorkstationControlsEndpoints
                 set revoked_at = statement_timestamp(),
                     revoked_by = @actor,
                     status = 'revoked',
+                    status_detail = '',
                     updated_at = statement_timestamp()
                 where target_id = @id and revoked_at is null
                 """, db, tx))

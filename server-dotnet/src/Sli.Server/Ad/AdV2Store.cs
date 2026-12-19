@@ -390,7 +390,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             from findings finding join finding_entities linked on linked.finding_id=finding.id join entities_v2_active computer on computer.id=linked.entity_id
             join storage_v2_entity_type entity_type on entity_type.id=computer.entity_type_id where linked.entity_id=any($1) and entity_type.value='ad_computer'
               and is_semantic_finding_published_v1(finding.id) order by finding.last_seen_utc desc,finding.id desc limit 201
-            """,ct,sources.Where(s=>s["entity_ids"] is JsonObject).SelectMany(s=>s["entity_ids"]!.AsObject()).Select(p=>p.Value!.GetValue<long>()).Take(5000).ToArray());
+            """,ct,entityFilter > 0 ? new[] { entityFilter } : sources.Where(s=>s["entity_ids"] is JsonObject).SelectMany(s=>s["entity_ids"]!.AsObject()).Select(p=>p.Value!.GetValue<long>()).Take(5000).ToArray());
         var semanticIndex=semantic.GroupBy(s=>s.Int("entity_id")).ToDictionary(g=>g.Key,g=>g.ToArray());
         bool inputTruncated = entityFilter == 0 && ComputerInventoryTruncated(sources);
         foreach (var source in sources.Where(s => s["snapshot"] is not null))
@@ -405,15 +405,6 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
                 var row = AdInventoryRows.Computer(raw, source, observed, request.Params);
                 row["dns_ip"] = AdComputerPosture.Dns(raw);
                 row["sli_agent"] = AdComputerPosture.Agent(row, source.Int("domain_id"), agents);
-                if (row.Text("computer_type") == "domain_controller"
-                    && AdInventoryRows.Date(row["sli_agent"]?["last_seen_utc"]) is {} heartbeat
-                    && (AdInventoryRows.Date(row["last_logon_utc"]) is not {} last || heartbeat > last))
-                {
-                    row["last_logon_utc"] = AdInventoryRows.PythonIso(heartbeat);
-                    row["last_logon_source"] = "agent_heartbeat";
-                    row["last_logon_age_days"] = Math.Max(0, (int)Math.Floor((DateTimeOffset.UtcNow - heartbeat).TotalDays));
-                    row["last_logon_state"] = "observed";
-                }
                 row["semantic_findings"]=Array(semanticIndex.GetValueOrDefault(row.Int("entity_id"),[]));if(request.QualifyNames)row["display_name"]=source.Text("fqdn")+"\\"+row.Text("display_name");
                 allRows.Add(row);if (AdInventoryRows.Matches(request, raw, row, false)) rows.Add(row);
             }
@@ -539,7 +530,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         and finding.status in ('new','repeated','confirmed','active','review') and is_semantic_finding_published_v1(finding.id)
         and not semantic_finding_suppressed_v160(finding.id,finding.rule_code) group by linked.entity_id
         """;
-    static async Task<JsonObject> Infrastructure(NpgsqlConnection db, AdV2Request request, CancellationToken ct)
+    async Task<JsonObject> Infrastructure(NpgsqlConnection db, AdV2Request request, CancellationToken ct)
     {
         var rows = await AdJson.ReadAsync(db, """
             select e.id as entity_id,e.domain_id,d.fqdn as domain_name,e.display_name,t.value as entity_type,
@@ -548,9 +539,14 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             join storage_v2_entity_type t on t.id=e.entity_type_id join domains d on d.id=e.domain_id
             join ad_context_runs r on r.run_id=v.source_run_id
             where e.domain_id=any($1) and v.valid_to_utc is null and v.source_section in ('domain_posture','domain_health')
+            and (t.value <> 'certificate_template' or not exists (
+                select 1 from ad_context_runs newer join ad_context_sections s using(run_id)
+                where newer.domain_id=e.domain_id and newer.status='completed' and s.section_name='domain_posture'
+                  and newer.observed_at_utc > v.last_observed_at_utc))
             and r.status='completed' and entity_v2_is_active(e.id) order by e.id limit 5001
             """, ct, request.Domains);
         await DcPatchLevel.AddReportsAsync(db, rows, request.Domains, ct);
+        await AdDcHygiene.AddAsync(db, rows, request, configuration, ct);
         if(request.QualifyNames)foreach(var row in rows)row["display_name"]=row.Text("domain_name")+"\\"+row.Text("display_name");
         var setting = (await AdJson.ReadAsync(db, "select value from platform_settings where key=$1", ct,
             InstallationSettings.AdPasswordMaxAgeKey)).SingleOrDefault();

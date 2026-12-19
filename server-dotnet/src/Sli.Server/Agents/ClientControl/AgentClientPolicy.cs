@@ -13,7 +13,7 @@ internal static class AgentClientPolicy
 {
     internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false,
         bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool backupKey = false, bool adws = false, bool templates = false, bool caSubscribed = false, JsonArray? folderAuditTargets = null,
-        bool ntlmAudit = false, bool printService = false)
+        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false)
     {
         dcLdapAuditClientV1 &= dcAuditClientV1;
         dcCertificatesClientV1 &= dcAuditClientV1;
@@ -78,6 +78,7 @@ internal static class AgentClientPolicy
         if (dcLdapAuditClientV1) result["dc_ldap_audit_report_v1"] = true;
         var unavailable = AgentDcAuditConsent.UnavailableExplicitIds(dcLdapAuditClientV1, dcCertificatesClientV1, dpapi, hostIntegrity, firewall,
             adws && effective[DcAuditPlan.AdwsConsent]?.GetValue<bool>() == true && effective["manage_windows_audit"]?.GetValue<bool>() == true);
+        if (!netlogonEvents) unavailable = [.. unavailable, .. DcAuditPlan.NetlogonEvents];
         // The original NTLM catalog accepts 8004 but rejects an entire policy containing 8001-8003.
         if (ntlm && !ntlmAudit) unavailable = [.. unavailable, 8001, 8002, 8003];
         if (unavailable.Length > 0)

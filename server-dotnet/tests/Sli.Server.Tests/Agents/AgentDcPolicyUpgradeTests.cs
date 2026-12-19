@@ -26,7 +26,22 @@ public sealed class AgentDcPolicyUpgradeTests
     })!.AsObject();
 
     private static AgentPolicy Deliver(JsonObject agent) => AgentPolicy.Parse(
-        AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true), agent["id"]!.ToString(), EventCatalog.Load());
+        AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true, netlogonEvents: true), agent["id"]!.ToString(), EventCatalog.Load());
+
+    [Fact]
+    public void Netlogon_ids_are_delivered_only_to_supported_dc_catalogs()
+    {
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        var catalog = EventCatalog.Load();
+        var legacy = AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true),
+            agent["id"]!.ToString(), catalog);
+        var oldIds = AdDcConfig.Parse(legacy.AdDc, catalog).AllowEventIds!;
+        Assert.Contains(104, oldIds);
+        Assert.Empty(oldIds.Intersect(DcAuditPlan.NetlogonEvents));
+        var current = AdDcConfig.Parse(Deliver(agent).AdDc, catalog);
+        Assert.True(current.Channels["System"]);
+        Assert.Empty(DcAuditPlan.NetlogonEvents.Except(current.AllowEventIds!));
+    }
 
     [Fact]
     public void CheckIn_subscribes_confirmed_controllers_once_without_changing_windows_consent()
@@ -117,7 +132,7 @@ public sealed class AgentDcPolicyUpgradeTests
         Assert.Equal("saved", dc.ChannelGenerations["Security"]);
         Assert.Equal(17, dc.InitialReadHours);
         Assert.True(dc.Channels[DcAuditPlan.Scheduler]);
-        Assert.False(dc.Channels[DcAuditPlan.PowerShell]);
+        Assert.True(dc.Channels[DcAuditPlan.PowerShell]);
         Assert.False(dc.Channels[DcAuditPlan.DnsServer]);
         Assert.Empty(dc.AllowEventIds!.Intersect(DcAuditPlan.ExplicitEventIds));
         Assert.Empty(new[] { 4907, 4616, 4906, 4704, 4705, 4912, 4794, 104, 5136, 5137, 5141, 1104 }.Except(dc.AllowEventIds!));
@@ -168,6 +183,21 @@ public sealed class AgentDcPolicyUpgradeTests
     }
 
     [Fact]
+    public void Existing_core_plan_receives_only_script_blocks_once()
+    {
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        var ids = agent["assigned_modules"]![0]!["config"]!["allow_event_ids"]!.AsArray();
+        ids.Remove(ids.Single(id => id!.GetValue<int>() == 4104));
+        var updated = AgentEnrollmentService.UpgradeDcPolicy(agent, DcAuditPlan.CoreGroups)!;
+        Assert.True(JsonNode.DeepEquals(agent["collection_policy"], updated["collection_policy"]));
+        var dc = AdDcConfig.Parse(Deliver(updated).AdDc, EventCatalog.Load());
+        Assert.True(dc.Channels[DcAuditPlan.PowerShell]);
+        Assert.Contains(4104, dc.AllowEventIds!);
+        Assert.DoesNotContain(4103, dc.AllowEventIds!);
+        Assert.Null(AgentEnrollmentService.UpgradeDcPolicy(updated, DcAuditPlan.CoreGroups));
+    }
+
+    [Fact]
     public void A_new_event_in_an_existing_group_repairs_the_filter_without_changing_optional_consent()
     {
         var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
@@ -177,7 +207,7 @@ public sealed class AgentDcPolicyUpgradeTests
         var config = agent["assigned_modules"]![0]!["config"]!;
         config["channels"]![DcAuditPlan.PowerShell] = true;
         var ids = config["allow_event_ids"]!.AsArray();
-        ids.Add(4104);
+        ids.Remove(ids.Single(id => id!.GetValue<int>() == 4104));
         ids.Remove(ids.Single(id => id!.GetValue<int>() == 4907));
         var before = SetupCollectionHealth.DcDetectionGaps(agent, [], DateTimeOffset.UtcNow)!;
         Assert.Contains(before, gap => gap!["rule"]!.ToString() == "qw.dc-sacl-changed");
@@ -296,6 +326,10 @@ public sealed class AgentDcPolicyUpgradeTests
             .Intersect(dc.AllowEventIds!).ToHashSet();
         var watch = inputs["qw.account-watch"];
         Assert.Equal([4662], inputs[IdentityAttacks.DcSync]);
+        Assert.Equal([4768, 4769], inputs[IdentityAttacks.GoldenTicket].Order());
+        Assert.Equal([4768, 4769], inputs[IdentityAttacks.GoldenEncryption].Order());
+        Assert.Equal([4624, 4768, 4769], inputs[IdentityAttacks.GoldenSid].Order());
+        Assert.Equal([4768, 4769], inputs[IdentityAttacks.PassTicket].Order());
         Assert.Equal([4720, 4728, 4732, 4756], inputs[IdentityAttacks.NewAdmin].Order());
         Assert.Contains(4769, watch);
         Assert.Empty(watch.Except(coreEvents.Intersect(delivered)));

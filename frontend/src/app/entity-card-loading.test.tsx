@@ -46,7 +46,7 @@ async function open(search = "", entityType = "account") {
   await router.load();
   render(<QueryClientProvider client={client}><RouterProvider router={router}/></QueryClientProvider>);
   await screen.findByRole("tablist");
-  await waitFor(() => expect(client.getQueryData(["v4", "object", "entity", "7"])).toBeDefined());
+  await waitFor(() => expect(client.getQueryData(["v4", "object", "entity", "7", ...(entityType === "ad_group" ? ["directory"] : [])])).toBeDefined());
   return { detail, vpn };
 }
 
@@ -108,7 +108,8 @@ it("uses the main slice for an explicit security window", async () => {
 it("does not load VPN for a hidden tab on an unsupported entity type", async () => {
   const { detail, vpn } = await open("tab=vpn", "ad_group");
   expect(screen.queryByRole("tab", { name: "VPN-сессии" })).toBeNull();
-  expect(screen.getByRole("heading", { name: "Профиль" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "Свойства" })).toBeTruthy();
+  expect(screen.queryByText(/Storage V2|AD Context/)).toBeNull();
   expect(detail).toHaveBeenCalledTimes(1);
   expect(vpn).not.toHaveBeenCalled();
 });

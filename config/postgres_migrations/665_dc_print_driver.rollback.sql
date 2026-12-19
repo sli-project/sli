@@ -3,7 +3,7 @@ set local lock_timeout='5s';
 select pg_advisory_xact_lock(hashtext('sli_agent_ad_binding_issuer_v274'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=659 and name='workstation_folder_audit_journal')
+       or not exists(select 1 from public.schema_migrations where version=664 and name='kerberos_tickets')
        or exists(select 1 from public.schema_migrations where version>665)
        or not exists(select 1 from public.schema_migrations where version=665 and name='dc_print_driver') then
         raise exception 'dc_print_driver665_preflight' using errcode='55000';
@@ -27,9 +27,13 @@ declare
               and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'))$read$;
     before_rule constant text := $rule$'qw.dc-dsrm-password'$rule$;
     after_rule constant text := $rule$'qw.dc-printnightmare','qw.dc-dsrm-password'$rule$;
-    before_risk constant text := $risk$d->>'scenario_kind' is distinct from pin->>'rule_id' or d#>>'{risk,class}' is distinct from 'high'$risk$;
-    after_risk constant text := $risk$d->>'scenario_kind' is distinct from pin->>'rule_id' or d#>>'{risk,class}' is distinct from
-               (case when pin->>'rule_id'='qw.dc-printnightmare' then 'critical' else 'high' end)$risk$;
+    before_risk constant text := $risk$d#>>'{risk,class}' is distinct from case pin->>'rule_id'
+        when 'qw.dc-adminsdholder' then 'critical' when 'qw.dc-sid-history' then 'critical'
+        when 'qw.dc-laps-read' then 'medium' else 'high' end$risk$;
+    after_risk constant text := $risk$d#>>'{risk,class}' is distinct from case pin->>'rule_id'
+        when 'qw.dc-printnightmare' then 'critical'
+        when 'qw.dc-adminsdholder' then 'critical' when 'qw.dc-sid-history' then 'critical'
+        when 'qw.dc-laps-read' then 'medium' else 'high' end$risk$;
     before_test constant text := $test$(c->'channels') ? 'Microsoft-Windows-Windows Firewall With Advanced Security/Firewall'$test$;
     after_test constant text := $test$(c->'channels') ?| array['Microsoft-Windows-PrintService/Admin','Microsoft-Windows-Windows Firewall With Advanced Security/Firewall']$test$;
     before_keys constant text := $keys$'Microsoft-Windows-Windows Firewall With Advanced Security/Firewall']) k)$keys$;

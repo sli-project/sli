@@ -58,7 +58,8 @@ public sealed class ShortEventAdmissionPostgresTests
         IReadOnlyDictionary<string, string>? nativeFields = null, string? eventChannel = null,
         DateTimeOffset[]? allocatedAt = null, string[]? nativeTargetSids = null, bool history = false, string[]? nativeWorkstations = null, int? nativeVersion = null,
         string[]? nativeDomains = null, string nativeFailureSubStatus = "0xc000006a", string nativeCredentialStatus = "0xc000006a",
-        string? nativeKerberosStatus = null, string? ldapEndpoint = null, ulong dpapiFlags = 0, IReadOnlySet<Guid>? backupKeys = null)
+        string? nativeKerberosStatus = null, string? ldapEndpoint = null, ulong dpapiFlags = 0, IReadOnlySet<Guid>? backupKeys = null,
+        IReadOnlySet<Guid>? lapsAttributes = null)
     {
         var agent = registered?.Agent ?? Agent; var host = registered?.Host ?? hostId ?? Agent;
         var packet = packetId ?? Packet;
@@ -78,6 +79,7 @@ public sealed class ShortEventAdmissionPostgresTests
                 : channel == "DFS Replication" ? "DFSR"
                 : channel == "Directory Service" ? "Microsoft-Windows-ActiveDirectory_DomainService"
                 : kind is 104 or 1102 or 1104 or 1108 ? "Microsoft-Windows-Eventlog"
+                : channel == "System" && kind is >= 5827 and <= 5831 ? "NETLOGON"
                 : channel == "System" && kind == 1058 ? "Microsoft-Windows-GroupPolicy"
                 : channel=="System" ? "Service Control Manager" : "Microsoft-Windows-Security-Auditing";
             string fields = powershell ? "<Data Name='ScriptBlockText'>vssadmin delete shadows /all /quiet</Data>"
@@ -111,7 +113,8 @@ public sealed class ShortEventAdmissionPostgresTests
                 : $"<EventData>{fields}</EventData>";
             if (kind == 2889 && ldapEndpoint is not null)
                 payload = $"<EventData>{new XElement("Data", ldapEndpoint)}<Data>hidden-ldap-name</Data><Data>1</Data></EventData>";
-            string xml = $"<Event xmlns='{EventXml.Namespace}'><System><Provider Name='{provider}'/><EventID>{kind}</EventID>{version}<EventRecordID>{natives.Count+firstRecordId}</EventRecordID><TimeCreated SystemTime='{stamp}'/><Channel>{channel}</Channel><Computer>{hostName}</Computer></System>{payload}</Event>";
+            string keywords = lapsAttributes is null ? "" : "<Keywords>0x8020000000000000</Keywords>";
+            string xml = $"<Event xmlns='{EventXml.Namespace}'><System><Provider Name='{provider}'/><EventID>{kind}</EventID>{version}{keywords}<EventRecordID>{natives.Count+firstRecordId}</EventRecordID><TimeCreated SystemTime='{stamp}'/><Channel>{channel}</Channel><Computer>{hostName}</Computer></System>{payload}</Event>";
             if (kind == 5156) xml = DcFirewallAudit.Minimize(EventXml.ParseBounded(xml))
                 ?? throw new InvalidOperationException("Invalid synthetic ADWS connection");
             if (DcDpapiAudit.Matches(kind, channel, provider))
@@ -152,7 +155,7 @@ public sealed class ShortEventAdmissionPostgresTests
                 ["allocated"] = allocatedAt is null ? null : JsonValue.Create(allocatedAt[result.Count]),
             });
             var projection = Direct4624Projection.Create(native);
-            var row = ShortEventRow.Create(id, domain, native, projection, server, backupKeys: backupKeys)
+            var row = ShortEventRow.Create(id, domain, native, projection, server, backupKeys: backupKeys, lapsAttributes: lapsAttributes)
                 ?? throw new InvalidOperationException(
                     $"Synthetic event has no retained short row: {projection.Channel} / {projection.Provider} / {projection.EventKind}.");
             result.Add(row with { PacketId=packet,PacketOrdinal=result.Count });

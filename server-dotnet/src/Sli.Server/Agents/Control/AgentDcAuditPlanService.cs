@@ -17,7 +17,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
     internal static readonly object Options = DcAuditPlan.Groups.Select(item => new
     {
         group = item.Key, managed_event_channels = DcAuditPlan.IsCollectionOnly(item.Key) ? []
-            : item.Value.Channels.Where(DcAuditPlan.CanEnableWindowsChannel).ToArray(),
+            : item.Value.AuditChannels.Where(DcAuditPlan.CanEnableWindowsChannel).ToArray(),
     }).ToArray();
 
     internal async Task<JsonElement> ExecuteAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonElement body,
@@ -236,7 +236,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         return tasks.Where(DcAuditPlan.Groups.ContainsKey).Distinct(StringComparer.Ordinal).Select(task =>
         {
             var group = DcAuditPlan.Groups[task];
-            var rows = group.Channels.Select(Setting)
+            var rows = group.AuditChannels.Select(Setting)
                 .Concat(group.Requirements.Select(Requirement)).ToList();
             if (task == "ntlm_dc")
                 rows.AddRange(DcAuthSmbSettings.NtlmNames.Where(settings.ContainsKey).Select(Setting));
@@ -354,7 +354,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         }
         var revoked = RevokedOptionalLogs(control, windows);
         var collect = groups.Where(group => !DcAuditPlan.Groups[group].Channels.Any(revoked.Contains)).ToArray();
-        var proposed = DcAuditPlan.Channels(collect).ToHashSet(StringComparer.Ordinal);
+        var proposed = DcAuditPlan.CollectionChannels(collect).ToHashSet(StringComparer.Ordinal);
         var catalog = EventCatalog.Load();
         var effective = AdDcConfig.Parse(config, catalog);
         var oldChannels = effective.Channels.Where(item => item.Value).Select(item => item.Key).ToHashSet(StringComparer.Ordinal);

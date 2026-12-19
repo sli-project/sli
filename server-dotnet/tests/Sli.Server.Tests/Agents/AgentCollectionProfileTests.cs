@@ -8,6 +8,7 @@ using Sli.Server.Agents.Control;
 using Sli.Server.Agents.Ingress;
 using Sli.Server.Agents.Registry;
 using Sli.Server.Hosting;
+using Sli.Server.Semantic;
 using System.Xml;
 using Xunit;
 
@@ -62,7 +63,7 @@ public sealed class AgentCollectionProfileTests
                 ["dc_audit_groups"] = JsonSerializer.SerializeToNode(DcAuditPlan.CoreGroups) },
         };
         AgentPolicy Receive(bool current) => AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false,
-            dcAuditClientV1: current, optionalLogs: current, dcLdapAuditClientV1: current, dcCertificatesClientV1: current, ntlm: current), Host.ToString(), catalog);
+            dcAuditClientV1: current, optionalLogs: current, dcLdapAuditClientV1: current, dcCertificatesClientV1: current, ntlm: current, netlogonEvents: current), Host.ToString(), catalog);
         var original = modules.ToJsonString();
         var legacy = AdDcConfig.Parse(Assert.IsType<JsonObject>(Receive(false).AdDc), catalog);
         Assert.Equal(DcCursor.Channels, legacy.RotationChannels);
@@ -77,7 +78,9 @@ public sealed class AgentCollectionProfileTests
         Assert.DoesNotContain(ids, DcAuditPlan.ExplicitEventIds.Contains);
         var currentConfig = AdDcConfig.Parse(Receive(true).AdDc, catalog);
         Assert.Empty(DcAuditPlan.EventIds(DcAuditPlan.CoreGroups).Except(currentConfig.AllowEventIds!));
-        Assert.False(currentConfig.Channels[DcAuditPlan.PowerShell]);
+        Assert.True(currentConfig.Channels[DcAuditPlan.PowerShell]);
+        Assert.Contains(4104, currentConfig.AllowEventIds!);
+        Assert.DoesNotContain(4103, currentConfig.AllowEventIds!);
         Assert.False(currentConfig.Channels[DcAuditPlan.DnsServer]);
         var plan = AgentDcAuditPlanService.Plan(Receive(true).AdDc!, agent["collection_policy"]!.AsObject(),
             JsonSerializer.SerializeToElement(new[] { "replication", "group_policy", "dfsr", DcLdapAudit.Group, DcKerberosCertificateAudit.Group, DcDpapiAudit.Group,
@@ -308,6 +311,19 @@ public sealed class AgentCollectionProfileTests
         Assert.Throws<ProtocolException>(()=>AgentAdDcValidator.Validate(envelope,sample.Payload,config.ToJson(),"fixture"));
     }
 
+    [Fact]
+    public void Default_dc_filter_rejects_module_logging_on_the_script_block_channel()
+    {
+        var catalog = EventCatalog.Load();
+        var assignment = AgentEnrollmentService.DefaultModules(new ConfigurationBuilder().Build(),"domain_controller",Host,"fixture",null)[0]!;
+        var defaults = AdDcConfig.Parse(assignment["config"]!.AsObject(), catalog);
+        Assert.True(defaults.Channels[DcAuditPlan.PowerShell]);
+        var filtered = new AdDcModule(Host.ToString(), defaults, new EventSource(4103), catalog)
+            .Collect(null, new DateTimeOffset(2026,11,13,1,0,0,TimeSpan.Zero), DcAuditPlan.PowerShell).Sample!;
+        Assert.Empty(filtered.Payload["records"]!.AsArray());
+        Assert.Equal(1, filtered.FilteredCount);
+    }
+
     [Theory]
     [InlineData(4103)]
     [InlineData(4104)]
@@ -317,8 +333,7 @@ public sealed class AgentCollectionProfileTests
         var catalog = EventCatalog.Load();
         var assignment = AgentEnrollmentService.DefaultModules(new ConfigurationBuilder().Build(),"domain_controller",Host,"fixture",null)[0]!;
         var initial = assignment["config"]!.AsObject();
-        Assert.DoesNotContain(id, AdDcConfig.Parse(initial, catalog).AllowEventIds!);
-        var input = AgentDcAuditPlanService.Plan(initial, new JsonObject(), JsonSerializer.SerializeToElement(new[] { "powershell" }),
+        var input = id == 4104 ? initial : AgentDcAuditPlanService.Plan(initial, new JsonObject(), JsonSerializer.SerializeToElement(new[] { "powershell" }),
             JsonSerializer.SerializeToElement<object?>(null)).Config!;
         // Make PowerShell the first enabled stream so the real cursor starts there.
         input["channels"] = JsonSerializer.SerializeToNode(DcCursor.Channels.ToDictionary(c => c, c => c == channel));
@@ -331,6 +346,14 @@ public sealed class AgentCollectionProfileTests
             sample.CursorBefore,sample.CursorAfter,CollectionPacket.Contract,Packets.Digest(sample.Payload),
             1,CanonicalJson.Length(sample.Payload),"2026-11-13T01:00:00+00:00",sample.ContinuityState,sample.FilteredCount,sample.LostCount);
         Assert.Single(AgentAdDcValidator.Validate(envelope,sample.Payload,config.ToJson(),"fixture"));
+        if (id == 4104)
+        {
+            var xml = sample.Payload["records"]![0]!["payload"]!["xml"]!.GetValue<string>();
+            var root = PostCollectionPostgres.Repository();
+            var raw = File.ReadAllText(Path.Combine(root, "config/sigma/starter/posh_ps_win_defender_exclusions_added.yml"));
+            var rule = SigmaRule.Compile(raw, "DRL-1.1");
+            Assert.Equal("matched", rule.Match(SigmaEvent.Map(xml).Fields));
+        }
         var wrong = config.ToJson(); wrong["channels"]![channel] = false;
         Assert.Throws<ProtocolException>(() => AgentAdDcValidator.Validate(envelope,sample.Payload,wrong,"fixture"));
     }
@@ -348,9 +371,11 @@ public sealed class AgentCollectionProfileTests
             new EventRow($"""
                 <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
                   <System><Provider Name="{Provider(id)}"/><EventID>{id}</EventID>
+                    {(id == 4104 ? "<Version>1</Version>" : "")}
                     <TimeCreated SystemTime="2026-11-13T00:00:00.000000Z"/><EventRecordID>1</EventRecordID>
                     <Channel>{channel}</Channel><Computer>fixture.example.test</Computer></System>
-                  {(id == 1104 ? "<UserData><FileIsFull xmlns='http://manifests.microsoft.com/win/2004/08/windows/eventlog'/></UserData>"
+                  {(id == 4104 ? "<EventData><Data Name='ScriptBlockText'>Add-MpPreference -ExclusionPath fixture</Data></EventData>"
+                      : id == 1104 ? "<UserData><FileIsFull xmlns='http://manifests.microsoft.com/win/2004/08/windows/eventlog'/></UserData>"
                       : "<EventData><Data Name='TargetUserName'>fixture</Data><Data Name='Properties'>1131f6aa-9c07-11d1-f79f-00c04fc2dcd2</Data></EventData>")}
                 </Event>
                 ""","fixture-bookmark")]);

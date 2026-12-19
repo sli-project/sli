@@ -560,15 +560,39 @@
     "attack": [
       "T1558.001"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.golden-ticket",
+        "qw.golden-ticket-encryption",
+        "qw.golden-ticket-sid"
+      ],
+      "events": [
+        4768,
+        4769,
+        4624
+      ],
+      "attributes": [
+        "objectSid",
+        "sAMAccountName",
+        "msDS-SupportedEncryptionTypes"
+      ],
+      "detail": {
+        "en": "All DCs must report. No TGT in 10 hours, RC4 with AES-only DCs, or a Kerberos sign-in name that disagrees with its SID.",
+        "ru": "Требуются события всех контроллеров. За 10 часов не выдан TGT, применён RC4 при настройке всех контроллеров только на AES либо имя при входе по Kerberos расходится с SID."
+      }
+    },
     "data_needed": [
-      "dc_security"
+      "dc_security",
+      "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
+    "shown_as": {
+      "en": "Possible forged Kerberos ticket",
+      "ru": "Возможная подделка билета Kerberos"
+    },
+    "status": "partial",
     "gap": {
-      "en": "No check for forged ticket-granting tickets.",
-      "ru": "Нет проверки подлинности билетов TGT."
+      "en": "The RC4 check needs msDS-SupportedEncryptionTypes for every DC. The computer collector does not request this attribute.",
+      "ru": "Для проверки RC4 нужен msDS-SupportedEncryptionTypes каждого контроллера. Сборщик компьютеров не запрашивает этот атрибут."
     }
   },
   {
@@ -656,17 +680,29 @@
     "attack": [
       "T1550.003"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.pass-ticket"
+      ],
+      "events": [
+        4768,
+        4769
+      ],
+      "detail": {
+        "en": "All DCs must report. Service ticket requests from two addresses within five minutes, with a TGT issued only to one in the preceding 10 hours.",
+        "ru": "Требуются события всех контроллеров. За пять минут билеты служб запрошены с двух адресов, за предыдущие 10 часов TGT выдан только для одного из них."
+      }
+    },
     "data_needed": [
       "dc_security",
-      "workstation"
+      "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No ticket replay correlation.",
-      "ru": "Нет сопоставления повторного использования билетов."
-    }
+    "shown_as": {
+      "en": "Possible Kerberos ticket reuse",
+      "ru": "Возможное повторное использование билета Kerberos"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "kerberos-relay",
@@ -738,16 +774,26 @@
     "title_en": "NTLMv1 authentication",
     "title_ru": "Вход по NTLMv1",
     "attack": [],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-ntlmv1"
+      ],
+      "events": [
+        4624
+      ],
+      "attributes": [
+        "LmPackageName"
+      ]
+    },
     "data_needed": [
-      "dc_other"
+      "dc_security"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "The NTLM signing report does not identify version 1.",
-      "ru": "Отчёт о подписи NTLM не выделяет версию 1."
-    }
+    "shown_as": {
+      "en": "Sign-in using obsolete NTLMv1",
+      "ru": "Вход по устаревшему NTLMv1"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "unconstrained",
@@ -904,17 +950,30 @@
     "attack": [
       "T1098"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-adminsdholder"
+      ],
+      "events": [
+        5136
+      ],
+      "attributes": [
+        "nTSecurityDescriptor"
+      ],
+      "detail": {
+        "en": "Changes to AdminSDHolder only. Its ACL is absent from the AD snapshot.",
+        "ru": "Только изменения AdminSDHolder. В снимке AD нет его списка разрешений."
+      }
+    },
     "data_needed": [
-      "ad_snapshot",
       "dc_security"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No comparison of protected permissions with AdminSDHolder.",
-      "ru": "Нет сверки защищённых разрешений с AdminSDHolder."
-    }
+    "shown_as": {
+      "en": "AdminSDHolder permissions changed",
+      "ru": "Изменены разрешения AdminSDHolder"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "sid-history",
@@ -924,17 +983,32 @@
     "attack": [
       "T1134.005"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-sid-history"
+      ],
+      "events": [
+        4765,
+        4766,
+        5136
+      ],
+      "attributes": [
+        "sIDHistory"
+      ],
+      "detail": {
+        "en": "Includes failed additions (4766). The AD snapshot omits SID history.",
+        "ru": "Включая неудачные попытки добавления (4766). В снимке AD нет истории SID."
+      }
+    },
     "data_needed": [
-      "dc_security",
-      "ad_snapshot"
+      "dc_security"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No rule for additions to sIDHistory.",
-      "ru": "Нет правила для добавлений в sIDHistory."
-    }
+    "shown_as": {
+      "en": "SID history change or attempted addition",
+      "ru": "Изменение истории SID или попытка добавления SID"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "shadow-credentials",
@@ -944,16 +1018,30 @@
     "attack": [
       "T1098"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-shadow-credentials"
+      ],
+      "events": [
+        5136
+      ],
+      "attributes": [
+        "msDS-KeyCredentialLink"
+      ],
+      "detail": {
+        "en": "Value added on a user or computer.",
+        "ru": "Добавление значения у пользователя или компьютера."
+      }
+    },
     "data_needed": [
       "dc_security"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No rule for changes to msDS-KeyCredentialLink.",
-      "ru": "Нет правила для изменений msDS-KeyCredentialLink."
-    }
+    "shown_as": {
+      "en": "Passwordless sign-in key added (Shadow Credentials)",
+      "ru": "Добавлен ключ входа без пароля (Shadow Credentials)"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "krbtgt",
@@ -961,16 +1049,23 @@
     "title_en": "Overdue krbtgt password reset",
     "title_ru": "Просроченная смена пароля krbtgt",
     "attack": [],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "domain.krbtgt"
+      ],
+      "attributes": [
+        "pwdLastSet"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No check of the two krbtgt resets or their spacing.",
-      "ru": "Нет проверки двух смен пароля krbtgt и интервала между ними."
-    }
+    "shown_as": {
+      "en": "krbtgt password older than 180 days",
+      "ru": "Пароль krbtgt старше 180 дней"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "dpapi-key",
@@ -1179,15 +1274,33 @@
     "attack": [
       "T1552"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-laps-read"
+      ],
+      "events": [
+        4662
+      ],
+      "attributes": [
+        "ms-Mcs-AdmPwd",
+        "msLAPS-Password"
+      ],
+      "detail": {
+        "en": "One alert per reader and DC per five-minute window.",
+        "ru": "Одно срабатывание на инициатора и контроллер за пятиминутное окно."
+      }
+    },
     "data_needed": [
       "dc_security"
     ],
-    "shown_as": {},
-    "status": "not_covered",
+    "shown_as": {
+      "en": "LAPS password read",
+      "ru": "Прочитан пароль LAPS"
+    },
+    "status": "partial",
     "gap": {
-      "en": "LAPS checks cover deployment and expiry only.",
-      "ru": "Проверки LAPS охватывают только внедрение и срок действия."
+      "en": "Requires successful Directory Service Access auditing and a success SACL for Read Property / Control Access on the LAPS password attributes of computer objects. SLI does not set this SACL.",
+      "ru": "Нужен аудит успешного доступа к службе каталогов и запись SACL для успешного чтения свойств пароля LAPS объектов компьютеров (Read Property / Control Access). SLI не настраивает эту запись."
     }
   },
   {
@@ -1337,16 +1450,28 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "adcs.esc1"
+      ],
+      "attributes": [
+        "msPKI-Certificate-Name-Flag",
+        "msPKI-Enrollment-Flag",
+        "msPKI-RA-Signature",
+        "pKIExtendedKeyUsage",
+        "nTSecurityDescriptor",
+        "certificateTemplates"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No check of subject choice, enrolment rights and authentication uses together.",
-      "ru": "Нет совместной проверки выбора имени, прав выдачи и назначения сертификата."
-    }
+    "shown_as": {
+      "en": "AD State · ESC1 · Applicant-supplied subject",
+      "ru": "Состояние AD · ESC1 · Имя в сертификате задаёт заявитель"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc2",
@@ -1356,16 +1481,25 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "adcs.esc2"
+      ],
+      "attributes": [
+        "pKIExtendedKeyUsage",
+        "nTSecurityDescriptor",
+        "certificateTemplates"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No check of unrestricted template uses and enrolment rights.",
-      "ru": "Нет проверки неограниченного назначения шаблона и прав выдачи."
-    }
+    "shown_as": {
+      "en": "AD State · ESC2 · Unrestricted certificate purposes",
+      "ru": "Состояние AD · ESC2 · Назначение сертификата не ограничено"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc3",
@@ -1375,16 +1509,25 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "adcs.esc3"
+      ],
+      "attributes": [
+        "pKIExtendedKeyUsage",
+        "nTSecurityDescriptor",
+        "certificateTemplates"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No evaluation of enrolment agent restrictions.",
-      "ru": "Нет оценки ограничений агента регистрации."
-    }
+    "shown_as": {
+      "en": "AD State · ESC3 · Enrollment agent certificate",
+      "ru": "Состояние AD · ESC3 · Сертификат агента регистрации"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc4",
@@ -1394,16 +1537,24 @@
     "attack": [
       "T1649"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "adcs.esc4"
+      ],
+      "attributes": [
+        "nTSecurityDescriptor",
+        "certificateTemplates"
+      ]
+    },
     "data_needed": [
       "ad_snapshot"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No template permission analysis.",
-      "ru": "Права на шаблоны не анализируются."
-    }
+    "shown_as": {
+      "en": "AD State · ESC4 · Certificate template permissions",
+      "ru": "Состояние AD · ESC4 · Права на шаблон сертификата"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "esc5",
@@ -2160,16 +2311,27 @@
     "attack": [
       "T1210"
     ],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "detections": [
+        "qw.dc-zerologon"
+      ],
+      "events": [
+        5827,
+        5828,
+        5829,
+        5830,
+        5831
+      ]
+    },
     "data_needed": [
       "dc_other"
     ],
-    "shown_as": {},
-    "status": "not_covered",
-    "gap": {
-      "en": "No Zerologon-specific detector.",
-      "ru": "Нет правила для Zerologon."
-    }
+    "shown_as": {
+      "en": "Vulnerable Netlogon connection attempt (Zerologon)",
+      "ru": "Попытка уязвимого подключения Netlogon (Zerologon)"
+    },
+    "status": "in_product_unverified",
+    "gap": {}
   },
   {
     "id": "printnightmare",
@@ -2207,15 +2369,26 @@
     "title_en": "Print Spooler running on a DC",
     "title_ru": "Диспетчер печати запущен на контроллере",
     "attack": [],
-    "how_sli_sees_it": {},
+    "how_sli_sees_it": {
+      "checks": [
+        "dc.spooler"
+      ],
+      "events": [
+        7036,
+        7040
+      ]
+    },
     "data_needed": [
       "dc_other"
     ],
-    "shown_as": {},
-    "status": "not_covered",
+    "shown_as": {
+      "en": "Print Spooler is running on a domain controller",
+      "ru": "Диспетчер печати запущен на контроллере домена"
+    },
+    "status": "partial",
     "gap": {
-      "en": "The DC services check does not test Spooler exposure.",
-      "ru": "Проверка обязательных служб не проверяет запуск диспетчера печати."
+      "en": "Only a recorded state transition establishes the last state. A startup type change alone does not show whether the service is running.",
+      "ru": "Известно последнее зарегистрированное состояние службы. Одно изменение типа запуска не показывает, работает ли служба."
     }
   },
   {

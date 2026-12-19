@@ -89,7 +89,7 @@ it.each(["ru", "en"] as const)("shows confirmed time per setting in %s", (locale
   expect(table.textContent).toContain("✓");
   expect(table.textContent).toMatch(locale === "ru" ? /Включено в 01:18/ : /Enabled at 01:18/);
 });
-it.each(["ru", "en"] as const)("explains a new DC subcategory, shows GPO and distinguishes fresh readback in %s", (locale) => {
+it.each(["ru", "en"] as const)("shows the DC setting and its values, shows GPO and distinguishes fresh readback in %s", (locale) => {
   setLocale(locale);
   const guid = "0cce9234-69ae-11d9-bed3-505054503030";
   const row = { guid, subcategory: "other_policy_change", success: true, failure: true, actual_success: true, actual_failure: false,
@@ -100,8 +100,9 @@ it.each(["ru", "en"] as const)("explains a new DC subcategory, shows GPO and dis
     } } };
   const { rerender, container } = render(<AgentWindowsAuditStatus agent={planned} timeZone="UTC"/>);
   const table = within(screen.getByRole("table"));
-  expect(table.getByRole("columnheader", { name: t("agents.auditWhy.column") })).toBeTruthy();
-  expect(table.getByText(t("agents.auditWhy.check.other_policy_change"))).toBeTruthy();
+  expect(table.getAllByRole("columnheader").map(cell => cell.textContent)).toEqual([
+    t("agents.auditWhat"), t("agents.auditNow"), t("agents.auditNeeded"),
+  ]);
   expect(table.getByText(/Fixture Audit Policy/)).toBeTruthy();
   expect(container.textContent).not.toContain(guid);
   const afterRestart = { ...planned, windows_audit: { ...planned.windows_audit as AgentWindowsAudit, families: {

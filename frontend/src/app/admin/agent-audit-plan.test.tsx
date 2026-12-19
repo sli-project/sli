@@ -393,7 +393,8 @@ it("allows an explicit consent after restoration and blocks a stale preview on c
     canManage timeZone="UTC" onSaved={vi.fn()}/>;
   const { rerender } = render(form(current));
   expect(checkbox("agents.auditPlan.smb_server_audit")).toHaveProperty("disabled", true);
-  expect(screen.getByText(t("agents.auditPlan.logConsent"))).toBeTruthy();
+  expect(screen.queryByText(/отдельно разрешите включение журнала|enable the log separately/i)).toBeNull();
+  expect(screen.queryByText(/дают свидетельства|provide evidence in the journal/i)).toBeNull();
   fireEvent.click(checkbox("agents.auditPlan.authentication_policies"));
   fireEvent.click(checkbox("agents.auditPlan.manage_windows_audit"));
   fireEvent.click(checkbox("agents.auditPlan.audit_dc_auth_policy_channel"));

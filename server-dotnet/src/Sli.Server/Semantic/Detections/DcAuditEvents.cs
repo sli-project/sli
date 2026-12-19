@@ -10,13 +10,26 @@ namespace Sli.Server.Semantic.Detections;
 internal static class DcAuditEvents
 {
     internal const string Print = "qw.dc-printnightmare";
+    internal const string NtlmV1 = "qw.dc-ntlmv1";
+    internal const string Zerologon = "qw.dc-zerologon";
+    private static readonly Rule VulnerableChannel = new(Zerologon, "Vulnerable Netlogon connection attempt (Zerologon)");
     internal const string Adws = "qw.dc-adws-client";
     internal const string BackupKey = "qw.dc-dpapi-backup-key";
+    internal const string Shadow = "qw.dc-shadow-credentials";
+    internal const string Admin = "qw.dc-adminsdholder";
+    internal const string History = "qw.dc-sid-history";
+    internal const string Laps = "qw.dc-laps-read";
     private const string Audit = "Microsoft-Windows-Security-Auditing";
     private const string Eventlog = "Microsoft-Windows-Eventlog";
-    internal sealed record Rule(string Id, string Title);
+    internal sealed record Rule(string Id, string Title, string Severity = "high");
     internal static readonly IReadOnlyDictionary<int, Rule> Events = new Dictionary<int, Rule>()
     {
+        [4624] = new(NtlmV1, "Sign-in using obsolete NTLMv1"),
+        [5827] = VulnerableChannel,
+        [5828] = VulnerableChannel,
+        [5829] = VulnerableChannel,
+        [5830] = VulnerableChannel,
+        [5831] = VulnerableChannel,
         [5156] = new(Adws, "New ADWS client"),
         [4662] = new(BackupKey, "Domain DPAPI backup key was read"),
         [4794] = new("qw.dc-dsrm-password", "DSRM administrator password reset attempted"),
@@ -36,9 +49,6 @@ internal static class DcAuditEvents
         [4912] = new("qw.dc-user-audit-changed", "Per-user audit policy changed"),
         [4616] = new("qw.dc-time-changed", "System clock changed"),
     };
-    internal static readonly IReadOnlyDictionary<string, Rule> Rules = Events.Values
-        .Append(new Rule(Print, "Suspicious print driver activity on a domain controller")).ToDictionary(x => x.Id);
-
     private static bool PrintDriver(DetectionRow row)
     {
         if (row.EventId is 808 or 316)
@@ -62,16 +72,52 @@ internal static class DcAuditEvents
         return ("\\" + path).Contains(@"\spool\drivers\", StringComparison.OrdinalIgnoreCase);
     }
 
+    internal static readonly IReadOnlyDictionary<string, Rule> Rules = Events.Values.Distinct().Concat([
+        new Rule(Print, "Suspicious print driver activity on a domain controller", "critical"),
+        new Rule(Shadow, "Passwordless sign-in key added (Shadow Credentials)"),
+        new Rule(Admin, "AdminSDHolder permissions changed", "critical"),
+        new Rule(History, "SID history change or attempted addition", "critical"),
+        new Rule(Laps, "LAPS password read", "medium")
+    ]).ToDictionary(x => x.Id);
+
+    internal static string Severity(string rule) => Rules.GetValueOrDefault(rule)?.Severity ?? "high";
+
+    private static string? DirectoryRule(DetectionRow row)
+    {
+        if (Actor(row) is null || Label(row.Host) is null || Target(row) is not { } target) return null;
+        if (row.EventId is 4765 or 4766) return History;
+        if (row.EventId == 4662) return Laps;
+        return row.Get("AttributeLDAPDisplayName").ToLowerInvariant() switch
+        {
+            "msds-keycredentiallink" when row.Get("ObjectClass").ToLowerInvariant() is "user" or "computer"
+                && row.Get("OperationType") is "%%14674" or "Value Added" => Shadow,
+            "ntsecuritydescriptor" when System.Text.RegularExpressions.Regex.IsMatch(target,
+                @"\ACN=AdminSDHolder,CN=System(?:,DC=[a-z0-9_-]+)+\z",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant) => Admin,
+            "sidhistory" => History,
+            _ => null
+        };
+    }
+
     internal static (string Rule, string Reason)? Match(DetectionRow row)
     {
         if (row.Ref.Kind != "core_event" || row.Ref.Scope.PluginId != "sli.windows.ad-dc" ||
-            row.Ref.Scope.CollectionScopeId != "") return null;
+            row.Ref.Scope.CollectionScopeId != "")
+            return null;
+
         if (PrintDriver(row)) return (Print, "dc_printnightmare");
-        if (!Events.TryGetValue(row.EventId, out var rule) ||
-            row.Channel != (row.EventId == 104 ? "System" : "Security") ||
+        if (row.EventId is >= 5827 and <= 5831)
+            return row.Channel == "System" && row.Provider.Equals("NETLOGON", StringComparison.OrdinalIgnoreCase)
+                ? (Zerologon, "dc_zerologon") : null;
+        if (row.Channel != (row.EventId == 104 ? "System" : "Security") ||
             row.Provider != (row.EventId is 104 or 1104 or 1108 ? Eventlog : Audit))
             return null;
 
+        if (row.EventId is 5136 or 4765 or 4766 || row.EventId == 4662 && row.Get("LapsAttributeGuid") != "")
+            return DirectoryRule(row) is { } id ? (id, id[3..].Replace('-', '_')) : null;
+        if (!Events.TryGetValue(row.EventId, out var rule)) return null;
+        if (rule.Id == NtlmV1 && !row.Get("LmPackageName").Equals("NTLM V1", StringComparison.OrdinalIgnoreCase))
+            return null;
         // A 5156 alone is not a detection. Only the stateful producer can select a witness.
         if (row.EventId == 5156) return null;
         if (row.EventId == 4662 && (Target(row) is null || Label(row.Get("SubjectUserName")) is null)) return null;
@@ -97,8 +143,28 @@ internal static class DcAuditEvents
         return value is "" or "-" || value.Length > 512 || value.Any(char.IsControl) ? null : value;
     }
 
+    private static string? Client(DetectionRow row) =>
+        Label(row.Get("WorkstationName")) ?? Label(row.Get("IpAddress"));
+
+    private static string? Account(DetectionRow row) =>
+        Label(row.Get("TargetUserName")) ?? Label(row.Get("TargetUserSid"));
+
+    internal static string LogonEntity(DetectionRow row) => D.Hash(new JsonArray(row.Ref.Scope.Document,
+        Client(row)?.ToUpperInvariant(), row.Get("TargetDomainName").ToUpperInvariant(),
+        Account(row)?.ToUpperInvariant(), Client(row) is null || Account(row) is null ? row.Ref.NativeId : null));
+
+    private static string? Actor(DetectionRow row) =>
+        Label(row.Get("SubjectUserName")) ?? Label(row.Get("SubjectUserSid"));
+
     private static string? Target(DetectionRow row) => row.EventId switch
     {
+        >= 5827 and <= 5831 => Label(row.Get("AccountName")),
+        5136 => Label(row.Get("ObjectDN")),
+        4765 or 4766 => Label(row.Get("TargetUserName")) ?? Label(row.Get("TargetSid")) ?? Label(row.Get("TargetUserSid")),
+        4662 when Guid.TryParseExact(row.Get("LapsAttributeGuid"), "D", out var attribute) =>
+            DcLapsAudit.ReadAttribute(row.Get("ObjectName"), row.Get("ObjectType"), row.Get("AccessMask"),
+                row.Get("keywords"), row.Get("LapsAttributeGuid"), new HashSet<Guid> { attribute }) is not null
+                ? Label(row.Get("ObjectName")) : null,
         4662 => DcBackupKeyAudit.ReadObject(row.Get("ObjectName"), row.Get("ObjectType"), row.Get("AccessMask"), row.Get("keywords"),
             Guid.TryParseExact(row.Get("BackupKeyGuid"), "D", out var id) ? new HashSet<Guid> { id } : null),
         104 => Label(row.Get("Channel")),
@@ -144,8 +210,15 @@ internal static class DcAuditEvents
         var verified = AttackPrecursors.DetectEvents([row], received, policy);
         if (verified.Count != 1 || !JsonNode.DeepEquals(verified[0], document))
             throw new InvalidDataException("dc_audit_evidence_mismatch");
+        if (kind == 4624)
+        {
+            if (Label(row.Get("WorkstationName")) is { } station) strict["source_host"] = station.ToUpperInvariant();
+            else if (System.Net.IPAddress.TryParse(row.Get("IpAddress"), out var address)) strict["source_ip"] = address.ToString();
+            if (Account(row) is { } account) strict["actor"] = account.ToUpperInvariant();
+            return;
+        }
         if (Label(row.Host) is { } host) strict["source_host"] = host;
-        if (Label(row.Get("SubjectUserName")) is { } actor) strict["actor"] = actor;
+        if (Actor(row) is { } actor) strict["actor"] = actor;
         if (Target(row) is { } target) strict["target_entity"] = target;
     }
 }

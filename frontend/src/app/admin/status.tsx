@@ -3,6 +3,7 @@ import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/rea
 import { api } from "../../api/client";
 import { Button, DataTable, DetailDrawer, FactList, LoadingRegion, PageHeader, TableSkeleton, useOverlays, type TableColumn } from "../../design-system";
 import { t } from "../../i18n";
+import { resolveMessage } from "../../i18n/messages";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { formatDate, formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
@@ -314,6 +315,8 @@ export function SystemStatusPage() {
 
   const storageRows = storage.data?.storage.places ?? [];
   const storageProblems = new Set(storage.data?.storage.status_problems?.map(({ row_key }) => row_key));
+  const backupProblem = storage.data?.storage.status_problems?.find(problem => problem.title === "backup_failed");
+  const [backupDate, backupReason] = backupProblem?.subject.split("|") ?? [];
   const storageColumns: TableColumn<(typeof storageRows)[number]>[] = [
     { key: "place", label: t("systemStatus.storage.place"), wrap: true, render: (row) => <>
       <div>{t(`systemStatus.storage.${row.place}`)}</div>
@@ -480,6 +483,7 @@ export function SystemStatusPage() {
       }))}/> : null}
     {canViewOperations ? <section className="sli-ds-home-section" aria-labelledby="status-storage">
       <h2 id="status-storage" className="sli-ds-section-title">{t("operations.page.title")}</h2>
+      {backupProblem && <div role="status">{t("systemStatus.backupFailed")} · {formatDateTime(backupDate, timeZone)} · {resolveMessage({ code: backupReason }, t("backupRuns.generic"))}</div>}
       {storage.isPending ? <LoadingRegion><TableSkeleton columns={storageColumns.length}/></LoadingRegion>
         : storage.isError ? <p role="status">{t("systemStatus.failed", { table: t("operations.page.title") })}{" "}
           <Button onClick={() => void storage.refetch()}>{t("systemStatus.retry")}</Button></p>

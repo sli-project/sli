@@ -8,7 +8,6 @@ import { t, type MessageKey } from "../../i18n";
 import { isValidTimeZone, zonedParts } from "../../shared/date-time";
 import { agentHasDcAudit } from "./agent-actions";
 import { auditPlanLabel } from "./agent-audit-plan";
-import { AuditPurpose } from "./agent-audit-explanations";
 
 export function auditGroupPolicyStatus(report?: AgentItem["windows_audit"]) {
   if (report?.management_state !== "blocked") return null;
@@ -112,15 +111,13 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
     return `${parts.hour}:${parts.minute}`;
   };
   const columns: TableColumn<AuditRow>[] = [
-    { key: "subcategory", label: t("agents.auditWhat"), width: planned ? "25%" : "50%", wrap: planned, render: (row) => {
+    { key: "subcategory", label: t("agents.auditWhat"), width: "50%", wrap: planned, render: (row) => {
       if (planned || !auditPurposes(row).length) return name(row);
       const expanded = expandedRow === row.guid;
       return <ControlButton variant="ghost" aria-expanded={expanded} onClick={() => {
         setExpandedRow(expanded ? null : row.guid);
       }}><span aria-hidden="true">{expanded ? "▾" : "▸"}</span>{name(row)}</ControlButton>;
     } },
-    ...(planned ? [{ key: "purpose", label: t("agents.auditWhy.column"), width: "38%", wrap: true,
-      render: (row: AuditRow) => <AuditPurpose check={{ name: row.subcategory, detections: row.detections, domain_changes: row.domain_changes }}/> }] : []),
     { key: "actual", label: t("agents.auditNow"), wrap: planned, render: (row) => {
       const match = auditMatch(row);
       const current = row.subcategory === "domain_root_sacl"

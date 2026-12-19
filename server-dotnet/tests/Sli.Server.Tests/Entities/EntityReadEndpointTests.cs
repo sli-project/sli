@@ -61,6 +61,7 @@ public sealed class EntityReadEndpointTests
                 result = Convert.ToInt64(args["id"]) == 99 ? new() : Computer
                     ? Rows("""[{"id":1,"entity_type":"ad_computer","domain_id":1,"server_id":2}]""")
                     : Rows("""[{"id":1,"entity_type":"account","domain_id":1,"server_id":2}]""");
+            else if (sql.Contains("with principals as", StringComparison.Ordinal)) result = new();
             else if (Computer && sql.Contains("select id,display_name,first_seen_utc,last_seen_utc", StringComparison.Ordinal))
                 result = Rows("""[{"id":1,"display_name":"DC-01","first_seen_utc":null,"last_seen_utc":null}]""");
             else if (sql.Contains("count(*)::bigint", StringComparison.Ordinal)) result = CountsRows is null ? Rows("""[{"entity_type":"account","entity_count":2}]""") : (JsonArray)CountsRows.DeepClone();
@@ -565,6 +566,7 @@ public sealed class EntityReadEndpointTests
     [Theory]
     [InlineData("ad_user")]
     [InlineData("ad_computer")]
+    [InlineData("ad_group")]
     public async Task AdCardViewsLoadEventsOnlyWhenRequested(string entityType)
     {
         var store = new Store {

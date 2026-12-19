@@ -71,6 +71,7 @@ public static class AgentClientControlEndpoints
                     dcLdapAuditClientV1: context.Request.Headers[DcLdapAudit.SupportHeader].ToString() == "1",
                     dcCertificatesClientV1: context.Request.Headers[DcKerberosCertificateAudit.SupportHeader].ToString() == "1",
                     ntlm: context.Request.Headers[DcAuditPlan.NtlmHeader].ToString() == "1",
+                    netlogonEvents: context.Request.Headers[DcAuditPlan.NetlogonHeader].ToString() == "1",
                     ntlmAudit: context.Request.Headers[DcAuditPlan.NtlmAuditHeader].ToString() == "1",
                     authSmb: context.Request.Headers[DcAuditPlan.AuthSmbHeader].ToString() == "1",
                     authSmbManagement: context.Request.Headers[DcAuthSmbSettings.Header].ToString() == "1",

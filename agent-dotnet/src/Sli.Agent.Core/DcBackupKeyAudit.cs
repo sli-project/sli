@@ -95,7 +95,7 @@ public static class DcBackupKeyAudit
         return match.Success && match.Groups[1].Length <= 128 ? match.Groups[1].Value : null;
     }
 
-    private static bool Number(string? text, out ulong result) =>
+    internal static bool Number(string? text, out ulong result) =>
         text?.StartsWith("0x", StringComparison.OrdinalIgnoreCase) == true
             ? ulong.TryParse(text.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out result)
             : ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out result);
