@@ -1,0 +1,10 @@
+[data-system-status] .sli-ds-button,
+[data-agents-page] .sli-ds-button {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+[data-system-status] .sli-ds-table td[data-wrap] {
+  white-space: normal;
+  overflow: visible;
+  max-width: none;
+}

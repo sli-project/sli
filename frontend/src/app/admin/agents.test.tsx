@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 // @vitest-environment-options {"url":"https://sli.example.test:8443/app/agents"}
 import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -79,7 +81,7 @@ beforeEach(() => {
   state.consoleSettings.mockResolvedValue(packageInfo);
   state.configurePackage.mockImplementation(async (settings) => ({ ...packageInfo, ...settings }));
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); setLocale("ru"); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); setLocale("ru"); vi.restoreAllMocks(); });
 async function openCard(name = agent.host_name!) {
   fireEvent.click((await screen.findByText(name)).closest("tr")!);
   return screen.findByRole("dialog", { name });
@@ -803,14 +805,13 @@ it("returns from a computer card to the selected inventory filter on browser bac
   expect(screen.getByText(agent.host_name!)).toBeTruthy();
 });
 
-it("shows the pending access check or the last result in one status fact", async () => {
+it("hides historical access results and shows a pending check", async () => {
   const reported = "2026-11-26T12:05:00Z";
   const last_result = { status: "denied", policy_revision: 2, reported_at: reported };
   state.list.mockResolvedValue({ items: [{ ...agent, rights_probe: { last_result } }] });
   const { client } = mount();
   const card = within(await openCard());
-  expect(card.getByText(t("agents.probe")).nextElementSibling?.textContent).toBe(
-    `${formatDateTime(reported, "UTC")} — ${t("agents.probeDenied")}`);
+  expect(card.queryByText(t("agents.probe"))).toBeNull();
   state.list.mockResolvedValue({ items: [{ ...agent, rights_probe: { last_result, pending: { request_id: agent.id, requested_at: reported } } }] });
   await act(() => client.invalidateQueries({ queryKey: ["admin-agents"] }));
   await waitFor(() => expect(card.getByText(t("agents.probe")).nextElementSibling?.textContent).toBe(t("agents.probePending")));
@@ -829,7 +830,12 @@ it("shows progress on the status tab when Check access is started from another t
   expect(card.getByRole("tab", { name: t("agents.status"), selected: true })).toBeTruthy();
   expect(card.getByText(t("agents.probePending"))).toBeTruthy();
   expect(state.action).toHaveBeenCalledExactlyOnceWith("rights-probe", { agent_id: agent.id });
+  const reported = new Date().toISOString();
+  state.list.mockResolvedValue({ items: [{ ...agent, rights_probe: {
+    last_result: { status: "allowed", policy_revision: agent.policy_revision, reported_at: reported },
+  } }] });
   await act(async () => complete());
+  expect(await card.findByText(`${formatDateTime(reported, "UTC")} — ${t("agents.probeAllowed")}`)).toBeTruthy();
 });
 
 it("opens the domain form for the linked domain controller", async () => {
@@ -1005,7 +1011,43 @@ it("shows the server URL input immediately when server_url is empty so download 
   expect(state.configurePackage).toHaveBeenCalledExactlyOnceWith({ server_url: "https://sli.example.test:8443/" });
 });
 
+it.each([1000, 1366, 1600])("uses setup availability and counts policy-disabled auditing at %i px", async width => {
+  vi.stubGlobal("innerWidth", width);
+  const audit = { policy_revision: 2, reported_at: new Date().toISOString(), management_state: "blocked",
+    families: { domain_controller: { state: "managed_by_gpo", required: [{ subcategory: "logon", state: "managed_by_gpo",
+      success: true, actual_success: false, failure: false, actual_failure: false }] } } };
+  const dc = { ...agent, machine_role: "domain_controller", windows_audit: width === 1000 ? undefined : audit, audit_plan_ready: true,
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],
+    collection_policy: { state: "active", manage_windows_audit: true, dc_audit_groups: ["logons"] } };
+  const ws = { ...agent, id: "ws", host_id: "ws", host_name: "ws.example.test", machine_role: "workstation" };
+  state.list.mockResolvedValue({ items: [dc, ws] });
+  state.setupStatus.mockResolvedValue({ agent_collection: { state: "current", items: [dc, ws].map(item => ({
+    id: item.id, host_id: item.host_id, name: item.host_name, state: "current", domains: [], modules: [],
+    connection: "online", policy_revision: 2, applied_policy_revision: 2, windows_audit: item.id === dc.id ? audit : undefined,
+  })) } });
+  const { container } = mount();
+  await screen.findByText("2/2");
+  const strip = within(container.querySelector<HTMLElement>("[data-agents-noc-strip]")!);
+  const style = document.createElement("style");
+  style.textContent = readFileSync(resolve(import.meta.dirname, "../../design-system/flagship.css"), "utf8");
+  document.head.append(style);
+  try {
+    for (const role of [t("agents.roleWorkstation"), t("agents.roleDc")]) {
+      const label = strip.getByText(role);
+      expect(getComputedStyle(label).textOverflow).not.toBe("ellipsis");
+      expect(getComputedStyle(label.parentElement!).display).toBe("flex");
+    }
+  } finally { style.remove(); }
+  expect(strip.getByText(t("agents.quick.auditOff")).nextElementSibling?.textContent).toBe("1");
+  fireEvent.click(screen.getByRole("button", { name: "Аудит выключен 1" }));
+  expect(screen.getByText(agent.host_name!)).toBeTruthy();
+  expect(screen.queryByText(ws.host_name)).toBeNull();
+});
+
 it("shows Russian key counts and requires confirmation before revocation", async () => {
+  state.setupStatus.mockResolvedValue({ agent_collection: { state: "current", items: [agent.id, "ws"].map(id => ({
+    id, host_id: id, name: id, state: "current", domains: [], modules: [], connection: "online",
+  })) } });
   state.consoleTokens.mockResolvedValueOnce({ items: [1, 3, 5, 11, 21].map((connected) => ({
     id: agent.id + connected, created_at: "2026-11-26T12:05:00Z", expires_at: null, remaining: null, connected, packaged: true,
   })) });
@@ -1014,6 +1056,8 @@ it("shows Russian key counts and requires confirmation before revocation", async
   expect(state.consoleTokens).not.toHaveBeenCalled();
   alternativeRegistration();
   const panel = within(screen.getByRole("dialog", { name: t("agents.registrationSettings") }));
+  expect(await panel.findByText(t("agents.console.activeTotal", { count: 2 }))).toBeTruthy();
+  expect(panel.getByText(t("agents.console.keyComputers"))).toBeTruthy();
   for (const form of ["1 компьютер", "3 компьютера", "5 компьютеров", "11 компьютеров", "21 компьютер"]) await panel.findByText(form);
   fireEvent.click(panel.getAllByRole("button", { name: t("agents.console.revoke") })[0]);
   expect(state.revokeConsoleToken).not.toHaveBeenCalled();
