@@ -213,6 +213,34 @@ public sealed partial class ProblemRepository
                 and exists(select 1 from finding_event_details337 e where e.finding_id=findings.id and e.event_id=4624))
         then 'critical' else findings.severity end
         """;
+    private static string JsonArrayOrEmpty(string value) =>
+        $"case when jsonb_typeof({value})='array' then {value} else '[]'::jsonb end";
+
+    private static string PasswordAddresses(string facts, string aliases) =>
+        JsonArrayOrEmpty($"coalesce(nullif({facts}->'address_members','null'::jsonb),nullif({facts}->'addresses','null'::jsonb),{aliases}->'addresses')");
+
+    // Resolve the representative before ranking the top five, using the same inputs as the queue page.
+    private static string PasswordOrigin(string facts, string aliases, string source) => $"""
+        coalesce((
+            select case when ip <<= '::ffff:0:0/96'::inet then host('0.0.0.0'::inet + (ip - '::ffff:0:0'::inet))
+                else host(ip) end
+            from jsonb_array_elements_text({PasswordAddresses(facts, aliases)} || jsonb_build_array(
+                {facts}->>'source',case when {facts}->>'source_attack' is distinct from 'true'
+                    and {facts}->>'guess_address_group' is distinct from 'true' then {source} end))
+                with ordinality candidate(address,position)
+            cross join lateral (select case when address ~ '[.:]' and address !~ '/' and pg_input_is_valid(address,'inet')
+                then address::inet end as ip) parsed
+            where ip not in ('0.0.0.0','::','::1') and not ip <<= '127.0.0.0/8'::inet
+            order by position limit 1),
+            (select left(trim(label),256) from (values
+                (1,case when {facts}->>'version' is not null then {facts}->>'workstation' end),
+                (2,case when {facts}->>'campaign'='true' and {facts}->'address_count' > '1'::jsonb then null
+                    else coalesce({facts}->>'source',{source}) end)
+            ) fallback(priority,label)
+            where trim(label) not in ('','-','—') and trim(label) !~* '^(sid:|S-1-|[0-9]+$)'
+            order by priority limit 1))
+        """;
+
     // Keep the Home caller signature without selecting a retired event source.
     internal static (string Page, string Summary, Dictionary<string, object?> Arguments) FindingsQueries(FindingQuery query, bool populationOnly = false, bool shortEvents = true, bool usePasswordProjection = false, bool useQueueRead = false, bool useStoredRows = false, bool trend = false, bool countedAttempts = false)
     {
@@ -299,11 +327,11 @@ public sealed partial class ProblemRepository
                         or e.target_user_name ilike @q or (@sources and (e.ip_address ilike @q or e.hostname ilike @q))))
                     """);
                 if (!useQueueRead || useStoredRows) matches.Add("(@sources and findings.source ilike @q)");
-                if (useStoredRows) matches.Add("""
+                if (useStoredRows) matches.Add($"""
                     (findings.password_facts->>'account' ilike @q
-                     or exists(select 1 from jsonb_array_elements_text(coalesce(findings.password_facts->'accounts',findings.password_aliases->'accounts')) a where a ilike @q)
+                     or exists(select 1 from jsonb_array_elements_text({JsonArrayOrEmpty("coalesce(nullif(findings.password_facts->'accounts','null'::jsonb),findings.password_aliases->'accounts')")}) a where a ilike @q)
                      or @sources and (findings.password_facts->>'source' ilike @q or findings.password_facts->>'workstation' ilike @q
-                         or exists(select 1 from jsonb_array_elements_text(coalesce(findings.password_facts->'address_members',findings.password_facts->'addresses',findings.password_aliases->'addresses')) a where a ilike @q)))
+                         or exists(select 1 from jsonb_array_elements_text({PasswordAddresses("findings.password_facts", "findings.password_aliases")}) a where a ilike @q)))
                     """);
             }
             clauses.Add("(" + string.Join(" or ", matches) + ")");
@@ -406,6 +434,7 @@ public sealed partial class ProblemRepository
             args["show_objects"] = false;
             args["show_sources"] = false;
             string facts = query.GroupQueue ? "f.password_facts" : useStoredRows ? "source.password_facts" : ProblemCohorts.PasswordFacts("source");
+            string aliases = query.GroupQueue ? "f.password_aliases" : useStoredRows ? "source.password_aliases" : "null::jsonb";
             string occurrences = query.GroupQueue ? "f.occurrence_count" : useStoredRows ? "source.occurrences" : "1+greatest(source.repeat_count,0)";
             string counters = query.GroupQueue ? "queue_groups" : "trend_findings";
             string start = query.GroupQueue ? prefix : $"""
@@ -436,11 +465,11 @@ public sealed partial class ProblemRepository
                             when 'critical' then 1 when 'high' then 2 when 'medium' then 3 else 4 end)] as severity
                     from {counters} f
                     join {(useStoredRows ? "public.problem_queue_visible543" : "public.findings")} source on source.id=f.id
-                    cross join lateral (select {facts} as facts) attack
+                    cross join lateral (select {facts} as facts,{aliases} as aliases) attack
                     cross join lateral (select
                         case when f.rule_code in ('semantic.qw.password-spray','semantic.qw.password-brute-force')
-                            and attack.facts is not null then case when @show_sources then
-                            coalesce(attack.facts->>'source',attack.facts->'addresses'->>0,attack.facts->>'workstation') end
+                            then case when @show_sources then
+                            {PasswordOrigin("attack.facts", "attack.aliases", "source.source")} end
                             else source.target end as name,
                         case when f.rule_code in ('semantic.qw.password-spray','semantic.qw.password-brute-force')
                             and attack.facts is not null then (attack.facts->>'attempts')::bigint
@@ -543,6 +572,9 @@ public sealed partial class ProblemRepository
                 offset = "";
             }
         }
+        if (useStoredRows && query.FindingId is null && !query.Compact)
+            groupFields += ",case when findings.rule_code in ('semantic.qw.password-spray','semantic.qw.password-brute-force') then " +
+                PasswordOrigin("queue_groups.password_facts", "queue_groups.password_aliases", "findings.source") + " end as queue_origin";
         string riskAudit = query.QueueList ? "null::jsonb" : """
             (select coalesce(jsonb_agg(to_jsonb(a) order by a.id desc),'[]'::jsonb) from (
                 select id,action,actor,occurred_at,details from semantic_control_audit where details->'rule'->>'kind'='risk_acceptance'
@@ -828,7 +860,8 @@ public sealed partial class ProblemRepository
                         where domain_id=d.domain_id and collection_status in ('complete','partial')
                         order by source_completed_at_utc desc,source_snapshot_id desc limit 1
                     ) snapshot
-                    cross join lateral jsonb_array_elements(snapshot.payload_json->'objects') item
+                    cross join lateral jsonb_array_elements(case when jsonb_typeof(snapshot.payload_json->'objects')='array'
+                        then snapshot.payload_json->'objects' else '[]'::jsonb end) item
                     where item#>>'{sources,dns,status}'='observed' and item#>>'{sources,ad,status}'='observed'
                 )
                 select c.finding_id,jsonb_build_object('connections',c.connections,
