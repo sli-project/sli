@@ -90,7 +90,7 @@ def units():
     watchdog = f'WatchdogSec={stall_seconds()}\nNotifyAccess=main\nRuntimeMaxSec=infinity\n'
     return {
         'sli-backup.timer': '[Unit]\nDescription=SLI daily backup\nPartOf=sli.target\n'
-        '[Timer]\nOnCalendar=*-*-* 02:00:00\nPersistent=true\nRandomizedDelaySec=15m\n'
+        '[Timer]\nOnCalendar=*-*-* 03:00:00\nPersistent=true\nAccuracySec=1s\n'
         'Unit=sli-backup.service\n[Install]\nWantedBy=sli.target\n',
         'sli-backup.service': '[Unit]\nDescription=SLI native recovery set\nPartOf=sli.target\n'
         'After=sli-ready.service\nRequires=sli-ready.service\n[Service]\nType=exec\n' + watchdog +
@@ -413,6 +413,13 @@ def verify(path, identifier=None):
     return manifest, data, data_manifest
 
 
+def check_archive_listing(data):
+    # Read the directory archive TOC without a database connection or logging its contents.
+    listing = subprocess.run(['pg_restore', '--list', '--format=directory', str(data / 'postgres')],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    require(listing.returncode == 0, 'native_backup_data_mismatch')
+
+
 def integrity_receipt(path):
     return path.with_name(f'.{path.name}.integrity.json')
 
@@ -672,9 +679,11 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
                                           'mode': 'fenced' if writers_fenced else 'bounded_acquisition_window'},
                     'content_checksums': backup.content_inventory(staging, check=inventory_progress())}
         backup.write_json(staging / 'manifest.json', manifest)
-        verify(staging, stamp)
+        _, verified_data, _ = verify(staging, stamp)
         if storage_check is not None:
-            manifest['finished_at_utc'] = backup.utc_now().isoformat()
+            check_archive_listing(verified_data)
+            manifest['archive_checked_at_utc'] = backup.utc_now().isoformat(timespec='microseconds')
+            manifest['finished_at_utc'] = manifest['archive_checked_at_utc']
             backup.write_json(staging / 'manifest.json', manifest)
             storage_check()
         staging.rename(final)
@@ -1080,7 +1089,15 @@ def main(argv=None):
             restore(Path(args.operation))
         elif args.action in {'capture', 'scheduled-capture'}:
             require(args.operation is None and args.source is None)
-            result = capture() if args.action == 'capture' else capture(scheduled=True)
+            from deploy.linux.native_backup_settings import record_run
+
+            try:
+                result = capture() if args.action == 'capture' else capture(scheduled=True)
+            except Exception as error:
+                record_run(error)
+                raise
+            if result is not None:
+                record_run(None)
             if result is None:
                 print('native_backup_schedule_disabled', flush=True)
                 return 0

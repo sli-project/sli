@@ -30,6 +30,7 @@ public static class NotificationMessage
                 "collection_failed" => M("system.collection_failed"),
                 "worker_failed" => M("system.worker_failed"),
                 "notification_counter_unreadable" => M("system.notification_counter_unreadable"),
+                "backup_failed" => M("system.backup_failed"),
                 "disk_full" => M("system.disk_full"),
                 "disk_forecast" => M("system.disk_forecast"),
                 _ => throw new FormatException()
@@ -51,6 +52,14 @@ public static class NotificationMessage
                     ["path"] = Line(ProblemJson.Text(storageFacts["path"]), 512), ["free"] = free, ["forecast"] = forecast,
                 });
                 subject = "";
+            }
+            if (kind == "backup_failed")
+            {
+                var parts = subject.Split('|', 2);
+                if (parts.Length != 2 || !parts[1].StartsWith("backupRuns.", StringComparison.Ordinal)
+                    || !DateTimeOffset.TryParse(parts[0], CultureInfo.InvariantCulture, DateTimeStyles.None, out var at))
+                    throw new FormatException();
+                subject = LocalTime(at) + " · " + ProblemJson.Text(ProblemPresentation.Message(parts[1], language)["text"]);
             }
             if (kind == "worker_failed")
                 subject = ProblemJson.Text(ProblemPresentation.Message(subject, language)["text"]);
