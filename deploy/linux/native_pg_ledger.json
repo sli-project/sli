@@ -900,6 +900,8 @@
     "config/postgres_migrations/660_ad_backdoors.sql": "14dc4ff3340f079b9d7f1c2292db320dd73e3cd150c4910c1da19bd236829596",
     "config/postgres_migrations/661_dc_hygiene.rollback.sql": "3d2ae1c1d753d2cad8a3a3992648bc7c9ac53d77c95a157b71a7b40d866f2007",
     "config/postgres_migrations/661_dc_hygiene.sql": "15f3470191483f01046f0e2ec46602587f4e4866f9ea706aa804d7c2ad42d2bd",
+    "config/postgres_migrations/664_kerberos_tickets.rollback.sql": "48f14f86cd4190ce70116d875342be6187bc1609c113588fc9285779a32b33a3",
+    "config/postgres_migrations/664_kerberos_tickets.sql": "267260187ea5cdc13650af353a70b9a8808750d0014b11c599b5016a4600b566",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
