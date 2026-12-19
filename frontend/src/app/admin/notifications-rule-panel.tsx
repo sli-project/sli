@@ -7,7 +7,7 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { pluralKey, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
-import { catalogLabel, channelLabel, choices, recipientLabel, requestRules, ruleError, saveRule,
+import { catalogLabel, channelLabel, choices, recipientLabel, requestRules, ruleError, ruleName, saveRule,
   type Catalog, type Directory, type Options, type Preview, type Recipient, type Rule } from "./notifications-rule-model";
 
 const gap = "var(--sli-space-2)";
@@ -115,15 +115,16 @@ function PreviewResult({ result }: { result: Preview }) {
   </div>;
 }
 
-export function RulePanel({ item, directory, catalog, inline, onClose, onSave }: {
+export function RulePanel({ item, directory, catalog, inline, onClose, onSave, onTemplates }: {
+  onTemplates?: (kind: string) => void;
   item: Rule | null; directory: Directory; catalog: Catalog; inline: boolean; onClose: () => void; onSave: () => Promise<void>;
 }) {
-  const [draft, setDraft] = useState(() => item?.options ?? initialRule(directory));
+  const [draft, setDraft] = useState(() => item ? { ...item.options, name: ruleName(item) } : initialRule(directory));
   const [objects, setObjects] = useState(() => draft.objects.join("; "));
   const { recipients, escalation, reminder_hours } = draft;
   const domains = useQuery({ queryKey: ["notification-domains"], queryFn: api.domains, retry: false });
   const available = domains.data?.items.filter(d => !d.is_archived).map(d => d.display_name) ?? [];
-  const options = { ...draft, name: draft.name.trim(),
+  const options = { ...draft, name: item && draft.name === ruleName(item) ? item.options.name : draft.name.trim(),
     objects: objects === item?.options.objects.join("; ") ? item.options.objects : objects.split(";").map(s => s.trim()).filter(Boolean) };
   const save = useMutation({ mutationFn: () => saveRule(item, options), onSuccess: onSave });
   const preview = useMutation({ mutationFn: () => requestRules<Preview>("/preview", options) });
@@ -155,7 +156,7 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave }:
   if (escalation?.recipient_user_id && !escalationChoices.some(r => destinationKey(r) === destinationKey(escalation))) {
     escalationChoices.push(escalation);
   }
-  return <DetailDrawer open inline={inline} inlineDialog title={item?.options.name ?? t("notify.addRule")} closeIcon="×"
+  return <DetailDrawer open inline={inline} inlineDialog title={item ? ruleName(item) : t("notify.addRule")} closeIcon="×"
     onClose={() => { if (!save.isPending) onClose(); }} footer={<>
       <Button variant="primary" style={{ whiteSpace: "nowrap" }} disabled={disabled || !valid || !dirty}
         onClick={() => save.mutate()}>{t("notify.save")}</Button>
@@ -254,7 +255,11 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave }:
         </div>
       </div>
     </section>
-    <section style={stack}><h3 style={heading}>{t("notify.template")}</h3>{t("notify.defaultTemplate")}</section>
+    <section style={stack}><h3 style={heading}>{t("notify.template")}</h3>{t("notify.defaultTemplate")}
+      {onTemplates && <Button disabled={busy} onClick={() => onTemplates(draft.kinds[0] ?? draft.subtypes[0] ?? "default")}>
+        {t("notify.templates")}
+      </Button>}
+    </section>
     {preview.data && <PreviewResult result={preview.data}/>}
     {preview.isError && <div role="alert">{ruleError(preview.error, "notify.previewFailed")}</div>}
     {save.isError && <div role="alert">{ruleError(save.error)}</div>}

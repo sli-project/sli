@@ -13,6 +13,8 @@ import { formatDateTime } from "../../shared/date-time";
 const groupLabels: Record<string, MessageKey> = {
   logons: "agents.auditPlan.logons",
   session_connections: "agents.auditPlan.session_connections",
+  local_accounts: "agents.workstationAudit.localAccounts",
+  service_installation: "agents.workstationAudit.serviceInstallation",
   local_admins: "agents.workstationAudit.localAdmins",
   scheduled_tasks: "agents.auditPlan.scheduled_tasks",
   processes: "agents.auditPlan.processes",
@@ -101,6 +103,7 @@ export function WorkstationAuditPlanControls({ agent, onSaved, timeZone, session
       {!preview ? <form className="sli-ds-form" onSubmit={event => { event.preventDefault(); void run("preview"); }}>
         <fieldset className="sli-ds-form__fields" disabled={disabled}>
           <legend>{t("agents.workstationAudit.scope")}</legend>
+          {!!scope.defender_event_ids?.length && <div>Microsoft-Windows-Windows Defender/Operational · {scope.defender_event_ids.join(", ")} · {t("agents.workstationAudit.channelOnly")}</div>}
           {scope.groups.map(item => <div key={item.group}>
             <label><input type="checkbox" checked={selected.includes(item.group) || scope.active_groups.includes(item.group)}
               disabled={item.unavailable !== null || scope.active_groups.includes(item.group)}

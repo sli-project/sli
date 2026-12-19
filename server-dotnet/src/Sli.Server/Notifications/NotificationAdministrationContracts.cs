@@ -11,6 +11,7 @@ namespace Sli.Server.Notifications;
 public sealed class NotificationException(string code, int status = 400) : Exception(code)
 {
     public string Code { get; } = code;
+    public string? Macro { get; init; }
     public int Status { get; } = status;
     public static NotificationException Setup(string code) => new(code, code switch
     {

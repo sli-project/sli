@@ -15,7 +15,10 @@ public static class DcAuditPlan
     // The server selects these at enrollment and reconciliation. The MSI never
     // appends them to a received plan, including a deliberately reduced one.
     public static readonly IReadOnlyList<string> CoreGroups = Array.AsReadOnly<string>(
-        ["logons", "accounts", "directory_changes", "group_policy", "replication", "policy_changes", "scheduled_tasks", "processes"]);
+        ["logons", "accounts", "directory_changes", "group_policy", "replication", "policy_changes", "scheduled_tasks", "processes", Shares]);
+
+    public const string Shares = "share_changes";
+    public static readonly int[] ShareIds = [5142, 5143, 5144];
 
     public const string Adws = "adws_connections";
     public const string AdwsConsent = "audit_adws_connections";
@@ -85,6 +88,7 @@ public static class DcAuditPlan
             4735,4737,4738,4740,4741,4742,4743,4754,4755,4756,4757,4758,4764,4765,4766,4767,4781,4794],
             [Item("user_account_management","9235",3,[1],true), Item("security_group_management","9237",1,[6]),
              Item("computer_account_management","9236",1,changes:true), Item("other_account_management","923a",3)]),
+        [Shares] = new(["Security"], ShareIds, [Item("file_share", "9224", 1)]),
         ["directory_changes"] = new(["Security"], [4662,5136,5137,5141],
             [DirectoryChanges, Item("directory_service_access","923b",1)]),
         ["replication"] = new(["Security",DirectoryService], [1988,2042,2087,2088,2095,4930],

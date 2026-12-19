@@ -43,6 +43,9 @@ function FindingLink({ row, station, back }: { row: StationEvent; station: Stati
 }
 
 const profileChannel: Record<number, string> = {
+  4697: "Security", 4699: "Security", 4700: "Security", 4701: "Security", 4702: "Security",
+  4720: "Security", 4722: "Security", 4725: "Security", 4726: "Security", 4781: "Security",
+  5004: "Microsoft-Windows-Windows Defender/Operational",
   4624: "Security", 4625: "Security", 1102: "Security", 4688: "Security", 4698: "Security", 4732: "Security", 4733: "Security", 6416: "Security", 4778: "Security", 4779: "Security",
   1116: "Microsoft-Windows-Windows Defender/Operational", 1117: "Microsoft-Windows-Windows Defender/Operational", 1118: "Microsoft-Windows-Windows Defender/Operational", 1119: "Microsoft-Windows-Windows Defender/Operational", 5007: "Microsoft-Windows-Windows Defender/Operational", 5013: "Microsoft-Windows-Windows Defender/Operational",
   8002: "Microsoft-Windows-AppLocker/EXE and DLL", 8003: "Microsoft-Windows-AppLocker/EXE and DLL", 8004: "Microsoft-Windows-AppLocker/EXE and DLL",
@@ -55,6 +58,11 @@ const profileChannel: Record<number, string> = {
 };
 
 function eventTitle(row: StationEvent): string {
+  if (row.code === "5007" && row.channel === profileChannel[5007]) {
+    if (row.object?.startsWith("+ Exclusions\\")) return t("workstations.workspace.exclusion_added");
+    if (row.object?.startsWith("− Exclusions\\")) return t("workstations.workspace.exclusion_removed");
+    if (/\\DisableRealtimeMonitoring\s*=\s*(?:0x0*1|1|true)$/i.test(row.object ?? "")) return t("workstations.workspace.realtime_disabled");
+  }
   return row.code && Object.hasOwn(profileChannel, row.code) && row.channel === profileChannel[Number(row.code)]
     ? t(`workstations.workspace.event_${row.code}` as MessageKey) : row.title ?? t("workstations.workspace.unknown_event");
 }
@@ -111,6 +119,7 @@ function EventFacts({ row, station, detail, search, timeZone }: { row: StationEv
       { label: t("workstations.workspace.interval"), value: <EventInterval row={row} timeZone={timeZone}/> },
       { label: t("workstations.workspace.observations"), value: row.count === null ? "—" : formatNumber(row.count) },
       { label: t("workstations.workspace.account"), value: row.account ?? "—" },
+      ...(row.object ? [{ label: t("workstations.activity.object"), value: row.object }] : []),
       ...(row.file ? [
         { label: t("workstations.workspace.file_action"), value: row.file.action ?? "—" },
         { label: t("workstations.workspace.file_path"), value: row.file.path ?? "—" },
@@ -271,7 +280,7 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
         event.code !== "4663" && event.file.action, event.file.path ?? "—",
         !event.file.path && event.file.handle && t("workstations.workspace.file_handle") + " " + event.file.handle,
       ].filter(Boolean).join(" · ")}</small>
-        : <small>{[event.deviceClass && deviceClassLabel(event.deviceClass), event.parentImagePath && t("workstations.workspace.parent_process_value", {
+        : <small>{[event.object, event.deviceClass && deviceClassLabel(event.deviceClass), event.parentImagePath && t("workstations.workspace.parent_process_value", {
         name: fileName(event.parentImagePath) ?? event.parentImagePath,
       })].filter(Boolean).join(" · ")}</small>}
       {event.commandLine ? <span className="sli-ds-table__cell-line"><small title={event.commandLine}>{event.commandLine}</small></span> : null}</span> },

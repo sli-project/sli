@@ -21,18 +21,21 @@ internal static partial class PasswordAttacks
     private static string StationKey(long domain, string station) =>
         D.Hash(new JsonArray("ntlm", domain, UnicodeCaseFold.Fold(station)));
 
-    internal static async Task WarmNtlm(IDetectionSql sql, PasswordScope scope, PasswordThresholdPolicy policy,
+    internal static async Task<bool> WarmNtlm(IDetectionSql sql, PasswordScope scope, PasswordThresholdPolicy policy,
         List<DetectionRow> rows, IReadOnlySet<long> fresh, IReadOnlyDictionary<string, Episode> active,
-        long end, bool live, CancellationToken ct)
+        long end, bool live, CancellationToken ct, JsonObject? progress = null, DateTimeOffset passAt = default)
     {
-        var hosts = new HashSet<string>();
-        var witnesses = new HashSet<string>();
-        DateTimeOffset lo = DateTimeOffset.MaxValue, hi = DateTimeOffset.MinValue;
+        var windows = new JsonArray();
         foreach (var group in rows.Where(r => r.EventId == 4776 && Station(r) is not null)
                      .GroupBy(r => (Domain: D.Number(r.Fields?["domain_id"]) ?? 0, Host: UnicodeCaseFold.Fold(Station(r)!))))
         {
             var added = group.Where(r => fresh.Contains(long.Parse(r.Ref.NativeId, System.Globalization.CultureInfo.InvariantCulture))).ToArray();
             if (added.Length == 0 || group.Key.Domain <= 0) continue;
+            var window = new JsonObject
+            {
+                ["domain"] = group.Key.Domain, ["host"] = group.Key.Host,
+                ["lo"] = D.Stamp(added.Min(r => r.At) - SlowWindow), ["hi"] = D.Stamp(added.Max(r => r.At))
+            };
             var failures = group.Where(IsNtlmSprayFailure).ToArray();
             bool ongoing = active.TryGetValue(StationKey(group.Key.Domain, group.Key.Host), out var current) &&
                 current.ClosedAt is null && added.Max(r => r.At) - current.LastFailure <= SlowWindow;
@@ -44,7 +47,7 @@ internal static partial class PasswordAttacks
                     .Select(r => UnicodeCaseFold.TrimAndFold(r.Get("TargetUserName"))).ToHashSet();
                 successful.ExceptWith(failures.Select(r => UnicodeCaseFold.TrimAndFold(r.Get("TargetUserName"))));
                 if (successful.Count == 0) continue;
-                foreach (string account in successful) witnesses.Add(group.Key.Host + '\n' + account);
+                window["accounts"] = D.Array(successful.Order(StringComparer.Ordinal), a => JsonValue.Create(a));
             }
             else
             {
@@ -52,31 +55,92 @@ internal static partial class PasswordAttacks
                 if (failures[^1].At - failures[0].At <= TimeSpan.FromSeconds(policy.WindowSeconds) &&
                     failures.Select(r => TargetName(r.Get("TargetUserName"))).OfType<string>()
                         .Select(UnicodeCaseFold.Fold).Distinct().Take(policy.SprayAccounts).Count() >= policy.SprayAccounts) continue;
-                hosts.Add(group.Key.Host);
             }
-            var start = added.Min(r => r.At) - SlowWindow;
-            if (start < lo) lo = start;
-            hi = Max(hi, added.Max(r => r.At));
+            windows.Add(window);
         }
-        if (hosts.Count == 0 && witnesses.Count == 0) return;
+        if (windows.Count == 0) return true;
         var known = rows.Select(r => r.Ref.NativeId).ToHashSet();
-        long after = 0;
-        while (true)
+        void Append(List<JsonObject> history)
         {
-            var history = await sql.Rows("select * from public.ntlm_history620(@scope,@hosts,@lo,@hi,@end,@live,@witnesses,@after)", ct,
-                ("scope", scope.Document), ("hosts", hosts.ToArray()), ("lo", lo), ("hi", hi), ("end", end),
-                ("live", live), ("witnesses", witnesses.ToArray()), ("after", after));
             foreach (var row in history)
             {
-                after = row["native_id"]!.GetValue<long>();
                 string id = row["native_id"]!.ToString();
                 if (known.Add(id))
                     rows.Add(new(new(scope, "core_event", id, D.Text(row["sha256"])), D.Time(row["occurred_at_utc"]),
                         4776, Fields: row["fields"]!.AsObject()));
             }
-            if (history.Count < 8192) break;
         }
+
+        if (progress is null)
+        {
+            // Older schema during a staged upgrade.
+            foreach (var w in windows)
+            {
+                string host = D.Text(w!["host"]);
+                string[] witnesses = w["accounts"]?.AsArray().Select(a => host + '\n' + D.Text(a)).ToArray() ?? [];
+                long after = 0;
+                while (true)
+                {
+                    var history = await sql.Rows("select * from public.ntlm_history620(@scope,@hosts,@lo,@hi,@end,@live,@witnesses,@after)", ct,
+                        ("scope", scope.Document), ("hosts", witnesses.Length == 0 ? new[] { host } : Array.Empty<string>()),
+                        ("lo", D.Time(w["lo"])), ("hi", D.Time(w["hi"])), ("end", end), ("live", live),
+                        ("witnesses", witnesses), ("after", after));
+                    Append(history);
+                    if (history.Count < 8192) break;
+                    after = history[^1]["native_id"]!.GetValue<long>();
+                }
+            }
+            return true;
+        }
+
+        // Resume only an identical set of windows, witnesses, fresh IDs and binding.
+        var hash = D.Hash(new JsonArray(progress["binding"].Copy(), end, windows, D.Array(fresh.Order(), id => JsonValue.Create(id))));
+        int saved = progress.Text("plan_hash") == hash ? progress["page"]!.GetValue<int>() : 0;
+        JsonNode resume = saved == 0 ? new JsonArray() : progress["resume"]!;
+        var pages = new List<JsonObject>();
+        while (true)
+        {
+            var page = (await sql.Rows("select public.ntlm_history620(@scope,@groups,@end,@live,@resume) as page", ct,
+                ("scope", scope.Document), ("groups", windows), ("end", end), ("live", live), ("resume", resume))).Single()["page"]!.AsObject();
+            pages.Add(page);
+            if (page["resume"] is not { } next) break;
+            resume = next;
+            SemanticWork.Progress(new JsonObject { ["cursor"] = new JsonObject { ["rule"] = Spray,
+                ["ntlm_pages"] = saved + pages.Count, ["occurred_at_utc"] = next[1].Copy() }, ["heartbeat"] = D.Stamp(DateTimeOffset.UtcNow) });
+            if (pages.Count < 4) continue;
+
+            // Undo deferred changes as well as any tentative pass state. Only
+            // the narrow page keys survive this commit. The lane lock predates it.
+            await sql.Execute("rollback to savepoint ntlm_pass", ct);
+            foreach (var full in pages)
+                await sql.Execute("select public.ntlm_stage702(@scope,@live,@page,@hash,@at,@data)", ct,
+                    ("scope", scope.Document), ("live", live), ("page", ++saved), ("hash", hash), ("at", passAt), ("data", full));
+            return false;
+        }
+
+        for (int i = 1; i <= saved + pages.Count; i++)
+        {
+            bool staged = i <= saved;
+            string keys = staged ? "public.ntlm_stage702(@scope,@live,@page,@hash,null,null)" : "@keys";
+            var history = await sql.Rows($"select * from public.ntlm_rows702(@scope,@end,@live,{keys})", ct,
+                ("scope", scope.Document), ("end", end), ("live", live), ("page", i), ("hash", hash),
+                ("keys", staged ? new JsonArray() : pages[i - saved - 1]["keys"]));
+            if (history.Count != (staged ? 8192 : pages[i - saved - 1]["keys"]!.AsArray().Count))
+            {
+                // Retention or a changed binding invalidated the saved keys.
+                // Retry from the unchanged checkpoint instead of publishing a partial set.
+                await sql.Execute("rollback to savepoint ntlm_pass", ct);
+                await ClearNtlmPages(sql, scope, live, ct);
+                return false;
+            }
+            Append(history);
+        }
+        return true;
     }
+
+    internal static Task ClearNtlmPages(IDetectionSql sql, PasswordScope scope, bool live, CancellationToken ct) =>
+        sql.Execute("select public.ntlm_stage702(@scope,@live,0,null,null,null)", ct,
+            ("scope", scope.Document), ("live", live));
 
     // The slow rule uses the same distinct-account threshold. An account at
     // the brute-force threshold no longer contributes to the slow quorum.

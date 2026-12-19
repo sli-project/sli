@@ -44,11 +44,11 @@ public sealed class AdLdapAuditTests
             }),
         };
         var oldMsi = AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false, true, netlogonEvents: true), agentId, EventCatalog.Load());
-        var newMsi = AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true, dcLdapAuditClientV1: true, netlogonEvents: true),
+        var newMsi = AgentPolicy.Parse(AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true, dcLdapAuditClientV1: true, netlogonEvents: true, adminEvents: true),
             agentId, EventCatalog.Load());
         Assert.False(oldMsi.DcLdapAuditReportV1);
         Assert.True(newMsi.DcLdapAuditReportV1);
-        Assert.Equal(ids.Except(DcLdapAudit.EventIds).Order(), AdDcConfig.Parse(oldMsi.AdDc!, EventCatalog.Load()).AllowEventIds!.Order());
+        Assert.Equal(ids.Except(DcLdapAudit.EventIds).Except(DcAuditPlan.ShareIds).Order(), AdDcConfig.Parse(oldMsi.AdDc!, EventCatalog.Load()).AllowEventIds!.Order());
         Assert.Equal(ids.Order(), AdDcConfig.Parse(newMsi.AdDc!, EventCatalog.Load()).AllowEventIds!.Order());
     }
 

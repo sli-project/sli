@@ -611,6 +611,9 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         editedRule["name"] = "Synthetic rule edited";
         editedRule["revision"] = 1;
         await Check(rules + "/" + ruleId, editedRule);
+        var messageTemplate = new { kind = "default", language = "en", body = "Synthetic {severity}: {object}" };
+        await Check(rules + "/templates/preview", messageTemplate);
+        await Check(rules + "/templates", messageTemplate);
         var ruleIds = new JsonArray();
         await using (var listed = new NpgsqlCommand("select id::text from notification_rules681 order by position desc", admin))
         await using (var row = await listed.ExecuteReaderAsync(ct))

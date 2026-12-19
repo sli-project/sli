@@ -14,7 +14,11 @@ const agent: AgentItem = {
 
 const initialPlan: WorkstationAuditPlan = {
   plan_sha256: "f".repeat(64), can_apply: false, blocking_reason: null, unavailable_groups: [],
+  defender_event_ids: [5001, 5004, 5007, 5010, 5012],
   groups: [
+    { group: "local_accounts", event_ids: [4720, 4722, 4725, 4726, 4781], unavailable: null, checks: [
+      { name: "user_account_management", success: true, failure: false, actual_success: true, actual_failure: false, state: "ok", policy_name: null },
+    ] },
     { group: "processes", event_ids: [4688], unavailable: null, checks: [
       { name: "process_creation", success: true, failure: false, actual_success: false, actual_failure: false, state: "managed_by_gpo", policy_name: "Synthetic policy" },
     ] },
@@ -36,6 +40,10 @@ it("explains excluded operations and sends Windows consent only after an applica
   render(<QueryClientProvider client={new QueryClient()}><WorkstationAuditPlanControls agent={agent} timeZone="UTC" onSaved={saved}/></QueryClientProvider>);
 
   await screen.findByText(t("agents.workstationAudit.powershellUnavailable"));
+  expect(screen.getByRole("checkbox", { name: /4720.*4781/ }).parentElement?.parentElement?.textContent)
+    .toContain(t("agents.auditSubcategory.user_account_management"));
+  expect(screen.getByText(/Defender\/Operational.*5004.*5007/)).toBeTruthy();
+  expect(screen.queryByRole("checkbox", { name: /5007/ })).toBeNull();
   expect(screen.getByText(t("agents.workstationAudit.excludedByProfile"))).toBeTruthy();
   expect(screen.getByRole<HTMLInputElement>("checkbox", { name: /6416/ }).disabled).toBe(true);
   expect(screen.queryByRole("checkbox", { name: t("agents.auditPlan.powershell_script_block") })).toBeNull();

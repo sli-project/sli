@@ -10,7 +10,7 @@ import { AuditPurpose } from "./agent-audit-explanations";
 import { authenticationPolicyChannel, dcFirewallChannel, smbAuditChannel } from "./agent-actions";
 import "./agent-audit-plan.css";
 
-const groups = ["logons", "accounts", "directory_changes", "replication", "policy_changes", "scheduled_tasks", "processes",
+const groups = ["logons", "accounts", "share_changes", "directory_changes", "replication", "policy_changes", "scheduled_tasks", "processes",
   "powershell", "dns", "dfsr", "ldap_audit", "kerberos_certificates", "group_policy"] as const;
 const hostIntegrityGroups = ["boot_configuration", "code_integrity", "device_installation"];
 const firewallGroups = ["firewall_policy", "firewall_blocks", "firewall_operational"];
@@ -107,6 +107,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
       if (confirmation === "pending") return "agents.auditPlan.rolePending";
       if (agent.machine_role !== "domain_controller" || confirmation) return "agents.auditPlan.dcRoleRequired";
     }
+    if (group === "share_changes" && !agent.admin_events_v1) return "agents.auditPlan.capabilityMissing";
     if (group === "adws_connections" && !agent.dc_adws_v1) return "agents.auditPlan.capabilityMissing";
     if (group === "certificate_templates_sacl" && !agent.dc_certificate_templates_v1) return "agents.auditPlan.capabilityMissing";
     if (group === "dpapi_backup_key_sacl" && !agent.dc_dpapi_backup_key_v1) return "agents.auditPlan.capabilityMissing";
@@ -275,6 +276,7 @@ export function AgentAuditPlanControls({ agent, options, canManage, timeZone, on
               setSelected(event.target.checked ? [...selected, group] : selected.filter(item => item !== group));
               discard();
             }}>{auditPlanLabel(group)}</Checkbox>
+            {group === "share_changes" && <small>Security · 5142, 5143, 5144 · {t("agents.auditSubcategory.file_share")} · {t("agents.workstationAudit.success")}</small>}
             {optionalIssue(group) && <small>{t(optionalIssue(group)!)}</small>}
             <details>
               <summary aria-label={t("agents.auditWhy.forTask", { task: auditPlanLabel(group) })}>{t("agents.auditWhy.column")}</summary>

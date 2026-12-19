@@ -74,7 +74,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
     }
 
     internal async Task<JsonElement> AssignAsync(NpgsqlConnection db,NpgsqlTransaction tx,JsonElement body,string actor,CancellationToken ct,
-        bool optionalPlan = false, bool dpapiPlan = false, bool hostIntegrityPlan = false, bool firewallPlan = false, bool adwsPlan = false)
+        bool optionalPlan = false, bool dpapiPlan = false, bool hostIntegrityPlan = false, bool firewallPlan = false, bool adwsPlan = false, bool upgradeDefault = false)
     {
         if (body.ValueKind==JsonValueKind.Object && body.TryGetProperty("password_detection_domain",out _)) return await PasswordDomainAsync(db,tx,body,actor,ct);
         if (body.ValueKind!=JsonValueKind.Object || body.EnumerateObject().Any(p=>p.Name is not ("agent_id" or "module_id" or "enabled" or "config" or "expected_revision"))
@@ -87,8 +87,9 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         Guid id=AgentControlJson.Id(AgentControlJson.Get(body,"agent_id"));
         bool workstation=module==WorkstationsModule.ModuleId && await WorkstationJournalAdmission.AvailableAsync(db,tx,ct);
         bool installerApprovalAvailable = workstation && await WorkstationJournalAdmission.ExpandedAsync(db, tx, ct);
-        var workstationEvents = workstation && !installerApprovalAvailable
-            ? WorkstationJournalAdmission.PreviousEventIds : WorkstationJournalAdmission.EventIds;
+        bool adminEvents = installerApprovalAvailable && await WorkstationJournalAdmission.AdminAsync(db, tx, ct);
+        var workstationEvents = adminEvents ? WorkstationJournalAdmission.EventIds
+            : installerApprovalAvailable ? WorkstationJournalAdmission.LegacyEventIds : WorkstationJournalAdmission.PreviousEventIds;
         if (flag.GetBoolean() && !(workstation ? await WorkstationJournalAdmission.PluginEnabledAsync(db,tx,ct)
             : await AgentPolicyAssignments.ModuleEnabledAsync(db,tx,module,ct)))
             throw new AgentControlException("module_disabled",503);
@@ -221,6 +222,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
                 admitted = [.. admitted, .. DcFirewallAudit.EventIds];
             }
             bool protection = await WorkstationJournalAdmission.ProtectionAsync(db, tx, ct);
+            if (adminEvents) admitted = [.. admitted, .. WorkstationJournalAdmission.AdminEventIds];
             if (protection) admitted = [.. admitted, .. WorkstationPolicy.AdditionalIds];
             bool supportsIntegrity = integrity && AgentDcAuditConsent.SupportsHostIntegrity(agent);
             bool supportsSessions = sessions && WorkstationSessions.Supported(agent);
@@ -230,7 +232,7 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
                 throw new AgentControlException("workstation_journal_profile_unsupported")
                 {
                     AllowedEventIds = [.. workstationEvents,
-                        .. protection ? WorkstationPolicy.AdditionalIds : Array.Empty<int>(),
+                        .. protection ? WorkstationPolicy.AdditionalIds.Except(workstationEvents) : Array.Empty<int>(),
                         .. supportsIntegrity ? HostIntegrityAudit.EventIds : Array.Empty<int>(),
                         .. supportsSessions ? WorkstationSessions.EventIds : Array.Empty<int>()],
                 };
@@ -260,10 +262,18 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         if (!snapshot) AgentModuleAssignmentRules.ValidateChannelOwnership(modules);
         var control=AgentControlJson.Element(agent["collection_policy"]!);
         await AgentPolicyStore.SnapshotAsync(db,tx,id,current,AgentControlJson.Element(oldModules),control,ct);
-        if (workstation && firewallPlan && AgentWorkstationAuditConsent.IsBound(agent["collection_policy"]!.AsObject(), agent))
+        if (workstation && (firewallPlan || upgradeDefault) && AgentWorkstationAuditConsent.IsBound(agent["collection_policy"]!.AsObject(), agent))
         {
             var bound = agent["collection_policy"]!.DeepClone().AsObject();
-            AgentWorkstationAuditConsent.PreserveForFirewall(bound, priorAssignment!["config"]!.AsObject(), config);
+            if (upgradeDefault)
+            {
+                if (!WorkstationDefaultAssignment.LegacyDefault(priorAssignment!["config"]!.AsObject())
+                    || !JsonNode.DeepEquals(config, AgentModuleAssignmentRules.NormalizeWorkstation(
+                        new JsonObject { ["policy_revision"] = config["policy_revision"]!.DeepClone() }, true)))
+                    throw new AgentControlException("agent_audit_plan_changed", 409);
+                bound[AgentWorkstationAuditConsent.ProfileKey] = AgentWorkstationAuditConsent.ProfileSha256(config);
+            }
+            else AgentWorkstationAuditConsent.PreserveForFirewall(bound, priorAssignment!["config"]!.AsObject(), config);
             control = AgentControlJson.Element(bound);
             await using var rebind = new NpgsqlCommand("update sli_agents set collection_policy=@control::jsonb where id=@id", db, tx);
             rebind.Parameters.AddWithValue("id", id);

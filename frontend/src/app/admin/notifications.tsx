@@ -14,6 +14,8 @@ import { OutboundPanel } from "./outbound-setup";
 import { SmtpSetupPanel, smtpStatusValid } from "./smtp-setup";
 import { TelegramSetupPanel, telegramStatusOptions, telegramStatusView, telegramDestination, useChannelSeverity } from "./telegram-setup";
 import { resultLabel, useNotificationTime } from "./channel-test";
+import { NotificationTemplates } from "./notifications-templates";
+import { migratedName } from "./notifications-rule-model";
 import { NotificationRules } from "./notifications-rules";
 import { WeeklyTelegramPanel } from "./weekly-telegram";
 
@@ -33,7 +35,8 @@ export function NotificationsPage() {
   const { formatDateTime: stamp } = useDateFormatters();
   const initial = new URLSearchParams(window.location.search);
   const requestedTab = initial.get("nav_view") ?? initial.get("tab");
-  const [tab, setTab] = useState(requestedTab === "journal" || requestedTab === "channels" ? requestedTab : "rules");
+  const [tab, setTab] = useState(requestedTab === "templates" || requestedTab === "journal" || requestedTab === "channels" ? requestedTab : "rules");
+  const [templateKind, setTemplateKind] = useState("default");
   const [days, setDays] = useState(7);
   const [channel, setChannel] = useState("");
   const [status, setStatus] = useState<NotificationStatus | "">("");
@@ -105,7 +108,7 @@ export function NotificationsPage() {
       {t(query.error instanceof ApiResponseError && query.error.status === 403 ? "notify.denied" : "notify.failed")}{" "}
       <Button disabled={query.isFetching} onClick={refresh}>{t("state.retry")}</Button>
     </div> : data ? <>
-      <Tabs items={["rules", "channels", "journal"].map((key) => ({ key, label: t(`notify.${key}` as MessageKey) }))} active={tab} onChange={setTab}>
+      <Tabs items={["rules", "templates", "channels", "journal"].map((key) => ({ key, label: t(`notify.${key}` as MessageKey) }))} active={tab} onChange={setTab}>
         <TabList label={t("notify.title")}/><TabPanel>
           {tab === "channels" ? <>
             <DataTable columns={columns} rows={data.channels} rowKey={(item) => item.kind}
@@ -114,7 +117,8 @@ export function NotificationsPage() {
             <ProblemAutoCloseSetting/>
             {data.can_configure && <Button onClick={() => setWeekly(true)}>{t("notify.weeklyTelegram.title")}</Button>}
           </>
-            : tab === "rules" ? <NotificationRules data={data} smtp={smtpData} selfUserId={selfUserId}
+            : tab === "templates" ? <NotificationTemplates initialKind={templateKind} canEdit={data.can_configure}/>
+            : tab === "rules" ? <NotificationRules onTemplates={kind => { setTemplateKind(kind); setTab("templates"); }} data={data} smtp={smtpData} selfUserId={selfUserId}
               telegram={telegramDestination(telegramView)} onRefresh={refresh}/>
               : <NotificationJournal data={data} items={items} days={days} channel={channel} status={status} setDays={setDays} setChannel={setChannel} setStatus={setStatus}
                 collapse={collapse} setCollapse={setCollapse}
@@ -230,10 +234,10 @@ function NotificationJournal({ data, items, days, channel, status, setDays, setC
     { key: "other", label: "notify.journalNotSent" },
   ] as const;
   const hasRepeats = collapse && items.some((row) => (row.occurrence_count ?? 0) > 1);
-  const columns: TableColumn<NotificationDelivery & { rule_name?: string | null }>[] = [
+  const columns: TableColumn<NotificationDelivery & { rule_name?: string | null; migrated?: boolean }>[] = [
     { key: "time", label: t(hasRepeats ? "journal.last" : "notify.time"), kind: "datetime", render: (row) => stamp(row.created_at) },
     { key: "problem", label: t("notify.problemColumn"), render: problemLabel },
-    { key: "rule", label: t("notify.rule"), render: row => row.rule_name || EMPTY_VALUE },
+    { key: "rule", label: t("notify.rule"), render: row => row.migrated && row.rule_name ? migratedName(row.rule_name) : row.rule_name || EMPTY_VALUE },
     { key: "channel", label: t("notify.channel"), render: (row) => kindLabel(row.channel) },
     { key: "result", label: t("notify.result"), render: deliveryResult },
   ];

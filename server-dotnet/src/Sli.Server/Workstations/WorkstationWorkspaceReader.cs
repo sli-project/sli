@@ -531,6 +531,18 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             && fields.All(field => ResourceAccessDecisions.Capability(access.Capabilities, "field." + field, resources).Allowed);
     }
 
+    // events.v2 declares both subject and target as security fields. The
+    // workstation identity grant and exact journal grant must cover the same source.
+    internal static bool CanReadLocalAccounts(AccessDecision access, JsonObject station)
+    {
+        long server = station.Number("server_id"), domain = station.Number("domain_id");
+        IReadOnlyList<IReadOnlyList<AccessResource>> resources = [[new("server", server), new("domain", domain),
+            new("channel", Value: "Security")]];
+        return server > 0 && domain > 0 && EventsJournalReader.CanReadExact(access, domain, server, "Security")
+            && ResourceAccessDecisions.ReportAction(access, Key, "view", resources, WorkstationReportContract.Fields.ToHashSet()).Allowed
+            && ResourceAccessDecisions.Capability(access.Capabilities, "field.identity_basic", resources).Allowed;
+    }
+
     private static bool CanReadProblems(AccessDecision access, JsonObject station)
     {
         try { return new ProblemAccess(access).Scope("security.queue").Domains() is not { } domains || domains.Contains(Ws.Number(station, "domain_id")); }
@@ -585,6 +597,23 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             var page = await journal.QueryAsync(query, deadline.Token);
             bool english = DomainHttp.SelectEnglish(c.Language);
             await FileEventsAsync(page, station, c.Access, english, deadline.Token);
+            foreach (var row in (page["items"] as JsonArray ?? []).OfType<JsonObject>())
+            {
+                if (row["station_event"] is not JsonObject details || !row.ContainsKey("journal_account")) continue;
+                long code = row.Number("event_id");
+                if (row.Text("channel") == "Security" && code is 4720 or 4722 or 4725 or 4726 or 4781 or 4697 or >= 4698 and <= 4702
+                    || row.Text("channel") == WorkstationDefender.Channel && code is 5001 or 5004 or 5007 or 5010 or 5012)
+                {
+                    details["initiator"] = row["journal_initiator"]?.DeepClone();
+                    if (WorkstationPolicy.LocalAccountIds.Contains((int)code))
+                        details["account"] = row["journal_account"]?.DeepClone();
+                    else
+                    {
+                        details.Remove("account");
+                        details["object"] = (row["journal_account"] ?? row["target"])?.DeepClone();
+                    }
+                }
+            }
             var result = projection.Project(page);
             EventsJournalReader.Localize(result, english);
             if (Ws.Text(result, "next_cursor") is { Length: > 0 } next) result["next_cursor"] = ReportCursor.Encode(binding, next);

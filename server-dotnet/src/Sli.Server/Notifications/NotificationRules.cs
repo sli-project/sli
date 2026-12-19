@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Auth;
+using Sli.Server.Access.Administration;
 using Sli.Server.Problems;
 using static Sli.Server.Notifications.NotificationInput;
 
@@ -79,10 +80,13 @@ public sealed partial class NotificationAdministrationRepository
     {
         await using var db = await database.OpenAsync(ct);
         var catalog = await Rows(db, null, "select kind,category from notification_kinds681 order by category,kind", ct);
+        if (action is "templates" or "templates/preview")
+            return await TemplatesAsync(db, actor, action, input, catalog, problems, operations, ct);
         if (input is null)
         {
             var rules = await Rows(db, null, """
-                select r.id,r.revision,r.position,r.options,r.legacy,l.fired_at,l.finding_id,l.system_status
+                select r.id,r.revision,r.position,r.options,r.legacy,
+                    exists(select 1 from notification_subscriptions s where s.id=r.id) as migrated,l.fired_at,l.finding_id,l.system_status
                 from notification_rule_list681 r left join notification_last681 l on l.rule_id=r.id
                 order by r.position,r.id
                 """, ct);
@@ -135,11 +139,21 @@ public sealed partial class NotificationAdministrationRepository
         }
 
         await using var tx = await db.BeginTransactionAsync(ct);
+        string name = delete ? "" : Text(input, "name");
+        bool generated = false;
         if (!create)
         {
-            var existing = await Rows(db, tx, "select id from notification_rules681 where id=@id and revision=@rev for update",
+            var existing = await Rows(db, tx, """
+                select r.id,v.options->>'name' as name,
+                    exists(select 1 from notification_subscriptions s where s.id=r.id) as migrated
+                from notification_rules681 r join notification_rule_list681 v using(id)
+                where r.id=@id and r.revision=@rev for update of r
+                """,
                 ct, ("id", key), ("rev", revision));
             if (existing.Count == 0) throw RuleConflict();
+            string previous = existing[0]!["name"]!.ToString();
+            if (delete) name = previous;
+            generated = existing[0]!["migrated"]!.GetValue<bool>() && name == previous;
             await Execute(db, tx, """
                 update notification_subscriptions set rule_id=@id,enabled=false,revision=revision+1,updated_at=clock_timestamp()
                     where id=@id or rule_id=@id;
@@ -166,6 +180,9 @@ public sealed partial class NotificationAdministrationRepository
         }
         await Audit(db, tx, actor, "notification_subscription_update", "notification", key.ToString(),
             new { operation = delete ? "delete" : create ? "create" : "update", revision }, ct);
+        await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, null, "notifications",
+            "notification_subscription_update", generated ? "notification_migrated_rule" : "notification_rule",
+            key.ToString(), name, null, [], ct);
         await tx.CommitAsync(ct);
         return new JsonObject { ["id"] = key.ToString(), ["revision"] = revision + 1, ["deleted"] = delete };
     }
