@@ -16,6 +16,7 @@ public static class NotificationAdministrationEndpoints
 {
     public const string Channels = "/api/v1/notification-channels";
     public const string Subscriptions = "/api/v1/notification-subscriptions";
+    public const string Rules = "/api/v1/notification-rules";
     public static IServiceCollection AddNotificationAdministration(this IServiceCollection services)
     {
         services.TryAddScoped<IAccessFactsRepository, AccessFactsRepository>();
@@ -33,6 +34,10 @@ public static class NotificationAdministrationEndpoints
         foreach (var kind in new[] { "syslog", "webhook" })
             foreach (var action in new[] { "status", "save" }) routes.MapPost($"{Channels}/{kind}/setup/{action}", HandleAsync);
         routes.MapGet(Subscriptions, HandleAsync); routes.MapPost(Subscriptions, HandleAsync);
+        routes.MapGet(Rules, HandleAsync);
+        routes.MapPost(Rules, HandleAsync);
+        foreach (string action in new[] { "/{id:guid}", "/{id:guid}/delete", "/preview", "/reorder" })
+            routes.MapPost(Rules + action, HandleAsync);
         routes.MapPost(Subscriptions + "/{id}/test", HandleAsync);
         // A malformed subscription UUID has the same 400 as the reference, while
         // schedules belongs to the separately registered report scheduling routes.
@@ -81,7 +86,21 @@ public static class NotificationAdministrationEndpoints
             var repository = services.GetRequiredService<INotificationAdministrationRepository>();
             string path = context.Request.Path.Value!;
             JsonNode result;
-            if (!mutation)
+            if (context.Request.Path.StartsWithSegments(Rules, out var suffix))
+            {
+                if (principal.Type != "session" || principal.Id <= 0 || !NotificationAccess.Allowed(access, "notifications.deliveries"))
+                    throw new NotificationException(denied, 403);
+                JsonObject? input = null;
+                if (mutation)
+                {
+                    using var body = await AuthJsonBody.ReadAsync(context, ct);
+                    input = PythonJson.FromElement(body.RootElement) as JsonObject ?? throw new NotificationException("invalid_notification_rule");
+                }
+                result = await repository.RulesAsync(principal,
+                    suffix.Value?.Trim('/') ?? "", input, NotificationAccess.Queue(access) ? new ProblemAccess(access) : null,
+                    access.Capabilities.Decide("operations.view").Allowed, context.Request.Headers.AcceptLanguage.ToString(), ct);
+            }
+            else if (!mutation)
             {
                 if (path == Channels + "/workspace")
                 {

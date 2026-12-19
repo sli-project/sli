@@ -7,7 +7,8 @@ using Xunit;
 
 namespace Sli.Server.Tests.Semantic;
 
-public sealed class SemanticPendingSourcePostgresTests(ITestOutputHelper output)
+[Collection("Semantic producer environment")]
+public sealed partial class SemanticPendingSourcePostgresTests(ITestOutputHelper output)
 {
     private const int PageSize = 20;
     private const int BufferBudget = 4_000;
@@ -114,7 +115,13 @@ public sealed class SemanticPendingSourcePostgresTests(ITestOutputHelper output)
 
     private async Task<(long[] Ids, long Buffers)> Measure(NpgsqlConnection db, string sql, string label, CancellationToken ct)
     {
-        await using var explain = Command(db, "explain (analyze,buffers,format json) " + sql, PageSize);
+        long buffers = await Explain(db, sql, label, PageSize, ct);
+        return (await ReadAsync(db, sql, PageSize, ct), buffers);
+    }
+
+    private async Task<long> Explain(NpgsqlConnection db, string sql, string label, int limit, CancellationToken ct)
+    {
+        await using var explain = Command(db, "explain (analyze,buffers,format json) " + sql, limit);
         var execution = JsonNode.Parse((string)(await explain.ExecuteScalarAsync(ct))!)![0]!;
         var plan = execution["Plan"]!;
         long buffers = new[] { "Shared Hit Blocks", "Shared Read Blocks", "Local Hit Blocks", "Local Read Blocks",
@@ -123,7 +130,7 @@ public sealed class SemanticPendingSourcePostgresTests(ITestOutputHelper output)
         string Shape(JsonNode node) => node["Node Type"]!.ToString() +
             (node["Plans"] is JsonArray children ? $" ({string.Join(", ", children.Select(child => Shape(child!)).Distinct())})" : "");
         output.WriteLine($"{label}: {buffers} buffers, {elapsed:F3} ms, {Shape(plan)}");
-        return (await ReadAsync(db, sql, PageSize, ct), buffers);
+        return buffers;
     }
 
     private static async Task RecordAsync(NpgsqlConnection db, long[] ids, CancellationToken ct)

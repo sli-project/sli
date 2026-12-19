@@ -64,6 +64,7 @@ internal sealed class OutboundDelivery(HttpMessageInvoker http, Func<TcpClient, 
     });
 
     internal static bool Eligible(NotificationJob job, string minimum) => job.Kind == "test_problem" ||
+        job.RuleStage is not null && job.Kind is "semantic_finding" or "system_status" ||
         job.Kind == "semantic_finding" && ProblemNotification.Rank(minimum) > 0 &&
         ProblemNotification.Rank(job.Severity ?? "") >= ProblemNotification.Rank(minimum);
 
@@ -85,8 +86,19 @@ internal sealed class OutboundDelivery(HttpMessageInvoker http, Func<TcpClient, 
             await row.DisposeAsync();
             var settings = (read ?? OutboundSetup.Read)(job.Channel!, revision);
             string language = await NotificationLanguages.ReadAsync(db, tx, job.Recipient, null, ct);
-            var finding = job.Kind == "test_problem" ? new JsonObject() : (await NotificationAlert.LoadAsync(db, tx, job, access, ct)).Finding;
-            var problem = OutboundProblem.From(job, finding, access, language, NotificationInput.Text(settings, "base_url"));
+            string baseUrl = NotificationInput.Text(settings, "base_url");
+            OutboundProblem problem;
+            if (job.Kind == "system_status")
+            {
+                string text = await NotificationAlert.FormatAsync(db, tx, job, baseUrl, null, null, ct);
+                problem = new(job.ObjectId.ToString(), job.Kind, NotificationMessage.Line(text.Split('\n')[0], 384),
+                    job.Severity!, "SLI", job.Created, job.Created, text.Split('\n')[^1]);
+            }
+            else
+            {
+                var finding = job.Kind == "test_problem" ? new JsonObject() : (await NotificationAlert.LoadAsync(db, tx, job, access, ct)).Finding;
+                problem = OutboundProblem.From(job, finding, access, language, baseUrl);
+            }
             string state = await (transport ?? Default).SendAsync(problem, job.Channel!, mode, settings, ct);
             return (state, state == "accepted" ? "accepted" : "transport_unavailable");
         }

@@ -12,6 +12,7 @@ import { objectTypeLabel } from "../report-labels";
 import { tableColumns } from "./DetailSection";
 import { withReturnTo } from "./legacy";
 import { ReportState } from "./ReportState";
+import { DeviationList, userObjects } from "../../plugins/ad/UserChecks";
 import { computerRole } from "../../plugins/ad/ComputerChecks";
 import { AgentStatus, formatAgentStatus } from "../../plugins/ad/ReportAdditions";
 import { useEntityOpenProblems, useEntityReportAccess } from "../../plugins/ad/EntityCardReports";
@@ -106,8 +107,8 @@ export function computerInventoryColumns(columns: ReportColumnDto[], timeZone: s
             }}>{label}</button>}
             {matchesDns && dns ? <small className="sli-ds-muted">{matchText(dns, q)}</small> : null}</>;
         } },
-        computer_type: { label: t("reports.ad.computers.role"), render: (row) => row.computer_type === "unknown" ? t("reports.v2.ad.computers.v6.params.type.options.unknown") : computerRole(row.computer_type) },
-        operating_system: { render: (row) => computerOs(row) ?? t("reports.ad.state.not_collected") },
+        computer_type: { label: t("reports.ad.computers.role"), render: (row) => computerRole(row.computer_type) },
+        operating_system: { render: (row) => computerOs(row) ?? dash() },
         last_logon_utc: { label: t("reports.computers.last_logon"),
           render: (row) => computerLastLogon(row, (stamp) => formatZonedDateTime(stamp, timeZone)) },
         ip_addresses: { label: t("reports.computers.dns"), render: (row) => {
@@ -161,9 +162,13 @@ function ComputerImportant({ row }: { row: Row }) {
   const allowed = allowProblems || Boolean(access?.reports.some((report) => report.allowed && report.report_key === "security.queue"));
   const { query: problems, count, params } = useEntityOpenProblems(entity && domain ? { entity_id: entity, domain } : null, allowed);
   const counts = problems.data?.coverage.open_by_severity;
-  const reasons = [...new Set(computerReasons(row).flatMap((reason) => text(reason.label) ?? []))];
+  const review = userObjects(row.review_reasons);
+  const reasons = (review.length ? review : userObjects(row.reasons)).flatMap((reason, index) => {
+    const label = text(reason.label);
+    return label ? [{ key: text(reason.key) ?? text(reason.code) ?? String(index), label, severity: reason.severity }] : [];
+  });
   return <>
-    {reasons.length ? <ul>{reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul> : null}
+    {reasons.length ? <DeviationList reasons={reasons}/> : null}
     {allowed && counts && count !== null && count > 0 ? <FactList facts={[{ label: t("reports.computers.open_problems"),
       value: <a href={withReturnTo(`/app/report/security.problems?${params}`, currentReportUrl())}>
           {severities.filter((level) => counts[level]).map((level, index) => <span key={level}>
@@ -231,7 +236,7 @@ export function ComputerFacts({ row }: { row: Row }) {
     { label: t("reports.ad.computers.role"), value: role },
     { label: t("reports.ad.state.object_type"), value: !role && row.object_class === "computer" ? objectTypeLabel("ad_computer") : null },
     { label: t("reports.computers.os"), value: platform },
-    { label: t("reports.computers.last_logon"), value: activity.last_logon_source === "windows_event" || activity.last_logon_source === "domain_controllers" ? visible(computerLastLogon(activity, formatDateTime, true)) : null },
+    { label: t("reports.computers.last_logon"), value: visible(computerLastLogon(activity, formatDateTime, true)) },
     { label: t("reports.computers.dns"), value: address ?? visible(dnsStatus(row)) },
     { label: t("reports.computers.observed"), value: address && text(dns.observed_at_utc) ? formatDateTime(text(dns.observed_at_utc)) : null },
     { label: t("reports.computers.laps"), value: visible(lapsExpiration(row, formatDateTime)) },

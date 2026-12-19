@@ -66,6 +66,12 @@ internal sealed class NotificationRepositoryStub : INotificationAdministrationRe
     public JsonObject Channel(string kind) => new() { ["kind"] = kind, ["enabled"] = Enabled, ["revision"] = Revision,
         ["tls_mode"] = "tls", ["secret_ref"] = kind switch { "syslog" => "", "webhook" => "SLI_NOTIFY_WEBHOOK_SECRET", _ => NotificationInput.SecretRefs[kind] }, ["state"] = "not_configured", ["updated_at"] = "2026-01-01T00:00:00Z" };
     private void Read(string op) { Operations.Add(op); if (Throw) throw new IOException("synthetic private diagnostic"); }
+    public Task<JsonObject> RulesAsync(Principal actor, string action, JsonObject? input, ProblemAccess? problems,
+        bool operations, string language, CancellationToken ct)
+    {
+        Read("rules:" + action);
+        return Task.FromResult(new JsonObject { ["items"] = new JsonArray() });
+    }
     public Task<JsonArray> ChannelsAsync(CancellationToken ct) { Read("channels"); return Task.FromResult(new JsonArray(Channel("smtp"), Channel("telegram"), Channel("syslog"), Channel("webhook"))); }
     public Task<JsonArray> SubscriptionsAsync(CancellationToken ct) { Read("subscriptions"); return Task.FromResult(Subscriptions.DeepClone().AsArray()); }
     public Task<JsonObject> WorkspaceAsync(Principal actor, NotificationWorkspaceQuery query, ProblemAccess? problems, bool configure, string language, CancellationToken ct)

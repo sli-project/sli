@@ -853,7 +853,7 @@
   "reports.ad.checks.not_evaluated": "Не оценено",
   "reports.ad.checks.hygiene": "Плановая гигиена",
   "reports.ad.checks.status.not_evaluated": "Не оценено",
-  "reports.ad.checks.status.no_comparison": "Первая проверка",
+  "reports.ad.checks.status.no_comparison": "—",
   "reports.ad.checks.status.new": "Новая",
   "reports.ad.checks.status.unchanged": "Без изменений",
   "reports.ad.checks.status.decreased": "Стало меньше на {count}",

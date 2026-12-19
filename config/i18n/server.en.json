@@ -853,7 +853,7 @@
   "reports.ad.checks.not_evaluated": "Not evaluated",
   "reports.ad.checks.hygiene": "Planned hygiene",
   "reports.ad.checks.status.not_evaluated": "Not evaluated",
-  "reports.ad.checks.status.no_comparison": "First check",
+  "reports.ad.checks.status.no_comparison": "—",
   "reports.ad.checks.status.new": "New",
   "reports.ad.checks.status.unchanged": "Unchanged",
   "reports.ad.checks.status.decreased": "Decreased by {count}",
