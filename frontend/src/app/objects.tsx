@@ -59,7 +59,7 @@ function EntitySource({ q, mode, format }: { q: string; mode: РежимСущн
   const stateful = data.items.filter((item) => item.latest_state).length;
   const columns: TableColumn<EntityWorkspaceItem>[] = [
     { key: "display_name", label: t("entities.objects.col.entity"), render: (item) => <>
-      <Link to="/entities/$entityId" params={{ entityId: String(item.id) }}>{item.display_name || t("entities.objects.unnamed")}</Link>
+      <Link to="/entities/$entityId" params={{ entityId: String(item.id) }}>{item.display_name || t("entities.objects.unnamed")}</Link>{item.local_account ? ` · ${t("entities.card.localAccount")}` : ""}
       <TechnicalKey value={item.natural_key} label={t("entities.key.details")}/>
     </> },
     { key: "type", label: t("entities.objects.col.type"), render: (item) => (item.type ? objectTypeLabel(item.type) : t("entities.objects.typeUnknown")) },
@@ -98,7 +98,7 @@ function RegistrySource({ q, type, format }: { q: string; type: string; format: 
   const items = data.items ?? [];
   const result = data.state === "empty" ? { state: "ok" as const, detail: null } : sectionResultState(data.state);
   const columns: TableColumn<V4ObjectItem>[] = [
-    { key: "display_name", label: t("entities.objects.col.object"), render: (item) => <><Link to="/entities/$entityId" params={{ entityId: item.object_id }}>{item.display_name || t("entities.objects.unnamed")}</Link><TechnicalKey value={item.natural_key ?? item.object_id} label={t("entities.key.details")}/></> },
+    { key: "display_name", label: t("entities.objects.col.object"), render: (item) => <><Link to="/entities/$entityId" params={{ entityId: item.object_id }}>{item.display_name || t("entities.objects.unnamed")}</Link>{item.local_account ? ` · ${t("entities.card.localAccount")}` : ""}{item.local_account ? ` · ${t("entities.card.localAccount")}` : ""}<TechnicalKey value={item.natural_key ?? item.object_id} label={t("entities.key.details")}/></> },
     { key: "object_type", label: t("entities.objects.col.type"), render: (item) => objectTypeLabel(item.object_type) },
     { key: "source", label: t("entities.objects.col.source") },
     { key: "freshness", label: t("entities.objects.col.freshness"), render: (item) => item.freshness ?? t("entities.objects.freshnessUnknown") },

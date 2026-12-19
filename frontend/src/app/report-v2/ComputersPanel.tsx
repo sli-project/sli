@@ -138,11 +138,11 @@ function computerReasons(row: Row) {
 }
 
 function computerLastLogon(row: Row, formatDateTime: (stamp: string) => string, withSource = false) {
-  const stamp = text(row.last_logon_utc) ?? text(row.ad_last_logon_utc);
+  const stamp = (row.last_logon_source === "agent_heartbeat" ? undefined : text(row.last_logon_utc)) ?? text(row.ad_last_logon_utc);
   if (stamp) {
     const source = row.last_logon_source;
     const date = formatDateTime(stamp);
-    return withSource && (source === "windows_event" || source === "domain_controllers" || source === "active_directory" || source === "agent_heartbeat")
+    return withSource && (source === "windows_event" || source === "domain_controllers" || source === "active_directory")
       ? `${date} · ${t(`reports.computers.last_logon_source.${source}`)}` : date;
   }
   return row.last_logon_state === "never" ? t("reports.v2.ad.computers.v6.params.activity.options.never") : dash();
@@ -210,7 +210,7 @@ export function ComputerFacts({ row }: { row: Row }) {
   });
   const event = latest.data?.items[0];
   const eventTime = event && Number(event.event_id) === 4624 ? text(event.time_created_utc) : undefined;
-  const adTime = text(row.last_logon_utc) ?? text(row.ad_last_logon_utc);
+  const adTime = row.last_logon_source === "windows_event" ? text(row.last_logon_utc) : undefined;
   const activity = eventTime && Date.parse(eventTime) >= (adTime ? Date.parse(adTime) : 0)
     ? { ...row, last_logon_utc: eventTime, last_logon_source: "windows_event" } : row;
   const dns = record(row.dns_ip);
@@ -231,12 +231,14 @@ export function ComputerFacts({ row }: { row: Row }) {
     { label: t("reports.ad.computers.role"), value: role },
     { label: t("reports.ad.state.object_type"), value: !role && row.object_class === "computer" ? objectTypeLabel("ad_computer") : null },
     { label: t("reports.computers.os"), value: platform },
-    { label: t("reports.computers.last_logon"), value: visible(computerLastLogon(activity, formatDateTime, true)) },
+    { label: t("reports.computers.last_logon"), value: activity.last_logon_source === "windows_event" || activity.last_logon_source === "domain_controllers" ? visible(computerLastLogon(activity, formatDateTime, true)) : null },
     { label: t("reports.computers.dns"), value: address ?? visible(dnsStatus(row)) },
     { label: t("reports.computers.observed"), value: address && text(dns.observed_at_utc) ? formatDateTime(text(dns.observed_at_utc)) : null },
     { label: t("reports.computers.laps"), value: visible(lapsExpiration(row, formatDateTime)) },
-    { label: t("reports.computers.agent"), value: agent.state === "installed" || agent.state === "silent"
-      ? <AgentStatus row={row}/> : computerAgentStatus(row, "UTC") || null },
+    agent.state === "installed" && text(agent.last_seen_utc)
+      ? { label: t("reports.computers.agentOnline"), value: [text(agent.version), formatDateTime(text(agent.last_seen_utc)!)].filter(Boolean).join(" · ") }
+      : { label: t("reports.computers.agent"), value: agent.state === "installed" || agent.state === "silent"
+        ? <AgentStatus row={row}/> : computerAgentStatus(row, "UTC") || null },
   ].filter(({ value }) => value != null && value !== dash());
   const raw = [ { label: t("reports.computers.distinguished_name"), value: text(row.distinguished_name) },
     { label: t("reports.computers.attribute"), value: text(record(row.laps).source_attribute) } ].filter(({ value }) => value);

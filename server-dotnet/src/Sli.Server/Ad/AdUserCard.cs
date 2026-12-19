@@ -15,8 +15,13 @@ internal static class AdUserCard
 
         var source = sources.SingleOrDefault(s => (s["snapshot"]?["users"] as JsonArray ?? []).Any(u => u.Int("entityId") == entityId));
         var accounts = source?["snapshot"]?["users"] as JsonArray ?? [];
-        var raw = accounts.OfType<JsonObject>().SingleOrDefault(u => u.Int("entityId") == entityId)
-            ?? throw new KeyNotFoundException();
+        var raw = accounts.OfType<JsonObject>().SingleOrDefault(u => u.Int("entityId") == entityId);
+        if (raw is null)
+        {
+            if (request.Params.Text("include_activity") is "recent" or "profile" or "no")
+                return AdV2Store.Result(request.Key, "not_collected");
+            throw new KeyNotFoundException();
+        }
         long domain = source.Int("domain_id");
         var safe = raw.DeepClone().AsObject();
         AdInventoryRows.RedactUser(safe, fields);
@@ -48,6 +53,14 @@ internal static class AdUserCard
             && raw.Int("domainId") == domain && safe.Text("sid") is {} sid
             && accounts.Count(u => string.Equals(u.Text("sid"), sid, StringComparison.OrdinalIgnoreCase)) == 1)
         {
+            string? mode = request.Params.Text("include_activity");
+            if (mode != "recent")
+            {
+                var workplaces = await AdLastWorkplace.ReadAsync(db, [domain], [sid.ToLowerInvariant()], ct,
+                    configuration, request.Facts, request.Access, request.Action);
+                card["last_workplace"] = workplaces.GetValueOrDefault((domain, sid.ToLowerInvariant()))?.DeepClone();
+            }
+            if (mode == "profile") return AdV2Store.Result(request.Key, "ok", [card]);
             var now = DateTimeOffset.UtcNow;
             var period = request.Params["period"];
             var end = AdInventoryRows.Date(period?["to_utc"]) ?? now;
@@ -57,14 +70,14 @@ internal static class AdUserCard
             string[] names = new[] { safe.Text("userPrincipalName"),
                 card.Text("domain_name") is {} dns && safe.Text("samAccountName") is {} sam ? dns + "\\" + sam : null }
                 .OfType<string>().Select(s => s.ToLowerInvariant()).Distinct().ToArray();
-            var rows = await AdJson.ReadAsync(db, AdAccountEvents.Source(configuration, scope: " and h.domain_id=$4",
+            bool recent = mode == "recent";
+            var rows = recent
+                ? await AdJson.ReadAsync(db, RecentSql(configuration), ct, new[] { 4624, 4625 }, start, end, domain, sid.ToUpperInvariant(), names)
+                : await AdJson.ReadAsync(db, AdAccountEvents.Source(configuration, scope: " and h.domain_id=$4",
                 filter: " and h.event_kind in (4624,4625) and (upper(h.actor)=$5 or (h.event_kind=4625 and lower(h.actor)=any($6)))") + ActivitySql, ct,
                 new[] { 4624, 4625 }, start, end, domain, sid.ToUpperInvariant(), names, zone);
-            foreach (string key in new[] { "timeline", "computers", "logon_days", "logon_totals" })
+            foreach (string key in recent ? new[] { "timeline" } : new[] { "timeline", "computers", "logon_days", "logon_totals" })
                 card[key] = JsonNode.Parse(rows[0].Text(key) ?? "null");
-            var workplaces = await AdLastWorkplace.ReadAsync(db, [domain], [sid.ToLowerInvariant()], ct,
-                configuration, request.Facts, request.Access, request.Action);
-            card["last_workplace"] = workplaces.GetValueOrDefault((domain, sid.ToLowerInvariant()))?.DeepClone();
             var principals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var principal in accounts)
                 if (principal.Text("sid") is {} principalSid && (principal.Text("samAccountName") ?? principal.Text("name")) is {} name)
@@ -74,6 +87,41 @@ internal static class AdUserCard
                     if (item.Text(field) is {} value && principals.TryGetValue(value, out var name)) item![field] = name;
         }
         return AdV2Store.Result(request.Key, "ok", [card]);
+    }
+
+    // Keep the individual SID and failed-name seeks separate so each can stop on
+    // its own partial index (435). Only the report drawer needs daily aggregates.
+    internal static string RecentSql(IConfiguration? configuration)
+    {
+        const string bySid = " and h.event_kind in (4624,4625) and upper(h.actor)=$5";
+        const string byName = " and h.event_kind=4625 and lower(h.actor)=candidate.name and upper(h.actor)<>$5";
+        string Hot(string filter) => $"""
+            (select h.event_id as id,h.event_kind as event_id,h.time_created_utc as at_utc,
+                    h.time_created_utc as first_seen_utc,1::bigint as event_count,
+                    left(h.actor,256) as actor,left(h.target,256) as target,left(h.source,256) as source,''::text as summary_key
+             from event_hot h
+             where h.domain_id=$4 and h.time_created_utc>={AdAccountEvents.Boundary(configuration)}
+               and h.time_created_utc>=$2 and h.time_created_utc<$3 {filter}
+               and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+               and (h.method->>'$server_id')::bigint=any(array(
+                   select s.id from servers s where s.domain_id=$4 and s.role='domain_controller'))
+             order by h.time_created_utc desc,h.event_id desc limit 50)
+            """;
+        return AdAccountEvents.Source(configuration, hot: false, scope: " and h.domain_id=$4",
+            filter: " and h.event_kind in (4624,4625) and (upper(h.actor)=$5 or (h.event_kind=4625 and lower(h.actor)=any($6)))") + $"""
+            , pages as (
+                {Hot(bySid)}
+                union all
+                select failed.* from unnest($6::text[]) candidate(name) cross join lateral {Hot(byName)} failed
+                union all
+                (select id,event_id,last_seen_utc as at_utc,first_seen_utc,event_count,
+                        left(actor,256),left(target,256),left(source,256),summary_key
+                 from account_events where time_created_utc >= $2 and time_created_utc < $3
+                 order by last_seen_utc desc,id desc nulls last,summary_key limit 50)
+            )
+            select jsonb_agg(to_jsonb(r) order by at_utc desc,id desc nulls last,summary_key)::text as timeline
+            from (select * from pages order by at_utc desc,id desc nulls last,summary_key limit 50) r
+            """;
     }
 
     // A retained group that spans local midnight cannot be divided into exact local counts.

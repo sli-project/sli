@@ -392,7 +392,7 @@ export type V4ReportAccessTrace = {
 };
 
 export type V4ObjectItem = {
-  object_type: string; object_id: string; display_name: string; natural_key?: string | null;
+  object_type: string; object_id: string; display_name: string; local_account?: boolean; natural_key?: string | null;
   first_seen_utc?: string | null; last_seen_utc?: string | null; observed_at_utc?: string | null;
   source: string; freshness?: string;
 };
@@ -1803,7 +1803,7 @@ export type InvestigationCaseSummary = Omit<InvestigationCase, "events" | "evide
 };
 
 export type EntitiesWorkspace = { api_version: "v1"; query: string; state: "empty" | "ok"; items: Array<{ id: number; type: string; natural_key: string; display_name?: string | null; first_seen_utc?: string | null; last_seen_utc?: string | null; latest_state?: { status: string; summary?: string | null; observed_at_utc?: string | null; evidence_event_db_id: number } | null }>; has_more: boolean; filters?: { entity_types?: string[]; exclude_entity_types?: string[] }; type_counts?: Array<{ entity_type: string; count: number }>; type_counts_scope?: string; total_entities?: number; limits: Record<string, unknown> };
-export type EntityWorkspaceItem = EntitiesWorkspace["items"][number] & { domain_id?: number | null };
+export type EntityWorkspaceItem = EntitiesWorkspace["items"][number] & { domain_id?: number | null; directory_account?: boolean; watchable?: boolean; local_account?: boolean };
 
 export type EntityWorkspaceEvent = {
   event_db_id: number;
@@ -2661,7 +2661,7 @@ export const api = {
   setSetupDomainControllerEnabled: (hostname: string, enabled: boolean) => requestMutation<{ item: { hostname: string; enabled: boolean; previous_enabled: boolean } }>(`/api/v1/setup/domain-controllers/${encodeURIComponent(hostname)}`, "POST", { enabled }),
   updatePlatformSetting: (key: string, value: string) => requestMutation<{ item: PlatformSetting }>(`/api/v1/platform-settings/${encodeURIComponent(key)}`, "POST", { value }),
   v4Objects: (params = new URLSearchParams(), signal?: AbortSignal) => request<{ api_version: "v4"; query: string; object_type?: string | null; state: string; items: V4ObjectItem[]; has_more: boolean; scope_filtered?: boolean; limits: Record<string, unknown> }>(`/api/v1/objects?${params.toString()}`, signal),
-  v4Object: (objectType: string, objectId: string) => request<V4ObjectDetail>(`/api/v1/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(objectId)}`),
+  v4Object: (objectType: string, objectId: string, directoryOnly = false) => request<V4ObjectDetail>(`/api/v1/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(objectId)}${directoryOnly ? "?view=directory" : ""}`),
   v4Datasets: () => request<{ api_version: "v4"; items: V4Dataset[]; arbitrary_sql_allowed: false }>("/api/v1/reports/datasets"),
   v4ReportDefinitions: () => request<{ api_version: "v4"; items: V4ReportDefinition[]; limit: number; total_count: string }>("/api/v1/reports/definitions?limit=200"),
   v4BuilderPreview: (body: Record<string, unknown>) => requestMutation<V4BuilderPreview>("/api/v1/reports/builder/preview", "POST", body),

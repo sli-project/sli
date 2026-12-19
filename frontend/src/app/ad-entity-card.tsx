@@ -92,6 +92,8 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
 }) {
   const { entity } = data;
   const user = entity.type === "ad_user";
+  const isComputer = entity.type === "ad_computer";
+  const directoryUser = user && entity.directory_account !== false && !entity.local_account;
   const id = exactNavigationId(entity.id, "entity_id");
   const domain = exactNavigationId(entity.domain_id, "entity_id");
   const scope = id && domain ? { entity_id: id, domain } : null;
@@ -102,16 +104,15 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
     ? { from: context.time_from_utc, to: context.time_to_utc_exclusive } : defaultBounds;
   const format = (value: string | null | undefined) => formatDateTime(value, zone, { seconds: true });
   const report = user ? "ad.users.v2" : "ad.computers.v6";
-  const allowInventory = useEntityReportAccess(report);
+  const allowInventory = useEntityReportAccess(report) && (directoryUser || isComputer);
   const allowProblems = useEntityReportAccess("security.problems");
   const allowChanges = useEntityReportAccess("security.events.chains");
   const allowComputerLogons = useEntityReportAccess("ad.computer-logons");
-  const card = useUserCardDetail(id, domain, zone, user && allowInventory && Boolean(scope), bounds, false);
-  const userActivity = useUserCardDetail(id, domain, zone,
-    user && allowInventory && Boolean(scope) && ["activity", "properties", "overview"].includes(requestedTab), bounds, true);
+  const card = useUserCardDetail(id, domain, zone, user && allowInventory && Boolean(scope), bounds,
+    requestedTab === "activity" ? "recent" : ["properties", "overview"].includes(requestedTab) ? "profile" : false);
   const computer = useQuery({
     queryKey: ["report-v2", "computer-entity-properties", scope],
-    enabled: !user && allowInventory && scope !== null,
+    enabled: isComputer && allowInventory && scope !== null,
     queryFn: ({ signal }) => api.reportV2Data(report, new URLSearchParams({ ...scope, tab: "computers", limit: "1" }), signal),
     retry: false,
   });
@@ -158,7 +159,9 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   const hasCheckResult = checkRows.length > 0 || Number(checks.data?.coverage.population) > 0;
   const checksCount = checksAvailable && (hasCheckResult || !user && checks.data?.state === "empty") && !checks.isError ? checkRows.length : null;
   const attention = showChecks ? checkRows : [...problemRows, ...checkRows];
-  const showImportant = user || attention.length > 0
+  const noAttention = directoryUser && allowProblems && checksAvailable && !checks.isError && !open.query.isError
+    && ["ok", "empty"].includes(open.query.data?.state ?? "") && ["ok", "empty"].includes(checks.data?.state ?? "");
+  const showImportant = noAttention || attention.length > 0
     || allowInventory && (checks.isLoading || checks.isError || checks.data?.state === "error" || checks.data?.state === "denied")
     || allowProblems && (open.query.isLoading || open.query.isError || open.query.data?.state === "error");
   const items = [
@@ -173,20 +176,20 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   const groups = groupMembershipRowsView((object?.directory_context.items ?? []).filter((row) => row.current !== false), format);
   const groupCount = groups.length || (Array.isArray(card.data?.direct_memberships) ? card.data.direct_memberships.length : null);
   const profile = shortEntityProfile(entity.type, fields, name).selected
-    .filter((field) => !((user || facts?.last_logon_utc) && field.key === "last_logon"))
-    .filter((field) => !user || !["display_name", "sam_account_name", "enabled", "locked", "groups_count"].includes(field.key))
+    .filter((field) => field.key !== "last_logon")
+    .filter((field) => !user || !["display_name", "enabled", "locked", "groups_count"].includes(field.key) && (field.key !== "sam_account_name" || !login))
     .map((field) => ({ label: field.label, value: user && ["department", "title"].includes(field.key)
       ? userDisplayText(field.value) : entityProfileValue(field.key, field.value, format) }))
     .filter((fact) => !user || fact.value && fact.value !== EMPTY_VALUE);
   const enabled = card.data?.enabled ?? fields.get("enabled")?.value;
   const lastActivity = userText(card.data?.activity_at);
-  const workplace = userActivity.data?.last_workplace;
+  const workplace = card.data?.last_workplace;
   const accountRaw = { ...checks.data?.items[0], ...card.data,
     sid: card.data?.sid ?? (/^S-/i.test(entity.natural_key) ? entity.natural_key : undefined),
     dn: card.data?.dn ?? fields.get("distinguished_name")?.value };
 
   return <section className="sli-ds-report">
-    <PageHeader title={name} subtitle={user && login && login !== name ? login : objectTypeLabel(entity.type)}
+    <PageHeader title={name} subtitle={entity.local_account ? t("entities.card.localAccount") : user && login && login !== name ? login : objectTypeLabel(entity.type)}
       actions={<a className="sli-ds-button" href={returnTo}>{t("entities.crumbs.back")}</a>}/>
     {scope ? <div className="sli-ds-list__actions">
       {allowProblems && (user || open.count !== 0) ? <a href={problemsHref}>{open.count === null ? t("reports.ad.users.card.problems")
@@ -206,9 +209,12 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
         {checks.data?.state === "denied" || checks.error instanceof ApiResponseError && checks.error.status === 403 ? <StateView state="denied"/>
           : checks.isError || checks.data?.state === "error" ? <div role="alert">{t("entities.card.checksError")}{" "}
           <Button onClick={() => void checks.refetch()}>{t("state.retry")}</Button></div> : null}
-        {attention.length ? <AttentionTable rows={attention} format={format}/> : null}
+        {attention.length ? <AttentionTable rows={attention} format={format}/>
+          : !showChecks && noAttention ? <p>{t("entities.card.noAttention")}</p> : null}
       </> : null}
       {active === "properties" ? <>
+        {user && (!directoryUser || card.data === null) && !profile.length ? <p>{t("reports.ad.state.not_collected")}</p> : null}
+        {user && card.isLoading ? <StateView state="loading"/> : null}
         {user && card.isError || !user && (computer.isError || computer.data?.state === "error") ? <StateView state="error" detail={t("entities.card.propertiesError")}
           onRetry={() => void (user ? card : computer).refetch()}/> : null}
         {!user && computer.isLoading ? <StateView state="loading"/> : null}
@@ -216,12 +222,16 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
           ...(user && typeof enabled === "boolean" ? [{ label: t("reports.ad.users.card.ad_state"),
             value: t(enabled ? "reports.ad.users.card.enabled" : "reports.ad.users.card.disabled") }] : []),
           ...profile,
+          ...(user && card.data && !fields.has("department") && userDisplayText(card.data.department)
+            ? [{ label: t("entities.profile.department"), value: userDisplayText(card.data.department) }] : []),
+          ...(user && userDisplayText(card.data?.ou) ? [{ label: "OU", value: userDisplayText(card.data?.ou) }] : []),
           ...(user && groupCount !== null ? [{ label: t("entities.profile.groups_count"), value: formatNumber(groupCount) }] : []),
-          ...(user && workplace && userActivity.data ? [{ label: t("reports.ad.users.list.computer"), value: <LastWorkplace row={userActivity.data} allowLogons={allowComputerLogons} returnTo={location}/> }] : []),
+          ...(user && workplace && card.data ? [{ label: t("reports.ad.users.list.computer"), value: <LastWorkplace row={card.data} allowLogons={allowComputerLogons} returnTo={location}/> }] : []),
           ...(user && lastActivity ? [{ label: t("reports.ad.users.card.last_activity"),
             value: [format(lastActivity), userActivitySource(card.data?.activity_source)].filter(Boolean).join(" · ") }] : []),
         ]}/>}
-        {user ? <><UserRawData row={accountRaw}/><AccountWatch key={entity.id} entityId={entity.id} accountName={login ?? name}/></> : null}
+        {user ? <UserRawData row={accountRaw}/> : null}
+        {directoryUser && entity.watchable ? <AccountWatch key={entity.id} entityId={entity.id} accountName={login ?? name}/> : null}
       </> : null}
       {active === "groups" ? <>{privileges && card.data ? <UserPrivileges row={card.data} showMemberships={groups.length === 0}/> : null}{groups.length ? <DataTable caption={t("entities.card.groups")} rows={groups} showFooter={false}
         rowKey={(row) => `${row.entityId ?? row.groupName}:${row.membershipType}`} columns={[
@@ -233,10 +243,10 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
           } },
           { key: "membershipType", label: t("entities.section.groups.colMembershipType") },
           ...(!user ? [{ key: "observedAt", label: t("entities.section.groups.colObserved") }] : []),
-        ]}/> : !privileges ? <p>{EMPTY_VALUE}</p> : null}</> : null}
-      {active === "activity" ? userActivity.isLoading ? <StateView state="loading"/>
-        : userActivity.isError ? <StateView state="error" detail={t("entities.card.activityError")} onRetry={() => void userActivity.refetch()}/>
-          : <UserLogonActivity row={userActivity.data ?? {}} returnTo={location} showChart={false}/> : null}
+        ]}/> : !privileges ? <p>{t(object?.directory_context.items?.length ? "entities.card.noGroups" : "reports.ad.state.not_collected")}</p> : null}</> : null}
+      {active === "activity" ? card.isLoading ? <StateView state="loading"/>
+        : card.isError ? <StateView state="error" detail={t("entities.card.activityError")} onRetry={() => void card.refetch()}/>
+          : <UserLogonActivity row={card.data ?? {}} returnTo={location} showChart={false}/> : null}
       {active === "events" ? <EntityEvents data={data} bounds={bounds} zone={zone} returnTo={location}/> : null}
     </TabPanel></Tabs>
   </section>;
