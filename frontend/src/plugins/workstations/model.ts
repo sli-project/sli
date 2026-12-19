@@ -96,6 +96,7 @@ export type StationEvent = {
   sessionKind?: "rdp_label" | "console" | "unknown";
   logonType: string | null; failureReason: string | null; failureStatus: string | null;
   sourceFile?: string | null; threat?: string | null;
+  file?: { path: string | null; action: string | null; handle: string | null };
   imagePath: string | null; parentImagePath: string | null; commandLine: string | null;
   deviceName: string | null; deviceClass: string | null;
   findingId: string | null; severity: string | null; importance: StationSeverity | null; evidenceAvailable: boolean;
@@ -121,12 +122,15 @@ export function eventRows(items: Row[]): StationEvent[] {
     const findingId = positiveId(row.journal_finding_id);
     const code = scalar(row.event_id), details = record(row.workstation_event);
     const stationEvent = record(row.station_event);
+    const file = row.channel === "Security" && (code === "4660" || code === "4663" || code === "4670")
+      ? { path: sourceText(stationEvent.path ?? row.target), action: sourceText(stationEvent.action ?? row.journal_action),
+        handle: sourceText(stationEvent.handle) } : undefined;
     const process = code === "4688", device = code === "6416";
-    const account = sourceText(stationEvent.account ?? details.account ?? (row.station_event == null
+    const account = file ? sourceText(stationEvent.account) : sourceText(stationEvent.account ?? details.account ?? (row.station_event == null
       ? (process ? details.account : null) ?? (record(messages.participant).code === "events.participant_unknown" ? null : row.participant)
       : null));
     const initiator = sourceText(process ? details.initiator : row.on_behalf);
-    return { key, id, code,
+    return { key, id, code, file,
       title: record(messages.title_text).code === "events.unknown_type" ? null : sourceText(row.title_text),
       first: timestamp(row.first_seen_utc) ?? time,
       last: timestamp(row.last_seen_utc) ?? time, count: total,

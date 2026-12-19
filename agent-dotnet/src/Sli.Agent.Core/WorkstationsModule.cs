@@ -54,7 +54,10 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
         WorkstationFolderAudit.HasAnyAuditFlag(target) && WorkstationFolderAudit.TryValidatePath(target.Path, out _, out _));
     public bool FolderAuditEventEnabled(int id) => WorkstationFolderAudit.EventIds.Contains(id)
         && HasValidFolderAuditTargets
-        && (Value["deny_event_ids"] is not JsonArray deny || !deny.Any(item => item!.GetValue<int>() == id));
+        && (id != 4658 || FolderAuditTargets.Any(target => target.AuditWriteDelete
+            && WorkstationFolderAudit.TryValidatePath(target.Path, out _, out _)))
+        && (Value["deny_event_ids"] is not JsonArray deny || !deny.Any(item =>
+            item!.GetValue<int>() == id || id == 4658 && item.GetValue<int>() == 4660));
 
     public bool ChannelEnabled(int index)
     {
@@ -123,7 +126,8 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
             if (generations.Any(item => !channels.Contains(item.Key) || !JsonRead.TryString(item.Value, out var g) || string.IsNullOrWhiteSpace(g) || g.Length > 128)) throw new InvalidOperationException();
             var rates = config["rate_limits"] as JsonObject ?? (config.ContainsKey("rate_limits") ? throw new InvalidOperationException() : new JsonObject());
             if (rates.Count > 32 || rates.Any(item => !int.TryParse(item.Key, NumberStyles.None, CultureInfo.InvariantCulture, out var id)
-                || id.ToString(CultureInfo.InvariantCulture) != item.Key || !ChannelEvents.Any(ids => ids.Contains(id))
+                || id.ToString(CultureInfo.InvariantCulture) != item.Key
+                || !ChannelEvents.Any(ids => ids.Contains(id)) && !(folderAuditTargets.Count > 0 && id is 4660 or 4663 or 4670)
                 || !JsonRead.TryInteger(item.Value, out var limit) || limit < 0 || limit > 1000000)) throw new InvalidOperationException();
             rates["4104"] = Math.Min(long.Parse(rates["4104"]?.ToJsonString() ?? "10", CultureInfo.InvariantCulture), 10L);
             if (!config.ContainsKey("rate_limits")) config["rate_limits"] = rates;
@@ -131,6 +135,15 @@ public sealed record WorkstationPolicy(JsonObject Value, int BatchSize, int Rate
             {
                 FolderAuditTargets = folderAuditTargets,
             };
+            // Ingress requires a rate key for each dropped event ID. Keep the per-folder minute
+            // quotas below this aggregate ceiling, with one extra allowance for unbound deletes.
+            if (policy.HasValidFolderAuditTargets)
+            {
+                int minutes = (policy.RateWindowSeconds + 59) / 60 + 1;
+                foreach (int id in new[] { 4660, 4663, 4670 })
+                    rates[id.ToString(CultureInfo.InvariantCulture)] ??= (long)Math.Min(1000000,
+                        (folderAuditTargets.Count + 1) * WorkstationFolderAudit.DefaultEventsPerMinute * minutes);
+            }
             if (policy.FirewallEventEnabled(5157))
                 rates[WorkstationFirewall.BlockEventKey] = Math.Min(long.Parse(rates[WorkstationFirewall.BlockEventKey]?.ToJsonString()
                     ?? WorkstationFirewall.DefaultBlocksPerWindow.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture), WorkstationFirewall.DefaultBlocksPerWindow);
@@ -246,12 +259,15 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
         var folderCounts = folderRate["counts"]!.AsObject();
         var activeTargetIds = policy.FolderAuditTargets.Select(t => t.TargetId).ToHashSet(StringComparer.Ordinal);
         foreach (var key in folderCounts.Select(item => item.Key).Where(key => !activeTargetIds.Contains(key)).ToArray()) folderCounts.Remove(key);
-        var deleteHandles = new Dictionary<(string Sid, string ProcessId, string HandleId), string>();
+        var deleteHandles = new List<WorkstationFolderAudit.HandleLink>();
+        var bookmark = progress["bookmark"]!.GetValue<string>();
+        if (index == 0) bookmark = WorkstationFolderAudit.ReadBookmark(bookmark, deleteHandles, now.ToUnixTimeSeconds());
         SourceBatch batch;
         string? error = null;
-        try { batch = source.Read(channel, new ChannelProgress(afterId, progress["bookmark"]!.GetValue<string>(), generation,
+        try { batch = source.Read(channel, new ChannelProgress(afterId, bookmark, generation,
             SinceUtc: afterId is null ? Iso8601.Format(now.AddDays(-1)) : null), policy.BatchSize); }
         catch (EventLogReadException) { batch = new SourceBatch([]); error = "agent_workstations_read_failed"; }
+        if (batch.BookmarkRecovered || !policy.FolderAuditEventEnabled(4660)) deleteHandles.Clear();
         if (batch.Rows.Count > policy.BatchSize) throw new AgentException("agent_workstations_range_invalid");
         var records = new List<PacketRecord>();
         var oversized = new JsonArray();
@@ -304,7 +320,20 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             System.Xml.Linq.XNamespace ns = "http://schemas.microsoft.com/win/2004/08/events/event";
             foreach (var field in root.Descendants(ns + "EventData").Elements(ns + "Data"))
                 if (field.Attribute("Name")?.Value is { Length: > 0 } name && !data.TryAdd(name, field.Value)) throw new AgentException("agent_workstations_duplicate_event_field");
-            var (allowed, folderTargetId) = EvaluateRow(row, data, index, deleteHandles);
+            int auditId = index == 0 && string.Equals(row["provider_name"]?.GetValue<string>(), WorkstationPolicy.Providers[0],
+                StringComparison.OrdinalIgnoreCase) && row["event_id"] is JsonValue auditCode
+                && auditCode.TryGetValue<int>(out int kind) ? kind : 0;
+            if (auditId == 4660 && WorkstationFolderAudit.MissingPath(data.GetValueOrDefault("ObjectName"))
+                && WorkstationFolderAudit.DeletePath(deleteHandles, data, policy.FolderAuditTargets) is { } path)
+            {
+                var fields = root.Descendants(ns + "EventData").First();
+                var name = fields.Elements(ns + "Data").FirstOrDefault(field => field.Attribute("Name")?.Value == "ObjectName");
+                if (name is null) fields.Add(new XElement(ns + "Data", new XAttribute("Name", "ObjectName"), path));
+                else name.Value = path;
+                data["ObjectName"] = path;
+                row = EventXml.Parse(root.ToString(SaveOptions.DisableFormatting), hostId, "localhost", channel);
+            }
+            var (allowed, folderTargetId) = EvaluateRow(row, data, index);
             if (allowed && row["event_id"] is JsonValue code && code.TryGetValue<int>(out int eventId)
                 && (HostIntegrityAudit.EventIds.Contains(eventId) || WorkstationSessions.EventIds.Contains(eventId)))
             {
@@ -332,8 +361,18 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
                 { ["format"] = record.Format, ["record_id"] = JsonRead.Integer(id), ["payload"] = row.DeepClone() });
                 if (size > MaxRecordBytes && id > 0)
                 {
-                    var marker = CollectionPacket.OversizedRecord(row, channel, id, size, OversizedReason);
-                    if (!AddMarker(oversized, marker)) break;
+                    if (auditId is 4660 or 4663 or 4670)
+                    {
+                        // The wire counts oversized markers as filtered. Count a folder loss once,
+                        // by event ID, so the receiver gets a gap with a known dropped_count.
+                        dropped[eventKey] = (dropped[eventKey]?.GetValue<long>() ?? 0) + 1;
+                        if (auditId != 4670) WorkstationFolderAudit.ObserveHandle(deleteHandles, data, false, now.ToUnixTimeSeconds());
+                    }
+                    else
+                    {
+                        var marker = CollectionPacket.OversizedRecord(row, channel, id, size, OversizedReason);
+                        if (!AddMarker(oversized, marker)) break;
+                    }
                     progress = new JsonObject { ["record_id"] = (long)id, ["bookmark"] = raw.Bookmark, ["generation"] = generation };
                     continue;
                 }
@@ -369,6 +408,10 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             }
             else if (limited) dropped[eventKey] = (dropped[eventKey]?.GetValue<long>() ?? 0) + 1;
             else filtered++;
+            // Only commit handle changes once the row fits. A full packet retries the same row.
+            if (auditId is 4658 or 4660 or 4663)
+                WorkstationFolderAudit.ObserveHandle(deleteHandles, data,
+                    auditId == 4663 && allowed && policy.FolderAuditEventEnabled(4660), now.ToUnixTimeSeconds());
             progress = new JsonObject { ["record_id"] = (long)id, ["bookmark"] = raw.Bookmark, ["generation"] = generation };
         }
         channels[channel] = progress.DeepClone();
@@ -411,7 +454,22 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             records, "not_proven", new JsonObject { ["workstations"] = context }, now);
         processFields?.Attach(payload, MaxPayloadBytes - CanonicalJson.Length(payload));
         if (CanonicalJson.Length(payload) > MaxPayloadBytes) throw new AgentException(OversizedReason);
+        // The Security bookmark is opaque on the wire. Keep other channel bookmarks byte-for-byte
+        // unchanged and leave space in the 4096-character cursor for channel rotation.
         var token = CanonicalJson.Serialize(state);
+        if (index == 0 && error is null && channels[channel]!["record_id"] is not null)
+        {
+            var native = progress["record_id"]?.GetValue<long>() == afterId
+                ? bookmark : progress["bookmark"]!.GetValue<string>();
+            while (true)
+            {
+                string saved = WorkstationFolderAudit.WriteBookmark(native, deleteHandles);
+                channels[channel]!["bookmark"] = saved;
+                token = CanonicalJson.Serialize(state);
+                if (deleteHandles.Count == 0 || token.Length <= 4096 && saved.Length - native.Length <= 1536) break;
+                deleteHandles.RemoveAt(0);
+            }
+        }
         if (token.Length > 4096) throw new AgentException("agent_workstations_cursor_size_limit");
         var gap = reset || error is not null || batch.BookmarkRecovered || oversized.Count > 0;
         return new(new Sample(ModuleId, hostId, "workstations", hostId, before, new Cursor("bookmark", token), payload,
@@ -420,8 +478,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             error is null && (full || batch.Rows.Count == policy.BatchSize) ? channel : null);
     }
 
-    private (bool Allowed, string? FolderTargetId) EvaluateRow(JsonObject row, Dictionary<string, string?> data, int index,
-        Dictionary<(string Sid, string ProcessId, string HandleId), string> deleteHandles)
+    private (bool Allowed, string? FolderTargetId) EvaluateRow(JsonObject row, Dictionary<string, string?> data, int index)
     {
         if (!JsonRead.TryInteger(row["event_id"], out var id) || id < 0 || id > 65535)
             return (false, null);
@@ -430,7 +487,7 @@ public sealed class WorkstationsModule(string hostId, WorkstationPolicy policy, 
             if (!string.Equals(row["provider_name"]?.GetValue<string>(), WorkstationPolicy.Providers[0], StringComparison.OrdinalIgnoreCase)
                 || !policy.FolderAuditEventEnabled((int)id))
                 return (false, null);
-            return WorkstationFolderAudit.MatchEvent(row, data, policy.FolderAuditTargets, deleteHandles);
+            return WorkstationFolderAudit.MatchEvent(row, data, policy.FolderAuditTargets);
         }
         return (Allowed(row, data, index), null);
     }
