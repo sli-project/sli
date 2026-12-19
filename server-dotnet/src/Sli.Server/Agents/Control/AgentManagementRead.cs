@@ -188,6 +188,7 @@ public sealed partial class AgentManagementService
                     && AgentDcAuditPlanService.HasCurrentObservation(auditReport, agent["policy_revision"]!.GetValue<long>(),
                         agent["applied_policy_revision"]?.GetValue<long>(), agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60,
                         AgentControlJson.Now());
+            if (probe[WorkstationAuditPlan.AdminCapability]?.GetValue<bool>() == true) agent[WorkstationAuditPlan.AdminCapability] = true;
             if (probe[HostIntegrityAudit.CapabilityKey]?.GetValue<bool>() == true) agent[HostIntegrityAudit.CapabilityKey] = true;
             if (WorkstationSessions.Supported(agent)) agent[WorkstationSessions.Capability] = true;
             var policy = AgentDcAuditConsent.Effective(agent);

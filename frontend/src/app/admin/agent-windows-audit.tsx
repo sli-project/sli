@@ -19,6 +19,7 @@ export function auditGroupPolicyStatus(report?: AgentItem["windows_audit"]) {
 }
 
 const subcategoryKeys: Record<string, MessageKey> = {
+  file_share: "agents.auditSubcategory.file_share",
   logon: "agents.auditSubcategory.logon", logoff: "agents.auditSubcategory.logoff",
   process_creation: "agents.auditSubcategory.process_creation",
   security_group_management: "agents.auditSubcategory.security_group_management",

@@ -26,7 +26,7 @@ public sealed class AgentDcPolicyUpgradeTests
     })!.AsObject();
 
     private static AgentPolicy Deliver(JsonObject agent) => AgentPolicy.Parse(
-        AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true, netlogonEvents: true), agent["id"]!.ToString(), EventCatalog.Load());
+        AgentClientPolicy.CheckIn(agent, false, dcAuditClientV1: true, netlogonEvents: true, adminEvents: true), agent["id"]!.ToString(), EventCatalog.Load());
 
     [Fact]
     public void Netlogon_ids_are_delivered_only_to_supported_dc_catalogs()
@@ -38,6 +38,8 @@ public sealed class AgentDcPolicyUpgradeTests
         var oldIds = AdDcConfig.Parse(legacy.AdDc, catalog).AllowEventIds!;
         Assert.Contains(104, oldIds);
         Assert.Empty(oldIds.Intersect(DcAuditPlan.NetlogonEvents));
+        Assert.Empty(oldIds.Intersect(DcAuditPlan.ShareIds));
+        Assert.DoesNotContain(DcAuditPlan.Shares, legacy.Control.DcAuditGroups!);
         var current = AdDcConfig.Parse(Deliver(agent).AdDc, catalog);
         Assert.True(current.Channels["System"]);
         Assert.Empty(DcAuditPlan.NetlogonEvents.Except(current.AllowEventIds!));

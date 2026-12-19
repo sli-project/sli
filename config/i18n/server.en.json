@@ -2230,6 +2230,7 @@
   "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:1117.title": "Defender action on a threat",
   "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:1118.title": "Defender remediation failed",
   "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:1119.title": "Critical Defender remediation error",
+  "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:5004.title": "Defender real-time protection settings changed",
   "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:5007.title": "Defender settings changed",
   "events.semantic.Microsoft-Windows-Windows Defender/Operational:Microsoft-Windows-Windows Defender:5013.title": "Tamper Protection blocked a Defender change",
   "events.semantic.Microsoft-Windows-AppLocker/EXE and DLL:Microsoft-Windows-AppLocker:8002.title": "AppLocker allowed an executable or DLL",

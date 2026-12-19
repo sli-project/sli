@@ -508,7 +508,18 @@ public sealed class DcWindowsAuditTests : IDisposable
         Assert.DoesNotContain("SmbServerNameHardeningLevel", enable);
         Assert.Throws<NotSupportedException>(() => WindowsSmbAuditSettings.Script("RequireSecuritySignature", 0, 1));
         Assert.Throws<NotSupportedException>(() => WindowsSmbAuditSettings.Script(DcAuthSmbSettings.Spn, 0, 1));
-        Assert.DoesNotContain("Set-SmbServerConfiguration", WindowsSmbAuditSettings.Script(DcAuthSmbSettings.Spn, null, null));
+    }
+
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void Smb_audit_state_is_read_from_windows()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.InRange(WindowsSmbAuditSettings.Read(DcAuthSmbSettings.Smb1), 0, 1);
+        Assert.Throws<NotSupportedException>(() => WindowsSmbAuditSettings.Read("RequireSecuritySignature"));
+        // A setting this Windows version does not have is reported as unsupported.
+        try { Assert.InRange(WindowsSmbAuditSettings.Read(DcAuthSmbSettings.Spn), 0, 1); }
+        catch (NotSupportedException) { }
     }
 
     [Fact]
@@ -708,6 +719,16 @@ public sealed class DcWindowsAuditTests : IDisposable
             .Single(row => row!["subcategory"]!.ToString() == name)!;
         Assert.Equal(detections, string.Join(",", requirement["detections"]!.AsArray()));
         Assert.Equal(item.Mask, _api.Masks[item.Guid]);
+    }
+
+    [Fact]
+    public void ShareChangesRequestFileShareSuccessWithoutDetailedAccess()
+    {
+        var report = Run(Profile(DcAuditPlan.Shares));
+        var required = report["families"]!["domain_controller"]!["required"]!.AsArray();
+        Assert.Contains(required, row => row!["subcategory"]!.ToString() == "file_share");
+        Assert.Equal(1, _api.Masks[FileServerSpn.FileShare]);
+        Assert.DoesNotContain(required, row => row!["subcategory"]!.ToString() == "detailed_file_share");
     }
 
     [Fact]

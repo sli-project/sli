@@ -48,6 +48,41 @@ public sealed class WorkstationsModuleTests
         Assert.Equal("bookmark-12", JsonNode.Parse(next.CursorAfter.Token)!["channels"]![log.Channel]!["bookmark"]!.ToString());
     }
 
+    private sealed class PagedLog(EventRow[] rows) : IEventLogSource
+    {
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit) =>
+            new(rows.Skip((int)(progress.RecordId ?? 0)).Take(limit).ToList());
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void AdminEventsSurviveBatchBoundaryAndExcludeNeighbours(int index)
+    {
+        int[] ids = index == 0 ? [4697,4698,4699,4700,4701,4702,4720,4722,4725,4726,4781] : [5001,5004,5007,5010,5012];
+        int[] neighbours = index == 0 ? [4696,4703,4721,4723,4724,4727,4780,4782] : [5000,5002,5005,5006,5008,5009,5011,5013];
+        var policy = WorkstationPolicy.Parse(new JsonObject
+        {
+            ["allow_event_ids"] = System.Text.Json.JsonSerializer.SerializeToNode(ids), ["batch_size"] = 3
+        });
+        var channel = WorkstationPolicy.Channels[index];
+        var selector = EventQueries.BuildWorkstation(channel, new ChannelProgress(null, "", "g"), policy);
+        foreach (int id in ids) Assert.Contains($"EventID={id}", selector);
+        foreach (int id in neighbours) Assert.DoesNotContain($"EventID={id}", selector);
+        var rows = ids.Take(3).Concat(neighbours).Concat(ids.Skip(3)).Select((id, i) =>
+            Native(id, i + 1, channel, WorkstationPolicy.Providers[index])).ToArray();
+        var module = new WorkstationsModule(Helpers.HostId, policy, new PagedLog(rows));
+        CapturedPosition? cursor = null;
+        var actual = new List<int>();
+        for (int i = 0; i < rows.Length; i += 3)
+        {
+            var sample = module.Collect(cursor, Helpers.Now, channel).Sample!;
+            actual.AddRange(sample.Payload["records"]!.AsArray().Select(row => row!["payload"]!["event_id"]!.GetValue<int>()));
+            cursor = new(sample.Generation, sample.CursorAfter);
+        }
+        Assert.Equal(ids, actual);
+    }
+
     private sealed class RowsSource(List<EventRow> rows) : IEventLogSource
     {
         public SourceBatch Read(string channel, ChannelProgress progress, int limit) => new(rows.Take(limit).ToList());

@@ -95,7 +95,7 @@ export type StationEvent = {
   computer: string | null; source: string | null; sourceLocal: boolean; result: string | null; channel: string | null;
   sessionKind?: "rdp_label" | "console" | "unknown";
   logonType: string | null; failureReason: string | null; failureStatus: string | null;
-  sourceFile?: string | null; threat?: string | null;
+  sourceFile?: string | null; threat?: string | null; object?: string | null;
   file?: { path: string | null; action: string | null; handle: string | null };
   imagePath: string | null; parentImagePath: string | null; commandLine: string | null;
   deviceName: string | null; deviceClass: string | null;
@@ -126,11 +126,11 @@ export function eventRows(items: Row[]): StationEvent[] {
       ? { path: sourceText(stationEvent.path ?? row.target), action: sourceText(stationEvent.action ?? row.journal_action),
         handle: sourceText(stationEvent.handle) } : undefined;
     const process = code === "4688", device = code === "6416";
-    const account = file ? sourceText(stationEvent.account) : sourceText(stationEvent.account ?? details.account ?? (row.station_event == null
+    const account = Object.hasOwn(stationEvent, "object") ? null : file ? sourceText(stationEvent.account) : sourceText(stationEvent.account ?? details.account ?? (row.station_event == null
       ? (process ? details.account : null) ?? (record(messages.participant).code === "events.participant_unknown" ? null : row.participant)
       : null));
-    const initiator = sourceText(process ? details.initiator : row.on_behalf);
-    return { key, id, code, file,
+    const initiator = sourceText(process ? details.initiator : stationEvent.initiator ?? row.on_behalf);
+    return { key, id, code, file, object: sourceText(stationEvent.object),
       title: record(messages.title_text).code === "events.unknown_type" ? null : sourceText(row.title_text),
       first: timestamp(row.first_seen_utc) ?? time,
       last: timestamp(row.last_seen_utc) ?? time, count: total,
@@ -165,7 +165,9 @@ export type StationFact = ActivityInterval & {
   fact: "appdata_programs" | "writable_program" | "service_outside_system" | "local_admin_added" | "audit_policy_changed"
     | "security_log_cleared" | "new_program" | "new_usb_storage" | "logon_failure_burst" | "remote_logon"
     | "remediation_failed" | "defender_disabled" | "tamper_blocked" | "application_blocked"
-    | "service_installed" | "local_account_created";
+    | "service_installed" | "local_account_created" | "local_account_enabled" | "local_account_disabled"
+    | "local_account_deleted" | "local_account_renamed";
+  initiator?: string | null;
   severity: StationSeverity; object: string | null; count: number; key?: string; programs?: string[] | null;
   logon?: { source?: string | null; source_local?: boolean; logon_type?: string | null; result: "success" | "failure"; failure_reason?: string | null } | null;
 };

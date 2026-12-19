@@ -6,7 +6,7 @@ import { getLocale, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
 import { RulePanel } from "./notifications-rule-panel";
-import { catalogLabel, recipientLabel, requestRules, ruleError, saveRule, type Catalog, type Directory, type Options, type Rule } from "./notifications-rule-model";
+import { catalogLabel, recipientLabel, requestRules, ruleError, ruleName, saveRule, type Catalog, type Directory, type Options, type Rule } from "./notifications-rule-model";
 
 function repeats(options: Options, directory: Directory) {
   const { reminder_hours, escalation } = options;
@@ -40,7 +40,7 @@ function useNarrowContainer(limit: number) {
   return [ref, narrow] as const;
 }
 
-export function NotificationRules({ onRefresh, ...directory }: Directory & { onRefresh: () => Promise<void> }) {
+export function NotificationRules({ onRefresh, onTemplates, ...directory }: Directory & { onTemplates?: (kind: string) => void; onRefresh: () => Promise<void> }) {
   const { timeZone } = useTimeZone();
   const overlays = useOverlays();
   const [page, overlay] = useNarrowContainer(1000);
@@ -60,7 +60,7 @@ export function NotificationRules({ onRefresh, ...directory }: Directory & { onR
   const change = (item: Rule) => {
     if (!item.options.enabled) return toggle.mutate(item);
     overlays.openModal({
-      title: t("notify.confirmDisable", { name: item.options.name }), body: null,
+      title: t("notify.confirmDisable", { name: ruleName(item) }), body: null,
       footer: <>
         <Button onClick={overlays.closeModal}>{t("notify.cancel")}</Button>
         <Button variant="primary" data-danger="true" onClick={() => { overlays.closeModal(); toggle.mutate(item); }}>{t("notify.confirm")}</Button>
@@ -71,16 +71,16 @@ export function NotificationRules({ onRefresh, ...directory }: Directory & { onR
   const selected = editing === "new" ? null : editing;
   const columns: TableColumn<Rule>[] = [
     { key: "on", label: t("notify.on"), width: "52px", render: item => <span onClick={event => event.stopPropagation()}>
-      <Switch label={`${t("notify.enabled")} · ${item.options.name}`} checked={item.options.enabled}
+      <Switch label={`${t("notify.enabled")} · ${ruleName(item)}`} checked={item.options.enabled}
         disabled={!canEdit || toggle.isPending || selected?.id === item.id} onChange={() => change(item)}/>
     </span> },
-    { key: "rule", label: t("notify.rule"), minWidth: "130px", render: ({ options }) =>
-      <strong>{options.name}</strong> },
+    { key: "rule", label: t("notify.rule"), minWidth: "130px", render: item =>
+      <strong>{ruleName(item)}</strong> },
     { key: "conditions", label: t("notify.conditions"), render: ({ options }) => conditions(options) },
     { key: "who", label: t("notify.who"), minWidth: "120px", render: ({ options }) =>
       options.recipients.map((recipient, index) => <div key={index} className={index ? "sli-ds-muted" : undefined}>
         {recipientLabel(directory, recipient)}</div>) },
-    { key: "when", label: t("notify.timing"), render: ({ options }) => <>
+    { key: "when", label: t("notify.timing"), minWidth: "96px", render: ({ options }) => <>
       {options.schedule === "always" ? t("notify.always") : t("notify.working") + ", " +
         (options.outside === "digest" ? t("notify.night", { time: options.digest_time }) : t("notify.criticalOnly"))}
       {compact && <div className="sli-ds-muted">{repeats(options, directory)}</div>}
@@ -98,7 +98,7 @@ export function NotificationRules({ onRefresh, ...directory }: Directory & { onR
       style={{ paddingBlock: "var(--sli-space-2)" }}>{renderCell(item)}</div>;
   }
   const rules = list.data?.items ?? [];
-  const rows = rules.filter(item => item.options.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+  const rows = rules.filter(item => ruleName(item).toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
   return <div ref={page} className="sli-ds-report__split" data-layout="inline" data-open={!!editing && !overlay || undefined}
     style={{ "--sli-drawer-width": "420px", gridTemplateColumns: editing && !overlay ? "minmax(0, 1fr) 400px" : undefined } as CSSProperties}>
     <div ref={table} style={{ minWidth: 0, "--sli-text-md": "var(--sli-text-sm)", fontSize: "var(--sli-text-sm)" } as CSSProperties}>
@@ -117,6 +117,6 @@ export function NotificationRules({ onRefresh, ...directory }: Directory & { onR
       </>}
     </div>
     {editing && list.isSuccess && <RulePanel key={selected?.id ?? "new"} item={selected} directory={directory}
-      catalog={list.data} inline={!overlay} onClose={() => setEditing(null)} onSave={async () => { setEditing(null); await refresh(); }}/>}
+      catalog={list.data} onTemplates={onTemplates} inline={!overlay} onClose={() => setEditing(null)} onSave={async () => { setEditing(null); await refresh(); }}/>}
   </div>;
 }

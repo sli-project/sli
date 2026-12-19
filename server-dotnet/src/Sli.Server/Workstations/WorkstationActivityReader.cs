@@ -72,11 +72,14 @@ internal static partial class WorkstationActivityReader
         // A detail has one binding. Keep its source and time predicates visible
         // to the planner so the hot source/time index can be used directly.
         bool singleStation = !highOnly && stations.Count == 1;
+        bool localAccounts = singleStation && !logonsOnly && detailPart is null or "important"
+            && WorkstationWorkspaceReader.CanReadLocalAccounts(context.Access, stations[0]);
         string Channel(string alias) => $"{alias}.method->>'$channel'";
         string ChannelFilter(string alias) => securityOnly ? Channel(alias) + "='Security'"
             : Channel(alias) + "=any(array(select jsonb_object_keys(@p0->'channels')))";
         string Identities(string alias) => securityOnly ? "(@p0->'channels'->>'Security')::boolean"
-            : $"(@p0->'channels'->>({Channel(alias)}))::boolean";
+            : $"((@p0->'channels'->>({Channel(alias)}))::boolean" +
+                (localAccounts ? $" or ({alias}.event_kind in (4720,4722,4725,4726,4781) and {Channel(alias)}='Security' and {alias}.method->>'$provider'='Microsoft-Windows-Security-Auditing')" : "") + ")";
         string ScopeColumns(string alias) => singleStation ? $$"""
             @p0->>'station_key' as station_key,
             {{Identities(alias)}} as identities,
@@ -113,7 +116,7 @@ internal static partial class WorkstationActivityReader
                 : "1102,4624,4625,4688,4719,4720,4732,6416,7045"
         };
         if (!logonsOnly && detailPart is not ("devices" or "programs" or "logons"))
-            kinds += ",1117,1118,1119,5001,5010,5012,5013,8004,8007,8022,8025,3077";
+            kinds += ",4722,4725,4726,4781,1117,1118,1119,5001,5010,5012,5013,8004,8007,8022,8025,3077";
         string periodSelection = $"{period} and h.event_kind in ({kinds})";
         if (detailPart == "devices")
             periodSelection = """
@@ -405,7 +408,10 @@ internal static partial class WorkstationActivityReader
                                      when 4732 then case when event.identities then coalesce(fields->>'MemberName',fields->>'MemberSid') end
                                      else coalesce(fields->>'ThreatName',fields->>'SourceFile') end as name,
                        {{accountColumns}},
-                       case when event.identities and event_id=4688 and subject_name is not null then
+                       case when event.identities and event_id in (4720,4722,4725,4726,4781) then
+                           coalesce(case when subject_domain is not null and strpos(subject_name,chr(92))=0 and strpos(subject_name,'@')=0
+                                then left(subject_domain||chr(92)||subject_name,256) else subject_name end,subject_sid,reported_actor)
+                       when event.identities and event_id=4688 and subject_name is not null then
                            case when subject_domain is not null and strpos(subject_name,chr(92))=0 and strpos(subject_name,'@')=0
                                 then left(subject_domain||chr(92)||subject_name,256) else subject_name end
                        end as process_user,

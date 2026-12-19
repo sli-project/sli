@@ -29,6 +29,7 @@ internal sealed record StationObservation(long? Id, string? SummaryKey, int Code
 internal sealed record StationFact(string Fact, string Severity, string? Object, DateTimeOffset First, DateTimeOffset Last, long Count)
 {
     public string? Key { get; init; }
+    public string? Initiator { get; init; }
     public string[]? Programs { get; init; }
     internal StationFactLogon? Logon { get; init; }
 }
@@ -98,7 +99,7 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                 workstation, host);
             return new(source, local, row.LogonType, result, row.FailureStatus);
         }
-        void Flag(StationObservation row, string fact, int priority, string? value, string? key = null, string? path = null)
+        void Flag(StationObservation row, string fact, int priority, string? value, string? key = null, string? path = null, string? initiator = null)
         {
             var identity = (fact, priority, (key ?? value)?.ToUpperInvariant());
             var logon = fact switch
@@ -121,7 +122,7 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                     Last = row.Last > old.Last ? row.Last : old.Last, Count = old.Count + row.Count, Logon = logon };
             }
             else
-                facts.Add(identity, new(fact, Severity(priority)!, value, row.First, row.Last, row.Count) { Logon = logon });
+                facts.Add(identity, new(fact, Severity(priority)!, value, row.First, row.Last, row.Count) { Logon = logon, Initiator = initiator });
             if (path is not null)
             {
                 if (!evidencePaths.TryGetValue(identity, out var paths)) evidencePaths.Add(identity, paths = new(Names));
@@ -241,8 +242,16 @@ internal sealed class WorkstationActivity(StationFact[] notable, StationProgram[
                 Flag(row, "security_log_cleared", High, host);
             else if (IsSecurity(row, 4624) && row.LogonType == "10")
                 Flag(row, "remote_logon", Medium, row.Account);
-            else if (IsSecurity(row, 4720) && (Names.Equals(row.TargetDomain, host) || Names.Equals(row.TargetDomain, host.Split('.')[0])))
-                Flag(row, "local_account_created", Low, row.Account);
+            else if (Sli.Agent.Core.WorkstationPolicy.LocalAccountIds.Contains(row.Code) && IsSecurity(row, row.Code)
+                && (row.TargetDomain is null || Names.Equals(row.TargetDomain, host) || Names.Equals(row.TargetDomain, host.Split('.')[0])))
+            {
+                string fact = row.Code switch
+                {
+                    4720 => "local_account_created", 4722 => "local_account_enabled", 4725 => "local_account_disabled",
+                    4726 => "local_account_deleted", _ => "local_account_renamed"
+                };
+                Flag(row, fact, Low, row.Account, Ws.Hash(new JsonArray(row.Account, row.ProcessUser)), initiator: row.ProcessUser);
+            }
         }
 
         foreach (var account in current.Where(row => IsSecurity(row, 4625) && row.Account is not null && row.Id is not null)

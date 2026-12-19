@@ -113,6 +113,8 @@ public class AdDcModuleTests
     {
         const string provider = "Microsoft-Windows-Security-Auditing";
         var ids = DcAuditPlan.EventIds(DcAuditPlan.CoreGroups);
+        Assert.DoesNotContain(5140, ids);
+        Assert.DoesNotContain(5145, ids);
         Assert.Contains(4769, ids);
         Assert.True(Catalog.Contains("Security", provider, 4769));
         Assert.DoesNotContain(4773, ids);
@@ -120,6 +122,9 @@ public class AdDcModuleTests
     }
 
     [Theory]
+    [InlineData(5142)]
+    [InlineData(5143)]
+    [InlineData(5144)]
     [InlineData(4907)]
     [InlineData(4634)]
     public void RaisedCorePolicyDeliversSecurityEvent(int eventId)
@@ -144,6 +149,45 @@ public class AdDcModuleTests
         var sample = Module(source, settings).Collect(null, Helpers.Now, "Security").Sample!;
         Assert.Equal(0, sample.FilteredCount);
         Assert.Equal(eventId, Assert.Single(sample.Payload["records"]!.AsArray())!["payload"]!["event_id"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void ShareChangesCrossTheBookmarkWithoutAdmittingFileAccess()
+    {
+        var source = new ScriptedSource();
+        var module = Module(source, new JsonObject
+        {
+            ["allow_event_ids"] = System.Text.Json.JsonSerializer.SerializeToNode(DcAuditPlan.EventIds(DcAuditPlan.CoreGroups)),
+            ["batch_size"] = 2,
+        });
+        CapturedPosition? cursor = null;
+        int record = 0;
+        var received = new List<int>();
+        foreach (var batch in new[] { new[] { 5140, 5142 }, new[] { 5143, 5144 }, new[] { 5145 } })
+        {
+            var rows = new JsonArray();
+            foreach (int code in batch)
+            {
+                record++;
+                rows.Add(new JsonObject
+                {
+                    ["bookmark"] = $"bookmark-{record}",
+                    ["xml"] = $"""
+                        <Event xmlns="{EventXml.Namespace}"><System><Provider Name="Microsoft-Windows-Security-Auditing"/>
+                        <EventID>{code}</EventID><EventRecordID>{record}</EventRecordID>
+                        <TimeCreated SystemTime="{Iso8601.Format(Helpers.Now.AddMinutes(-1))}"/>
+                        <Channel>Security</Channel><Computer>dc.example.test</Computer></System></Event>
+                        """
+                });
+            }
+            source.Script = new JsonObject { ["mode"] = "ok", ["rows"] = rows };
+            var sample = module.Collect(cursor, Helpers.Now, "Security").Sample!;
+            received.AddRange(sample.Payload["records"]!.AsArray().Select(row => row!["payload"]!["event_id"]!.GetValue<int>()));
+            cursor = new(sample.Generation, sample.CursorAfter);
+        }
+        Assert.Equal([5142, 5143, 5144], received);
+        Assert.Contains("bookmark-2", source.Calls[1].Cursor);
+        Assert.Contains("bookmark-4", source.Calls[2].Cursor);
     }
 
     [Fact]
