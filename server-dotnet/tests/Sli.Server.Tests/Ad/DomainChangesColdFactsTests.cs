@@ -689,6 +689,7 @@ public sealed partial class DomainChangesColdFactsTests
         Assert.Equal(5L, AdJson.Int(distinct["change_counts"], "all"));
 
         await CheckTemplatesAsync(db, current, connections, ct);
+        await CheckDirectoryObjectsAsync(db, current, ct);
 
         // Record the S2 admission boundary without weakening it for this reader.
         // A separately numbered migration is required before API-role rollout.
@@ -698,6 +699,75 @@ public sealed partial class DomainChangesColdFactsTests
             Assert.Equal("42501",denied.SqlState);
             await tx.RollbackAsync(ct);
         }
+    }
+
+    private static async Task CheckDirectoryObjectsAsync(NpgsqlConnection db, AdReportStore store, CancellationToken ct)
+    {
+        var start = EventReadService.ShortBoundary(null).AddDays(-3);
+        const string admin = "CN=AdminSDHolder,CN=System,DC=example,DC=test";
+        const string user = "CN=Test User,DC=example,DC=test";
+        const string userId = "55555555-1111-4222-9000-555555555583";
+        const string policy = "CN={55555555-1111-4222-9000-555555555559},CN=Policies,CN=System,DC=example,DC=test";
+        const string original = "O:SYG:SYD:PAI(A;;GA;;;SY)";
+        ShortEventRow Change(int n, string dn, string attribute, string value, int code = 5136) =>
+            DirectoryEvent(dn == policy ? "groupPolicyContainer" : dn == user ? "user" : "container",
+                dn: dn, code: code, attribute: attribute, value: value, operation: n is 1 or 9 ? "%%14675" : "%%14674",
+                correlation: n >= 9 ? "55555555-1111-4222-9000-555555555589" : TemplateOperation,
+                guid: dn == user ? userId : dn == policy ? "55555555-1111-4222-9000-555555555584" : "55555555-1111-4222-9000-555555555582")
+            with { EventId = 7800 + n, Time = start.UtcDateTime.AddSeconds(n == 10 ? 14 : n) };
+        await SeedCompact(db, [
+            Change(1, admin, "nTSecurityDescriptor", original),
+            Change(2, admin, "nTSecurityDescriptor", original + $"(A;;GA;;;{Member})"),
+            Change(3, user, "servicePrincipalName", "HTTP/app.example.test"),
+            Change(4, policy, "versionNumber", "7"),
+            Change(5, user, "", "", 5137), Change(6, user, "", "", 5141), Change(7, user, "", "", 5139),
+            Change(8, user, "nTSecurityDescriptor", original),
+            Change(9, admin, "nTSecurityDescriptor", original + $"(A;;WD;;;{Member})"),
+            Change(10, admin, "nTSecurityDescriptor", original),
+        ], ct);
+        await AdJson.ReadAsync(db, """
+            insert into entities_v2 values (81,7,'Test group',null),(82,7,'Test User',null)
+            """, ct);
+        await AdJson.ReadAsync(db, """
+            insert into ad_context_entity_aliases values (7,81,'object_sid',$1),(7,82,'object_guid',$2)
+            """, ct, Member.ToLowerInvariant(), userId);
+        var request = Request(filters: new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed" })
+            with { Period = new AdPeriod(start, start.AddMinutes(1)), IncludeChangeSnapshotValues = true, IncludeChangeGpoNames = true };
+        var result = await store.ReadAsync(request, false, ct);
+        var rows = result["items"]!.AsArray().OfType<JsonObject>().ToDictionary(row => row.Int("event_db_id"));
+        Assert.False(rows.ContainsKey(7801));
+        var descriptor = rows[7802];
+        Assert.Equal("AdminSDHolder", Sli.Server.Domains.HomePeriodSummary.ChangeName(descriptor));
+        Assert.Equal(admin, descriptor["affected_account"].Text("distinguished_name"));
+        Assert.Equal("permissions", descriptor["change"].Text("attribute_key"));
+        var grant = Assert.Single(descriptor["change"]!["permissions"]!.AsArray());
+        Assert.Equal("Test group", grant.Text("account"));
+        Assert.Equal("GA", grant.Text("right"));
+        Assert.True(grant!["added"]!.GetValue<bool>());
+        Assert.Equal("Test User", Sli.Server.Domains.HomePeriodSummary.ChangeName(rows[7803]));
+        Assert.Equal("service_principal_names", rows[7803]["change"].Text("attribute_key"));
+        Assert.Equal("added", rows[7803]["change"].Text("operation"));
+        Assert.Equal("Password policy", Sli.Server.Domains.HomePeriodSummary.ChangeName(rows[7804]));
+        Assert.Equal("7", rows[7804]["change"].Text("observed_value"));
+        foreach (var (id, operation) in new[] { (7805, "created"), (7806, "deleted"), (7807, "moved"), (7808, "added") })
+        {
+            Assert.Equal("Test User", rows[id]["affected_account"].Text("display_name"));
+            Assert.Equal(operation, rows[id]["change"].Text("operation"));
+        }
+        Assert.Null(rows[7808]["change"]!["permissions"]);
+        Assert.DoesNotContain(original, result.ToJsonString());
+        var search = request.Filters.DeepClone().AsObject();
+        search["q"] = "AdminSDHolder";
+        var found = await store.ReadAsync(request with { Filters = search }, false, ct);
+        Assert.Equal(new long[] { 7810, 7802 }, found["items"]!.AsArray().Select(row => row.Int("event_db_id")));
+        var revoked = Assert.Single(rows[7810]["change"]!["permissions"]!.AsArray());
+        Assert.Equal("WD", revoked.Text("right"));
+        Assert.False(revoked!["added"]!.GetValue<bool>());
+        var csv = AdSecurity.Csv(await store.ReadAsync(request with { Export = true }, false, ct));
+        Assert.Contains(admin, csv);
+        Assert.Contains("servicePrincipalName,added", csv);
+        Assert.Contains("nTSecurityDescriptor,removed", csv);
+        Assert.DoesNotContain(original, csv);
     }
 
     private static async Task CreateEventPartitionsAsync(NpgsqlConnection db, DateOnly firstDay, DateOnly lastDay, CancellationToken ct)

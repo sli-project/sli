@@ -198,6 +198,10 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         var eventChanges = events?.Where(row => !openQueue || row.Number("event_id") != 4740).Select(row => Object(new {
             at = row.Stamp("at"), name = DisplayName(sharedChanges ? row.Text("name") : ChangeName(row)), event_id = row.Number("event_id"),
             initiator = DisplayName(row.Text("initiator")), value = DisplayName(row.Text("value")),
+            attribute = DisplayName(row.Text("attribute")),
+            attribute_key = row.Text("attribute") is { } attribute ? DomainChangeNames.AttributeKey(attribute) : null,
+            operation = row.Text("operation") ?? DomainChangeNames.Operation(row.Text("operation_type")),
+            permissions = row["permissions"].Copy(),
             before = DisplayName(row.Text("before")), after = DisplayName(row.Text("after")),
             href = eventLinks && row.Number("id") > 0 && row.Stamp("at") >= retention ? "/app/events/" + row.Number("id") : null
         }));
@@ -480,6 +484,9 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             return Rows(raw["items"]).Select(row => new JsonObject {
                 ["id"] = row["event_db_id"].Copy(), ["at"] = row["time_created_utc"].Copy(), ["event_id"] = row["event_id"].Copy(),
                 ["name"] = ChangeName(row),
+                ["attribute"] = row["change"]?["attribute"].Copy(),
+                ["operation"] = row["change"]?["operation"].Copy(),
+                ["permissions"] = row["change"]?["permissions"].Copy(),
                 ["initiator"] = row["actor"]?["name"].Copy(), ["value"] = (row["change"]?["observed_value"] ?? row["value_text"]).Copy(),
                 ["before"] = row["before_text"].Copy(), ["after"] = row["after_text"].Copy()
             }).ToArray();

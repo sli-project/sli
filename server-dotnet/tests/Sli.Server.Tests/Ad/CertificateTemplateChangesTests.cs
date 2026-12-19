@@ -20,18 +20,19 @@ public sealed partial class DomainChangesColdFactsTests
     private const string TemplateGuid = "55555555-1111-4222-9000-555555555559";
     private const string TemplateOperation = "55555555-1111-4222-9000-555555555560";
 
-    private static ShortEventRow TemplateEvent(string objectClass = "pKICertificateTemplate",
+    internal static ShortEventRow DirectoryEvent(string objectClass = "pKICertificateTemplate",
         string correlation = TemplateOperation, string operation = "%%14675", string sid = Actor,
         string provider = "Microsoft-Windows-Security-Auditing", int code = 5136, string? dn = null,
-        string? display = null, string guid = TemplateGuid)
+        string? display = null, string guid = TemplateGuid, string? attribute = null, string? value = null,
+        long domain = 7, long server = 1)
     {
         XNamespace ns = EventXml.Namespace;
         var data = new Dictionary<string, string>
         {
             ["SubjectUserSid"] = sid, ["ObjectGUID"] = "{" + guid + "}",
-            ["ObjectDN"] = dn ?? "CN=private-template,CN=Configuration,DC=example,DC=test", ["ObjectClass"] = objectClass,
-            ["AttributeLDAPDisplayName"] = display is null ? "pKIExtendedKeyUsage" : "displayName",
-            ["AttributeValue"] = display ?? "private-attribute",
+            [code == 5139 ? "NewObjectDN" : "ObjectDN"] = dn ?? "CN=private-template,CN=Configuration,DC=example,DC=test", ["ObjectClass"] = objectClass,
+            ["AttributeLDAPDisplayName"] = attribute ?? (display is null ? "pKIExtendedKeyUsage" : "displayName"),
+            ["AttributeValue"] = value ?? display ?? "private-attribute",
             ["OpCorrelationID"] = correlation, ["OperationType"] = operation,
         };
         var xml = new XElement(ns + "Event", new XElement(ns + "System",
@@ -41,19 +42,19 @@ public sealed partial class DomainChangesColdFactsTests
             new XElement(ns + "Channel", "Security"), new XElement(ns + "Computer", "dc01.example.test")),
             new XElement(ns + "EventData", data.Select(p => new XElement(ns + "Data", new XAttribute("Name", p.Key), p.Value))));
         var native = EventXml.Parse(xml.ToString(), "dc01.example.test", "dc01.example.test", "Security");
-        return ShortEventRow.Create(7500, 7, native, Direct4624Projection.Create(native), 1)!;
+        return ShortEventRow.Create(7500, domain, native, Direct4624Projection.Create(native), server)!;
     }
 
     [Fact]
     public void Template_names_are_bounded_escaped_text_and_do_not_retain_other_attributes()
     {
-        var row = TemplateEvent(dn: @"CN=Test\, Lab\2B<C>,CN=Certificate Templates,DC=example,DC=test");
+        var row = DirectoryEvent(dn: @"CN=Test\, Lab\2B<C>,CN=Certificate Templates,DC=example,DC=test");
         var method = JsonNode.Parse(row.Method)!;
         Assert.Equal("Test, Lab+<C>", method["$template_cn"]!.ToString());
         Assert.DoesNotContain("<C>", row.Method);
         Assert.DoesNotContain("private-attribute", JsonSerializer.Serialize(row));
         Assert.DoesNotContain("Certificate Templates", row.Method);
-        var name = TemplateEvent(display: "A\r\n\u202e" + new string('b', 600));
+        var name = DirectoryEvent(display: "A\r\n\u202e" + new string('b', 600));
         Assert.Equal("A" + new string('b', 511), JsonNode.Parse(name.Method)!["$template_display"]!.ToString());
         Assert.Null(name.Fields["AttributeValue"]);
     }
@@ -67,7 +68,7 @@ public sealed partial class DomainChangesColdFactsTests
         const string dn = "CN={" + policy + "},CN=Policies,CN=System,DC=example,DC=test";
         var start = EventReadService.ShortBoundary(null).AddDays(-2);
         ShortEventRow Change(long id, int code, bool gpo = false, string? display = null) =>
-            TemplateEvent(gpo ? "groupPolicyContainer" : "pKICertificateTemplate", code: code, dn: gpo ? dn : template,
+            DirectoryEvent(gpo ? "groupPolicyContainer" : "pKICertificateTemplate", code: code, dn: gpo ? dn : template,
                 guid: gpo ? objectId : TemplateGuid, operation: "%%14674", display: display)
                 with { EventId = id, Time = start.UtcDateTime.AddSeconds(id - 7600) };
         var created = Change(7601, 5137);
@@ -134,16 +135,16 @@ public sealed partial class DomainChangesColdFactsTests
     [Fact]
     public void Only_native_class_identifies_a_template_and_other_object_evidence_survives()
     {
-        var template = TemplateEvent();
+        var template = DirectoryEvent();
         Assert.Equal("confirmed", JsonNode.Parse(template.Method)!["$certificate_template"]!.ToString());
         Assert.Null(template.Fields["AttributeValue"]);
         Assert.Equal(TemplateGuid, template.Target);
         Assert.DoesNotContain("private-", JsonSerializer.Serialize(template));
-        Assert.Equal("fragment", JsonNode.Parse(TemplateEvent(correlation: Guid.Empty.ToString()).Method)!["$certificate_template"]!.ToString());
-        var unknown = TemplateEvent(operation: "unsupported");
+        Assert.Equal("fragment", JsonNode.Parse(DirectoryEvent(correlation: Guid.Empty.ToString()).Method)!["$certificate_template"]!.ToString());
+        var unknown = DirectoryEvent(operation: "unsupported");
         Assert.Equal("fragment", JsonNode.Parse(unknown.Method)!["$certificate_template"]!.ToString());
         Assert.Null(unknown.Fields["OperationType"]);
-        var other = TemplateEvent("groupPolicyContainer");
+        var other = DirectoryEvent("groupPolicyContainer");
         Assert.Null(JsonNode.Parse(other.Method)!["$certificate_template"]);
         Assert.Equal("private-attribute", other.Fields["AttributeValue"]);
     }
@@ -155,7 +156,7 @@ public sealed partial class DomainChangesColdFactsTests
     [InlineData("S-1-5-not-a-number")]
     public void Template_requires_a_valid_actor_sid_to_confirm_a_pair(string sid)
     {
-        var row = TemplateEvent(sid: sid);
+        var row = DirectoryEvent(sid: sid);
         Assert.Equal("fragment", JsonNode.Parse(row.Method)!["$certificate_template"]!.ToString());
         Assert.DoesNotContain("private-", JsonSerializer.Serialize(row));
     }
@@ -164,7 +165,7 @@ public sealed partial class DomainChangesColdFactsTests
     public void Mixed_case_keeps_the_attested_provider_and_conflicting_classes_never_retain_template_content()
     {
         const string provider = "microsoft-windows-security-auditing";
-        var item = TemplateEvent("PKICERTIFICATETEMPLATE", provider: provider);
+        var item = DirectoryEvent("PKICERTIFICATETEMPLATE", provider: provider);
         var method = JsonNode.Parse(item.Method)!;
         Assert.Equal("confirmed", method["$certificate_template"]!.ToString());
         Assert.Equal(provider, method["$provider"]!.ToString());
@@ -192,7 +193,7 @@ public sealed partial class DomainChangesColdFactsTests
         var window = new AdPeriod(boundary.AddSeconds(-1), boundary.AddSeconds(1));
         await CreateEventPartitionsAsync(db, DateOnly.FromDateTime(window.Start.UtcDateTime),
             DateOnly.FromDateTime(window.End.UtcDateTime), ct);
-        var sample = TemplateEvent();
+        var sample = DirectoryEvent();
         var method = JsonNode.Parse(sample.Method)!.AsObject();
         method["$origin"] = new JsonObject
         {
