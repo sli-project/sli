@@ -5,10 +5,12 @@ using Npgsql;
 namespace Sli.Server.Semantic;
 
 // One in-flight operation per key. Polling never cancels an executing query.
-internal sealed class SemanticWork(bool independent = false, int? concurrency = null)
+internal sealed class SemanticWork(bool independent = false, int? concurrency = null, bool reserveLive = false)
 {
     private readonly object admission = new();
-    private readonly Queue<TaskCompletionSource> queue = new();
+    private readonly Queue<(long Order, TaskCompletionSource Waiter)> queue = new(), liveQueue = new();
+    private long sequence;
+    private int background;
     private int capacity = concurrency is < 1 ? throw new ArgumentOutOfRangeException(nameof(concurrency)) : concurrency ?? int.MaxValue, running;
     internal void SetConcurrency(int limit)
     {
@@ -17,14 +19,29 @@ internal sealed class SemanticWork(bool independent = false, int? concurrency = 
     }
     private void Admit()
     {
-        while (running < capacity && queue.TryDequeue(out var waiter))
-            if (waiter.TrySetResult()) running++;
+        while (running < capacity)
+        {
+            // When no live task is running, the reserved slot belongs to the
+            // oldest live request. Other slots (including a sole slot) use FIFO.
+            bool reserved = reserveLive && capacity > 1 && running == background;
+            bool live = liveQueue.TryPeek(out var first) &&
+                (reserved || !queue.TryPeek(out var other) || first.Order < other.Order);
+            if (!live && reserved && running == capacity - 1) break;
+            if (!(live ? liveQueue : queue).TryDequeue(out var next)) break;
+            if (!next.Waiter.TrySetResult()) continue;
+            running++;
+            if (!live) background++;
+        }
     }
-    private async Task Acquire(CancellationToken ct)
+    private async Task Acquire(bool live, CancellationToken ct)
     {
         var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var registration = ct.Register(() => waiter.TrySetCanceled(ct));
-        lock (admission) { queue.Enqueue(waiter); Admit(); }
+        lock (admission)
+        {
+            (live ? liveQueue : queue).Enqueue((sequence++, waiter));
+            Admit();
+        }
         await waiter.Task;
     }
     private readonly ConcurrentDictionary<string, Task<object?>> pending = new();
@@ -32,7 +49,7 @@ internal sealed class SemanticWork(bool independent = false, int? concurrency = 
     private readonly ConcurrentDictionary<string, (Task Task, string Started)> observed = new();
     private static readonly AsyncLocal<(SemanticWork Owner, string Key)?> current = new();
 
-    internal async Task<T?> Run<T>(string key, Func<Task<T>> run, CancellationToken ct = default)
+    internal async Task<T?> Run<T>(string key, Func<Task<T>> run, CancellationToken ct = default, bool live = false)
     {
         async Task<object?> Execute()
         {
@@ -41,9 +58,8 @@ internal sealed class SemanticWork(bool independent = false, int? concurrency = 
             active[key] = new() { ["operation"] = key, ["started_at"] = SemanticJson.Stamp(DateTimeOffset.UtcNow), ["status"] = "queued" };
             bool acquired = false;
             try {
-                // Completed sources join the FIFO tail on their next poll.
                 // Sequential --once execution already has only one source at a time.
-                if (independent && concurrency is not null) { await Acquire(ct); acquired = true; }
+                if (independent && concurrency is not null) { await Acquire(live, ct); acquired = true; }
                 active[key] = new() { ["operation"] = key, ["started_at"] = active[key]["started_at"].Copy(), ["status"] = "running" };
                 return await run();
             }
@@ -60,15 +76,21 @@ internal sealed class SemanticWork(bool independent = false, int? concurrency = 
             }
             finally {
                 active.TryRemove(key, out _); current.Value = previous;
-                if (acquired) lock (admission) { running--; Admit(); }
+                if (acquired) lock (admission) { running--; if (!live) background--; Admit(); }
             }
         }
         if (!independent) { var value = await Execute(); return value is null ? default : (T)value; }
         // Run is called serially for a given key by its owning stage.
-        var task = pending.GetOrAdd(key, _ => Execute());
+        bool collecting = pending.TryGetValue(key, out var task);
+        task ??= pending.GetOrAdd(key, _ => Execute());
         if (!task.IsCompleted) return default;
         pending.TryRemove(key, out _);
-        var result = await task; return result is null ? default : (T)result;
+        var result = await task;
+        // Discovery and its source each have a key. Do not spend a whole poll
+        // at each level just collecting the previous live result.
+        if (collecting && live && !ct.IsCancellationRequested)
+            _ = pending.GetOrAdd(key, _ => Execute());
+        return result is null ? default : (T)result;
     }
 
     internal static bool ConnectionWait(Exception error)
