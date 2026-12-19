@@ -13,6 +13,8 @@ using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Operations;
+using Sli.Server.Infrastructure;
+using Npgsql;
 using Xunit;
 
 namespace Sli.Server.Tests.Operations;
@@ -110,6 +112,7 @@ public sealed class BackupSettingsEndpointTests
 
         using var accepted = await fixture.Send(HttpMethod.Post, path: Run);
         Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+        await fixture.CheckJournal("done");
         Assert.Equal("{\"action\":\"run\"}\n", fixture.Wire);
         var json = await Json(accepted);
         Assert.Equal("running", json["status"]!.GetValue<string>());
@@ -175,6 +178,7 @@ public sealed class BackupSettingsEndpointTests
         Assert.Equal(status, (int)response.StatusCode);
         var json = await Json(response);
         Assert.Equal(publicCode, json["error"]!.GetValue<string>());
+        await fixture.CheckJournal("error");
         Assert.Equal(messageKey, json["message"]!["code"]!.GetValue<string>());
         Assert.DoesNotContain("/private", json.ToJsonString());
     }
@@ -310,8 +314,32 @@ public sealed class BackupSettingsEndpointTests
         }
     }
 
-    private sealed class Fixture : IAsyncDisposable, IPrincipalAuthenticator, IAccessFactsRepository
+    private sealed class Fixture : IAsyncDisposable, IPrincipalAuthenticator, IAccessFactsRepository, IPostgresConnectionFactory
     {
+        private SqlPostgresFixture? sql;
+        public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
+        {
+            if (sql is null)
+            {
+                sql = new SqlPostgresFixture();
+                await sql.StartAsync(ct);
+            }
+            var connection = new NpgsqlConnection(sql.Dsn("adlog_user"));
+            await connection.OpenAsync(ct);
+            return connection;
+        }
+
+        public async Task CheckJournal(string result)
+        {
+            var ct = TestContext.Current.CancellationToken;
+            await using var connection = await OpenAsync(ct);
+            await using var cmd = new NpgsqlCommand("select result from action_journal673 where action='backup' and actor_name='fixture'", connection);
+            await using var rows = await cmd.ExecuteReaderAsync(ct);
+            Assert.True(await rows.ReadAsync(ct));
+            Assert.Equal(result, rows.GetString(0));
+            Assert.False(await rows.ReadAsync(ct));
+        }
+
         private IHost? host;
         private HttpClient? client;
         private SocketExchange? transfer;
@@ -355,6 +383,7 @@ public sealed class BackupSettingsEndpointTests
                     services.AddSingleton(new TransportGate(configuration));
                     services.AddSingleton<IPrincipalAuthenticator>(this);
                     services.AddSingleton<IAccessFactsRepository>(this);
+                    services.AddSingleton<IPostgresConnectionFactory>(this);
                     services.AddSingleton(new BackupSettingsClient(_ =>
                     {
                         Connections++;
@@ -378,6 +407,7 @@ public sealed class BackupSettingsEndpointTests
         public async ValueTask DisposeAsync()
         {
             client?.Dispose();
+            if (sql is not null) await sql.DisposeAsync();
             if (host is not null) { await host.StopAsync(); host.Dispose(); }
         }
     }

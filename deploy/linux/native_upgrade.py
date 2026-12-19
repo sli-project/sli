@@ -1194,7 +1194,7 @@ def run_package_recovery(package, version, journal):
     require(result == 0, 'native_upgrade_recovery_pending')
 
 
-def install_kit_upgrade(version, package, *packages):
+def install_kit_upgrade(version, package, *packages, repository=False):
     from deploy.linux import native_preinstall, native_runtime as runtime
 
     require(re.fullmatch(r'[0-9][a-zA-Z0-9.+~]*-[0-9]+~deb13', version), 'native_upgrade_package_invalid')
@@ -1207,6 +1207,8 @@ def install_kit_upgrade(version, package, *packages):
     with operation_lock(Path('/run'), name='sli-beta-kit.lock'):
         old = runtime.release()[0] if native_preinstall.recovery_required() else None
         upgrading = old is not None and package_metadata(old)['version'] != version
+        if repository:
+            require(upgrading, 'native_upgrade_intent_mismatch')
         status = 1
         try:
             if upgrading:
@@ -1214,8 +1216,11 @@ def install_kit_upgrade(version, package, *packages):
                 if status:
                     return status
             status = 1  # Preserve recovery when launching APT raises an exception.
+            source = ['-o', 'Dir::Etc::sourcelist=/etc/apt/sources.list.d/sli.sources',
+                      '-o', 'Dir::Etc::sourceparts=-', '-o', 'Dir::State::lists=/var/lib/sli-upgrade/lists',
+                      '-o', 'APT::Get::AllowUnauthenticated=false'] if repository else []
             status = subprocess.run(
-                ['/usr/bin/apt-get', '--assume-yes', '-o', 'APT::Get::allow-Downgrades=false',
+                ['/usr/bin/apt-get', *source, '--assume-yes', '-o', 'APT::Get::allow-Downgrades=false',
                  '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold',
                  'install', '--no-remove', '--fix-broken', *packages], check=False,
                 env=dict(os.environ, DEBIAN_FRONTEND='noninteractive')).returncode
@@ -2275,7 +2280,7 @@ def launch(candidate, transaction, *, action='prepare', arguments=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('launch', 'prepare', 'dispatch', 'check-package-space',
-                                         'finish-package-recovery', 'install-kit-upgrade',
+                                         'finish-package-recovery', 'install-kit-upgrade', 'install-repository-upgrade',
                                          'recover-package-install',
                                          'prepare-package', 'check-package',
                                          'configure-package', 'reconcile', 'resume-package', 'reuse-existing',
@@ -2298,7 +2303,8 @@ def main(argv=None):
             else:
                 launch(*args.arguments)
         elif args.action == 'dispatch':
-            require(args.arguments[0] in {'prepare-package', 'check-package', 'configure-package'})
+            require(args.arguments[0] in {'prepare-package', 'check-package', 'configure-package',
+                                         'install-repository-upgrade'})
             launch(None, None, action=args.arguments[0], arguments=args.arguments[1:])
         else:
             sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -2307,6 +2313,8 @@ def main(argv=None):
                 return 0
             if args.action == 'install-kit-upgrade':
                 return install_kit_upgrade(*args.arguments)
+            if args.action == 'install-repository-upgrade':
+                return install_kit_upgrade(*args.arguments, repository=True)
             if args.action == 'finish-package-recovery':
                 finish_package_recovery(*args.arguments)
                 return 0

@@ -18,7 +18,6 @@ const people = [
   { id: 2, username: "synthetic.operator", role: "operator", is_active: true, is_service: false, last_login_at: null },
   { id: 3, username: "synthetic.viewer", role: "viewer", is_active: false, is_service: false, last_login_at: null },
 ];
-const audit = Array.from({ length: 25 }, (_, index) => ({ id: index + 1, actor_type: "user", actor_id: 1, action: index === 24 ? "future_action" : "platform_setting_update", target_key: "ad.state", reason: null, outcome: "ok", created_at: "2026-11-13T12:00:00Z" }));
 const response = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
 const mutations = () => state.fetch.mock.calls.filter(([, init]) => init?.method === "POST");
 
@@ -38,44 +37,16 @@ beforeEach(() => {
   state.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
     if (init?.method === "POST") return response({ item: {} });
     if (url === "/api/auth/users") return response({ items: [...people, { ...people[0], id: 4, username: "synthetic.service", is_service: true }], roles: [] });
-    if (url.startsWith("/api/v1/access/audit?limit=100")) return response({ items: audit, limit: 100 });
-    if (url === "/api/v2/reports") return response({ items: [{ key: "ad.infrastructure", title: "AD status" }] });
     throw new Error(`Unexpected test request: ${url}`);
   });
 });
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.resetAllMocks(); });
 
-it("names settings, objects and old and new values without displaying a secret", async () => {
-  state.fetch.mockImplementation(async (url: string) => {
-    if (url.startsWith("/api/v1/access/audit?")) return response({ items: [
-      { ...audit[0], action: "platform_setting_update", target_type: "platform_setting", target_key: "ad.password_max_age_days",
-        details_json: { plugin_id: "sli.ad", changes: [{ setting: "ad.password_max_age_days", previous: 180, value: 60 }] } },
-      { ...audit[1], action: "agent_collection_update", target_type: "agent", target_key: "fixture-agent",
-        details_json: { object_name: "fixture-host", changes: [{ setting: "interval_seconds", previous: 60, value: 61 }] } },
-      { ...audit[2], action: "notification_channel_update", target_type: "notification_channel", target_key: "telegram",
-        details_json: { changes: [{ setting: "telegram_token", secret: true, value: "synthetic-secret" }] } },
-    ] });
-    return response({ items: people });
-  });
-  mount();
-  fireEvent.click(await screen.findByRole("tab", { name: t("access.people.audit.title") }));
-  const platform = (await screen.findByText(/180 → 60/)).closest("tr")!;
-  expect(platform.textContent).toContain(t("plugins.sli.ad.settings.ad.password_max_age_days.label"));
-  expect(platform.textContent).toContain(t("plugins.sli.ad.name"));
-  const agent = screen.getByText(/60 → 61/).closest("tr")!;
-  expect(agent.textContent).toContain(t("agents.interval"));
-  expect(agent.textContent).toContain("fixture-host");
-  expect(screen.getByText(/Изменён/)).toBeTruthy();
-  expect(screen.queryByText(/synthetic-secret/)).toBeNull();
-});
-
-it.each(["ru", "en"] as const)("keeps empty people and audit lists out of the error state in %s", async locale => {
+it.each(["ru", "en"] as const)("keeps empty user lists out of the error state in %s", async locale => {
   setLocale(locale);
   state.fetch.mockImplementation(async () => response({ items: [], roles: [] }));
   const { container } = mount();
   expect(await screen.findByText(t("access.people.empty"))).toBeTruthy();
-  fireEvent.click(screen.getByRole("tab", { name: t("access.people.audit.title") }));
-  expect(await screen.findByText(t("access.people.audit.empty"))).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(container.querySelector('[data-state="error"], [data-state="unavailable"]')).toBeNull();
 });
@@ -220,25 +191,6 @@ it("resets the selected user's password through the existing endpoint after moda
   expect(confirmSpy).not.toHaveBeenCalled();
 });
 
-it.each(["ru", "en"] as const)("keeps uncollapsed records and hides unknown codes in %s", async locale => {
-  setLocale(locale);
-  const user = userEvent.setup();
-  mount();
-  await screen.findByText("synthetic.admin");
-  await user.click(screen.getByRole("tab", { name: t("access.people.audit.title") }));
-  await user.click(await screen.findByRole("checkbox", { name: t("journal.collapse") }));
-  const unknown = await screen.findByText(locale === "ru" ? "Действие в SLI" : "Action in SLI");
-  expect(screen.queryByText("future_action")).toBeNull();
-  const table = screen.getByRole("table", { name: t("access.people.audit.title") });
-  expect(within(table).getAllByRole("row")).toHaveLength(audit.length + 1);
-  expect(within(table).getAllByText(t("access.audit.actions.platform_setting_update"))).toHaveLength(24);
-  expect(within(table).getAllByText("synthetic.admin")).toHaveLength(25);
-  await waitFor(() => expect(within(table).getAllByText(locale === "en" ? "Active Directory health" : "AD status")).toHaveLength(25));
-  await user.click(unknown);
-  const dialog = screen.getByRole("dialog");
-  expect(within(dialog).getByText(t("access.center.audit.basis")).nextElementSibling?.textContent).toBe("—");
-});
-
 it.each(["viewer", "operator", "failed", "pending"])("does not request the user inventory when the effective role is %s", async role => {
   if (role === "pending") state.bootstrap.mockImplementation(() => new Promise(() => {}));
   else if (role === "failed") state.bootstrap.mockRejectedValue(new Error("synthetic failure"));
@@ -257,47 +209,10 @@ it.each(["viewer", "operator", "failed", "pending"])("does not request the user 
   }
 });
 
-it.each(["en", "ru"] as const)("names user actions, failures and deleted accounts in %s", async locale => {
-  setLocale(locale);
-  const original = state.fetch.getMockImplementation()!;
-  const actions = ["user_created", "user_password_reset", "password_changed", "user_role_changed",
-    "user_disabled", "user_enabled", "user_deleted"] as const;
-  const items = actions.map((action, index) => ({
-    ...audit[index], action, subject_type: "user", subject_id: 9, target_key: null,
-    details_json: { account_name: "synthetic.former" },
-  }));
-  state.fetch.mockImplementation((url: string, init?: RequestInit) => url.startsWith("/api/v1/access/audit?")
-    ? response({ items: [...items, { ...items[1], id: 10, outcome: "failed" }] }) : original(url, init));
+it("opens the role descriptions from a user row without a journal tab", async () => {
   mount();
-  await screen.findByText("synthetic.admin");
-  fireEvent.click(screen.getByRole("tab", { name: t("access.people.audit.title") }));
-  const table = await screen.findByRole("table", { name: t("access.people.audit.title") });
-  for (const action of actions) {
-    const row = within(table).getByText(t(`access.audit.actions.${action}`)).closest("tr")!;
-    expect(row.textContent).toContain("synthetic.former");
-    expect(row.textContent).toContain("synthetic.admin");
-  }
-  expect(within(table).getByText(t("access.audit.attemptFailed", { action: t("access.audit.actions.user_password_reset") }))).toBeTruthy();
-});
-
-it("does not attribute an API key's action to a person with the same numeric identifier", async () => {
-  const original = state.fetch.getMockImplementation()!;
-  state.fetch.mockImplementation((url: string, init?: RequestInit) => url.startsWith("/api/v1/access/audit?limit=100")
-    ? response({ items: [{ ...audit[0], actor_type: "api_key" }], limit: 100 }) : original(url, init));
-  const user = userEvent.setup();
-  mount();
-  await screen.findByText("synthetic.admin");
-  await user.click(screen.getByRole("tab", { name: "Журнал" }));
-  const table = await screen.findByRole("table", { name: "Журнал" });
-  expect(within(table).queryByText("synthetic.admin")).toBeNull();
-  expect(within(table).queryByRole("columnheader", { name: t("access.people.audit.actor") })).toBeNull();
-});
-
-it("opens the role descriptions from a user row and gives that list a distinct tab label", async () => {
-  mount();
-  await screen.findByRole("tab", { name: "Учётные записи" });
   const table = await screen.findByRole("table", { name: t("access.people.title") });
-  expect(screen.queryByRole("tab", { name: t("access.people.title") })).toBeNull();
+  expect(screen.queryByRole("tab")).toBeNull();
   expect(screen.getByRole("link", { name: "Заявки на доступ" }).getAttribute("href")).toBe("/app/access-requests");
   fireEvent.click(within(table).getByText("synthetic.operator").closest("tr")!);
   fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: t("access.people.changeRole") }));
@@ -306,24 +221,6 @@ it("opens the role descriptions from a user row and gives that list a distinct t
   expect(within(policy).getByRole("columnheader", { name: "Что может" })).toBeTruthy();
   expect(within(policy).getByText(t("access.admin.roles.operator.description"))).toBeTruthy();
   expect(within(policy).getByText(t("access.admin.roles.admin.description"))).toBeTruthy();
-});
-
-it("shows a grouped Telegram change with its raw records and attributes local automation to SLI", async () => {
-  const original = state.fetch.getMockImplementation()!;
-  const first = { ...audit[0], actor_id: null, actor_type: "local", action: "notification_channel_update",
-    target_type: "notification_channel", target_key: "telegram", created_at: "2026-11-13T11:59:00Z" };
-  const last = { ...first, id: 2, created_at: "2026-11-13T12:00:00Z" };
-  state.fetch.mockImplementation((url: string, init?: RequestInit) => url.includes("collapse=1")
-    ? response({ items: [{ ...last, occurrences: [last, first] }], limit: 100 }) : original(url, init));
-  mount();
-  fireEvent.click(await screen.findByRole("tab", { name: "Журнал" }));
-  const table = await screen.findByRole("table", { name: "Журнал" });
-  const row = within(table).getByText("Изменены настройки Telegram").closest("tr")!;
-  expect(within(row).getByRole("cell", { name: "SLI" })).toBeTruthy();
-  expect(within(row).getByRole("cell", { name: "2" })).toBeTruthy();
-  fireEvent.click(row);
-  const dialog = screen.getByRole("dialog", { name: "Изменены настройки Telegram" });
-  expect(within(dialog).getByRole("table")).toBeTruthy();
 });
 
 it("loads the inventory error independently and retries it", async () => {
@@ -346,50 +243,4 @@ it("opens user facts and actions using the row keyboard action", async () => {
   expect(within(dialog).getByText("Последний вход").nextElementSibling?.textContent).toBe("13.11.2026, 12:00");
   expect(within(dialog).getByRole("button", { name: "Сбросить пароль" })).toBeTruthy();
   expect(within(dialog).queryByText("Идентификатор пользователя")).toBeNull();
-});
-
-it("localizes audit outcome and event families and omits raw internal IDs", async () => {
-  const original = state.fetch.getMockImplementation()!;
-  state.fetch.mockImplementation((url: string, init?: RequestInit) => url.startsWith("/api/v1/access/audit?")
-    ? response({ items: [
-      { ...audit[0], id: 91, actor_id: 1, subject_id: 2, outcome: "denied", action: "agent_collection_update",
-        target_type: "agent", target_key: "fixture-agent",
-        details_json: { object_name: "ws01", changes: [{ setting: "families", previous: { logons: true }, value: { logons: true, processes: true, usb: true } }] } },
-      { ...audit[0], id: 92, outcome: "failed" },
-    ] })
-    : original(url, init));
-  const user = userEvent.setup();
-  mount();
-  await user.click(await screen.findByRole("tab", { name: t("access.people.audit.title") }));
-  const row = await screen.findByText(/Входы и выходы, Процессы, USB/);
-  expect(row.textContent).not.toContain("logons");
-  await user.click(row.closest("tr")!);
-  const dialog = screen.getByRole("dialog");
-  expect(within(dialog).getByText(t("access.center.effect.denied"))).toBeTruthy();
-  expect(within(dialog).queryByText(t("access.people.audit.actorId"))).toBeNull();
-  expect(within(dialog).queryByText(t("access.people.audit.subjectId"))).toBeNull();
-  expect(within(dialog).queryByText(t("access.audit.targetKey"))).toBeNull();
-  await user.click(within(dialog).getByRole("button", { name: t("drawer.close") }));
-  await user.click(screen.getByText(t("access.audit.actions.platform_setting_update")).closest("tr")!);
-  expect(within(screen.getByRole("dialog")).getByText(t("operations.actions.sectionStatusFailed"))).toBeTruthy();
-});
-
-it.each(["en", "ru"] as const)("combines visible journal twins without exposing hidden keys in %s", async locale => {
-  setLocale(locale);
-  const review = { ...audit[0], action: "workstation_software_review_changed", target_type: "workstation_software_change", target_key: "change-a" };
-  const setting = { ...audit[2], target_type: "platform_setting", target_key: "windows_auth.distributed_min_sources" };
-  const original = state.fetch.getMockImplementation()!;
-  state.fetch.mockImplementation((url: string, init?: RequestInit) => url.includes("collapse=1")
-    ? response({ items: [review, { ...review, id: 2, target_key: "change-b" }, setting,
-      { ...setting, id: 4, details_json: { plugin_id: "sli.ad" }, reason: "different" }] }) : original(url, init));
-  mount();
-  fireEvent.click(await screen.findByRole("tab", { name: t("access.people.audit.title") }));
-  const table = within(await screen.findByRole("table", { name: t("access.people.audit.title") }));
-  for (const action of [locale === "ru" ? "Отмечено ПО рабочих станций" : "Workstation software review changed",
-    t("access.audit.actions.platform_setting_update")]) {
-    const row = table.getByText(action).closest("tr")!;
-    expect(within(row).getByRole("cell", { name: "2" })).toBeTruthy();
-  }
-  expect(table.getByText("Active Directory · " + t("platformSettings.spray.distributed_min_sources.title"))).toBeTruthy();
-  expect(table.queryByText(/workstation_software_review_changed|change-[ab]/)).toBeNull();
 });

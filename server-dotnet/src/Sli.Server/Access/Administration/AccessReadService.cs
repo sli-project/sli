@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Npgsql;
 using NpgsqlTypes;
 using Sli.Server.Auth;
@@ -57,6 +58,71 @@ public sealed class AccessReadService(IPostgresConnectionFactory connections)
             order by sp.created_at desc,sp.id desc limit 200
             """, ct);
         return new { users, groups, packages, assignments, package_assignments = packageAssignments, limits = new { subjects = 500, assignments = 200 } };
+    }
+
+    internal async Task<JsonObject> JournalAsync(DateTime from, DateTime to, int page, string[] actors,
+        string section, string result, string search, CancellationToken ct)
+    {
+        const int size = 50;
+        await using var connection = await connections.OpenAsync(ct);
+        await using var choices = new NpgsqlCommand("""
+            select distinct actor_name from public.action_journal673
+            where occurred_at>=@from and occurred_at<@to order by actor_name
+            """, connection);
+        choices.Parameters.AddWithValue("from", from);
+        choices.Parameters.AddWithValue("to", to);
+        var names = new JsonArray();
+        await using (var options = await choices.ExecuteReaderAsync(ct))
+            while (await options.ReadAsync(ct)) names.Add(options.GetString(0));
+
+        await using var cmd = new NpgsqlCommand("""
+            select occurred_at,actor_name,ip,action='login' and result='denied',to_jsonb(j)
+            from public.action_journal673 j
+            where occurred_at>=@from and occurred_at<@to
+              and (@section='' or section=@section) and (@result='' or result=@result)
+              and (cardinality(@actors)=0 or actor_name=any(@actors) or
+                  (actor_kind in ('agent','sli') and actor_kind=any(@actors)))
+              and (@search='' or strpos(lower(concat_ws(' ',object_name,actor_name,ip,action,changes::text)),lower(@search))>0)
+            order by occurred_at desc,id desc
+            """, connection);
+        cmd.Parameters.AddWithValue("from", from);
+        cmd.Parameters.AddWithValue("to", to);
+        cmd.Parameters.AddWithValue("section", section);
+        cmd.Parameters.AddWithValue("result", result);
+        cmd.Parameters.AddWithValue("actors", actors);
+        cmd.Parameters.AddWithValue("search", search.Trim());
+        var items = new JsonArray();
+        // Anchor each bucket to its newest failure. Crossing a page boundary must
+        // neither split a bucket nor extend it indefinitely through chained attempts.
+        var failures = new Dictionary<(string, string), (DateTime Time, JsonObject? Row, int Count)>();
+        long skip = (long)page * size;
+        bool more = false;
+        DateTime? lastFailure = null;
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            DateTime stamp = reader.GetDateTime(0);
+            if (more && (lastFailure is null || lastFailure - stamp > TimeSpan.FromMinutes(5))) break;
+            bool failed = reader.GetBoolean(3) && !reader.IsDBNull(2) && reader.GetString(1) != "anonymous";
+            var key = (reader.GetString(1).ToLowerInvariant(), failed ? reader.GetString(2) : "");
+            if (failed && failures.TryGetValue(key, out var group) && group.Time - stamp <= TimeSpan.FromMinutes(5))
+            {
+                if (group.Row != null) group.Row["attempts"] = ++group.Count;
+                failures[key] = group;
+                continue;
+            }
+            JsonObject? item = null;
+            if (skip > 0) skip--;
+            else if (items.Count == size) more = true;
+            else
+            {
+                item = JsonNode.Parse(reader.GetString(4))!.AsObject();
+                items.Add(item);
+                if (failed) lastFailure = stamp;
+            }
+            if (failed) failures[key] = (stamp, item, 1);
+        }
+        return new() { ["items"] = items, ["actors"] = names, ["more"] = more };
     }
 
     public async Task<object> GetAuditAsync(int limit, CancellationToken ct, bool collapse = false)

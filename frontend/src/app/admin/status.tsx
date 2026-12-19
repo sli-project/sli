@@ -16,7 +16,161 @@ import { daysLabel } from "./disk-forecast";
 import { formatByteSize } from "../../shared/byte-size";
 import { diagnosticsQuery, installedReleaseVersion } from "../installed-release";
 
-const updateCommand = "sudo apt update && sudo apt upgrade";
+const updateRoute = "/api/v1/operations/system-update";
+const updateSteps = ["download", "signature", "backup", "stop", "install", "database", "start", "verify"] as const;
+type UpdateStep = typeof updateSteps[number];
+type Attempt = {
+  when: string; who: string | null; previous: string; target: string; step: UpdateStep;
+  result: "success" | "rollback" | "failed"; duration: number;
+};
+type UpdateStatus = {
+  installed: string | null; available: string | null; candidate: string | null; checked: string | null;
+  checking: boolean; checkError: string | null; pending: boolean; running: boolean;
+  notes: string[] | null; requested: string | null; steps: Partial<Record<UpdateStep, string>> | null;
+  step: UpdateStep | null; result: Attempt["result"] | null; duration: number | null; reason: string | null;
+  log: Array<{ event: UpdateStep | "recovering" | Attempt["result"]; at: string }> | null;
+  history: Attempt[] | null;
+};
+
+function duration(seconds: number) {
+  return t("systemUpdate.duration", { minutes: Math.floor(seconds / 60), seconds: String(seconds % 60).padStart(2, "0") });
+}
+
+function ReleaseNotes({ notes }: { notes: string[] }) {
+  const [all, setAll] = useState(false);
+  return <div>
+    <h3>{t("systemUpdate.news", { count: notes.length })}</h3>
+    <ul>{notes.slice(0, all ? notes.length : 10).map((line, index) => <li key={index}>{line}</li>)}</ul>
+    {!all && notes.length > 10 && <Button onClick={() => setAll(true)}>{t("systemUpdate.more", { count: notes.length - 10 })}</Button>}
+  </div>;
+}
+
+function UpdateHistory({ rows }: { rows: Attempt[] }) {
+  const { timeZone } = useTimeZone();
+  if (!rows.length) return null;
+  const columns: TableColumn<Attempt>[] = [
+    { key: "when", label: t("systemUpdate.when"), render: row => formatDateTime(row.when, timeZone) },
+    { key: "who", label: t("systemUpdate.who"), render: row => row.who ?? t("systemUpdate.console") },
+    { key: "versions", label: t("systemUpdate.versions"), wrap: true, render: row => `${row.previous} → ${row.target}` },
+    { key: "result", label: t("systemUpdate.result"), wrap: true, render: row =>
+      t(`systemUpdate.${row.result}`, { step: t(`systemUpdate.${row.step}`) }) },
+    { key: "duration", label: t("systemUpdate.elapsed"), render: row => duration(row.duration) },
+  ];
+  return <details className="sli-ds-home-section">
+    <summary className="sli-ds-section-title" id="update-history">{t("systemUpdate.history", { count: rows.length })}</summary>
+    <DataTable labelledBy="update-history" columns={columns} rows={rows} rowKey={row => row.when} showFooter={false}/>
+  </details>;
+}
+
+function updateReason(state: UpdateStatus) {
+  switch (state.reason) {
+    case "migration": case "readiness": case "checkpoint":
+    case "busy": case "changed": case "missing": case "repository": case "space": case "metadata": case "transaction":
+      return t(`systemUpdate.${state.reason}`);
+    case "signature": return t("systemUpdate.signatureError");
+    default: return t(state.step === "backup" ? "systemUpdate.backupError" : "systemUpdate.command");
+  }
+}
+
+function SystemUpdate({ versionLine, installedAt }: { versionLine: ReactNode; installedAt?: string | null }) {
+  const { openModal, closeModal } = useOverlays();
+  const { timeZone } = useTimeZone();
+  const client = useQueryClient();
+  const status = useQuery({
+    queryKey: ["system-update"],
+    queryFn: async ({ signal }): Promise<UpdateStatus> => {
+      const response = await fetch(updateRoute, { signal, cache: "no-store", credentials: "same-origin" });
+      if (!response.ok) throw new Error("update_status_unavailable");
+      return response.json();
+    },
+    retry: false,
+    refetchInterval: query => {
+      const data = query.state.data;
+      return data?.pending || data?.running || data?.checking || query.state.error ? 1500 : 30_000;
+    },
+  });
+  const submit = useMutation({
+    mutationFn: async (expected: string | null) => {
+      const response = await fetch(updateRoute, { method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected }) });
+      if (!response.ok) throw new Error("update_request_failed");
+    },
+    onSettled: () => status.refetch(),
+  });
+  const state = status.data;
+  const installed = state?.installed;
+  useEffect(() => {
+    if (installed) void client.invalidateQueries({ queryKey: diagnosticsQuery.queryKey });
+  }, [installed, client]);
+  const candidate = state?.candidate;
+  const notes = state?.notes ?? [];
+  function confirm() {
+    if (!candidate || !installed || !state?.available) return;
+    openModal({
+      title: t("systemUpdate.confirm", { version: state.available }),
+      body: <>
+        <strong>{installed} → {state.available}</strong>
+        {notes.length > 0 && <ReleaseNotes notes={notes}/>}
+        <ul><li>{t("systemUpdate.backupFact")}</li><li>{t("systemUpdate.downtime")}</li>
+          <li>{t("systemUpdate.restore", { version: installed })}</li></ul>
+      </>,
+      footer: <><Button type="submit" variant="primary">{t("systemUpdate.apply")}</Button>
+        <Button onClick={closeModal}>{t("agents.cancel")}</Button></>,
+      onSubmit: event => { event.preventDefault(); closeModal(); submit.mutate(candidate); },
+    });
+  }
+  const failed = state?.result === "failed" || state?.result === "rollback";
+  const busy = submit.isPending || state?.pending || state?.checking;
+  const clock = (step: UpdateStep) => formatDateTime(state?.steps?.[step], timeZone, { timeOnly: true, seconds: true });
+  const failure = failed && state?.step ? t("systemUpdate.failure", {
+    step: t(`systemUpdate.${state.step}`), reason: updateReason(state),
+  }) + (state.result === "rollback" ? " " + t("systemUpdate.restored", { version: state.history?.[0]?.previous ?? installed ?? "" }) : "") : "";
+  function showLog() {
+    const entries = state?.log?.map(({ event, at }) => {
+      const description = event === "rollback" || event === "failed" ? failure : t(`systemUpdate.${event}`);
+      return `${formatDateTime(at, timeZone, { seconds: true, withYear: false })}  ${description}`;
+    });
+    openModal({ title: t("systemUpdate.log"), body: <pre style={{ whiteSpace: "pre-wrap" }}>{entries?.join("\n") || failure}</pre>,
+      footer: <Button onClick={closeModal}>{t("drawer.close")}</Button> });
+  }
+  return <section className="sli-ds-home-section">
+    {state?.running ? <>
+      <strong>{t("systemUpdate.running", { version: state.requested ?? "" })}</strong>
+      <ol style={{ listStyle: "none", margin: 0, padding: 0 }}>
+        {updateSteps.map(step => <li key={step} aria-current={step === state.step ? "step" : undefined}
+          style={{ display: "grid", gridTemplateColumns: "var(--sli-space-5) 1fr auto", alignItems: "center",
+            paddingBlock: "var(--sli-space-1)", borderBottom: "1px solid var(--sli-row-separator)", maxWidth: "var(--sli-field-max-width)" }}>
+          {step === state.step ? <span className="sli-ds-spinner"/> : <span>{state.steps?.[step] ? "✓" : ""}</span>}
+          <span>{t(`systemUpdate.${step}`)}</span><time>{clock(step)}</time>
+        </li>)}
+      </ol>
+      {status.isError && <span role="status">{t("systemUpdate.reconnect")}</span>}
+    </> : <>
+      <div className="sli-ds-header__row">
+        <span>{installed ? t(installedAt ? "systemStatus.version" : "systemStatus.versionOnly", {
+          version: installed, date: formatDateTime(installedAt, timeZone, { withYear: false }),
+        }) : versionLine}</span>
+        {state?.available && <strong>· {t("systemUpdate.available", { version: state.available })}</strong>}
+        {state?.checked && <span>· {t("systemUpdate.checked", { date: formatDateTime(state.checked, timeZone, { withYear: false }) })}</span>}
+        <div className="sli-ds-header__actions">
+          {candidate && notes.length > 0 && <Button variant="ghost" onClick={confirm}>{t("systemUpdate.news", { count: notes.length })}</Button>}
+          {candidate ? <Button variant="primary" disabled={busy || status.isError} onClick={confirm}>{t("systemUpdate.apply")}</Button>
+            : state && !status.isError && <Button disabled={busy} onClick={() => submit.mutate(null)}>
+              {t(busy ? "systemUpdate.checking" : "systemUpdate.check")}</Button>}
+        </div>
+      </div>
+      {status.isError && <div role="status">{t("systemUpdate.unavailable")} <Button onClick={() => void status.refetch()}>{t("systemStatus.retry")}</Button></div>}
+      {submit.isError && <span role="alert">{t("systemUpdate.refused")}</span>}
+      {state?.checkError && <span role="alert">{state.checkError === "busy" || state.checkError === "changed"
+        ? t("systemUpdate.refused") : t("systemUpdate.checkError")}</span>}
+      {state?.result === "success" && state.duration != null && <strong role="status">
+        {t("systemUpdate.done", { version: state.requested ?? "", duration: duration(state.duration) })}</strong>}
+      {failure && <div className="sli-ds-header__row"><span role="alert">{failure}</span>
+        <Button onClick={showLog}>{t("systemUpdate.log")}</Button></div>}
+    </>}
+    <UpdateHistory rows={state?.history ?? []}/>
+  </section>;
+}
 
 const adSections = {
   users_v2: "systemStatus.adSection.users", computers_v6: "systemStatus.adSection.computers",
@@ -134,8 +288,6 @@ export function SystemStatusPage() {
   const canViewOperations = Boolean(access?.platform_owner || access?.capabilities.includes("operations.view"));
   const canViewAgents = Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"));
   const { timeZone } = useTimeZone();
-  const [copied, setCopied] = useState(false);
-  const [copyError, setCopyError] = useState(false);
   const [exportError, setExportError] = useState(false);
   const [exporting, setExporting] = useState(false);
   const options = { retry: false, refetchInterval: 30_000 } as const;
@@ -356,22 +508,19 @@ export function SystemStatusPage() {
   const certDays = Number.isFinite(certTs) ? Math.floor((certTs - Date.now()) / 86_400_000) : null;
   const showTelemetryStrip = (canViewOperations && (workerItems.length > 0 || storageRows.length > 0 || certDays !== null)) || sources.length > 0;
 
+  const versionLine = diagnostics.isError ? <span role="status">{t("systemStatus.versionUnavailable")} <Button onClick={() => void diagnostics.refetch()}>{t("systemStatus.retry")}</Button></span>
+      : version ? t(installed === EMPTY_VALUE ? "systemStatus.versionOnly" : "systemStatus.version", { version, date: installed })
+      : diagnostics.isPending ? null : t("systemStatus.versionUnavailable");
   return <section className="sli-ds-report">
     <PageHeader title={t("shell.adminNav.status")} actions={<>
       {consoleUrl ? <a className="sli-ds-button" href={consoleUrl} target="_blank" rel="noopener noreferrer">{t("systemStatus.serverConsole")}</a> : null}
-      <Button title={updateCommand} onClick={async () => {
-        try { await navigator.clipboard.writeText(updateCommand); setCopied(true); setCopyError(false); }
-        catch { setCopyError(true); setCopied(false); }
-      }}>{t(copied ? "systemStatus.copied" : "systemStatus.copy")}</Button>
       <Button disabled={exporting} onClick={() => {
         setExporting(true);
         void api.operations().then((data) => { downloadOperationsExport(data); setExportError(false); })
           .catch(() => setExportError(true)).finally(() => setExporting(false));
       }}>{t("systemStatus.download")}</Button>
-    </>} meta={diagnostics.isError ? <span role="status">{t("systemStatus.versionUnavailable")} <Button onClick={() => void diagnostics.refetch()}>{t("systemStatus.retry")}</Button></span>
-      : version ? t(installed === EMPTY_VALUE ? "systemStatus.versionOnly" : "systemStatus.version", { version, date: installed })
-      : diagnostics.isPending ? null : t("systemStatus.versionUnavailable")}/>
-    {copyError ? <p role="alert">{t("systemStatus.copyFailed")}</p> : null}
+    </>}/>
+    {canViewOperations && access?.subject?.coarse_role === "admin" ? <SystemUpdate versionLine={versionLine} installedAt={release?.installed_at_utc}/> : <span>{versionLine}</span>}
     {exportError ? <p role="alert">{t("systemStatus.downloadFailed")}</p> : null}
     {showTelemetryStrip ? (
       <section className="sli-ds-flagship-stats" data-status-telemetry>

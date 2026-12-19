@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Access;
+using Sli.Server.Access.Administration;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Compatibility;
@@ -255,8 +256,25 @@ public sealed partial class InstallationService(IInstallationDatabase database, 
         if (name.Length == 0) throw new InstallationException("actor_required");
         return name;
     }
-    static Task<JsonArray> AuditAsync(IInstallationSession s, Principal actor, string action, string target, string key, JsonObject details, string? remote, CancellationToken ct) => s.QueryAsync("""
+    static async Task AuditAsync(IInstallationSession s, Principal actor, string action, string target, string key, JsonObject details, string? remote, CancellationToken ct)
+    {
+        await s.QueryAsync("""
         insert into access_audit_v4(actor_type,actor_id,action,target_type,target_key,outcome,details_json,remote_address)
         values(@p0,@p1,@p2,@p3,@p4,'ok',@p5::jsonb,@p6) returning id,created_at
         """, ct, actor.Type, actor.Id, action, target, key, InstallationSettings.Json(details), remote);
+        if (s.Transaction is not { } tx) return;
+        bool platform = target == "platform_setting";
+        string section = !platform ? "sources" : StorageRetentionKeys.Contains(key) ? "storage" : "platform";
+        var before = new JsonObject();
+        var after = new JsonObject();
+        foreach (var field in new[] { "netbios_name", "is_archived", "enabled", "connect_address", "domain" })
+            if (details.ContainsKey(field))
+            {
+                before[field] = details["previous_" + field]?.DeepClone();
+                after[field] = details[field]?.DeepClone();
+            }
+        var changes = details["changes"] is JsonArray fields ? ActionJournal.Settings(fields) : ActionJournal.Diff(before, after);
+        await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, remote, section, action, target, key, key,
+            section == "storage" ? "/app/operations" : platform ? "/app/settings" : "/app/setup", changes, ct);
+    }
 }

@@ -43,6 +43,8 @@ public static class OperationsEndpoints
     {
         foreach (string route in GetRoutes) endpoints.MapGet(route, HandleAsync);
         endpoints.MapPost("/api/v1/source-onboarding/preflight", HandleAsync);
+        endpoints.MapGet(SystemUpdate.Route, HandleAsync);
+        endpoints.MapPost(SystemUpdate.Route, HandleAsync);
         return endpoints;
     }
 
@@ -55,6 +57,9 @@ public static class OperationsEndpoints
             var transport = services.GetRequiredService<TransportGate>().CheckTransport(context);
             if (transport is not null) { await DomainHttp.WriteFailureAsync(context, transport, ct); return; }
             var policy = services.GetRequiredService<AuthRequestPolicy>();
+            bool update = string.Equals(context.Request.Path.Value?.TrimEnd('/'), SystemUpdate.Route, StringComparison.OrdinalIgnoreCase);
+            if (update && (!policy.AuthRequired || HttpMethods.IsPost(context.Request.Method) && context.Request.Headers.Origin.Count != 1))
+            { await Error(context, "insufficient_permissions", 403); return; }
             bool preflight = HttpMethods.IsPost(context.Request.Method);
             if (preflight && !policy.OriginAllowed(context, policy.Resolve(context)))
             { await Error(context, "cross_origin_request_rejected", 403); return; }
@@ -92,6 +97,13 @@ public static class OperationsEndpoints
             // The source has a second role gate, after the mutation/capability gates.
             if (preflight && policy.AuthRequired && principal.Role != "admin")
             { await Error(context, "insufficient_permissions", 403); return; }
+            if (update)
+            {
+                if (principal is not { Type: "session", Role: "admin", Id: > 0 } || facts.Role != "admin")
+                { await Error(context, "insufficient_permissions", 403); return; }
+                await SystemUpdate.HandleAsync(context, principal, ct);
+                return;
+            }
             var service = services.GetRequiredService<OperationsService>();
             var query = Query(context);
             JsonNode? output;

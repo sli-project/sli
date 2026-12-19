@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Sli.Server.Access;
+using Sli.Server.Access.Administration;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 
@@ -22,7 +23,7 @@ public sealed record SemanticScope(string Installation, string Plugin, string So
 
 public sealed class SigmaProjection(ISemanticDatabase database)
 {
-    internal async Task<JsonObject> LiveRulesAsync(HttpContext context, Principal principal, bool write, CancellationToken ct)
+    internal async Task<JsonObject> LiveRulesAsync(HttpContext context, Principal principal, bool write, CancellationToken ct, string? address = null)
     {
         await using var session = await database.OpenAsync(write, ct);
         if (write)
@@ -36,9 +37,19 @@ public sealed class SigmaProjection(ISemanticDatabase database)
             string actor = principal.Username?.Trim() ?? "";
             if (actor.EnumerateRunes().Count() is < 1 or > 256)
                 throw new SemanticInputException("actor_required");
+            if (session.Transaction is not null)
+                await session.QueryAsync("select pg_advisory_xact_lock(hashtext('sli_sigma_live433_worker'))", ct);
+            var previous = session.Transaction is null ? null :
+                (await session.QueryAsync("select title,enabled from public.sigma_live_list433() where rule_id=$1", ct, rule)).FirstOrDefault();
             if (!(await session.QueryAsync("select public.sigma_live_toggle433($1,$2,$3) as found",
                     ct, rule, enabled.GetBoolean(), actor)).Single().Flag("found"))
                 throw new SemanticInputException("sigma_live_rule_not_found", 404);
+            if (session.Transaction is { } tx)
+                await ActionJournal.AppendAsync(tx, principal.Type, principal.Id, actor, address,
+                    "detections", enabled.GetBoolean() ? "sigma_enabled" : "sigma_disabled", "sigma", rule.ToString(),
+                    previous?["title"]?.ToString() ?? "Sigma", "/app/admin/plugins/sli.sigma",
+                    ActionJournal.Diff(new() { ["enabled"] = previous?["enabled"]?.DeepClone() },
+                        new() { ["enabled"] = enabled.GetBoolean() }), ct);
         }
         var rows = await session.QueryAsync("select * from public.sigma_live_list433() order by title,rule_id", ct);
         await session.CommitAsync(ct);

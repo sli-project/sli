@@ -20,8 +20,8 @@ public static class AgentControlEndpoints
     public static IServiceCollection AddAgentControl(this IServiceCollection services)
     {
         services.TryAddScoped<IAccessFactsRepository, AccessFactsRepository>();
-        services.TryAddSingleton<AgentInstallPackages>();
-        services.TryAddSingleton<IAgentControlAudit, AgentControlAudit>(); services.AddScoped<AgentManagementService>(); services.AddScoped<IAgentPolicyService, AgentPolicyService>(); services.AddScoped<AgentModuleAssignmentService>();
+        services.TryAddScoped<AgentInstallPackages>();
+        services.TryAddScoped<IAgentControlAudit, AgentControlAudit>(); services.AddScoped<AgentManagementService>(); services.AddScoped<IAgentPolicyService, AgentPolicyService>(); services.AddScoped<AgentModuleAssignmentService>();
         services.AddScoped<AgentDcAuditPlanService>();
         services.AddScoped<AgentWorkstationAuditPlanService>();
         services.AddScoped<AgentFirewallAuditPlanService>();
@@ -177,6 +177,14 @@ public static class AgentControlEndpoints
                     await services.GetRequiredService<AgentNpsAuditPlanService>().ExecuteAsync(db, tx, body!.RootElement, actor, route == AgentNpsAuditPlanService.ApplyPath, durable),
                 _ => await management.RevokeAsync(db, tx, body!.RootElement, actor, route.EndsWith("/disable", StringComparison.Ordinal), durable)
             };
+            bool plan = route is AgentDcAuditPlanService.ApplyPath or AgentWorkstationAuditPlanService.ApplyPath
+                or AgentFirewallAuditPlanService.ApplyPath or CertificateAuthorityControl.ApplyPath;
+            if (mutation && (plan || route is "/api/v1/admin/agents/policy" or "/api/v1/admin/agents/modules" or "/api/v1/admin/agents/role")
+                && body!.RootElement.TryGetProperty("agent_id", out var target) && target.TryGetGuid(out var agentId)
+                && services.GetRequiredService<IAgentControlAudit>() is AgentControlAudit request)
+            {
+                await request.RecordAsync(tx, principal, policy.Resolve(context).Address, agentId, plan, durable);
+            }
             await tx.CommitAsync(durable); await DomainHttp.WriteAsync(context, output, 200, ct);
         }
         catch (AgentControlException error)

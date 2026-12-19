@@ -155,8 +155,33 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
             return WorkerRecovery(worker);
         });
         if (!open.Any(problem => S(problem?["row_key"]) == "notification_delivery")) counterRaised = false;
-        await PublishAsync(db, files, "workers", GroupWorkers(open, ref workerIncidentSubject), observed, ct);
+        var incidents = GroupWorkers(open, ref workerIncidentSubject);
+        if (AddUpdates(incidents, "/var/lib/sli-upgrade/incident.json",
+                services.GetRequiredService<IConfiguration>().GetValue<bool>("Sli:Notifications:UpdateAvailable")))
+            await PublishAsync(db, files, "workers", incidents, observed, ct);
         Save(files);
+    }
+
+    internal static bool AddUpdates(JsonArray rows, string path, bool notifyAvailable)
+    {
+        try
+        {
+            if (!File.Exists(path)) return true;
+            var status = JsonNode.Parse(File.ReadAllBytes(path))!.AsObject();
+            foreach (string field in new[] { "failed", "available" })
+            {
+                if (field == "available" && !notifyAvailable) continue;
+                if (status[field] is not JsonValue value || !value.TryGetValue<string>(out var release)
+                    || release.Length > 128 || !release.All(c => char.IsAsciiLetterOrDigit(c) || ".+-~".Contains(c))) continue;
+                string title = "update_" + field;
+                rows.Add(new JsonObject { ["row_key"] = title + ":" + release, ["title"] = title, ["subject"] = release });
+            }
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        {
+            return false; // An unreadable observation cannot prove recovery.
+        }
     }
 
     internal static SystemStatusRecovery WorkerRecovery(JsonObject? worker)
