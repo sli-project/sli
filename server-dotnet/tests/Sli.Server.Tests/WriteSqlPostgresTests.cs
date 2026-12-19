@@ -599,6 +599,24 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         var savedSystem = await Check("/api/v1/notification-subscriptions/" + systemId,
             new { recipient_user_id = 1, channel = "smtp", enabled = false, revision = 1 });
         Assert.Equal("system_status", savedSystem?["item"]?["object_kind"]?.GetValue<string>());
+        const string rules = "/api/v1/notification-rules";
+        JsonObject RuleBody() => JsonNode.Parse("""
+            {"name":"Synthetic rule","enabled":true,"object_kind":"semantic_finding","minimum_severity":"high",
+             "recipients":[{"channel":"smtp","recipient_user_id":1}]}
+            """)!.AsObject();
+        await Check(rules + "/preview", RuleBody());
+        var createdRule = await Check(rules, RuleBody());
+        string ruleId = (createdRule?["item"]?["id"] ?? createdRule?["id"])?.ToString() ?? agent;
+        var editedRule = RuleBody();
+        editedRule["name"] = "Synthetic rule edited";
+        editedRule["revision"] = 1;
+        await Check(rules + "/" + ruleId, editedRule);
+        var ruleIds = new JsonArray();
+        await using (var listed = new NpgsqlCommand("select id::text from notification_rules681 order by position desc", admin))
+        await using (var row = await listed.ExecuteReaderAsync(ct))
+            while (await row.ReadAsync(ct)) ruleIds.Add(row.GetString(0));
+        await Check(rules + "/reorder", new JsonObject { ["ids"] = ruleIds });
+        await Check(rules + "/" + ruleId + "/delete", new { revision = 2 });
         var scheduleBody = new JsonObject { ["report_key"] = "security.problems", ["filters"] = new JsonObject(), ["timezone"] = "UTC", ["local_time"] = "09:00", ["weekday"] = null, ["period_days"] = 1, ["language"] = "en", ["enabled"] = true, ["subscription_ids"] = new JsonArray(subscriptionId) };
         var schedule = await Check("/api/v1/notification-subscriptions/schedules", scheduleBody);
         scheduleBody["revision"] = 1;

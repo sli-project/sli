@@ -15,6 +15,57 @@ public sealed class WorkstationControlsPolishUnitTests
 {
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-18T12:00:00Z");
 
+    [Theory]
+    [InlineData(4625, 2, "station", null)]
+    [InlineData(4624, 2, "192.0.2.8", null)]
+    [InlineData(4625, 3, "STATION", null)]
+    [InlineData(4624, 3, "127.0.0.1", null)]
+    [InlineData(4625, 3, "::1", null)]
+    [InlineData(4624, 3, "192.0.2.7", null)]
+    [InlineData(4625, 3, "-", null)]
+    [InlineData(4624, 3, "192.0.2.8", "network")]
+    [InlineData(4625, 3, "other", "network_failed")]
+    [InlineData(4624, 10, null, "rdp")]
+    [InlineData(4625, 10, "other", "rdp_failed")]
+    public void Only_remote_logons_enter_sessions(int kind, int type, string? source, string? expected)
+    {
+        var item = new JsonObject
+        {
+            ["event_kind"] = kind, ["station_id"] = "one", ["source"] = source,
+            ["outcome"] = new JsonObject { ["LogonType"] = type }, ["time_created_utc"] = Ws.Stamp(Now)
+        };
+        var stations = new Dictionary<string, JsonObject>
+        {
+            ["one"] = new() { ["host_name"] = "station.example.test", ["ip_address"] = "192.0.2.7" }
+        };
+        var sessions = WorkstationControlsReader.BuildRemoteSessions([item], stations, Now);
+        if (expected is null) Assert.Empty(sessions);
+        else Assert.Equal(expected, Assert.Single(sessions).Text("kind"));
+    }
+
+    [Fact]
+    public void Remote_management_requires_a_known_process_not_just_a_matching_folder()
+    {
+        static JsonObject Launch(string path) => new()
+        {
+            ["event_kind"] = 4688, ["station_id"] = "one", ["time_created_utc"] = Ws.Stamp(Now),
+            ["fields"] = new JsonObject { ["NewProcessName"] = path }
+        };
+        var sessions = WorkstationControlsReader.BuildRemoteSessions(
+            [Launch(@"C:\AnyDesk\helper.exe"), Launch(@"C:\Tools\AnyDesk.exe")], new(), Now);
+        Assert.Equal("rmm", Assert.Single(sessions).Text("kind"));
+    }
+
+    [Theory]
+    [InlineData(null, "medium")]
+    [InlineData("unknown", "medium")]
+    [InlineData("signed", "medium")]
+    [InlineData("Valid", "medium")]
+    [InlineData("Unsigned", "high")]
+    [InlineData("invalid", "high")]
+    public void Profile_path_alone_never_proves_signature_failure(string? signature, string severity) =>
+        Assert.Equal(severity, WorkstationControlsReader.ProfileSeverity(signature));
+
     private static JsonObject BaseAgent(long revision = 3) => new()
     {
         ["id"] = Guid.NewGuid().ToString("D"),

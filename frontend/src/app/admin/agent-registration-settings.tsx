@@ -9,7 +9,7 @@ import { formatDateTime } from "../../shared/date-time";
 
 type RegistrationKey = Awaited<ReturnType<typeof api.agentConsoleTokens>>["items"][number];
 
-export function AgentRegistrationKeys({ sessionKey, timeZone }: { sessionKey: string; timeZone: string }) {
+export function AgentRegistrationKeys({ sessionKey, timeZone, activeTotal }: { sessionKey: string; timeZone: string; activeTotal?: number }) {
   const tokens = useQuery({ queryKey: ["agent-console-tokens", sessionKey], queryFn: api.agentConsoleTokens,
     refetchInterval: 15_000, meta: { persist: false } });
   const [confirmation, setConfirmation] = useState<RegistrationKey>();
@@ -25,7 +25,8 @@ export function AgentRegistrationKeys({ sessionKey, timeZone }: { sessionKey: st
     {tokens.isLoading ? <StateView state="loading"/> : tokens.isError ? <div>
       <span role="alert">{t("agents.console.listError")}</span>{" "}
       <Button onClick={() => void tokens.refetch()}>{t("state.retry")}</Button>
-    </div> : tokens.data?.items.length ? <DataTable caption={t("agents.console.keys")} rows={tokens.data.items} rowKey={(key) => key.id}
+    </div> : tokens.data?.items.length ? <DataTable caption={t("agents.console.keys")}
+      footerControls={activeTotal != null && <span>{t("agents.console.activeTotal", { count: activeTotal })}</span>} rows={tokens.data.items} rowKey={(key) => key.id}
       columns={[
         { key: "date", label: t("agents.console.keyDate"), render: (key) => date(key.created_at) },
         { key: "name", label: t("agents.console.keyName"), render: name },

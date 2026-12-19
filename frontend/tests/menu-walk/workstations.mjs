@@ -264,7 +264,10 @@ async function verifyStation(page, { detail, detailPath, fixture, fleetUrl, reco
     [...admittedEventIds].sort((left, right) => left - right),
     'The advertised workstation profile must match the events admitted by the server');
   const profile = page.getByRole('table', { name: 'События профиля', exact: true });
-  await expect(profile.locator('tbody > tr > td:first-child')).toHaveText(station.profile.event_ids.map(String));
+  const profileNames = profile.locator('tbody > tr > td:first-child');
+  await expect(profileNames).toHaveCount(station.profile.event_ids.length);
+  for (const name of await profileNames.allInnerTexts())
+    assert.match(name, /^(?!Название события не определено)\D/, 'Every profile event is shown by its plain name');
   const collection = page.locator('.sli-workstations__collection');
   await expect(collection.getByText(fixture.source_instance_id, { exact: true })).toBeVisible();
   for (const [label, value] of [

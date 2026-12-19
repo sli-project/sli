@@ -10,6 +10,7 @@ import {
   formatDurationSeconds,
   remoteSessionPowerShell,
   remoteSessionSeverity,
+  sessionLabel,
   stationDisplayName,
   stationRemediationPowerShell,
 } from "./controls-helpers";
@@ -357,7 +358,6 @@ export function StationControlDrawer({
                     <SeverityBadge severity={sig.severity} />{" "}
                     {locale === "en" ? sig.title_en : sig.title_ru}
                   </span>
-                  <span className="sli-ds-card__count">{sig.event_ids.join(", ")}</span>
                 </div>
                 <div className="sli-ds-card__body">
                   <div className="sli-ws-sample-list">
@@ -365,7 +365,6 @@ export function StationControlDrawer({
                       .filter((ev) => ev.station_id === stationId)
                       .map((ev) => (
                         <div key={ev.event_id} className="sli-ws-sample-item">
-                          <span className="sli-ws-mono">#{ev.event_kind}</span>
                           <span className="sli-ws-mono">{ev.target || "—"}</span>
                           <span className="sli-ws-mono sli-ws-muted">
                             {ev.observed_at_utc ? formatDateTime(ev.observed_at_utc) : "—"}
@@ -435,9 +434,7 @@ export function StationControlDrawer({
                   <div className="sli-ds-card__head">
                     <span className="sli-ds-card__title">
                       {sev !== "ok" ? <SeverityBadge severity={sev} /> : null}{" "}
-                      {sess.kind === "rdp_failed" || sess.event_id === 4625
-                        ? t("workstations.flagship.threats.status_rdp_failed")
-                        : `${sess.kind.toUpperCase()} (${sess.event_id})`}
+                      {sessionLabel(sess)}
                     </span>
                     <span className="sli-ds-card__count">
                       {sess.observed_at_utc ? formatDateTime(sess.observed_at_utc) : "—"}
@@ -622,7 +619,7 @@ export function StationControlDrawer({
               {stationUsbEvents.map((usb) => (
                 <div key={usb.event_id} className="sli-ws-kv">
                   <span className="sli-ws-kv__label sli-ws-mono">
-                    {usb.observed_at_utc ? formatDateTime(usb.observed_at_utc) : "—"} · #{usb.event_kind}
+                    {usb.observed_at_utc ? formatDateTime(usb.observed_at_utc) : "—"}
                   </span>
                   <span className="sli-ws-kv__val">
                     <strong>{usb.device_description || usb.device_id || "USB"}</strong>

@@ -13,6 +13,12 @@ export function missingAuditSetting(row: { success: boolean; failure: boolean; a
   return row.success && row.actual_success === false || row.failure && row.actual_failure === false;
 }
 
+export function disabledDcSettings(agent: Pick<CollectionReadback, "windows_audit" | "policy_revision">) {
+  const audit = agent.windows_audit;
+  return audit?.policy_revision === agent.policy_revision ? audit.families.domain_controller?.required.filter(row =>
+    row.subcategory !== "domain_root_sacl" && missingAuditSetting(row)) ?? [] : [];
+}
+
 export function collectionDiagnosis(agent: CollectionReadback, timeZone: string, intervalSeconds = 60) {
   const date = (value: string) => formatDateTime(value, timeZone, { withYear: false });
   const freshness = (intervalSeconds * 6 + 120) * 1000;
@@ -34,8 +40,7 @@ export function collectionDiagnosis(agent: CollectionReadback, timeZone: string,
   }
   const audit = agent.windows_audit;
   if (audit?.policy_revision !== agent.policy_revision) return null;
-  const missing = audit.families.domain_controller?.required.filter((row) =>
-    row.subcategory !== "domain_root_sacl" && missingAuditSetting(row)) ?? [];
+  const missing = disabledDcSettings(agent);
   if (!missing.length) return null;
   const domainPolicy = missing.some((row) => row.state === "managed_by_gpo");
   return { state: t(domainPolicy ? "collectionDiagnosis.auditPolicy" : "collectionDiagnosis.auditOff",

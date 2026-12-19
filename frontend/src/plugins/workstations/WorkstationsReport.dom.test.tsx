@@ -245,6 +245,31 @@ it.each(["en", "ru"] as const)("shows the folder action, path and subject in sta
   for (const value of [account, path, action]) expect(facts.getByText(value)).toBeTruthy();
 });
 
+it("keeps one station header and opens all first-seen paths beside a separate service", async () => {
+  setLocale("ru");
+  const respond = vi.mocked(fetch).getMockImplementation()!;
+  const programs = ["C:\\Build\\testhost.exe", "C:\\Build\\esbuild.exe"];
+  vi.mocked(fetch).mockImplementation(async (input, options) => {
+    const response = await respond(input, options);
+    if (!String(input).includes("detail_part=activity")) return response;
+    const result = await response.json() as StationDetailResult;
+    result.detail!.activity!.notable = [
+      { fact: "new_program", severity: "medium", object: "C:\\Build", first: from, last: to, count: 2, programs },
+      { fact: "service_installed", severity: "high", object: "ExampleService", first: from, last: to, count: 1 },
+    ];
+    return Response.json(result);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
+  const table = within(await screen.findByRole("table", { name: "Важное" }));
+  expect(screen.getByRole("heading", { name: "WS-WORKSPACE-001" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Сбор данных" })).toBeTruthy();
+  expect(table.getByText("ExampleService")).toBeTruthy();
+  expect(table.getByText("Впервые замечены программы в папке (2)")).toBeTruthy();
+  fireEvent.click(table.getByText("C:\\Build"));
+  for (const path of programs) expect(screen.getByText(path)).toBeTruthy();
+});
+
 it("shows shared logon facts on an Important group", async () => {
   setLocale("ru");
   const respond = vi.mocked(fetch).getMockImplementation()!;
@@ -293,6 +318,17 @@ async function openInstalledSoftware() {
 }
 
 const installedSoftwareTable = () => screen.findByRole("table", { name: "Installed software" });
+
+it("keeps unresolved profile identifiers out of software changes", async () => {
+  setLocale("en");
+  mockSoftware({ profileName: profileScope.slice(5) });
+  mount();
+  await openInstalledSoftware();
+  await installedSoftwareTable();
+  fireEvent.click(screen.getByRole("radio", { name: "Changes" }));
+  const table = await installedSoftwareTable();
+  expect(table.textContent).not.toContain("S-1-5-21-");
+});
 
 it("shows the workstation account name in the software area and area filter", async () => {
   setLocale("ru");

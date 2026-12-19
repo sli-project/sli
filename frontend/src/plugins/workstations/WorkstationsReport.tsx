@@ -243,11 +243,12 @@ export function WorkstationsReport({
   const values = useMemo(() => filterValues(activeSearch, timeZone), [activeSearch.toString(), timeZone]);
   const domainFilter = selectedDomain(activeSearch.toString());
   const controlsPeriod = controlsPeriodFromPreset((values.period as { preset?: string } | undefined)?.preset);
-  const controlsQueryKey = [WORKSTATIONS_KEY, session, "controls", domainFilter ?? "", controlsPeriod];
+  const collection = String(values.collection ?? "all");
+  const controlsQueryKey = [WORKSTATIONS_KEY, session, "controls", domainFilter ?? "", controlsPeriod, collection];
 
   const controlsQuery = useQuery({
     queryKey: controlsQueryKey,
-    queryFn: ({ signal }) => fetchWorkstationControls(domainFilter, controlsPeriod, signal),
+    queryFn: ({ signal }) => fetchWorkstationControls(domainFilter, controlsPeriod, signal, collection),
     enabled: allowed && !stationId,
     retry: false,
     refetchOnWindowFocus: false,
@@ -734,7 +735,7 @@ export function WorkstationsReport({
     <div ref={setReport} className="sli-workstations">
       <ReportLayout
         title={t("workstations.overview.title")}
-        state={state}
+        state={state === "empty" && params && result ? "ok" : state}
         metrics={
           !denied ? (
             <WorkstationNocStrip

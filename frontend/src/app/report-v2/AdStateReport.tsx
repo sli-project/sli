@@ -1,5 +1,5 @@
 import { Select } from "../../design-system/Select";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useQueries } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto } from "../../api/report-v2-types";
@@ -85,6 +85,7 @@ function valueText(item: Row): string {
     case "dc.connectivity": if (value === "passed") return copy("responding"); break;
     case "dc.services": if (value === "passed" || value === "failed") return copy(value === "passed" ? "running" : "service_check_failed"); break;
     case "dc.sysvol": case "dc.netlogon": if (value === "passed" || value === "failed") return copy(value === "passed" ? "accessible" : "share_check_failed"); break;
+    case "domain.krbtgt": return number === null ? EMPTY_VALUE : quantity("days", number);
     case "password.minimum_length": return number === null ? EMPTY_VALUE : quantity("characters", number);
     case "password.history_length": return number === null ? EMPTY_VALUE : quantity("passwords", number);
     case "password.lockout_threshold": return number === 0 ? copy("disabled") : number === null ? EMPTY_VALUE : quantity("attempts", number);
@@ -118,7 +119,7 @@ function RequirementSource({ source, alternative = false }: { source: unknown; a
   const { title, url, excerpt } = source as Row;
   if (typeof url !== "string" || !url.startsWith("https://") || typeof title !== "string" || typeof excerpt !== "string") return null;
   const quote = getLocale() === "ru" ? adRequirementExcerptTranslations.get(excerpt) : excerpt;
-  const link = <a className="sli-ds-link" href={url} target="_blank" rel="noopener noreferrer">{title}</a>;
+  const link = <a className="sli-ds-link-button" href={url} target="_blank" rel="noopener noreferrer">{title}</a>;
   return <div className="sli-ds-muted">
     {alternative ? <>{link}{" · "}</> : <>{link}<br/></>}
     {quote ? <>«{quote}»</> : null}
@@ -134,7 +135,7 @@ function CheckPanel({ row, close, inline }: { row: Row; inline: boolean; close: 
   returnUrl.searchParams.set("row_id", id(row));
   const sectionHeading = { margin: "0 0 var(--sli-space-1)", color: "var(--sli-text-muted)", fontSize: "var(--sli-text-sm)" };
   return <DetailDrawer open inline={inline} inlineDialog onClose={close} title={<><ResultSign row={row}/>{" "}{label(row)} · {name}</>}
-    footer={controller ? <a className="sli-ds-link" href={withReturnTo(`/app/entities/${controller}`, returnUrl.pathname + returnUrl.search)}>{copy("controller_card", { name })}</a> : undefined}>
+    footer={controller ? <a className="sli-ds-link-button" href={withReturnTo(`/app/entities/${controller}`, returnUrl.pathname + returnUrl.search)}>{copy("controller_card", { name })}</a> : undefined}>
     {status === "failed" && row.severity ? <SeverityBadge severity={row.severity}/> : null}
     {status === "failed" ? ([["finding", "what_found"], ["threat", "what_risk"], ["action", "what_action"]] as const).map(([field, heading]) => {
       const value = text(row[field]);
@@ -197,7 +198,8 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
   const start = page * pageSize;
   const pageRows = visible.slice(start, start + pageSize);
   const all = [{ value: "", label: copy("filter.all") }];
-  const totalFailed = rows.filter((row) => group(row) === "failed").length;
+  const failures = rows.filter((row) => group(row) === "failed");
+  const totalFailed = failures.length;
   const catSummary = categories
     .map((key) => {
       const items = rows.filter((row) => category(row) === key);
@@ -236,7 +238,23 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
   }
   const dcNodes = [...dcMap.values()].sort((a, b) => b.failCount - a.failCount || a.name.localeCompare(b.name));
   const dcFailed = dcNodes.reduce((sum, dc) => sum + dc.failCount, 0);
-  const topDeviations = rows.filter((row) => group(row) === "failed").slice(0, 3);
+  const matrix = useRef<HTMLDivElement>(null);
+  const [capacity, setCapacity] = useState(5);
+  useLayoutEffect(() => {
+    const list = matrix.current;
+    const first = list?.firstElementChild;
+    if (!list || !first || !totalFailed || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const gap = parseFloat(getComputedStyle(list).rowGap) || 0;
+      const height = first.getBoundingClientRect().height;
+      if (height) setCapacity(getComputedStyle(list).contain === "size"
+        ? Math.max(1, Math.floor((list.clientHeight + gap) / (height + gap))) : 5);
+    });
+    observer.observe(list);
+    observer.observe(first);
+    return () => observer.disconnect();
+  }, [totalFailed, failures[0]?.row_id]);
+  const topDeviations = failures.slice(0, capacity);
 
   return <>
     {rows.length > 0 ? (
@@ -294,15 +312,14 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
               );
             }) : <div className="sli-ds-muted">{t("flagship.ad.noControllers")}</div>}
           </div>
-          {dcNodes.length > 0 ? (
-            <div className="sli-ds-topo__foot">
-              <span>{t("flagship.ad.controllersHint")}</span>
-            </div>
-          ) : null}
         </section>
 
-        <FlagshipCard title={t("flagship.ad.topDeviations")} count={formatNumber(totalFailed)}>
-          <div className="sli-ds-matrix">
+        <FlagshipCard title={t("flagship.ad.topDeviations")} count={formatNumber(totalFailed)}
+          meta={totalFailed > capacity && <button type="button" className="sli-ds-link-button"
+            onClick={() => updateFilters({ result: "failed", category: "", objectType: "", query: "" })}>
+            {t("problems.queue.moreSources", { count: formatNumber(totalFailed - capacity) })}
+          </button>}>
+          <div ref={matrix} className="sli-ds-matrix sli-ds-matrix--fit">
             {topDeviations.length > 0 ? topDeviations.map((row) => (
               <button key={id(row)} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
                 aria-pressed={selectedId === id(row)}

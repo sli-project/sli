@@ -94,7 +94,7 @@ export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer
       const kindDesc =
         usb.event_kind === 6416 || usb.event_kind === 6423 || usb.event_kind === 6424
           ? t(eventKey)
-          : String(usb.event_kind);
+          : t("workstations.flagship.hwusb.kind_usb");
       const sev: SeverityLevel = usb.event_kind === 6423 ? "medium" : "low";
       list.push({
         id: `usb:${usb.event_id}`,
