@@ -44,7 +44,7 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
         if (action == "test")
         {
             await setup.RequestAsync("status", actor.Id, new(), ct);
-            var own = (await repository.SubscriptionsAsync(ct)).OfType<JsonObject>().FirstOrDefault(s => Self(s, actor.Id, "telegram") && s["enabled"]!.GetValue<bool>())
+            var own = (await repository.SetupSubscriptionsAsync("telegram", ct)).OfType<JsonObject>().FirstOrDefault(s => Self(s, actor.Id, "telegram") && s["enabled"]!.GetValue<bool>())
                 ?? throw new NotificationException("invalid_notification_channel_metadata");
             var job = await repository.EnqueueAsync(actor, own["id"]!.GetValue<string>(), Guid.NewGuid(), ct, channelAudit: true);
             return new JsonObject { ["job_id"] = job["id"]!.DeepClone(), ["state"] = job["state"]!.DeepClone() };
@@ -84,10 +84,14 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
         if (action == "chats") await repository.AuditSetupAsync(actor, "telegram", action, "completed", ct);
         if (action == "bind")
         {
-            var existing = (await repository.SubscriptionsAsync(ct)).OfType<JsonObject>().FirstOrDefault(s => Self(s, actor.Id, "telegram"));
-            var values = new JsonObject { ["recipient_user_id"] = actor.Id, ["channel"] = "telegram", ["enabled"] = true };
-            if (existing is not null) values["revision"] = existing["revision"]!.DeepClone();
-            await repository.SaveSubscriptionAsync(actor, existing?["id"]!.GetValue<string>(), values, ct, channelAudit: true);
+            var bindings = (await repository.SetupSubscriptionsAsync("telegram", ct)).OfType<JsonObject>().ToArray();
+            if (!bindings.Any(s => s["rule_id"] is not null))
+            {
+                var existing = bindings.FirstOrDefault(s => Self(s, actor.Id, "telegram"));
+                var values = new JsonObject { ["recipient_user_id"] = actor.Id, ["channel"] = "telegram", ["enabled"] = true };
+                if (existing is not null) values["revision"] = existing["revision"]!.DeepClone();
+                await repository.SaveSubscriptionAsync(actor, existing?["id"]!.GetValue<string>(), values, ct, channelAudit: true);
+            }
             await repository.TelegramChannelAsync(actor, enableAfterBinding, action, "completed", ct);
         }
         if (action == "status")
@@ -105,7 +109,7 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
         if (actor.Type != "session" || actor.Id <= 0) throw new NotificationException("notification_channels_access_denied", 403);
         try { NotificationInput.Keys(body, action == "status" ? [] : action == "save" ? ["host", "port", "username", "sender", "password", "recipients", "revision", "tls_mode", "enabled"] : ["invalid"]); }
         catch (NotificationException) { throw NotificationException.Setup("smtp_setup_invalid"); }
-        var subscriptions = (await repository.SubscriptionsAsync(ct)).OfType<JsonObject>().Where(s => s["channel"]!.GetValue<string>() == "smtp").ToArray();
+        var subscriptions = (await repository.SetupSubscriptionsAsync("smtp", ct)).OfType<JsonObject>().Where(s => s["channel"]!.GetValue<string>() == "smtp").ToArray();
         var allowed = subscriptions.Select(s => s["recipient_user_id"]!.GetValue<long>()).Append(actor.Id).ToHashSet();
         if (action == "status") return await repository.SmtpStatusAsync(async channel =>
         {
@@ -154,7 +158,7 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
             await recipients.RequireAsync(subscription["owner_user_id"]!.GetValue<long>(), ct);
         long revision = await repository.SmtpSaveAsync(actor, metadata, async () =>
         {
-            if (!subscriptions.Any(s => Self(s, actor.Id, "smtp")))
+            if (!subscriptions.Any(s => s["rule_id"] is not null || Self(s, actor.Id, "smtp")))
                 await repository.SaveSubscriptionAsync(actor, null, new JsonObject { ["recipient_user_id"] = actor.Id, ["channel"] = "smtp", ["enabled"] = true }, ct, channelAudit: true);
         }, async reserved =>
         {

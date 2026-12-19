@@ -46,6 +46,12 @@ internal static class AdReviewChecks
     internal static string? UserSeverity(string key, bool privileged) => key == "locked_out" && privileged
         ? "high" : Templates["users"]!.AsObject().TryGetPropertyValue(key, out var template) ? template.Text("severity") : null;
 
+    internal static string? ComputerSeverity(string code)
+    {
+        string key = code switch { "laps_expired" => "laps", "stale_activity" => "inactive_enabled", _ => code };
+        return Templates["computers"]?[key].Text("severity");
+    }
+
     static string? CheckTitle(string? key, bool english)
     {
         var templates = Templates["users"]!.AsObject();

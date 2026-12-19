@@ -302,7 +302,8 @@ internal static class HomePeriodSql
         with short_events as ({{source}})
         select e.id, e.time_created_utc as at, e.event_id,
                coalesce(nullif(e.method#>>'{$principals,SubjectUserName}',''),e.actor) as initiator,
-               coalesce(nullif(e.method#>>'{$principals,TargetUserName}',''),e.target,e.fields->>'SamAccountName') as name,
+               coalesce(case when e.event_id=5136 then nullif(nullif(e.fields->>'ObjectDN','-'),'') end,
+                        nullif(e.method#>>'{$principals,TargetUserName}',''),e.target,e.fields->>'SamAccountName') as name,
                case when e.event_id in (4728,4729,4732,4733,4756,4757)
                     then nullif(e.fields->>'MemberName','-')
                     when e.event_id=4738 then nullif(e.fields->>'UserPrincipalName','-') end as value

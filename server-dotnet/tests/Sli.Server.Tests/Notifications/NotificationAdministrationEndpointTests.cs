@@ -10,6 +10,27 @@ public sealed class NotificationAdministrationEndpointTests
 {
     private const string C = NotificationAdministrationEndpoints.Channels;
     private const string S = NotificationAdministrationEndpoints.Subscriptions;
+
+    [Theory]
+    [InlineData("GET", "")]
+    [InlineData("POST", "")]
+    [InlineData("POST", "/preview")]
+    [InlineData("POST", "/reorder")]
+    [InlineData("POST", "/" + NotificationRepositoryStub.SubscriptionId)]
+    [InlineData("POST", "/" + NotificationRepositoryStub.SubscriptionId + "/delete")]
+    public async Task Rule_routes_require_delivery_access(string method, string suffix)
+    {
+        await using var harness = new NotificationHarness();
+        string path = NotificationAdministrationEndpoints.Rules + suffix;
+        string? body = method == "GET" ? null : "{}";
+        using var response = await harness.Request(method, path, body);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("rules:" + suffix.TrimStart('/'), Assert.Single(harness.Repository.Operations));
+        harness.Deliveries = false;
+        using var denied = await harness.Request(method, path, body);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.Single(harness.Repository.Operations);
+    }
     public const string SmtpSave = """
         {"host":"mail.invalid","port":587,"username":"synthetic","sender":"sender@example.invalid","password":"synthetic-password",
          "recipients":[{"user_id":7,"mailbox":"recipient@example.invalid"}],"revision":1,"tls_mode":"starttls","enabled":true}
