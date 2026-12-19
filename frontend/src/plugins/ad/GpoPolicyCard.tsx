@@ -421,12 +421,15 @@ function CopyValue({ value, label = t("reports.gpo.copy") }: { value: string; la
   }}>{state === "ready" ? label : t(state === "copied" ? "reports.gpo.copied" : "reports.gpo.copy_failed")}</button>;
 }
 
+export const visibleChanges = (changes: Change[]) =>
+  changes.filter(change => change.object_type !== "gpo_setting" || !gpoSettingMetadata(change.name));
+
 export function PolicyChanges({ changes, settings = [], policyNames }: {
   changes: Change[]; settings?: Setting[]; policyNames?: Map<string, string>;
 }) {
   const byId = new Map(settings.map((setting) => [setting.id, setting]));
   const display = new Map(displaySettings(settings).map((setting) => [setting.id, setting]));
-  const displayed = changes.filter((change) => change.object_type !== "gpo_setting" || !gpoSettingMetadata(change.name)).map((change) => {
+  const displayed = visibleChanges(changes).map((change) => {
     const setting = change.object_type === "gpo_setting" ? byId.get(change.object_id) : undefined;
     const leaf = auditLeaf(setting?.setting_name, setting?.path, setting?.category, setting?.extension);
     if (!leaf) {

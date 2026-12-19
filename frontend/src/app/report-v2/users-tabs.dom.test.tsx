@@ -154,8 +154,8 @@ it("starts with account rows, filters by nonempty checks, and opens the filtered
 });
 
 it.each([
-  ["en", /^Data as of .*21.*2026/],
-  ["ru", /^Данные на .*21.*2026/],
+  ["en", /^AD data as of .*21.*2026/],
+  ["ru", /^Данные AD на .*21.*2026/],
 ] as const)("shows the collection time in the Users header in %s", async (locale, label) => {
   setLocale(locale);
   window.history.replaceState(null, "", "/app/report/ad.users.v2?tab=all&domain=8");
@@ -298,6 +298,19 @@ it.each(["ru", "en"] as const)("shows partial results without source warnings or
   expect(screen.queryByText("Полнота не подтверждена")).toBeNull();
 });
 
+it("uses all review accounts and SID-selected groups even on a single-row inventory page", async () => {
+  window.history.replaceState(null, "", "/app/report/ad.users.v2?tab=all");
+  mock(params => Response.json(params.get("tab") === "checks"
+    ? page("checks", { coverage: { population: 50, affected_objects: 7, tier0_accounts: 1,
+      tier0_groups: [{ name: "Renamed admins", count: 1 }] } })
+    : page("all", { items: [{ ...account(1), direct_groups: ["Interactive"] }] })));
+  show();
+  const groups = await screen.findByRole("heading", { name: t("flagship.users.privGroups") });
+  expect(groups.closest("section")?.textContent).toContain("Renamed admins · 1");
+  expect(groups.closest("section")?.textContent).not.toContain("Interactive");
+  expect(screen.getByRole("heading", { name: t("flagship.users.risks") }).closest("header")?.textContent).toContain("7");
+});
+
 it("filters all accounts on input and preserves and clears the search in the URL", async () => {
   window.history.replaceState(null, "", "/app/report/ad.users.v2?tab=all");
   mock((params) => Response.json(page("all", { items: params.has("q") ? [account(2)] : [account(1), account(2)] })));
@@ -305,7 +318,8 @@ it("filters all accounts on input and preserves and clears the search in the URL
   const search = screen.getByRole("searchbox", { name: "Поиск" });
   fireEvent.change(search, { target: { value: "synthetic-2" } });
   await waitFor(() => expect(screen.queryByRole("link", { name: "synthetic-1" })).toBeNull());
-  expect(calls.filter((params) => params.get("q") === "synthetic-2")).toHaveLength(1);
+  await waitFor(() => expect(calls.filter(params => params.get("q") === "synthetic-2")
+    .map(params => params.get("tab")).sort()).toEqual(["all", "checks"]));
   expect(new URLSearchParams(window.location.search).get("q")).toBe("synthetic-2");
   fireEvent.change(search, { target: { value: "" } });
   expect(await screen.findByRole("link", { name: "synthetic-1" })).toBeTruthy();
@@ -356,7 +370,7 @@ it("shows observed activity and nested privileges independently of direct groups
   show();
   const row = (await screen.findByRole("link", { name: "synthetic-1" })).closest("tr")!;
   expect(within(row).getByText("Отключена")).toBeTruthy();
-  expect(within(row).getByText(new RegExp(t("reports.ad.users.card.source_ad")))).toBeTruthy();
+  expect(within(row).queryByText(new RegExp(t("reports.ad.users.card.source_ad")))).toBeNull();
   expect(within(row).queryByText(/lastLogonTimestamp/)).toBeNull();
   expect(within(row).getByText("Server Operators через Tier1-Admins")).toBeTruthy();
   expect(within(row).getByText("Tier1-Admins")).toBeTruthy();

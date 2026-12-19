@@ -145,7 +145,7 @@ it("shows empty permission changes from a resource link without activity filters
   expect((mocks.data.mock.calls[0][1] as URLSearchParams).get("path")).toBe(path);
 });
 
-it("scopes Audit to servers and expands the grouped resources on demand", async () => {
+it("scopes Audit to servers and counts the disabled resources visible in the table", async () => {
   mocks.data.mockImplementation(async (key, params: URLSearchParams) => ({ ...result(key, params), items: [
     { id: "server", source_name: "fs.example.test", share_name: "Server share", source_kind: "server" },
     { id: "disabled-1", source_name: "fs.example.test", share_name: "Disabled share A", audit_state: "disabled", audit_reason: "policy_not_assigned" },
@@ -157,8 +157,7 @@ it("scopes Audit to servers and expands the grouped resources on demand", async 
   expect(screen.queryByRole("row", { name: /Workstation share/ })).toBeNull();
   expect(screen.queryByRole("columnheader", { name: t("file-audit.audit.last_batch") })).toBeNull();
   expect(screen.queryByRole("columnheader", { name: t("file-audit.audit.checked") })).toBeNull();
-  expect(screen.queryByRole("row", { name: /Disabled share/ })).toBeNull();
-  await userEvent.click(screen.getByRole("button", { name: t("file-audit.audit.show_disabled") }));
+  expect(screen.getByText(t("file-audit.audit.disabled_count", { count: "2" }))).toBeTruthy();
   expect(screen.getAllByRole("row", { name: /Disabled share/ })).toHaveLength(2);
   expect(screen.getByRole("columnheader", { name: t("systemStatus.computer") })).toBeTruthy();
 });
