@@ -255,7 +255,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             if (autoCloseIncomplete) wait = Math.Min(wait, 300);
             // Queue-only cycles must also wake for the next full cycle when it falls between polls.
             if (nextFullCycle > ended) wait = Math.Min(wait, (int)Math.Ceiling((nextFullCycle - ended).TotalSeconds));
-            await session.HeartbeatAsync(status == "ok" ? result["warning_reason"] is null ? "idle" : "warning" : status,
+            await TryHeartbeatAsync(status == "ok" ? result["warning_reason"] is null ? "idle" : "warning" : status,
                 status == "failed" ? "error" : "sleep", wait, result, ct);
             if (options.Once) return status is "ok" or "disabled" or "partial" ? 0 : 2;
             if (wait > 0)
@@ -307,6 +307,19 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             // Retention and disk measurements continue if the ingest aggregate is unavailable.
         }
     }
+    // A heartbeat opens its own connection, and a failure there says nothing about the pass.
+    // Retention goes on and the next tick reports again; if failures persist, the stale
+    // heartbeat itself marks the service as not ready.
+    async Task<bool> TryHeartbeatAsync(string status, string phase, int interval, JsonObject details, CancellationToken ct)
+    {
+        try { await session.HeartbeatAsync(status, phase, interval, details, ct); return true; }
+        catch (Exception error) when (!ct.IsCancellationRequested)
+        {
+            Console.Error.WriteLine("storage_lifecycle_heartbeat_failed:" + error.GetType().Name + ":" +
+                (error.InnerException?.GetType().Name ?? "-") + ":" + LifecycleJson.Failure(error));
+            return false;
+        }
+    }
     async Task PulseAsync(int interval, CancellationToken ct)
     {
         JsonObject? published = null;
@@ -318,8 +331,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                 var current = Volatile.Read(ref confirmedProgress);
                 if (current is null || JsonNode.DeepEquals(published, current)) continue;
                 string status = current["warning_reason"] is null ? "running" : "warning";
-                await session.HeartbeatAsync(status, "processing", interval, current, ct);
-                published = current;
+                if (await TryHeartbeatAsync(status, "processing", interval, current, ct)) published = current;
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
