@@ -107,6 +107,22 @@ url = ch.public_url
 
 
 def command(argv, *, code, cwd=None, env=None, timeout=120):
+    if code == 'native_setup_tls_refresh_failed':
+        # Forward lock progress immediately, never raw child diagnostics.
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              encoding='utf-8', errors='replace', cwd=cwd, env=env) as process:
+            result = ''
+            for line in process.stdout:
+                line = line.strip()
+                pid = re.search(r'PID ([0-9]+)', line)
+                if pid and line == host.administrative_wait_message(pid[1]):
+                    print(line, flush=True)
+                elif re.fullmatch(r'native_[a-z_]{1,100}', line):
+                    code = line
+                elif line in {'current', 'renewed', 'staged', 'switched'}:
+                    result = line
+            require(process.wait() == 0 and result, code)
+            return result
     if argv[:2] == ['/usr/sbin/sli-native-install', 'configure']:
         operation = install.operations()
         watch = install.setup_watch()
@@ -529,15 +545,15 @@ def configure(args):
         command(['/usr/sbin/sli-native-install', 'configure', release],
                 code='native_setup_install_failed', cwd=root, env=env)
     else:
-        with host.administrative_lock():
+        with host.administrative_lock(wait=True):
             machine.receipt()
         receipt = json.loads(install.trusted(install.STATE / 'package-install.json'))
         require(receipt.get('site_sha256') == install.site_digest(site), 'native_setup_configuration_conflict')
         if receipt.get('status') == 'configured':
             result = command([python, '-B', '-c',
-                              'import sys; from deploy.linux.native_install import refresh_live_tls; '
-                              'print(refresh_live_tls(aliases=sys.argv[1:]))', *aliases],
-                             code='native_setup_tls_renewal_failed', cwd=root, env=env, timeout=None).strip()
+                              'import sys; from deploy.linux.native_install import refresh_live_tls_command; '
+                              'refresh_live_tls_command(sys.argv[1:])', *aliases],
+                             code='native_setup_tls_refresh_failed', cwd=root, env=env, timeout=None).strip()
             if result == 'staged':
                 print(SetupMenu().text(install.TLS_ROLLOVER_NOTICE,
                       'Сервер перейдёт на обновляемый сертификат, когда все агенты подтвердят новый '
