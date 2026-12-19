@@ -2,8 +2,8 @@
 
 | Status | Threats |
 | --- | ---: |
-| Verified in the lab | 29 |
-| In product, unverified | 144 |
+| Verified in the lab | 38 |
+| In product, unverified | 135 |
 | Partial | 32 |
 | Not covered | 1 |
 
@@ -38,7 +38,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | --- | --- | --- | --- | --- |
 | Kerberoasting<br>T1558.003 | An account requested tickets for many services<br>`qw.kerberoasting`<br>Events 4769<br>Successful RC4 requests for distinct services. | DC Security | In product, unverified | — |
 | AS-REP roasting<br>T1558.004 | Ticket requested for an account without pre-authentication<br>`qw.asrep-roasting`<br>Events 4768<br>Success with PreAuthType 0. | DC Security | In product, unverified | — |
-| Kerberos pre-authentication disabled<br>T1558.004 | Kerberos pre-authentication is disabled on an account<br>`qw.ad-preauth-disabled`<br>`users.kerberos_no_preauth`, `user.kerberos_no_preauth`<br>`userAccountControl` | AD snapshot | In product, unverified | — |
+| Kerberos pre-authentication disabled<br>T1558.004 | Kerberos pre-authentication is disabled on an account<br>`qw.ad-preauth-disabled`<br>`users.kerberos_no_preauth`, `user.kerberos_no_preauth`<br>`userAccountControl` | AD snapshot | Verified in the lab<br>2026-12-19, round 13<br>The AD check identified the account with Kerberos pre-authentication disabled. A finding was raised for the rule. | — |
 | Forged Kerberos ticket (Golden Ticket)<br>T1558.001 | Possible forged Kerberos ticket<br>`qw.golden-ticket`, `qw.golden-ticket-encryption`, `qw.golden-ticket-sid`<br>Events 4768, 4769, 4624<br>`objectSid`, `sAMAccountName`, `msDS-SupportedEncryptionTypes`<br>All DCs must report. No TGT in 10 hours, RC4 with AES-only DCs, or a Kerberos sign-in name that disagrees with its SID. | DC Security, AD snapshot | Partial | The RC4 check needs msDS-SupportedEncryptionTypes for every DC. The computer collector does not request this attribute. |
 | Forged service ticket (Silver Ticket)<br>T1558.002 | — | Workstation | Not covered | No validation against service-side logons. |
 | Overpass-the-hash<br>T1550.002 | Successful Overpass the Hash Attempt<br>Sigma `192a0330-c20b-4356-90b6-7b7049ae0b87`<br>Events 4624 | DC Security | Partial | Sigma matches a logon pattern. It cannot establish how the ticket was obtained. |
@@ -65,12 +65,12 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Possible theft of the domain DPAPI backup key<br>T1555 | Domain DPAPI backup key was read<br>`qw.dc-dpapi-backup-key`<br>Events 4662<br>A read of the object does not establish theft of the key. | DC Security | Verified in the lab<br>2026-12-17<br>Reading only the metadata of the domain DPAPI backup key produced two 4662 events and a high-severity problem in SLI. | — |
 | DPAPI backup or recovery attempts | DPAPI<br>`ad.infrastructure`<br>Events 4692, 4693 | DC Security | Partial | Hourly counts only. Actor and target are unavailable. |
 | New account immediately added to administrators<br>T1136.002, T1098.007 | New account added to an administrators group shortly after creation<br>`qw.new-account-admin`<br>Events 4720, 4728, 4732, 4756 | DC Security | Verified in the lab<br>2026-12-18, round 5<br>New account added to Domain Admins. | — |
-| New privileged group member<br>T1098.007 | An account was added to an administrators group<br>`qw.privileged-group-addition`, `security.privileged_group_member_added`<br>`users.new_privileged`<br>Events 4728, 4732, 4756<br>`member` | DC Security, AD snapshot | In product, unverified | — |
-| Brief membership in a monitored group<br>T1098.007 | Brief membership in monitored groups<br>`user.temporary_membership`<br>Events 4728, 4729, 4732, 4733, 4756, 4757 | DC Security | In product, unverified | — |
+| New privileged group member<br>T1098.007 | An account was added to an administrators group<br>`qw.privileged-group-addition`, `security.privileged_group_member_added`<br>`users.new_privileged`<br>Events 4728, 4732, 4756<br>`member` | DC Security, AD snapshot | Verified in the lab<br>2026-12-19, round 13<br>The journal and AD report showed membership added to three privileged groups. | — |
+| Brief membership in a monitored group<br>T1098.007 | Brief membership in monitored groups<br>`user.temporary_membership`<br>Events 4728, 4729, 4732, 4733, 4756, 4757 | DC Security | Verified in the lab<br>2026-12-19, round 13<br>Three temporary memberships matched the corresponding addition and removal events and initiator SIDs. | — |
 | Group Policy changed or misused<br>T1484.001 | Domain changes / Group policies<br>`security.events.chains`, `ad.gpo.v2`<br>Events 5136, 5137, 5141<br>`gPLink`, `gPOptions`, `versionNumber` | DC Security, AD snapshot | Partial | Domain changes showed GPO creation and deletion (5137 and 5141) by identifier only, without the policy name or a verdict on malicious intent. |
 | LAPS password read<br>T1552 | LAPS password read<br>`qw.dc-laps-read`<br>Events 4662<br>`ms-Mcs-AdmPwd`, `msLAPS-Password`<br>One alert per reader and DC per five-minute window. | DC Security | Partial | Requires successful Directory Service Access auditing and a success SACL for Read Property / Control Access on the LAPS password attributes of computer objects. SLI does not set this SACL. |
-| Account password reset attempt<br>T1098 | Domain changes<br>`security.events.chains`<br>Events 4724 | DC Security | In product, unverified | — |
-| Account deleted<br>T1531 | Domain changes<br>`security.events.chains`<br>Events 4726 | DC Security | Verified in the lab<br>2026-12-15<br>After 12 test accounts were deleted, Domain changes showed all 12 Windows 4726 events. | — |
+| Account password reset attempt<br>T1098 | Domain changes<br>`security.events.chains`<br>Events 4724 | DC Security | Verified in the lab<br>2026-12-19, round 13<br>Event 4724 identified the initiator and target of the password reset attempt. | — |
+| Account deleted<br>T1531 | Domain changes<br>`security.events.chains`<br>Events 4726 | DC Security | Verified in the lab<br>2026-12-19, round 13<br>After 12 test accounts were deleted, Domain changes showed all 12 Windows 4726 events. The journal showed the deleted account and initiator in 4726. | — |
 | PowerShell Request to Replicate All AD Accounts<br>T1003.006 | PowerShell Request to Replicate All AD Accounts<br>Sigma `060c3ef1-fd0a-4091-bf46-e7d625f60b73`<br>Events 4104 | Other DC logs | In product, unverified | — |
 
 ## Active Directory Certificate Services
@@ -103,18 +103,18 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | New ADWS client or burst of connections | New ADWS client on controller …<br>`qw.dc-adws-client`<br>Events 5156 | DC Security | In product, unverified | — |
 | Attempt to reset the recovery administrator password<br>T1098 | DSRM administrator password reset attempted<br>`qw.dc-dsrm-password`<br>Events 4794 | DC Security | Verified in the lab<br>2026-12-14<br>A recovery administrator password reset attempt generated event 4794 and a high-severity problem on Home. | — |
 | Windows log other than Security cleared<br>T1685.005 | Windows event log cleared<br>`qw.dc-log-cleared`<br>Events 104 | Other DC logs | Verified in the lab<br>2026-12-14<br>Clearing the System log generated event 104 and a high-severity log clearing problem on Home. | — |
-| Scheduled task changed<br>T1053.005 | Scheduled task updated<br>`qw.dc-task-updated`<br>Events 4702 | DC Security | Verified in the lab<br>2026-12-19<br>The Problems queue combined 38 findings for scheduled task changes (4702) into one group. | — |
+| Scheduled task changed<br>T1053.005 | Scheduled task updated<br>`qw.dc-task-updated`<br>Events 4702 | DC Security | Verified in the lab<br>2026-12-19, round 13<br>The Problems queue combined 38 findings for scheduled task changes (4702) into one group. Event 4702 and the finding identified the updated task. | — |
 | Security log full | Security log full<br>`qw.dc-security-log-full`<br>Events 1104 | DC Security | In product, unverified | — |
 | Event logging failed | Event logging service error<br>`qw.dc-eventlog-error`<br>Events 1108 | DC Security | In product, unverified | — |
 | Audit records lost | Audit records lost<br>`qw.dc-audit-loss`<br>Events 4612 | DC Security | In product, unverified | — |
 | Audit resumed after a failure | Recovery after audit failure<br>`qw.dc-audit-recovery`<br>Events 4621 | DC Security | In product, unverified | — |
 | Shutdown on audit failure disabled<br>T1685 | CrashOnAuditFail disabled<br>`qw.dc-audit-fail-disabled`<br>Events 4906 | DC Security | Verified in the lab<br>2026-12-14<br>Turning off shutdown on audit failure generated two 4906 events and a high-severity problem on Home. | — |
-| User right granted<br>T1098 | User right assigned<br>`qw.dc-right-assigned`<br>Events 4704 | DC Security | Verified in the lab<br>2026-12-15<br>Granting a user right generated event 4704 and a high-severity problem on Home. | — |
-| User right removed | User right removed<br>`qw.dc-right-removed`<br>Events 4705 | DC Security | Verified in the lab<br>2026-12-15<br>Revoking a user right generated event 4705 and a high-severity problem on Home. | — |
+| User right granted<br>T1098 | User right assigned<br>`qw.dc-right-assigned`<br>Events 4704 | DC Security | Verified in the lab<br>2026-12-19, round 13<br>Granting a user right generated event 4704 and a high-severity problem on Home. The journal showed the initiator, recipient and SeTimeZonePrivilege in 4704. | — |
+| User right removed | User right removed<br>`qw.dc-right-removed`<br>Events 4705 | DC Security | Verified in the lab<br>2026-12-19, round 13<br>Revoking a user right generated event 4705 and a high-severity problem on Home. The journal showed the initiator, recipient and SeTimeZonePrivilege in 4705. | — |
 | Trusted forest entry added<br>T1484.002 | Trusted forest entry added<br>`qw.dc-forest-entry-added`<br>Events 4865 | DC Security | In product, unverified | — |
 | Trusted forest entry removed<br>T1484.002 | Trusted forest entry removed<br>`qw.dc-forest-entry-removed`<br>Events 4866 | DC Security | In product, unverified | — |
 | Trusted forest entry changed<br>T1484.002 | Trusted forest entry changed<br>`qw.dc-forest-entry-changed`<br>Events 4867 | DC Security | In product, unverified | — |
-| Object auditing changed<br>T1685 | Object audit settings changed<br>`qw.dc-sacl-changed`<br>Events 4907 | DC Security | Verified in the lab<br>2026-12-15<br>Changing folder auditing generated two 4907 events and two high-severity problems on Home. | — |
+| Object auditing changed<br>T1685 | Object audit settings changed<br>`qw.dc-sacl-changed`<br>Events 4907 | DC Security | Verified in the lab<br>2026-12-19, round 13<br>Changing folder auditing generated two 4907 events and two high-severity problems on Home. Both 4907 events identified the folder and initiator. | — |
 | Per-user auditing changed<br>T1685 | Per-user audit policy changed<br>`qw.dc-user-audit-changed`<br>Events 4912 | DC Security | Verified in the lab<br>2026-12-14<br>Changing per-user audit settings generated two 4912 events and a high-severity problem on Home. | — |
 | System time changed | System clock changed<br>`qw.dc-time-changed`<br>Events 4616 | DC Security | Verified in the lab<br>2026-12-14<br>Changing the controller clock generated four 4616 events and a high-severity problem on Home. | — |
 | Scheduled Task with Signs of Kapeka<br>T1053.005 | Scheduled Task with Signs of Kapeka<br>Sigma `6c130acd-0adb-4545-bcc4-2e85d0883c9a`<br>Events 4698 | DC Security | In product, unverified | — |
@@ -168,16 +168,16 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Threat | How SLI sees it | Data needed | Status | Gap |
 | --- | --- | --- | --- | --- |
 | Enabled user inactive for over 90 days | Enabled account inactive over 90 days<br>`users.inactive_enabled`, `user.inactive_threshold`<br>`lastLogonTimestamp`, `userAccountControl` | AD snapshot | In product, unverified | — |
-| Inactive or disabled privileged account | Disabled or inactive privileged account<br>`users.inactive_privileged`, `ad_hardening.inactive_privileged`<br>`lastLogonTimestamp`, `userAccountControl`, `member` | AD snapshot | In product, unverified | — |
-| Password stored with reversible encryption | Reversible password encryption<br>`users.reversible_password`<br>`userAccountControl` | AD snapshot | In product, unverified | — |
-| Account does not require a password | Password not required<br>`users.password_not_required`, `user.password_not_required`<br>`userAccountControl` | AD snapshot | In product, unverified | — |
+| Inactive or disabled privileged account | Disabled or inactive privileged account<br>`users.inactive_privileged`, `ad_hardening.inactive_privileged`<br>`lastLogonTimestamp`, `userAccountControl`, `member` | AD snapshot | Verified in the lab<br>2026-12-19, round 13<br>The AD check identified a disabled privileged account. | — |
+| Password stored with reversible encryption | Reversible password encryption<br>`users.reversible_password`<br>`userAccountControl` | AD snapshot | Verified in the lab<br>2026-12-19, round 13<br>The AD check identified the account with reversible password encryption enabled. | — |
+| Account does not require a password | Password not required<br>`users.password_not_required`, `user.password_not_required`<br>`userAccountControl` | AD snapshot | Verified in the lab<br>2026-12-19, round 13<br>The AD check identified the account that did not require a password. | — |
 | Account locked out | Locked accounts<br>`users.locked_out`, `user.locked_out`<br>`lockoutTime` | AD snapshot | In product, unverified | — |
 | Password unchanged for over a year | Password older than one year<br>`users.old_password`, `user.password_age`<br>`pwdLastSet` | AD snapshot | In product, unverified | — |
-| Password never expires | Non-expiring password<br>`users.password_never_expires`, `user.password_never_expires`<br>`userAccountControl` | AD snapshot | In product, unverified | — |
+| Password never expires | Non-expiring password<br>`users.password_never_expires`, `user.password_never_expires`<br>`userAccountControl` | AD snapshot | Verified in the lab<br>2026-12-19, round 13<br>The AD check identified the account whose password never expires. | — |
 | Privileged password never expires | Non-expiring privileged password<br>`users.privileged_password_never_expires`, `ad_hardening.privileged_nonexpiring`, `user.privileged_password_never_expires`<br>`userAccountControl`, `member` | AD snapshot | In product, unverified | — |
 | Too many administrators | Administrative groups have too many members<br>`ad_hardening.admin_group_size`<br>`member` | AD snapshot | In product, unverified | — |
 | Service name on a user account | User accounts with SPNs<br>`ad_hardening.spn_users`<br>`servicePrincipalName` | AD snapshot | In product, unverified | — |
-| Service name on a privileged account | SPN on a privileged account<br>`users.spn_privileged`, `user.spn_privileged`<br>`servicePrincipalName`, `member` | AD snapshot | In product, unverified | — |
+| Service name on a privileged account | SPN on a privileged account<br>`users.spn_privileged`, `user.spn_privileged`<br>`servicePrincipalName`, `member` | AD snapshot | Verified in the lab<br>2026-12-19, round 13<br>The AD check found an SPN on a Domain Admins member. | — |
 | Service account supports RC4 without AES | Accounts with weak Kerberos encryption risk<br>`ad_hardening.rc4`<br>`msDS-SupportedEncryptionTypes`, `servicePrincipalName` | AD snapshot | In product, unverified | — |
 | Service password overdue for rotation | Service account passwords have not been rotated<br>`ad_hardening.old_service_password`, `user.spn_old_password`<br>`servicePrincipalName`, `pwdLastSet` | AD snapshot | In product, unverified | — |
 | Computer runs an unsupported OS | OS outside Microsoft support<br>`computers.unsupported_os`, `computer.unsupported_os`<br>`operatingSystem`, `operatingSystemVersion` | AD snapshot | In product, unverified | — |

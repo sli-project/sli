@@ -57,7 +57,7 @@ internal static class AdInventoryRows
     }
     public static void SecurityFacts(JsonObject user)
     {
-        foreach (var (field, bit) in new[] { ("passwordNotRequired", 0x20L), ("allowReversiblePasswordEncryption", 0x80L), ("passwordNeverExpires", 0x10000L), ("smartcardLogonRequired", 0x40000L), ("accountNotDelegated", 0x100000L), ("doesNotRequirePreAuth", 0x400000L) })
+        foreach (var (field, bit) in new[] { ("passwordNotRequired", 0x20L), ("allowReversiblePasswordEncryption", 0x80L), ("passwordNeverExpires", 0x10000L), ("smartcardLogonRequired", 0x40000L), ("accountNotDelegated", 0x100000L), ("doesNotRequirePreAuth", 0x400000L),("trustedForDelegation", 0x80000L),("trustedToAuthForDelegation", 0x1000000L),("useDesKeyOnly", 0x200000L) })
             if (user["userAccountControl"]?.ToString() is {} text && text.Length>0 && text.All(c=>c is >= '0' and <= '9') && long.TryParse(text, out long uac)) user[field] = (uac & bit) != 0;
             else user[field]=Bool(user[field]);
         user["servicePrincipalNames"] = Array(ServicePrincipalNames(user));
@@ -84,7 +84,7 @@ internal static class AdInventoryRows
             return (user["exactLastLogon"], "partial lastLogon across DCs");
         return stamp is not null ? (user["lastLogonTimestamp"], "lastLogonTimestamp") : (null, null);
     }
-    public static JsonObject User(JsonObject user, string? observed, JsonObject? policy=null, JsonObject? exceptions=null, bool includeDetails = true)
+    public static JsonObject User(JsonObject user, string? observed, JsonObject? policy=null, JsonObject? exceptions=null, bool includeDetails = true, bool english = false)
     {
         SecurityFacts(user); DateTimeOffset? time = observed is null ? null : DateTimeOffset.Parse(observed, CultureInfo.InvariantCulture); var row = new JsonObject();
         var map = new Dictionary<string, string> { ["id"] = "id", ["entity_id"] = "entityId", ["display_name"] = "displayName", ["sam"] = "samAccountName", ["upn"] = "userPrincipalName", ["enabled"] = "enabled", ["department"] = "department", ["company"] = "company", ["title"] = "title", ["ou"] = "ou", ["mail"] = "mail", ["admin_count"] = "adminCount", ["password_not_required"] = "passwordNotRequired", ["kerberos_no_preauth"] = "doesNotRequirePreAuth", ["reversible_encryption"] = "allowReversiblePasswordEncryption", ["smartcard_required"] = "smartcardLogonRequired", ["account_not_delegated"] = "accountNotDelegated", ["password_last_set"] = "passwordLastSet", ["password_never_expires"] = "passwordNeverExpires", ["created"] = "whenCreated", ["changed"] = "whenChanged", ["sid"] = "sid", ["guid"] = "objectGuid", ["dn"] = "distinguishedName", ["description"] = "description", ["spn"] = "servicePrincipalNames", ["employee_id"] = "employeeID", ["service_account_type"] = "serviceAccountType" };
@@ -97,7 +97,7 @@ internal static class AdInventoryRows
         row["effective_count"] = (user["memberships"]?["effective"] as JsonArray ?? []).Count;
         row["watch_groups"] = Array((user["memberships"]?["effective"] as JsonArray ?? []).Where(g => Bool(g?["watchGroup"]) == true).Select(g => g!.Text("name")));
         var activity = Activity(user); row["activity_at"] = Date(activity.Value) is {} stamp ? PythonIso(stamp):null; row["activity_source"] = activity.Source;
-        UserObservations(row, user, observed, policy ?? DefaultHygienePolicy, exceptions, includeDetails);
+        UserObservations(row, user, observed, policy ?? DefaultHygienePolicy, exceptions, includeDetails, english);
         return row;
     }
     static readonly JsonObject ReasonTemplates=AdV2Store.Resource("user-reasons");
@@ -135,7 +135,18 @@ internal static class AdInventoryRows
             evaluation["limitation"] = "lastLogonTimestamp — приблизительный реплицируемый атрибут; возможна задержка репликации. Это не доказательство отсутствия входов.";
         return evaluation;
     }
-    static void UserObservations(JsonObject row, JsonObject user, string? observed, JsonObject policy, JsonObject? exceptions, bool includeDetails)
+    static readonly (string Field, bool NeedsReason)[] AccountFlags =
+    [
+        ("passwordNeverExpires", false), ("passwordNotRequired", false), ("smartcardLogonRequired", false),
+        ("accountNotDelegated", false), ("doesNotRequirePreAuth", false),
+        ("allowReversiblePasswordEncryption", true), ("trustedForDelegation", true),
+        ("trustedToAuthForDelegation", true), ("useDesKeyOnly", true)
+    ];
+
+    internal static string FlagLabel(string field, bool english) =>
+        Sli.Server.Reporting.V2.ReportResult.Message("reports.ad.users.flag." + field, english).Text("text")!;
+
+    static void UserObservations(JsonObject row, JsonObject user, string? observed, JsonObject policy, JsonObject? exceptions, bool includeDetails, bool english)
     {
         string TextValue(JsonNode? value)=>value is null||string.IsNullOrWhiteSpace(value.ToString())?"—":value.ToString();
         var observations=new List<JsonObject>();
@@ -151,16 +162,24 @@ internal static class AdInventoryRows
             observations.Add(item);
             return item;
         }
-        var flags=new List<string>();var attention=new List<string>();
-        foreach(var (field,label) in new[]{("passwordNeverExpires","Пароль не истекает"),("passwordNotRequired","Пароль не требуется"),("smartcardLogonRequired","Требуется смарт-карта"),("accountNotDelegated","Учётная запись чувствительна, не делегируется"),("doesNotRequirePreAuth","Kerberos pre-authentication не требуется")})if(Bool(user[field])==true)flags.Add(label);
-        foreach(var (field,label) in new[]{("allowReversiblePasswordEncryption","Разрешено обратимое шифрование пароля"),("trustedForDelegation","TrustedForDelegation = true"),("trustedToAuthForDelegation","TrustedToAuthForDelegation = true"),("useDesKeyOnly","UseDESKeyOnly = true")})if(Bool(user[field])==true){flags.Add(label);attention.Add(label);}
+        var flags = new List<string>();
+        var attention = new List<string>();
+        // Expiry, password requirements and Kerberos pre-authentication already have individual reasons.
+        foreach (var (field, needsReason) in AccountFlags)
+        {
+            if (Bool(user[field]) != true) continue;
+            string label = FlagLabel(field, english);
+            flags.Add(label);
+            if (needsReason) attention.Add(label);
+        }
         if(Bool(user["lockedOut"])==true)Add("locked_out",evidence:$"Заблокирована; снимок: {observed}");
         if(Bool(row["account_expired"])==true)Add("account_expired",$"AccountExpirationDate: {TextValue(user["accountExpirationDate"])}",$"AccountExpirationDate = {TextValue(user["accountExpirationDate"])}; снимок = {observed}");
         if(Bool(user["passwordExpired"])==true||Date(user["passwordExpiry"]) is {} expiry&&expiry<Date(JsonValue.Create(observed)))Add("password_expired",Bool(user["passwordExpired"])==true?"PasswordExpired = true":$"Истечение: {TextValue(user["passwordExpiry"])}",$"PasswordExpired = {(Bool(user["passwordExpired"])==true?"True":"False")}; вычисленная дата = {TextValue(user["passwordExpiry"])}");
         if (attention.Count > 0)
         {
-            string? text = includeDetails ? string.Join("; ", attention) : null;
+            string text = string.Join("; ", attention);
             var item = Add("sensitive_uac_flag", text, text);
+            item["label"] = text;
             if (includeDetails) item["flags"] = Array(attention);
         }
         var hygiene = Hygiene(user, observed, policy, includeDetails);
