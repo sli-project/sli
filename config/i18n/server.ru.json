@@ -895,6 +895,8 @@
   "notifications.message.system.worker_failed": "Служба не работает",
   "notifications.message.system.notification_counter_unreadable": "Не удалось прочитать счётчик потерянных уведомлений",
   "notifications.message.system.backup_failed": "Резервная копия не создана",
+  "notifications.message.system.update_failed": "Обновление не прошло",
+  "notifications.message.system.update_available": "Доступна новая версия",
   "backupRuns.missed": "пропущен запуск по расписанию",
   "backupRuns.generic": "ошибка резервного копирования",
   "backupRuns.upgrade": "идёт обновление",

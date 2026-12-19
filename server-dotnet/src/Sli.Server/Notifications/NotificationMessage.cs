@@ -31,6 +31,8 @@ public static class NotificationMessage
                 "worker_failed" => M("system.worker_failed"),
                 "notification_counter_unreadable" => M("system.notification_counter_unreadable"),
                 "backup_failed" => M("system.backup_failed"),
+                "update_failed" => M("system.update_failed"),
+                "update_available" => M("system.update_available"),
                 "disk_full" => M("system.disk_full"),
                 "disk_forecast" => M("system.disk_forecast"),
                 _ => throw new FormatException()
