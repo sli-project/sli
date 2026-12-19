@@ -21,7 +21,7 @@ internal static class SemanticProducerBackfill
              where c.runtime_mode=$1 and c.processor_version=$2),'{[1,)}'::int8multirange),$3) pending(id)
         order by pending.id limit $3
         """;
-    internal static async Task<JsonObject> RunAsync(NpgsqlConnection db,string mode,int batch,CancellationToken ct)
+    internal static async Task<JsonObject> RunAsync(NpgsqlConnection db,string mode,int batch,CancellationToken ct, bool? liveOnly = null)
     {
         if(batch is <1 or >WindowSize)throw new ArgumentOutOfRangeException(nameof(batch));
         ct.ThrowIfCancellationRequested();
@@ -38,13 +38,13 @@ internal static class SemanticProducerBackfill
             int queued=await SemanticProducer.Enqueue(session,selection.Jobs,ct,live);
             // Retention locks outbox before coverage. Enqueue skips INSERT for
             // an empty job set, but history may still insert in this transaction.
-            if(live && selection.Jobs.Length==0 && ids.Length<page)
+            if(live && liveOnly is null && selection.Jobs.Length==0 && ids.Length<page)
                 await session.ExecuteAsync("lock table public.semantic_processing_outbox in row exclusive mode",ct);
             await SemanticProducer.RecordDecisions(session,ids,mode,ct);
             return (ids.Length,queued);
         }
-        var live=await Produce(LiveSelectionSql,Math.Max(1,page-1),live:true);
-        var history=await Produce(SelectionSql,page-live.Scanned,live:false);
+        var live = liveOnly == false ? default : await Produce(LiveSelectionSql,Math.Max(1,page-1),live:true);
+        var history = liveOnly == true ? default : await Produce(SelectionSql,page-live.Scanned,live:false);
         // A maximum is progress telemetry only. Discovery retains all
         // undecided IDs, including lower IDs committed by parallel importers.
         var progress=(await session.QueryAsync("""
