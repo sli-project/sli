@@ -107,6 +107,9 @@ function renderDateTime(value: DateTimeValue, timeZone: DisplayTimeZone, options
 export const formatDate = (value: string | Date | null | undefined, timeZone: DisplayTimeZone | undefined = "browser") =>
   formatDateTime(value, timeZone, { withTime: false });
 
+export const formatLongUtcDate = (instant: Date): string =>
+  new Intl.DateTimeFormat(intlLocale(), { dateStyle: "long", timeZone: "UTC" }).format(instant);
+
 /** Compact timestamp for report tables, using the selected zone's calendar day. */
 export function formatTableTime(value: string | Date | null | undefined, timeZone: DisplayTimeZone = "browser"): string {
   const clock = formatDateTime(value, timeZone, { timeOnly: true, seconds: true });

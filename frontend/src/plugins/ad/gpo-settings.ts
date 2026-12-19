@@ -1,5 +1,6 @@
 import { setting_presentation as settingPresentation } from "../../../../server-dotnet/src/Sli.Server/Gpo/declaration.json";
 import { getLocale, t, type MessageKey } from "../../i18n";
+import { formatLongUtcDate } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { auditMode, auditPath, auditSubcategory } from "./gpo-audit-setting";
 
@@ -89,7 +90,7 @@ function formatValue(value?: string, format?: DisplayFormat): string | undefined
     return t(flag === "true" ? "entities.profile.yes" : "entities.profile.no");
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value))) {
     if (value.startsWith("9999-12-31")) return t("reports.values.never");
-    return new Intl.DateTimeFormat(getLocale(), { dateStyle: "long", timeZone: "UTC" }).format(new Date(value));
+    return formatLongUtcDate(new Date(value));
   }
   if ((format === "flag" || format === "inverted") && /^(true|false|0|1)$/.test(flag)) {
     const enabled = (flag === "true" || flag === "1") !== (format === "inverted");

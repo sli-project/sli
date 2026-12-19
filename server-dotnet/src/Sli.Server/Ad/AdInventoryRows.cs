@@ -246,9 +246,10 @@ internal static class AdInventoryRows
         row["user_account_control"] = uac;
         long primaryGroup = ComputerUac(raw["primaryGroupID"] ?? raw["primaryGroupId"] ?? raw["primary_group_id"]) ?? 0;
         if (primaryGroup == 0) primaryGroup = directory.Int("primary_group_id");
+        // Member servers and workstations share the WORKSTATION_TRUST_ACCOUNT flag.
         string type = AdComputerPosture.IsDomainController(raw, uac) || primaryGroup is 516 or 521 ? "domain_controller" : collectedRole ??
             (os?.Contains("server", StringComparison.OrdinalIgnoreCase) == true ? "server" :
-             os?.Contains("windows", StringComparison.OrdinalIgnoreCase) == true || (uac.GetValueOrDefault() & 4096) != 0 ? "workstation" : "unknown");
+             os?.Contains("windows", StringComparison.OrdinalIgnoreCase) == true ? "workstation" : "unknown");
         bool? enabled = directoryUac is > 0 ? (directoryUac.Value & 2) == 0
             : Bool(raw["enabled"]) ?? (uac is > 0 ? (uac.Value & 2) == 0 : null);
         row["enabled"] = enabled;

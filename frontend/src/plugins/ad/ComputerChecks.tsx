@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { ReportState } from "../../app/report-v2/ReportState";
+import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
 import { Button, DataTable, type TableColumn } from "../../design-system";
@@ -16,7 +17,7 @@ type ComputerPreview = Row & { name: string | null; domain_name: string | null; 
 type Check = {
   key: string; title: string; severity: string; status: string | null;
   total: number | null; newCount: number | null; remaining: number;
-  why: string | null; action: string | null; observed: string | null; actor: string | null;
+  why: string | null; action: string | null; actor: string | null;
   objects: ComputerPreview[];
 };
 const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim().slice(0, 512) : null;
@@ -30,15 +31,18 @@ export function computerRole(value: unknown) {
 }
 
 /** Only saved agent facts enter this view model; null counts are never zero. */
-function checkModel(row: Row): Check {
+function checkModel(row: Row, timeZone: string): Check {
   const change = row.change && typeof row.change === "object" ? row.change as Row : {};
+  const observed = text(row.last_seen_utc);
   return {
     key: text(row.key) ?? String(row.id), title: text(row.title) ?? t("table.noValue"),
     severity: text(row.severity) ?? "unknown",
-    status: text(row.status_text) ?? (row.status === "no_comparison" ? t("reports.ad.checks.status.no_comparison") : null),
+    status: row.status === "no_comparison" && observed
+      ? formatDateTime(observed, timeZone)
+      : text(row.status_text) ?? (row.status === "no_comparison" ? t("reports.ad.checks.status.no_comparison") : null),
     total: count(row.total), newCount: count(row.new_count),
     remaining: count(row.remaining_objects) ?? 0,
-    why: text(row.why), action: text(row.action), observed: text(row.last_seen_utc), actor: text(change.actor),
+    why: text(row.why), action: text(row.action), actor: text(change.actor),
     objects: (Array.isArray(row.objects) ? row.objects : []).filter((obj): obj is Row => Boolean(obj) && typeof obj === "object")
       .map(computerPreview),
   };
@@ -106,7 +110,8 @@ function CheckObjects({ check, onSelect, params, entityHref }: {
 export function ComputerChecks({ result, onSelect, params, entityHref }: {
   result?: ReportResultDto; onSelect: (row: Row) => void; params: string; entityHref?: (row: Row) => string | null;
 }) {
-  const checks = (result?.items ?? []).filter((row) => row.section !== "not_evaluated").map(checkModel)
+  const { timeZone } = useTimeZone();
+  const checks = (result?.items ?? []).filter((row) => row.section !== "not_evaluated").map((row) => checkModel(row, timeZone))
     .filter((check) => check.total !== 0 && (check.total !== null || check.newCount !== null));
   if (!checks.length) {
     if (!result || !["ok", "empty", "not_collected", "partial", "stale", "processing"].includes(result.state)) return null;
