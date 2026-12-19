@@ -910,6 +910,8 @@
     "config/postgres_migrations/673_action_journal.sql": "5abdd3464ffaabace66e33db7c57422728d964f72a4bc8259fb9cebe1340e919",
     "config/postgres_migrations/678_t109_unseen_before_proof.rollback.sql": "71d60c0005921796de7776ebc65f495d63a26a6e4a8cceb732f1edb918309ecd",
     "config/postgres_migrations/678_t109_unseen_before_proof.sql": "8c71583947b75871d7cf80f832a7754f0af81ed8338e1732b046124980392432",
+    "config/postgres_migrations/681_notification_rules.rollback.sql": "8b2b6fcc15c293f8ff7e464f776e5c2d2639e816d28fd477e7e2f78f655605a2",
+    "config/postgres_migrations/681_notification_rules.sql": "ced0ee619078ef0707a1015d6602b3a51fdff7b68d65fd1ea74f99e57c165dee",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
