@@ -304,7 +304,8 @@ internal sealed partial class SemanticProduction
                 "target_entity" when rule is "semantic.qw.agent-tamper" or "semantic.qw.dc-adws-client" => "host",
                 "target_entity" when rule == "semantic.qw.dc-log-cleared" => "log_source",
                 "target_entity" when rule == "semantic.qw.dc-task-updated" => "scheduled_task",
-                "target_entity" when rule is "semantic.qw.dc-sacl-changed" or "semantic.qw.dc-dpapi-backup-key" => "object",
+                "target_entity" when rule is "semantic.qw.dc-sacl-changed" or "semantic.qw.dc-dpapi-backup-key"
+                    or "semantic.qw.dc-shadow-credentials" or "semantic.qw.dc-adminsdholder" or "semantic.qw.dc-laps-read" => "object",
                 "target_entity" when rule.StartsWith("semantic.qw.dc-forest-entry-", StringComparison.Ordinal) => "forest",
                 "source_ip" => "ip",
                 "container_entity" => "group",

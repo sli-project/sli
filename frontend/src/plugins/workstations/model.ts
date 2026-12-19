@@ -29,6 +29,19 @@ export function stationOS(name: string | null, version: string | null) {
     version: numeric ? `${numeric[1]} (${numeric[2] ?? numeric[3]})` : version,
   };
 }
+export function fleetOS(name: string | null, version: string | null) {
+  const os = stationOS(name, version);
+  const windows = os.name?.match(/^(?:Microsoft\s+)?Windows (10|11)\b/i);
+  if (!windows) return [os.name, os.version].filter(Boolean).join(" ") || "—";
+  const build = (version || name)?.match(/\b\d{5}\b/)?.[0];
+  const releases: Record<string, string> = {
+    "10-19044": "21H2", "10-19045": "22H2", "11-22000": "21H2", "11-22621": "22H2",
+    "11-22631": "23H2", "11-26100": "24H2", "11-26200": "25H2",
+  };
+  const release = name?.match(/\b\d{2}H[12]\b/i)?.[0] ?? releases[windows[1] + "-" + build];
+  return ["Windows", windows[1], release ?? os.version].filter(Boolean).join(" ");
+}
+
 const scalar = (value: unknown) => sourceText(value) ?? (typeof value === "number" && Number.isFinite(value) ? String(value) : null);
 const positiveId = (value: unknown) => typeof value === "number" && !Number.isSafeInteger(value) ? null
   : /^[1-9]\d*$/.test(String(value)) ? String(value) : null;
@@ -181,7 +194,7 @@ export function initialSearch(input: string, now = new Date()): URLSearchParams 
   const next = new URLSearchParams(input);
   if (next.has("station") && !next.has("station_tab") && stationTab(next) === "events") next.set("station_tab", "events");
   if (next.get("period") === "custom" || next.get("from") && next.get("to")) { next.set("period", "custom"); return next; }
-  const preset = ["24h", "7d", "30d"].includes(next.get("period") ?? "") ? next.get("period")! : "7d";
+  const preset = [next.get("ws_preset"), next.get("period")].find(value => value && ["24h", "7d", "30d"].includes(value)) ?? "7d";
   const bounds = periodBounds({ preset: preset as PeriodValue["preset"] }, now)!;
   next.set("period", "custom"); next.set("from", bounds.from); next.set("to", bounds.to); next.set("ws_preset", preset);
   return next;

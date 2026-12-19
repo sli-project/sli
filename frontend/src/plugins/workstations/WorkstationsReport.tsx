@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto } from "../../api/report-v2-types";
+import { createDateTimeFormatter } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../../app/App";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { selectedDomain } from "../../app/domain-navigation";
@@ -21,7 +22,6 @@ import {
   type ResultState,
   type TableColumn,
 } from "../../design-system";
-import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { plural, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { fetchWorkstationControls } from "./controls-api";
@@ -63,6 +63,7 @@ import {
   patchedSearch,
   requestParams,
   resetEvents,
+  fleetOS,
   stationOS,
   stationRows,
   WORKSTATIONS_KEY,
@@ -112,7 +113,15 @@ export function WorkstationsReport({
       access?.capabilities.includes("access.manage"),
   );
   const { timeZone } = useTimeZone();
-  const { formatDateTime } = useDateFormatters();
+  const formatLogon = useMemo(() => createDateTimeFormatter(timeZone, { withYear: false }), [timeZone]);
+  const [report, setReport] = useState<HTMLDivElement | null>(null);
+  const [width, setWidth] = useState(Infinity);
+  useEffect(() => {
+    if (!report || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
+    observer.observe(report);
+    return () => observer.disconnect();
+  }, [report]);
   const queryClient = useQueryClient();
   const session = JSON.stringify([access?.subject.type, access?.subject.id, access?.evaluated_at_utc]);
   const preference = `sli.workstations.page-size:${access?.subject.type ?? "unknown"}:${access?.subject.id ?? "unknown"}`;
@@ -394,8 +403,6 @@ export function WorkstationsReport({
     {
       key: "station",
       label: t("workstations.overview.station"),
-      width: "22%",
-      minWidth: "14rem",
       render: (row) => {
         const name = row.display_name ?? row.host_name ?? t("workstations.overview.unnamed");
         const subtitleId = `station-domain-${row.station_id}`;
@@ -419,7 +426,7 @@ export function WorkstationsReport({
             ) : null}
             {row.agent_key && <CollectionIndicator station={row} />}
             <a
-              className="sli-ds-table__link"
+              className="sli-ds-table__link sli-ws-nowrap"
               title={row.host_name ?? row.display_name ?? undefined}
               aria-label={name}
               aria-describedby={row.domain_name ? subtitleId : undefined}
@@ -448,16 +455,12 @@ export function WorkstationsReport({
     {
       key: "os",
       label: t("workstations.overview.os"),
-      minWidth: "10rem",
-      render: (row) => {
-        const os = stationOS(row.operating_system, row.operating_system_version);
-        return (
-          <span className="sli-workstations__cell">
-            {os.name}
-            <small>{os.version}</small>
-          </span>
-        );
-      },
+      hiddenByDefault: width < 800,
+      render: (row) => (
+        <span className="sli-ws-nowrap" title={[row.operating_system, row.operating_system_version].filter(Boolean).join(" ")}>
+          {fleetOS(row.operating_system, row.operating_system_version)}
+        </span>
+      ),
     },
     {
       key: "model",
@@ -467,15 +470,14 @@ export function WorkstationsReport({
     },
     {
       key: "last_logon_utc",
-      label: t("reports.v2.ad.computers.v6.columns.last_logon_utc.label"),
+      label: t("workstations.overview.logon"),
       kind: "datetime",
-      minWidth: "9.5rem",
-      render: (row) => <span>{row.last_logon_utc ? formatDateTime(row.last_logon_utc) : "—"}</span>,
+      hiddenByDefault: width < 850,
+      render: (row) => <span>{formatLogon(row.last_logon_utc).replace(",", "")}</span>,
     },
     {
       key: "posture",
       label: t("workstations.flagship.fleet.posture_col"),
-      minWidth: "11.5rem",
       render: (row) => {
         const p = postureByStation.get(row.station_id);
         if (!p) return "—";
@@ -502,8 +504,7 @@ export function WorkstationsReport({
     {
       key: "agent_version",
       label: t("workstations.overview.agent"),
-      width: "15%",
-      minWidth: "10rem",
+      hiddenByDefault: width < 920,
       render: (row) => {
         const p = postureByStation.get(row.station_id);
         if (!row.agent_key) {
@@ -539,7 +540,6 @@ export function WorkstationsReport({
       key: "high_count",
       label: t("workstations.overview.high_count"),
       kind: "number",
-      width: "8%",
       render: (row) =>
         row.high_count ? (
           <a className="sli-ds-table__link" href={stationHref(row)} onClick={(event) => openStation(event, row)}>
@@ -557,7 +557,7 @@ export function WorkstationsReport({
     {
       key: "hardware_changed",
       label: t("workstations.overview.hardware_changed"),
-      minWidth: "10rem",
+      hiddenByDefault: width < 1100,
       render: (row) => (
         <span>
           {row.hardware_changed === null
@@ -570,7 +570,6 @@ export function WorkstationsReport({
       key: "ip_user",
       label: t("workstations.flagship.fleet.col_ip_user"),
       hiddenByDefault: false,
-      minWidth: "10rem",
       render: (row) => {
         const p = postureByStation.get(row.station_id);
         if (!p || (!p.ip_address && !p.last_user)) return "—";
@@ -585,8 +584,7 @@ export function WorkstationsReport({
     {
       key: "folders_sw",
       label: t("workstations.flagship.fleet.col_folders_sw"),
-      hiddenByDefault: false,
-      minWidth: "6.5rem",
+      hiddenByDefault: width < 1200,
       render: (row) => {
         const p = postureByStation.get(row.station_id);
         if (!p) return "—";
@@ -733,13 +731,15 @@ export function WorkstationsReport({
   const drawerFleetStation = drawerState ? rows.find((r) => r.station_id === drawerState.stationId) : undefined;
 
   return (
-    <div className="sli-workstations">
+    <div ref={setReport} className="sli-workstations">
       <ReportLayout
         title={t("workstations.overview.title")}
         state={state}
         metrics={
           !denied ? (
             <WorkstationNocStrip
+              narrow={width < 1200}
+              preferenceKey={`sli.workstations.summary:${access?.subject.type}:${access?.subject.id}`}
               controls={controls}
               loading={controlsQuery.isPending}
               period={controlsPeriod}
