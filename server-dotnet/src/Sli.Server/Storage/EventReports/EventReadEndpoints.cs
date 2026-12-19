@@ -132,17 +132,21 @@ public static class EventReadEndpoints
         var events = new List<(JsonObject Source, JsonObject Item)>();
         foreach (var row in rows)
         {
-            if (AdJson.Int(row, "event_id") is not (5136 or 5137 or 5141) || row["card_facts"] is not JsonObject facts
+            if (!AdSecurity.IsDirectoryChange(AdJson.Int(row, "event_id")) || row["card_facts"] is not JsonObject facts
                 || row["channel"]?.ToString() != "Security" || row["provider_name"]?.ToString() != AdReportStore.SecurityProvider) continue;
             var method = EventDetailProjection.ParseObject(row["method"]);
             var policy = method["$gpo"]?["ids"]?[0];
-            if (policy is null && method["$template_cn"] is null && method["$certificate_template"] is null
-                && !string.Equals(row["event_data"]?["ObjectClass"]?.ToString(), "pKICertificateTemplate", StringComparison.OrdinalIgnoreCase)) continue;
+            string? Field(string key) => AdJson.WindowsText(method["$principals"], key) ?? AdJson.WindowsText(row["event_data"], key);
+            bool template = method["$template_cn"] is not null || method["$certificate_template"] is not null
+                || string.Equals(Field("ObjectClass"), "pKICertificateTemplate", StringComparison.OrdinalIgnoreCase);
+            string? dn = template ? null : Field("ObjectDN") ?? Field("NewObjectDN");
+            if (policy is null && !template && dn is null) continue;
             events.Add((new JsonObject
             {
                 ["domain_id"] = row["domain_id"]?.DeepClone(), ["server_id"] = row["server_id"]?.DeepClone(),
                 ["directory_target"] = row["target"]?.DeepClone(), ["policy_guid"] = policy?.DeepClone(),
-                ["template_cn"] = policy is null ? method["$template_cn"]?.ToString() ?? "" : null
+                ["directory_object"] = dn,
+                ["template_cn"] = template ? method["$template_cn"]?.ToString() ?? "" : null
             }, facts));
         }
         if (events.Count == 0) return;

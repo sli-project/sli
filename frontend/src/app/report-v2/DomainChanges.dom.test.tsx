@@ -395,6 +395,38 @@ it("keeps template evidence separate from values and marks unpaired operations",
   expect(table.queryByText(/untrusted-/)).toBeNull();
 });
 
+it("shows the resolved directory change and keeps the DN in details and SDDL out of the table", async () => {
+  setLocale("ru");
+  const dn = "CN=AdminSDHolder,CN=System,DC=example,DC=test";
+  const directory = {
+    ...attributeChange, event_db_id: 86, event_id: 5136, change_text: "Изменение атрибута каталога",
+    actor: { domain: "EXAMPLE", name: "Administrator" },
+    affected_account: { name: dn, display_name: "AdminSDHolder", distinguished_name: dn },
+  };
+  const items = [
+    { ...directory, change: { kind: "directory_attribute", attribute: "nTSecurityDescriptor", attribute_key: "permissions",
+      operation: "pair", observed_value: "D:(A;;GA;;;SY)", permissions: [{ account: "Test group", added: true, right: "GA" }] } },
+    { ...directory, event_db_id: 87, change: { kind: "directory_attribute", attribute: "customAttribute", operation: "removed" } },
+    { ...directory, event_db_id: 88, affected_account: { name: "CN=Test,DC=example,DC=test" },
+      change: { kind: "directory_attribute", attribute: "servicePrincipalName", attribute_key: "service_principal_names", operation: "added" } },
+  ];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => new Response(
+    JSON.stringify(String(input).includes("/data?") ? {
+      contract_id: "sli.report-result.v2", report_key: key, state: "ok", items, has_more: false, window: windowBounds,
+    } : definition), { headers: { "Content-Type": "application/json" } },
+  )));
+  render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={key}/></QueryClientProvider>);
+  const table = within(await screen.findByRole("table", { name: "Изменения в домене" }));
+  expect(table.getByText("Test group получил право «Полный доступ»")).toBeTruthy();
+  expect(table.getByText("Имена служб (SPN)")).toBeTruthy();
+  expect(table.getByText("Добавлено")).toBeTruthy();
+  expect(table.getByText("customAttribute")).toBeTruthy();
+  expect(table.getByText("Удалено")).toBeTruthy();
+  expect(table.queryByText(/CN=|D:\(/)).toBeNull();
+  fireEvent.click(table.getByText("Права доступа").closest("tr")!);
+  expect(screen.getByText(dn)).toBeTruthy();
+});
+
 it("localizes audit deltas and directory attributes and opens the lockout's account events", async () => {
   setLocale("ru");
   const directory = {

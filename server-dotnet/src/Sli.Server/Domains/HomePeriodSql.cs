@@ -302,14 +302,16 @@ internal static class HomePeriodSql
         with short_events as ({{source}})
         select e.id, e.time_created_utc as at, e.event_id,
                coalesce(nullif(e.method#>>'{$principals,SubjectUserName}',''),e.actor) as initiator,
-               coalesce(case when e.event_id=5136 then nullif(nullif(e.fields->>'ObjectDN','-'),'') end,
+               coalesce({{Ad.DomainChangeNames.ObjectDn.Replace("event.", "e.")}},
                         nullif(e.method#>>'{$principals,TargetUserName}',''),e.target,e.fields->>'SamAccountName') as name,
+               case when e.event_id=5136 and not (e.method ? '$certificate_template') then e.fields->>'AttributeLDAPDisplayName' end as attribute,
+               case when e.event_id=5136 and not (e.method ? '$certificate_template') then e.fields->>'OperationType' end as operation_type,
                case when e.event_id in (4728,4729,4732,4733,4756,4757)
                     then nullif(e.fields->>'MemberName','-')
                     when e.event_id=4738 then nullif(e.fields->>'UserPrincipalName','-') end as value
         from short_events e
         where ({{scope}}) and e.time_created_utc<@to
-          and e.event_id in (4728,4729,4732,4733,4756,4757,4720,4725,4726,4738)
+          and e.event_id in (4728,4729,4732,4733,4756,4757,4720,4725,4726,4738,5136,5137,5139,5141)
           and not exists (
               select 1 from finding_event_copies337 copy
               where copy.event_kind=e.event_id and copy.event_id=e.id and copy.time_created_utc=e.time_created_utc
@@ -343,8 +345,10 @@ internal static class HomePeriodSql
         )
         select e.id,e.time_created_utc as at,e.event_id,
                case when @event_identity then coalesce(nullif(e.method#>>'{$principals,SubjectUserName}','-'),e.actor) end as initiator,
-               case when @event_identity then coalesce(nullif(e.fields->>'ObjectDN','-'),
+               case when @event_identity then coalesce({{Ad.DomainChangeNames.ObjectDn.Replace("event.", "e.")}},
                     nullif(e.method#>>'{$principals,TargetUserName}','-'),e.target,e.fields->>'SamAccountName') end as name,
+               case when @event_identity and e.event_id=5136 and not (e.method ? '$certificate_template') then e.fields->>'AttributeLDAPDisplayName' end as attribute,
+               case when @event_identity and e.event_id=5136 and not (e.method ? '$certificate_template') then e.fields->>'OperationType' end as operation_type,
                case when @event_identity and e.event_id in (4728,4729,4732,4733,4756,4757)
                     then nullif(e.fields->>'MemberName','-')
                     when @event_identity and e.event_id=4738 then nullif(e.fields->>'UserPrincipalName','-') end as value,
