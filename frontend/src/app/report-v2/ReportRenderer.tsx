@@ -447,6 +447,17 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   }, [baseParams, computersScreen, userPaging]);
 
   const first = data.data?.pages[0];
+  const reviewParams = new URLSearchParams(baseParams);
+  reviewParams.set("tab", "checks");
+  reviewParams.delete("sort");
+  reviewParams.delete("direction");
+  const reviewSummary = useQuery({
+    queryKey: ["report-v2", "user-review-summary", definition.key, reviewParams.toString(), refreshWindow],
+    enabled: independentUsers && view.key === "all" && ready && !viewDenied && Boolean(first)
+      && views.some(item => item.key === "checks" && item.access?.allowed !== false),
+    queryFn: ({ signal }) => api.reportV2Data(definition.key, reviewParams, signal),
+    retry: false,
+  });
   const listPage = userPage + listOffset;
   const listCursor = data.data?.pageParams[userPage] ?? restoredCursor;
   const computerSearch = searchFromValues(definition, values, sort);
@@ -569,7 +580,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       if (computerReport && field.kind === "select" && ["type", "enabled", "activity"].includes(field.key)) {
         const counts = liveOptions?.[field.key];
         const options = field.options.filter((option) => {
-          if (field.key === "type" && option.value === "unknown") return false;
+          if (field.key === "type" && option.value === "unknown") return counts?.some(bucket => bucket.value === "unknown") || values.type === "unknown";
           if (field.key !== "activity" || !["no_observed_logon", "not_evaluated"].includes(option.value)) return true;
           const count = counts?.find((bucket) => bucket.value === option.value)?.count;
           const population = Number(first?.coverage.population ?? first?.filtered_count ?? 0);
@@ -594,7 +605,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         }))), timeZone), rows).map((column) =>
       computerLogons && column.key === "domain"
         ? { ...column,
-          render: (row: Row) => row.outside_ad === true ? t("reports.computers.not_in_domain") : column.render?.(row) }
+          render: (row: Row) => row.outside_ad === true ? t("reports.computers.no_ad_match") : column.render?.(row) }
         : definition.key === "security.problems" && column.key === "title"
         ? { ...column, minWidth: "var(--sli-field-max-width)" } : column), [definition, computerLogons, view.key, timeZone, rows]);
 
@@ -834,13 +845,12 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       period: computerReport && !snapshotChanges ? undefined : headerPeriod,
       scope: computerLogons && bounds && periodMeta ? <span className="sli-ds-header__updated">{periodMeta} ·
         {" "}{formatClockWithOffset(new Date(bounds.to), timeZone).zone}</span> : undefined,
-      dataAsOf: independentUsers && typeof snapshotAt === "string" ? snapshotAt : undefined,
-      updatedAt: computerReport && typeof snapshotAt === "string" ? snapshotAt
-        : !independentUsers && qualityResult && !computersScreen ? qualityResult.window.generated_at_utc ?? data.dataUpdatedAt : undefined,
+      dataAsOf: (independentUsers && !userHistory || computerReport && !snapshotChanges) && typeof snapshotAt === "string" ? snapshotAt : undefined,
+      updatedAt: !independentUsers && qualityResult && !computersScreen ? qualityResult.window.generated_at_utc ?? data.dataUpdatedAt : undefined,
       refreshing: data.isFetching,
       showRefreshLabel: computersScreen || independentUsers,
       onRefresh: ready ? () => {
-        if (computersScreen || userHistory) setRefreshWindow((value) => value + 1);
+        if (computersScreen || userHistory || reviewSummary.isEnabled) setRefreshWindow((value) => value + 1);
         if (pinPreset) {
           setUserPaging({ params: baseParams, index: 0 });
           setRestoredList(null);
@@ -984,7 +994,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
         detail={branchDetail} subject={view.title || definition.title} canDiagnose={access?.capabilities.includes("operations.view") ?? false} onRetry={() => void data.refetch()}/>
       : independentUsers
       ? <>
-        {!userHistory && rows.length > 0 ? <UsersFlagshipStrip rows={rows}
+        {(userReview || independentUsers && view.key === "all") && rows.length > 0 ? <UsersFlagshipStrip result={userReview ? first : reviewSummary.data}
           selectedCheck={userReview ? String(values.check ?? "") : undefined}
           onFilterCheck={userReview ? (checkKey) => {
             setSelected(null);
@@ -1007,7 +1017,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
       : fullWidthComputerDetail && computerPanel ? computerPanel
       : computersScreen
       ? <>
-        {computerReport && view.key === "computers" && rows.length > 0 ? <ComputersFlagshipStrip rows={rows} onSelect={chooseComputer}/> : null}
+        {computerReport && view.key === "computers" && rows.length > 0 ? <ComputersFlagshipStrip rows={rows} agents={first?.coverage.agents} onSelect={chooseComputer}/> : null}
         <DataTable key={view.key} caption={view.title ?? definition.title}
         columns={computerTable} showFooter={rows.length > 0}
         emptyContent={directoryEmpty(computerLogons ? "reports.computers.logons_empty"

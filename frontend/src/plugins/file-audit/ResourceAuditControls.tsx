@@ -30,17 +30,14 @@ export function useResourceAuditControls(rows: FileAuditRow[], page: string, ref
   const [pending, setPending] = useState<Record<string, { revision: number; action: Action }>>({});
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const [expandedPage, setExpandedPage] = useState<string | null>(null);
   const submitting = useRef(false);
   const currentRows = rows.map(row => {
     const operation = pending[String(row.id)];
     return operation && Number(row.audit_policy_revision ?? 0) < operation.revision
       ? { ...row, audit_state: operation.action === "apply" ? "applying" : "restoring" } : row;
   });
-  const disabledCount = currentRows.filter(row => row.audit_state === "disabled" && row.audit_reason === "policy_not_assigned").length;
-  const expanded = expandedPage === page;
-  const grouped = disabledCount > 1;
-  const displayRows = grouped && !expanded ? currentRows.filter(row => row.audit_state !== "disabled" || row.audit_reason !== "policy_not_assigned") : currentRows;
+  const displayRows = currentRows;
+  const disabledCount = displayRows.filter(row => row.audit_state === "disabled").length;
   const targets = displayRows.flatMap(row => target(row) ?? []);
   const selected = targets.filter(row => selection.page === page && selection.ids.includes(row.id));
   const canChange = (action: Action, row: Target) => action === "apply"
@@ -110,11 +107,8 @@ export function useResourceAuditControls(rows: FileAuditRow[], page: string, ref
         })}/> : null}</span>;
     },
   } : undefined;
-  return { displayRows, column, toolbar: grouped || column ? <>
-    {grouped ? <><span>{t("file-audit.audit.disabled_count", { count: formatNumber(disabledCount) })}</span>
-      <Button aria-expanded={expanded} onClick={() => { setExpandedPage(expanded ? null : page); setSelection({ page, ids: [] }); }}>
-        {t(expanded ? "file-audit.audit.hide_disabled" : "file-audit.audit.show_disabled")}
-      </Button></> : null}
+  return { displayRows, column, toolbar: disabledCount || column ? <>
+    {disabledCount > 0 ? <span>{t("file-audit.audit.disabled_count", { count: formatNumber(disabledCount) })}</span> : null}
     {column ? <>
       {targets.some(row => canChange("apply", row)) ? <Button disabled={busy || !selected.some(row => canChange("apply", row))}
         onClick={() => change("apply")}>{t("file-audit.resources.enable")}</Button> : null}

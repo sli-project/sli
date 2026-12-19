@@ -618,6 +618,7 @@ public sealed class AdDcAuditDeliveryTests
             DcCursor.AuthenticationPolicy => [Native(105, name, "Microsoft-Windows-Kerberos-Key-Distribution-Center", 1, null, null)],
             DcCursor.SmbAudit => [Native(3000, name, "Microsoft-Windows-SMBServer", 1, null, null)],
             DcCursor.Ntlm => [Native(8004, name, "Microsoft-Windows-Security-Netlogon", 1, null, null)],
+            DcCursor.PrintAdmin => [Native(808, name, "Microsoft-Windows-PrintService", 1, "DriverName", "private-driver")],
             DcFirewallAudit.Channel => [Native(2004, name, DcFirewallAudit.OperationalProvider, 1, "RuleName", "private-rule")],
             _ => throw new InvalidOperationException("Only explicit extension channels may be read")
         });
@@ -626,7 +627,8 @@ public sealed class AdDcAuditDeliveryTests
             ["channels"] = new JsonObject(DcCursor.SupportedChannels.Take(size).Select(name =>
                 KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(false)))
                 .Concat(extras.Select(name => KeyValuePair.Create<string, JsonNode?>(name, JsonValue.Create(true))))),
-            ["allow_event_ids"] = extras.Contains(DcFirewallAudit.Channel) ? new JsonArray(2004) : null,
+            ["allow_event_ids"] = extras.Contains(DcFirewallAudit.Channel) ? new JsonArray(2004)
+                : extras.Contains(DcCursor.PrintAdmin) ? new JsonArray(316, 808) : null,
         };
         Sample Step(JsonObject config, Sample? previous, string expectedChannel, int expectedNext)
         {
@@ -643,7 +645,9 @@ public sealed class AdDcAuditDeliveryTests
         var smb = Step(Config(DcCursor.SmbAudit, DcCursor.AuthenticationPolicy), kerb, DcCursor.SmbAudit, 0);
         Assert.Equal(new[] { DcCursor.Ntlm, DcCursor.AuthenticationPolicy, DcCursor.SmbAudit }.Order(), DcCursor.Parse(smb.CursorAfter).Progress.Keys.Order());
         var firewall = Step(Config(DcFirewallAudit.Channel), smb, DcFirewallAudit.Channel, 0);
-        var cursor = DcCursor.Parse(firewall.CursorAfter);
+        var print = Step(Config(DcCursor.PrintAdmin), firewall, DcCursor.PrintAdmin, 0);
+        Assert.DoesNotContain("private-driver", print.Payload.ToJsonString());
+        var cursor = DcCursor.Parse(print.CursorAfter);
         Assert.Equal(DcCursor.Extensions.Order(), cursor.Progress.Keys.Order());
         Assert.All(cursor.Progress.Values, progress => Assert.Equal(1, progress.RecordId));
         Assert.DoesNotContain("private-rule", firewall.Payload.ToJsonString());

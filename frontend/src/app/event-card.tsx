@@ -1,5 +1,5 @@
 import { EMPTY_VALUE } from "../shared/format";
-import { useMemo, useState, type ReactNode } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation, useParams } from "@tanstack/react-router";
 import { api, type EventDetail, type EventItem, type EventRelations, type SemanticAction } from "../api/client";
@@ -8,12 +8,12 @@ import { eventClassificationLabel } from "../components/badges/Badges";
 import { DateTime } from "../components/date-time/DateTime";
 import { formatDateTime } from "../shared/date-time";
 import { useTimeZone } from "./App";
-import { eventEvidenceHref, отказЗапроса } from "./event-presentation";
+import { logonFailureReason, eventEvidenceHref, отказЗапроса } from "./event-presentation";
 import { investigationContext, investigationDisplayTimeZoneFromSearch, investigationRouterSearch, investigationSearch, navigationHrefWithReturnTo, safeInvestigationReturnTo, type InvestigationNavigationContext } from "./investigation-context";
 import { statusLabel } from "./status-labels";
 import { t } from "../i18n";
 import { eventFacts, eventSemanticText } from "../i18n/event-metadata";
-import { earlierEventParams, EarlierJournalEvents } from "./report-v2/journal";
+import { useLogonCards, earlierEventParams, EarlierJournalEvents } from "./report-v2/journal";
 
 type Row = Record<string, unknown>;
 type RelationItem = EventRelations["items"][number];
@@ -140,19 +140,23 @@ function RelationsSection({ query, search, format }: {
 
 export function RawSections({ item, timeZone }: { item: EventDetail; timeZone: string }) {
   const expired = item.source_payload_state === "expired";
+  const fieldsId = useId();
   const fieldsTitle = t(expired ? "events.card.retainedFactsTitle" : "events.card.rawFieldsTitle");
   const eventData = Object.entries((expired ? item.retained_facts : item.event_data) ?? {})
-    .filter(([, value]) => value != null && !["", "-", EMPTY_VALUE].includes(String(value).trim()))
-    .map(([key, value]) => ({ key: key.slice(0, 256), value: (typeof value === "object" ? JSON.stringify(value) : String(value)).slice(0, 4096) }));
+    .filter(([, value]) => value != null && (item.event_id === 4648 || item.event_id === 4104 || !["", "-", EMPTY_VALUE].includes(String(value).trim())))
+    .map(([key, value]) => ({ key: key.slice(0, 256), value: (typeof value === "object" ? JSON.stringify(value) : String(value)).slice(0, item.event_id === 4104 && key === "ScriptBlockText" ? 1024 : 4096) }));
   const message = expired ? "" : item.message_text?.trim();
   return <>
     {message ? <Section title={t("events.card.rawMessageTitle")}>
       <pre className="sli-ds-pre">{message.slice(0, 16_384)}</pre>
     </Section> : null}
-    {eventData.length ? <Section title={fieldsTitle}>
-      <DataTable caption={fieldsTitle} rows={eventData} rowKey={(row) => row.key}
-        columns={[{ key: "key", label: t("events.card.rawColField") }, { key: "value", label: t("events.card.rawColValue") }]}/>
-    </Section> : null}
+    {eventData.length ? <section className="sli-ds-report__views">
+      <h2 id={fieldsId}>{fieldsTitle}</h2>
+      <DataTable labelledBy={fieldsId} wrapCells="all" showFooter={false} rows={eventData} rowKey={(row) => row.key}
+        columns={[{ key: "key", label: t("events.card.rawColField") }, { key: "value", label: t("events.card.rawColValue"),
+          render: (row) => item.event_id === 4104 && row.key === "ScriptBlockText"
+            ? <pre className="sli-ds-pre">{row.value}</pre> : row.value }]}/>
+    </section> : null}
     {item.event_record_id != null || item.time_created_utc ? <Section title={t("events.card.rawTechTitle")}>
       <FactList facts={[
         ...(item.event_record_id != null ? [{ label: t("reports.v2.events.journal.record"), value: item.event_record_id }] : []),
@@ -183,6 +187,7 @@ export function EventCardPage() {
   const fromJournal = Boolean(contextualReturnTo) && journalSource.pathname === "/app/report/events.journal";
   const event = useQuery({ queryKey: fromJournal ? ["event", eventId, "journal"] : ["event", eventId],
     queryFn: ({ signal }) => api.event(eventId, signal, fromJournal) });
+  const cards = useLogonCards(eventId, String(event.data?.item?.event_id));
   const [view, setView] = useState("overview");
   const relations = useQuery({ queryKey: ["event-relations", eventId],
     queryFn: ({ signal }) => api.eventRelations(Number(eventId), signal),
@@ -233,6 +238,8 @@ export function EventCardPage() {
   const typeKey = knownLogonType === undefined ? "" : t(`events.card.logon.${knownLogonType}`);
   const pairs: Array<[string, string | null | undefined]> = [
     [t("reports.v2.events.journal.account"), principal(fields?.account) || (check ? t("events.card.notRecorded") : "")],
+    [t("reports.v2.events.journal.params.failure_reason.label"), nativeAuth
+      ? logonFailureReason(item.event_id, item.event_data?.Status, item.event_data?.SubStatus) : ""],
     [t("reports.domain_changes.group"), displayFact(fields?.group)],
     [t("reports.v2.events.journal.initiator"), principal(fields?.initiator)],
     [t("reports.v2.events.journal.address"), fields?.address],
@@ -243,7 +250,11 @@ export function EventCardPage() {
     ...(!check && semantic ? eventFacts(semantic).filter((_, index) => semantic.fact_label_codes?.[index] !== "facts.event").map(([label, value]): [string, string] => [label, displayFact(value)])
       .filter(([label, value]) => value && !factsLabelIsDuplicate(label)) : []),
   ];
-  const facts = pairs.filter(([, value]) => Boolean(value)).map(([label, value]) => ({ label, value }));
+  const facts = pairs.filter(([, value]) => Boolean(value)).map(([label, value]) => {
+    const href = label === t("reports.v2.events.journal.account") && fields?.account ? cards.account
+      : label === t("reports.v2.events.journal.workstation") ? cards.source : undefined;
+    return { label, value: href ? <a href={href}>{value}</a> : value };
+  });
   function factsLabelIsDuplicate(label: string) {
     return [t("events.presentation.factServer"), t("reports.v2.events.journal.account"),
       ...(fields?.group ? [t("reports.domain_changes.group")] : [])].includes(label);
@@ -261,7 +272,9 @@ export function EventCardPage() {
 
   return <section className="sli-ds-report">
     <PageHeader
-      title={eventSemanticText(semantic?.title_code, semantic?.title ?? t("events.card.headerFallback"))}
+      title={item.event_id === 4104 && item.provider_name === "Microsoft-Windows-PowerShell"
+        ? t("events.semantic.Microsoft-Windows-PowerShell/Operational:Microsoft-Windows-PowerShell:4104.title")
+        : eventSemanticText(semantic?.title_code, semantic?.title ?? t("events.card.headerFallback"))}
       crumbs={crumbs(t("events.card.pageTitle"))}
       subtitle={`${t("reports.v2.events.journal.event_id")} ${item.event_id} · ${format(item.time_created_utc)}`}
       actions={<>

@@ -103,7 +103,9 @@ public sealed class AgentDcGapTests(ITestOutputHelper output)
         Assert.False(AgentDcGap.Valid(1,1,0,null));
         Assert.False(AgentDcGap.Valid(6,0,0,null));
         Assert.False(AgentDcGap.Valid(8,0,0,null));
-        Assert.False(AgentDcGap.Valid(26625,0,0,null));
+        Assert.Equal(DcCursor.PrintAdmin, AgentDcGap.Channel(26625));
+        Assert.True(AgentDcGap.Valid(26625,0,0,null));
+        Assert.False(AgentDcGap.Valid((short)((DcCursor.AllChannels.Count << 11) | 1),0,0,null));
         Assert.False(AgentDcGap.Valid(-1,0,0,null));
     }
 

@@ -128,9 +128,9 @@ public sealed class CertificateAuthorityTests
         Assert.False(CertificateAuthorityControl.Server(row));
     }
 
-    private sealed class Journal(bool missing = false) : IJournal
+    private sealed class Journal(bool missing = false, bool dc = false) : IJournal
     {
-        public Role Inspect() => missing ? new("missing") : new("available", new string('b', 64));
+        public Role Inspect() => missing ? new("missing") : new("available", new string('b', 64), dc ? new(true, true, false) : null);
         public Boundary Head() => new(1, DateTimeOffset.UnixEpoch, null);
         public IEnumerable<Entry> Read(DateTimeOffset from, DateTimeOffset to) =>
             [new(4882, 52, to, Channel, Provider, true), new(4885, 51, from, Channel, Provider, true)];
@@ -247,7 +247,7 @@ public sealed class CertificateAuthorityTests
             Assert.Equal(command, request["command"]!.ToString());
             var stamp = Iso8601.ParseUtc(request["client_at"]!.ToString());
             return Assert.IsType<JsonObject>(Collect(request, id.ToString(), host.ToString(), revision,
-                stamp, stamp.AddSeconds(1), new EcdsaPacketSigner(key), new Journal(missing)));
+                stamp, stamp.AddSeconds(1), new EcdsaPacketSigner(key), new Journal(missing, dc)));
         }
         async Task Receive(JsonObject packet)
         {
@@ -278,7 +278,16 @@ public sealed class CertificateAuthorityTests
         var badSignature = probe.DeepClone().AsObject();
         badSignature["signature"] = "AAAA";
         await Assert.ThrowsAsync<AgentControlException>(() => Receive(badSignature));
+        async Task<string[]> ActiveChecks()
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            var rows = await CertificateAuthorityControl.ChecksAsync(db, tx, ct);
+            await tx.CommitAsync(ct);
+            return rows.Select(row => row!["check"]!.ToString()).Order().ToArray();
+        }
         await Receive(probe);
+        if (dc) Assert.Equal(new[] { "esc6", "esc7" }, await ActiveChecks());
+        else Assert.Empty(await ActiveChecks());
         await Assert.ThrowsAsync<AgentControlException>(() => Receive(probe));
         Assert.Equal("available", (await Plan())["state"]!.ToString());
         Assert.Null((await CheckIn())[Request]);
@@ -320,7 +329,9 @@ public sealed class CertificateAuthorityTests
         Assert.DoesNotContain("authority\"", status.ToJsonString());
         if (dc)
         {
+            Assert.Equal(new[] { "esc6", "esc7" }, await ActiveChecks());
             await TemplateConsent(db, audit, id, revision, true, ct);
+            Assert.Empty(await ActiveChecks());
             var next = await CheckIn();
             Assert.True(next["collection_policy"]![DcAuditPlan.TemplateConsent]?.GetValue<bool>());
             Assert.Empty(caIds.Except(DcIds(next)));

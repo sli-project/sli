@@ -9,11 +9,13 @@ import { auditActionLabel } from "../report-labels";
 import "./action-journal.css";
 
 const smtpServerLabel: MessageKey = "notify.smtp.host";
+const domainLabel: MessageKey = "actions.domain";
+const connectAddressLabel: MessageKey = "actions.address";
 
 const settingLabels: Record<string, MessageKey> = {
   role: "access.admin.users.col.role", password: "actions.password", api_key: "actions.apiKey",
   captured_at: "actions.captured", netbios_name: "actions.netbios", is_archived: "actions.archive",
-  domain: "actions.domain", connect_address: "actions.address", dc_audit_groups: "actions.groups",
+  domain: domainLabel, connect_address: connectAddressLabel, dc_audit_groups: "actions.groups",
   "storage.event_retention_days": "operations.retention.events",
   "security.problem_autoclose_days": "notify.autoclose.label",
   "server.timezone": "access.audit.snapshotScheduleTimeZone",

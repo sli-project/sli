@@ -336,13 +336,59 @@ foreach ($spec in @(@('pdc_emulator', $domainNc), @('rid_master', ('CN=RID Manag
 }
 $collectHealth = 'ad_domain_health' -in $policy.families
 $collectPosture = 'ad_domain_posture' -in $policy.families
+# Read only the DACL. Resolve enterprise CA computers by exact DNS name in this domain.
+function Read-PkiAcl([string]$base, [string]$filter, [DirectoryServices.SearchScope]$scope) {
+    $entry = New-Entry $server $base
+    $query = [DirectoryServices.DirectorySearcher]::new($entry)
+    $results = $null
+    try {
+        $query.SearchScope = $scope
+        $query.Filter = $filter
+        $query.SecurityMasks = [DirectoryServices.SecurityMasks]::Dacl
+        $query.ReferralChasing = [DirectoryServices.ReferralChasingOption]::None
+        $query.ServerTimeLimit = $timeout
+        $query.ClientTimeout = $timeout
+        $query.SizeLimit = 256
+        [void]$query.PropertiesToLoad.AddRange([string[]]@('name','dNSHostName','ntSecurityDescriptor'))
+        $results = $query.FindAll()
+        foreach ($result in $results) {
+            $p = $result.Properties
+            if ($p['ntsecuritydescriptor'].Count -eq 0) { continue }
+            $label = [string]$p['name'][0]
+            $dns = if ($p['dnshostname'].Count) { [string]$p['dnshostname'][0] }
+            if ($base -eq $domainNc) { $label = $dns }
+            if ($pki.Count -lt 256) {
+                $pki.Add(@{ name = $label; acl = [Convert]::ToBase64String($p['ntsecuritydescriptor'][0]) })
+            }
+            if ($base -ne $domainNc -and $dns -match '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$') {
+                [void]$caHosts.Add($dns)
+            }
+        }
+    } finally {
+        if ($null -ne $results) { $results.Dispose() }
+        $query.Dispose()
+        $entry.PSBase.Dispose()
+    }
+}
+$pki = [Collections.Generic.List[object]]::new()
+if ($collectPosture) {
+    $caHosts = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $pkiBase = 'CN=Public Key Services,CN=Services,' + $configNc
+    foreach ($prefix in @('', 'CN=NTAuthCertificates,', 'CN=Enrollment Services,')) {
+        try { Read-PkiAcl ($prefix + $pkiBase) '(objectClass=*)' 'Base' } catch { continue }
+    }
+    try { Read-PkiAcl ('CN=Enrollment Services,' + $pkiBase) '(objectClass=pKIEnrollmentService)' 'OneLevel' } catch {}
+    foreach ($dnsName in $caHosts) {
+        if ($pki.Count -ge 256) { break }
+        try { Read-PkiAcl $domainNc ('(&(objectCategory=computer)(dNSHostName=' + $dnsName + '))') 'Subtree' } catch { continue }
+    }
+}
 $templates = @()
 $authorities = @()
 if ($collectPosture) {
-    $pki = 'CN=Public Key Services,CN=Services,' + $configNc
     try {
-        $authorities = @(Search-Rows $server ('CN=Enrollment Services,' + $pki) '(objectClass=pKIEnrollmentService)' @('cn', 'certificateTemplates'))
-        $templates = @(Search-Rows $server ('CN=Certificate Templates,' + $pki) '(objectClass=pKICertificateTemplate)' @(
+        $authorities = @(Search-Rows $server ('CN=Enrollment Services,' + $pkiBase) '(objectClass=pKIEnrollmentService)' @('cn', 'certificateTemplates'))
+        $templates = @(Search-Rows $server ('CN=Certificate Templates,' + $pkiBase) '(objectClass=pKICertificateTemplate)' @(
             'objectGUID', 'cn', 'msPKI-Certificate-Name-Flag', 'msPKI-Enrollment-Flag',
             'pKIExtendedKeyUsage', 'msPKI-RA-Signature', 'nTSecurityDescriptor'))
     } catch {
@@ -675,4 +721,4 @@ $captureStage = 'serialize'
    certificate_templates = $templates; enrollment_services = $authorities;
    fsmo = $fsmo; optional = $optional; query_dc = $server; health = @($health.ToArray());
    expected_dc_ids = $expectedDcIds; dc_enumeration_complete = $dcEnumerationComplete
-   replication = @($replication.ToArray()); ldap_posture = $ldapPosture; schema_attributes = $schemaAttributes } | ConvertTo-Json -Depth 12 -Compress
+   replication = @($replication.ToArray()); pki_acls = @($pki.ToArray()); ldap_posture = $ldapPosture; schema_attributes = $schemaAttributes } | ConvertTo-Json -Depth 12 -Compress

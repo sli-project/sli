@@ -20,7 +20,7 @@ public static class AgentControlEndpoints
     public static IServiceCollection AddAgentControl(this IServiceCollection services)
     {
         services.TryAddScoped<IAccessFactsRepository, AccessFactsRepository>();
-        services.TryAddSingleton<AgentInstallPackages>();
+        services.TryAddScoped<AgentInstallPackages>();
         services.TryAddScoped<IAgentControlAudit, AgentControlAudit>(); services.AddScoped<AgentManagementService>(); services.AddScoped<IAgentPolicyService, AgentPolicyService>(); services.AddScoped<AgentModuleAssignmentService>();
         services.AddScoped<AgentDcAuditPlanService>();
         services.AddScoped<AgentWorkstationAuditPlanService>();

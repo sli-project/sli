@@ -18,12 +18,12 @@ internal static class AgentDcGap
         "Security", "System", "Directory Service", "Microsoft-Windows-PowerShell/Operational",
         "Microsoft-Windows-TaskScheduler/Operational", "DNS Server", DcCursor.DfsReplication,
         DcCursor.Laps, DcCursor.DnsAudit, DcCursor.Ntlm, DcCursor.AuthenticationPolicy, DcCursor.SmbAudit,
-        DcFirewallAudit.Channel
+        DcFirewallAudit.Channel, DcCursor.PrintAdmin
     ];
     internal const int ReadError = 1, Reset = 2, Recovered = 4, Transport = 8;
     private const int ChannelShift = 11, MarkerShift = 4, ReasonMask = (1 << ChannelShift) - 1;
     internal static int Markers(short code) => (code & ReasonMask) >> MarkerShift;
-    internal static string? Channel(short code) => (code >> ChannelShift) is >= 0 and < 13
+    internal static string? Channel(short code) => (uint)(code >> ChannelShift) < Channels.Length
         ? Channels[code >> ChannelShift] : null;
 
     internal static bool Valid(short code, long records, long filtered, long? lost)

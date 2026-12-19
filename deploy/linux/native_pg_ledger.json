@@ -902,6 +902,8 @@
     "config/postgres_migrations/661_dc_hygiene.sql": "15f3470191483f01046f0e2ec46602587f4e4866f9ea706aa804d7c2ad42d2bd",
     "config/postgres_migrations/664_kerberos_tickets.rollback.sql": "48f14f86cd4190ce70116d875342be6187bc1609c113588fc9285779a32b33a3",
     "config/postgres_migrations/664_kerberos_tickets.sql": "267260187ea5cdc13650af353a70b9a8808750d0014b11c599b5016a4600b566",
+    "config/postgres_migrations/665_dc_print_driver.rollback.sql": "c66acb0eaad2e3767af4db703f5fee3e497d66cc498aac355511ac426c336070",
+    "config/postgres_migrations/665_dc_print_driver.sql": "e102c17704f957774bd81bd314da011ab92e480e2796440eef6d1b504dff59a6",
     "config/postgres_migrations/673_action_journal.rollback.sql": "8945f0b063854c937ffd65734aa1e7b3f234dfab21e81e2d960acbb5eb2bba8b",
     "config/postgres_migrations/673_action_journal.sql": "5abdd3464ffaabace66e33db7c57422728d964f72a4bc8259fb9cebe1340e919",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",

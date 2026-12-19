@@ -297,3 +297,14 @@ it("renders audit event facts in English without a generic checks section", asyn
     expect(html).not.toContain("Проверить, кто");
   } finally { setLocale("ru"); vi.restoreAllMocks(); }
 });
+
+it("shows one raw heading and the stored PowerShell fragment as escaped text", () => {
+  const script = "<example>" + "x".repeat(1015);
+  const html = renderToStaticMarkup(<RawSections timeZone="UTC" item={{
+    event_db_id: 41040, event_id: 4104, event_data: { ScriptBlockText: script + "outside", Path: "example.ps1" },
+  } as EventDetail}/>);
+  expect(html.match(/<h2\b/g)).toHaveLength(1);
+  expect(html).toContain("&lt;example&gt;" + "x".repeat(1015));
+  expect(html).toContain("example.ps1");
+  expect(html).not.toContain("outside");
+});

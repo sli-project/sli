@@ -13,7 +13,7 @@ internal static class AgentClientPolicy
 {
     internal static JsonObject CheckIn(JsonObject agent, bool fileAuditHook, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false,
         bool workstationAdmitted = false, bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool hostIntegrity = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool backupKey = false, bool adws = false, bool templates = false, bool caSubscribed = false, JsonArray? folderAuditTargets = null,
-        bool ntlmAudit = false, bool netlogonEvents = false)
+        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false)
     {
         dcLdapAuditClientV1 &= dcAuditClientV1;
         dcCertificatesClientV1 &= dcAuditClientV1;
@@ -96,7 +96,7 @@ internal static class AgentClientPolicy
             result["runtime_handoff"]=new JsonObject { ["source_host_id"]=source,["cursors"]=agent["runtime_resume"]?.DeepClone() ?? new JsonObject() };
         if (!dcAuditClientV1)
             AgentDcAuditConsent.LimitCoreIds(agent, AgentPolicyAssignments.FindCurrent(result["assigned_modules"]!.AsArray(), AdDcModule.ModuleId));
-        AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1, optionalLogs, ntlm, authSmb, firewall);
+        AgentDcAuditConsent.LimitChannels(result, dcAuditClientV1, optionalLogs, ntlm, authSmb, firewall, printService);
         if (!workstationFirewall && result["assigned_modules"]!.AsArray().OfType<JsonObject>()
             .FirstOrDefault(item => item["module_id"]?.ToString() == WorkstationsModule.ModuleId
                 && WorkstationFirewall.HasOperationalBookmark(item["config"] as JsonObject)) is { } workstation)

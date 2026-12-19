@@ -95,11 +95,11 @@ public sealed partial class FileAuditReportReader
     }
 
     private static async Task<Dictionary<string, JsonObject>> OverviewFactsAsync(ISemanticSession session,
-        JsonArray roots, DateTime from, DateTime to, bool scopedMassRows, CancellationToken ct)
+        JsonArray roots, DateTime from, DateTime to, bool scopedMassRows, bool permissionFindings, CancellationToken ct)
     {
         var facts = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
         var configured = roots.OfType<JsonObject>().Where(r => r["catalog_configured"]?.GetValue<bool>() != false).ToArray();
-        foreach (string tab in new[] { "mass-operations", "permissions" })
+        foreach (string tab in permissionFindings ? new[] { "permissions" } : new[] { "mass-operations", "permissions" })
         {
             // Newest-first cursors let us stop reading a root once its newest
             // critical finding is known, since no later page can outrank it.
@@ -133,6 +133,7 @@ public sealed partial class FileAuditReportReader
                 options["id"] = next["id"]?.DeepClone();
             }
         }
+        if (permissionFindings) return facts;
         foreach (var root in roots.OfType<JsonObject>())
         {
             string? state = Text(root, "audit_state");
