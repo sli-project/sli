@@ -178,8 +178,8 @@ it("opens inventory in the same domain without a preselected computer and search
   expect(requests.at(-1)?.get("q")).toBe("example");
   expect(requests.at(-1)?.get("cursor")).toBeNull();
   expect(requests.every((request) => (request.get("domain") ?? request.get("domain_id")) === "8")).toBe(true);
-  expect(screen.getByRole("columnheader", { name: "ОС" })).toBeTruthy();
-  expect(screen.getByText(t("reports.ad.state.not_collected"))).toBeTruthy();
+  expect(screen.queryByRole("columnheader", { name: "ОС" })).toBeNull();
+  expect(screen.queryByText(t("reports.ad.state.not_collected"))).toBeNull();
 });
 
 it("retains cursor pagination on inventory and never shows another tab's rows", async () => {

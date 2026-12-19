@@ -18,6 +18,18 @@ namespace Sli.Server.Domains;
 internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore? gpo, IConfiguration? configuration,
     ILogger<HomeSummaryService>? logger, IAdV2Store? ad, IProblemRepository? problemStore, IAdReportStore? changeStore)
 {
+    internal static string? ChangeName(JsonObject row)
+    {
+        var account = row["affected_account"];
+        string? name = row["group"]?["name"]?.ToString() ?? account?["name"]?.ToString()
+            ?? row["member"]?["name"]?.ToString() ?? row.Text("target_text") ?? row.Text("name");
+        if (!AdSecurity.IsDirectoryChange(row.Number("event_id"))) return name;
+        if (account?["display_name"]?.ToString() is { Length: > 0 } display) return display;
+        var principal = new JsonObject { ["name"] = account?["distinguished_name"]?.ToString() ?? name };
+        DomainChangeNames.AddDisplayName(principal);
+        return principal.Text("display_name") ?? name;
+    }
+
     private sealed record WeakSpot(string Key, string? Label, string? Name, string? Expected, string? Actual,
         DateTimeOffset? At, string? Href, string? LabelKey = null);
 
@@ -184,7 +196,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         var problemsById = problemRows.ToDictionary(row => row.id);
 
         var eventChanges = events?.Where(row => !openQueue || row.Number("event_id") != 4740).Select(row => Object(new {
-            at = row.Stamp("at"), name = DisplayName(row.Text("name")), event_id = row.Number("event_id"),
+            at = row.Stamp("at"), name = DisplayName(sharedChanges ? row.Text("name") : ChangeName(row)), event_id = row.Number("event_id"),
             initiator = DisplayName(row.Text("initiator")), value = DisplayName(row.Text("value")),
             before = DisplayName(row.Text("before")), after = DisplayName(row.Text("after")),
             href = eventLinks && row.Number("id") > 0 && row.Stamp("at") >= retention ? "/app/events/" + row.Number("id") : null
@@ -451,6 +463,8 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                 ExcludeAccountLockouts = true,
                 SecurityAccess = changesAccess,
                 ChangeProblemDomains = SecurityEventsReader.ChangeProblemDomains(changesAccess!),
+                IncludeChangeGpoNames = ResourceAccessDecisions.ReportAction(changesAccess!, "ad.gpo.v2", "view",
+                    [[new("domain", id)]], new HashSet<string> { "identity_basic" }).Allowed,
                 IncludeChangeSnapshotValues = ResourceAccessDecisions.ReportAction(changesAccess!, "ad.users.v2", "view",
                     [[new("domain", id)]], new HashSet<string> { "identity_basic", "technical" }).Allowed
             }, false, ct);
@@ -465,7 +479,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             if (raw["filtered_count"] is JsonValue) domainChangeCount = raw.Number("filtered_count");
             return Rows(raw["items"]).Select(row => new JsonObject {
                 ["id"] = row["event_db_id"].Copy(), ["at"] = row["time_created_utc"].Copy(), ["event_id"] = row["event_id"].Copy(),
-                ["name"] = (row["group"]?["name"] ?? row["affected_account"]?["name"] ?? row["member"]?["name"] ?? row["target_text"]).Copy(),
+                ["name"] = ChangeName(row),
                 ["initiator"] = row["actor"]?["name"].Copy(), ["value"] = (row["change"]?["observed_value"] ?? row["value_text"]).Copy(),
                 ["before"] = row["before_text"].Copy(), ["after"] = row["after_text"].Copy()
             }).ToArray();

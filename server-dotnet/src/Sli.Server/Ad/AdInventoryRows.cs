@@ -340,6 +340,7 @@ internal static class AdInventoryRows
         foreach(var reason in reasons)
         {
             string code=reason.Text("code")!;
+            if (AdReviewChecks.ComputerSeverity(code) is { } severity) reason["severity"] = severity;
             var parameters=new JsonObject{["threshold_days"]=reason["threshold_days"]?.DeepClone(),["age_days"]=age,["last_logon_utc"]=row.Text("last_logon_utc")??""};
             foreach(string field in new[]{"operating_system","support_end_date","expiration_utc"})if(reason.ContainsKey(field))parameters[field]=reason[field]?.DeepClone();
             var messages=new JsonObject();

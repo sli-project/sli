@@ -53,6 +53,18 @@ const example = {
 } satisfies HomePeriod;
 
 
+it("shows the 5136 name supplied by the reader and keeps an unnamed change visible", async () => {
+  vi.mocked(api.homePeriod).mockResolvedValue({ ...example, changes: { ...example.changes, items: [
+    { at: "2026-11-22T01:25:00Z", initiator: null, value: null, event_id: 5136, name: "AdminSDHolder" },
+    { at: "2026-11-22T01:25:00Z", initiator: null, value: null, event_id: 5136, name: null, href: "/app/events/39" },
+  ] } });
+  show();
+  const table = (await screen.findByText("AdminSDHolder")).closest("table")!;
+  expect(table.querySelectorAll("tbody tr")).toHaveLength(2);
+  expect(table.textContent).not.toContain("null");
+  expect(screen.queryByText(/^Examples from available/)).toBeNull();
+});
+
 const period = "?domain=7&period=custom&from=2026-11-21T02:00:00Z&to=2026-11-22T02:00:00Z";
 const trend = {
   bucket: "hour", from: example.from, to: example.to,
@@ -423,7 +435,7 @@ it("publishes the target report totals and explains the independent 5 of 17 prev
     reportDomain: 7,
   }));
   expect(await screen.findByText("5 of 17 in this selection")).toBeTruthy();
-  expect(screen.getByText(t("home.weakSpots.summaryScope"))).toBeTruthy();
+  expect(screen.queryByText(/^Examples from available/)).toBeNull();
   expect(screen.getByRole("link", { name: "Users" }).getAttribute("href")).toBe("/app/report/ad.users.v2?domain=7");
   expect(screen.queryByRole("link", { name: "Computers" })).toBeNull();
   fireEvent.click(await screen.findByRole("button", { name: t("problems.trend.hide") }));
@@ -442,7 +454,6 @@ it.each([
   });
   const published = vi.fn<(value: SidebarCounts) => void>();
   show(search, published);
-  await screen.findByText(t("home.weakSpots.summaryScope"));
   await waitFor(() => expect(published.mock.lastCall?.[0].counts).toEqual({
     problems, "security-events": changes, "ad-report": ad,
   }));

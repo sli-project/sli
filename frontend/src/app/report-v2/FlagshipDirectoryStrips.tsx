@@ -146,7 +146,7 @@ export function ComputersFlagshipStrip({
     && typeof agentOffline === "number" && typeof agentAbsent === "number"
     && agentOnline + agentOffline + agentAbsent === enabled;
   const roleCounts = userObjects(counts.roles).flatMap(item => {
-    const role = item.role === "unknown" ? t("reports.v2.ad.computers.v6.params.type.options.unknown") : computerRole(item.role);
+    const role = item.role === "unknown" ? t("flagship.computers.noRole") : computerRole(item.role);
     return role && typeof item.count === "number" ? [[role, item.count] as const] : [];
   });
   let eolTotal = 0;
