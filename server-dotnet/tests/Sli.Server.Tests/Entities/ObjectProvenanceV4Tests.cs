@@ -92,12 +92,12 @@ public sealed class ObjectProvenanceV4Tests
             else if (sql.Contains("storage_v2_observed_at_utc", StringComparison.Ordinal))
                 result = new(new JsonObject { ["domain_id"] = 1, ["server_id"] = Server, ["storage_v2_observed_at_utc"] = StorageObservedAt });
             else if (sql.Contains("object_identity_links", StringComparison.Ordinal)) result = new();
-            else if (sql.Contains("findings_active", StringComparison.Ordinal))
+            else if (sql == EntityReader.ObjectFindingsSql)
             {
                 // A foreign finding has the same (possibly empty) display name,
                 // but belongs to entity 99. Only entity identity may select it.
-                Assert.Contains("where link.entity_id=@id", sql);
-                Assert.DoesNotContain("link.display_name", sql);
+                Assert.Contains("where finding.entity_id=@id", sql);
+                Assert.DoesNotContain("display_name", sql);
                 result = new();
             }
             else throw new InvalidOperationException("Unexpected entity SQL: " + sql);
@@ -200,6 +200,6 @@ public sealed class ObjectProvenanceV4Tests
         var store = new Store { DisplayName = displayName }; using var host = await Host(store);
         var body = await Object(host, store);
         Assert.Empty(body["findings"]!.AsArray());
-        Assert.Single(store.Reads, sql => sql.Contains("findings_active", StringComparison.Ordinal));
+        Assert.Single(store.Reads, sql => sql == EntityReader.ObjectFindingsSql);
     }
 }

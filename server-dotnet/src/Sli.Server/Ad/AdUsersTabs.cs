@@ -212,7 +212,7 @@ internal static class AdUsersTabs
             result["filter_options"]![key] = Array(options.Order(StringComparer.Ordinal).Select(v => new { value = v, label = v }));
         result["filter_options"]!["group"] = Array(groups.Select(g => new { value = g.Key, label = g.Value }));
         if (!accountPage)
-            result["filter_options"]!["reason"] = Array(rows.SelectMany(r => r["reasons"]!.AsArray()).DistinctBy(r => r.Text("key")).OrderBy(r => r.Int("order")).Select(r => new { value = r.Text("key"), label = r.Text("label") }));
+            result["filter_options"]!["reason"] = Array(rows.SelectMany(r => r["reasons"]!.AsArray()).DistinctBy(r => r.Text("key")).OrderBy(r => r.Int("order")).Select(r => new { value = r.Text("key"), label = r.Text("key") == "sensitive_uac_flag" ? AdInventoryRows.FlagLabel("settings", request.English) : r.Text("label") }));
         AdV2Store.Page(result, request with { Sort = request.Sort ?? "name" }, rows, pageInputs is null ? null : row =>
         {
             var (raw, source, observed) = pageInputs[row];
@@ -234,7 +234,7 @@ internal static class AdUsersTabs
 
         JsonObject BuildRow(JsonObject raw, JsonObject source, string? observed, bool includeDetails)
         {
-            var row = AdInventoryRows.User(raw, raw["sourceStates"]?["directory"].Text("observed_at") ?? observed, policy, exceptions, includeDetails);
+            var row = AdInventoryRows.User(raw, raw["sourceStates"]?["directory"].Text("observed_at") ?? observed, policy, exceptions, includeDetails, request.English);
             row["domain_id"] = raw["domainId"]?.DeepClone() ?? source["domain_id"]?.DeepClone();
             row["domain_name"] = raw["domainName"]?.DeepClone() ?? source["fqdn"]?.DeepClone();
             row["observed_at_utc"] = raw["sourceStates"]?["directory"]?["observed_at"]?.DeepClone() ?? JsonValue.Create(observed);

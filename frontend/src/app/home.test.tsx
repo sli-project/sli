@@ -55,12 +55,16 @@ const example = {
 
 it("shows the 5136 name supplied by the reader and keeps an unnamed change visible", async () => {
   vi.mocked(api.homePeriod).mockResolvedValue({ ...example, changes: { ...example.changes, items: [
-    { at: "2026-11-22T01:25:00Z", initiator: null, value: null, event_id: 5136, name: "AdminSDHolder" },
+    { at: "2026-11-22T01:25:00Z", initiator: null, value: null, event_id: 5136, name: "AdminSDHolder",
+      attribute: "nTSecurityDescriptor", attribute_key: "permissions", operation: "pair",
+      permissions: [{ account: "Test group", right: "GA", added: true }] },
     { at: "2026-11-22T01:25:00Z", initiator: null, value: null, event_id: 5136, name: null, href: "/app/events/39" },
   ] } });
   show();
   const table = (await screen.findByText("AdminSDHolder")).closest("table")!;
   expect(table.querySelectorAll("tbody tr")).toHaveLength(2);
+  expect(table.textContent).toContain("Test group");
+  expect(table.textContent).not.toContain("nTSecurityDescriptor");
   expect(table.textContent).not.toContain("null");
   expect(screen.queryByText(/^Examples from available/)).toBeNull();
 });

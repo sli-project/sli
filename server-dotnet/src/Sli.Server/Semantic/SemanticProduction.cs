@@ -459,6 +459,7 @@ internal sealed partial class SemanticProduction(PasswordProducerRuntime runtime
         || result?["processing"].Number("claimed") > 0 || result?["dispatch"].Number("claimed") > 0 || result?["risk"].Number("claimed") > 0
         || result?["password_producer"].Number("jobs") > 0 || result?["live_detections"].Number("jobs") > 0 || result?["password_risk"].Number("claimed") > 0
         || result?["sigma"].Number("events") > 0 || result?["sigma"].Number("jobs") > 0
+        || result?["sigma"].Flag("work_remaining") == true
         || result?["detections"].Flag("account_work_remaining") == true
         || result.Number("risk_queued") > 0 || result?["producer_backfill"].Number("scanned") > 0
         || result?["password_success_repair"].Number("scanned") > 0;

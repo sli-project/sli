@@ -328,10 +328,8 @@ public sealed class AdReportAdditionsTests
                 insert into core_entity_scope_resources select 'core:'||encode(sha256(convert_to('["device","sli.agent.key","agent-registry","'||id::text||'"]','UTF8')),'hex'),'sli.workstations',host_id::text,'device','resolved',10,now()-interval '10 days','synthetic-device','ad-domain:2' from sli_agents;
                 create table core_entity_associations(source_entity_id bigint,target_entity_id bigint,created_at_utc timestamptz,relation text);
                 insert into core_entity_associations values(10,1,now()-interval '10 days','directory_computer');
-                create table findings(id bigint,title text,status text,summary text,why_it_matters text,recommended_action text,last_seen_utc timestamptz);
-                create table finding_entities(finding_id bigint,entity_id bigint);
-                create function is_semantic_finding_published_v1(bigint) returns boolean language sql as 'select true';
-                create table servers(id bigint,domain_id bigint,role text);
+                alter table auth_users add column username text;
+                create table servers(id bigint,domain_id bigint,role text,hostname text);
                 insert into servers values(1,2,'domain_controller');
                 create table event_hot(event_id bigint,time_created_utc timestamptz,event_kind int,domain_id bigint,actor text,target text,source text,computer text,method jsonb,outcome jsonb,fields jsonb,
                     ad_user_logon_recorder435 bigint,ad_user_workplace_type435 smallint);
@@ -346,7 +344,7 @@ public sealed class AdReportAdditionsTests
                   ('synthetic-ungranted','00000000-0000-4000-8000-000000000099',1,'logons',4624,'2026-10-17T03:03:00Z','{"facts":{"relation_account_sid":"S-1-5-21-100000001-200000002-300000003-1001","logon_type":"2"}}'),
                   ('synthetic-network','00000000-0000-4000-8000-000000000007',1,'logons',4624,'2026-10-17T03:04:00Z','{"facts":{"relation_account_sid":"S-1-5-21-100000001-200000002-300000003-1001","logon_type":"3"}}'),
                   ('synthetic-future','00000000-0000-4000-8000-000000000007',1,'logons',4624,now()+interval '1 day','{"facts":{"relation_account_sid":"S-1-5-21-100000001-200000002-300000003-1001","logon_type":"2"}}');
-                """, Ct);
+                """ + AdUsersFiveTabsTests.OpenFindingTables, Ct);
             await Snapshot(db, true, 1, Now.AddDays(-2), [User(1)]);
             await Snapshot(db, false, 1, Now.AddDays(-2), [Computer(1)]);
             return pg;

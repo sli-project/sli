@@ -1,4 +1,4 @@
-﻿using System.Buffers;
+using System.Buffers;
 using System.Data;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -390,12 +390,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         var allRows=new List<JsonObject>();
         long entityFilter = request.Params.Int("entity_id");
         var agents=new AdComputerPosture.AgentIndex(await AdComputerPosture.AgentsAsync(db,request.Domains,ct));
-        var semantic=await AdJson.ReadAsync(db,"""
-            select distinct finding.id as finding_id,linked.entity_id,computer.display_name,finding.title,finding.status,finding.summary,finding.why_it_matters,finding.recommended_action,finding.last_seen_utc
-            from findings finding join finding_entities linked on linked.finding_id=finding.id join entities_v2_active computer on computer.id=linked.entity_id
-            join storage_v2_entity_type entity_type on entity_type.id=computer.entity_type_id where linked.entity_id=any($1) and entity_type.value='ad_computer'
-              and is_semantic_finding_published_v1(finding.id) order by finding.last_seen_utc desc,finding.id desc limit 201
-            """,ct,entityFilter > 0 ? new[] { entityFilter } : sources.Where(s=>s["entity_ids"] is JsonObject).SelectMany(s=>s["entity_ids"]!.AsObject()).Select(p=>p.Value!.GetValue<long>()).Take(5000).ToArray());
+        var semantic=await AdJson.ReadAsync(db,AdComputersSemanticSql,ct,entityFilter > 0 ? new[] { entityFilter } : sources.Where(s=>s["entity_ids"] is JsonObject).SelectMany(s=>s["entity_ids"]!.AsObject()).Select(p=>p.Value!.GetValue<long>()).Take(5000).ToArray());
         var semanticIndex=semantic.GroupBy(s=>s.Int("entity_id")).ToDictionary(g=>g.Key,g=>g.ToArray());
         bool inputTruncated = entityFilter == 0 && ComputerInventoryTruncated(sources);
         foreach (var source in sources.Where(s => s["snapshot"] is not null))
@@ -537,11 +532,20 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         result["next_cursor"] = !more ? null : computer ? AdCursors.ComputerEncode(sort!, direction, Anchor(page[^1]))
             : (offset + page.Length).ToString(CultureInfo.InvariantCulture);
     }
-    internal const string AdUsersSemanticSql = """
-        select linked.entity_id,count(distinct finding.id) as finding_count from findings_active finding
-        join finding_entities linked on linked.finding_id=finding.id where linked.entity_id=any($1)
-        and finding.status in ('new','repeated','confirmed','active','review') and is_semantic_finding_published_v1(finding.id)
-        and not semantic_finding_suppressed_v160(finding.id,finding.rule_code) group by linked.entity_id
+    internal const string AdComputersSemanticSql = $"""
+        select distinct finding.id as finding_id,finding.entity_id,computer.display_name,finding.title,finding.status,finding.summary,finding.why_it_matters,finding.recommended_action,finding.last_seen_utc
+        from ({Problems.ProblemRepository.OpenObjectFindings}) finding join entities_v2_active computer on computer.id=finding.entity_id
+        join storage_v2_entity_type entity_type on entity_type.id=computer.entity_type_id where finding.entity_id=any($1) and entity_type.value='ad_computer'
+        order by finding.last_seen_utc desc,finding.id desc limit 201
+        """;
+    internal const string AdInfrastructureSemanticSql = $"""
+        select distinct finding.id as finding_id,finding.entity_id,finding.title,finding.severity,finding.status,finding.summary,finding.why_it_matters,finding.recommended_action,finding.last_seen_utc
+        from ({Problems.ProblemRepository.OpenObjectFindings}) finding where finding.entity_id=any($1)
+        order by finding.last_seen_utc desc,finding.id desc limit 201
+        """;
+    internal const string AdUsersSemanticSql = $"""
+        select entity_id,count(distinct id) as finding_count from ({Problems.ProblemRepository.OpenObjectFindings}) finding
+        where entity_id=any($1) group by entity_id
         """;
     async Task<JsonObject> Infrastructure(NpgsqlConnection db, AdV2Request request, CancellationToken ct)
     {
@@ -589,11 +593,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         if(request.Tab=="semantic")
         {
             var semanticEntities=rows.Take(5000).ToArray();long[] semanticIds=AdInfrastructure.SemanticEntityIds(semanticEntities,request.Params);
-            var semantic=await AdJson.ReadAsync(db,"""
-                select distinct finding.id as finding_id,linked.entity_id,finding.title,finding.severity,finding.status,finding.summary,finding.why_it_matters,finding.recommended_action,finding.last_seen_utc
-                from findings finding join finding_entities linked on linked.finding_id=finding.id where linked.entity_id=any($1) and is_semantic_finding_published_v1(finding.id)
-                order by finding.last_seen_utc desc,finding.id desc limit 201
-                """,ct,semanticIds);
+            var semantic=await AdJson.ReadAsync(db,AdInfrastructureSemanticSql,ct,semanticIds);
             result["collections"]!["semantic"]=AdInfrastructure.SemanticRows(semantic,semanticEntities,request.Params);
         }
         return result;

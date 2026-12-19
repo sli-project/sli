@@ -59,7 +59,7 @@ public sealed class ShortEventAdmissionPostgresTests
         DateTimeOffset[]? allocatedAt = null, string[]? nativeTargetSids = null, bool history = false, string[]? nativeWorkstations = null, int? nativeVersion = null,
         string[]? nativeDomains = null, string nativeFailureSubStatus = "0xc000006a", string nativeCredentialStatus = "0xc000006a",
         string? nativeKerberosStatus = null, string? ldapEndpoint = null, ulong dpapiFlags = 0, IReadOnlySet<Guid>? backupKeys = null,
-        IReadOnlySet<Guid>? lapsAttributes = null)
+        IReadOnlySet<Guid>? lapsAttributes = null, bool includeDefaultFields = true)
     {
         var agent = registered?.Agent ?? Agent; var host = registered?.Host ?? hostId ?? Agent;
         var packet = packetId ?? Packet;
@@ -101,6 +101,7 @@ public sealed class ShortEventAdmissionPostgresTests
                     new XElement("Data", new XAttribute("Name", "TargetDomainName"), nativeDomains[natives.Count]).ToString(SaveOptions.DisableFormatting));
             if(nativeTargetSids is not null) fields=fields.Replace("S-1-5-21-100000001-200000002-300000003-1001",nativeTargetSids[natives.Count]);
             if (nativeWorkstations is not null) fields=fields.Replace("client.example.test",nativeWorkstations[natives.Count]);
+            if (!includeDefaultFields) fields = "";
             if (nativeFields is not null) {
                 foreach (var (key, value) in nativeFields.OrderBy(pair => pair.Key, StringComparer.Ordinal))
                     fields += new XElement("Data", new XAttribute("Name", key), value).ToString(SaveOptions.DisableFormatting);

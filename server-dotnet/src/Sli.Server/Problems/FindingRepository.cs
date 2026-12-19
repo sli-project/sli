@@ -187,6 +187,22 @@ public sealed partial class ProblemRepository
             where s.finding_id=findings.id and s.kind='risk_acceptance' order by s.id desc limit 1
         ) risk on true
         """;
+    private const string OpenCondition = $"({EffectiveStatus}) in ('new','confirmed','repeated','active','review') and not ({Accepted})";
+    private const string ExcludeDeferred = "not exists(select 1 from finding_queue_deferrals deferred where deferred.finding_id=findings.id and deferred.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated'))";
+    // The object reports use the queue's individual open findings, including work in progress.
+    internal const string OpenObjectFindings = $"""
+        select linked.entity_id,findings.id,findings.title,findings.severity,({EffectiveStatus}) as status,
+            findings.summary,findings.why_it_matters,findings.recommended_action,findings.last_seen_utc,findings.last_evidence_event_id
+        {Population}
+        join finding_entities linked on linked.finding_id=findings.id
+        join entities_v2_active entity on entity.id=linked.entity_id
+        {PageRisk}
+        where {OpenCondition} and {ExcludeDeferred}
+          and is_semantic_finding_published_v1(findings.id)
+          and semantic_finding_in_domains_v265(findings.id,array[entity.domain_id::bigint])
+          and not semantic_finding_suppressed_v160(findings.id,findings.rule_code)
+          and not ({BuiltInWindowsTask})
+        """;
     private const string QueueRisk = """
          left join (
             select distinct on (s.finding_id) s.finding_id,s.state,s.expires_at
@@ -349,8 +365,8 @@ public sealed partial class ProblemRepository
         bool openPopulation = query.Population == "open" && (query.QueueView is not null && query.EntityId is not null
             || string.IsNullOrEmpty(query.Status) && string.IsNullOrEmpty(query.Risk));
         if (openPopulation)
-            clauses.Add($"({EffectiveStatus}) in ('new','confirmed','repeated','active','review') and not ({Accepted})");
-        if (query.ExcludeDeferred) clauses.Add("not exists(select 1 from finding_queue_deferrals deferred where deferred.finding_id=findings.id and deferred.until_at>statement_timestamp() and findings.status in ('new','confirmed','repeated'))");
+            clauses.Add(OpenCondition);
+        if (query.ExcludeDeferred) clauses.Add(ExcludeDeferred);
         bool activityFilter = query.ActivityFrom is not null && query.ActivityTo is not null;
         if (trend || activityFilter) clauses.Add($"({queueState})='open'");
         if (activityFilter)

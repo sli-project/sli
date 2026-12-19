@@ -169,7 +169,8 @@ internal static class DcAuditEvents
             Guid.TryParseExact(row.Get("BackupKeyGuid"), "D", out var id) ? new HashSet<Guid> { id } : null),
         104 => Label(row.Get("Channel")),
         4702 => Label(row.Get("TaskName")),
-        4704 or 4705 or 4912 => Label(row.Get("TargetUserName")) ?? Label(row.Get("TargetSid")),
+        4912 => Account(row) ?? Label(row.Get("TargetSid")),
+        4704 or 4705 => Label(row.Get("TargetUserName")) ?? Label(row.Get("TargetSid")),
         4865 or 4866 or 4867 => Label(row.Get("TrustedDomainName")) ?? Label(row.Get("ForestRoot")) ?? Label(row.Get("DomainName")),
         4907 => Label(row.Get("ObjectName")),
         _ => null

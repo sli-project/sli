@@ -1,4 +1,6 @@
 using System.Text.Json.Nodes;
+using Sli.Agent.Core;
+using Sli.Server.Storage.Direct;
 using Sli.Server.Compatibility;
 using Sli.Server.Investigations;
 using Sli.Server.Storage.EventReports;
@@ -9,6 +11,36 @@ namespace Sli.Server.Tests.Storage;
 // Behavioral vectors from tests/events/test_event_source_labels.py.
 public sealed class EventSourceLabelTests
 {
+    [Fact]
+    public void Agent_plans_have_bilingual_source_specific_titles()
+    {
+        void Check(int id, string channel, string provider)
+        {
+            var source = new JsonObject { ["event_id"] = id, ["channel"] = channel, ["provider_name"] = provider };
+            var names = EventListProjection.LocalizedTitle(source);
+            Assert.True(names.HasValue, $"{channel} / {provider} / {id}");
+            Assert.False(string.IsNullOrWhiteSpace(names.Value.English));
+            Assert.False(string.IsNullOrWhiteSpace(names.Value.Russian));
+            Assert.NotEqual(names.Value.English, names.Value.Russian);
+            Assert.NotEqual(Unknown, names.Value.Russian);
+            Assert.NotEqual("Unknown event type", names.Value.English);
+        }
+        foreach (var group in DcAuditPlan.Groups.Values)
+        foreach (int id in group.EventIds)
+        {
+            var sources = EventStorageMeaning.Current.Events.Where(e => e.EventId == id && group.Channels.Contains(e.Channel)).ToArray();
+            Assert.True(sources.Length > 0, $"No source for {id}");
+            foreach (var entry in sources) Check(id, entry.Channel, entry.Provider);
+        }
+        foreach (int id in DcAuditPlan.PrintIds) Check(id, DcCursor.PrintAdmin, "Microsoft-Windows-PrintService");
+        foreach (int id in FileAuditPolicy.Events.Concat(FileAuditPolicy.ContextEvents).Concat(WorkstationFolderAudit.EventIds))
+            Check(id, "Security", id == 1102 ? "Microsoft-Windows-Eventlog" : "Microsoft-Windows-Security-Auditing");
+        string[] channels = [.. WorkstationPolicy.FirewallChannels, .. WorkstationAppControl.JournalLogs.Select(log => log.Channel)];
+        for (int i = 0; i < WorkstationPolicy.ChannelEvents.Length; i++)
+            foreach (int id in WorkstationPolicy.ChannelEvents[i])
+                Check(id, channels[i], id == 1102 ? "Microsoft-Windows-Eventlog" : WorkstationPolicy.Providers[i]);
+    }
+
     const string ServiceTitle="Изменение состояния службы";
     const string Unknown="неизвестный тип события";
     const string ServiceCode="System:Service Control Manager:7036.title";

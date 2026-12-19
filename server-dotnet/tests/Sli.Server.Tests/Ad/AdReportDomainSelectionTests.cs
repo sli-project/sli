@@ -223,12 +223,9 @@ public sealed class AdReportDomainSelectionTests
             create table computers_v6_source_snapshots(snapshot_uuid uuid,domain_id bigint,payload_json jsonb,payload_sha256 bytea,source_options_json jsonb);
             create table ad_context_entity_aliases(domain_id bigint,alias_type text,normalized_value text,entity_id bigint);
             create table platform_settings(key text,value text);
-            create table findings(id bigint,title text,status text,summary text,why_it_matters text,recommended_action text,last_seen_utc timestamptz);
-            create table finding_entities(finding_id bigint,entity_id bigint);
-            create table entities_v2_active(id bigint,display_name text,entity_type_id bigint);
+            create table entities_v2_active(id bigint,display_name text,entity_type_id bigint,domain_id bigint);
             create table storage_v2_entity_type(id bigint,value text);
-            create function is_semantic_finding_published_v1(bigint) returns boolean language sql as 'select false';
-            """, Ct);
+            """ + AdUsersFiveTabsTests.OpenFindingTables, Ct);
         await PostCollectionPostgres.InstallSnapshotChangeStorageAsync(db, Ct);
         const string guid = "00000000-0000-0000-0000-000000000001";
         foreach (long domain in Registered)

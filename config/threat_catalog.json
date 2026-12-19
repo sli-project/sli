@@ -555,8 +555,14 @@
       "en": "Kerberos pre-authentication is disabled on an account",
       "ru": "У учётной записи отключена предварительная аутентификация Kerberos"
     },
-    "status": "in_product_unverified",
-    "gap": {}
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "The AD check identified the account with Kerberos pre-authentication disabled. A finding was raised for the rule.",
+      "ru": "Проверка AD показала учётную запись без предварительной проверки подлинности Kerberos. По правилу создана проблема."
+    }
   },
   {
     "id": "golden-ticket",
@@ -1210,8 +1216,14 @@
       "en": "An account was added to an administrators group",
       "ru": "Учётную запись добавили в группу администраторов"
     },
-    "status": "in_product_unverified",
-    "gap": {}
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "The journal and AD report showed membership added to three privileged groups.",
+      "ru": "Журнал и отчёт AD показали добавление пользователя в три привилегированные группы."
+    }
   },
   {
     "id": "brief-member",
@@ -1241,8 +1253,14 @@
       "en": "Brief membership in monitored groups",
       "ru": "Краткое членство в контрольных группах"
     },
-    "status": "in_product_unverified",
-    "gap": {}
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "Three temporary memberships matched the corresponding addition and removal events and initiator SIDs.",
+      "ru": "Для трёх кратковременных членств совпали события добавления и удаления и SID инициаторов."
+    }
   },
   {
     "id": "gpo-change",
@@ -1342,8 +1360,14 @@
       "en": "Domain changes",
       "ru": "Изменения в домене"
     },
-    "status": "in_product_unverified",
-    "gap": {}
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "Event 4724 identified the initiator and target of the password reset attempt.",
+      "ru": "Событие 4724 показало инициатора и учётную запись при попытке сброса пароля."
+    }
   },
   {
     "id": "deletion",
@@ -1371,9 +1395,10 @@
     "status": "verified_lab",
     "gap": {},
     "verification": {
-      "date": "2026-12-15",
-      "en": "After 12 test accounts were deleted, Domain changes showed all 12 Windows 4726 events.",
-      "ru": "После удаления 12 тестовых учётных записей в «Изменениях в домене» появились все 12 событий Windows 4726."
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "After 12 test accounts were deleted, Domain changes showed all 12 Windows 4726 events. The journal showed the deleted account and initiator in 4726.",
+      "ru": "После удаления 12 тестовых учётных записей в «Изменениях в домене» появились все 12 событий Windows 4726. В журнале 4726 видны удалённая учётная запись и инициатор."
     }
   },
   {
@@ -2027,8 +2052,9 @@
     "gap": {},
     "verification": {
       "date": "2026-12-19",
-      "en": "The Problems queue combined 38 findings for scheduled task changes (4702) into one group.",
-      "ru": "В очереди проблем 38 срабатываний по изменению заданий планировщика (4702) вошли в одну группу."
+      "round": 13,
+      "en": "The Problems queue combined 38 findings for scheduled task changes (4702) into one group. Event 4702 and the finding identified the updated task.",
+      "ru": "В очереди проблем 38 срабатываний по изменению заданий планировщика (4702) вошли в одну группу. Событие 4702 и проблема указали изменённую задачу."
     }
   },
   {
@@ -2184,9 +2210,10 @@
     "status": "verified_lab",
     "gap": {},
     "verification": {
-      "date": "2026-12-15",
-      "en": "Granting a user right generated event 4704 and a high-severity problem on Home.",
-      "ru": "При назначении права пользователю Windows записала событие 4704, а на главной появилась проблема высокой важности."
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "Granting a user right generated event 4704 and a high-severity problem on Home. The journal showed the initiator, recipient and SeTimeZonePrivilege in 4704.",
+      "ru": "При назначении права пользователю Windows записала событие 4704, а на главной появилась проблема высокой важности. В журнале 4704 видны инициатор, получатель и право SeTimeZonePrivilege."
     }
   },
   {
@@ -2213,9 +2240,10 @@
     "status": "verified_lab",
     "gap": {},
     "verification": {
-      "date": "2026-12-15",
-      "en": "Revoking a user right generated event 4705 and a high-severity problem on Home.",
-      "ru": "При отзыве права у пользователя Windows записала событие 4705, а на главной появилась проблема высокой важности."
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "Revoking a user right generated event 4705 and a high-severity problem on Home. The journal showed the initiator, recipient and SeTimeZonePrivilege in 4705.",
+      "ru": "При отзыве права у пользователя Windows записала событие 4705, а на главной появилась проблема высокой важности. В журнале 4705 видны инициатор, получатель и отозванное право SeTimeZonePrivilege."
     }
   },
   {
@@ -2322,9 +2350,10 @@
     "status": "verified_lab",
     "gap": {},
     "verification": {
-      "date": "2026-12-15",
-      "en": "Changing folder auditing generated two 4907 events and two high-severity problems on Home.",
-      "ru": "При изменении аудита папки Windows записала два события 4907, а на главной появились две проблемы высокой важности."
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "Changing folder auditing generated two 4907 events and two high-severity problems on Home. Both 4907 events identified the folder and initiator.",
+      "ru": "При изменении аудита папки Windows записала два события 4907, а на главной появились две проблемы высокой важности. Оба события 4907 показали папку и инициатора."
     }
   },
   {
@@ -3454,8 +3483,14 @@
       "en": "Disabled or inactive privileged account",
       "ru": "Привилегированная отключена или неактивна"
     },
-    "status": "in_product_unverified",
-    "gap": {}
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "The AD check identified a disabled privileged account.",
+      "ru": "Проверка AD выявила отключённую привилегированную учётную запись."
+    }
   },
   {
     "id": "reversible",
@@ -3478,8 +3513,14 @@
       "en": "Reversible password encryption",
       "ru": "Обратимое шифрование пароля"
     },
-    "status": "in_product_unverified",
-    "gap": {}
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "The AD check identified the account with reversible password encryption enabled.",
+      "ru": "Проверка AD показала учётную запись с обратимым шифрованием пароля."
+    }
   },
   {
     "id": "no-password",
@@ -3503,8 +3544,14 @@
       "en": "Password not required",
       "ru": "Пароль не требуется"
     },
-    "status": "in_product_unverified",
-    "gap": {}
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "The AD check identified the account that did not require a password.",
+      "ru": "Проверка AD показала учётную запись, для которой не требуется пароль."
+    }
   },
   {
     "id": "locked",
@@ -3578,8 +3625,14 @@
       "en": "Non-expiring password",
       "ru": "Пароль без срока действия"
     },
-    "status": "in_product_unverified",
-    "gap": {}
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "The AD check identified the account whose password never expires.",
+      "ru": "Проверка AD показала учётную запись с бессрочным паролем."
+    }
   },
   {
     "id": "admin-password",
@@ -3679,8 +3732,14 @@
       "en": "SPN on a privileged account",
       "ru": "SPN у привилегированной учётной записи"
     },
-    "status": "in_product_unverified",
-    "gap": {}
+    "status": "verified_lab",
+    "gap": {},
+    "verification": {
+      "date": "2026-12-19",
+      "round": 13,
+      "en": "The AD check found an SPN on a Domain Admins member.",
+      "ru": "Проверка AD выявила SPN у участника группы администраторов домена."
+    }
   },
   {
     "id": "rc4",

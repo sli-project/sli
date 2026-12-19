@@ -5560,6 +5560,28 @@
       "target_domain_fields": []
     },
     {
+      "event_id": 5139,
+      "channel": "Security",
+      "provider": "Microsoft-Windows-Security-Auditing",
+      "kind": "Directory object moved",
+      "layer": "fact",
+      "fields": [
+        {
+          "name": "ObjectClass",
+          "sources": [
+            "ObjectClass"
+          ],
+          "max_length": 256
+        }
+      ],
+      "target_fields": [
+        "ObjectGUID",
+        "NewObjectDN",
+        "ObjectDN"
+      ],
+      "target_domain_fields": []
+    },
+    {
       "event_id": 5141,
       "channel": "Security",
       "provider": "Microsoft-Windows-Security-Auditing",
@@ -5923,6 +5945,10 @@
     },
     {
       "event_id": 7045,
+      "actor_fields": [
+        "$user_id"
+      ],
+      "actor_domain_fields": [],
       "channel": "System",
       "provider": "Service Control Manager",
       "kind": "Service installed",

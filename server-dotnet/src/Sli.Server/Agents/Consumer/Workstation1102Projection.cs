@@ -57,6 +57,8 @@ public static class Workstation1102Projection
             if(((eventId==4624||eventId==4625||eventId==4634||eventId==4647||eventId==4688||eventId==4697||eventId==4698||eventId==4699||eventId==4700||eventId==4701||eventId==4702||eventId==4719||eventId==4732||eventId==4733) && foldedChannel=="security" && provider=="microsoft-windows-security-auditing") || (eventId==7045 && foldedChannel=="system" && provider=="service control manager")) {
                 if((eventId==4732||eventId==4733) && SourceText(data,"TargetSid")!="S-1-5-32-544") continue;
                 family=(eventId==4688||eventId==4697||eventId==7045||eventId==4698||eventId==4699||eventId==4700||eventId==4701||eventId==4702)?"processes":(eventId==4719||eventId==4732||eventId==4733)?"protection":"logons"; (semantic,logonRoles,facts,logonQuality)=WorkstationLogonProjection.Build((int)eventId,channel,Text(native["provider_name"]),data,agentKey,adComputerId);
+                if (eventId == 7045 && native["user_id"]?.ToString() is { Length: > 0 and <= 184 } sid)
+                    facts["system_user_sid"] = sid;
             } else if(eventId==4104 && foldedChannel=="microsoft-windows-powershell/operational" && provider=="microsoft-windows-powershell") {
                 semantic="powershell.script_block.observed"; bool scriptTruncated=false;
                 if(data.TryGetValue("ScriptBlockText",out var script) && script is not null){var masked=ScriptSecrets.Mask(script);facts["script_block_text"]=masked.Text;maskedCount=masked.Count;scriptTruncated=masked.Truncated;if(masked.Text.StartsWith(ScriptSecrets.MaskFailed,StringComparison.Ordinal))facts["script_masking_failed"]=true;}
