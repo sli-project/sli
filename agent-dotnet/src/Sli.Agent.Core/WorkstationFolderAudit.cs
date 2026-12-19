@@ -31,14 +31,57 @@ public static class WorkstationFolderAudit
     private const uint WriteDeletePermEventMask = 0x000D0156; // WriteData | AppendData | WriteEA | DeleteChild | WriteAttributes | Delete | WriteDac | WriteOwner
     private const uint WriteDeleteEventMask = 0x00010156;
     private const uint PermissionsEventMask = 0x000C0000;
-    private const uint DeleteCapableEventMask = 0x00010040; // Delete | DeleteSubdirectoriesAndFiles
 
     private const int AceObjectInherit = 1;
     private const int AceContainerInherit = 2;
     private const int AceSuccessfulAccess = 64;
     private const int AceFailedAccess = 128;
 
-    public static readonly int[] EventIds = [4660, 4663, 4670];
+    // Close events are consumed locally and never forwarded.
+    public static readonly int[] EventIds = [4658, 4660, 4663, 4670];
+    public const int MaxDeleteHandles = 8;
+    private const int HandleLifetimeSeconds = 300;
+    private const string BookmarkPrefix = "sli.folder.v1:";
+    internal sealed record HandleLink(string Sid, string Process, string Handle, string Path, long Seen);
+
+    internal static string ReadBookmark(string bookmark, List<HandleLink> links, long now)
+    {
+        if (!bookmark.StartsWith(BookmarkPrefix, StringComparison.Ordinal)) return bookmark;
+        int separator = bookmark.IndexOf('\n');
+        if (separator < 0) throw new AgentException("agent_workstations_cursor_invalid");
+        try
+        {
+            var saved = System.Text.Json.JsonSerializer.Deserialize<HandleLink[]>(bookmark[BookmarkPrefix.Length..separator]);
+            if (saved is null || saved.Length > MaxDeleteHandles || saved.Any(link => link is null
+                || string.IsNullOrEmpty(link.Sid) || string.IsNullOrEmpty(link.Process)
+                || ParseNumber(link.Handle) is not > 0 || link.Path is null || !TryNormalizeEventPath(link.Path, out _)))
+                throw new AgentException("agent_workstations_cursor_invalid");
+            links.AddRange(saved.Where(link => link.Seen <= now && link.Seen > now - HandleLifetimeSeconds));
+            return bookmark[(separator + 1)..];
+        }
+        catch (System.Text.Json.JsonException) { throw new AgentException("agent_workstations_cursor_invalid"); }
+    }
+
+    internal static string WriteBookmark(string bookmark, List<HandleLink> links) =>
+        links.Count == 0 ? bookmark : BookmarkPrefix + System.Text.Json.JsonSerializer.Serialize(links) + "\n" + bookmark;
+
+    internal static string? DeletePath(List<HandleLink> links, Dictionary<string, string?> data,
+        IReadOnlyList<WorkstationFolderAuditTarget> targets)
+    {
+        if (!TryHandleKey(data, out var key)) return null;
+        var path = links.Find(link => (link.Sid, link.Process, link.Handle) == key)?.Path;
+        return path is not null && FindBestTarget(path, targets)?.AuditWriteDelete == true ? path : null;
+    }
+
+    internal static void ObserveHandle(List<HandleLink> links, Dictionary<string, string?> data, bool remember, long now)
+    {
+        if (!TryHandleKey(data, out var key)) return;
+        links.RemoveAll(link => (link.Sid, link.Process, link.Handle) == key);
+        if (!remember || data.GetValueOrDefault("ObjectName") is not { } raw) return;
+        if (!TryNormalizeEventPath(raw.StartsWith(@"\??\", StringComparison.Ordinal) ? raw[4..] : raw, out var path)) return;
+        if (links.Count == MaxDeleteHandles) links.RemoveAt(0);
+        links.Add(new(key.Sid, key.ProcessId, key.HandleId, path, now));
+    }
 
     private static readonly Regex TargetIdPattern = new(@"\A[a-zA-Z0-9_.:-]{1,128}\z", RegexOptions.CultureInvariant);
     private static readonly Regex DrivePathPattern = new(@"\A[A-Za-z]:\\.+\z", RegexOptions.CultureInvariant);
@@ -252,6 +295,8 @@ public static class WorkstationFolderAudit
         return Convert.ToHexStringLower(SHA256.HashData(CanonicalJson.ToBytes(payload)));
     }
 
+    internal static bool MissingPath(string? path) => string.IsNullOrWhiteSpace(path) || path is "-" or "—";
+
     public static (bool Allowed, string? TargetId) MatchEvent(
         JsonObject row,
         Dictionary<string, string?> data,
@@ -269,7 +314,7 @@ public static class WorkstationFolderAudit
 
         var rawObjectName = data.GetValueOrDefault("ObjectName");
         WorkstationFolderAuditTarget? matched = null;
-        if (!string.IsNullOrWhiteSpace(rawObjectName))
+        if (rawObjectName is not null && !MissingPath(rawObjectName))
         {
             if (rawObjectName.StartsWith(@"\??\", StringComparison.Ordinal))
                 rawObjectName = rawObjectName[4..];
@@ -277,11 +322,10 @@ public static class WorkstationFolderAudit
                 return (false, null);
             matched = FindBestTarget(objectPath, targets);
         }
-        else if (eventId == 4660 && deleteHandles is not null
-            && TryHandleKey(data, out var handleKey)
-            && deleteHandles.TryGetValue(handleKey, out var correlatedTargetId))
+        else if (eventId == 4660)
         {
-            matched = targets.FirstOrDefault(t => t.TargetId == correlatedTargetId && HasAnyAuditFlag(t) && TryValidatePath(t.Path, out _, out _));
+            // A native delete has no ObjectName. Never assign an unknown handle to an arbitrary folder.
+            return (targets.Any(t => t.AuditWriteDelete && TryValidatePath(t.Path, out _, out _)), null);
         }
 
         if (matched is null)
@@ -314,13 +358,6 @@ public static class WorkstationFolderAudit
             bool wantsPerm = isPerm && matched.AuditPermissions;
             bool wantsRead = !isWriteDelete && !isPerm && matched.AuditRead;
             if (!wantsWriteDelete && !wantsPerm && !wantsRead) return (false, null);
-        }
-
-        if (eventId == 4663 && deleteHandles is not null && accessMask is { } deleteMask && (deleteMask & DeleteCapableEventMask) != 0
-            && TryHandleKey(data, out var key))
-        {
-            if (deleteHandles.Count >= 4096) deleteHandles.Clear();
-            deleteHandles[key] = matched.TargetId;
         }
 
         return (true, matched.TargetId);
