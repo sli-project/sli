@@ -3,7 +3,7 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useId, useRef, useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
-import type { NotificationChannel, TelegramSetup, TelegramSetupErrorCode } from "../../api/notification-types";
+import type { NotificationChannel, NotificationSeverity, TelegramSetup, TelegramSetupErrorCode } from "../../api/notification-types";
 import { Button, DetailDrawer, useOverlays } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { ChannelTest, resultLabel, useNotificationTime } from "./channel-test";
@@ -47,6 +47,26 @@ export const telegramStatusOptions = {
   queryKey: ["telegram-setup"], queryFn: () => api.telegramSetup("status"), retry: false,
 };
 
+export function useChannelSeverity(item: NotificationChannel) {
+  const [edit, setEdit] = useState<{ previous: NotificationSeverity; next: NotificationSeverity }>();
+  const current = item.minimum_severity;
+  const changed = edit !== undefined && edit.previous !== edit.next;
+  const save = async () => {
+    if (!changed) return;
+    const body = { enabled: item.enabled, tls_mode: item.tls_mode, secret_ref: item.secret_ref, revision: item.revision,
+      minimum_severity: edit.next, previous_minimum_severity: edit.previous };
+    await api.updateNotificationChannel(item.kind, body);
+    setEdit(undefined);
+  };
+  const field = (disabled: boolean) => current && <div className="sli-ds-field" data-width="compact">
+    <label htmlFor="channel-minimum">{t("notify.severityFrom")}</label>
+    <Select id="channel-minimum" label={t("notify.severityFrom")} disabled={disabled} value={edit?.next ?? current}
+      onChange={value => setEdit({ previous: edit?.previous ?? current, next: value as NotificationSeverity })}
+      options={(["low", "medium", "high", "critical"] as const).map(value => ({ value, label: t(`shell.severity.${value}`) }))}/>
+  </div>;
+  return { field, changed, save };
+}
+
 export function TelegramSetupPanel({ item, canConfigure, onClose, onRefresh }: {
   item: NotificationChannel; canConfigure: boolean; onClose: () => void; onRefresh: () => void | Promise<void>;
 }) {
@@ -77,9 +97,10 @@ export function TelegramSetupPanel({ item, canConfigure, onClose, onRefresh }: {
   const draftEnabled = enabled ?? item.enabled;
   const proxyChanged = draftProxy !== currentProxy;
   const enabledChanged = draftEnabled !== item.enabled;
-  const dirty = !!token.trim() || proxyChanged || enabledChanged || !!choice;
+  const severity = useChannelSeverity(item);
+  const dirty = severity.changed || !!token.trim() || proxyChanged || enabledChanged || !!choice;
   const canSave = canConfigure && available && !busy && dirty
-    && (changing || !saved ? !!token.trim() : !(enabledChanged || choice) || (bound || !!choice));
+    && (changing || !saved ? !!token.trim() || (!changing && severity.changed && !proxyChanged) : !(enabledChanged || choice) || (bound || !!choice));
   const save = async () => {
     if (!canSave || submitting.current) return;
     submitting.current = true;
@@ -87,6 +108,7 @@ export function TelegramSetupPanel({ item, canConfigure, onClose, onRefresh }: {
     let proxyApplied = false;
     let switchApplied = false;
     try {
+      if (severity.changed) await severity.save();
       if (token.trim()) {
         const pending = api.telegramSetup("token", { token, proxy_url: draftProxy });
         setToken("");
@@ -141,6 +163,7 @@ export function TelegramSetupPanel({ item, canConfigure, onClose, onRefresh }: {
   </>}>
     <Checkbox role="switch" checked={draftEnabled} aria-describedby={prerequisite ? prerequisiteId : undefined}
       disabled={!canConfigure || busy || changing || !saved || !bound} onChange={(event) => setEnabled(event.target.checked)}> {t("notify.enabled")}</Checkbox>
+    {severity.field(!canConfigure || !available || busy)}
     {prerequisite ? <span id={prerequisiteId} className="sli-ds-muted">{prerequisite}</span> : null}
     {canConfigure && !available ? <Button disabled={status.isFetching} onClick={() => void status.refetch()}>{t("notify.telegram.retryStatus")}</Button> : null}
     {available ? <>

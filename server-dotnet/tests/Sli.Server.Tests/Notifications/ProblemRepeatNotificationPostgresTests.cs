@@ -91,7 +91,7 @@ public sealed class ProblemRepeatNotificationPostgresTests
     [InlineData(4719, true, false)]
     [InlineData(4719, false, true)]
     [InlineData(7036, false, false)]
-    public async Task A_new_event_on_the_same_open_problem_is_admitted_once_per_eligible_channel(
+    public async Task New_evidence_updates_the_open_problem_without_another_delivery(
         int eventKind, bool threshold, bool historical)
     {
         var ct = TestContext.Current.CancellationToken;
@@ -187,16 +187,53 @@ public sealed class ProblemRepeatNotificationPostgresTests
         deliveries.Parameters.AddWithValue(rule);
         deliveries.Parameters.AddWithValue(repeatAt);
         await using var read = await deliveries.ExecuteReaderAsync(ct);
-        foreach (string expectedChannel in threshold ? new[] { "telegram" } : ["smtp", "telegram"])
-        {
-            Assert.True(await read.ReadAsync(ct));
-            Assert.Equal(expectedChannel, read.GetString(0));
-            Assert.Equal(historical ? "cancelled" : "pending", read.GetString(1));
-            Assert.Equal(historical ? "historical_replay" : "repeat", read.GetString(2));
-            if (historical) Assert.Equal("historical_replay", read.GetString(3));
-            Assert.StartsWith("problem:", read.GetString(4));
-        }
         Assert.False(await read.ReadAsync(ct));
+    }
+
+    [Fact]
+    public async Task Task_update_episodes_share_an_alert_only_for_the_same_task()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+            values(gen_random_uuid(),1,1,'telegram',true)
+            """, ct);
+        var dc = (Guid.NewGuid(), Guid.NewGuid(), 900001L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc.Item1, dc.Item2, dc.Item3, dc.Item4,
+            "dc.example.test", "Security", ct, "System", completePolicy: true);
+        var at = DateTimeOffset.UtcNow.AddMinutes(-2);
+        for (int i = 1; i <= 3; i++)
+        {
+            var fields = new Dictionary<string, string> { ["SubjectUserName"] = "operator",
+                ["TaskName"] = i < 3 ? @"\Operations\Nightly" : @"\Operations\Weekly" };
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
+                await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [4702], registered: dc,
+                    nativeFields: fields, occurredAt: at.AddSeconds(i), sequence: i, firstRecordId: i, packetId: Guid.NewGuid()), ct);
+        }
+        await using var runtime = PasswordProducerRuntime.Create(
+            key => key == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            var sql = new DetectionSql(worker, tx);
+            var source = Assert.Single(await sql.Rows("select source from public.t109_detection_sources()", ct))["source"]!.AsObject();
+            Assert.Equal(3, await DetectionProducer.RunPrecursors(sql, source, DateTimeOffset.UtcNow, ct));
+            await tx.CommitAsync(ct);
+        }
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(_ => null), SemanticRuntimeSettings.FindingsMode, 16);
+        var result = await production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
+        if (result.Number("failed") > 0) await fixture.AssertNoSqlErrorsAsync(ct);
+        Assert.Equal(3, result.Number("completed"));
+        await using var alerts = new NpgsqlCommand("""
+            select array_agg(f.target order by f.target) from notification_outbox o
+            join semantic_finding_publications p on p.scenario_id=o.object_id
+            join findings f on f.id=p.finding_id where f.rule_code='semantic.qw.dc-task-updated'
+            """, owner);
+        Assert.Equal(new[] { @"\Operations\Nightly", @"\Operations\Weekly" }, Assert.IsType<string[]>(await alerts.ExecuteScalarAsync(ct)));
     }
 
     [Theory]

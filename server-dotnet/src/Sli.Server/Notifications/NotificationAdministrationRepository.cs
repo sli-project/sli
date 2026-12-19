@@ -161,6 +161,26 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
         await using var db = await database.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
         var previous = (await Rows(db, tx, "select enabled,tls_mode,secret_ref from notification_channels where kind=@kind for update",
             ct, ("kind", kind))).FirstOrDefault()?.AsObject();
+        if (body.ContainsKey("minimum_severity"))
+        {
+            // Changing a threshold must not invalidate the SMTP credential file revision.
+            var threshold = await Mutate(db, tx, """
+                update notification_channels set minimum_severity=@severity
+                where kind=@kind and revision=@revision and minimum_severity=@previous
+                  and enabled=@enabled and tls_mode=@tls and secret_ref=@secret returning kind
+                """, ct, ("severity", NotificationInput.Text(body, "minimum_severity")),
+                ("previous", NotificationInput.Text(body, "previous_minimum_severity")),
+                ("kind", kind), ("revision", NotificationInput.Positive(body, "revision")),
+                ("enabled", NotificationInput.Boolean(body, "enabled")), ("tls", NotificationInput.Text(body, "tls_mode")),
+                ("secret", NotificationInput.Text(body, "secret_ref")));
+            if (threshold is null) throw new NotificationException("notification_channel_revision_conflict", 409);
+            await Audit(db, tx, actor, "notification_channel_update", "notification_channel", kind,
+                new { changes = new[] { new { setting = "minimum_severity", previous = NotificationInput.Text(body, "previous_minimum_severity"),
+                    value = NotificationInput.Text(body, "minimum_severity") } } }, ct);
+            var channel = (await Rows(db, tx, ChannelStatus + " where c.kind=@kind", ct, ("kind", kind)))[0]!.AsObject();
+            await tx.CommitAsync(ct);
+            return Project(channel, ChannelFields + ",minimum_severity");
+        }
         var item = await Mutate(db, tx, """
             update notification_channels set enabled=@enabled,tls_mode=@tls,secret_ref=@secret,revision=revision+1,updated_at=clock_timestamp()
             where kind=@kind and revision=@revision returning *
@@ -405,7 +425,9 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
         if (query.Before is not null)
         { before = " and (created_at,id)<(@before,@before_id)"; parameters.Add(("before", query.Before.Value.UtcDateTime)); parameters.Add(("before_id", query.BeforeId)); }
         string finding = problems is not null ? "case when object_kind='semantic_finding' then public.notification_finding_object(object_id) end" : "null::bigint";
-        string fields = JobFields + ",object_kind,object_severity,available_at";
+        string source = query.Collapse || query.GroupId is not null ? "grouped" : "notification_outbox";
+        string fields = JobFields + $",object_kind,object_severity,available_at,to_jsonb({source})->'severity_raised' as severity_raised";
+        if (query.ShowSystemStatus) fields += $",to_jsonb({source})->'system_status' as system_status";
         string pageSql = "select " + fields + "," + finding + " as finding_id from notification_outbox where " + where + before;
         if (query.Collapse || query.GroupId is not null)
         {
@@ -441,7 +463,20 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
         }
         var items = await Rows(db, null, pageSql + pageOrder, ct, parameters.ToArray());
         bool more = items.Count > 100; if (more) items.RemoveAt(100);
+        foreach (var item in items.OfType<JsonObject>())
+        {
+            if (item["system_status"] is JsonObject status)
+            {
+                try { item["problem_title"] = NotificationMessage.SystemHeadline(status, language); }
+                catch (Exception error) when (error is FormatException or JsonException or InvalidOperationException)
+                {
+                    // An unrecognized historical payload keeps its rule label.
+                }
+            }
+            item.Remove("system_status");
+        }
         if (problems is not null) await AttachProblemTitles(db, items, problems, language, ct);
+        foreach (var item in items.OfType<JsonObject>()) item.Remove("severity_raised");
         var channels = await Rows(db, null, ChannelStatus + " order by c.kind", ct);
         return new JsonObject { ["channels"] = channels, ["subscriptions"] = await SubscriptionsAsync(ct), ["counts"] = counts,
             ["items"] = items, ["has_more"] = more, ["next_cursor"] = more ? query.Cursor(items[^1]!.AsObject()) : null,
@@ -466,6 +501,7 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
             foreach (var delivery in deliveries[ProblemJson.Long(finding["id"])])
             {
                 var view = (JsonObject)finding.DeepClone();
+                view["severity_raised"] = delivery["severity_raised"]?.DeepClone();
                 delivery["problem_title"] = NotificationMessage.ProblemHeadline(view, ProblemJson.Text(delivery["object_severity"]), access, language);
             }
     }

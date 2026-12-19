@@ -112,6 +112,11 @@ function EventFacts({ row, station, detail, search, timeZone }: { row: StationEv
       { label: t("workstations.workspace.interval"), value: <EventInterval row={row} timeZone={timeZone}/> },
       { label: t("workstations.workspace.observations"), value: row.count === null ? "—" : formatNumber(row.count) },
       { label: t("workstations.workspace.account"), value: row.account ?? "—" },
+      ...(row.file ? [
+        { label: t("workstations.workspace.file_action"), value: row.file.action ?? "—" },
+        { label: t("workstations.workspace.file_path"), value: row.file.path ?? "—" },
+        ...(row.file.handle ? [{ label: t("workstations.workspace.file_handle"), value: row.file.handle }] : []),
+      ] : []),
       ...(row.initiator ? [{ label: t("workstations.workspace.initiator"), value: row.initiator }] : []),
       ...(row.sourceFile ? [{ label: t("workstations.workspace.source_file"), value: row.sourceFile }] : []),
       ...(row.threat ? [{ label: t("workstations.workspace.threat"), value: row.threat }] : []),
@@ -263,9 +268,13 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
       <a className="sli-ds-table__link" title={event.title ?? undefined} href={localHref(patchedSearch(search, { event: event.key }))} onClick={click => {
         click.stopPropagation(); if (click.ctrlKey || click.metaKey || click.shiftKey || click.altKey) return; click.preventDefault(); select(event);
       }}>{[eventTitle(event), event.threat ?? fileName(event.sourceFile ?? event.imagePath) ?? event.deviceName].filter(Boolean).join(" · ")}</a>
-      <small>{[event.code, event.deviceClass && deviceClassLabel(event.deviceClass), event.parentImagePath && t("workstations.workspace.parent_process_value", {
+      {event.file ? <small title={event.file.path ?? undefined}>{[
+        event.code !== "4663" && event.file.action, event.file.path ?? "—",
+        !event.file.path && event.file.handle && t("workstations.workspace.file_handle") + " " + event.file.handle,
+      ].filter(Boolean).join(" · ")}</small>
+        : <small>{[event.code, event.deviceClass && deviceClassLabel(event.deviceClass), event.parentImagePath && t("workstations.workspace.parent_process_value", {
         name: fileName(event.parentImagePath) ?? event.parentImagePath,
-      })].filter(Boolean).join(" · ")}</small>
+      })].filter(Boolean).join(" · ")}</small>}
       {event.commandLine ? <span className="sli-ds-table__cell-line"><small title={event.commandLine}>{event.commandLine}</small></span> : null}</span> },
     { key: "account", label: t("workstations.workspace.account"), width: "18%", value: event => event.account ?? "—" },
     { key: "initiator", label: t("workstations.workspace.initiator"), value: event => event.initiator ?? "—", hiddenByDefault: !rows.some(event => event.initiator) },

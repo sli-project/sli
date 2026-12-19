@@ -17,16 +17,47 @@ public sealed partial class ProblemRepository
             !ProblemJson.Bool((await One(tx, "select to_regclass('public.entities_v2_active') is not null as available", null, ct))?["available"])) return;
 
         var facts = card["presentation_facts"];
-        var names = new List<JsonNode?> { card["actor"], card["target"], facts?["actor"], facts?["account"], facts?["computer"], facts?["member"] };
-        names.AddRange(ProblemJson.Array(card["entities"]).OfType<JsonObject>().Select(e => e["display_name"]));
-        names.AddRange(ProblemJson.Array(facts?["accounts"] ?? card["queue_attack_aliases"]?["accounts"]));
-        if (access.Fields("technical")) {
-            names.AddRange([card["source"], facts?["source"], facts?["workstation"]]);
-            names.AddRange(ProblemJson.Array(facts?["address_members"] ?? facts?["addresses"] ?? card["queue_attack_aliases"]?["addresses"]));
-            names.AddRange(ProblemJson.Array(card["queue_attack_addresses"]));
+        var roles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        void Add(JsonNode? value, string role)
+        {
+            string label = ProblemJson.Text(value).Trim();
+            if (label.Length is 0 or > 256 || label is "-" or "—") return;
+            // The card indexes links by label. A label used in two roles cannot safely link to either.
+            if (roles.TryGetValue(label, out var existing) && existing != role) roles[label] = "";
+            else roles[label] = role;
         }
-        var labels = names.Select(value => ProblemJson.Text(value).Trim()).Where(value => value.Length is > 0 and <= 256 && value != "-")
-            .Distinct(StringComparer.OrdinalIgnoreCase).Take(256).ToArray();
+        static string Role(string? type) => type switch {
+            "ad_user" or "user" or "account" or "service_account" => "user",
+            "computer" or "ad_computer" or "server" or "domain_controller" or "host" or "workstation" => "computer",
+            "ip" or "ip_address" => "ip",
+            _ => ""
+        };
+        string rule = ProblemJson.Text(card["rule_code"]);
+        bool password = ProblemPresentation.IsPasswordFinding(rule);
+        bool accountTarget = password || rule is "semantic.qw.disabled-account-logon" or "semantic.qw.account-watch"
+            or "semantic.qw.account-decoy" or "semantic.qw.kerberoasting" or "semantic.qw.asrep-roasting";
+        if (!password) Add(facts?["actor"] ?? card["actor"], "user");
+        Add(facts?["account"] ?? (accountTarget ? card["target"] : null), "user");
+        Add(facts?["member"], "user");
+        Add(facts?["computer"], "computer");
+        bool technical = access.Fields("technical");
+        foreach (var entity in ProblemJson.Array(card["entities"]).OfType<JsonObject>()) {
+            string role = entity.Text("entity_role") switch {
+                "source_host" => "computer", "source_ip" => "ip", _ => Role(entity.Text("entity_type"))
+            };
+            if (!technical && (role == "ip" || entity.Text("entity_role") is "source" or "source_host")) continue;
+            if (role != "") Add(entity["display_name"], role);
+        }
+        foreach (var account in ProblemJson.Array(facts?["accounts"] ?? card["queue_attack_aliases"]?["accounts"]))
+            Add(account, "user");
+        if (technical) {
+            Add(facts?["workstation"], "computer");
+            foreach (var source in new[] { card["source"], facts?["source"] })
+                Add(source, System.Net.IPAddress.TryParse(ProblemJson.Text(source), out _) ? "ip" : "computer");
+            foreach (var address in ProblemJson.Array(facts?["address_members"] ?? facts?["addresses"] ?? card["queue_attack_aliases"]?["addresses"])
+                .Concat(ProblemJson.Array(card["queue_attack_addresses"]))) Add(address, "ip");
+        }
+        var labels = roles.Where(pair => pair.Value != "").Select(pair => pair.Key).Take(256).ToArray();
         if (labels.Length == 0) return;
         var matches = await Rows(tx, """
             with requested as (
@@ -44,7 +75,8 @@ public sealed partial class ProblemRepository
                 join candidates c on c.id=a.entity_id
             """, new() { ["labels"] = labels, ["domain"] = domain }, ct);
         var links = new JsonArray();
-        foreach (var group in matches.OfType<JsonObject>().GroupBy(row => ProblemJson.Text(row["label"]))) {
+        foreach (var group in matches.OfType<JsonObject>().Where(row => roles[ProblemJson.Text(row["label"])] == Role(row.Text("value")))
+            .GroupBy(row => ProblemJson.Text(row["label"]))) {
             if (group.Count() != 1) continue;
             var entity = group.Single();
             if (!Entities.EntityReader.Allows(access.Decision.Capabilities, "objects.view", entity)) continue;

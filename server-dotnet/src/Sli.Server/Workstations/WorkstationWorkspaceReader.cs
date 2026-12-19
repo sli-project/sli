@@ -582,8 +582,11 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
-            var result = projection.Project(await journal.QueryAsync(query, deadline.Token));
-            EventsJournalReader.Localize(result, DomainHttp.SelectEnglish(c.Language));
+            var page = await journal.QueryAsync(query, deadline.Token);
+            bool english = DomainHttp.SelectEnglish(c.Language);
+            await FileEventsAsync(page, station, c.Access, english, deadline.Token);
+            var result = projection.Project(page);
+            EventsJournalReader.Localize(result, english);
             if (Ws.Text(result, "next_cursor") is { Length: > 0 } next) result["next_cursor"] = ReportCursor.Encode(binding, next);
             return result;
         }
@@ -595,6 +598,47 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         { return ReportResult.Create("events.journal", "error", coverage: new() { ["reason"] = "source_timeout" }); }
         catch (NpgsqlException)
         { return ReportResult.Create("events.journal", "error", coverage: new() { ["reason"] = "source_unavailable" }); }
+    }
+
+    private async Task FileEventsAsync(JsonObject page, JsonObject station, AccessDecision access, bool english, CancellationToken ct)
+    {
+        var rows = (page["items"] as JsonArray ?? []).OfType<JsonObject>().Where(row =>
+            row.Text("channel") == "Security" && row.Number("event_id") is 4660 or 4663 or 4670
+            && row.Number("id") > 0 && row.Text("time_created_utc") is not null
+            && row["station_event"] is JsonObject && row.ContainsKey("journal_account")).ToArray();
+        if (rows.Length == 0) return;
+        // The generic journal can classify ObjectName as a target principal. Never display that
+        // guess, even if the fact has expired or exact event details are restricted.
+        foreach (var row in rows)
+            WorkstationEventDetails.SetFileAccount(row, row["station_event"].Text("account"));
+        if (!CanReadChannel(access, station, "Security", identities: true)
+            || !EventsJournalReader.CanReadExact(access, station.Number("domain_id"), station.Number("server_id"), "Security")) return;
+
+        // Only re-read the visible page's exact facts. Keep the same workstation binding on both tiers.
+        const string match = """
+            h.event_id = p.id and h.time_created_utc = p.stamp and h.event_kind = p.kind
+            and h.domain_id = @p3 and h.method->>'$server_id' = @p4
+            and h.method#>>'{$origin,source_instance_id}' = @p5
+            and h.method#>>'{$origin,plugin_id}' = 'sli.workstations'
+            and h.method->>'$channel' = 'Security'
+            and h.method->>'$provider' = 'Microsoft-Windows-Security-Auditing'
+            """;
+        await using var db = await connections.OpenAsync(ct);
+        var facts = await Ws.Rows(db, $$"""
+            select p.ordinality-1 as position, f.fields
+            from unnest(@p0::bigint[],@p1::timestamptz[],@p2::int[]) with ordinality p(id,stamp,kind,ordinality)
+            cross join lateral (
+                select h.fields from event_hot h where {{match}}
+                union all
+                select h.fields from event_cold_facts h where {{match}}
+                limit 1
+            ) f
+            """, ct, rows.Select(row => row.Number("id")).ToArray(),
+            rows.Select(row => Ws.Time(row.Text("time_created_utc"))).ToArray(),
+            rows.Select(row => (int)row.Number("event_id")).ToArray(), station.Number("domain_id"),
+            station.Number("server_id").ToString(CultureInfo.InvariantCulture), station.Text("source_instance_id"));
+        foreach (var fact in facts)
+            WorkstationEventDetails.PresentFile(rows[(int)fact.Number("position")], fact["fields"]?.AsObject() ?? new(), english);
     }
 
     internal static JsonObject Binding(ReportQueryContext c, string kind, JsonObject? station = null)

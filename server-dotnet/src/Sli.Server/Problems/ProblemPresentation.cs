@@ -104,8 +104,12 @@ public static class ProblemPresentation
     {
         const string prefix = "security.problems.presentation.";
         var catalog = DomainHttp.SelectEnglish(language) ? En.Value : Ru.Value;
-        var rules = catalog.Keys.Where(key => key.StartsWith(prefix) && key.EndsWith(".rule"))
-            .Select(key => "semantic." + key[prefix.Length..^5]).Concat(RuleNames.Keys).Distinct();
+        // Presentation keys (notably t109.*) are not the codes stored on findings.
+        var rules = Semantic.Detections.DcAuditEvents.Rules.Keys
+            .Concat(Semantic.Detections.AttackPrecursors.Rules)
+            .Concat(Semantic.Detections.IdentityAttacks.Rules.Keys)
+            .Append("qw.password-success").Append("security.dc_service_installed")
+            .Select(id => "semantic." + id).Concat(RuleNames.Keys).Distinct();
         bool Match(string key) => catalog.TryGetValue(key, out var title) && title.Contains(search, StringComparison.OrdinalIgnoreCase);
         return rules.Where(rule => Match(RuleMessageCode(rule, "title")) || Match(RuleMessageCode(rule, "rule")) ||
             rule == "semantic.qw.password-brute-force" && (Match("problems.queue.bruteSuccessTitle") ||
@@ -855,7 +859,7 @@ public static class ProblemPresentation
                         && witnesses["password_success"] is JsonValue success && success.TryGetValue<bool>(out bool matched) && !matched
                         ? JsonValue.Create(0) : null
                 };
-                if (sourceAllowed && (addresses?.FirstOrDefault() ?? parameters["workstation"] ?? parameters["source"]) is { } origin)
+                if (sourceAllowed && (finding["queue_origin"] ?? addresses?.FirstOrDefault() ?? parameters["workstation"] ?? parameters["source"]) is { } origin)
                 {
                     queueRow["entity_text"] = origin.DeepClone();
                     queueRow["queue_participant"] = origin.DeepClone();
