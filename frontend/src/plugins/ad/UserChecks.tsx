@@ -67,6 +67,12 @@ export function userDeviations(row: Row, firstKey?: string) {
   return label ? [{ key: "", label, severity: row.severity }] : [];
 }
 
+export function DeviationList({ reasons }: { reasons: { key: string; label: string; severity: unknown }[] }) {
+  return <ul className="sli-ds-path">{reasons.map((reason) => <li key={reason.key}>
+    {reason.severity ? <><SeverityBadge severity={reason.severity}/> </> : null}{reason.label}
+  </li>)}</ul>;
+}
+
 export function UserStateMark({ enabled }: { enabled: boolean }) {
   return <span aria-hidden="true" style={{ color: enabled ? "var(--sli-success)" : "var(--sli-text-muted)" }}>{enabled ? "●" : "⊘"}</span>;
 }

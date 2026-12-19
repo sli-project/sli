@@ -2,7 +2,6 @@ import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { ReportState } from "../../app/report-v2/ReportState";
-import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { useTimeZone } from "../../shared/time-zone";
 import { Button, DataTable, type TableColumn } from "../../design-system";
@@ -31,15 +30,12 @@ export function computerRole(value: unknown) {
 }
 
 /** Only saved agent facts enter this view model; null counts are never zero. */
-function checkModel(row: Row, timeZone: string): Check {
+function checkModel(row: Row): Check {
   const change = row.change && typeof row.change === "object" ? row.change as Row : {};
-  const observed = text(row.last_seen_utc);
   return {
     key: text(row.key) ?? String(row.id), title: text(row.title) ?? t("table.noValue"),
     severity: text(row.severity) ?? "unknown",
-    status: row.status === "no_comparison" && observed
-      ? formatDateTime(observed, timeZone)
-      : text(row.status_text) ?? (row.status === "no_comparison" ? t("reports.ad.checks.status.no_comparison") : null),
+    status: row.status === "no_comparison" ? t("reports.ad.checks.status.no_comparison") : text(row.status_text),
     total: count(row.total), newCount: count(row.new_count),
     remaining: count(row.remaining_objects) ?? 0,
     why: text(row.why), action: text(row.action), actor: text(change.actor),
@@ -110,8 +106,7 @@ function CheckObjects({ check, onSelect, params, entityHref }: {
 export function ComputerChecks({ result, onSelect, params, entityHref }: {
   result?: ReportResultDto; onSelect: (row: Row) => void; params: string; entityHref?: (row: Row) => string | null;
 }) {
-  const { timeZone } = useTimeZone();
-  const checks = (result?.items ?? []).filter((row) => row.section !== "not_evaluated").map((row) => checkModel(row, timeZone))
+  const checks = (result?.items ?? []).filter((row) => row.section !== "not_evaluated").map(checkModel)
     .filter((check) => check.total !== 0 && (check.total !== null || check.newCount !== null));
   if (!checks.length) {
     if (!result || !["ok", "empty", "not_collected", "partial", "stale", "processing"].includes(result.state)) return null;

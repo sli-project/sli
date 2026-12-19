@@ -9,6 +9,7 @@ import { formatDateTime as formatZonedDateTime } from "../../shared/date-time";
 import { t } from "../../i18n";
 import { DataTable } from "../../design-system";
 import type { ReportColumnDto } from "../../api/report-v2-types";
+import { ComputersFlagshipStrip } from "./FlagshipDirectoryStrips";
 import { ComputerPanel, computerInventoryColumns } from "./ComputersPanel";
 
 const access = vi.hoisted(() => ({ reports: [] as { report_key: string; allowed: boolean }[], capabilities: [] as string[] }));
@@ -23,12 +24,31 @@ afterEach(() => {
 
 const workstation = { entity_id: 7, display_name: "PC-TEST", computer_type: "workstation" };
 
+it("keeps computers without roles in coverage and explains each attention item in the drawer", () => {
+  const last = "2026-01-12T10:49:00Z";
+  const reasons = [{ code: "unknown_os", label: "Missing OS" }, { code: "unknown_type", label: "Missing type" },
+    { code: "laps_expired", label: "Expired LAPS", severity: "medium" }];
+  const row = { ...workstation, computer_type: "unknown", reasons, last_logon_source: "active_directory", last_logon_utc: last };
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ComputersFlagshipStrip rows={[row]} agents={{ enabled: 3, installed: 2, silent: 0, absent: 1,
+      roles: [{ role: "unknown", count: 1 }, { role: "server", count: 2 }] }}/>
+    <ComputerPanel row={row} logons={false} logonParams="" onClose={() => {}} timeZone="UTC"/>
+  </QueryClientProvider>);
+  expect(screen.getByText(t("flagship.computers.noRole") + " · 1")).toBeTruthy();
+  expect(screen.getByText(/PC-TEST · 3/)).toBeTruthy();
+  for (const reason of reasons) expect(screen.getByText(reason.label)).toBeTruthy();
+  expect(screen.getByText("Expired LAPS").textContent).toContain(t("shell.severity.medium"));
+  expect(screen.getByText(t("reports.computers.last_logon"))).toBeTruthy();
+  expect(screen.getByText(new RegExp(formatDateTime(last, true, "UTC")))).toBeTruthy();
+});
+
 it("shows one OS build and keeps directory identifiers out of the visible quick view", () => {
   render(<QueryClientProvider client={new QueryClient()}>
     <ComputerPanel row={{ ...workstation, operating_system: "Windows 10 Pro", operating_system_version: "10.0 (19045)",
       operating_system_build: "19045", distinguished_name: "CN=PC-TEST,DC=example,DC=test" }}
       logons={false} logonParams="" onClose={() => {}} timeZone="UTC"/>
   </QueryClientProvider>);
+  expect(screen.queryByText(t("reports.computers.last_logon"))).toBeNull();
   expect(screen.getByText("Windows 10 Pro (19045)")).toBeTruthy();
   expect(screen.getByText(/CN=PC-TEST/).closest("details")?.open).toBe(false);
   expect(screen.queryByRole("tablist")).toBeNull();
@@ -48,7 +68,7 @@ it("shows observed computer facts and distinguishes missing role, OS and logon",
   expect(filled.getByText("Windows 11 Pro")).toBeTruthy();
   expect(filled.getByText(formatDateTime(logon, true, "UTC"))).toBeTruthy();
   const empty = within(screen.getByRole("row", { name: /PC-EMPTY/ }));
-  expect(empty.getAllByRole("cell").slice(1).map((cell) => cell.textContent)).toEqual([t("reports.v2.ad.computers.v6.params.type.options.unknown"), t("reports.ad.state.not_collected"), "—"]);
+  expect(empty.getAllByRole("cell").slice(1).map((cell) => cell.textContent)).toEqual(["—", "—", "—"]);
 });
 it("keeps missing, failed and denied DNS and LAPS facts local to their cells", () => {
   const columns = ["display_name", "operating_system", "ip_addresses", "laps_state"].map((key): ReportColumnDto =>
@@ -155,8 +175,8 @@ it("shows missing role and OS and highlights the field that matched the inventor
     ({ key, path: key, label: key, kind: "text" }));
   render(<DataTable caption="Computers" columns={computerInventoryColumns(columns, "UTC", vi.fn(), "example")}
     rows={rows} rowKey={() => "7"}/>);
-  expect(screen.getByText(t("reports.v2.ad.computers.v6.params.type.options.unknown"))).toBeTruthy();
-  expect(screen.getByText(t("reports.ad.state.not_collected"))).toBeTruthy();
+  expect(screen.queryByRole("columnheader", { name: "operating_system" })).toBeNull();
+  expect(screen.queryByRole("columnheader", { name: "computer_type" })).toBeNull();
   expect(screen.getByText("example", { selector: "mark" })).toBeTruthy();
 });
 

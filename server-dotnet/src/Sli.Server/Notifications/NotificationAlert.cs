@@ -29,6 +29,16 @@ internal static class NotificationAlert
     internal static async Task<string> FormatAsync(NpgsqlConnection db, NpgsqlTransaction tx, NotificationJob job,
         string baseUrl, ProblemAccess? access, TelegramSettings? telegram, CancellationToken ct)
     {
+        if (job.Digest.Length > 0)
+        {
+            var lines = new List<string>();
+            foreach (var member in job.Digest.Prepend(job with { Digest = [] }))
+            {
+                string text = await FormatAsync(db, tx, member, baseUrl, access, telegram, ct);
+                lines.Add(NotificationMessage.Line(text.Split('\n')[0], 320) + "\n" + text.Split('\n')[^1]);
+            }
+            return string.Join("\n\n", lines);
+        }
         if (job.Kind == "report_schedule") return NotificationMessage.Format(job, baseUrl, null, null);
 
         string language = await NotificationLanguages.ReadAsync(db, tx, job.Recipient, telegram, ct);

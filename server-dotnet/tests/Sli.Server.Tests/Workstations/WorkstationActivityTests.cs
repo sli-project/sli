@@ -249,6 +249,19 @@ public sealed class WorkstationActivityTests
     }
 
     [Fact]
+    public void First_seen_programs_share_a_folder_row_and_retain_paths()
+    {
+        var report = Read(Event(4688, -7 * 1440, 1) with { Path = @"C:\Tools\known.exe" },
+            Event(4688, 1, 2) with { Path = @"C:\Build\one.exe" },
+            Event(4688, 2, 3) with { Path = @"C:\build\two.exe" },
+            Event(4688, 3, 4) with { Path = @"C:\Other\three.exe" });
+        var group = Assert.Single(report.Notable, row => row.Object == @"C:\Build");
+        Assert.Equal(2, group.Count);
+        Assert.Equal([@"C:\Build\one.exe", @"C:\build\two.exe"], group.Programs);
+        Assert.Contains(report.Notable, row => row.Object == @"C:\Other" && row.Count == 1);
+    }
+
+    [Fact]
     public void Ranks_and_collapses_writable_launches_and_uses_a_seven_day_program_baseline()
     {
         const string known = @"C:\Tools\known.exe";

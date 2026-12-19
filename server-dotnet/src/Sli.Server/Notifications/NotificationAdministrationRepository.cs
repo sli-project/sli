@@ -38,6 +38,9 @@ public interface INotificationAdministrationRepository
 {
     Task<JsonArray> ChannelsAsync(CancellationToken ct);
     Task<JsonArray> SubscriptionsAsync(CancellationToken ct);
+    Task<JsonArray> SetupSubscriptionsAsync(string channel, CancellationToken ct) => SubscriptionsAsync(ct);
+    Task<JsonObject> RulesAsync(Principal actor, string action, JsonObject? input, ProblemAccess? problems,
+        bool operations, string language, CancellationToken ct);
     Task<JsonObject> WorkspaceAsync(Principal actor, NotificationWorkspaceQuery query, ProblemAccess? problems, bool configure, string language, CancellationToken ct);
     Task<JsonObject> UpdateChannelAsync(Principal actor, string kind, JsonObject body, CancellationToken ct);
     Task<JsonObject> SaveSubscriptionAsync(Principal actor, string? id, JsonObject body, CancellationToken ct, bool channelAudit = false);
@@ -51,7 +54,7 @@ public interface INotificationAdministrationRepository
     Task<long> SmtpSaveAsync(Principal actor, JsonObject metadata, Func<Task> bindSelf, Func<long, Task> publish, CancellationToken ct);
 }
 
-public sealed class NotificationAdministrationRepository(IPostgresConnectionFactory database, INotificationRecipientAccess recipients) : INotificationAdministrationRepository
+public sealed partial class NotificationAdministrationRepository(IPostgresConnectionFactory database, INotificationRecipientAccess recipients) : INotificationAdministrationRepository
 {
     public async Task<JsonArray> DiscoveredTelegramChatsAsync(string generation, CancellationToken ct)
     {
@@ -153,8 +156,17 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
 
     public async Task<JsonArray> ChannelsAsync(CancellationToken ct)
     { await using var db = await database.OpenAsync(ct); return await Rows(db, null, ChannelStatus + " order by c.kind", ct); }
+    public async Task<JsonArray> SetupSubscriptionsAsync(string channel, CancellationToken ct)
+    {
+        await using var db = await database.OpenAsync(ct);
+        return await Rows(db, null, "select " + SubscriptionReadFields + """
+            ,to_jsonb(notification_subscriptions)->>'rule_id' as rule_id
+            from notification_subscriptions where channel=@channel order by id
+            """, ct, ("channel", channel));
+    }
+
     public async Task<JsonArray> SubscriptionsAsync(CancellationToken ct)
-    { await using var db = await database.OpenAsync(ct); return await Rows(db, null, "select " + SubscriptionReadFields + " from notification_subscriptions order by id limit 1000", ct); }
+    { await using var db = await database.OpenAsync(ct); return await Rows(db, null, "select " + SubscriptionReadFields + " from notification_subscriptions where to_jsonb(notification_subscriptions)->>'rule_id' is null order by id limit 1000", ct); }
 
     public async Task<JsonObject> UpdateChannelAsync(Principal actor, string kind, JsonObject body, CancellationToken ct)
     {
@@ -203,7 +215,7 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
         long revision = id is null ? 0L : NotificationInput.Positive(body, "revision");
         await using var db = await database.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
         var prior = id is null ? null : (await Rows(db, tx, "select " + SubscriptionReadFields +
-            " from notification_subscriptions where id=@id and revision=@revision for update",
+            " from notification_subscriptions where id=@id and revision=@revision and to_jsonb(notification_subscriptions)->>'rule_id' is null for update",
             ct, ("id", key), ("revision", revision))).FirstOrDefault()?.AsObject();
         if (id is not null && prior is null) throw new NotificationException("notification_subscription_conflict", 409);
         if (prior?["channel"]?.GetValue<string>() is "syslog" or "webhook")
@@ -336,7 +348,7 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
         await Execute(db, tx, "select pg_advisory_xact_lock(hashtext(@kind))", ct, ("kind", "notification_" + kind));
         await Execute(db, tx, """
             update notification_subscriptions set enabled=false,revision=revision+1,updated_at=clock_timestamp()
-            where channel=@kind and enabled
+            where channel=@kind and enabled and to_jsonb(notification_subscriptions)->>'rule_id' is null
             """, ct, ("kind", kind));
         if (enabled)
         {
@@ -344,10 +356,13 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
                 with existing as (
                     update notification_subscriptions set enabled=true,revision=revision+1,updated_at=clock_timestamp()
                     where id=(select id from notification_subscriptions where channel=@kind and owner_user_id=@user
-                        and recipient_user_id=@user and object_kind='semantic_finding' order by id limit 1) returning id
+                        and recipient_user_id=@user and object_kind='semantic_finding'
+                        and to_jsonb(notification_subscriptions)->>'rule_id' is null order by id limit 1) returning id
                 )
                 insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
                 select gen_random_uuid(),@user,@user,@kind,true where not exists(select from existing)
+                    and not exists(select from notification_subscriptions where channel=@kind
+                        and to_jsonb(notification_subscriptions)->>'rule_id' is not null)
                 """, ct, ("kind", kind), ("user", actor.Id));
         }
         _ = await Mutate(db, tx, """
@@ -427,6 +442,7 @@ public sealed class NotificationAdministrationRepository(IPostgresConnectionFact
         string finding = problems is not null ? "case when object_kind='semantic_finding' then public.notification_finding_object(object_id) end" : "null::bigint";
         string source = query.Collapse || query.GroupId is not null ? "grouped" : "notification_outbox";
         string fields = JobFields + $",object_kind,object_severity,available_at,to_jsonb({source})->'severity_raised' as severity_raised";
+        fields += $",to_jsonb({source})->>'rule_name' as rule_name,to_jsonb({source})->>'rule_stage' as rule_stage";
         if (query.ShowSystemStatus) fields += $",to_jsonb({source})->'system_status' as system_status";
         string pageSql = "select " + fields + "," + finding + " as finding_id from notification_outbox where " + where + before;
         if (query.Collapse || query.GroupId is not null)

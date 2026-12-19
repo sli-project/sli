@@ -28,9 +28,10 @@ import { securityEventAgeCardEligible, securityEventAgeFacts, validSecurityEvent
 import { AgentSequenceRecovery } from "./agent-sequence-recovery";
 import { AgentConsoleEnrollment } from "./agent-console-enrollment";
 import { AgentRegistrationKeys, AgentRegistrationLimits } from "./agent-registration-settings";
-import { collectionDiagnosis, missingAuditSetting } from "./collection-diagnosis";
+import { collectionDiagnosis, disabledDcSettings, missingAuditSetting } from "./collection-diagnosis";
 import { agentAvailability, agentCounts, agentObservations, isApplyingCollectionPolicy, isSilentAgent, useAgentSetup, type AgentObservation } from "./agent-state";
 import { statusSources } from "./status-view";
+import "./status.css";
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
@@ -147,9 +148,12 @@ function auditDisabled(agent: AgentItem): number | null {
   const report = agent.windows_audit;
   if (report?.policy_revision !== agent.policy_revision) return null;
   if (agentHasDcAudit(agent) && agent.collection_policy?.dc_audit_groups?.length) {
-    if (!agent.audit_plan_ready) return null;
+    const disabled = disabledDcSettings(agent);
+    if (!agent.audit_plan_ready) return disabled.length || null;
     const tasks = agent.audit_plan_tasks?.flatMap(task => task.checks) ?? [];
-    const missing = new Set(tasks.filter(check => check.confirmed !== true && check.state === "missing").map(check => check.name)).size;
+    const missing = new Set([...disabled.map(row => row.subcategory), ...tasks.filter(check =>
+      check.confirmed !== true && (check.state === "missing" || check.state === "managed_by_gpo" && check.confirmed === false))
+      .map(check => check.name)]).size;
     return missing || (tasks.length && tasks.every(check => check.confirmed === true || check.state === "ok") ? 0 : null);
   }
   const families = agentHasDcAudit(agent) ? [report.families?.domain_controller] : Object.values(report.families ?? {});
@@ -236,6 +240,7 @@ function AgentsContent() {
     return agentCollectionState(agent, timeZone, observation, sources.get(observation?.id ?? agent.id));
   };
   const counts = agentCounts(health);
+  const [probe, setProbe] = useState<{ id: string; previous?: string }>();
   const [cardView, setCardView] = useState<{ id: string | undefined; tab: string }>();
   const cardTab = cardView && cardView.id === selectedId ? cardView.tab
     : openPasswordDomain ? "collection" : params.get("configure") === "audit" ? "audit" : "status";
@@ -262,6 +267,7 @@ function AgentsContent() {
     void router.navigate({ to: "/agents", search, replace: true, resetScroll: false });
   };
   const closeCard = () => {
+    setProbe(undefined);
     if (location.state.fromAgentList && router.history.canGoBack()) router.history.back();
     else void router.navigate({ to: "/agents", search: listSearch(), replace: true, resetScroll: false });
   };
@@ -291,7 +297,12 @@ function AgentsContent() {
   const groups = {
     all: [...items.filter((item) => item.status === "active"), ...rejections],
     silent: items.filter((item) => item.status === "active" && !isApplyingCollectionPolicy(item) && isSilentAgent(observed(item) ?? item)),
-    auditOff: items.filter((item) => item.status === "active" && (auditDisabled(item) ?? 0) > 0),
+    auditOff: items.filter(item => {
+      if (item.status !== "active") return false;
+      const observation = observed(item);
+      return (auditDisabled(item) ?? 0) > 0 || (observation?.policy_revision === item.policy_revision
+        && disabledDcSettings(observation).length > 0);
+    }),
     disabled: items.filter((item) => item.status !== "active"),
   };
   const pendingFromOlderRead = items.filter((item) => {
@@ -342,7 +353,9 @@ function AgentsContent() {
     { key: "manual", label: t("agents.manualEnrollment") },
     ...(access?.platform_owner ? [{ key: "group", label: t("agents.deployment.title") }] : []),
   ];
-  const probeResult = selected?.rights_probe.last_result;
+  const result = selected?.rights_probe.last_result;
+  const probeResult = selected && probe?.id === selected.id && result && (!probe.previous || Date.parse(result.reported_at) > Date.parse(probe.previous)) &&
+    result.policy_revision === selected.policy_revision ? result : undefined;
   const probePending = selected?.rights_probe.pending || action.isPending && action.variables?.kind === "rights-probe" &&
     action.variables.body.agent_id === selectedId;
   const selectedState = selected && collectionState(selected);
@@ -375,11 +388,9 @@ function AgentsContent() {
     : undefined;
   const more = inventory.hasNextPage ? <Button disabled={inventory.isFetchingNextPage}
     onClick={() => { void inventory.fetchNextPage(); }}>{t(inventory.isFetchingNextPage ? "table.loadingMore" : "table.loadMore")}</Button> : null;
-  const activeCount = items.filter((item) => item.status === "active").length;
-  const silentCount = groups.silent.length;
+  const silentCount = counts?.silent;
   const auditOffCount = groups.auditOff.length;
   const disabledCount = groups.disabled.length;
-  const healthyAgentCount = Math.max(0, activeCount - silentCount);
   const roleDistribution = new Map<string, number>();
   const versionDistribution = new Map<string, number>();
   for (const agent of items) {
@@ -392,23 +403,23 @@ function AgentsContent() {
   const maxAgentRole = Math.max(1, ...topAgentRoles.map(([, c]) => c));
   const topAgentVersions = [...versionDistribution.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
   const maxAgentVersion = Math.max(1, ...topAgentVersions.map(([, c]) => c));
-  return <section className="sli-ds-report">
+  return <section className="sli-ds-report" data-agents-page>
     <PageHeader title={t("agents.title")} actions={<>
       <Button onClick={() => { setEnrollment("keys"); setRegistrationView("settings"); setConsoleSession(sessionKey); }}>{t("agents.registrationSettings")}</Button>
       {addButton}
     </>}/>
     {!inventory.isLoading && items.length > 0 ? (
       <section className="sli-ds-flagship-grid-3" data-agents-noc-strip>
-        <FlagshipCard title={t("flagship.agents.availability")} count={`${formatNumber(healthyAgentCount)}/${formatNumber(activeCount)}`}>
-          <SegmentedHealthBar fail={silentCount} warn={auditOffCount} ok={healthyAgentCount} info={disabledCount} />
+        <FlagshipCard title={t("flagship.agents.availability")} count={counts ? `${formatNumber(counts.online)}/${formatNumber(counts.total)}` : EMPTY_VALUE}>
+          {counts && <SegmentedHealthBar fail={counts.silent} ok={counts.online} info={disabledCount} warn={0} />}
           <div className="sli-ds-kv-grid">
             <div className="sli-ds-kv-grid__item">
               <span className="sli-ds-kv-grid__label">{t("agents.online")}</span>
-              <span className="sli-ds-kv-grid__val">{formatNumber(healthyAgentCount)}</span>
+              <span className="sli-ds-kv-grid__val">{counts ? formatNumber(counts.online) : t("systemStatus.notCollected")}</span>
             </div>
             <div className="sli-ds-kv-grid__item">
               <span className="sli-ds-kv-grid__label">{t("agents.quick.silent")}</span>
-              <span className="sli-ds-kv-grid__val" data-tone={silentCount > 0 ? "danger" : undefined}>{formatNumber(silentCount)}</span>
+              <span className="sli-ds-kv-grid__val" data-tone={silentCount ? "danger" : undefined}>{silentCount == null ? t("systemStatus.notCollected") : formatNumber(silentCount)}</span>
             </div>
             <div className="sli-ds-kv-grid__item">
               <span className="sli-ds-kv-grid__label">{t("agents.quick.auditOff")}</span>
@@ -426,12 +437,12 @@ function AgentsContent() {
             {topAgentRoles.length > 0 ? topAgentRoles.map(([roleName, cnt]) => {
               const pct = Math.max(8, Math.round((cnt / maxAgentRole) * 100));
               return (
-                <div key={roleName} className="sli-ds-matrix__row" style={{ cursor: "default" }} title={roleName}>
-                  <span className="sli-ds-matrix__label">{`${roleName} · ${formatNumber(cnt)}`}</span>
+                <div key={roleName} className="sli-ds-matrix__row sli-ds-matrix__row--stacked" style={{ cursor: "default" }}>
+                  <div className="sli-ds-matrix__row--split"><span>{roleName}</span>
+                    <span className="sli-ds-matrix__num">{formatNumber(cnt)}</span></div>
                   <div className="sli-ds-bar-track">
                     <div className="sli-ds-bar-fill" style={{ width: `${pct}%` }} />
                   </div>
-                  <span className="sli-ds-matrix__num" data-tone="muted">{formatNumber(cnt)}</span>
                 </div>
               );
             }) : <div className="sli-ds-muted">{EMPTY_VALUE}</div>}
@@ -482,7 +493,10 @@ function AgentsContent() {
         openAudit={workstationPlan || (npsAudit && !dcAudit && !fileAudit && !workstationAudit)
           ? () => setCardView({ id: selectedId, tab: "audit" }) : undefined}
         timeZone={timeZone} change={(kind, body) => {
-          if (kind === "rights-probe") setCardView({ id: selected.id, tab: "status" });
+          if (kind === "rights-probe") {
+            setProbe({ id: selected.id, previous: selected.rights_probe.last_result?.reported_at });
+            setCardView({ id: selected.id, tab: "status" });
+          }
           action.mutate({ kind, body });
         }}/>}>
       <Tabs items={tabs} active={activeCardTab} onChange={(tab) => setCardView({ id: selectedId, tab })}><TabList label={agentHostName(selected)}/><TabPanel>
@@ -583,7 +597,7 @@ function AgentsContent() {
     {registrationOpen && registrationView === "settings" ? <DetailDrawer open size="wide" title={t("agents.registrationSettings")} onClose={closeRegistration}>
       <Tabs items={registrationTabs} active={enrollment} onChange={setEnrollment}>
         <TabList label={t("agents.registrationSettings")}/><TabPanel>
-          {enrollment === "keys" && <AgentRegistrationKeys sessionKey={sessionKey} timeZone={timeZone}/>}
+          {enrollment === "keys" && <AgentRegistrationKeys activeTotal={counts?.total} sessionKey={sessionKey} timeZone={timeZone}/>}
           {enrollment === "limits" && <AgentRegistrationLimits sessionKey={sessionKey} timeZone={timeZone}/>}
           {enrollment === "manual" && <ManualEnrollment key={sessionKey} timeZone={timeZone}/>}
           {enrollment === "group" && access?.platform_owner && <AgentDeploymentPanel key={sessionKey} expanded agents={items}/>}

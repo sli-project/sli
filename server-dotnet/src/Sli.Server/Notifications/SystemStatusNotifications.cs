@@ -14,7 +14,7 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
     ILogger<SystemStatusNotifications> logger) : BackgroundService
 {
     internal const string EnabledSql = """
-        select exists(select 1 from public.notification_subscriptions s join public.notification_channels c on c.kind=s.channel
+        select to_regclass('public.notification_failures681') is not null or exists(select 1 from public.notification_subscriptions s join public.notification_channels c on c.kind=s.channel
             where s.enabled and c.enabled and to_jsonb(s)->>'object_kind'='system_status')
         """;
     internal const string PublishSql = "select public.publish_system_status534(@area,@rows,@observed,@reminder)";
@@ -284,6 +284,8 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         {
             if (!items.TryGetValue(S(row["row_key"]), out var agent)) continue;
             var details = new JsonObject { ["name"] = S(row["subject"]) };
+            row["object"] = NotificationMessage.Line(S(row["subject"]), 160);
+            row["domains"] = agent["domains"]?.DeepClone();
             if (S(row["title"]) == "agent_offline")
                 details["last_seen"] = agent["last_seen"]?.DeepClone();
             else

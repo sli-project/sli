@@ -85,12 +85,11 @@ public static partial class SetupCollectionHealth
         }
         catch (AgentException) { return false; }
     }
-    static long Budget(string module, JsonObject config, long interval, int channels)
+    static long SnapshotPeriod(JsonObject config)
     {
-        if (!Snapshot(module)) return Math.Max(900, interval * Math.Max(1, channels) * 3);
         long[] hours = config["schedule"]?["hours"] is JsonArray h ? h.Select(x => N(x)).ToArray() : [6, 18];
         if (hours.Length == 0) throw new InvalidOperationException("invalid_snapshot_schedule");
-        return hours.Select((hour, i) => (i + 1 < hours.Length ? hours[i + 1] : hours[0] + 24) - hour).Max() * 3600 + N(config["capture_seconds"], 300) + 900;
+        return hours.Select((hour, i) => (i + 1 < hours.Length ? hours[i + 1] : hours[0] + 24) - hour).Max() * 3600;
     }
     public static JsonArray Requested(JsonArray agents)
     {
@@ -169,7 +168,9 @@ public static partial class SetupCollectionHealth
                 if (T(config["domain_dns"]).Length > 0) domains.Add(T(config["domain_dns"]));
                 string?[] channels = Channels(module, config);
                 bool moduleEnabled = enabled && !B(config["paused"]);
-                long budget = Budget(module, config, interval, Snapshot(module) ? 0 : channels.Length);
+                long? period = Snapshot(module) ? SnapshotPeriod(config) : null;
+                long budget = period is long seconds ? seconds + N(config["capture_seconds"], 300) + 900
+                    : Math.Max(900, interval * Math.Max(1, channels.Length) * 3);
                 var checks = new JsonArray();
                 foreach (string? channel in channels)
                 {
@@ -206,6 +207,7 @@ public static partial class SetupCollectionHealth
                         ["issue_since_utc"] = Iso(since), ["issue_observed_at_utc"] = Iso(observed), ["last_packet_at"] = Iso(Time(stream["last_packet_at"])),
                         ["last_import_at"] = Iso(Time(stream["last_import_at"])), ["import_lag_seconds"] = lag, ["budget_seconds"] = budget };
                     if (diagnosticsAvailable) {
+                        if (moduleEnabled && period.HasValue) check["snapshot_period_seconds"] = period.Value;
                         check["historical_unimported_packets"] = N(stream["historical_unimported_packets"]); check["historical_error_at"] = Iso(Time(stream["historical_error_at"]));
                         check["import_failure_reason"] = stream["import_failure_reason"]?.DeepClone(); check["import_failure_at"] = Iso(Time(stream["import_failure_at"]));
                         if (moduleEnabled && module == "sli.gpo-snapshot" && Time(stream["gpo_observed_at"]) is { } observation)

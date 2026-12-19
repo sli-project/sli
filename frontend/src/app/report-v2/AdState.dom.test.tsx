@@ -56,6 +56,30 @@ function renderReport() {
   return render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={definition.key}/></QueryClientProvider>);
 }
 
+it.each([
+  ["en", 1, "1 day"], ["en", "70", "70 days"], ["ru", 21, "21 день"], ["ru", 2, "2 дня"],
+  ["ru", 70, "70 дней"], ["en", null, "Not collected"],
+] as const)("formats krbtgt password age in %s for %s", async (locale, value, expected) => {
+  setLocale(locale);
+  vi.mocked(api.reportV2Data).mockResolvedValue(result([{ ...controls[1], control_id: "domain.krbtgt",
+    label: "krbtgt", actual_value: value, actual_text: String(value) }]));
+  renderReport();
+  const row = (await screen.findByRole("button", { name: "krbtgt" })).closest("tr")!;
+  expect(row.textContent).toContain(expected);
+});
+
+it("opens the full deviations filter from the remaining count", async () => {
+  const failures = Array.from({ length: 7 }, (_, i) => ({ ...controls[1], row_id: String(i), label: "Check " + i }));
+  vi.mocked(api.reportV2Data).mockResolvedValue(result([...failures, controls[0]]));
+  renderReport();
+  const more = await screen.findByRole("button", { name: "2 more" });
+  expect(within(more.closest("section")!).getByText(/Check 4/)).toBeTruthy();
+  expect(screen.queryByText(/Click a controller/)).toBeNull();
+  fireEvent.click(more);
+  expect(screen.queryByText("Minimum password length")).toBeNull();
+  expect(screen.getByRole("button", { name: "Check 6" })).toBeTruthy();
+});
+
 it("keeps an unknown DC build neutral and filters patch failures by controller", async () => {
   const kbUrl = "https://support.example.test/en-us/help/0000001";
   const row = { control_id: "dc.security_updates", label: "Domain controller security updates", entity_type: "domain_controller", category: "domain_controllers" };
