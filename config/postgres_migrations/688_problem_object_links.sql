@@ -101,6 +101,7 @@ declare
     rule text;
     account text;
     single_account boolean;
+    source_label text;
     address inet;
     item record;
     object_id bigint;
@@ -110,14 +111,18 @@ declare
     foreign_principal boolean;
 begin
     select w.domain_ids[1],f.rule_code,coalesce(f.password_threshold_facts418->>'account',f.target),
-        public.password_address557(coalesce(f.password_threshold_facts418->>'source',f.source)),
+        coalesce(f.password_threshold_facts418->>'source',f.source),
         coalesce(f.password_threshold_facts418->>'account_count','1')='1'
-    into domain_key,rule,account,address,single_account
+    into domain_key,rule,account,source_label,single_account
     from public.problem_queue_evidence443 w join public.findings f on f.id=w.finding_id
     where w.finding_id=new.finding_id and cardinality(w.domain_ids)=1;
     if domain_key is null then return null; end if;
 
     if rule in ('semantic.qw.password-brute-force','semantic.qw.password-success','semantic.qw.password-spray') then
+        -- Other rules can report a workstation name instead of an IP address.
+        if rule='semantic.qw.password-spray' and pg_input_is_valid(split_part(source_label,'%',1),'inet') then
+            address:=public.password_address557(source_label);
+        end if;
         -- A sample of spray failures is neither exhaustive nor a list of compromised accounts.
         -- Look only at retained sign-ins from the source. A single-account attack
         -- may have no successful sign-in and can outlive its sampled failures.
@@ -181,6 +186,11 @@ begin
             update public.finding_entities set entity_id=object_id where id=item.id and entity_id is null;
         end if;
     end loop;
+    return null;
+exception when others then
+    -- Roll back only this finding's optional links. The separate queue trigger
+    -- must still publish the finding and its witnesses. Never log host data.
+    raise warning 'problem_object_links688: %',sqlstate;
     return null;
 end $$;
 revoke all on function public.link_problem_objects688() from public;

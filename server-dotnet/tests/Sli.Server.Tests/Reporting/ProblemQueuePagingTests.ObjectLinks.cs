@@ -14,6 +14,48 @@ namespace Sli.Server.Tests.Reporting;
 public sealed partial class ProblemQueuePagingTests
 {
     [Fact]
+    public async Task AmbiguousAndFailedLinksStillPublishWithEvidenceAndRefreshTheQueue()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using (var tx = await db.BeginTransactionAsync(ct)) {
+            await SeedPopulation(db, ct);
+            await PostCollectionPostgres.Sql(db, """
+                insert into storage_v2_entity_type(value) values('ad_computer') on conflict do nothing;
+                insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select v.id,t.id,'synthetic-'||v.id,v.label,d.id,sha256(v.label::bytea)
+                from (values(501,'shared'),(502,'shared.example.test'),(503,'unique-host')) v(id,label)
+                join storage_v2_entity_type t on t.value='ad_computer'
+                cross join domains d where d.fqdn='example.test';
+                create function public.reject_test_link() returns trigger language plpgsql as $$
+                begin
+                    raise exception 'synthetic link failure';
+                end $$;
+                create trigger reject_test_link before update of entity_id on finding_entities
+                    for each row when (new.finding_id=2) execute function public.reject_test_link();
+                insert into finding_entities(finding_id,entity_type,display_name,entity_role)
+                values(1,'host','shared','source_host'),(2,'host','unique-host','source_host'),
+                    (3,'host','unique-host','source_host');
+                """, ct);
+            await tx.CommitAsync(ct);
+        }
+        var published = await Rows(db, """
+            select q.id from problem_queue_rows q
+            join semantic_finding_publications p on p.finding_id=q.id
+            join finding_event_copies337 e on e.finding_id=q.id
+            join finding_entities l on l.finding_id=q.id
+            where q.id in (1,2) and l.entity_id is null and coalesce(cardinality(q.entity_ids),0)=0
+            order by q.id
+            """);
+        Assert.Equal<long>([1,2], published.Select(row => row.Int("id")));
+        // The same display name on the failed link must not bring finding 2 into this card.
+        var card = await Rows(db, EntityReader.ObjectFindingsSql, ("id",503));
+        Assert.Equal(3, Assert.Single(card).Int("id"));
+    }
+
+    [Fact]
     public async Task ObjectLinksSurviveUpgradeAndOpenTheSameQueueForUsersAndComputers()
     {
         var ct = TestContext.Current.CancellationToken;
