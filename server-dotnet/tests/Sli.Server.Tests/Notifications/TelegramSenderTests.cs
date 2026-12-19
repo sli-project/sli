@@ -26,6 +26,23 @@ public class TelegramSenderTests
         Assert.Equal("accepted",(await sender.SendAsync(new("https://example.invalid","-123","1:synthetic",""),"reference only",CancellationToken.None)).Code);
     }
     [Fact]
+    public async Task Template_values_are_literal_in_Telegram()
+    {
+        var state = new TelegramRequestState();
+        var handler = new Fake(async request =>
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            Assert.Equal("HTML", body.RootElement.GetProperty("parse_mode").GetString());
+            Assert.Equal("&lt;b&gt; &amp; **literal**", body.RootElement.GetProperty("text").GetString());
+            state.MarkConnected();
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"ok\":true,\"result\":{\"message_id\":1}}") };
+        });
+        var sender = new TelegramSender(new Factory(handler), state);
+        Assert.Equal("accepted", (await sender.SendAsync(new("https://example.test", "-123", "1:synthetic", ""),
+            "<b> & **literal**", TestContext.Current.CancellationToken, custom: true)).Code);
+    }
+
+    [Fact]
     public async Task SystemStatusHostIsSentAsPlainTextWithOnlyTheStatusLink()
     {
         var job = new NotificationJob(Guid.Empty, Guid.Empty, 1, "system_status", Guid.Empty, 1, 1,

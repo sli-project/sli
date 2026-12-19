@@ -17,7 +17,7 @@ public sealed record NotificationJob(Guid Id,Guid Subscription,long Revision,str
 public static class NotificationMessage
 {
     public static string Format(NotificationJob job, string baseUrl, JsonObject? finding, ProblemAccess? access,
-        string language = "en", TimeZoneInfo? zone = null)
+        string language = "en", TimeZoneInfo? zone = null, string? template = null)
     {
         if (job.Kind == "report_schedule") return ReportScheduleDelivery.Digest(job, baseUrl);
         baseUrl = baseUrl.TrimEnd('/');
@@ -27,7 +27,26 @@ public static class NotificationMessage
         if (job.Kind == "system_status" && finding is not null)
         {
             string title = SystemHeadline(finding, language, zone);
-            return $"{title}\n{baseUrl}/admin/status";
+            string url = $"{baseUrl}/admin/status";
+            string message = $"{title}\n{url}";
+            if (template is null) return message;
+            string subject = ProblemJson.Text(finding["object"] ?? finding["subject"]);
+            if (subject.StartsWith('{'))
+            {
+                try
+                {
+                    var data = JsonNode.Parse(subject) as JsonObject;
+                    subject = ProblemJson.Text(data?["name"] ?? data?["path"]);
+                }
+                catch (JsonException) { subject = ""; }
+            }
+            return NotificationTemplate.Render(template, new()
+            {
+                ["message"] = message, ["problem"] = title, ["link"] = url,
+                ["severity"] = ProblemJson.Text(ProblemPresentation.Message(
+                    "reports.v2.security.problems.columns.severity.labels." + job.Severity, language)["text"]),
+                ["object"] = Line(subject, 200), ["time"] = FormatTime(job.Created, zone)
+            });
         }
         if (job.Kind != "semantic_finding" || finding is null || access is null || ProblemJson.Long(finding["id"]) is not > 0)
             throw new FormatException();
@@ -89,7 +108,33 @@ public static class NotificationMessage
             if (action.Length > 0) lines.Add(action);
         }
         lines.Add($"{baseUrl}/report/security.problems?id={ProblemJson.Long(row["id"]).ToString(CultureInfo.InvariantCulture)}");
-        return string.Join('\n', lines);
+        string original = string.Join('\n', lines);
+        if (template is null) return original;
+
+        string Safe(JsonNode? value, int limit = 256) => Line(ProblemJson.Text(value), limit);
+        string source = Safe(parameters["source"]);
+        string duration = "";
+        var details = finding["presentation_facts"];
+        if (ProblemJson.Stamp(details?["first"] ?? finding["first_seen_utc"], out var start) &&
+            ProblemJson.Stamp(details?["last"] ?? finding["last_seen_utc"], out var end) && end >= start)
+        {
+            var span = end - start;
+            string unit = span.TotalHours >= 1 ? "hours" : span.TotalMinutes >= 1 ? "minutes" : "seconds";
+            duration = ProblemJson.Text(ProblemPresentation.Message("security.problems.presentation.campaign_span." + unit,
+                language, new() { ["hours"] = (int)span.TotalHours, ["minutes"] = span.Minutes, ["seconds"] = span.Seconds })["text"]);
+        }
+        return NotificationTemplate.Render(template, new()
+        {
+            ["message"] = original, ["severity"] = Safe(row["severity_message"]?["text"]),
+            ["problem"] = Safe(row["title_text"], 384), ["object"] = Safe(row["entity_text"]),
+            ["initiator"] = Safe(parameters["actor"]),
+            ["source_ip"] = System.Net.IPAddress.TryParse(source, out _) ? source : "",
+            ["dc"] = access.Fields("technical") ? Safe(finding["controller"]) : "",
+            ["time"] = hasEvidenceTime ? LocalTime(evidence) :
+                ProblemJson.Stamp(finding["last_seen_utc"] ?? finding["first_seen_utc"], out var seen) ? LocalTime(seen) : "",
+            ["count"] = count > 0 ? count.ToString(CultureInfo.InvariantCulture) : "",
+            ["duration"] = duration, ["fix"] = Safe(row["next_text"], 640), ["link"] = lines[^1]
+        });
     }
 
     static string FormatTime(DateTimeOffset at, TimeZoneInfo? zone) =>

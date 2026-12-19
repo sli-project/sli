@@ -36,6 +36,9 @@ public static class NotificationAdministrationEndpoints
         routes.MapGet(Subscriptions, HandleAsync); routes.MapPost(Subscriptions, HandleAsync);
         routes.MapGet(Rules, HandleAsync);
         routes.MapPost(Rules, HandleAsync);
+        routes.MapGet(Rules + "/templates", HandleAsync);
+        routes.MapPost(Rules + "/templates", HandleAsync);
+        routes.MapPost(Rules + "/templates/preview", HandleAsync);
         foreach (string action in new[] { "/{id:guid}", "/{id:guid}/delete", "/preview", "/reorder" })
             routes.MapPost(Rules + action, HandleAsync);
         routes.MapPost(Subscriptions + "/{id}/test", HandleAsync);
@@ -150,7 +153,9 @@ public static class NotificationAdministrationEndpoints
         }
         catch (NotificationException ex)
         {
-            if (ex.Code.StartsWith("smtp_setup_", StringComparison.Ordinal))
+            if (ex.Macro is not null)
+                await DomainHttp.WriteAsync(context, new { error = ex.Code, macro = ex.Macro }, ex.Status, ct);
+            else if (ex.Code.StartsWith("smtp_setup_", StringComparison.Ordinal))
             {
                 string key = "notifications.smtp.setup." + ex.Code[11..];
                 string locale = DomainHttp.SelectEnglish(context.Request.Headers.AcceptLanguage.ToString()) ? "en" : "ru";

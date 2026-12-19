@@ -532,7 +532,7 @@ it.each(["ru", "en"] as const)("keeps the mockup sections and both channel setti
   mock.list.mockResolvedValue(data);
   setLocale(locale); mount();
   await screen.findByRole("tab", { name: t("notify.channels") });
-  expect(screen.queryByRole("tab", { name: /Templates|Шаблоны/ })).toBeNull();
+  expect(screen.getByRole("tab", { name: t("notify.templates") })).toBeTruthy();
   const channels = screen.getByRole("table", { name: t("notify.channels") });
   expect(within(channels).getByRole("button", { name: t("reports.v2.notifications.channels.columns.kind.labels.smtp") })).toBeTruthy();
   fireEvent.click(within(channels).getByRole("button", { name: "Telegram" }));
@@ -578,6 +578,15 @@ it("keeps delivery actions disabled without the configuration grant and never lo
   expect(within(panel).getByLabelText(t("notify.name"))).toHaveProperty("disabled", true);
   expect(mock.test).not.toHaveBeenCalled(); expect(mock.save).not.toHaveBeenCalled();
   expect(mock.schedules).not.toHaveBeenCalled(); expect(mock.saveSchedule).not.toHaveBeenCalled();
+});
+
+it("localizes the migrated rule in the delivery journal", async () => {
+  const data = fixture();
+  Object.assign(data.items[0], { migrated: true, rule_name: "Security problems · syslog" });
+  mock.list.mockResolvedValue(data);
+  setLocale("ru"); mount();
+  fireEvent.click(await screen.findByRole("tab", { name: t("notify.journal") }));
+  expect(screen.getByRole("cell", { name: "Проблемы безопасности · Syslog" })).toBeTruthy();
 });
 
 it("keeps aggregate counts, safe reasons and a delivery drawer", async () => {

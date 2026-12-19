@@ -29,6 +29,52 @@ public sealed class NotificationRulePostgresTests
         """)!.AsObject();
 
     [Fact]
+    public async Task Templates_upgrade_preview_and_delivery_use_the_selected_kind_and_language()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        string migration = (await fixture.RollbackAfterAsync(684, ct)).Single(p => Path.GetFileName(p).StartsWith("703_", StringComparison.Ordinal));
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        var job = await TelegramUpdatePostgresTests.SeedAlertAsync(fixture, new(
+            Guid.NewGuid(), Guid.NewGuid(), 1, "test_problem", Guid.NewGuid(), 1, 1, Guid.NewGuid(), DateTime.UtcNow, null, "live", 0), ct);
+        JsonObject Input(string kind, string language, string text) => new() { ["kind"] = kind, ["language"] = language, ["body"] = text };
+        const string kind = "qw.password-brute-force";
+        var body = Input(kind, "en", "{object} {source_ip} {dc} {time}");
+        var error = await Assert.ThrowsAsync<NotificationException>(() => Call(fixture, "templates", Input(kind, "en", "{missing}")));
+        Assert.Equal("{missing}", error.Macro);
+        var preview = (await Call(fixture, "templates/preview", body))["preview"]!;
+        Assert.Contains("Administrator", preview["text"]!.ToString());
+        Assert.Contains("192.0.2.10", preview["text"]!.ToString());
+        Assert.Contains("dc01.example.test", preview["text"]!.ToString());
+        Assert.EndsWith("id=42", preview["link"]!.ToString());
+        Assert.Null((await Call(fixture, "templates/preview", Input("qw.password-spray", "en", "{object}")))["preview"]);
+        Assert.Empty((await Call(fixture, "templates"))["items"]!.AsArray());
+        await Call(fixture, "templates", Input("default", "en", "Default {source_ip}"));
+        await Call(fixture, "templates", Input(kind, "ru", "RU {объект}"));
+        await using var delivery = new NotificationDatabase(fixture.Dsn("sli_notification_login"));
+        await using var worker = await delivery.OpenAsync(ct);
+        await using var tx = await worker.BeginTransactionAsync(ct);
+        Task<string> Format() => NotificationAlert.FormatAsync(worker, tx, job, "https://sli.example.test",
+            ProblemLifecycleTests.Access("security.queue"), null, ct);
+        Assert.Equal("Default 192.0.2.10", await Format());
+        await Call(fixture, "templates", body);
+        Assert.Equal(preview["text"]!.ToString(), await Format());
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into public.notification_failures681(event_id,observed_at,subject_key,payload)
+            values(gen_random_uuid(),'2026-12-19T00:00Z','test','{"title":"agent_offline","transition":"failed","subject":"dc.example.test"}')
+            """, ct);
+        var status = (await Call(fixture, "templates/preview", Input("agent_offline", "ru", "{объект}")))["preview"]!;
+        Assert.Equal("dc.example.test", status["text"]!.ToString());
+        Assert.Equal("/app/admin/status", status["link"]!.ToString());
+        var latest = (await Call(fixture, "templates/preview", Input("default", "en", "{object}")))["preview"]!;
+        Assert.Equal("dc.example.test", latest["text"]!.ToString());
+        await tx.RollbackAsync(ct);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+    }
+
+    [Fact]
     public async Task Upgrade_preserves_subscriptions_and_rollback_restores_the_previous_publisher()
     {
         var ct = TestContext.Current.CancellationToken;
