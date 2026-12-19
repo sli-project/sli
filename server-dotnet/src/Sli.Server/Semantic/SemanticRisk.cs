@@ -381,12 +381,14 @@ internal sealed partial class SemanticProduction
                         throw new InvalidDataException("password_success_policy_mismatch");
                     passwordSuccess = Detections.PasswordAttacks.ValidateSuccess(document);
                 }
-                if (Detections.DcAuditEvents.Rules.ContainsKey(policy.Selector))
+                if (Detections.DcAuditEvents.Rules.TryGetValue(policy.Selector, out var dcRule))
                 {
-                    if (policy.Kind != policy.Selector || policy.Risk != "high" || policy.Expected != 1)
+                    if (policy.Kind != policy.Selector || policy.Risk != dcRule.Severity || policy.Expected != 1)
                         throw new InvalidDataException("dc_audit_policy_mismatch");
                     await Detections.DcAuditEvents.ReadFacts(session, document, strict, ct, taskProof);
-                    if (policy.Selector == Detections.DcAuditEvents.Adws && document.Text("effective_severity") == "medium")
+                    if (policy.Selector == Detections.DcAuditEvents.Zerologon)
+                        policy = policy with { Risk = "critical", Raw = 80, Points = 80 };
+                    if (document.Text("effective_severity") == "medium")
                         policy = policy with { Risk = "medium", Raw = 25, Points = 25 };
                 }
                 if (document.Text("rule_id") == "qw.agent-tamper")

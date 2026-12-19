@@ -530,7 +530,7 @@ it("shows all three AD workstations before an agent is installed", async () => {
   const rows = within(table).getAllByRole("row");
   expect(within(rows[0]).getAllByRole("columnheader").map(cell => cell.textContent)).toEqual([
     t("workstations.overview.station"), t("workstations.overview.os"),
-    t("reports.v2.ad.computers.v6.columns.last_logon_utc.label"), t("workstations.overview.agent"),
+    t("workstations.overview.logon"), t("workstations.overview.agent"),
     t("workstations.overview.hardware_changed"),
   ]);
   expect(rows).toHaveLength(4);
@@ -613,8 +613,7 @@ it.each(["en", "ru"] as const)("shows the program, parent, account, device and c
   setLocale(locale); mount();
   const firstStation = await screen.findByRole("link", { name: "WS-WORKSPACE-001" });
   const fleetRow = firstStation.closest("tr")!;
-  expect(within(fleetRow).getByText("Windows 11")).toBeTruthy();
-  expect(within(fleetRow).getByText("26100")).toBeTruthy();
+  expect(within(fleetRow).getByText("Windows 11 24H2").title).toBe("Windows 11 26100");
   expect(within(fleetRow).getByText(/\b0?9:03\b/)).toBeTruthy();
   const missingLogon = (await screen.findByRole("link", { name: "WS-WORKSPACE-002" })).closest("tr")!;
   expect(within(missingLogon).getAllByRole("cell")[2].textContent).toBe("—");
@@ -748,9 +747,9 @@ it("shows the grouped AppData launches, named interactive logons, and a scoped f
 it("filters the fleet as the station name is typed and shows the new columns", async () => {
   setLocale("en"); mount();
   const fleet = await screen.findByRole("table", { name: t("workstations.overview.stations") });
-  expect(within(fleet).getByRole("columnheader", { name: "High importance" })).toBeTruthy();
+  expect(within(fleet).getByRole("columnheader", { name: "High" })).toBeTruthy();
   expect(within(fleet).getByRole("link", { name: "2 high" }).getAttribute("href")).toContain("station_tab=important");
-  expect(within(fleet).getByRole("columnheader", { name: "Hardware change" })).toBeTruthy();
+  expect(within(fleet).getByRole("columnheader", { name: "Hardware" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: t("filters.apply") })).toBeNull();
   fireEvent.change(screen.getByRole("searchbox", { name: t("workstations.workspace.search") }), { target: { value: "USER-ПК" } });
   await waitFor(() => expect(requests.some(url => url.pathname.endsWith("/data") && url.searchParams.get("search") === "USER-ПК")).toBe(true));

@@ -12,7 +12,12 @@ public static partial class SetupCollectionHealth
     // Only event inputs. Snapshot, file and NPS rules have other sources.
     internal static IEnumerable<(string Rule, int[] Events)> DcDetections()
     {
-        foreach (var (code, rule) in DcAuditEvents.Events) yield return (rule.Id, [code]);
+        foreach (var group in DcAuditEvents.Events.GroupBy(pair => pair.Value.Id))
+            yield return (group.Key, group.Select(pair => pair.Key).ToArray());
+        yield return (DcAuditEvents.Shadow, [5136]);
+        yield return (DcAuditEvents.Admin, [5136]);
+        yield return (DcAuditEvents.History, [4765, 4766, 5136]);
+        yield return (DcAuditEvents.Laps, [4662]);
         yield return ("l1-dc-scheduled-task-created", [4698]);
         yield return ("l1-dc-service-installed", [4697, 7045]);
         yield return ("l1-audit-policy-changed", [4719]);
@@ -52,6 +57,8 @@ public static partial class SetupCollectionHealth
         4728 or 4729 or 4732 or 4733 or 4756 or 4757 => "security_group_management",
         4720 or 4722 or 4723 or 4724 or 4725 or 4726 or 4738 or 4740 or 4767 or 4781 => "user_account_management",
         5156 => "filtering_platform_connection",
+        5136 => "directory_service_changes",
+        4765 or 4766 => "user_account_management",
         4662 => "directory_service_access",
         4794 => "other_account_management",
         4698 or 4702 => "other_object_access",
@@ -100,8 +107,8 @@ public static partial class SetupCollectionHealth
         }
 
         bool MissingAudit(string name, int code) => failed.Contains(name)
-            || code is not (4625 or 4771) && missingSuccess.Contains(name)
-            || code is (4625 or 4771 or 4776 or 4794 or 4723 or 4724) && missingFailure.Contains(name);
+            || code is not (4625 or 4771 or 4766) && missingSuccess.Contains(name)
+            || code is (4625 or 4766 or 4771 or 4776 or 4794 or 4723 or 4724) && missingFailure.Contains(name);
 
         var gaps = new JsonArray();
         foreach (var (rule, events) in DcDetections())
@@ -109,12 +116,12 @@ public static partial class SetupCollectionHealth
             var missing = new JsonArray();
             foreach (int code in events)
             {
-                var channel = code switch { 104 or 7036 or 7040 or 7045 => "System", 4104 => DcAuditPlan.PowerShell, _ => "Security" };
+                var channel = code switch { 104 or 7036 or 7040 or 7045 or >= 5827 and <= 5831 => "System", 4104 => DcAuditPlan.PowerShell, _ => "Security" };
                 var group = DcAuditPlan.Groups.FirstOrDefault(pair => pair.Value.EventIds.Contains(code)
                     && pair.Value.Channels.Contains(channel)).Key;
-                // Both detections use 4662, but only backup key reads require backup key consent.
+                // Only backup key reads require backup key consent.
                 if (rule == DcAuditEvents.BackupKey) group = DcAuditPlan.DpapiBackupKey;
-                if (rule == IdentityAttacks.DcSync) group = "directory_changes";
+                if (rule is IdentityAttacks.DcSync or DcAuditEvents.Laps) group = "directory_changes";
                 string? reason = group is null ? "unavailable"
                     : code == 5156 && (!B(policy["manage_windows_audit"]) || !B(policy[DcAuditPlan.AdwsConsent])
                         || allowed?.Contains(code) != true || groups?.Contains(group) != true) ? group

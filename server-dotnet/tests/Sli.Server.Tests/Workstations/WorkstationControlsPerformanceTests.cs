@@ -26,6 +26,55 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
     }
 
     [Fact]
+    public async Task Older_devices_survive_a_full_logon_window()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 635);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        var now = new DateTimeOffset(DateTime.UtcNow.Date.AddHours(14), TimeSpan.Zero);
+        var domain = (long)(await Ws.Scalar(db, "select id from domains where fqdn='example.test'", ct))!;
+        var server = (long)(await Ws.Scalar(db, """
+            insert into servers(domain_id, hostname, fqdn, role)
+            values(@p0, 'ws.example.test', 'ws.example.test', 'workstation') returning id
+            """, ct, domain))!;
+        await SeedStationAsync(db, domain, server, now.UtcDateTime, ct);
+        // Direct hot inserts lose origin metadata at admission. Use retained workstation facts here.
+        Task Insert(int kind, int count, DateTime end) => Ws.Exec(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields,source_sha256)
+            select @p0*10000+n, @p1::timestamptz-n*interval '1 second', @p0, @p2, 'ws.example.test',
+                jsonb_build_object('$server_id',@p3,'$channel','Security',
+                    '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p4)),
+                '{}', case when @p0=4624 then '{"LogonType":"10"}'::jsonb
+                    else jsonb_build_object('DeviceId',case when n<=10 then 'SWD\' else 'USBSTOR\' end || n) end, null
+            from generate_series(1,@p5) n
+            """, ct, kind, end, domain, server, Source, count);
+        await Insert(4624, 1500, now.UtcDateTime);
+        await using var host = await ReportFixture.Start(WorkstationWorkspaceTests.AuthorizedFacts(),
+            workstationRoutes: true, connections: new Connections(fixture), clock: new Clock(now));
+        async Task<JsonObject> Read()
+        {
+            using var response = await host.Client.GetAsync("/api/v2/reports/workstations.overview/controls?period=7d", ct);
+            response.EnsureSuccessStatusCode();
+            return await ReportFixture.Body(response);
+        }
+
+        var before = await Read();
+        Assert.Equal(250, before["remote_sessions"]!.AsArray().Count);
+        await Insert(6416, 30, now.UtcDateTime.AddDays(-2));
+        var after = await Read();
+        Assert.True(JsonNode.DeepEquals(before["remote_sessions"], after["remote_sessions"]));
+        var hardware = after["hardware_usb"]!;
+        var devices = hardware["usb_events"]!.AsArray();
+        Assert.Equal(30, devices.Count);
+        Assert.Equal(20, devices.Count(row => !row!["is_virtual"]!.GetValue<bool>()));
+        // The page total also includes hardware changes and unencrypted volumes.
+        Assert.Empty(hardware["hardware_changes"]!.AsArray());
+        Assert.DoesNotContain(after["fleet_posture"]!.AsArray(), row => row?.Text("bl") == "off");
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
     public Task Controls_preserve_both_event_windows() => CheckAsync(full: false);
 
     [Fact(Explicit = true)]
@@ -90,7 +139,9 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
                 await Ws.Exec(db, "set local jit=off; set local constraint_exclusion=off; set local time zone 'UTC'", ct);
                 Task<JsonObject> Read(string sql) => WorkstationControlsReader.ReadAsync(db, tx, sample, permission,
                     null, "7d", now.AddDays(-7), now, now.AddDays(-14), now, ct, sql);
-                Assert.True(JsonNode.DeepEquals(await Read(LegacyEventSql()), await Read(WorkstationControlsReader.EventSql)));
+                var controls = await Read(WorkstationControlsReader.EventSql);
+                Assert.Equal(80, controls["hardware_usb"]!["usb_events"]!.AsArray().Count);
+                Assert.True(JsonNode.DeepEquals(await Read(LegacyEventSql()), controls));
             }
             await AddExceptionsAsync(owner, now.UtcDateTime, ct);
             Assert.Equal(2L, await Ws.Scalar(owner, "select count(*) from ws_controls_exceptions635", ct));
@@ -151,7 +202,8 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
             if (full)
             {
                 Assert.Empty(cold);
-                Assert.Equal(1000d, plan["Plan"]!["Actual Rows"]!.GetValue<double>());
+                Assert.True(plan["Plan"]!["Actual Rows"]!.GetValue<double>() > 1000);
+                Assert.Equal(80, body["hardware_usb"]!["usb_events"]!.AsArray().Count);
             }
             else
             {
@@ -203,7 +255,9 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
                 var cut = new DateTimeOffset(boundary, TimeSpan.Zero);
                 Task<JsonObject> Read(string sql) => WorkstationControlsReader.ReadAsync(db, tx, facts, access,
                     null, "7d", now.AddDays(-7), now, cut, now, ct, sql);
-                Assert.True(JsonNode.DeepEquals(await Read(LegacyEventSql()), await Read(WorkstationControlsReader.EventSql)));
+                var controls = await Read(WorkstationControlsReader.EventSql);
+                Assert.Equal(80, controls["hardware_usb"]!["usb_events"]!.AsArray().Count);
+                Assert.True(JsonNode.DeepEquals(await Read(LegacyEventSql()), controls));
             }
         }
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
@@ -241,7 +295,7 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
             insert into event_cold_facts select * from event_hot where event_id=400001;
             """, ct, now);
 
-    // The original four global limits, independent of the optimized selection.
+    // Reference scan with independent hot and cold limits per group.
     private static string LegacyEventSql()
     {
         static string EventQuery(string table, string kindsPredicate, bool cold) => $$"""
@@ -260,28 +314,30 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
             limit 500
             """;
 
-        const string primaryKinds = "h.event_kind in (4624,4625,4634,4776,4778,4779,5140,5145,4660,4663,4670,6416,6423,6424,4826,5038,4020,4021,31017,5001,5007,4732,7045)";
-        const string processKinds = "h.event_kind = 4688";
+        string[] groups = [
+            "4624,4625", "4688", "4634", "4778,4779", "5140,5145", "4776", "4660,4663,4670",
+            "6416,6419,6420,6421,6422,6424", "6423", "4826", "5038", "4020,4021", "31017",
+            "5001,5007", "4732", "7045"
+        ];
+        var queries = groups.SelectMany(group =>
+        {
+            string predicate = $"h.event_kind in ({group})";
+            return new[] { EventQuery("event_hot", predicate, false), EventQuery("event_cold_facts", predicate, true) };
+        });
 
         return $$"""
             with scopes as materialized (
                 select * from jsonb_to_recordset(@scopes::jsonb)
                     as s(station_id text, domain_id bigint, server_id text, source_id text)
             ), combined as (
-                ({{EventQuery("event_hot", primaryKinds, cold: false)}})
-                union all
-                ({{EventQuery("event_cold_facts", primaryKinds, cold: true)}})
-                union all
-                ({{EventQuery("event_hot", processKinds, cold: false)}})
-                union all
-                ({{EventQuery("event_cold_facts", processKinds, cold: true)}})
+                ({{string.Join(") union all (", queries)}})
             )
             select to_jsonb(c)::text from combined c
             order by c.time_created_utc desc, c.event_id desc
             """;
     }
 
-    private async Task SeedAsync(NpgsqlConnection db, long domain, long server, DateTime now, bool full, CancellationToken ct)
+    private static async Task SeedStationAsync(NpgsqlConnection db, long domain, long server, DateTime now, CancellationToken ct)
     {
         var policy = AgentModuleAssignmentRules.NormalizeWorkstation(new JsonObject { ["policy_revision"] = "1" }, true);
         await Ws.Exec(db, """
@@ -304,6 +360,11 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
             from generate_series(1001,1003) n;
             select create_event_storage_partitions(@p3::date-14,@p3::date+4);
             """, ct, Guid.Parse(Agent), Guid.Parse(Source), policy, now, server, domain);
+    }
+
+    private async Task SeedAsync(NpgsqlConnection db, long domain, long server, DateTime now, bool full, CancellationToken ct)
+    {
+        await SeedStationAsync(db, domain, server, now, ct);
 
         // Keep exactly the daily horizon of the stand and two monthly leaves.
         var start = now.Date.AddDays(-14);

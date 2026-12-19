@@ -69,8 +69,8 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
             ExcludeDeferred = entityOpen, IncludeWorkgroup = c.Params["domain"] is not null,
             OldestFirst = !severityFirst && c.Paging.Direction == "asc", PageQueue = true,
             LowestSeverityFirst = c.Paging.Sort == "severity" && c.Paging.Direction == "asc",
-            KeepOpenOutsidePeriod = queueView is not null && rowId is null && (S("id") is null || S("fold") == "true") &&
-                (S("cohort") is not { } cohortKey || S("fold") == "false" || ProblemCohorts.Parse(cohortKey)[0]?.ToString() == "password-guess-address"),
+            SearchSources = S("q") is not null && c.FieldAccess(["identity_basic", "technical"]),
+            SearchRules = S("q") is { Length: > 0 } search ? ProblemPresentation.SearchRules(search, c.Language) : [],
             SeverityFirst = severityFirst, BeforeSeverity = beforeSeverity,
             QueueView = queueView, QueueAssignee = S("queue_assignee") is {} owner ? owner == "-" ? "" : owner : null,
             QueueOffset = queueView is not null && rowId is null && before is null && S("id") is null ? ((Id("page") ?? 1) - 1) * c.Paging.Limit : 0,

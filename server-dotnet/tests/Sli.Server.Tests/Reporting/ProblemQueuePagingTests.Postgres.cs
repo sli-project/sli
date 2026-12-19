@@ -15,6 +15,77 @@ namespace Sli.Server.Tests.Reporting;
 public sealed partial class ProblemQueuePagingTests
 {
     [Fact]
+    public async Task QueueFiltersPublishedActorsSourcesAndActivityAcrossPages()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(db, ct);
+        await PostCollectionPostgres.Sql(db, """
+            update findings set last_seen_utc=(now()-interval '10 days')::text,first_seen_utc=(now()-interval '11 days')::text;
+            update findings set rule_code=case id when 1 then 'semantic.qw.security-log-cleared'
+                when 2 then 'semantic.security.dc_scheduled_task_created' else 'semantic.qw.password-brute-force' end,
+                actor='dc01',target=case when id=2 then 'Example task' else 'dc01' end,
+                last_seen_utc=(now()-interval '1 hour')::text where id<=3;
+            update finding_event_copies337 set event_kind=case finding_id when 1 then 1102 else 4698 end,
+                method=method||jsonb_build_object('$provider',case finding_id when 1 then 'Microsoft-Windows-Eventlog'
+                    else 'Microsoft-Windows-Security-Auditing' end,
+                    '$principals',jsonb_build_object('SubjectUserName','hcadmin','SubjectDomainName','EXAMPLE'))
+                where finding_id in (1,2);
+            update findings set password_threshold_facts418=jsonb_build_object('version',1,'account_count',300,
+                'accounts',(select jsonb_agg('account-'||n order by n) from generate_series(1,20) n),
+                'attempts',1266499,'address_count',1,'addresses',jsonb_build_array('192.0.2.83'),'source','192.0.2.83')
+                where id=3;
+            insert into storage_v2_entity_type(value) values('ad_user'),('ad_computer'),('ip_address') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select v.id,t.id,v.label,v.label,d.id,sha256(v.label::bytea)
+            from (values(501,'ad_user','hcadmin'),(502,'ad_computer','dc01'),(503,'ip_address','192.0.2.83')) v(id,kind,label)
+            join storage_v2_entity_type t on t.value=v.kind cross join domains d where d.fqdn='example.test';
+            """, ct);
+        var access = ProblemLifecycleTests.Access("security.queue");
+        var now = DateTimeOffset.UtcNow;
+        var context = Context(new() { ["queue_view"] = "all", ["time_from"] = HomeWindow.Iso(now.AddDays(-1)),
+            ["time_to"] = HomeWindow.Iso(now) }) with {
+            Access = access.Decision, DomainIds = [1], Language = "en", FieldAccess = fields => access.Fields(fields.ToArray())
+        };
+        var repository = new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System);
+        var reader = new SecurityProblemsReader(repository, new NoEvidence());
+        async Task<JsonObject> Queue(string? search = null, int? id = null, int days = 1) {
+            var filters = context.Params.DeepClone().AsObject();
+            filters["time_from"] = HomeWindow.Iso(now.AddDays(-days));
+            if (search is not null) filters["q"] = search;
+            if (id.HasValue) { filters["id"] = id.ToString(); filters["fold"] = "true"; }
+            return await reader.QueryAsync(context with { Params = filters }, ct);
+        }
+        var page = await Queue();
+        Assert.Equal(3, page["filtered_count"]!.GetValue<long>());
+        Assert.Equal(3, page["series"]!["queue_counts"]!["current"]!.GetValue<long>());
+        Assert.Equal(0, page["series"]!["queue_counts"]!["resolved"]!.GetValue<long>());
+        Assert.True((await Queue(days: 30))["series"]!["queue_counts"]!["current"]!.GetValue<long>() > 3);
+        var actors = (await Queue(@"EXAMPLE\hcadmin"))["items"]!.AsArray();
+        Assert.Equal(2, actors.Count);
+        Assert.All(actors, row => Assert.Equal(@"EXAMPLE\hcadmin", row!["actor_text"]!.ToString()));
+        var clear = Assert.Single((await Queue("Security log cleared", 1))["items"]!.AsArray())!;
+        Assert.Equal(@"EXAMPLE\hcadmin", clear["actor_text"]!.ToString());
+        Assert.Contains(clear["queue_links"]!.AsArray(), link => link!["entity_id"]!.ToString() == "501");
+        Assert.Contains(clear["queue_links"]!.AsArray(), link => link!["entity_id"]!.ToString() == "502");
+        foreach (string search in new[] { "192.0.2.83", "ACCOUNT-17" }) {
+            var row = Assert.Single((await Queue(search))["items"]!.AsArray())!;
+            Assert.Equal("192.0.2.83", row["entity_text"]!.ToString());
+            Assert.Equal("300", row["queue_attack"]!["account_count"]!.ToString());
+            Assert.Equal("1266499", row["queue_attack"]!["event_count"]!.ToString());
+        }
+        var attack = Assert.Single((await Queue(id: 3))["items"]!.AsArray())!;
+        Assert.Contains(attack["queue_links"]!.AsArray(), link => link!["entity_id"]!.ToString() == "503");
+        var window = new HomeWindow(now.AddDays(-1), now);
+        var trend = await repository.TrendAsync(new HomeSummaryQuery("v5", 1, "UTC", "custom", now, window, window, window, true)
+            { Section = "trend", FoldTrend = true, Language = "en" }, access, ct);
+        Assert.Equal("1266499", Assert.Single(trend["top_objects"]!.AsArray(), item =>
+            item!["name"]!.ToString() == "192.0.2.83")!["events"]!.ToString());
+    }
+
+    [Fact]
     public async Task MediumPasswordRowsForTheSameAccountAndMinuteShareAGroupAndCard()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -118,10 +189,10 @@ public sealed partial class ProblemQueuePagingTests
         var queue = await reader.QueryAsync(context, ct);
         Console.WriteLine($"LAB-shaped Problems query: {timer.Elapsed.TotalMilliseconds:F0} ms");
         var rows = queue["items"]!.AsArray().OfType<JsonObject>().ToArray();
-        Assert.Equal(5, queue["filtered_count"]!.GetValue<long>());
+        Assert.Equal(4, queue["filtered_count"]!.GetValue<long>());
         Assert.False(queue["series"]!["show_assignment"]!.GetValue<bool>());
         Assert.Equal(15, rows[0]["id"]!.GetValue<long>());
-        Assert.Contains(rows, row => row["id"]!.GetValue<long>() == 16);
+        Assert.DoesNotContain(rows, row => row["id"]!.GetValue<long>() == 16);
         Assert.Equal("Administrator", Assert.Single(rows[0]["queue_attack"]!["accounts"]!.AsArray())!.ToString());
         Assert.Equal(880435, rows[0]["queue_attack"]!["event_count"]!.GetValue<long>());
         Assert.Equal(38, rows[0]["queue_attack"]!["addresses"]!.AsArray().Count);

@@ -599,9 +599,9 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             var item = await BindEpisode(sql, original, ct);
             if (!await Admit(sql, AttackPrecursors.PolicyDefinition(item), ct)) continue;
             await VerifyPrecursors(sql, item, source, now, ct);
-            if (item.Text("rule_id") == DcAuditEvents.BackupKey)
+            if (item.Text("rule_id") is DcAuditEvents.BackupKey or DcAuditEvents.Laps)
             {
-                // Different objects (preferred pointer and key) can arrive in
+                // Reads of different objects can arrive in
                 // separate batches. Claim one verified witness per account/window.
                 var claimed = await sql.Rows("""
                     insert into public.semantic_t109_episodes(execution_key,episode_key,scope_json,storage_kind,anchor_ref,first_seen,last_seen)

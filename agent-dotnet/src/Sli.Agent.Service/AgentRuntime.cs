@@ -504,7 +504,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 var moduleId = policy.AdDc is not null ? AdDcModule.ModuleId : WorkstationsModule.ModuleId;
                 var keyAudit = DcBackupKeyAudit.Setting(auditReport);
                 var dc = policy.AdDc is not null ? new AdDcModule(hostId, AdDcConfig.Parse(policy.AdDc, _catalog), source!, _catalog,
-                    DcBackupKeyAudit.ReadInventory(keyAudit?[DcBackupKeyAudit.Inventory])) : null;
+                    DcBackupKeyAudit.ReadInventory(keyAudit?[DcBackupKeyAudit.Inventory]),
+                    OperatingSystem.IsWindows() ? WindowsAuditApi.LapsAttributes : null) : null;
                 var sigma = dc is null && assignment[WorkstationSigma.Key] is JsonObject grant && OperatingSystem.IsWindows()
                     && enrolled.ReadWindowsProductType() == "WinNT" && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2)
                     ? WorkstationSigma.Read(grant, _identity.AgentId, sourceHostId, policy.Revision, workstation, clock.GetUtcNow()) : null;
