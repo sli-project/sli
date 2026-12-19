@@ -44,6 +44,10 @@ internal static partial class JournalPage
          and h.method->>'$provider'='Microsoft-Windows-Security-Auditing') is not true
         """;
     private const string NativeSecurity = "channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'";
+    // An exact code of a system event (7045, 7040) must find it. Computer and service logons
+    // keep their own view, so an authentication code still counts them separately.
+    private static bool ShowsService(JournalOptions options) =>
+        options.EventCode is { } code && !Views["authentication"].Contains(code);
     private static readonly long[] GroupChanges = [4727, 4728, 4729, 4730, 4731, 4732, 4733, 4734, 4735, 4737, 4754, 4755, 4756, 4757, 4758, 4764, 4704, 4705];
     private static readonly long[] Audit = [1100, 1102, 4616, 4719, 4902, 4904, 4905, 4906, 4907, 4912];
 
@@ -1035,7 +1039,7 @@ internal static partial class JournalPage
         string serviceColumn = pairActions && !validationSummary ? "action_service" : "journal_service";
         string categoryWhere = options.View switch
         {
-            "all" when options.Before is null && options.Finding is null && options.EventCode is null && search.Length == 0 => $"where not {serviceColumn}",
+            "all" when options.Before is null && options.Finding is null && !ShowsService(options) && search.Length == 0 => $"where not {serviceColumn}",
             "authentication" => $"where journal_category='authentication' and not {serviceColumn}",
             "failures" => "where " + Failure,
             "service" => $"where {serviceColumn}",
@@ -1310,7 +1314,7 @@ internal static partial class JournalPage
                 population = "period_counts";
             }
             // Counts cover the admitted candidates before grouping or applying the page cursor.
-            string all = options.Finding is null && options.EventCode is null && search.Length == 0 ? $"not {serviceColumn}" : "true";
+            string all = options.Finding is null && !ShowsService(options) && search.Length == 0 ? $"not {serviceColumn}" : "true";
             var predicates = Views.Keys.ToDictionary(key => key, key => $"journal_category='{key}'");
             predicates["all"] = all;
             predicates["authentication"] += $" and not {serviceColumn}";
