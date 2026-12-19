@@ -331,6 +331,7 @@ it.each((["ru", "en"] as const).flatMap(locale =>
 
 it.each(["en", "ru"] as const)("shows problem facts and expandable Windows events on the detail page (%s)", async (locale) => {
   setLocale(locale);
+  vi.spyOn(appContext, "useTimeZone").mockReturnValue({ timeZone: "Asia/Bangkok", setTimeZone: vi.fn() });
   const unreadableAccount = locale === "en" ? "(unreadable account name)" : "(нечитаемое имя)";
   const raw = {
     ...definition, key: "security.problems", params: [{ key: "queue_view", kind: "choice", label: "View" }],
@@ -365,15 +366,17 @@ it.each(["en", "ru"] as const)("shows problem facts and expandable Windows event
     ? "Password spray · 203.0.113.5 · 6 accounts · 64 attempts"
     : "Перебор учётных записей · 203.0.113.5 · 6 учётных записей · 64 попытки" });
   const detail = within(heading.closest("section")!);
-  expect(await detail.findByText(`Tatiana, backup, Victoria, admins, ${unreadableAccount}`)).toBeTruthy();
+  const accounts = detail.getByText(t("problems.queue.accounts"), { selector: "dt" }).nextElementSibling;
+  expect(accounts?.textContent).toBe(`Tatiana, backup, Victoria, admins, ${unreadableAccount} ${locale === "en" ? "and 1 more" : "и ещё 1"}`);
   expect(detail.getByText("203.0.113.5", { selector: "div" })).toBeTruthy();
-  expect(detail.getByText(t("problems.queue.first"), { selector: "dt" }).nextElementSibling?.textContent).toContain("10:03:00");
+  expect(detail.getByText(t("problems.queue.first"), { selector: "dt" }).nextElementSibling?.textContent).toContain("10:00:00");
   expect(detail.getByText(t("problems.queue.latest"), { selector: "dt" }).nextElementSibling?.textContent).toContain("10:09:00");
   const journal = await detail.findByRole("link", { name: t("problems.queue.investigate") });
   expect(journal.getAttribute("href")).toBe("/app/report/events.journal?finding=1700&hide_open_problem_evidence=off");
   const events = within(await detail.findByRole("table", { name: t("problems.queue.events") }));
   expect(events.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(
     (["time", "event", "account", "from"] as const).map((key) => t(`problems.queue.${key}`)));
+  expect(events.getByRole("cell", { name: /10:03:00/ })).toBeTruthy();
   expect(events.getByText(unreadableAccount)).toBeTruthy();
   expect(events.queryByText(event.account_raw)).toBeNull();
   expect(detail.queryByText(/semantic\.qw\.|EventRecordID|Опубликовано|Published|Участник|Participant/)).toBeNull();
