@@ -556,7 +556,12 @@ def test_upgrade_package_cleanup_keeps_the_rollback_target(tmp_path, monkeypatch
     monkeypatch.setattr(restore, 'setup_lock', nullcontext)
     monkeypatch.setattr('deploy.linux.native_setup.setup_lock', nullcontext)
     monkeypatch.setattr(restore.host, 'Host', lambda: SimpleNamespace(require_backup_mount=lambda: None))
-    monkeypatch.setattr(restore.upgrade, 'operation_lock', lambda _: nullcontext())
+    def cleanup_lock(_, *, wait=False):
+        if not wait:
+            raise RuntimeError('native_upgrade_operation_busy')
+        return nullcontext()
+
+    monkeypatch.setattr(restore.upgrade, 'operation_lock', cleanup_lock)
     monkeypatch.setattr(restore.upgrade, 'TRANSACTIONS', transactions)
     monkeypatch.setattr(restore.install, 'trusted', Path.read_bytes)
     monkeypatch.setattr(restore.upgrade.os, 'geteuid', lambda: 0, raising=False)
@@ -605,6 +610,7 @@ def test_upgrade_package_cleanup_keeps_the_rollback_target(tmp_path, monkeypatch
     assert installed == kept | unrelated
     assert not warning
 
+    monkeypatch.setattr(restore.upgrade, 'operation_lock', lambda _: nullcontext())
     monkeypatch.setattr(restore.upgrade, 'verify_recovery', lambda _: ('recovery', None))
     monkeypatch.setattr(restore.upgrade, 'checkpoint_receipt', lambda _: commands.append('verify'))
     monkeypatch.setattr(restore.upgrade, 'checkpoint_root', lambda _: tmp_path)

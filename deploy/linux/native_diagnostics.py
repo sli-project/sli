@@ -53,7 +53,13 @@ MESSAGES = {
     'native_site_port_invalid': 'The HTTPS port must be an integer from 1 to 65535.',
     'native_site_server_name_invalid': 'Enter a DNS hostname or IP address, without https://, port or path.',
     'native_site_extra_names_invalid': 'Enter at most 20 additional names.',
-    'native_setup_tls_renewal_failed': 'The server certificate could not be renewed. Check the SLI service log and retry.',
+    'native_setup_tls_refresh_failed': 'The setup TLS check could not finish. Check the SLI service log and retry.',
+    'native_upgrade_operation_busy': 'Another operation holds the SLI backup lock. Check the running operation and retry.',
+    'native_host_lock_invalid': 'The SLI administrative lock has invalid ownership, type or permissions.',
+    'native_tls_ca_key_missing': 'The TLS CA signing key is missing.',
+    'native_tls_invalid_certificate_bundle': 'The TLS certificate bundle is invalid.',
+    'native_tls_rollover_readiness_failed': 'SLI could not check whether agents are ready for the new TLS CA.',
+    'native_transaction_pending': 'An SLI transaction is still pending. Check its status before retrying setup.',
     'native_setup_dns_failed': 'The server name cannot be resolved. Correct DNS or supply its local IP with --server.',
     'native_setup_server_required': 'No usable server address was found. Configure a local IP address or specify the reachable address with --server.',
     'native_setup_mode_mismatch': 'The selected ClickHouse mode differs from the installed package set. Install a matching beta kit; do not switch an existing database mode.',
@@ -124,4 +130,4 @@ def failure(error, *, default='native_setup_failed'):
         for line in getattr(error, 'stderr', ()):
             log_code(f'pg_isready: {line}')
     message = getattr(error, 'console_message', None) or MESSAGES.get(code)
-    print(message or 'SLI could not complete this operation. Run sudo journalctl -t sli-setup -n 80 --no-pager and systemctl --failed; preserve existing data and configuration.', file=sys.stderr)
+    print(message or f'SLI could not complete this operation ({code}). Run sudo journalctl -t sli-setup -n 80 --no-pager and systemctl --failed; preserve existing data and configuration.', file=sys.stderr)

@@ -441,7 +441,7 @@ def tls_rollover_ready(sha256):
 
 
 @contextmanager
-def certificate_operation_lock():
+def certificate_operation_lock(*, wait=False):
     from deploy.linux import native_backup
     from deploy.linux.native_upgrade import operation_lock
 
@@ -451,15 +451,15 @@ def certificate_operation_lock():
         # The administrative lock also exists before backup storage is set up.
         yield
     else:
-        with operation_lock(native_backup.ROOT):
+        with operation_lock(native_backup.ROOT, wait=wait):
             yield
 
 
 @contextmanager
-def certificate_lock():
+def certificate_lock(*, wait=False):
     from deploy.linux import native_host as host
 
-    with certificate_operation_lock(), host.administrative_lock():
+    with certificate_operation_lock(wait=wait), host.administrative_lock(wait=wait):
         yield
 
 
@@ -483,7 +483,7 @@ def refresh_live_tls(*, aliases=(), scheduled=False):
         if receipt.get('status') != 'configured':
             return 'deferred'
     try:
-        with certificate_lock():
+        with certificate_lock(wait=not scheduled):
             runtime.no_transaction()
             replay = (OFFLINE_CA_DIRECTORY / sli_secrets.TLS_SWITCH_PENDING).exists()
             if (scheduled or replay) and sli_secrets.switch_tls_rollover(
@@ -501,6 +501,21 @@ def refresh_live_tls(*, aliases=(), scheduled=False):
         if scheduled and str(error) in {'native_upgrade_operation_busy', 'native_host_busy'}:
             return 'deferred'
         raise
+
+
+def refresh_live_tls_command(aliases):
+    from deploy.linux.sli_secrets import SecretError
+
+    sys.stdout.reconfigure(encoding='utf-8')
+    try:
+        print(refresh_live_tls(aliases=aliases))
+    except (RuntimeError, ValueError) as error:
+        reason = str(error)
+        if isinstance(error, SecretError) and re.fullmatch(r'tls[a-z_]*(: [a-z_]+)?', reason):
+            reason = 'native_' + reason.replace(': ', '_')
+        if re.fullmatch(r'native_[a-z_]{1,100}', reason):
+            print(reason)
+        raise SystemExit(1) from None
 
 
 def secret_metadata_valid(info):
