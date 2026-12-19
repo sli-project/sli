@@ -2,6 +2,7 @@ import { FlagshipCard, SegmentedHealthBar } from "../../design-system";
 import { t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
 import { userDeviations, userDisplayText, userObjects } from "../../plugins/ad/UserChecks";
+import type { ReportResultDto } from "../../api/report-v2-types";
 import { computerRole } from "../../plugins/ad/ComputerChecks";
 
 type Row = Record<string, unknown>;
@@ -12,67 +13,31 @@ const record = (value: unknown): Row => (value && typeof value === "object" ? (v
 const EOL_OS_RE = /Windows\s*(Server\s*)?(2000|2003|2008|2012|XP|Vista|7|8(\.1)?)\b/i;
 
 export function UsersFlagshipStrip({
-  rows,
+  result,
   selectedCheck,
   onFilterCheck,
 }: {
-  rows: Row[];
+  result?: ReportResultDto;
   selectedCheck?: string;
   onFilterCheck?: (checkKey: string) => void;
 }) {
-  if (!rows.length) return null;
-
-  const riskCounts = new Map<string, { key: string; label: string; count: number; severe: boolean }>();
-  const groupCounts = new Map<string, number>();
-  let enabledCount = 0;
-  let disabledCount = 0;
-  let flaggedCount = 0;
-  let flaggedEnabledCount = 0;
-  let privilegedCount = 0;
-
-  for (const row of rows) {
-    const isDisabled = row.enabled === false;
-    if (isDisabled) disabledCount++;
-    else enabledCount++;
-
-    const devs = userDeviations(row);
-    if (devs.length > 0) {
-      flaggedCount++;
-      if (!isDisabled) flaggedEnabledCount++;
-    }
-    for (const dev of devs) {
-      const k = dev.key || dev.label;
-      const cur = riskCounts.get(k) ?? { key: dev.key, label: dev.label, count: 0, severe: false };
-      cur.count++;
-      if (dev.severity === "critical" || dev.severity === "high") cur.severe = true;
-      riskCounts.set(k, cur);
-    }
-
-    const privGroups = Array.isArray(row.privilege_groups)
-      ? row.privilege_groups
-      : Array.isArray(row.direct_groups)
-        ? row.direct_groups
-        : Array.isArray(row.groups)
-          ? row.groups
-          : [];
-    const seen = new Set<string>();
-    for (const g of privGroups) {
-      const name = typeof g === "string" ? userDisplayText(g) : userDisplayText(record(g).name);
-      if (name && !seen.has(name)) {
-        seen.add(name);
-        groupCounts.set(name, (groupCounts.get(name) ?? 0) + 1);
-      }
-    }
-    if (row.is_privileged === true || text(row.privilege_basis) || seen.size > 0) {
-      privilegedCount++;
-    }
-  }
-
-  const topRisks = [...riskCounts.values()].sort((a, b) => b.count - a.count).slice(0, 5);
+  const coverage = result?.coverage;
+  if (!result || !coverage || typeof coverage.affected_objects !== "number") return null;
+  const flaggedCount = coverage.affected_objects;
+  const privilegedCount = typeof coverage.tier0_accounts === "number" ? coverage.tier0_accounts : undefined;
+  const topRisks = (result.filter_options.check ?? []).flatMap(option => {
+    const [reason] = userDeviations({ review_reasons: [{ key: option.value, label: option.label }] });
+    if (reason?.key === "privileged_password_never_expires")
+      reason.label = t("reports.v2.ad.users.v2.params.reason.options.privileged_password_never_expires");
+    return reason && typeof option.count === "number" && option.count > 0 ? [{ ...reason, count: option.count }] : [];
+  }).sort((a, b) => b.count - a.count).slice(0, 5);
   const maxRisk = Math.max(1, ...topRisks.map((r) => r.count));
-  const topGroups = [...groupCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const topGroups = userObjects(coverage.tier0_groups).flatMap(group => {
+    const name = userDisplayText(group.name);
+    return name && typeof group.count === "number" ? [[name, group.count] as const] : [];
+  });
   const maxGroup = Math.max(1, ...topGroups.map(([, c]) => c));
-  const cleanEnabled = Math.max(0, enabledCount - flaggedEnabledCount);
+  const amount = (value: unknown) => typeof value === "number" ? formatNumber(value) : "—";
 
   return (
     <section className="sli-ds-flagship-grid-3" data-users-noc-strip>
@@ -86,9 +51,9 @@ export function UsersFlagshipStrip({
               <>
                 <span className="sli-ds-matrix__label" title={item.label}>{`${item.label} (${formatNumber(item.count)})`}</span>
                 <div className="sli-ds-bar-track">
-                  <div className="sli-ds-bar-fill" data-tone={item.severe ? "danger" : "warning"} style={{ width: `${pct}%` }} />
+                  <div className="sli-ds-bar-fill" data-tone="warning" style={{ width: `${pct}%` }} />
                 </div>
-                <span className="sli-ds-matrix__num" data-tone={item.severe ? "danger" : "muted"}>{formatNumber(item.count)}</span>
+                <span className="sli-ds-matrix__num" data-tone="muted">{formatNumber(item.count)}</span>
               </>
             );
             return interactive ? (
@@ -106,7 +71,7 @@ export function UsersFlagshipStrip({
         </div>
       </FlagshipCard>
 
-      <FlagshipCard title={t("flagship.users.privGroups")} count={formatNumber(privilegedCount)}>
+      <FlagshipCard title={t("flagship.users.privGroups")} count={amount(privilegedCount)}>
         {topGroups.length > 0 ? (
           <div className="sli-ds-matrix">
             {topGroups.map(([name, cnt]) => {
@@ -126,7 +91,7 @@ export function UsersFlagshipStrip({
           <div className="sli-ds-kv-grid">
             <div className="sli-ds-kv-grid__item">
               <span className="sli-ds-kv-grid__label">{t("flagship.users.privGroups")}</span>
-              <span className="sli-ds-kv-grid__val">{formatNumber(privilegedCount)}</span>
+              <span className="sli-ds-kv-grid__val">{amount(privilegedCount)}</span>
             </div>
             <div className="sli-ds-kv-grid__item">
               <span className="sli-ds-kv-grid__label">{t("flagship.users.risks")}</span>
@@ -136,8 +101,7 @@ export function UsersFlagshipStrip({
         )}
       </FlagshipCard>
 
-      <FlagshipCard title={t("flagship.users.activity")} count={formatNumber(rows.length)}>
-        <SegmentedHealthBar fail={flaggedCount} ok={cleanEnabled} info={disabledCount} />
+      <FlagshipCard title={t("flagship.users.activity")} count={amount(coverage.population)}>
         <div className="sli-ds-kv-grid">
           <div className="sli-ds-kv-grid__item">
             <span className="sli-ds-kv-grid__label">{t("flagship.users.risks")}</span>
@@ -145,15 +109,15 @@ export function UsersFlagshipStrip({
           </div>
           <div className="sli-ds-kv-grid__item">
             <span className="sli-ds-kv-grid__label">{t("flagship.users.privGroups")}</span>
-            <span className="sli-ds-kv-grid__val">{formatNumber(privilegedCount)}</span>
+            <span className="sli-ds-kv-grid__val">{amount(privilegedCount)}</span>
           </div>
           <div className="sli-ds-kv-grid__item">
             <span className="sli-ds-kv-grid__label">{t("reports.ad.users.card.enabled")}</span>
-            <span className="sli-ds-kv-grid__val">{formatNumber(enabledCount)}</span>
+            <span className="sli-ds-kv-grid__val">{amount(coverage.enabled_accounts)}</span>
           </div>
           <div className="sli-ds-kv-grid__item">
             <span className="sli-ds-kv-grid__label">{t("reports.ad.users.card.disabled")}</span>
-            <span className="sli-ds-kv-grid__val">{formatNumber(disabledCount)}</span>
+            <span className="sli-ds-kv-grid__val">{amount(coverage.disabled_accounts)}</span>
           </div>
         </div>
       </FlagshipCard>
@@ -163,19 +127,29 @@ export function UsersFlagshipStrip({
 
 export function ComputersFlagshipStrip({
   rows,
+  agents,
   onSelect,
 }: {
   rows: Row[];
+  agents?: unknown;
   onSelect?: (row: Row) => void;
 }) {
   if (!rows.length) return null;
 
   const osCounts = new Map<string, { label: string; count: number; eol: boolean }>();
-  const roleCounts = new Map<string, number>();
+  const counts = record(agents);
+  const enabled = counts.enabled;
+  const agentOnline = counts.installed;
+  const agentOffline = counts.silent;
+  const agentAbsent = counts.absent;
+  const knownAgents = typeof enabled === "number" && typeof agentOnline === "number"
+    && typeof agentOffline === "number" && typeof agentAbsent === "number"
+    && agentOnline + agentOffline + agentAbsent === enabled;
+  const roleCounts = userObjects(counts.roles).flatMap(item => {
+    const role = item.role === "unknown" ? t("reports.v2.ad.computers.v6.params.type.options.unknown") : computerRole(item.role);
+    return role && typeof item.count === "number" ? [[role, item.count] as const] : [];
+  });
   let eolTotal = 0;
-  let agentOnline = 0;
-  let agentOffline = 0;
-  let agentAbsent = 0;
   const flaggedRows: { row: Row; name: string; count: number; eol: boolean }[] = [];
 
   for (const row of rows) {
@@ -189,18 +163,6 @@ export function ComputersFlagshipStrip({
       if (isEol) eolTotal++;
     }
 
-    const role = computerRole(row.computer_type);
-    if (role) roleCounts.set(role, (roleCounts.get(role) ?? 0) + 1);
-
-    const agentState = text(record(row.sli_agent).state).toLowerCase();
-    if (!agentState || agentState === "absent" || agentState === "none" || agentState === "not_installed") {
-      agentAbsent++;
-    } else if (agentState === "offline" || agentState === "stale" || agentState === "error" || agentState === "broken") {
-      agentOffline++;
-    } else {
-      agentOnline++;
-    }
-
     const reasons = userObjects(row.review_reasons).length
       ? userObjects(row.review_reasons)
       : userObjects(row.reasons);
@@ -212,7 +174,7 @@ export function ComputersFlagshipStrip({
 
   const topOs = [...osCounts.values()].sort((a, b) => Number(b.eol) - Number(a.eol) || b.count - a.count).slice(0, 5);
   const maxOs = Math.max(1, ...topOs.map((o) => o.count));
-  const topRoles = [...roleCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
+  const topRoles = roleCounts.sort((a, b) => b[1] - a[1]).slice(0, 4);
   const maxRole = Math.max(1, ...topRoles.map(([, c]) => c));
   const topFlagged = flaggedRows.sort((a, b) => b.count - a.count || Number(b.eol) - Number(a.eol)).slice(0, 4);
 
@@ -239,8 +201,9 @@ export function ComputersFlagshipStrip({
         </div>
       </FlagshipCard>
 
-      <FlagshipCard title={t("flagship.computers.agents")} count={`${formatNumber(agentOnline)}/${formatNumber(rows.length)}`}>
-        <SegmentedHealthBar fail={agentOffline} ok={agentOnline} info={agentAbsent} />
+      <FlagshipCard title={t("flagship.computers.agents")} count={knownAgents ? `${formatNumber(agentOnline + agentOffline)}/${formatNumber(enabled)}` : "—"}>
+        {knownAgents
+          ? <SegmentedHealthBar fail={agentOffline} ok={agentOnline} info={agentAbsent} /> : null}
         <div className="sli-ds-matrix">
           {topRoles.map(([roleLabel, cnt]) => {
             const pct = Math.max(8, Math.round((cnt / maxRole) * 100));

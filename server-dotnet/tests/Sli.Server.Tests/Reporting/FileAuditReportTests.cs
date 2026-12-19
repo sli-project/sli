@@ -170,6 +170,10 @@ public sealed partial class FileAuditReportTests
         string[] serverShares = ["LAB-Exchange", "NETLOGON", "Projects", "SLIFileAuditPilot20261124$", "SYSVOL"];
         Assert.Equal(serverShares.Append("WorkstationShare"), shares.Keys.Order());
         Assert.All(shares.Values, row => Assert.Equal("disabled", row["audit_state"]!.GetValue<string>()));
+        Assert.DoesNotContain(result["filter_options"]!["share"]!.AsArray(), option =>
+            option!["label"]!.ToString().Contains("SLIFileAuditPilot", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(shares.Values.Count(row => row["audit_state"]!.ToString() == "enabled"),
+            result["coverage"]!["audit_resources"]!["audited"]!.GetValue<int>());
         Assert.Equal(6, result["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
         Assert.Equal(1, result["coverage"]!["audit_resources"]!["servers"]!.GetValue<int>());
         Assert.Equal("server_file_activity", result["coverage"]!["supported_collection_mode"]!.GetValue<string>());
@@ -277,6 +281,15 @@ public sealed partial class FileAuditReportTests
         var audited = await ReportFixture.Body(defaultOverview);
         Assert.Equal("LAB-Exchange", Assert.Single(audited["items"]!.AsArray())!["share_name"]!.GetValue<string>());
         Assert.Equal(5, audited["coverage"]!["audit_resources"]!["shares"]!.GetValue<int>());
+        using var filteredOverview = await overview.Client.GetAsync(overviewPath + "&deviations_only=true", ct);
+        await using var rights = await ReportFixture.Start(Facts("permissions"), new ReportDefinitionRegistry().Get("file-audit.permissions"), nativeReader: report);
+        using var rightsResponse = await rights.Client.GetAsync("/api/v2/reports/file-audit.permissions/data?source_kind=server", ct);
+        Assert.Equal(HttpStatusCode.OK, filteredOverview.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, rightsResponse.StatusCode);
+        var rightsRows = (await ReportFixture.Body(rightsResponse))["items"]!.AsArray();
+        var overviewRows = (await ReportFixture.Body(filteredOverview))["items"]!.AsArray();
+        Assert.Equal(rightsRows.Select(row => row!["share_name"]!.ToString()).Distinct().Order(),
+            overviewRows.Select(row => row!["share_name"]!.ToString()).Order());
         using var allOverview = await overview.Client.GetAsync(overviewPath + "&show_all_resources=true", ct);
         Assert.Equal(HttpStatusCode.OK, allOverview.StatusCode);
         var all = await ReportFixture.Body(allOverview);
@@ -720,10 +733,8 @@ public sealed partial class FileAuditReportTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var result = await ReportFixture.Body(response);
         var fact = Assert.Single(result["items"]!.AsArray())!["top_fact"]!;
-        Assert.Equal("mass", fact["kind"]!.GetValue<string>());
-        Assert.Equal("medium", fact["severity"]!.GetValue<string>());
-        Assert.Equal(110, fact["paths"]!.GetValue<int>());
-        Assert.Equal("2026-11-28T10:52:49+07:00", fact["at"]!.GetValue<string>());
+        Assert.Equal("acl", fact["kind"]!.GetValue<string>());
+        Assert.Equal("file-audit.broad-write", fact["rule"]!.GetValue<string>());
         Assert.Single((JsonArray)db.Last![0]!);
         Assert.Equal(1, result["filtered_count"]!.GetValue<int>());
         var ct = TestContext.Current.CancellationToken;
@@ -732,6 +743,11 @@ public sealed partial class FileAuditReportTests
         Assert.Equal(HttpStatusCode.OK, firstPage.StatusCode);
         var firstPageBody = await ReportFixture.Body(firstPage);
         Assert.Equal("LAB-Exchange", Assert.Single(firstPageBody["items"]!.AsArray())!["share_name"]!.GetValue<string>());
+        var priority = Assert.Single(firstPageBody["items"]!.AsArray())!["top_fact"]!;
+        Assert.Equal("mass", priority["kind"]!.GetValue<string>());
+        Assert.Equal("medium", priority["severity"]!.GetValue<string>());
+        Assert.Equal(110, priority["paths"]!.GetValue<int>());
+        Assert.Equal("2026-11-28T10:52:49+07:00", priority["at"]!.GetValue<string>());
         Assert.Equal(2, firstPageBody["filtered_count"]!.GetValue<int>());
         var firstBounds = (From: Assert.IsType<DateTime>(db.Last![2]), To: Assert.IsType<DateTime>(db.Last[3]));
         Assert.Equal(clock.Now.UtcDateTime, firstBounds.To);

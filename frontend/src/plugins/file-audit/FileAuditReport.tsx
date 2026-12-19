@@ -228,6 +228,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
     : result?.state === "not_collected" ? "file-audit.screen.empty_setup"
     : tab === "permissions" && (objectList || comparingList) ? "file-audit.workspace.audit_missing"
     : view === "permissions" ? "file-audit.screen.empty_permissions"
+    : view === "overview" && values.deviations_only === "true" ? "file-audit.screen.empty_permissions"
     : view === "overview" && values.show_all_resources !== "true" && values.deviations_only !== "true" ? "file-audit.overview.empty_audited"
     : view === "overview" || view === "audit-state" ? "file-audit.screen.empty_resources"
     : reason === "full_activity_not_collected" ? "file-audit.screen.empty_activity_not_collected"
@@ -342,7 +343,7 @@ export function FileAuditReport({ definition: initial }: { definition: ReportDef
                   const checked = event.target.checked;
                   setValues(current => ({ ...current, deviations_only: checked ? "true" : undefined }));
                 }}>{t("file-audit.overview.deviations")}</Checkbox>
-                {typeof resourceTotals?.shares === "number" && (showAll || resourceTotals.shares > (resourceTotals.audited ?? 0))
+                {values.deviations_only !== "true" && typeof resourceTotals?.shares === "number" && (showAll || resourceTotals.shares > (resourceTotals.audited ?? 0))
                   ? <Button onClick={() => {
                     reset();
                     setValues(current => ({ ...current, show_all_resources: showAll ? undefined : "true" }));

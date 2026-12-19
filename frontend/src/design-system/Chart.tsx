@@ -21,7 +21,7 @@ const markerSymbols = { critical: "rect", high: "diamond", medium: "triangle", l
 export type HeatmapData = { xLabels: string[]; yLabels: string[]; cells: Array<{ x: number; y: number; value: number }> };
 
 export type ChartSpec =
-  | { kind: "timeseries"; series: ChartSeries[]; stacked?: boolean; bars?: boolean; bucket?: "hour" | "day"; markers?: ChartMarker[]; range?: [string, string]; valueRange?: [number, number]; showPoints?: boolean; unit?: string; buckets?: ChartBuckets }
+  | { kind: "timeseries"; series: ChartSeries[]; stacked?: boolean; bars?: boolean; bucket?: "hour" | "day"; formatAxis?: (value: number) => string; markers?: ChartMarker[]; range?: [string, string]; valueRange?: [number, number]; showPoints?: boolean; unit?: string; buckets?: ChartBuckets }
   | { kind: "bar"; series: ChartSeries[]; horizontal?: boolean }
   | { kind: "heatmap"; data: HeatmapData };
 
@@ -159,7 +159,7 @@ export function buildChartOption(spec: ChartSpec, colors: { text: string; muted:
   // Calendar days (no time part): one bar per day, labelled by locale; a second
   // series with another magnitude gets its own right-hand axis.
   const bucketColors = spec.bucket ? { color: [colors.palette[0] ?? colors.accent, colors.palette[3] ?? colors.muted] } : {};
-  const bucketAxis = spec.bucket ? { splitNumber: 2, minInterval: 1 } : {};
+  const bucketAxis = spec.bucket ? { splitNumber: 2, minInterval: 1, axisLabel: { ...axisStyle.axisLabel, formatter: spec.formatAxis } } : {};
   const bucketLabel = spec.bucket ? { ...axisStyle.axisLabel, hideOverlap: true } : axisStyle.axisLabel;
   const days = spec.series[0]?.points.map((point) => point.x) ?? [];
   if (days.length && days.every((x) => /^\d{4}-\d{2}-\d{2}$/.test(x))) {

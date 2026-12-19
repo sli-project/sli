@@ -14,7 +14,6 @@ import { useEffectiveAccess } from "../App";
 import { adSettingsHref } from "../admin/ad-settings-link";
 import { tableColumns } from "./DetailSection";
 import { withReturnTo } from "./legacy";
-import { AdAuditCoverage } from "./AdAuditCoverage";
 import { ReportDenied } from "./ReportDenied";
 import { apiParams, searchFromValues, valuesFromSearch, valuesReady, reportHref, paramOptions } from "./state";
 
@@ -118,15 +117,15 @@ function RequirementSource({ source, alternative = false }: { source: unknown; a
   if (!source || typeof source !== "object") return null;
   const { title, url, excerpt } = source as Row;
   if (typeof url !== "string" || !url.startsWith("https://") || typeof title !== "string" || typeof excerpt !== "string") return null;
-  const translation = getLocale() === "ru" ? adRequirementExcerptTranslations.get(excerpt) : undefined;
+  const quote = getLocale() === "ru" ? adRequirementExcerptTranslations.get(excerpt) : excerpt;
   const link = <a className="sli-ds-link" href={url} target="_blank" rel="noopener noreferrer">{title}</a>;
   return <div className="sli-ds-muted">
     {alternative ? <>{link}{" · "}</> : <>{link}<br/></>}
-    «{excerpt}»{translation ? <> ({translation})</> : null}
+    {quote ? <>«{quote}»</> : null}
   </div>;
 }
 
-function CheckPanel({ row, close }: { row: Row; close: () => void }) {
+function CheckPanel({ row, close, inline }: { row: Row; inline: boolean; close: () => void }) {
   const status = group(row);
   const requirement = expected(row);
   const name = objectName(row);
@@ -134,7 +133,7 @@ function CheckPanel({ row, close }: { row: Row; close: () => void }) {
   const returnUrl = new URL(window.location.href);
   returnUrl.searchParams.set("row_id", id(row));
   const sectionHeading = { margin: "0 0 var(--sli-space-1)", color: "var(--sli-text-muted)", fontSize: "var(--sli-text-sm)" };
-  return <DetailDrawer open inline inlineDialog onClose={close} title={<><ResultSign row={row}/>{" "}{label(row)} · {name}</>}
+  return <DetailDrawer open inline={inline} inlineDialog onClose={close} title={<><ResultSign row={row}/>{" "}{label(row)} · {name}</>}
     footer={controller ? <a className="sli-ds-link" href={withReturnTo(`/app/entities/${controller}`, returnUrl.pathname + returnUrl.search)}>{copy("controller_card", { name })}</a> : undefined}>
     {status === "failed" && row.severity ? <SeverityBadge severity={row.severity}/> : null}
     {status === "failed" ? ([["finding", "what_found"], ["threat", "what_risk"], ["action", "what_action"]] as const).map(([field, heading]) => {
@@ -186,6 +185,12 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
   ];
   const selectedIndex = visible.findIndex((row) => id(row) === selectedId);
   const selectedRow = visible[selectedIndex];
+  const [wide, setWide] = useState(() => window.innerWidth >= 1400);
+  useEffect(() => {
+    const resize = () => setWide(window.innerWidth >= 1400);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
   const page = Math.min(requestedPage ?? Math.max(0, Math.floor(selectedIndex / pageSize)), Math.max(0, Math.ceil(visible.length / pageSize) - 1));
   const close = () => { setPage(page); setSelectedId(); };
   const open = (row: Row) => { if (selectedId === id(row)) close(); else setSelectedId(id(row)); };
@@ -222,7 +227,7 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
       "dc.advertising": "AD DS",
     };
     const cid = String(row.control_id ?? "");
-    const pillLabel = shortMap[cid] ?? (st === "failed" ? label(row).slice(0, 22) : "");
+    const pillLabel = shortMap[cid] ?? (st === "failed" ? label(row) : "");
     if (st === "failed") entry.failCount++;
     if (pillLabel && !entry.pills.some((p) => p.label === pillLabel) && entry.pills.length < 5) {
       entry.pills.push({ label: pillLabel, failed: st === "failed" });
@@ -322,7 +327,7 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
       <div className="sli-ds-table__toolbar-choice"><span>{copy("object_type")}</span><Select label={copy("object_type")} value={objectType} onChange={(value) => updateFilters({ ...filters, objectType: value })}
         options={all.concat(objectTypes.filter((key) => rows.some((row) => row.entity_type === key)).map((key) => ({ value: key, label: copy(`area.${key}`) })))}/></div>
     </div>
-    <div className={selectedRow ? "sli-ds-report__side" : undefined} data-size={selectedRow ? "standard" : undefined}>
+    <div className={selectedRow && wide ? "sli-ds-report__side" : undefined} data-size={selectedRow && wide ? "standard" : undefined}>
       <div className="sli-ds-report__list">
         <DataTable caption={copy("tab.controls")} columns={columns} rows={pageRows} columnSample={visible} rowKey={id} total={visible.length}
       pageSize={{ value: pageSize, options: [25, 50, 100, 200], onChange: (size) => { setPageSize(size); setPage(0); setSelectedId(); } }}
@@ -331,7 +336,7 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
         pageLabel: t("table.range", { from: formatNumber(pageRows.length ? start + 1 : 0), to: formatNumber(start + pageRows.length), total: formatNumber(visible.length) }) }}
       emptyContent={copy("no_checks")} pageScroll wrapCells="all" selectedKey={selectedId} onRowClick={open}/>
       </div>
-      {selectedRow ? <CheckPanel row={selectedRow} close={close}/> : null}
+      {selectedRow ? <CheckPanel inline={wide} row={selectedRow} close={close}/> : null}
     </div>
   </>;
 }
@@ -362,7 +367,6 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const ntlm = active.key === "ntlm_events";
   const dpapi = active.key === "dpapi_activity";
   const eventTab = replication || ntlm || ldapAudit || dpapi;
-  const access = useEffectiveAccess();
   const history = historyTabs.includes(active.key);
   const [period, setPeriod] = useState(() => new URLSearchParams(initialSearch ?? window.location.search).get("period") ?? "24h");
   const [initialPeriod] = useState(() => new URLSearchParams(initialSearch ?? window.location.search));
@@ -502,9 +506,8 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const collectionTab = active.key === "spn_collisions" || active.key === "semantic" || history;
   const hasCollection = confirmed || (resultState === "partial" || resultState === "stale") &&
     Array.isArray(current.data?.collections?.[active.key]);
-  const eventScopeLimited = eventTab && current.data?.coverage.scope_limited === true;
   const emptyLine = collectionTab && rows.length === 0 && (hasCollection
-    ? copy(eventScopeLimited ? "event_scope_limited" : dpapi ? "dpapi_empty"
+    ? copy(dpapi ? "dpapi_empty"
       : ntlm ? "no_ntlm_events" : ldapAudit ? "ldap_empty" : replication ? "no_replication_events"
       : history ? resultState === "partial" ? "history_incomplete" : "no_changes" : active.key === "spn_collisions" ? "no_collisions" : "no_linked_findings")
     : history && resultState === "not_collected" ? copy("no_recorded_changes") : EMPTY_VALUE);
@@ -526,7 +529,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
           else for (const query of queries) if (query.isEnabled) void query.refetch({ cancelRefetch: false });
         } : undefined,
         refreshing: current.isFetching,
-        dataAsOf: !failed ? observedAt : undefined,
+        dataAsOf: !failed && !history ? observedAt : undefined,
       }}
       actions={!ldapAudit && !dpapi && definition.export && ready && !denied && !failed && (active.key !== "controls" || filters.category !== "other") ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`}
         aria-label={exportLabel} title={exportLabel} download><Icon name="download"/>CSV</a> : null}>
@@ -538,22 +541,6 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
           <Select label={t("period.label")} value={period} onChange={setPeriod} options={["24h", "7d", "30d", ...(period === "custom" ? ["custom"] : [])]
             .map((value) => ({ value, label: copy("period." + value) }))}/>
         </div> : null}
-        {dpapi && <div>
-          <p>{copy("dpapi_scope")}</p>
-          <details><summary>{copy("dpapi_limits")}</summary>
-            <p>{copy("dpapi_boundary")}</p>
-            {!access?.preview && (access?.platform_owner || access?.capabilities.includes("access.manage")) &&
-              <p>{copy("dpapi_admin")} <a href="/app/agents">{copy("ldap_open_agents")}</a></p>}
-          </details>
-        </div>}
-        {(ntlm || ldapAudit) && current.data && <AdAuditCoverage coverage={current.data.coverage}
-          ldap={ldapAudit} rows={rows} more={changeHistory.hasNextPage}
-          canManage={!access?.preview && Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"))}/>}
-        {rows.length > 0 && eventScopeLimited && <div role="status">{copy("event_scope_limited")}</div>}
-        {replication && (rows.length > 0 || current.data?.coverage.policy_incomplete === true) && <div>
-          {current.data?.coverage.policy_incomplete === true && <div role="status"><Icon name="warning"/> {copy("replication_incomplete")}</div>}
-          {rows.length > 0 && <div>{copy("replication_scope")}</div>}
-        </div>}
         {emptyLine ? <p role="status">{emptyLine}</p> : <DataTable caption={title} columns={columns} rows={rows} rowKey={(row) => String(row.row_id ?? row.finding_id ?? row.id ?? JSON.stringify(row))}
           showFooter={history && Boolean(changeHistory.hasNextPage)} hasMore={history && changeHistory.hasNextPage}
           loadingMore={history && changeHistory.isFetchingNextPage} onLoadMore={() => void changeHistory.fetchNextPage()}
