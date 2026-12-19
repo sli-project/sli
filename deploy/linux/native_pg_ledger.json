@@ -920,6 +920,8 @@
     "config/postgres_migrations/689_sigma_inbox.sql": "9a232f12f603896e3fc13796fa80adb9073ffa72ad745d6a625649f1f3128ed2",
     "config/postgres_migrations/700_t109_source_scan.rollback.sql": "3be32d24a238512d06e94a320dcef2d51c607ace221f05708d1bd65389754fdd",
     "config/postgres_migrations/700_t109_source_scan.sql": "42c0c79a7cb75c370fae5d0a961904168f20844f5dc3d94097010aeb381daf2b",
+    "config/postgres_migrations/702_ntlm_history.rollback.sql": "92159f3a7b6efa80372014329277f0a6acae19956a2153ba85643693a31514a4",
+    "config/postgres_migrations/702_ntlm_history.sql": "eca4bbf12365c76ba8f36220e31e6af41c0a8247e85337826be891e63ef1fcb5",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
