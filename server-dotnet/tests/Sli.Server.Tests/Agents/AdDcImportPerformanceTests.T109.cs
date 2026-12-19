@@ -111,6 +111,8 @@ public sealed partial class AdDcImportPerformanceTests
                 h.event_kind,h.domain_id,h.computer,h.method,h.outcome,h.fields,sha256(int8send(g))
             from event_hot h cross join generate_series(1::bigint,@history-1) g;
             commit;
+            -- History precedes every event imported below, as the shared sequence guarantees.
+            select setval('storage_v2_event_id_seq',2000000+@history);
             insert into semantic_t109_seen(source_key,native_id,scope_json,storage_kind)
             select repeat('a',64),event_id::text,(method->'$origin')-'agent_id'-'log_source_id','core_event' from event_hot;
             analyze event_hot;
