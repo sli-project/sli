@@ -26,7 +26,7 @@ internal sealed record OutboundProblem(string Id, string Kind, string Title, str
             !ProblemJson.Stamp(finding["last_seen_utc"], out var last)) throw new FormatException();
         string number = id.ToString(CultureInfo.InvariantCulture);
         return new(number, NotificationMessage.Line(ProblemJson.Text(finding["rule_code"]), 128),
-            NotificationMessage.Line(ProblemJson.Text(row["title_text"]), 384), job.Severity!,
+            NotificationMessage.Line(NotificationMessage.SeverityTitle(finding, ProblemJson.Text(row["title_text"]), language), 384), job.Severity!,
             NotificationMessage.Line(ProblemJson.Text(row["entity_text"]), 160), first, last,
             baseUrl + "/report/security.problems?id=" + number);
     }

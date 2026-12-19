@@ -12,8 +12,8 @@ import { useTimeZone } from "../../shared/time-zone";
 import { useEffectiveAccess } from "../App";
 import { OutboundPanel } from "./outbound-setup";
 import { SmtpSetupPanel, smtpStatusValid } from "./smtp-setup";
-import { TelegramSetupPanel, telegramStatusOptions, telegramStatusView, telegramDestination } from "./telegram-setup";
-import { resultLabel } from "./channel-test";
+import { TelegramSetupPanel, telegramStatusOptions, telegramStatusView, telegramDestination, useChannelSeverity } from "./telegram-setup";
+import { resultLabel, useNotificationTime } from "./channel-test";
 import { WeeklyTelegramPanel } from "./weekly-telegram";
 
 const kindLabel = (kind: NotificationKind) => t(`reports.v2.notifications.channels.columns.kind.labels.${kind}`);
@@ -41,7 +41,7 @@ export function NotificationsPage() {
   const [channel, setChannel] = useState("");
   const [status, setStatus] = useState<NotificationStatus | "">("");
   const [collapse, setCollapse] = useState(true);
-  const [editing, setEditing] = useState<{ kind: NotificationKind; focusTest?: boolean } | null>(null);
+  const [editing, setEditing] = useState<{ kind: NotificationKind; focusTest?: boolean; connection?: boolean } | null>(null);
   const [binding, setBinding] = useState<NotificationSubscription | "new" | null>(null);
   const [delivery, setDelivery] = useState<NotificationDelivery | null>(null);
   const [weekly, setWeekly] = useState(false);
@@ -139,6 +139,9 @@ export function NotificationsPage() {
           onClose={() => setEditing(null)} onRefresh={refresh}/>}
       {editing?.kind === "telegram" && data.channels.find((item) => item.kind === "telegram") ? <TelegramSetupPanel item={data.channels.find((item) => item.kind === "telegram")!}
         canConfigure={data.can_configure} onClose={() => setEditing(null)} onRefresh={refresh}/>
+        : editing?.kind === "smtp" && smtpItem?.minimum_severity && !editing.focusTest && !editing.connection
+          ? <EmailChannel item={smtpItem} canConfigure={data.can_configure} onClose={() => setEditing(null)}
+              onConnection={() => setEditing({ kind: "smtp", connection: true })} onRefresh={refresh}/>
         : editing?.kind === "smtp" && smtpItem ? <SmtpSetupPanel item={smtpItem} subscriptions={data.subscriptions} canConfigure={data.can_configure}
           focusTest={editing.focusTest} onClose={() => setEditing(null)} onSave={refresh} onRefresh={refresh}/> : null}
       {binding ? <BindingEditor key={binding === "new" ? "new" : `${binding.id}:${binding.revision}`} item={binding === "new" ? null : binding}
@@ -149,6 +152,24 @@ export function NotificationsPage() {
         onEdit={(kind) => { setEditing({ kind }); setDelivery(null); }}/> : null}
     </> : null}
   </section>;
+}
+
+function EmailChannel({ item, canConfigure, onClose, onConnection, onRefresh }: {
+  item: NotificationChannel; canConfigure: boolean; onClose: () => void; onConnection: () => void; onRefresh: () => Promise<void>;
+}) {
+  const severity = useChannelSeverity(item);
+  const time = useNotificationTime();
+  const save = useMutation({ mutationFn: severity.save, onSuccess: onRefresh });
+  return <DetailDrawer open title={t("notify.smtp.title")} onClose={() => { if (!save.isPending) onClose(); }} footer={<>
+    <Button disabled={save.isPending} onClick={onClose}>{t("notify.cancel")}</Button>
+    <Button variant="primary" disabled={!canConfigure || !severity.changed || save.isPending}
+      onClick={() => save.mutate()}>{t("notify.save")}</Button>
+  </>}>
+    {severity.field(!canConfigure || save.isPending)}
+    {save.isError && <span role="alert" className="sli-ds-field__error">{ruleSaveError(save.error)}</span>}
+    {save.isSuccess && !severity.changed && <p role="status">{t("notify.savedAt", { time: time(new Date(save.submittedAt).toISOString()) })}</p>}
+    <Button disabled={!canConfigure || save.isPending || severity.changed} onClick={onConnection}>{t("notify.smtp.connection")}</Button>
+  </DetailDrawer>;
 }
 
 function ProblemAutoCloseSetting() {

@@ -58,7 +58,14 @@ public static class NotificationInput
         if (!SecretRefs.ContainsKey(kind)) throw new NotificationException("notification_channel_not_found", 404);
         try
         {
-            Keys(body, "enabled", "tls_mode", "secret_ref", "revision");
+            if (body.ContainsKey("minimum_severity"))
+            {
+                Keys(body, "enabled", "tls_mode", "secret_ref", "revision", "minimum_severity", "previous_minimum_severity");
+                if (ProblemNotification.Rank(Text(body, "minimum_severity")) == 0 ||
+                    ProblemNotification.Rank(Text(body, "previous_minimum_severity")) == 0)
+                    throw new NotificationException("invalid_notification_request");
+            }
+            else Keys(body, "enabled", "tls_mode", "secret_ref", "revision");
             Boolean(body, "enabled"); Positive(body, "revision");
             if (Text(body, "secret_ref") != SecretRefs[kind] || Text(body, "tls_mode") is not ("tls" or "starttls") || kind == "telegram" && Text(body, "tls_mode") != "tls")
                 throw new NotificationException("invalid_notification_request");
@@ -101,6 +108,7 @@ public static class NotificationInput
 public sealed record NotificationWorkspaceQuery(int Days, string? Channel, string? Status, long? Finding, DateTimeOffset? Before, Guid? BeforeId)
 {
     public bool Collapse { get; init; }
+    internal bool ShowSystemStatus { get; init; }
     public Guid? GroupId { get; init; }
 
     public static readonly IReadOnlyDictionary<string, string[]> States = new Dictionary<string, string[]>
