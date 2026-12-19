@@ -1,6 +1,26 @@
 import { t } from "../i18n";
 import { investigationContext, investigationSearch, safeInvestigationReturnTo } from "./investigation-context";
 
+const failureCodes = {
+  "0xc000006a": "wrong_password",
+  "0xc0000064": "unknown_account",
+  "0xc0000234": "locked",
+  "0xc0000071": "expired_password",
+  "0xc000006f": "hours",
+} as const;
+
+export function logonFailureReason(eventId: unknown, status: unknown, subStatus: unknown) {
+  if (!["4625", "4776"].includes(String(eventId))) return "";
+  for (const raw of [subStatus, status]) {
+    const code = String(raw).trim().toLowerCase();
+    if (Object.hasOwn(failureCodes, code)) {
+      const reason = failureCodes[code as keyof typeof failureCodes];
+      return t(`reports.v2.events.journal.params.failure_reason.options.${reason}`);
+    }
+  }
+  return "";
+}
+
 type MachineRiskCarrier = {
   final_risk?: string | null;
   severity?: string | null;

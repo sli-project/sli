@@ -1,5 +1,6 @@
+import { t as translateReason } from "../i18n";
 import { describe, expect, it } from "vitest";
-import { entityEvidenceHref, entityInvestigationHref, eventEvidenceHref, eventMachineRisk, eventParticipantFacts, humanAge, объёмРаздела, отказЗапроса } from "./event-presentation";
+import { logonFailureReason, entityEvidenceHref, entityInvestigationHref, eventEvidenceHref, eventMachineRisk, eventParticipantFacts, humanAge, объёмРаздела, отказЗапроса } from "./event-presentation";
 
 describe("отказ запроса различает причины", () => {
   it("не найдено, нет прав и отказ сервера — разные сообщения", () => {
@@ -139,4 +140,18 @@ describe("подпись объёма раздела", () => {
   it("не путает отсутствие полей с их нулевым числом", () => {
     expect(объёмРаздела(null)).not.toBe(объёмРаздела(0));
   });
+});
+
+it.each([
+  ["0xC000006A", "wrong_password"],
+  ["0xc0000064", "unknown_account"],
+  ["0xc0000234", "locked"],
+  ["0xc0000071", "expired_password"],
+  ["0xc000006f", "hours"],
+] as const)("maps native logon failure %s", (code, reason) => {
+  const label = translateReason(`reports.v2.events.journal.params.failure_reason.options.${reason}`);
+  expect(logonFailureReason(4625, "0xc000006d", code)).toBe(label);
+  expect(logonFailureReason(4776, code, "0x0")).toBe(label);
+  expect(logonFailureReason(4624, code, code)).toBe("");
+  expect(logonFailureReason(4625, "0xc000006d", "0x0")).toBe("");
 });

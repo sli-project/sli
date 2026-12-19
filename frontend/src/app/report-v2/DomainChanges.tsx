@@ -3,8 +3,8 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import {
-  Button, Checkbox, DataTable, DetailDrawer, FactList, FlagshipBarChart, FlagshipCard, ReportLayout, Select, SeverityBadge, TabList, TabPanel, Tabs,
-  periodBounds, type FilterValues, type PeriodValue, type StackedBarPoint, type TableColumn,
+  Button, Checkbox, DataTable, DetailDrawer, FactList, ReportLayout, Select, SeverityBadge, TabList, TabPanel, Tabs,
+  periodBounds, type FilterValues, type PeriodValue, type TableColumn,
 } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { browserTimeZone, createDateTimeFormatter, formatDateTime, isValidTimeZone, localDateTimeToUtc } from "../../shared/date-time";
@@ -36,6 +36,7 @@ type Change = {
   group: string;
   membership: "added" | "removed" | "";
   actor: string;
+  entities: Record<string, string>;
   actorFilter: string;
   targetFilter: string;
   groupFilter: string;
@@ -126,9 +127,12 @@ function toChange(row: Row, timeZone: string): Change {
   const host = auditBatch && row.audit_batch_same_host !== true ? "" : displayValue(object(row.source_host).hostname, timeZone);
   const controller = host.split(".")[0];
   const actorName = name(actor, timeZone);
-  const system = text(actor.sid) === "S-1-5-18" || controller && actorName.split("\\").at(-1)?.toLowerCase() === `${controller.toLowerCase()}$`;
+  const machine = controller && actorName.split("\\").at(-1)?.toLowerCase() === `${controller.toLowerCase()}$`;
+  const domain = displayValue(actor.domain, timeZone);
   const actorDisplay = auditBatch && row.audit_batch_same_actor !== true ? ""
-    : system ? controller ? t(`${prefix}controller_account`, { name: controller }) : labels("system") : actorName;
+    : machine ? t(`${prefix}controller_account`, { name: controller })
+    : actorName && domain && !actorName.includes("\\") ? `${domain}\\${actorName}`
+    : actorName || (text(actor.sid) === "S-1-5-18" ? labels("system") : "");
   const problem = object(row.change_problem);
   const kind = text(change.kind);
   const membership = kind === "member_added" ? "added" : kind === "member_removed" ? "removed" : "";
@@ -215,6 +219,7 @@ function toChange(row: Row, timeZone: string): Change {
     sign: added ? "+" : removed ? "−" : "↻",
     object: memberName || targetName || groupName || (text(row.event_family) === "audit_configuration" ? host : ""),
     target: targetName, member: memberName, group: groupName, actor: actorDisplay, membership,
+    entities: { initiator: text(actor.entity_id), member: text(member.entity_id), object: text(target.entity_id), group: text(group.entity_id) },
     actorFilter: identity(actor), targetFilter: identity(member) || identity(target), groupFilter: identity(group),
     fields, host, result: event === "4740" ? "locked" : auditBatch ? "" : text(row.outcome_code),
     record: text(row.event_record_id), channel: text(row.channel), sourceFacts: sourceFacts.filter(({ value }) => value),
@@ -252,11 +257,12 @@ function ChangeDetails({ change, query, timeZone, problemHref, close, pivot }: {
     }),
     change.actor || labels("initiator_not_recorded"), when,
   ].join(" · ") : change.title;
+  const participant = (role: string, value: string) => ({ label: labels(role), value, entity: change.entities[role] });
   const participants = [
-    ...(change.member ? [{ label: labels("member"), value: change.member }] : []),
-    ...(change.target ? [{ label: labels("object"), value: change.target }] : []),
-    ...(change.group ? [{ label: labels("group"), value: change.group }] : []),
-    { label: labels("initiator"), value: change.actor || labels("initiator_not_recorded") },
+    ...(change.member ? [participant("member", change.member)] : []),
+    ...(change.target ? [participant("object", change.target)] : []),
+    ...(change.group ? [participant("group", change.group)] : []),
+    participant("initiator", change.actor || labels("initiator_not_recorded")),
   ];
   const sourceFacts = [
     { label: labels("event_id"), value: change.event },
@@ -305,7 +311,9 @@ function ChangeDetails({ change, query, timeZone, problemHref, close, pivot }: {
     <Tabs items={tabs.map((key) => ({ key, label: labels(key) }))} active={tab} onChange={setTab}>
       <div><TabList label={labels("details")}/></div>
       <TabPanel>
-        <FactList columns={wide ? 2 : 1} facts={tab === "participants" ? participants : facts}/>
+        <FactList columns={wide ? 2 : 1} facts={(tab === "participants" ? participants : facts).map((fact) =>
+          "entity" in fact && typeof fact.entity === "string" && /^[1-9]\d*$/.test(fact.entity)
+            ? { ...fact, value: <a href={'/app/entities/' + fact.entity}>{fact.value}</a> } : fact)}/>
         {tab === "change" && change.event === "4722" && change.target
           ? <p>{t(`${prefix}verify_enabled`, { name: change.target })}</p> : null}
       </TabPanel>
@@ -367,6 +375,12 @@ function BatchRows({ id, domain, params, report, columns, colSpan, select, timeZ
   </td></tr>;
 }
 
+function changesSearch(definition: ReportDefinitionDto, values: FilterValues) {
+  const search = searchFromValues(definition, values);
+  for (const key of ["min_repeats", "failure_window", "revocation_window", "identity_scope"]) search.delete(key);
+  return search;
+}
+
 export function DomainChanges({ definition, initialSearch }: { definition: ReportDefinitionDto; initialSearch?: string }) {
   const workspace = useWorkspacePeriod();
   const router = useRouter({ warn: false });
@@ -397,7 +411,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const periodTimeZone = period.preset === "custom" && linkedZone && isValidTimeZone(linkedZone) ? linkedZone : undefined;
   const bounds = period.preset === "custom" ? null : periodBounds(period, anchor);
   const values: FilterValues = { ...filters, changes_view: active, repeat_mode: collapse ? "collapsed" : "individual", batch: undefined };
-  const uiQuery = searchFromValues(definition, values);
+  const uiQuery = changesSearch(definition, values);
   if (periodTimeZone) uiQuery.set("tz", periodTimeZone);
   const params = apiParams(definition, values, { limit, timeZone, view: "events" });
   if (bounds) {
@@ -440,7 +454,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     setPosition({ query: "", page: 0 });
     setFilters(next);
     if (router && next.domain !== filters.domain) {
-      const search = searchFromValues(definition, next);
+      const search = changesSearch(definition, next);
       if (periodTimeZone) search.set("tz", periodTimeZone);
       preserveNavigationView(search, router.history.location.search);
       router.history.replace(`${router.history.location.pathname}?${search}`);
@@ -485,6 +499,9 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
   const columns: TableColumn<Change>[] = [
     { key: "time", label: labels("time"), minWidth: "calc(5 * var(--sli-space-8))", sortable: true, render: rangeTime },
     { key: "change", label: labels("change"), minWidth: "calc(4.5 * var(--sli-space-8))", render: (row) => {
+      const prior = row.membership && row.sideEvents.find(({ event }) =>
+        ["4728", "4729", "4732", "4733", "4756", "4757"].includes(event));
+      if (prior) return `${t(`security.events.action.${prior.event}` as MessageKey)} → ${row.title}`;
       if (row.count <= 1) return `${row.sign} ${row.title}`;
       const summary = `${row.title} ×${formatNumber(row.count)}`;
       return <span className="sli-ds-table__toolbar-choice">
@@ -538,7 +555,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         })).join(" · ") : t("reports.state.not_collected")}</span>
       : <span role="status">{t(narrowed ? "reports.domain_events.empty_filtered" : "reports.domain_events.empty")}</span>}/>;
   const exportHref = `/api/v2/reports/${encodeURIComponent(definition.key)}/export.csv?${query}`;
-  const detailParams = new URLSearchParams(query);
+  const detailParams = new URLSearchParams(uiQuery);
   if (page?.window.from_utc) detailParams.set("from", page.window.from_utc);
   if (page?.window.to_utc_exclusive) detailParams.set("to", page.window.to_utc_exclusive);
   const detailsOpen = Boolean(details && selection);
@@ -557,32 +574,6 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     setExpanded("");
     setPosition({ query, page: to });
   };
-  const initiatorMap = new Map<string, { name: string; filter: string; domain: string; count: number; linked: number }>();
-  for (const row of rows) {
-    const actorName = row.actor || labels("initiator_not_recorded");
-    const entry = initiatorMap.get(actorName) ?? { name: actorName, filter: row.actorFilter, domain: row.domain, count: 0, linked: 0 };
-    entry.count += Math.max(1, row.count);
-    if (row.problemId) entry.linked++;
-    initiatorMap.set(actorName, entry);
-  }
-  const topInitiators = [...initiatorMap.values()].sort((a, b) => b.count - a.count).slice(0, 5);
-  const maxInit = Math.max(1, ...topInitiators.map((i) => i.count));
-  const bucketMap = new Map<string, StackedBarPoint>();
-  for (const row of [...rows].reverse()) {
-    const ts = Date.parse(row.time);
-    if (!Number.isFinite(ts)) continue;
-    const lbl = period.preset === "24h" ? clock(row.time).slice(0, 5) : date(row.time);
-    const key = period.preset === "24h" ? `${lbl.slice(0, 2)}:00` : lbl;
-    const cur = bucketMap.get(key) ?? { label: key, normal: 0, alert: 0 };
-    if (row.problemId) cur.alert++;
-    else cur.normal++;
-    bucketMap.set(key, cur);
-  }
-  const activityPoints = [...bucketMap.values()].slice(-12);
-  const linkedTotal = rows.filter((r) => Boolean(r.problemId)).length;
-  const normalTotal = rows.length - linkedTotal;
-  const categoryList = views.filter((key) => key !== "all" && (counts?.[key] ?? 0) > 0);
-
   return <Tabs items={views.filter((key) => key === "all" || key === active || counts?.[key] !== 0).map((key) => ({
     key, label: labels(key), count: counts && typeof counts[key] === "number" ? formatNumber(counts[key]) : undefined,
   }))}
@@ -601,7 +592,8 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
         },
       }}
       domainPicker={<Select label={labels("domain")} value={text(filters.domain)}
-        options={[{ value: "", label: t("reports.filters.all_domains") }, ...paramOptions(definition, "domain", page?.filter_options)]}
+        options={[{ value: "", label: t("reports.filters.all_domains") }, ...paramOptions(definition, "domain", page?.filter_options)
+          .filter(({ label }) => label.toLowerCase() !== "workstations.invalid")]}
         onChange={(domain) => set({ ...values, domain, scope: domain ? undefined : "all" })}/>}
       stateView={failed ? <ErrorLine onRetry={() => void data.refetch()}/> : state === "empty" ? emptyTable : <></>} busy={data.isFetching && !data.isPending}
       actions={definition.export ? <a className="sli-ds-button" href={exportHref} download>{labels("export_csv")}</a> : null}
@@ -635,62 +627,6 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
       </div>}
       side={chosen} sideSize="standard">
       <div className="sli-ds-report__views">
-        {rows.length > 0 ? (
-          <section className="sli-ds-flagship-grid" data-changes-intelligence>
-            <FlagshipCard title={t("flagship.changes.initiators")} count={formatNumber(initiatorMap.size)}>
-              <div className="sli-ds-matrix">
-                {topInitiators.map((item) => {
-                  const pressed = Boolean(item.filter && values.actor === item.filter);
-                  return (
-                    <button key={item.name} type="button" className="sli-ds-matrix__row"
-                      disabled={!item.filter}
-                      aria-pressed={pressed}
-                      onClick={() => {
-                        if (!item.filter) return;
-                        if (pressed) set({ ...values, actor: undefined });
-                        else pivot("actor", item.filter, item.domain);
-                      }}>
-                      <span className="sli-ds-matrix__label">
-                        {`${item.name} (${formatNumber(item.count)})`}
-                        {item.linked > 0 ? <span style={{ color: "var(--sli-severity-high-text)", marginInlineStart: 5 }}>◆{formatNumber(item.linked)}</span> : null}
-                      </span>
-                      <span className="sli-ds-bar-track">
-                        <span className="sli-ds-bar-fill" data-tone={item.linked > 0 ? "warning" : undefined}
-                          style={{ width: `${Math.max(12, Math.round((item.count / maxInit) * 100))}%` }} />
-                      </span>
-                      <span className="sli-ds-matrix__num">{`${formatNumber(item.count)} ×`}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </FlagshipCard>
-
-            <FlagshipCard title={t("flagship.changes.activity")} meta={<>
-              <span>{t("flagship.changes.linkedLegend", { count: formatNumber(linkedTotal) })}</span>
-              <span>·</span>
-              <span>{t("flagship.changes.normalLegend", { count: formatNumber(normalTotal) })}</span>
-            </>}>
-              {activityPoints.length > 0 ? (
-                <FlagshipBarChart points={activityPoints} ariaLabel={t("flagship.changes.activity")} />
-              ) : <div className="sli-ds-muted">—</div>}
-            </FlagshipCard>
-
-            <FlagshipCard title={t("flagship.changes.categories")} count={counts?.all != null ? formatNumber(counts.all) : formatNumber(rows.length)}>
-              <div className="sli-ds-matrix">
-                {(categoryList.length ? categoryList : views.slice(1)).map((key) => {
-                  const catCount = typeof counts?.[key] === "number" ? counts[key] : 0;
-                  return (
-                    <button key={key} type="button" className="sli-ds-matrix__row sli-ds-matrix__row--split"
-                      aria-pressed={active === key}
-                      onClick={() => set({ ...values, changes_view: active === key ? "all" : key })}>
-                      <span className="sli-ds-matrix__label">{`${labels(key)} · ${formatNumber(catCount)}`}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </FlagshipCard>
-          </section>
-        ) : null}
         {data.error && page ? <ErrorLine onRetry={() => void data.fetchNextPage()}/> : null}
         {!rows.length && (state === "ok" || page?.state === "not_collected") ? emptyTable
           : <DataTable caption={title} columns={visibleColumns} rows={rows} rowKey={(row) => row.id} wrapCells
