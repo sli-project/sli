@@ -455,7 +455,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     params.set("activity_to", activityTo);
   }
   setOpenEntityScope(params, openEntity);
-  if (periodFields?.time_from && periodFields.time_to) {
+  // Object cards count all open findings, including those last seen before the workspace period.
+  if ((!openEntity || route.has("period") || linkedFrom) && periodFields?.time_from && periodFields.time_to) {
     params.set("time_from", periodFields.time_from);
     params.set("time_to", periodFields.time_to);
   }

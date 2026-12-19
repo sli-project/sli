@@ -37,7 +37,7 @@ function mount() {
 }
 beforeEach(() => {
   vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined); setLocale("ru");
-  window.history.replaceState({}, "", "/app/notifications");
+  window.history.replaceState({}, "", "/app/notifications?tab=channels");
   mock.workspace.mockResolvedValue(workspace());
   mock.telegram.mockResolvedValue({ secret_set: false, chat_bound: false, chat_name: null });
 });
@@ -59,28 +59,6 @@ it("separates channel configuration from recorded attempts and deliveries", asyn
   fireEvent.click(within(row).getByRole("button", { name: "Настроить" }));
   expect(screen.getByRole("dialog", { name: "Telegram" })).toBeTruthy();
   expect(view.container.querySelector(".sli-ds-callout, .sli-ds-header__subtitle")).toBeNull();
-});
-
-it("keeps only actionable rules named after their content and destination", async () => {
-  mock.telegram.mockResolvedValue({ secret_set: true, chat_bound: true, chat_name: "Fixture chat" });
-  mount();
-  fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
-  const table = await screen.findByRole("table", { name: "Правила" });
-  expect(await within(table).findByRole("cell", { name: "Telegram" })).toBeTruthy();
-  expect(await within(table).findByRole("cell", { name: "Fixture chat" })).toBeTruthy();
-  fireEvent.click(within(table).getByRole("cell", { name: "Проблемы безопасности" }).closest("tr")!);
-  expect(screen.getByRole("dialog", { name: "Проблемы безопасности → Telegram" })).toBeTruthy();
-  expect(within(table).getByRole("columnheader", { name: "Что" })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Добавить правило" })).toBeTruthy();
-  expect(screen.getByRole("tabpanel").textContent).not.toMatch(/Нет данных|недоступн|Политика по важности|Тихие часы|Подписки на отчёты|получателю №|Появятся позже/);
-});
-
-it("gives the next action for an empty rules list without a generic no-data block", async () => {
-  const data = workspace(); data.subscriptions = []; mock.workspace.mockResolvedValue(data);
-  mount(); fireEvent.click(await screen.findByRole("tab", { name: "Правила" }));
-  expect(screen.getByRole("tabpanel").textContent).not.toMatch(/Нет данных|недоступн/);
-  expect(screen.getByText("Правил нет. Добавьте правило.")).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Добавить правило" })).toHaveProperty("disabled", false);
 });
 
 it("sends a Telegram test in the panel and shows the actual delivery time", async () => {

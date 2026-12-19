@@ -7,6 +7,7 @@ import { en } from "../i18n/en";
 import { getLocale, plural, t, type MessageKey } from "../i18n";
 import { formatDateTime } from "../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../shared/format";
+import { directoryField, directoryOperation } from "./directory-change";
 import { useEffectiveAccess } from "./App";
 import { useAccessRequest } from "./access-request-state";
 import { firstAdAgentHref } from "./first-ad-source";
@@ -141,7 +142,9 @@ function changeFact(row: HomeChange) {
   </>;
   if ("event_id" in row) {
     const values = row.before && row.after ? diff(row.before, row.after) : row.value ?? row.after ?? row.before;
-    return <>{eventFact(row.event_id)}{values && <> · {values}</>}</>;
+    const field = directoryField(row.attribute ?? "", row.attribute_key ?? "");
+    const operation = directoryOperation(row.operation ?? "", row.permissions);
+    return <>{eventFact(row.event_id)}{field && <> · {field}</>}{operation && <> · {operation}</>}{values && <> · {values}</>}</>;
   }
   if (row.kind === "password") {
     const label = passwordLabels[row.field];

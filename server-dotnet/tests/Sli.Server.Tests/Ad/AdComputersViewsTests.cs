@@ -391,12 +391,10 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
                         valid_to_utc timestamptz,last_observed_at_utc timestamptz,source_run_id uuid,attributes_json jsonb);
                     create table ad_context_evidence(source_run_id uuid,evidence_key text);
                     -- Empty supplemental findings source; these tests exercise AD snapshots.
-                    create table findings(id bigint,title text,status text,summary text,why_it_matters text,recommended_action text,last_seen_utc timestamptz);
-                    create table finding_entities(finding_id bigint,entity_id bigint);
-                    create table entities_v2_active(id bigint,display_name text,entity_type_id bigint);
+                    create table entities_v2_active(id bigint,display_name text,entity_type_id bigint,domain_id bigint);
                     create table storage_v2_entity_type(id bigint,value text);
                     create table entities_v2(id bigint,domain_id bigint,entity_type_id bigint);
-                    create table servers(id bigint,domain_id bigint);
+                    create table servers(id bigint,domain_id bigint,hostname text,role text);
                     create table sli_agents(id uuid,host_id uuid,created_at timestamptz,last_seen timestamptz,status text,registration_host_name text,rights_probe jsonb);
                     create table sli_agent_audit(id bigint,target text,actor text,action text,occurred_at timestamptz,details jsonb);
                     create table sli_agent_group_approval_links(enrollment_token_id uuid,request_id bigint);
@@ -406,8 +404,7 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
                     create table sli_agent_snapshot_bindings(agent_id uuid,module_id text,domain_sid text);
                     create table core_entity_scope_resources(natural_key text,plugin_id text,source_instance_id text,entity_type text,resolution text,entity_id bigint,observed_at_utc timestamptz);
                     create table core_entity_associations(source_entity_id bigint,target_entity_id bigint,created_at_utc timestamptz,relation text);
-                    create function is_semantic_finding_published_v1(bigint) returns boolean language sql as 'select false';
-                    """, Ct);
+                    """ + AdUsersFiveTabsTests.OpenFindingTables, Ct);
                 await PostCollectionPostgres.InstallSnapshotChangeStorageAsync(db, Ct);
                 var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = pg.ConnectionString }).Build();
                 Store = new(new PostgresConnectionFactory(config), config);

@@ -244,13 +244,12 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             "TargetUserSid", "TargetUserName", "TargetDomainName", "IpAddress",
             "ClientAddress", "SourceNetworkAddress", "Workstation", "WorkstationName"
         }.Where(data.ContainsKey).ToDictionary(k => k, k => Bound(data[k], limit)));
-        // ObjectGUID normally wins the target column. Preserve the native
-        // identity separately for the three security-sensitive changes.
-        if (!workstation && projection.EventKind == 5136 && data.GetValueOrDefault("AttributeLDAPDisplayName")?.ToLowerInvariant()
-            is "msds-keycredentiallink" or "ntsecuritydescriptor" or "sidhistory")
+        // ObjectGUID wins the target column. Keep the admitted DN separately,
+        // after certificate-template redaction.
+        if (!workstation && projection.EventKind is 5136 or 5137 or 5139 or 5141)
         {
             var principals = method["$principals"]!.AsObject();
-            principals["ObjectDN"] = Pick(["ObjectDN"], 512);
+            principals["ObjectDN"] = Pick(["ObjectDN", "NewObjectDN"], 512);
             principals["ObjectClass"] = Pick(["ObjectClass"], limit);
         }
         return new ShortEventRow(eventId, DirectEventTime.Utc(row["time_created"]!.GetValue<string>()), projection.EventKind,

@@ -1602,8 +1602,9 @@ internal static partial class JournalPage
                     ["module_id"] = storedRow["journal_module_id"]?.DeepClone(),
                     ["server_role"] = storedRow["journal_server_role"]?.DeepClone(),
                 };
-                if (accounts && storedRow.Number("event_id") is 5136 or 5137 or 5141)
+                if (accounts && Ad.AdSecurity.IsDirectoryChange(storedRow.Number("event_id")))
                 {
+                    item["_journal_origin"]!["directory_object"] = storedRow["directory_object"]?.DeepClone();
                     item["_journal_origin"]!["directory_target"] = storedRow["target"]?.DeepClone();
                     item["_journal_origin"]!["template_cn"] = storedRow["template_cn"]?.DeepClone();
                     item["_journal_origin"]!["policy_guid"] = storedRow["policy_guid"]?.DeepClone();
