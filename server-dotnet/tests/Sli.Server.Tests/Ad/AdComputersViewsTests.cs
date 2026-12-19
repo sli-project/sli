@@ -154,6 +154,24 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
     }
 
     [Fact]
+    public async Task Inventory_uses_the_newest_observation_when_two_contracts_share_the_latest_slot()
+    {
+        await data.Seed(2, Computer());
+        await PostCollectionPostgres.Sql(data.Db, """
+            insert into ad_snapshot_manifests
+                select 'ffffffff-ffff-ffff-ffff-ffffffffffff', domain_id, max(slot_start_utc), min(assembled_at_utc), 'complete'
+                from ad_snapshot_manifests where domain_id=2 group by domain_id;
+            insert into ad_snapshot_manifest_sources
+                select 'ffffffff-ffff-ffff-ffff-ffffffffffff', family, source_id, payload_sha256, source_state, observed_at_utc
+                from ad_snapshot_manifest_sources where manifest_id in
+                    (select manifest_id from ad_snapshot_manifests where domain_id=2 order by slot_start_utc limit 1);
+            """, Ct);
+        var result = await data.Read(Request("computers"));
+        Assert.Single(result["items"]!.AsArray());
+        Assert.Equal(data.Stamp.ToUnixTimeSeconds(), result["coverage"]!.Time("observed_at_utc").ToUnixTimeSeconds());
+    }
+
+    [Fact]
     public async Task Inventory_uses_directory_facts_observed_by_the_selected_manifest()
     {
         var computer = Computer();
@@ -174,7 +192,10 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
         var missing = Assert.Single(rows, item => item!["object_guid"]!.ToString() == "synthetic-guid-1")!;
         Assert.Null(missing["operating_system"]);
         Assert.Null(missing["last_logon_utc"]);
-        Assert.Equal("workstation", Assert.Single(result["filter_options"]!["type"]!.AsArray()).Text("value"));
+        var types = result["filter_options"]!["type"]!.AsArray();
+        Assert.Equal(rows.Count, types.Sum(option => option.Int("count")));
+        Assert.Contains(types, option => option.Text("value") == "workstation");
+        Assert.Contains(types, option => option.Text("value") == "unknown");
         Assert.Equal("Windows 11 Pro", Assert.Single(result["filter_options"]!["os"]!.AsArray()).Text("value"));
     }
 
@@ -273,6 +294,7 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
     {
         var disabled = Computer();
         disabled["name"] = "LAB-SIM-001";
+        disabled["primaryGroupID"] = 516;
         disabled["enabled"] = false;
         disabled["description"] = "synthetic-user";
         await data.Seed(2, disabled);
@@ -294,6 +316,9 @@ public sealed class AdComputersViewsTests(AdComputersViewsTests.Data data) : ICl
         var request = Request("computers", domains: [2, 3], limit: 1);
         var first = await data.Read(request);
         Assert.Equal("LAB-SIM-001", first["items"]![0]!["display_name"]!.ToString());
+        Assert.Equal("domain_controller", first["items"]![0].Text("computer_type"));
+        Assert.Equal(1, first["coverage"]!["agents"].Int("enabled"));
+        Assert.Equal("workstation", Assert.Single(first["coverage"]!["agents"]!["roles"]!.AsArray()).Text("role"));
         var second = await data.Read(request with { Limit = 1, Domains = [2, 3], Cursor = first["next_cursor"]!.ToString() });
         Assert.Equal("synthetic-workstation", second["items"]![0]!["display_name"]!.ToString());
         var matched = await data.Read(request with { Params = new() { ["q"] = "OPERATOR-WORKSTATION" } });

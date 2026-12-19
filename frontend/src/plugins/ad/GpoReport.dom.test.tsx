@@ -311,7 +311,7 @@ it("opens the latest policy by GUID and pins its history request to the returned
   expect(screen.getByText("1200 seconds")).toBeTruthy();
   expect(screen.queryByText("600 seconds")).toBeNull();
   expect(screen.queryByRole("table", { name: "Group Policies" })).toBeNull();
-  const historyRequests = requests.filter((url) => url.searchParams.get("tab") === "changes");
+  const historyRequests = requests.filter(url => url.searchParams.get("tab") === "changes" && url.searchParams.has("snapshot"));
   expect(historyRequests).toHaveLength(1);
   expect(historyRequests[0].searchParams.get("snapshot")).toBe(nextSnapshot);
   const back = screen.getByRole("link", { name: "Back to policies" });
@@ -535,9 +535,23 @@ it("opens a single-table inventory with quick links to the full card", async () 
   expect(screen.getByRole("table", { name: "Group Policies" })).toBeTruthy();
 });
 
+it("counts the same change records on the list and the history tab", async () => {
+  renderReport();
+  const title = await screen.findByRole("heading", { name: "Recent GPO changes" });
+  expect(title.closest("header")?.textContent).toContain("1");
+  fireEvent.click(within(title.closest("section")!).getByRole("button"));
+  const history = await screen.findByRole("table", { name: "Changes" });
+  expect(within(history).getAllByRole("row").filter(row => within(row).queryAllByRole("cell").length)).toHaveLength(1);
+});
+
 it("showcases observed inheritance and WMI in both links views", async () => {
   renderReport();
   fireEvent.click(await screen.findByRole("tab", { name: "Links and inheritance" }));
+  const scope = await screen.findByText(/Workstations · 1/);
+  expect(scope.closest("details")?.open).toBe(false);
+  expect(scope.closest("details")?.querySelector("table")).toBeNull();
+  fireEvent.click(scope);
+  expect(scope.closest("details")?.open).toBe(true);
   const inventory = within(await screen.findByRole("table", { name: "Links and inheritance" }));
   const row = inventory.getByRole("row", { name: /Linked policy.*Workstations.*OU.*example.test.*Inherited.*Yes.*No.*1.*Windows servers/ });
   fireEvent.click(within(row).getByText("Source data"));
@@ -720,7 +734,7 @@ it.each([
     ? `Linked policy: ${expectedListCount} settings` : `Linked policy: настройки (${expectedListCount})` });
   openAddress(link.getAttribute("href")!);
   expect(await screen.findByRole("tab", { name: `${language === "en" ? "Settings" : "Настройки"} ${cards}` })).toBeTruthy();
-  const dataRequests = requests.filter((request) => request.pathname.endsWith("/data"));
+  const dataRequests = requests.filter(request => request.pathname.endsWith("/data") && request.searchParams.get("tab") !== "changes");
   expect(dataRequests).toHaveLength(2);
   expect(dataRequests.every((request) => request.searchParams.has("visible_settings") === negotiated)).toBe(true);
 });
