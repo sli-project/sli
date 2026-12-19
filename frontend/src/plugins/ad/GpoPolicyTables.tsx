@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { formatNumber } from "../../shared/format";
+import { useState, type ReactNode } from "react";
 import { DataTable, Select, useDateFormatters, type TableColumn } from "../../design-system";
 import { Icon } from "../../design-system/Icon";
 import { periodLabel } from "../../design-system/PeriodPicker";
@@ -74,6 +75,7 @@ function wmiFilter(row: LinkRow) {
 export function PolicyLinks({ rows, policy, unavailable, truncated }: {
   rows: LinkRow[]; policy: (row: LinkRow) => ReactNode; unavailable?: boolean; truncated?: boolean;
 }) {
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const columns: TableColumn<LinkRow>[] = [
     { key: "gpo", label: t("reports.gpo.policy"), render: policy },
     { key: "scope_name", label: t("reports.gpo.scope"), render: scopeName },
@@ -91,6 +93,29 @@ export function PolicyLinks({ rows, policy, unavailable, truncated }: {
     { key: "order", label: t("reports.gpo.order"), kind: "number" },
     { key: "wmi_name", label: t(`${prefix}.wmi.label`), wrap: true, render: wmiFilter },
   ];
+  const groups = new Map<string, LinkRow[]>();
+  for (const row of rows) {
+    const key = JSON.stringify([row.scope_type, row.scope_dn?.toLowerCase() || row.path || row.scope_name || row.id]);
+    const group = groups.get(key) ?? [];
+    group.push(row);
+    groups.set(key, group);
+  }
+  if (groups.size) return <>
+    {Array.from(groups, ([key, links]) => <details key={key} onToggle={event => {
+      const open = event.currentTarget.open;
+      setExpanded(current => {
+        const next = new Set(current);
+        if (open) next.add(key);
+        else next.delete(key);
+        return next;
+      });
+    }}>
+      <summary>{scopeName(links[0])} · {formatNumber(links.length)}</summary>
+      {expanded.has(key) && <DataTable caption={t("reports.gpo.linked_scopes")} rows={links} columns={columns}
+        rowKey={row => row.id} localPagination/>}
+    </details>)}
+    {truncated && <span>{t("reports.gpo.links_truncated")}</span>}
+  </>;
   return <DataTable caption={t("reports.gpo.linked_scopes")} rows={rows} columns={columns}
     rowKey={(row) => row.id} localPagination emptyContent={t(unavailable ? "reports.gpo.links_not_collected" : "reports.gpo.links_empty")}
     footerControls={truncated ? <span>{t("reports.gpo.links_truncated")}</span> : undefined}/>;

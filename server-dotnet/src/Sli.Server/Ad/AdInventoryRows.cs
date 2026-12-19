@@ -233,18 +233,20 @@ internal static class AdInventoryRows
         row["dns_host_name"] = raw.Text("dnsHostName") ?? raw.Text("dNSHostName") ?? directory.Text("dns_host_name");
         var osSource = ComputerSourceValue(raw, "os");
         string? os = ComputerOs(raw["osName"]) ?? ComputerOs(raw["operatingSystem"]) ?? ComputerOs(osSource is JsonObject osInfo ? osInfo["name"] : osSource)
+            ?? ComputerOs(raw["operating_system"]) ?? ComputerOs(raw["OperatingSystem"])
             ?? ComputerOs(directory?["operating_system"]);
         row["operating_system"] = os;
         row["operating_system_version"] = raw.Text("osVersion") ?? raw.Text("operatingSystemVersion") ?? (osSource as JsonObject).Text("version") ?? directory.Text("operating_system_version");
         row["operating_system_service_pack"] = raw.Text("servicePack") ?? (osSource as JsonObject).Text("service_pack") ?? directory.Text("operating_system_service_pack");
         string? collectedRole = new[] { raw["classification"].Text("result"), raw.Text("deviceType"), raw["classification"].Text("value") }
             .FirstOrDefault(role => role is "server" or "domain_controller" or "workstation");
-        long? rawUac = ComputerUac(raw["userAccountControl"]);
+        long? rawUac = ComputerUac(raw["userAccountControl"] ?? raw["user_account_control"]);
         long? directoryUac = rawUac is null or 0 ? ComputerUac(directory?["user_account_control"]) : null;
         long? uac = directoryUac ?? rawUac;
         row["user_account_control"] = uac;
-        long primaryGroup = raw.Int("primaryGroupId");
+        long primaryGroup = ComputerUac(raw["primaryGroupID"] ?? raw["primaryGroupId"] ?? raw["primary_group_id"]) ?? 0;
         if (primaryGroup == 0) primaryGroup = directory.Int("primary_group_id");
+        // Member servers and workstations share the WORKSTATION_TRUST_ACCOUNT flag.
         string type = AdComputerPosture.IsDomainController(raw, uac) || primaryGroup is 516 or 521 ? "domain_controller" : collectedRole ??
             (os?.Contains("server", StringComparison.OrdinalIgnoreCase) == true ? "server" :
              os?.Contains("windows", StringComparison.OrdinalIgnoreCase) == true ? "workstation" : "unknown");
