@@ -368,7 +368,7 @@ public sealed class AgentDcPolicyUpgradeTests
             policy_revision = 7L, reported_at = now.UtcDateTime, checked_at = now.UtcDateTime, dc_audit_support = "v1",
             dc_settings = new[] { new { name = "System", state = "access_denied", enabled = (bool?)null } },
             families = new { domain_controller = new { required = new[] {
-                new { subcategory = "audit_policy_change", success = true, actual_success = false } } } }
+                new { subcategory = "audit_policy_change", state = "managed_by_gpo", success = true, actual_success = false } } } }
         });
         var groups = agent["collection_policy"]!["dc_audit_groups"]!.AsArray();
         groups.Remove(groups.Single(g => g!.ToString() == "accounts"));
@@ -388,13 +388,18 @@ public sealed class AgentDcPolicyUpgradeTests
         Assert.Equal(DcAuditPlan.ReplicationRights, Reason(IdentityAttacks.DcSync));
         Assert.DoesNotContain(gaps, gap => gap!["rule"]!.ToString() == "qw.dc-dpapi-backup-key");
         Assert.Equal("System", Reason("qw.dc-log-cleared"));
+        string Cause(string rule) => Assert.Single(gaps, gap => gap!["rule"]!.ToString() == rule)!["missing"]![0]!["cause"]!.ToString();
         Assert.Equal("audit_policy_change", Reason("qw.dc-sacl-changed"));
+        Assert.Equal("managed_by_gpo", Cause("qw.dc-sacl-changed"));
+        Assert.Equal("access_denied", Cause("qw.dc-log-cleared"));
+        Assert.Equal("missing", Cause(IdentityAttacks.NewAdmin));
         Assert.Equal("accounts", Reason("qw.dc-dsrm-password"));
         var streams = JsonSerializer.SerializeToNode(new[] { new { module_id = AdDcModule.ModuleId,
             channels = new[] { new { channel = "Security", failure_reason = "read_error" } } } })!.AsArray();
         gaps = SetupCollectionHealth.DcDetectionGaps(agent, streams, now)!;
         Assert.Equal("Security", Reason("l1-dc-scheduled-task-created"));
         Assert.Equal("Security", Reason("qw.dc-sacl-changed"));
+        Assert.Equal("read_error", Cause("qw.dc-sacl-changed"));
         agent["applied_policy_revision"] = 6L;
         Assert.DoesNotContain(SetupCollectionHealth.DcDetectionGaps(agent, [], now)!,
             gap => gap!["rule"]!.ToString() is "qw.dc-log-cleared" or "qw.dc-sacl-changed");

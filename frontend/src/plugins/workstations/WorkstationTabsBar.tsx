@@ -64,7 +64,7 @@ export function WorkstationTabsBar({
     {
       id: "threats",
       label: t("workstations.flagship.tab.threats"),
-      count: `${formatNumber(sigCount)} · ${formatNumber(activeRemote)}`,
+      count: t("workstations.flagship.threats.counts", { signals: formatNumber(sigCount), active: formatNumber(activeRemote) }),
       risk: sigCount > 0 || activeRemote > 0,
     },
     {
@@ -74,7 +74,7 @@ export function WorkstationTabsBar({
       risk: unwantedCount > 0,
     },
     { id: "hwusb", label: t("workstations.flagship.tab.hwusb"), count: formatNumber(hwUsbCount) },
-    { id: "controls", label: t("workstations.flagship.tab.controls"), count: attention ? formatNumber(attention) : "" },
+    { id: "controls", label: t("workstations.flagship.tab.controls"), count: attention || controls?.state === "empty" ? formatNumber(attention) : "" },
   ];
 
   const postureNames: Record<PostureKey, string> = {

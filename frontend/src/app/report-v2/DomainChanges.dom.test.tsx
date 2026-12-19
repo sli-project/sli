@@ -302,6 +302,29 @@ it("requests batch members only after expansion and opens their source event and
   expect(await screen.findByRole("tab", { name: "Groups 2" })).toBeTruthy();
 });
 
+it.each([
+  ["en", 4729, "Added to group and then removed"],
+  ["en", 4728, "Removed and added back to group"],
+  ["ru", 4729, "Добавлен и удалён из группы"],
+  ["ru", 4728, "Удалён и снова добавлен"],
+] as const)("names both membership operations in %s ending with %i", async (locale, event, title) => {
+  setLocale(locale);
+  const change = { ...groupChange, event_id: event, change: { kind: event === 4728 ? "member_added" : "member_removed" },
+    side_events: [{ event_db_id: 28, event_record_id: 87, event_id: event === 4728 ? 4729 : 4728,
+      time_created_utc: "2026-11-21T02:30:20.100Z" }], time_created_utc: "2026-11-21T02:30:20.800Z" };
+  const response = { contract_id: "sli.report-result.v2", report_key: key, state: "ok", items: [change],
+    change_counts: { all: 1, accounts: 0, groups: 1, passwords: 0, audit: 0 }, filtered_count: 1,
+    has_more: false, metrics: [], series: {}, coverage: {}, limitations: [], window: windowBounds, filter_options: definition.filter_options };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => new Response(
+    JSON.stringify(String(input).includes("/data?") ? response : definition), { headers: { "Content-Type": "application/json" } },
+  )));
+  render(<QueryClientProvider client={new QueryClient()}><ReportRenderer reportKey={key}/></QueryClientProvider>);
+  fireEvent.click((await screen.findByText(title)).closest("tr")!);
+  const details = within(screen.getByRole("complementary", { name: new RegExp(title) }));
+  expect(details.getByRole("link", { name: /:30:20.*87$/ }).getAttribute("href")).toContain("/app/events/28");
+  expect(details.getByRole("link", { name: /:30:20.*112$/ }).getAttribute("href")).toContain("/app/events/30");
+});
+
 it("keeps source, participants and related records distinct in the event card", async () => {
   const change = { ...groupChange, actor: { ...groupChange.actor, entity_id: 24 },
     member: { ...groupChange.member, entity_id: 25 }, caller_computer: { hostname: "client.example.test" }, source_ip: "192.0.2.24",

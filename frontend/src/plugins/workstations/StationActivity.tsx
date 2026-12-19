@@ -82,9 +82,10 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
       const facts = (activity?.notable ?? []).map(row => {
         const executable = row.fact === "writable_program" || row.fact === "new_program" || row.fact === "appdata_programs";
         const paths = (row.programs ?? (executable && row.object ? [row.object] : [])).flatMap(value => sourceText(value) ?? []);
-        const title = t(`workstations.activity.fact_${row.fact}`);
+        const grouped = row.fact === "new_program" && paths.length > 1;
+        const title = grouped ? t("workstations.activity.new_programs", { count: formatNumber(row.count) }) : t(`workstations.activity.fact_${row.fact}`);
         return { ...row, id: row.key ?? JSON.stringify([row.fact, row.object, row.first, row.last]), title,
-          name: executable && paths.length ? `${shortPath(paths[0])}${paths.length > 1 ? ` +${formatNumber(paths.length - 1)}` : ""}` : sourceText(row.object),
+          name: !grouped && executable && paths.length ? `${shortPath(paths[0])}${paths.length > 1 ? ` +${formatNumber(paths.length - 1)}` : ""}` : sourceText(row.object),
           action: row.fact, paths, changes: [] as HardwareChange[] };
       });
       const rows = [...facts, ...hardware.map(row => ({ ...row, name: row.object, action: "hardware" as const, paths: [] as string[] }))].sort((a, b) => STATION_SEVERITIES.indexOf(a.severity) - STATION_SEVERITIES.indexOf(b.severity)
@@ -178,7 +179,7 @@ export function ActivityTable({ tab, activity, hardware = [], search, timeZone, 
       return <DataTable<StationLogon> {...common} rows={activity?.logons ?? []} rowKey={row => JSON.stringify([row.account, row.type])} columns={[
         { key: "account", label: t("workstations.workspace.account"), value: row => {
           const name = sourceText(row.account);
-          return name && !/^S-1-(?:\d+-)*\d+$/i.test(name.trim()) ? name : t("workstations.activity.account_unavailable");
+          return name && !/^S-1-(?:\d+-)*\d+$/i.test(name.trim()) ? name : "—";
         } },
         { key: "type", label: t("workstations.workspace.logon_type"), value: row => {
           const type = logonTypes.find(code => code === row.type);

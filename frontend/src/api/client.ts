@@ -1308,7 +1308,7 @@ export type AgentCollectionHealth = {
     delivery_fallback?: { agent_id: string; last_packet_at: string; since: string | null; can_restore: boolean } | null;
     windows_audit?: AgentWindowsAudit | null;
     audit_plan_issues?: Array<{ group: string; name: string; state: DcAuditSetting["state"] }> | null;
-    dc_detection_gaps?: Array<{ rule: string; missing: Array<{ event_id: number; name: string }> }> | null;
+    dc_detection_gaps?: Array<{ rule: string; missing: Array<{ event_id: number; name: string; cause?: string }> }> | null;
     eventlog_diagnostics?: AgentItem["eventlog_diagnostics"];
     collection_interval_seconds?: number;
     data_gaps?: Array<{ module_id?: string; channel?: string; from_utc: string; to_utc: string }>;
@@ -1334,6 +1334,7 @@ export type AgentCollectionHealth = {
       import_failure_at?: string | null;
       gpo_failed_sources?: string[];
       gpo_observed_at?: string;
+      snapshot_period_seconds?: number;
       last_packet_at: string | null; last_import_at: string | null; import_lag_seconds: number | null; budget_seconds: number;
     }> }>;
   }>;
@@ -2607,8 +2608,8 @@ export const api = {
   v4AccessSubjectsForAccountType: (accountType: "people" | "service") => request<V4AccessSubjects>(`/api/v1/access/subjects?account_type=${accountType}`),
   v4AccessGrantOptions: () => request<{ api_version: "v4"; items: V4ReportGrantOption[]; limits: { reports: number } }>("/api/v1/access/grant-options"),
   v4AccessAudit: () => request<{ items: V4AccessAuditItem[]; limit: number }>("/api/v1/access/audit?limit=100"),
-  v4AccessJournal: (collapse: boolean) => request<{ items: (V4AccessAuditItem & { occurrences?: V4AccessAuditItem[] | null })[] }>(
-    `/api/v1/access/audit?limit=100${collapse ? "&collapse=1" : ""}`,
+  actionJournal: (query: URLSearchParams) => request<{ items: ActionItem[]; actors: string[]; more: boolean }>(
+    '/api/v1/access/journal?' + query,
   ),
   v4ReportAccessRequests: (includeAll = false) => request<{ api_version: "v4"; items: V4ReportAccessRequest[]; limit: number; review_allowed: boolean }>(`/api/v1/access/report-requests?scope=${includeAll ? "all" : "mine"}&limit=100`),
   v4CreateReportAccessRequest: (body: Record<string, unknown>) => requestMutation<{ item: V4ReportAccessRequest }>("/api/v1/access/report-requests", "POST", body),
@@ -2743,3 +2744,14 @@ export const api = {
   dcOnboardingPreflight: (candidate: { hostname: string; connect_address: string; channels: string[] }) => requestJson<DcOnboardingPlan>("/api/v1/source-onboarding/preflight", candidate),
 };
 
+
+type ActionDelta = { count: number; names: string[] };
+export type ActionChange = {
+  field: string; before?: string | null; after?: string | null;
+  redacted?: boolean; added?: ActionDelta; removed?: ActionDelta;
+};
+export type ActionItem = {
+  id: number; occurred_at: string; actor_kind: "user" | "sli" | "agent" | "telegram"; actor_name: string; ip?: string;
+  section: string; action: string; object_kind: string; object_key: string; object_name: string; link?: string;
+  result: "done" | "denied" | "error"; changes: ActionChange[]; attempts?: number;
+};

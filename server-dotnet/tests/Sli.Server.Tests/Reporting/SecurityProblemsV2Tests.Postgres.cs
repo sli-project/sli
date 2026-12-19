@@ -135,7 +135,7 @@ public sealed partial class SecurityProblemsV2Tests
         await using var pg = await Pg.Start();
         await pg.Sql("""
             create table finding_queue_deferrals(finding_id bigint, until_at timestamptz);
-            create view public.findings as select id,target,rule_code,evidence_count,repeat_count from findings_active;
+            create view public.findings as select id,target,source,rule_code,evidence_count,repeat_count from findings_active;
             delete from findings_active;
             insert into findings_active(id,last_seen_utc,created_at,target,repeat_count)
             select id, stamp, stamp::timestamptz, 'synthetic-object', case when id=2 then 2 else 0 end from (values

@@ -7,14 +7,14 @@ import { t } from "../../i18n";
 import { formatDate, formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { PAGE_SIZES } from "./model";
-import { softwareFilters, softwareParams, softwareRow, stationSoftwareKey, type SoftwareRow, type SoftwareView } from "./software-model";
+import { softwareFilters, softwareParams, softwareProfileName, softwareRow, stationSoftwareKey, type SoftwareRow, type SoftwareView } from "./software-model";
 
 const dash = "—";
 const changeMark = { appeared: "+", version_changed: "↗", not_found: "−" };
 
 function softwareArea(row: SoftwareRow) {
   if (row.area === "computer") return t("workstations.software.computer");
-  if (row.area === "profile") return row.profile ? t("workstations.software.named_profile", { name: row.profile }) : t("workstations.software.profile");
+  if (row.area === "profile") return row.profile ? t("workstations.software.named_profile", { name: row.profile }) : dash;
   const store = t("workstations.software.store");
   return row.profile ? `${store} · ${row.profile}` : store;
 }
@@ -79,7 +79,7 @@ export function StationSoftware({ station, name, session, timeZone, view, setVie
     { value: "", label: t("workstations.software.all_areas") },
     { value: "machine", label: t("workstations.software.computer") },
     ...(metadata?.scopes ?? []).filter(scope => scope.scope.startsWith("user:")).map(scope => ({
-      value: scope.scope, label: t("workstations.software.named_profile", { name: scope.profile_name ?? scope.scope.slice(5) }),
+      value: scope.scope, label: t("workstations.software.named_profile", { name: softwareProfileName(scope.profile_name) ?? dash }),
     })),
     { value: "appx", label: t("workstations.software.store") },
   ];

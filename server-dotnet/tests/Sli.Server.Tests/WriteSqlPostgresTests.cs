@@ -211,6 +211,8 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         await Check("/api/v1/setup/domain-controllers/dc.example.test", new { enabled = false });
         await Check("/api/v1/platform-settings/ad.inactivity_days", new { value = "30" });
         client.DefaultRequestHeaders.Add("Origin", "https://localhost");
+        // Exercise the authenticated route without queuing a host update.
+        await Check(SystemUpdate.Route, new { expected = 42 }, 400, error: "invalid_update_request");
         var regularBackup = await Check("/api/v1/admin/backup-settings",
             new { enabled = true, path = "/mnt/synthetic-backup", revision = "0" }, method: "PUT");
         var backupRun = await Check("/api/v1/admin/backups/run", null, 202);

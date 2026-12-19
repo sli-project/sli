@@ -26,7 +26,8 @@ internal sealed class InboxRetention(NpgsqlDataSource maintenance, LifecycleFile
             // Allocations retain exact event ids after core deletion. Until the
             // narrow read grants are installed, never infer safety from absence.
             var ready = await Rows(db, tx, """
-                select to_regprocedure('public.expire_file_server_spn594()') is not null as spn_available,
+                select to_regprocedure('public.expire_action_journal673()') is not null as journal_available,
+                  to_regprocedure('public.expire_file_server_spn594()') is not null as spn_available,
                   to_regprocedure('public.expire_weekly_telegram595()') is not null as weekly_telegram_available,
                   to_regprocedure('public.expire_certificate_authority609()') is not null as ca_available,
                   to_regprocedure('public.expire_workstation_sysmon610()') is not null as sysmon_available,
@@ -42,6 +43,8 @@ internal sealed class InboxRetention(NpgsqlDataSource maintenance, LifecycleFile
                 files.PurgeReceipt(audit, result); return result;
             }
             result["schema_ready"] = true;
+            if (ready[0]["journal_available"]?.GetValue<bool>() == true)
+                await Execute(db, tx, "select public.expire_action_journal673()", ct);
             if (ready[0]["spn_available"]?.GetValue<bool>() == true)
                 await Execute(db, tx, "select public.expire_file_server_spn594()", ct);
             if (ready[0]["weekly_telegram_available"]?.GetValue<bool>() == true)

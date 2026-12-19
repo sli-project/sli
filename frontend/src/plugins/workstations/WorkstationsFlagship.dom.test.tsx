@@ -642,6 +642,33 @@ function mount() {
 }
 
 describe("Workstations Flagship 5-tab workspace", () => {
+  it("scopes both requests and keeps the tabs when collection matches no stations", async () => {
+    setLocale("ru");
+    window.history.replaceState(null, "", "/app/report/workstations.overview?collection=disabled");
+    const fallback = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, options) => {
+      const url = new URL(String(input), location.origin);
+      const response = await fallback(input, options);
+      if (url.searchParams.get("collection") !== "disabled") return response;
+      if (url.pathname.endsWith("/data")) {
+        return Response.json({ ...await response.json(), state: "empty", items: [], filtered_count: 0 });
+      }
+      if (url.pathname.endsWith("/controls")) {
+        return Response.json({ ...controlsState, state: "empty", fleet_posture: [], promoted_signals: [],
+          remote_sessions: [], fleet_software: [], hardware_usb: { usb_events: [], hardware_changes: [] },
+          folder_audits: { events: [], targets: [] }, posture_summary: Object.fromEntries(
+            Object.entries(controlsState.posture_summary).map(([key, value]) => [key, typeof value === "number" ? 0 : value])) });
+      }
+      return response;
+    });
+    mount();
+    expect(await screen.findByText(t("workstations.workspace.fleet_empty_filtered"))).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /Парк станций 0/ })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /Сигналы 0 · Активные сеансы 0/ })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /Контроль и сбор 0/ })).toBeTruthy();
+    expect(screen.getByText(t("workstations.flagship.noc.posture_count", { count: "0" }))).toBeTruthy();
+  });
+
   it("keeps the URL preset and core fleet columns at a 1000px container width", async () => {
     setLocale("ru");
     window.history.replaceState(null, "", "/app/report/workstations.overview?ws_preset=30d");
@@ -840,7 +867,7 @@ describe("Workstations Flagship 5-tab workspace", () => {
     const tablist = screen.getByRole("tablist", { name: t("workstations.flagship.tabs_aria") });
     const hardware = within(tablist).getByRole("tab", { name: /Hardware, BitLocker & USB/ });
     expect(within(hardware).getByText("4")).toBeTruthy();
-    expect(within(noc).getByRole("button", { name: /Hardware, disks & USB.* 4$/ })).toBeTruthy();
+    expect(within(noc).getByRole("button", { name: /Hardware, drives and USB 4$/ })).toBeTruthy();
     fireEvent.click(hardware);
     expect(await screen.findByText("USB keyboard")).toBeTruthy();
     expect(await screen.findByText("DIMM B2")).toBeTruthy();
@@ -1027,6 +1054,8 @@ describe("Workstations Flagship 5-tab workspace", () => {
     controlsState.software_changes = [
       {
         change_id: "chg-1",
+        scope: "user:S-1-5-21-100000001-200000002-300000003-101",
+        profile_name: "example-user",
         station_id: "ws-fin-004",
         station_name: "FIN-WS-004",
         name: "Google Chrome",
@@ -1072,7 +1101,7 @@ describe("Workstations Flagship 5-tab workspace", () => {
     const tablist = screen.getByRole("tablist", { name: t("workstations.flagship.tabs_aria") });
     const hwTab = within(tablist).getByRole("tab", { name: /Железо, BitLocker и USB/ });
     expect(within(hwTab).getByText("3")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Железо, диски и USB.* 3$/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Оборудование, диски и USB 3$/ })).toBeTruthy();
     fireEvent.click(hwTab);
     expect(screen.getByRole("radio", { name: "Все события (3)" })).toBeTruthy();
     expect(screen.queryByText("Microsoft Virtual Drive")).toBeNull();
@@ -1086,7 +1115,9 @@ describe("Workstations Flagship 5-tab workspace", () => {
     expect(screen.getByRole("button", { name: t("workstations.flagship.threats.copy_sha256") })).toBeTruthy();
     fireEvent.click(screen.getByRole("radio", { name: /Удалённые сеансы/ }));
     expect(await screen.findByText("jump-box-01")).toBeTruthy();
-    expect(screen.getByText(/Ошибка входа \(4625\)/)).toBeTruthy();
+    expect(screen.getByText("Ошибка входа по RDP")).toBeTruthy();
+    expect(screen.getByText("Вход по RDP")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/4625|4688|Failed NLA logon|LogonType/);
 
     // Tab 3: Full inventory + Software changes
     fireEvent.click(within(tablist).getByRole("tab", { name: /ПО парка и Shadow IT/ }));
@@ -1095,6 +1126,9 @@ describe("Workstations Flagship 5-tab workspace", () => {
     expect(screen.getByText("Согласовано")).toBeTruthy();
     fireEvent.click(screen.getByRole("radio", { name: /Изменения ПО/ }));
     expect(await screen.findByText(/130\.0\.1 → 131\.0\.2/)).toBeTruthy();
+
+    expect(screen.getByText("example-user")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("user:S-1-");
 
     // Tab 5: 8 channels + Load + Agents localized policy + Outdated + Re-check button
     fireEvent.click(within(tablist).getByRole("tab", { name: /Контроль и сбор/ }));

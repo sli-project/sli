@@ -205,7 +205,7 @@ internal sealed class AdSecurityQuery
             $"count(*) filter (where tab='{name}' and group_anchor=event_db_id) as \"{name}\""));
         const string requiresField = "4719,4728,4729,4732,4733,4756,4757";
         string groupId = request.Filters.Text("repeat_mode") == "collapsed"
-            ? $"case when event_id=5136 or event_db_id in (select main_id from membership_pairs) or initiator_key is null or object_key is null or (event_id in ({requiresField}) and object_field is null) then event_db_id else 0 end"
+            ? $"case when event_id=5136 or event_db_id in (select unnest(ids) from membership_groups) or initiator_key is null or object_key is null or (event_id in ({requiresField}) and object_field is null) then event_db_id else 0 end"
             : "event_db_id";
         string filter = request.Filters["batch"] is not null
             ? $"group_anchor={Param(request.Filters.Int("batch"))}"
@@ -291,23 +291,22 @@ internal sealed class AdSecurityQuery
         const string attributeWhitespace = """U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'""";
         // The source contains Windows events only. Preserve the earlier record as
         // evidence and never infer a pair from the member and timestamp alone.
-        string membershipPairs = request.Export || request.Filters.Text("repeat_mode") != "collapsed"
-            ? "select null::bigint as side_id,null::bigint as main_id where false"
+        // Keep larger sequences out of repeat grouping so add/remove/add stays visible.
+        string membershipGroups = request.Export || request.Filters.Text("repeat_mode") != "collapsed"
+            ? "select null::bigint[] as ids where false"
             : """
-            select (ids)[1] as side_id,(ids)[2] as main_id from (
                 select array_agg(event_db_id order by event_record_id) as ids
                 from candidates
                 where event_id in (4728,4729,4732,4733,4756,4757)
-                  and event_record_id>0 and initiator_key is not null and object_key is not null
+                  and initiator_key is not null and object_key is not null
                   and object_field is not null and object_field not in ('s-1-0-0','—')
                 group by domain_id,server_id,initiator_key,object_key,object_field,
                          date_trunc('second',time_created_utc)
-                having count(*)=2 and bool_and(matches_filter)
+                having count(*)>2 or (count(*)=2 and bool_and(matches_filter)
                    and (min(event_id),max(event_id)) in ((4728,4729),(4732,4733),(4756,4757))
-                   and max(event_record_id)-min(event_record_id) between 1 and 2
+                   and min(event_record_id)>0 and max(event_record_id)>min(event_record_id)
                    and bool_and(coalesce(audit_keywords,'') not ilike '%failure%')
-                   and min(coalesce(audit_keywords,''))=max(coalesce(audit_keywords,''))
-            ) paired
+                   and min(coalesce(audit_keywords,''))=max(coalesce(audit_keywords,'')))
             """;
         string directoryPairs = request.Export || request.Filters.Text("repeat_mode") != "collapsed" || !selected.Contains(5136)
             ? "select null::bigint as side_id,null::bigint as main_id,null::text as old_value where false"
@@ -435,7 +434,9 @@ internal sealed class AdSecurityQuery
                     case when event.event_id=5136 then event.fields->>'OperationType' end as op_type
                 {joins} {auditJoin} {scope} and {sourceFilter} and event.day is null and event.id>0
             ), directory_pairs as materialized ({directoryPairs}
-            ), membership_pairs as materialized ({membershipPairs}
+            ), membership_groups as materialized ({membershipGroups}
+            ), membership_pairs as materialized (
+                select ids[1] as side_id,ids[2] as main_id from membership_groups where cardinality(ids)=2
             ), companion_records as ({sideEvents}
             ), side_links as materialized (
                 select companion.side_id,coalesce(pair.main_id,companion.main_id) as main_id

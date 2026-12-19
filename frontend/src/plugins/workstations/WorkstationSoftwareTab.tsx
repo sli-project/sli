@@ -4,6 +4,7 @@ import { Badge, Button, Icon, SeverityBadge } from "../../design-system";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { getLocale, t } from "../../i18n";
 import { formatNumber } from "../../shared/format";
+import { softwareProfileName } from "./software-model";
 import { createUnwantedException, deleteUnwantedException } from "./controls-api";
 import { copyTextToClipboard, softwareInspectionPowerShell } from "./controls-helpers";
 import type {
@@ -91,7 +92,7 @@ export function WorkstationSoftwareTab({
           ch.old_version,
           ch.new_version,
           ch.kind,
-          ch.scope,
+          ch.profile_name,
         ]
           .filter(Boolean)
           .join(" ")
@@ -344,8 +345,10 @@ export function WorkstationSoftwareTab({
                     <tr key={ch.change_id} className="sli-ws-data-row">
                       <td>
                         <strong>{ch.name || "—"}</strong>
-                        {ch.scope ? (
-                          <div className="sli-ws-muted sli-ws-text-xs">{ch.scope}</div>
+                        {ch.scope?.includes(":") ? (
+                          <div className="sli-ws-muted sli-ws-text-xs">
+                            {softwareProfileName(ch.profile_name) ?? "—"}
+                          </div>
                         ) : null}
                       </td>
                       <td>

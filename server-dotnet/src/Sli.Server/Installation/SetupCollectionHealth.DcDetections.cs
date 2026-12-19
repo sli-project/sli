@@ -90,6 +90,7 @@ public static partial class SetupCollectionHealth
         var observed = AgentDcAuditPlanService.HasCurrentObservation(report, N(agent["policy_revision"]),
             N(agent["applied_policy_revision"]), (int)N(policy["interval_seconds"], 60), now);
         var failed = new HashSet<string>();
+        var causes = new Dictionary<string, string>();
         var missingSuccess = new HashSet<string>();
         var missingFailure = new HashSet<string>();
         if (observed)
@@ -97,9 +98,15 @@ public static partial class SetupCollectionHealth
             foreach (var row in Array(report!["dc_settings"]).OfType<JsonObject>())
                 if (row["enabled"]?.GetValue<bool>() == false || !B(row["enabled"]) &&
                     T(row["state"]) is "access_denied" or "unavailable" or "conflict" or "missing")
-                    failed.Add(T(row["name"]));
+                {
+                    string name = T(row["name"]);
+                    failed.Add(name);
+                    if (T(row["state"]) is "managed_by_gpo" or "access_denied" or "unavailable" or "conflict")
+                        causes[name] = T(row["state"]);
+                }
             foreach (var row in Array(report["families"]?["domain_controller"]?["required"]).OfType<JsonObject>())
             {
+                if (T(row["state"]) == "managed_by_gpo") causes[T(row["subcategory"])] = "managed_by_gpo";
                 if (B(row["success"]) && row["actual_success"]?.GetValue<bool>() == false)
                     missingSuccess.Add(T(row["subcategory"]));
                 if (B(row["failure"]) && row["actual_failure"]?.GetValue<bool>() == false)
@@ -135,7 +142,13 @@ public static partial class SetupCollectionHealth
                     : !channels.Contains(channel) || refused.Contains(channel) || failed.Contains(channel) ? channel
                     : allowed?.Contains(code) == false || groups?.Contains(group) == false ? group
                     : Subcategory(code) is { } name && MissingAudit(name, code) ? name : null;
-                if (reason is not null) missing.Add(new JsonObject { ["event_id"] = code, ["name"] = reason });
+                if (reason is not null)
+                {
+                    string cause = reason == "unavailable" ? "unsupported"
+                        : reason == channel && refused.Contains(channel) ? "read_error"
+                        : causes.GetValueOrDefault(reason, "missing");
+                    missing.Add(new JsonObject { ["event_id"] = code, ["name"] = reason, ["cause"] = cause });
+                }
             }
             if (missing.Count > 0) gaps.Add(new JsonObject { ["rule"] = rule, ["missing"] = missing });
         }

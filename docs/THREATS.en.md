@@ -2,9 +2,9 @@
 
 | Status | Threats |
 | --- | ---: |
-| Verified in the lab | 7 |
-| In product, unverified | 168 |
-| Partial | 30 |
+| Verified in the lab | 29 |
+| In product, unverified | 144 |
+| Partial | 32 |
 | Not covered | 1 |
 
 Verification applies only to the scenario shown. Journal and report entries can require manual review. Sigma rules require activation.
@@ -17,12 +17,12 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Kerberos password guessing<br>T1110.001 | Password guessing against an account<br>`qw.password-brute-force`<br>Events 4771, 4625<br>4771 with status 0x18. | DC Security | In product, unverified | — |
 | NTLM password guessing without a client IP<br>T1110.001 | Password guessing against an account<br>`qw.password-brute-force`<br>Events 4776 | DC Security | Verified in the lab<br>2026-12-17<br>Stand, 4776 without IP. | — |
 | Kerberos password spraying<br>T1110.003 | Sign-in attempts across multiple accounts<br>`qw.password-spray`<br>Events 4771, 4625<br>Many accounts from one address. | DC Security | In product, unverified | — |
-| NTLM password spraying<br>T1110.003 | NTLM password spraying from …<br>`qw.password-spray`<br>Events 4776, 4625<br>4776 needs a workstation name. | DC Security | In product, unverified | — |
+| NTLM password spraying<br>T1110.003 | NTLM password spraying from …<br>`qw.password-spray`<br>Events 4776, 4625<br>4776 needs a workstation name. | DC Security | Partial | SLI flagged a multi-account 4776 episode on the stand, but 12 failed validations in the lab raised no problem and the fix has not been retested on Windows. |
 | Successful logon after password guessing<br>T1078 | Sign-in succeeded after password guessing<br>`qw.password-success`<br>Events 4625, 4771, 4776, 4624 | DC Security | In product, unverified | — |
 | Attempt to sign in with a disabled account<br>T1078 | Sign-in attempted with a disabled account<br>`qw.disabled-account-logon`<br>Events 4625, 4776 | DC Security | In product, unverified | — |
 | Successful logon after account disablement<br>T1078 | Disabled account logon<br>`users.disabled_logon`<br>Events 4725, 4624<br>`userAccountControl` | DC Security, AD snapshot | In product, unverified | — |
 | Logon with an expired account<br>T1078 | Account expired / failed logon<br>`user.account_expired`<br>Events 4625<br>`accountExpires` | AD snapshot, Workstation | Partial | Expiry and failed logons are visible separately. No dedicated DC alert. |
-| Rapid logons to many computers<br>T1078 | One account rapidly signed in to several computers<br>`qw.logon-fanout`<br>Events 4624 | DC Security | In product, unverified | — |
+| Rapid logons to many computers<br>T1078 | One account rapidly signed in to several computers<br>`qw.logon-fanout`<br>Events 4624 | DC Security | Partial | SLI recorded network logons on two computers in the journal, short of the four required in ten minutes to trigger the alert. |
 | Interactive logon by a service account<br>T1078 | Interactive service account logon<br>`users.service_interactive_logon`<br>Events 4624<br>`serviceAccountType` | DC Security, AD snapshot | In product, unverified | — |
 | Decoy account used<br>T1078 | Registered decoy account used<br>`qw.account-decoy`<br>Events 4624, 4625, 4768, 4769, 4771, 4776 | DC Security | In product, unverified | — |
 | Activity by a watched account | Activity of an account under watch<br>`qw.account-watch`<br>Events 4624, 4625, 4768, 4769, 4771, 4776, 4634, 4647, 4648, 4672, 4740, 4767, 4770, 4720, 4722, 4725, 4726, 4738, 4781, 4723, 4724, 4728, 4732, 4756, 4729, 4733, 4757 | DC Security | In product, unverified | — |
@@ -58,19 +58,19 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | --- | --- | --- | --- | --- |
 | Directory replication by a non-DC (DCSync)<br>T1003.006 | Directory replication requested by a non-domain controller<br>`qw.dcsync`<br>Events 4662<br>`userAccountControl`, `primaryGroupID`<br>No drill because of risk to the DC pair. | DC Security, AD snapshot | In product, unverified | — |
 | Rogue domain controller (DCShadow)<br>T1207 | Replication<br>`ad.infrastructure`<br>Events 4930 | DC Security | Partial | Replication source changes are visible. No rogue controller identification. |
-| AdminSDHolder or SDProp abuse<br>T1098 | AdminSDHolder permissions changed<br>`qw.dc-adminsdholder`<br>Events 5136<br>`nTSecurityDescriptor`<br>Changes to AdminSDHolder only. Its ACL is absent from the AD snapshot. | DC Security | In product, unverified | — |
+| AdminSDHolder or SDProp abuse<br>T1098 | AdminSDHolder permissions changed<br>`qw.dc-adminsdholder`<br>Events 5136<br>`nTSecurityDescriptor`<br>Changes to AdminSDHolder only. Its ACL is absent from the AD snapshot. | DC Security | Verified in the lab<br>2026-12-19<br>Changing and restoring AdminSDHolder permissions produced four Windows 5136 events and four critical problems in SLI. | — |
 | SID history injection<br>T1134.005 | SID history change or attempted addition<br>`qw.dc-sid-history`<br>Events 4765, 4766, 5136<br>`sIDHistory`<br>Includes failed additions (4766). The AD snapshot omits SID history. | DC Security | In product, unverified | — |
 | Shadow Credentials<br>T1098 | Passwordless sign-in key added (Shadow Credentials)<br>`qw.dc-shadow-credentials`<br>Events 5136<br>`msDS-KeyCredentialLink`<br>Value added on a user or computer. | DC Security | In product, unverified | — |
 | Overdue krbtgt password reset | krbtgt password older than 180 days<br>`domain.krbtgt`<br>`pwdLastSet` | AD snapshot | In product, unverified | — |
-| Possible theft of the domain DPAPI backup key<br>T1555 | Domain DPAPI backup key was read<br>`qw.dc-dpapi-backup-key`<br>Events 4662<br>Read access only. No drill because of risk to the DC pair. | DC Security | In product, unverified | — |
+| Possible theft of the domain DPAPI backup key<br>T1555 | Domain DPAPI backup key was read<br>`qw.dc-dpapi-backup-key`<br>Events 4662<br>A read of the object does not establish theft of the key. | DC Security | Verified in the lab<br>2026-12-17<br>Reading only the metadata of the domain DPAPI backup key produced two 4662 events and a high-severity problem in SLI. | — |
 | DPAPI backup or recovery attempts | DPAPI<br>`ad.infrastructure`<br>Events 4692, 4693 | DC Security | Partial | Hourly counts only. Actor and target are unavailable. |
 | New account immediately added to administrators<br>T1136.002, T1098.007 | New account added to an administrators group shortly after creation<br>`qw.new-account-admin`<br>Events 4720, 4728, 4732, 4756 | DC Security | Verified in the lab<br>2026-12-18, round 5<br>New account added to Domain Admins. | — |
 | New privileged group member<br>T1098.007 | An account was added to an administrators group<br>`qw.privileged-group-addition`, `security.privileged_group_member_added`<br>`users.new_privileged`<br>Events 4728, 4732, 4756<br>`member` | DC Security, AD snapshot | In product, unverified | — |
 | Brief membership in a monitored group<br>T1098.007 | Brief membership in monitored groups<br>`user.temporary_membership`<br>Events 4728, 4729, 4732, 4733, 4756, 4757 | DC Security | In product, unverified | — |
-| Group Policy changed or misused<br>T1484.001 | Domain changes / Group policies<br>`security.events.chains`, `ad.gpo.v2`<br>Events 5136, 5137, 5141<br>`gPLink`, `gPOptions`, `versionNumber` | DC Security, AD snapshot | Partial | Changes and permissions are visible. No verdict on malicious intent. |
+| Group Policy changed or misused<br>T1484.001 | Domain changes / Group policies<br>`security.events.chains`, `ad.gpo.v2`<br>Events 5136, 5137, 5141<br>`gPLink`, `gPOptions`, `versionNumber` | DC Security, AD snapshot | Partial | Domain changes showed GPO creation and deletion (5137 and 5141) by identifier only, without the policy name or a verdict on malicious intent. |
 | LAPS password read<br>T1552 | LAPS password read<br>`qw.dc-laps-read`<br>Events 4662<br>`ms-Mcs-AdmPwd`, `msLAPS-Password`<br>One alert per reader and DC per five-minute window. | DC Security | Partial | Requires successful Directory Service Access auditing and a success SACL for Read Property / Control Access on the LAPS password attributes of computer objects. SLI does not set this SACL. |
 | Account password reset attempt<br>T1098 | Domain changes<br>`security.events.chains`<br>Events 4724 | DC Security | In product, unverified | — |
-| Account deleted<br>T1531 | Domain changes<br>`security.events.chains`<br>Events 4726 | DC Security | In product, unverified | — |
+| Account deleted<br>T1531 | Domain changes<br>`security.events.chains`<br>Events 4726 | DC Security | Verified in the lab<br>2026-12-15<br>After 12 test accounts were deleted, Domain changes showed all 12 Windows 4726 events. | — |
 | PowerShell Request to Replicate All AD Accounts<br>T1003.006 | PowerShell Request to Replicate All AD Accounts<br>Sigma `060c3ef1-fd0a-4091-bf46-e7d625f60b73`<br>Events 4104 | Other DC logs | In product, unverified | — |
 
 ## Active Directory Certificate Services
@@ -78,8 +78,8 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Threat | How SLI sees it | Data needed | Status | Gap |
 | --- | --- | --- | --- | --- |
 | Certificate template changed<br>T1649 | Certificate template change<br>`security.events.chains`<br>Events 5136 | DC Security | Verified in the lab<br>2026-12-18, round 5<br>Template change, event 5136. | — |
-| Certificate issued | Event journal<br>`events.journal`<br>Events 4886, 4887 | CA Security | Partial | Delivery verified on 2026-12-18. Journal row fixed in #975/#978. Awaiting round 10. |
-| Certificate revoked | Event journal<br>`events.journal`<br>Events 4870 | CA Security | Partial | Delivery verified on 2026-12-18. Journal row fixed in #975/#978. Awaiting round 10. |
+| Certificate issued | Event journal<br>`events.journal`<br>Events 4886, 4887 | CA Security | Verified in the lab<br>2026-12-18, round 9<br>The event journal showed the certificate request and issuance (4886 and 4887) with the template name in both languages. | — |
+| Certificate revoked | Event journal<br>`events.journal`<br>Events 4870 | CA Security | Partial | In round 10 the journal showed event 4870 and the revocation reason, but the row still cut off the end of the serial number. |
 | ESC1 · Applicant chooses another identity<br>T1649 | AD State · ESC1 · Applicant-supplied subject<br>`adcs.esc1`<br>`msPKI-Certificate-Name-Flag`, `msPKI-Enrollment-Flag`, `msPKI-RA-Signature`, `pKIExtendedKeyUsage`, `nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
 | ESC2 · Certificate usable for any purpose<br>T1649 | AD State · ESC2 · Unrestricted certificate purposes<br>`adcs.esc2`<br>`pKIExtendedKeyUsage`, `nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
 | ESC3 · Enrolment on behalf of another user<br>T1649 | AD State · ESC3 · Enrollment agent certificate<br>`adcs.esc3`<br>`pKIExtendedKeyUsage`, `nTSecurityDescriptor`, `certificateTemplates` | AD snapshot | In product, unverified | — |
@@ -95,28 +95,28 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | --- | --- | --- | --- | --- |
 | New service on a DC<br>T1543.003 | New service on a domain controller<br>`security.dc_service_installed`<br>Events 4697, 7045 | DC Security, Other DC logs | In product, unverified | — |
 | New scheduled task on a DC<br>T1053.005 | New scheduled task on a domain controller<br>`security.dc_scheduled_task_created`<br>Events 4698 | DC Security | In product, unverified | — |
-| Audit policy changed<br>T1685 | Windows audit policy changed<br>`security.audit_controls_changed`<br>Events 4719 | DC Security | In product, unverified | — |
-| Audit settings removed<br>T1685 | Auditing was turned off on a computer<br>`qw.audit-disabled`<br>Events 4719 | DC Security | In product, unverified | — |
-| Security log cleared<br>T1685.005 | Security log cleared<br>`qw.security-log-cleared`<br>Sigma `d99b79d2-0a6f-4f46-ad8b-260b6e17f982`<br>Events 1102, 104<br>System 104 must name Security. | DC Security, Other DC logs | In product, unverified | — |
+| Audit policy changed<br>T1685 | Windows audit policy changed<br>`security.audit_controls_changed`<br>Events 4719 | DC Security | Verified in the lab<br>2026-12-15<br>SLI raised a high-severity problem for an audit policy change recorded in Windows event 4719. | — |
+| Audit settings removed<br>T1685 | Auditing was turned off on a computer<br>`qw.audit-disabled`<br>Events 4719 | DC Security | Verified in the lab<br>2026-12-15<br>When auditing was reduced, SLI raised a separate high-severity problem for weakened auditing from event 4719. | — |
+| Security log cleared<br>T1685.005 | Security log cleared<br>`qw.security-log-cleared`<br>Sigma `d99b79d2-0a6f-4f46-ad8b-260b6e17f982`<br>Events 1102, 104<br>System 104 must name Security. | DC Security, Other DC logs | Verified in the lab<br>2026-12-19<br>The Problems queue showed a Security log clearing problem with the initiator from Windows event 1102. | — |
 | SLI agent stopped or disabled<br>T1685 | The SLI agent was stopped or disabled<br>`qw.agent-tamper`<br>Events 7036, 7040, 7045, 4688, 4104 | DC Security, Other DC logs | In product, unverified | — |
 | SLI stops reporting after a dangerous event<br>T1685 | SLI delivery stopped after a dangerous event<br>`qw.agent-silenced`<br>Events 1102, 104, 4719, 4688, 4104<br>`heartbeat` | DC Security, Other DC logs | In product, unverified | — |
 | New ADWS client or burst of connections | New ADWS client on controller …<br>`qw.dc-adws-client`<br>Events 5156 | DC Security | In product, unverified | — |
-| Attempt to reset the recovery administrator password<br>T1098 | DSRM administrator password reset attempted<br>`qw.dc-dsrm-password`<br>Events 4794 | DC Security | In product, unverified | — |
-| Windows log other than Security cleared<br>T1685.005 | Windows event log cleared<br>`qw.dc-log-cleared`<br>Events 104 | Other DC logs | In product, unverified | — |
-| Scheduled task changed<br>T1053.005 | Scheduled task updated<br>`qw.dc-task-updated`<br>Events 4702 | DC Security | In product, unverified | — |
+| Attempt to reset the recovery administrator password<br>T1098 | DSRM administrator password reset attempted<br>`qw.dc-dsrm-password`<br>Events 4794 | DC Security | Verified in the lab<br>2026-12-14<br>A recovery administrator password reset attempt generated event 4794 and a high-severity problem on Home. | — |
+| Windows log other than Security cleared<br>T1685.005 | Windows event log cleared<br>`qw.dc-log-cleared`<br>Events 104 | Other DC logs | Verified in the lab<br>2026-12-14<br>Clearing the System log generated event 104 and a high-severity log clearing problem on Home. | — |
+| Scheduled task changed<br>T1053.005 | Scheduled task updated<br>`qw.dc-task-updated`<br>Events 4702 | DC Security | Verified in the lab<br>2026-12-19<br>The Problems queue combined 38 findings for scheduled task changes (4702) into one group. | — |
 | Security log full | Security log full<br>`qw.dc-security-log-full`<br>Events 1104 | DC Security | In product, unverified | — |
 | Event logging failed | Event logging service error<br>`qw.dc-eventlog-error`<br>Events 1108 | DC Security | In product, unverified | — |
 | Audit records lost | Audit records lost<br>`qw.dc-audit-loss`<br>Events 4612 | DC Security | In product, unverified | — |
 | Audit resumed after a failure | Recovery after audit failure<br>`qw.dc-audit-recovery`<br>Events 4621 | DC Security | In product, unverified | — |
-| Shutdown on audit failure disabled<br>T1685 | CrashOnAuditFail disabled<br>`qw.dc-audit-fail-disabled`<br>Events 4906 | DC Security | In product, unverified | — |
-| User right granted<br>T1098 | User right assigned<br>`qw.dc-right-assigned`<br>Events 4704 | DC Security | In product, unverified | — |
-| User right removed | User right removed<br>`qw.dc-right-removed`<br>Events 4705 | DC Security | In product, unverified | — |
+| Shutdown on audit failure disabled<br>T1685 | CrashOnAuditFail disabled<br>`qw.dc-audit-fail-disabled`<br>Events 4906 | DC Security | Verified in the lab<br>2026-12-14<br>Turning off shutdown on audit failure generated two 4906 events and a high-severity problem on Home. | — |
+| User right granted<br>T1098 | User right assigned<br>`qw.dc-right-assigned`<br>Events 4704 | DC Security | Verified in the lab<br>2026-12-15<br>Granting a user right generated event 4704 and a high-severity problem on Home. | — |
+| User right removed | User right removed<br>`qw.dc-right-removed`<br>Events 4705 | DC Security | Verified in the lab<br>2026-12-15<br>Revoking a user right generated event 4705 and a high-severity problem on Home. | — |
 | Trusted forest entry added<br>T1484.002 | Trusted forest entry added<br>`qw.dc-forest-entry-added`<br>Events 4865 | DC Security | In product, unverified | — |
 | Trusted forest entry removed<br>T1484.002 | Trusted forest entry removed<br>`qw.dc-forest-entry-removed`<br>Events 4866 | DC Security | In product, unverified | — |
 | Trusted forest entry changed<br>T1484.002 | Trusted forest entry changed<br>`qw.dc-forest-entry-changed`<br>Events 4867 | DC Security | In product, unverified | — |
-| Object auditing changed<br>T1685 | Object audit settings changed<br>`qw.dc-sacl-changed`<br>Events 4907 | DC Security | In product, unverified | — |
-| Per-user auditing changed<br>T1685 | Per-user audit policy changed<br>`qw.dc-user-audit-changed`<br>Events 4912 | DC Security | In product, unverified | — |
-| System time changed | System clock changed<br>`qw.dc-time-changed`<br>Events 4616 | DC Security | In product, unverified | — |
+| Object auditing changed<br>T1685 | Object audit settings changed<br>`qw.dc-sacl-changed`<br>Events 4907 | DC Security | Verified in the lab<br>2026-12-15<br>Changing folder auditing generated two 4907 events and two high-severity problems on Home. | — |
+| Per-user auditing changed<br>T1685 | Per-user audit policy changed<br>`qw.dc-user-audit-changed`<br>Events 4912 | DC Security | Verified in the lab<br>2026-12-14<br>Changing per-user audit settings generated two 4912 events and a high-severity problem on Home. | — |
+| System time changed | System clock changed<br>`qw.dc-time-changed`<br>Events 4616 | DC Security | Verified in the lab<br>2026-12-14<br>Changing the controller clock generated four 4616 events and a high-severity problem on Home. | — |
 | Scheduled Task with Signs of Kapeka<br>T1053.005 | Scheduled Task with Signs of Kapeka<br>Sigma `6c130acd-0adb-4545-bcc4-2e85d0883c9a`<br>Events 4698 | DC Security | In product, unverified | — |
 
 ## Exploits and weak settings
@@ -128,9 +128,9 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Print Spooler running on a DC | Print Spooler is running on a domain controller<br>`dc.spooler`<br>Events 7036, 7040 | Other DC logs | Partial | Only a recorded state transition establishes the last state. A startup type change alone does not show whether the service is running. |
 | Missing DC security update | Domain controller security updates<br>`dc.security_updates`<br>`dc_patch` | AD snapshot | Verified in the lab<br>2026-12-18<br>Stand, missing November update. | — |
 | Weak AD settings across domain controllers | Verified AD settings score<br>`ad-controls-v1`<br>`domain_posture`, `domain_health` | AD snapshot | Verified in the lab<br>2026-12-18, round 4<br>Score on two DCs. | — |
-| LDAP signing not required | LDAP signing requirement<br>`domain.ldap_signing`<br>`ldap_signing_requirement` | AD snapshot | In product, unverified | — |
-| LDAP channel binding not enforced | LDAP channel binding requirement<br>`domain.ldap_channel_binding`<br>`ldap_channel_binding_requirement` | AD snapshot | In product, unverified | — |
-| Unprotected LDAP binds | LDAP audit<br>`ad.infrastructure`, `events.journal`<br>Events 2887, 2889<br>2887 in the journal, 2889 in the LDAP audit. | Other DC logs | In product, unverified | — |
+| LDAP signing not required | LDAP signing requirement<br>`domain.ldap_signing`<br>`ldap_signing_requirement` | AD snapshot | Verified in the lab<br>2026-12-18, round 4<br>The AD snapshot showed that LDAP signing was optional, and Home marked the signing check as failed. | — |
+| LDAP channel binding not enforced | LDAP channel binding requirement<br>`domain.ldap_channel_binding`<br>`ldap_channel_binding_requirement` | AD snapshot | Verified in the lab<br>2026-12-18, round 4<br>With no channel binding setting on either controller running build 20348, Home applied the default of never and failed the LDAP channel binding check. | — |
+| Unprotected LDAP binds | LDAP audit<br>`ad.infrastructure`, `events.journal`<br>Events 2887, 2889<br>2887 in the journal, 2889 in the LDAP audit. | Other DC logs | Verified in the lab<br>2026-12-15<br>An unprotected LDAP bind generated event 2889, which appeared in the SLI event journal. | — |
 | Missing or invalid LDAP channel binding | LDAP audit<br>`ad.infrastructure`<br>Events 3039, 3074, 3075 | Other DC logs | In product, unverified | — |
 | SMB signing not required | Group policies<br>`ad.gpo.v2`<br>`RequireSecuritySignature` | AD snapshot | Partial | GPO values only. No check of effective SMB signing on each host. |
 | DC fails to advertise its services | Controller advertising<br>`dc.advertising`<br>`advertising_state` | AD snapshot | In product, unverified | — |
@@ -138,7 +138,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Required DC service unavailable | Required services<br>`dc.services`<br>`services_state` | AD snapshot | In product, unverified | — |
 | SYSVOL unavailable | Group Policy share<br>`dc.sysvol`<br>`sysvol_state` | AD snapshot | In product, unverified | — |
 | NETLOGON unavailable | Sign-in scripts share<br>`dc.netlogon`<br>`netlogon_state` | AD snapshot | In product, unverified | — |
-| DC DNS failure | DNS<br>`dc.dns`<br>`dns_state` | AD snapshot | In product, unverified | — |
+| DC DNS failure | DNS<br>`dc.dns`<br>`dns_state` | AD snapshot | Verified in the lab<br>2026-12-18<br>The AD snapshot recorded a DNS failure on a controller, and the DNS check failed in the domain score on Home. | — |
 | DC replication failure | Replication state<br>`dc.replication`<br>`replication_state` | AD snapshot | Partial | This check only identifies domains with one DC. Link checks show failures. |
 | Unhealthy replication link | Replication state<br>`replication.state`<br>`replication_state` | AD snapshot | In product, unverified | — |
 | Last replication failed | Last replication result code<br>`replication.result_code`<br>`last_replication_result` | AD snapshot | In product, unverified | — |
@@ -184,7 +184,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Computer recently joined the domain | New domain computers<br>`computers.new_computer`<br>`whenCreated` | AD snapshot | In product, unverified | — |
 | Local administrator password overdue for rotation | LAPS password overdue<br>`computers.laps`, `computer.laps_expired`<br>`msLAPS-PasswordExpirationTime`, `ms-Mcs-AdmPwdExpirationTime` | AD snapshot | In product, unverified | — |
 | No LAPS expiry metadata | Review LAPS deployment<br>`ad_hardening.laps`<br>`msLAPS-PasswordExpirationTime`, `ms-Mcs-AdmPwdExpirationTime` | AD snapshot | In product, unverified | — |
-| Enabled computer without an SLI agent | Enabled computers without an SLI agent<br>`computers.no_sli_agent`<br>`userAccountControl`, `sli_agent` | AD snapshot | In product, unverified | — |
+| Enabled computer without an SLI agent | Enabled computers without an SLI agent<br>`computers.no_sli_agent`<br>`userAccountControl`, `sli_agent` | AD snapshot | Verified in the lab<br>2026-12-19<br>Of 43 enabled computers in the AD snapshot, only one matched an agent and the Computers check flagged the other 42. | — |
 | Enabled computer inactive for over 90 days | Enabled computer inactive over 90 days<br>`computers.inactive_enabled`, `computer.stale_activity`<br>`lastLogonTimestamp`, `userAccountControl` | AD snapshot | In product, unverified | — |
 | Computer password older than 60 days | Machine password older than 60 days<br>`computers.old_machine_password`<br>`pwdLastSet` | AD snapshot | In product, unverified | — |
 | Password expired | Expired password<br>`user.password_expired`<br>`msDS-UserPasswordExpiryTimeComputed` | AD snapshot | In product, unverified | — |
@@ -197,7 +197,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Threat | How SLI sees it | Data needed | Status | Gap |
 | --- | --- | --- | --- | --- |
 | File access and changes on a DC share | File actions<br>`file-audit.actions`<br>Events 4656, 4663, 4658, 4660, 5145 | File server | Verified in the lab<br>2026-12-18, round 7<br>Full file audit lifecycle on a DC. | — |
-| File permissions changed<br>T1222.001 | Permission changes<br>`file-audit.permission-changes`<br>Events 4670 | File server | In product, unverified | — |
+| File permissions changed<br>T1222.001 | Permission changes<br>`file-audit.permission-changes`<br>Events 4670 | File server | Verified in the lab<br>2026-12-18, round 7<br>Granting and revoking read access to a file produced two 4670 events, both listed in the Permission changes report. | — |
 | Everyone can write to a folder | Write permissions granted to a broad group<br>`qw.file-acl-broad-write`<br>`DACL` | File server | In product, unverified | — |
 | Decoy file accessed | Decoy file touched<br>`qw.file-decoy`<br>Events 4663 | File server | In product, unverified | — |
 | Mass file reads or access checks<br>T1039 | Mass file reads or read access checks<br>`qw.mass-file-read`<br>Events 4663 | File server | In product, unverified | — |
@@ -229,7 +229,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Device installation blocked | PnP / USB device installation restricted<br>`pnp_device_blocked`<br>Events 6423 | Workstation | In product, unverified | — |
 | Outlook uses legacy authentication | Legacy Outlook NTLM / Basic auth detected<br>`outlook_ntlm_auth`<br>Events 4020, 4021 | Workstation | In product, unverified | — |
 | Insecure SMB connection rejected | SMB client insecure connection rejected<br>`smb_client_rejected`<br>Events 31017 | Workstation | In product, unverified | — |
-| Audited folder access or permission change | Audited folder access or ACL change<br>`folder_audit_access`<br>Events 4660, 4663, 4670 | Workstation | In product, unverified | — |
+| Audited folder access or permission change | Audited folder access or ACL change<br>`folder_audit_access`<br>Events 4660, 4663, 4670 | Workstation | Partial | The workstation report showed file access and permission changes, but SLI lost deletion event 4660 when it arrived in a different batch from event 4663. |
 | Defender disabled or changed | Windows Defender protection disabled or modified<br>`defender_tampered`<br>Events 5001, 5007 | Workstation | In product, unverified | — |
 | Process launched from an unusual path | Process launch in user profile or non-standard path<br>`C04`<br>`suspicious_process`<br>Events 4688<br>The Threats tab groups by event ID. Check C04 evaluates the path. | Workstation | In product, unverified | — |
 | New local administrator | Member added to local privileged group<br>`C02`<br>`local_admin_added`<br>Events 4732<br>The Threats tab groups by event ID. Check C02 evaluates membership. | Workstation | In product, unverified | — |

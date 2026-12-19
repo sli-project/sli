@@ -15,6 +15,86 @@ namespace Sli.Server.Tests.Reporting;
 public sealed partial class ProblemQueuePagingTests
 {
     [Fact]
+    public async Task QueueSearchAndTrendUsePublishedTitlesAndTypedPasswordSources()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(db, ct);
+        await PostCollectionPostgres.Sql(db, """
+            update findings set last_seen_utc=(now()-interval '10 days')::text;
+            update findings set rule_code=case id when 1 then 'semantic.qw.dc-task-updated'
+                when 2 then 'semantic.qw.security-log-cleared' else 'semantic.qw.password-brute-force' end,
+                target='operator-'||id,source=case when id=4 then '192.0.2.44' else 'dc01' end,
+                last_seen_utc=(now()-interval '1 hour')::text where id<=5;
+            insert into storage_v2_entity_type(value) values('ad_user'),('ad_computer') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select v.id,t.id,v.label,v.label,d.id,sha256(v.label::bytea)
+            from (values(511,'ad_user','station-5'),(512,'ad_computer','operator-5'),
+                (513,'ad_user','operator-3'),(514,'ad_computer','operator-3')) v(id,kind,label)
+            join storage_v2_entity_type t on t.value=v.kind cross join domains d where d.fqdn='example.test';
+            """, ct);
+        // Model the stored projection after publication, including malformed legacy values.
+        await PostCollectionPostgres.Sql(db, """
+            update problem_queue_rows set password_facts=jsonb_build_object('version',1,'account',target,
+                'workstation','station-'||id,'attempts',3794-id),
+                password_aliases=case id when 3 then '{"addresses":["192.0.2.33"],"accounts":["alias-user"]}'::jsonb
+                    when 4 then '{"addresses":null,"accounts":null}'::jsonb
+                    else '{"addresses":"192.0.2.55","accounts":42}'::jsonb end
+            where id between 3 and 5;
+            """, ct);
+        var access = ProblemLifecycleTests.Access("security.queue");
+        var now = DateTimeOffset.UtcNow;
+        var window = new HomeWindow(now.AddDays(-1), now);
+        var repository = new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System);
+        var reader = new SecurityProblemsReader(repository, new NoEvidence());
+        async Task<JsonArray> Queue(string? q = null, string language = "en", int? id = null, bool fold = true)
+        {
+            var filters = new JsonObject { ["queue_view"] = "open", ["time_from"] = HomeWindow.Iso(window.From),
+                ["time_to"] = HomeWindow.Iso(window.To), ["fold"] = fold ? "true" : "false" };
+            if (q is not null) filters["q"] = q;
+            if (id.HasValue) filters["id"] = id.ToString();
+            var result = await reader.QueryAsync(Context(filters) with { Access = access.Decision, DomainIds = [1],
+                Language = language, FieldAccess = fields => access.Fields(fields.ToArray()) }, ct);
+            return result["items"]!.AsArray();
+        }
+        foreach (var (rule, en, ru) in new[] {
+            ("semantic.qw.dc-task-updated", "Scheduled task updated", "Изменено задание планировщика"),
+            ("semantic.qw.security-log-cleared", "Security log cleared", "Журнал безопасности очищен") })
+        {
+            var expected = Assert.Single(await Queue(rule))!["id"]!.ToString();
+            Assert.Equal(expected, Assert.Single(await Queue(en))!["id"]!.ToString());
+            Assert.Equal(expected, Assert.Single(await Queue(ru, "ru"))!["id"]!.ToString());
+        }
+        Assert.Empty(await Queue("192.0.2.55"));
+        foreach (string q in new[] { "192.0.2.33", "alias-user" })
+            Assert.Equal("3", Assert.Single(await Queue(q))!["id"]!.ToString());
+        foreach (bool fold in new[] { true, false })
+        {
+            var items = await Queue(fold: fold);
+            var trend = await repository.TrendAsync(new HomeSummaryQuery("v5", 1, "UTC", "custom", now, window, window, window, true)
+                { Section = "trend", FoldTrend = fold, Language = "en" }, access, ct);
+            foreach (var (id, name) in new[] { (3, "192.0.2.33"), (4, "192.0.2.44"), (5, "station-5") })
+            {
+                var item = Assert.Single(items, row => row!["id"]!.GetValue<long>() == id)!;
+                Assert.Equal(name, item["entity_text"]!.ToString());
+                Assert.Equal(item["queue_attack"]!["event_count"]!.ToString(),
+                    Assert.Single(trend["top_objects"]!.AsArray(), row => row!["name"]!.ToString() == name)!["events"]!.ToString());
+            }
+        }
+        var station = Assert.Single(await Queue(id: 5))!["queue_links"]!.AsArray();
+        Assert.DoesNotContain(station, link => link!["label"]!.ToString() is "station-5" or "operator-5");
+        var account = Assert.Single(await Queue(id: 3))!["queue_links"]!.AsArray();
+        Assert.Equal("513", Assert.Single(account, link => link!["label"]!.ToString() == "operator-3")!["entity_id"]!.ToString());
+        access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic"]);
+        Assert.Empty(await Queue("192.0.2.33"));
+        var restricted = Assert.Single(await Queue("alias-user"))!;
+        Assert.Null(restricted["queue_attack"]!["addresses"]);
+        Assert.NotEqual("192.0.2.33", restricted["entity_text"]?.ToString());
+    }
+
+    [Fact]
     public async Task QueueFiltersPublishedActorsSourcesAndActivityAcrossPages()
     {
         var ct = TestContext.Current.CancellationToken;

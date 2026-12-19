@@ -82,8 +82,7 @@ function CollectionDetails({ station }: { station: Station }) {
     <section><h2>{t("workstations.workspace.profile")}</h2>
       {station.profile.state !== "supported" ? <p className="sli-workstations__local-state">{t(`workstations.workspace.profile_${station.profile.state}`)}</p> : null}
       {events.length ? <DataTable caption={t("workstations.workspace.profile_events")} rows={events} rowKey={row => String(row.code)} compact density="compact" stickyHeader={false} showFooter={false}
-        columns={[{ key: "code", label: t("workstations.workspace.event_code"), value: row => row.code, width: "6rem" },
-          { key: "operation", label: t("workstations.workspace.operation"), value: row => Object.hasOwn(profileChannel, row.code)
+        columns={[{ key: "operation", label: t("workstations.workspace.operation"), value: row => Object.hasOwn(profileChannel, row.code)
             ? t(`workstations.workspace.event_${row.code}` as MessageKey) : t("workstations.workspace.unknown_event") },
           { key: "channel", label: t("workstations.workspace.channel"), value: row => row.channel }]}/> : null}
       {station.profile.channels.length ? <p className="sli-workstations__local-state">{t("workstations.workspace.channels")}: {station.profile.channels.join(" · ")}</p> : null}
@@ -272,7 +271,7 @@ export function WorkstationWorkspace({ definition, stationId, initialStation, se
         event.code !== "4663" && event.file.action, event.file.path ?? "—",
         !event.file.path && event.file.handle && t("workstations.workspace.file_handle") + " " + event.file.handle,
       ].filter(Boolean).join(" · ")}</small>
-        : <small>{[event.code, event.deviceClass && deviceClassLabel(event.deviceClass), event.parentImagePath && t("workstations.workspace.parent_process_value", {
+        : <small>{[event.deviceClass && deviceClassLabel(event.deviceClass), event.parentImagePath && t("workstations.workspace.parent_process_value", {
         name: fileName(event.parentImagePath) ?? event.parentImagePath,
       })].filter(Boolean).join(" · ")}</small>}
       {event.commandLine ? <span className="sli-ds-table__cell-line"><small title={event.commandLine}>{event.commandLine}</small></span> : null}</span> },

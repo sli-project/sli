@@ -302,6 +302,7 @@ export interface SoftwareChangeRow {
   new_version?: string | null;
   publisher?: string | null;
   scope?: string | null;
+  profile_name?: string | null;
   observed_at_utc?: string | null;
 }
 

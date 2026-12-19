@@ -11,6 +11,27 @@ namespace Sli.Server.Tests.InstallationSetup;
 public sealed class SetupAgentCollectionTests
 {
     [Fact]
+    public void Setup_keeps_online_workstations_without_dc_sources_and_separates_snapshot_period_from_import_grace()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var agents = Agents();
+        agents[0]!["assigned_modules"]!.AsArray().Add(O("""
+            {"module_id":"sli.ad-snapshot","enabled":true,"config":{"schedule":{"hours":[0,6,12,18]}}}
+            """));
+        agents.Add(new JsonObject {
+            ["id"] = "agent-2", ["host_id"] = "host-2", ["machine_role"] = "workstation",
+            ["status"] = "active", ["last_seen"] = now.ToString("O"), ["assigned_modules"] = new JsonArray()
+        });
+        var health = SetupCollectionHealth.View(agents, Streams(), now.AddSeconds(1));
+        var online = health["items"]!.AsArray().Where(a => T(a!["connection"]) == "online");
+        Assert.Equal(["host-1", "host-2"], online.Select(a => T(a!["host_id"])).Order());
+        Assert.Equal(1, health["connected_domain_controllers"]!.GetValue<int>());
+        var snapshot = online.Single(a => T(a!["id"]) == "agent-1")!["modules"]![1]!["channels"]![0]!;
+        Assert.Equal(21600L, snapshot["snapshot_period_seconds"]!.GetValue<long>());
+        Assert.Equal(22800L, snapshot["budget_seconds"]!.GetValue<long>());
+    }
+
+    [Fact]
     public void Explicit_dc_channels_get_independent_stream_checks_without_changing_legacy_defaults()
     {
         var now = DateTimeOffset.Parse(Stamp);

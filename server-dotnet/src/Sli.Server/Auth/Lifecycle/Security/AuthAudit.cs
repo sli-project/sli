@@ -66,6 +66,7 @@ public sealed class AuthAudit(IPostgresConnectionFactory connections) : IAuthAud
             id = reader.GetInt64(0);
             created = reader.GetDateTime(1);
         }
+        await ActionJournal.AuthAsync(transaction, auditEvent, ct);
         await MirrorAsync(transaction, id, created, auditEvent with { Action = action, Outcome = outcome }, ct, writeEnabled);
     }
 

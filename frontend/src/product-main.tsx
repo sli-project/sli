@@ -18,6 +18,7 @@ import { AD_STATE_LEGACY_ROUTE } from "./app/report-labels";
 import { ReportsCatalogPage } from "./app/reports-catalog";
 import { ReportViewerPage } from "./app/report-viewer";
 import { ReportRenderer } from "./app/report-v2/ReportRenderer";
+import { ActionJournalPage } from "./app/admin/action-journal";
 import { AccessCenterPage, AccessRequestsPage, AccessUserPage } from "./app/admin/access";
 import { AgentsPage } from "./app/admin/agents";
 import { AdminPage } from "./app/admin/admin";
@@ -89,6 +90,7 @@ const securityEventsReport = createRoute({ getParentRoute: () => rootRoute, path
 const search = createRoute({ getParentRoute: () => rootRoute, path: objectSearchPath, component: ObjectsPage });
 const objects = createRoute({ getParentRoute: () => rootRoute, path: "/objects", beforeLoad: ({ location }) => navigationBeforeLoad(location) });
 const objectDetail = createRoute({ getParentRoute: () => rootRoute, path: "/objects/$objectType/$objectId", beforeLoad: ({ params, location }) => { throw redirect(objectRouteRedirect(params.objectId, location.search as Record<string, unknown>)); } });
+const actionJournal = createRoute({ getParentRoute: () => rootRoute, path: "/action-journal", component: ActionJournalPage });
 const access = createRoute({ getParentRoute: () => rootRoute, path: "/access", component: AccessCenterPage });
 const accessCenter = createRoute({ getParentRoute: () => rootRoute, path: "/access-center", beforeLoad: ({ location }) => navigationBeforeLoad(location) });
 const accessUser = createRoute({ getParentRoute: () => rootRoute, path: "/access-user", component: AccessUserPage });
@@ -114,7 +116,7 @@ const agents = createRoute({ getParentRoute: () => rootRoute, path: "/agents", c
 const agentCard = createRoute({ getParentRoute: () => agents, path: "$agentId" });
 const admin = createRoute({ getParentRoute: () => rootRoute, path: "/admin", component: AdminPage });
 const uiKit = createRoute({ getParentRoute: () => rootRoute, path: "/ui-kit", component: lazyRouteComponent(() => import("./app/UiKitPage"), "UiKitPage") });
-const router = createRouter({ routeTree: rootRoute.addChildren([overview, legacyOverview, reports, workstations, adReportLegacy, reportData, problems, adReport, usersReport, usersV2Report, computersReport, computersV5Report, computersV6Report, whatWhereWhenReport, gpoReport, gpoV2Report, privilegedReport, vpnReport, vpnConnections, securityEventsReport, reportV2, pluginUi, search, objects, objectDetail, access, accessCenter, accessUser, accessRequests, reportStudio, reportManagement, reportEditor, reportBuilder, events, eventDetail, investigations, cases, investigationCase, scenarios, entities, entityDetail, operations, sourceDetail, projectReadiness, settings, platformSettings, accountRegistries, adAccounts, notifications, plugins, setup, agents.addChildren([agentCard]), admin, ...createAdminPlaceholderRoutes(rootRoute), uiKit]), basepath: "/app", parseSearch: parseShellSearch, stringifySearch: stringifyShellSearch });
+const router = createRouter({ routeTree: rootRoute.addChildren([overview, legacyOverview, reports, workstations, adReportLegacy, reportData, problems, adReport, usersReport, usersV2Report, computersReport, computersV5Report, computersV6Report, whatWhereWhenReport, gpoReport, gpoV2Report, privilegedReport, vpnReport, vpnConnections, securityEventsReport, reportV2, pluginUi, search, objects, objectDetail, actionJournal, access, accessCenter, accessUser, accessRequests, reportStudio, reportManagement, reportEditor, reportBuilder, events, eventDetail, investigations, cases, investigationCase, scenarios, entities, entityDetail, operations, sourceDetail, projectReadiness, settings, platformSettings, accountRegistries, adAccounts, notifications, plugins, setup, agents.addChildren([agentCard]), admin, ...createAdminPlaceholderRoutes(rootRoute), uiKit]), basepath: "/app", parseSearch: parseShellSearch, stringifySearch: stringifyShellSearch });
 declare module "@tanstack/react-router" { interface Register { router: typeof router } }
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: shouldRetryQuery } } });
 createRoot(document.getElementById("root")!).render(<React.StrictMode><QueryClientProvider client={queryClient}><RouterProvider router={router} /></QueryClientProvider></React.StrictMode>);
