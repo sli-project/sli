@@ -44,6 +44,10 @@ internal static partial class JournalPage
          and h.method->>'$provider'='Microsoft-Windows-Security-Auditing') is not true
         """;
     private const string NativeSecurity = "channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'";
+    // An exact code of a system event (7045, 7040) must find it. Computer and service logons
+    // keep their own view, so an authentication code still counts them separately.
+    private static bool ShowsService(JournalOptions options) =>
+        options.EventCode is { } code && !Views["authentication"].Contains(code);
     private static readonly long[] GroupChanges = [4727, 4728, 4729, 4730, 4731, 4732, 4733, 4734, 4735, 4737, 4754, 4755, 4756, 4757, 4758, 4764, 4704, 4705];
     private static readonly long[] Audit = [1100, 1102, 4616, 4719, 4902, 4904, 4905, 4906, 4907, 4912];
 
@@ -1035,7 +1039,7 @@ internal static partial class JournalPage
         string serviceColumn = pairActions && !validationSummary ? "action_service" : "journal_service";
         string categoryWhere = options.View switch
         {
-            "all" when options.Before is null && options.Finding is null && search.Length == 0 => $"where not {serviceColumn}",
+            "all" when options.Before is null && options.Finding is null && !ShowsService(options) && search.Length == 0 => $"where not {serviceColumn}",
             "authentication" => $"where journal_category='authentication' and not {serviceColumn}",
             "failures" => "where " + Failure,
             "service" => $"where {serviceColumn}",
@@ -1310,7 +1314,7 @@ internal static partial class JournalPage
                 population = "period_counts";
             }
             // Counts cover the admitted candidates before grouping or applying the page cursor.
-            string all = options.Finding is null && search.Length == 0 ? $"not {serviceColumn}" : "true";
+            string all = options.Finding is null && !ShowsService(options) && search.Length == 0 ? $"not {serviceColumn}" : "true";
             var predicates = Views.Keys.ToDictionary(key => key, key => $"journal_category='{key}'");
             predicates["all"] = all;
             predicates["authentication"] += $" and not {serviceColumn}";
@@ -1625,10 +1629,16 @@ internal static partial class JournalPage
                     && storedRow.Number("event_id") is 7035 or 7036 or 7040 or 7045;
                 if (!serviceChange)
                 {
-                    item["journal_account"] = JsonValue.Create(EventDetailProjection.DisplayName(storedRow.Text("journal_account")));
+                    string? account = storedRow.Text("journal_account");
+                    bool userAudit = storedRow.Number("event_id") == 4912 && storedRow.Text("channel") == "Security"
+                        && storedRow.Text("provider_name") == "Microsoft-Windows-Security-Auditing";
+                    item["journal_account"] = EventDetailProjection.DisplayName(account)
+                        ?? (userAudit && account is not null ? ProblemRepository.Sid(account) : null);
                     if (!grouped) item["journal_reported_account"] = JsonValue.Create(EventDetailProjection.DisplayName(storedRow.Text("journal_reported_account")));
                 }
-                item["journal_initiator"] = JsonValue.Create(EventDetailProjection.DisplayName(row.Text("journal_initiator")));
+                string? initiator = row.Text("journal_initiator");
+                item["journal_initiator"] = EventDetailProjection.DisplayName(initiator)
+                    ?? (initiator is not null ? ProblemRepository.Sid(initiator) : null);
                 item["journal_address"] = row[pairedRows ? "action_address" : "journal_address"]?.DeepClone();
                 item["journal_workstation"] = JsonValue.Create(EventDetailProjection.DisplayName(row.Text(pairedRows ? "action_workstation" : "journal_workstation")));
                 item["logon_type"] = storedRow["journal_logon_type"]?.DeepClone();
@@ -2405,16 +2415,20 @@ internal static partial class JournalPage
                     when 4672 then coalesce(principals.subject_name,principals.target_name,principals.actor)
                     when 4776 then case when principals.actor is null or principals.actor=principals.target_sid
                         then coalesce(principals.target_name,principals.actor) else principals.actor end
+                    when 4739 then coalesce((select left(d.fqdn,256) from domains d where d.id=event.domain_id),
+                        {Field("TargetDomainName")})
+                    when 4616 then origin.computer
+                    when 4719 then null
+                    when 4912 then coalesce(principals.target_name,principals.target_sid,principals.target)
                     when 4870 then left({Clean("event.fields->>'Requester'")},256)
                     when 4886 then left({Clean("event.fields->>'Requester'")},256)
                     when 4887 then left({Clean("event.fields->>'Requester'")},256)
                     when 4898 then null
                     {processAccount}
-                    else coalesce(principals.target_name,principals.target,principals.subject_name,principals.actor)
+                    else coalesce(principals.target_name,principals.target,principals.target_sid)
                     end as account,
-                    case when native.native_code in (4672,4776) then null
-                         when native.native_code in (4624,4625) then principals.subject_name
-                         else coalesce(principals.subject_name,principals.actor) end as initiator,
+                    case when native.native_code in (4624,4625,4776) then coalesce(principals.subject_name,principals.subject_sid)
+                         else coalesce(principals.subject_name,principals.subject_sid,principals.actor) end as initiator,
                     case when native.native_code in (4870,4886,4887,4898) then null
                          when native.native_code=4672 then coalesce(principals.subject_sid,
                              case when principals.subject_name is null then principals.target_sid end)
@@ -2425,8 +2439,7 @@ internal static partial class JournalPage
                 offset 0
             ) roles
             cross join lateral (
-                select roles.account,case when native.native_code=4688 or lower(roles.initiator) is distinct from lower(roles.account)
-                    then roles.initiator end as initiator,
+                select roles.account,roles.initiator,
                        coalesce(roles.named_sid,case when native.native_code in (4624,4625,4672,4776)
                            and principals.actor ~* '^S-1-[0-9]+(-[0-9]+)+$' and principals.actor<>'S-1-0-0' then principals.actor end) as account_sid
             ) subjects

@@ -43,20 +43,29 @@ internal static class EventListProjection
         using var stream=typeof(EventListProjection).Assembly.GetManifestResourceStream("Sli.Server.Access.Administration.server."+language+".json")!;
         return JsonSerializer.Deserialize<Dictionary<string,string>>(stream)!;
     }
+    // Title entries also cover admitted storage definitions without a risk catalog card.
+    // Keep the full source identity: NTLM and AppLocker share numeric event IDs.
+    static readonly Lazy<Dictionary<string,string>> Titles = new(() => English.Value.Keys
+        .Where(key => key.StartsWith("events.semantic.", StringComparison.Ordinal) && key.EndsWith(".title", StringComparison.Ordinal))
+        .ToDictionary(key => key, StringComparer.OrdinalIgnoreCase));
+
+    internal static (string English, string Russian)? LocalizedTitle(JsonObject row)
+    {
+        string channel = Text(row["channel"]).Trim(), provider = Text(row["provider_name"]).Trim();
+        if (channel.Length == 0 || provider.Length == 0 || channel.Contains(':') || provider.Contains(':')
+            || !int.TryParse(Text(row["event_id"]), NumberStyles.None, CultureInfo.InvariantCulture, out int id)) return null;
+        if (Titles.Value.TryGetValue($"events.semantic.{channel}:{provider}:{id}.title", out var code)
+            && Russian.Value.TryGetValue(code, out var russian))
+            return (English.Value[code], russian);
+        return null;
+    }
+
     internal static string Label(JsonObject row,string language="ru")
     {
-        var messages=language.Trim().Equals("en",StringComparison.OrdinalIgnoreCase)?English.Value:Russian.Value;
-        var entry=Entry(row);
-        // A numeric Event ID cannot supply semantics without an exact source identity.
-        if(entry is not null && Text(row["channel"]).Trim().Length>0 && Text(row["provider_name"]).Trim().Length>0 &&
-            Text(entry["channel"]).Equals(Text(row["channel"]).Trim(),StringComparison.OrdinalIgnoreCase) &&
-            Text(entry["provider_name"]).Equals(Text(row["provider_name"]).Trim(),StringComparison.OrdinalIgnoreCase))
-        {
-            string code="events.semantic."+Text(entry["channel"])+":"+Text(entry["provider_name"])+":"+Text(entry["event_id"])+".title";
-            if(messages.TryGetValue(code,out string? title)) return title;
-            if(!ReferenceEquals(messages,English.Value)) return Text(entry["title"]);
-        }
-        return messages["events.unknown_type"];
+        bool english = language.Trim().Equals("en", StringComparison.OrdinalIgnoreCase);
+        if (LocalizedTitle(row) is { } title) return english ? title.English : title.Russian;
+        if (!english && ExactTitleEntry(row) is { } entry) return Text(entry["title"]);
+        return (english ? English.Value : Russian.Value)["events.unknown_type"];
     }
     internal static JsonObject Summary(JsonObject row)
     {
