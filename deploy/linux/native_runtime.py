@@ -516,6 +516,24 @@ def application_unit(config, service, spec, apps, *, dotnet=False):
     return body
 
 
+# Shipped in the sli package itself (relative to /usr/lib/systemd/system), so a
+# fresh setup finds them before configure and must recognise them as its own.
+PACKAGE_UNITS = {
+    "sli-dotnet.target.d/50-update.conf": "[Unit]\nWants=sli-upgrade.path sli-upgrade.timer\n",
+    # The coordinator must outlive the application target it is replacing.
+    "sli-upgrade.service": (
+        "[Unit]\nDescription=Check or install the signed SLI update\n"
+        "[Service]\nType=oneshot\nUser=root\nStateDirectory=sli-upgrade\n"
+        "TimeoutStartSec=infinity\nExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_update.py\n"),
+    "sli-upgrade.path": (
+        "[Unit]\nDescription=SLI update request\nPartOf=sli-dotnet.target\n"
+        "[Path]\nPathExists=/run/sli/api/upgrade.json\nUnit=sli-upgrade.service\n"),
+    "sli-upgrade.timer": (
+        "[Unit]\nDescription=Daily SLI repository check\nPartOf=sli-dotnet.target\n"
+        "[Timer]\nOnActiveSec=1min\nOnCalendar=*-*-* 04:00:00\nPersistent=true\nUnit=sli-upgrade.service\n"),
+}
+
+
 def units(config):
     db = " ".join(DATABASES)
     result = {
