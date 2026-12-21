@@ -45,9 +45,14 @@ it("inserts at the selection, keeps separate language drafts and saves only the 
     JSON.stringify({ kind, language: "en", body: input.value }) === init.body)).toBe(true);
 });
 
-it("renders the real preview as text with only Open and drops it on an empty kind", async () => {
+it("renders the real preview as text with inert actions and a live link and drops it on an empty kind", async () => {
   expect((await screen.findByText("<b>Literal</b>")).querySelector("b")).toBeNull();
   expect(screen.getByRole("link", { name: "Open" }).getAttribute("href")).toBe("/app/report/security.problems?id=42");
+  for (const name of ["Take ownership", "Postpone 1 h", "This is normal"])
+    expect(screen.getByRole<HTMLButtonElement>("button", { name }).disabled).toBe(true);
+  fireEvent.click(screen.getByText("RU"));
+  expect(await screen.findByRole("button", { name: "Взял в работу" })).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Открыть" })).toBeTruthy();
   expect(screen.getByText(/Preview · latest problem/)).toBeTruthy();
   fireEvent.click(screen.getByText(t("notify.kind.agent_offline")));
   expect(await screen.findByText(t("notify.noPreview"))).toBeTruthy();

@@ -30,7 +30,7 @@ public sealed class NotificationSetupBot : INotificationSetupBot
     }
     public async Task<JsonNode> RequestAsync(string token, string method, JsonObject values, string proxy, CancellationToken ct)
     {
-        if (method is not ("getMe" or "getUpdates" or "sendMessage" or "answerCallbackQuery"))
+        if (method is not ("getMe" or "getUpdates" or "sendMessage" or "answerCallbackQuery" or "editMessageText"))
             throw NotificationException.Setup("telegram_setup_failed");
         try
         {

@@ -3,6 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiResponseError } from "../../api/client";
 import { Button, StateView } from "../../design-system";
 import { getLocale, t } from "../../i18n";
+import { en } from "../../i18n/en";
+import { ru } from "../../i18n/ru";
 import { formatDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
 import { catalogLabel, requestRules, ruleError, type Catalog, type Template } from "./notifications-rule-model";
@@ -118,6 +120,8 @@ function Bubble({ kind, language, body }: Template) {
     <Button onClick={() => void preview.refetch()}>{t("state.retry")}</Button></div>;
   const message = preview.data.preview;
   if (!message) return <div role="status">{t("notify.noPreview")}</div>;
+  const labels = language === "en" ? en : ru;
+  const problem = message.link.startsWith("/app/report/security.problems?");
   const [first, ...lines] = message.text.split("\n");
   return <section style={{ display: "grid", gap: "var(--sli-space-2)", minWidth: 0 }}>
     <h3 className="sli-ds-muted" style={{ margin: 0, fontSize: "var(--sli-text-sm)" }}>{t("notify.templatePreview", {
@@ -129,8 +133,13 @@ function Bubble({ kind, language, body }: Template) {
         <div style={{ whiteSpace: "pre-wrap" }}><strong>{first}</strong>{lines.length ? "\n" + lines.join("\n") : null}</div>
         <div className="sli-ds-muted" style={{ textAlign: "right", fontSize: "var(--sli-text-xs)" }}>
           {formatDateTime(message.time, timeZone, { timeOnly: true })}</div>
-        <a className="sli-ds-button" style={{ display: "flex", background: "var(--sli-accent-soft)" }}
-          href={message.link} target="_blank" rel="noreferrer">{t("notify.templateOpen")}</a>
+        <div lang={language} style={{ display: "grid", gridTemplateColumns: problem ? "repeat(2, minmax(0, 1fr))" : "1fr",
+          gap: "var(--sli-space-1)", marginTop: "var(--sli-space-2)" }}>
+          {problem && (["notify.templateTake", "notify.templateDefer", "notify.templateNormal"] as const).map(key =>
+            <Button key={key} disabled style={{ background: "var(--sli-accent-soft)" }}>{labels[key]}</Button>)}
+          <a className="sli-ds-button" style={{ display: "flex", background: "var(--sli-accent-soft)" }}
+            href={message.link} target="_blank" rel="noreferrer">{labels["notify.templateOpen"]}</a>
+        </div>
       </div>
     </div>
   </section>;

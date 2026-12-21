@@ -20,6 +20,16 @@ function mount() {
   render(<QueryClientProvider client={new QueryClient()}><ActionJournalPage/></QueryClientProvider>);
 }
 
+it("shows both identities and the Telegram problem decision", async () => {
+  vi.spyOn(api, "actionJournal").mockResolvedValue({ items: [
+    { ...row, actor_kind: "telegram", actor_name: "123 · operator", action: "telegram_problem_defer",
+      section: "notifications", object_kind: "finding", object_name: "#42", link: "/app/report/security.problems?id=42", changes: [] },
+  ], actors: [], more: false });
+  mount();
+  expect(await screen.findByText(t("access.audit.actions.telegram_problem_defer"))).toBeTruthy();
+  expect(screen.getByText("Telegram: 123 · operator")).toBeTruthy();
+});
+
 it("localizes generated notification rule names and preserves administrator names", async () => {
   vi.spyOn(api, "actionJournal").mockResolvedValue({ items: [
     { ...row, object_kind: "notification_migrated_rule", object_name: "SLI failures · telegram" },

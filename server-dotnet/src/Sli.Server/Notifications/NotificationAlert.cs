@@ -4,12 +4,13 @@ using Sli.Server.Access;
 using Sli.Server.Access.Administration;
 using Sli.Server.Agents.SnapshotPublication;
 using Sli.Server.Problems;
+using Sli.Server.Infrastructure;
 
 namespace Sli.Server.Notifications;
 
 internal static class NotificationAlert
 {
-    internal static async Task<ProblemAccess?> QueueAccessAsync(NotificationDatabase database, long userId, CancellationToken ct)
+    internal static async Task<ProblemAccess?> QueueAccessAsync(IPostgresConnectionFactory database, long userId, CancellationToken ct)
     {
         var principal = await new AccessReadService(database).FindUserAsync(userId, ct);
         if (principal is null) return null;
@@ -30,7 +31,7 @@ internal static class NotificationAlert
         string baseUrl, ProblemAccess? access, TelegramSettings? telegram, CancellationToken ct) =>
         (await RenderAsync(db, tx, job, baseUrl, access, telegram, ct)).Text;
 
-    internal static async Task<(string Text, bool Custom)> RenderAsync(NpgsqlConnection db, NpgsqlTransaction tx,
+    internal static async Task<(string Text, bool Custom, TelegramProblemActions? Actions)> RenderAsync(NpgsqlConnection db, NpgsqlTransaction tx,
         NotificationJob job, string baseUrl, ProblemAccess? access, TelegramSettings? telegram, CancellationToken ct)
     {
         if (job.Digest.Length > 0)
@@ -46,18 +47,20 @@ internal static class NotificationAlert
                 lines.Add(rendered.Custom ? NotificationTemplate.Bound(rendered.Text, budget) :
                     NotificationMessage.Line(parts[0], 320) + "\n" + parts[^1]);
             }
-            return (NotificationTemplate.Bound(string.Join("\n\n", lines)), custom);
+            return (NotificationTemplate.Bound(string.Join("\n\n", lines)), custom, null);
         }
-        if (job.Kind == "report_schedule") return (NotificationMessage.Format(job, baseUrl, null, null), false);
+        if (job.Kind == "report_schedule") return (NotificationMessage.Format(job, baseUrl, null, null), false, null);
 
         string language = await NotificationLanguages.ReadAsync(db, tx, job.Recipient, telegram, ct);
-        if (job.Kind == "test_problem") return (NotificationMessage.Format(job, baseUrl, null, null, language), false);
+        if (job.Kind == "test_problem") return (NotificationMessage.Format(job, baseUrl, null, null, language), false, null);
         var (finding, zone, resumed) = job.Kind == "system_status"
             ? (await StatusAsync(db, tx, job, ct), null, false)
             : await LoadAsync(db, tx, job, access, ct);
         string? template = await NotificationTemplate.ReadAsync(db, tx, finding, language, ct);
         string text = NotificationMessage.Format(job with { Resumed = resumed }, baseUrl, finding, access, language, zone, template);
-        return (NotificationTemplate.Bound(text), template is not null);
+        var actions = telegram is not null && job.Kind == "semantic_finding" && job.Digest.Length == 0
+            ? new TelegramProblemActions(ProblemJson.Long(finding["id"]), language) : null;
+        return (NotificationTemplate.Bound(text), template is not null, actions);
     }
 
     internal static async Task<JsonObject> StatusAsync(NpgsqlConnection db, NpgsqlTransaction tx, NotificationJob job, CancellationToken ct)
