@@ -97,7 +97,7 @@ def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(backup_policy, 'filesystem', lambda path: 'ssd' if path == data else 'hdd')
     monkeypatch.setattr(backup_policy.shutil, 'disk_usage', lambda path: SimpleNamespace(
         free=100 * 1024**3, total=200 * 1024**3))
-    monkeypatch.setattr(native_host, 'administrative_lock', nullcontext)
+    monkeypatch.setattr(native_host, 'administrative_lock', lambda **kw: nullcontext())
     monkeypatch.setattr(native_backup_settings, 'read_policy',
                         lambda: {'enabled': True, 'identity': {'uuid': 'fixture-volume'}})
     monkeypatch.setattr(native_backup_settings, 'selected_storage',

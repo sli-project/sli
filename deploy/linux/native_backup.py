@@ -585,7 +585,9 @@ def capture(*, scheduled=False):
         manual = policy.manual_revision() if scheduled else None
         if scheduled and manual is None and state is not None and not state['enabled']:
             return
-        with native_host.administrative_lock():
+        # The nightly run outlasts a seconds-long health check instead of
+        # losing the day's recovery set to it; the lock order matches upgrade.
+        with native_host.administrative_lock(wait=True) if scheduled else native_host.administrative_lock():
             native_runtime.no_transaction()
             if state is None:
                 state = policy.load_or_migrate()
@@ -596,10 +598,12 @@ def capture(*, scheduled=False):
         require(state.get('identity') is not None, 'native_backup_storage_unconfigured')
         local_copy = policy.allows_local_copy(state)
         with policy.capture_activity(), policy.selected_storage(state, create=True) as (root, check):
-            return capture_locked(root, storage_check=check, copies=state.get('copies'), local_copy=local_copy)
+            return capture_locked(root, storage_check=check, copies=state.get('copies'), local_copy=local_copy,
+                                  wait_host=scheduled)
 
 
-def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=None, local_copy=False):
+def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=None, local_copy=False,
+                   wait_host=False):
     """Caller holds the canonical backup lock; upgrade owns the fence."""
     from deploy.linux import backup
     from deploy.linux import native_host as host
@@ -616,7 +620,7 @@ def capture_locked(root, *, writers_fenced=False, storage_check=None, copies=Non
     staging_created = False
     try:
         cleanup_drills()
-        with host.administrative_lock():
+        with host.administrative_lock(wait=True) if wait_host else host.administrative_lock():
             machine = host.Host()
             machine.receipt()
             machine.require_backup_mount()
