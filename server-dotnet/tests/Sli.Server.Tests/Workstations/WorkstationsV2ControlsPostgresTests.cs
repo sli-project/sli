@@ -290,6 +290,9 @@ public sealed class WorkstationsV2ControlsPostgresTests
             select create_event_storage_partitions((@t1 - interval '1 day')::date, @t7::date);
             insert into public.event_cold_facts(event_id, time_created_utc, event_kind, domain_id, computer, actor, target, source, method, outcome, fields)
             values
+                (625091, @t1 + interval '1 second', 4624, @domain, @host, 'SYSTEM', 'CodexSandboxOnline', null, @sec::jsonb, '{"LogonType":"2"}', '{}'),
+                (625092, @t1 + interval '2 seconds', 4624, @domain, @host, 'SYSTEM', 'batch', null, @sec::jsonb, '{"LogonType":"4"}', '{}'),
+                (625093, @t1 + interval '3 seconds', 4624, @domain, @host, 'SYSTEM', 'virtual', null, @sec::jsonb, '{"LogonType":"11"}', '{"VirtualAccount":"%%1842"}'),
                 (625001, @t1, 4624, @domain, @host, 'alice.admin', 'alice.admin', '10.10.1.50', @sec::jsonb, '{"LogonType":"10"}'::jsonb, jsonb_build_object('LogonType','10','TargetUserSid',@sid)),
                 (625002, @t2, 4688, @domain, @host, 'alice.admin', null, null, @sec::jsonb, '{}'::jsonb, '{"NewProcessName":"C:\\Windows\\System32\\wsmprovhost.exe","ProcessSignatureStatus":"signed"}'::jsonb),
                 (625003, @t3, 4663, @domain, @host, 'alice.admin', 'C:\Finance\Bank\ledger.xlsx', null, @sec::jsonb, '{"Status":"0x0"}'::jsonb, '{"ObjectName":"C:\\Finance\\Bank\\ledger.xlsx","AccessMask":"0x2","ProcessName":"C:\\Windows\\explorer.exe"}'::jsonb),
@@ -414,6 +417,10 @@ public sealed class WorkstationsV2ControlsPostgresTests
         Assert.Equal("ok", controls.Text("state"));
 
         var posture = Assert.Single(controls["fleet_posture"]!.AsArray())!.AsObject();
+        Assert.Equal("alice.admin", posture.Text("last_user"));
+        var summary = controls["posture_summary"]!;
+        Assert.Equal(1, summary.Number("bitlocker_ok"));
+        Assert.Equal(1, summary.Number("defender_degraded"));
         Assert.Equal("ok", posture.Text("bl"));
         Assert.Equal("degraded", posture.Text("df")); // tamper_protected = false
         Assert.Equal("ok", posture.Text("sb"));
@@ -463,6 +470,7 @@ public sealed class WorkstationsV2ControlsPostgresTests
         Assert.Single(hwUsb["usb_events"]!.AsArray());
 
         var signals = controls["promoted_signals"]!.AsArray().OfType<JsonObject>().ToArray();
+        Assert.Equal(signals.Sum(signal => signal.Number("count")), summary.Number("promoted_signals_count"));
         Assert.Equal(10, signals.Length);
         Assert.All(signals, sig => Assert.False(string.IsNullOrWhiteSpace(sig.Text("powershell_command"))));
         Assert.Equal(1, signals.Single(s => s.Text("signal_key") == "boot_config_changed").Number("count"));

@@ -577,7 +577,7 @@ export function WorkstationsReport({
         return (
           <span className="sli-workstations__cell">
             <span className="sli-ws-mono">{p.ip_address || "—"}</span>
-            {p.last_user ? <small>{p.last_user}</small> : null}
+            <small>{p.last_user || "—"}</small>
           </span>
         );
       },

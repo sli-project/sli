@@ -68,14 +68,14 @@ export function WorkstationNocStrip({
   if (!controls) return null;
 
   const { posture_summary: summary, fleet_posture: stations, promoted_signals: signals, remote_sessions: sessions, fleet_software: softwareHits, folder_audits: folders } = controls;
-  const total = Math.max(1, summary.total_stations);
+  const ratio = (ok: number, known: number) => known ? `${formatNumber(ok)}/${formatNumber(known)}` : "—";
 
-  const postureRows: Array<{ key: PostureKey; label: string; ok: number; criticalTone?: boolean; mutedTone?: boolean }> = [
-    { key: "bitlocker", label: t("workstations.flagship.noc.bitlocker"), ok: summary.bitlocker_ok, criticalTone: true },
-    { key: "defender", label: t("workstations.flagship.noc.defender"), ok: summary.defender_ok, criticalTone: true },
-    { key: "secureboot", label: t("workstations.flagship.noc.secureboot"), ok: summary.secure_boot_ok },
-    { key: "firewall", label: t("workstations.flagship.noc.firewall"), ok: summary.firewall_ok },
-    { key: "appcontrol", label: t("workstations.flagship.noc.appcontrol"), ok: summary.app_control_ok, mutedTone: true },
+  const postureRows: Array<{ key: PostureKey; label: string; ok: number; known: number; criticalTone?: boolean; mutedTone?: boolean }> = [
+    { key: "bitlocker", label: t("workstations.flagship.noc.bitlocker"), ok: summary.bitlocker_ok, known: summary.total_stations - summary.bitlocker_unknown, criticalTone: true },
+    { key: "defender", label: t("workstations.flagship.noc.defender"), ok: summary.defender_ok, known: summary.total_stations - summary.defender_unknown, criticalTone: true },
+    { key: "secureboot", label: t("workstations.flagship.noc.secureboot"), ok: summary.secure_boot_ok, known: summary.total_stations - summary.secure_boot_unknown },
+    { key: "firewall", label: t("workstations.flagship.noc.firewall"), ok: summary.firewall_ok, known: summary.total_stations - summary.firewall_unknown },
+    { key: "appcontrol", label: t("workstations.flagship.noc.appcontrol"), ok: summary.app_control_ok, known: summary.total_stations - summary.app_control_unknown, mutedTone: true },
   ];
 
   const sigCounts: Record<SignalCategory, number> = {
@@ -93,7 +93,7 @@ export function WorkstationNocStrip({
     { key: "device", sym: "●", label: t("workstations.flagship.noc.sig_device"), count: sigCounts.device },
   ];
   const maxSignal = Math.max(1, ...signalRows.map((item) => item.count));
-  const totalSignals = signalRows.reduce((acc, item) => acc + item.count, 0);
+  const totalSignals = summary.promoted_signals_count;
 
   const toggle = narrow && (
     <Button variant="ghost" aria-expanded={expanded} onClick={toggleSummary}>
@@ -101,14 +101,12 @@ export function WorkstationNocStrip({
     </Button>
   );
   if (narrow && !expanded) {
-    const totalLabel = formatNumber(summary.total_stations);
     return (
       <section className="sli-ws-summary" aria-label={t("workstations.flagship.noc_aria")}>
         <div className="sli-ws-summary__counts">
           <span>{t("workstations.flagship.noc.protection", {
-            bitlocker: formatNumber(summary.bitlocker_ok),
-            defender: formatNumber(summary.defender_ok),
-            total: totalLabel,
+            bitlocker: ratio(summary.bitlocker_ok, summary.total_stations - summary.bitlocker_unknown),
+            defender: ratio(summary.defender_ok, summary.total_stations - summary.defender_unknown),
           })}</span>
           <span>{t("workstations.flagship.noc.signals")} <strong>{formatNumber(totalSignals)}</strong></span>
           <span>{t("workstations.flagship.noc.software")} <strong>{formatNumber(summary.unwanted_software_hits)}</strong></span>
@@ -143,8 +141,8 @@ export function WorkstationNocStrip({
       >
         <div className="sli-ds-matrix">
           {postureRows.map((row) => {
-            const gaps = Math.max(0, summary.total_stations - row.ok);
-            const pct = summary.total_stations > 0 ? Math.round((row.ok / total) * 100) : 0;
+            const gaps = row.known - row.ok;
+            const pct = row.known > 0 ? Math.round((row.ok / row.known) * 100) : 0;
             const fillTone = gaps > 0 && !row.mutedTone ? (row.criticalTone ? "danger" : "warning") : undefined;
             const numTone = gaps === 0 ? "muted" : row.mutedTone ? "muted" : row.criticalTone ? "danger" : "warning";
             return (
@@ -160,7 +158,7 @@ export function WorkstationNocStrip({
                   <span className="sli-ds-bar-fill" data-tone={fillTone} style={{ width: `${pct}%` }} />
                 </span>
                 <span className="sli-ds-matrix__num" data-tone={numTone}>
-                  {formatNumber(row.ok)}/{formatNumber(summary.total_stations)}
+                  {ratio(row.ok, row.known)}
                   {gaps > 0 ? ` (${formatNumber(gaps)})` : ""}
                 </span>
               </button>

@@ -528,6 +528,8 @@ public sealed class WorkstationControlsPolishPostgresTests
         Assert.NotNull(swChg.Text("observed_at_utc"));
 
         // Verify Item 9: fleet_posture enrichment (local_admin_events and network_signal_events are integer counts)
+        Assert.Equal(1, controls["posture_summary"]!.Number("bitlocker_unknown"));
+        Assert.Equal(1, controls["posture_summary"]!.Number("defender_unknown"));
         var posture = Assert.Single(controls["fleet_posture"]!.AsArray().OfType<JsonObject>());
         Assert.Equal("Intel Core i7-13700", posture["hw_spec"]!["cpu"]!.GetValue<string>());
         Assert.Equal(32d, posture["hw_spec"]!["ram_gb"]!.GetValue<double>());
