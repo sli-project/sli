@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
@@ -746,6 +747,12 @@ public sealed class DcTaskServicePublicationTests(ITestOutputHelper output)
         Assert.Contains(fake.Messages, message => message.Contains("новая служба", StringComparison.Ordinal));
         Assert.Contains(fake.Messages, message => message.Contains("новая задача", StringComparison.Ordinal));
         Assert.Equal(2, fake.Messages.Count(message => message.StartsWith("Высокая", StringComparison.Ordinal)));
+        await using var bindings = new NpgsqlCommand("""
+            select count(distinct a.message_id)
+            from telegram_problem_actions708 a join notification_outbox o on o.id=a.job_id
+            where a.chat_id=-401 and o.channel='telegram' and o.state='accepted'
+            """, owner);
+        Assert.Equal(2L, await bindings.ExecuteScalarAsync(ct));
         Assert.False(await worker.ProcessAsync(ct));
     }
 
@@ -810,7 +817,7 @@ public sealed class DcTaskServicePublicationTests(ITestOutputHelper output)
             Assert.Equal("-401", message!["chat_id"]!.GetValue<string>());
             Messages.Add(message["text"]!.GetValue<string>());
             return new HttpResponseMessage(HttpStatusCode.OK) {
-                Content = new StringContent("{\"ok\":true,\"result\":{\"message_id\":401}}")
+                Content = JsonContent.Create(new { ok = true, result = new { message_id = Messages.Count } })
             };
         }
     }
