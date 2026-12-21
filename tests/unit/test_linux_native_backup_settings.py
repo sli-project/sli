@@ -142,7 +142,7 @@ def test_upgrade_timer_dispatches_capture_at_saved_local_time(coordinator, tmp_p
     monkeypatch.setattr(backup.os, "umask", lambda mode: None)
     monkeypatch.setattr(backup.signal, "signal", lambda *args: None)
     monkeypatch.setattr(settings.backup, "backup_lock", lambda path: nullcontext())
-    monkeypatch.setattr(settings.native_host, "administrative_lock", nullcontext)
+    monkeypatch.setattr(settings.native_host, "administrative_lock", lambda **kw: nullcontext())
     monkeypatch.setattr(settings.native_runtime, "no_transaction", lambda: None)
     monkeypatch.setattr(settings, "manual_revision", lambda: None)
     monkeypatch.setattr(settings, "capture_activity", nullcontext)
@@ -706,15 +706,19 @@ def test_regular_capture_uses_selected_root_and_canonical_lock(monkeypatch, path
     monkeypatch.setattr(engine, "backup_lock", lambda path: seen.append(path) or nullcontext())
     monkeypatch.setattr(settings, "read_policy",
                         lambda: dict(settings.initial_policy(), enabled=enabled, path=path, identity=IDENTITY))
-    monkeypatch.setattr(settings.native_host, "administrative_lock", nullcontext)
+    monkeypatch.setattr(settings.native_host, "administrative_lock",
+                        lambda **kw: seen.append(("host-lock", kw)) or nullcontext())
     monkeypatch.setattr(settings.native_runtime, "no_transaction", lambda: None)
     monkeypatch.setattr(settings, "manual_revision", lambda: manual)
     monkeypatch.setattr(settings, "capture_activity", nullcontext)
     monkeypatch.setattr(settings, "selected_storage", lambda state, **kwargs: nullcontext((root, check)))
     monkeypatch.setattr(backup, "capture_locked",
-                        lambda path, *, storage_check, copies, local_copy: seen.append((path, storage_check, local_copy)))
+                        lambda path, *, storage_check, copies, local_copy, wait_host:
+                        seen.append((path, storage_check, local_copy, wait_host)))
     backup.capture(scheduled=scheduled)
-    assert seen == [backup.ROOT, (root, check, path == DEFAULT_PATH and not enabled)]
+    # The nightly run waits out a short health check; a button press reports busy at once.
+    assert seen == [backup.ROOT, ("host-lock", {"wait": True} if scheduled else {}),
+                    (root, check, path == DEFAULT_PATH and not enabled, scheduled)]
 
 
 def test_authoritative_disabled_policy_is_never_started_by_old_transaction(monkeypatch):
@@ -744,7 +748,7 @@ def test_unconfigured_cli_reports_missing_target_or_disabled_schedule(monkeypatc
 
     monkeypatch.setattr(engine, "backup_lock", lambda path: nullcontext())
     monkeypatch.setattr(settings, "read_policy", settings.initial_policy)
-    monkeypatch.setattr(settings.native_host, "administrative_lock", nullcontext)
+    monkeypatch.setattr(settings.native_host, "administrative_lock", lambda **kw: nullcontext())
     monkeypatch.setattr(settings.native_runtime, "no_transaction", lambda: None)
     monkeypatch.setattr(backup.os, "geteuid", lambda: 0, raising=False)
     monkeypatch.setattr(backup.os, "umask", lambda mode: None)
