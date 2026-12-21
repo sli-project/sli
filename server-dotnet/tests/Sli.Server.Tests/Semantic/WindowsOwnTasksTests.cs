@@ -19,6 +19,7 @@ public sealed class WindowsOwnTasksTests
     [InlineData(Census, @"%windir%\system32\devicecensus.exe", null)]
     [InlineData(Cleanup, Antivirus, "-IdleTask -TaskName WdCleanup")]
     [InlineData(@"\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTask", null, null, "S-1-5-20")]
+    [InlineData(@"\Microsoft\Windows\Flighting\OneSettings\RefreshCache", null, null, "S-1-5-18")]
     public void Windows_maintenance_is_not_a_problem(string task, string? command, string? arguments, string actor = "S-1-5-18") =>
         Assert.True(WindowsOwnTasks.Match(Row(task, command, arguments, actor)));
 

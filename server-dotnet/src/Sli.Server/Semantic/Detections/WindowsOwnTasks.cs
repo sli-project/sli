@@ -17,6 +17,7 @@ internal static partial class WindowsOwnTasks
         @"\Microsoft\Windows\.NET Framework\.NET Framework NGEN v4.0.30319",
         @"\Microsoft\Windows\.NET Framework\.NET Framework NGEN v4.0.30319 64",
         @"\Microsoft\Windows\Data Integrity Scan\Data Integrity Scan",
+        @"\Microsoft\Windows\Flighting\OneSettings\RefreshCache",
         @"\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTask",
     };
 
