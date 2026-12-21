@@ -1425,3 +1425,35 @@ def test_staged_package_needs_one_setup_command_and_preserves_owner_password(set
     assert site.read_bytes() == original
     assert 'write-site' not in calls
     assert not any(isinstance(call, list) and call[0] == '/usr/sbin/sli-native-install' for call in calls)
+
+
+@pytest.mark.parametrize('edited', [None, 'sli-upgrade.timer', 'sli-dotnet.target.d/50-update.conf'])
+def test_fresh_setup_accepts_the_units_its_own_package_ships(tmp_path, monkeypatch, edited):
+    from deploy.linux import native_host, native_package
+
+    root = tmp_path / 'host'
+    native_package.update_units(root)  # what dpkg unpacks before sli-setup runs
+    for item in root.rglob('*'):  # Debian line endings on the Windows runner
+        if item.is_file():
+            item.write_bytes(item.read_bytes().replace(b'\r\n', b'\n'))
+    if edited:
+        (root / 'usr/lib/systemd/system' / edited).write_bytes(b'[Unit]\nDescription=changed\n')
+    machine = native_host.Host(root)
+    monkeypatch.setattr(machine, 'backup_trusted', lambda path: None)
+    original_stat = Path.stat
+
+    def stat(path, *args, **kwargs):  # Debian ownership and mode on the Windows runner
+        info = original_stat(path, *args, **kwargs)
+        if path.is_relative_to(root) and not os.path.isdir(path):
+            fields = list(info)
+            fields[0], fields[5] = (info.st_mode & ~0o777) | 0o644, 0
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, 'stat', stat)
+    if edited is None:
+        machine.check_setup_units('/var/lib/sli-db')
+    else:
+        with pytest.raises(native_host.GuardError) as error:
+            machine.check_setup_units('/var/lib/sli-db')
+        assert '/usr/lib/systemd/system/' + edited.split('/')[0] in str(error.value.args) + repr(error.value.__dict__)

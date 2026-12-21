@@ -44,19 +44,13 @@ def control(root, name, version, depends, description):
 
 
 def update_units(host):
-    write(host, "usr/lib/systemd/system/sli-dotnet.target.d/50-update.conf",
-          "[Unit]\nWants=sli-upgrade.path sli-upgrade.timer\n")
-    # The coordinator must outlive the application target it is replacing.
-    write(host, "usr/lib/systemd/system/sli-upgrade.service",
-        "[Unit]\nDescription=Check or install the signed SLI update\n"
-        "[Service]\nType=oneshot\nUser=root\nStateDirectory=sli-upgrade\n"
-        "TimeoutStartSec=infinity\nExecStart=/usr/bin/python3 -I -B /usr/lib/sli/native_update.py\n")
-    write(host, "usr/lib/systemd/system/sli-upgrade.path",
-        "[Unit]\nDescription=SLI update request\nPartOf=sli-dotnet.target\n"
-        "[Path]\nPathExists=/run/sli/api/upgrade.json\nUnit=sli-upgrade.service\n")
-    write(host, "usr/lib/systemd/system/sli-upgrade.timer",
-        "[Unit]\nDescription=Daily SLI repository check\nPartOf=sli-dotnet.target\n"
-        "[Timer]\nOnActiveSec=1min\nOnCalendar=*-*-* 04:00:00\nPersistent=true\nUnit=sli-upgrade.service\n")
+    # Setup on the host compares these files with the same table.
+    try:
+        from deploy.linux.native_runtime import PACKAGE_UNITS
+    except ModuleNotFoundError:  # Direct execution alongside native_runtime.py on the builder.
+        from native_runtime import PACKAGE_UNITS
+    for name, body in PACKAGE_UNITS.items():
+        write(host, "usr/lib/systemd/system/" + name, body)
 
 
 def maintainer_header():

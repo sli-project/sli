@@ -707,7 +707,10 @@ class Host:
         if uuid is None:
             local_units[MOUNT_UNIT] = directory_mount_unit(directory)
         backup_dirs = {name + ".d" for name in self.backup_dependent_units()} if backup else set()
-        expected = {SYSTEMD_DIRECTORY: local_units, "/usr/lib/systemd/system": runtime.units({})}
+        packaged = getattr(runtime, "PACKAGE_UNITS", {})
+        expected = {SYSTEMD_DIRECTORY: local_units,
+                    "/usr/lib/systemd/system": {**runtime.units({}),
+                                                **{k: v for k, v in packaged.items() if "/" not in k}}}
 
         def matches(path, body):
             if path.is_symlink() or not path.is_file():
@@ -729,6 +732,19 @@ class Host:
                     continue
                 if item.name in rendered and matches(item, rendered[item.name]):
                     continue
+                drop_ins = {name.split("/", 1)[1]: body for name, body in packaged.items()
+                            if name.startswith(item.name + "/")}
+                if (base == "/usr/lib/systemd/system" and drop_ins
+                        and not item.is_symlink() and item.is_dir()
+                        and set(child.name for child in item.iterdir()) == set(drop_ins)):
+                    # The package's own drop-in directory, exactly as dpkg ships it.
+                    try:
+                        self.backup_trusted(item)
+                    except HostError:
+                        pass
+                    else:
+                        if all(matches(item / name, body) for name, body in drop_ins.items()):
+                            continue
                 if (base == SYSTEMD_DIRECTORY and item.name in backup_dirs
                         and not item.is_symlink() and item.is_dir()
                         and set(child.name for child in item.iterdir()) <= {BACKUP_DROP_IN}):
