@@ -275,13 +275,10 @@ internal sealed partial class SemanticProduction
         foreach (var action in assembled)
         {
             await PersistAction(session, action, version, ct);
-            bool live = job["payload_json"].Text("queue_lane") == "live";
-            // A recent DC event may already have been leased by the history normalizer.
-            bool freshDcCatalog = identity.Number("event_id") is 4697 or 4698 or 7045
-                && action.Kind is "scheduled_task.created" or "service.installed"
-                && action.At >= DateTimeOffset.UtcNow.AddMinutes(-5);
-            if (mode == SemanticRuntimeSettings.FindingsMode && (freshDcCatalog ||
-                live && action.Kind is "scheduled_task.created" or "service.installed" or "audit.policy.changed" or "eventlog.cleared"))
+            // Events also arrive late, after an upgrade or a lost connection. The recovery scan
+            // walks every action in the database and would reach them only in weeks.
+            if (mode == SemanticRuntimeSettings.FindingsMode &&
+                action.Kind is "scheduled_task.created" or "service.installed" or "audit.policy.changed" or "eventlog.cleared")
                 await EnqueueRiskSource(session, "canonical_action", action.Id.ToString(), ct);
         }
         mark?.Invoke(SemanticProcessingStep.EnqueueDispatch);

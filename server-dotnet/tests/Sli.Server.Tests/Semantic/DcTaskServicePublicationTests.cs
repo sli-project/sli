@@ -50,12 +50,12 @@ public sealed class DcTaskServicePublicationTests(ITestOutputHelper output)
         await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc.Item1, dc.Item2, dc.Item3, dc.Item4,
             "dc.example.test", "Security", ct, "System");
         var admitted = DateTimeOffset.UtcNow.AddSeconds(-3);
-        async Task Admit(int kind, int sequence, Dictionary<string, string> fields)
+        async Task Admit(int kind, int sequence, Dictionary<string, string> fields, double lateHours = 0)
         {
             var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [kind],
                 registered: dc, eventChannel: kind == 7045 ? "System" : "Security", packetId: Guid.NewGuid(),
                 sequence: sequence, firstRecordId: sequence, nativeFields: fields,
-                occurredAt: admitted.AddSeconds(kind == 4699 ? -8 : -10), allocatedAt: [admitted]);
+                occurredAt: admitted.AddHours(-lateHours).AddSeconds(kind == 4699 ? -8 : -10), allocatedAt: [admitted]);
             await ShortEventAdmissionPostgresTests.WriteAsync(fixture, rows, ct);
         }
         await Admit(4698, 1, new() { ["TaskName"] = "Fixture Task", ["SubjectUserName"] = "fixture-operator" });
@@ -140,6 +140,19 @@ public sealed class DcTaskServicePublicationTests(ITestOutputHelper output)
               and (select count(*) from notification_outbox where delivery_reason='history_import' and state='cancelled')=1
             """, owner);
         Assert.Equal(true, await final.ExecuteScalarAsync(ct));
+
+        // The server was off for two hours. The event must not wait for the recovery scan.
+        await Admit(4698, 7, new() { ["TaskName"] = "Fixture Late Task", ["SubjectUserName"] = "fixture-operator" }, lateHours: 2);
+        await SemanticProducerBackfill.RunAsync(worker, SemanticRuntimeSettings.FindingsMode, 16, ct);
+        Assert.Equal(0, (await production.ProcessOutbox(worker, ct)).Number("failed"));
+        await using var late = new NpgsqlCommand("""
+            select count(*) from semantic_risk_evaluation_jobs j join canonical_actions a using(canonical_action_id)
+            where a.occurred_at_utc<now()-interval '1 hour' and j.evaluation_status='queued'
+            """, owner);
+        Assert.Equal(1L, await late.ExecuteScalarAsync(ct));
+        Assert.Equal(1, (await production.ProcessRisk(worker, ct, backlogOnly: true)).Number("published"));
+        await using var problem = new NpgsqlCommand("select count(*) from findings where target='Fixture Late Task'", owner);
+        Assert.Equal(1L, await problem.ExecuteScalarAsync(ct));
     }
 
     [Fact]
