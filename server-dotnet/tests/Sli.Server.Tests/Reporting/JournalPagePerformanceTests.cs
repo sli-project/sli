@@ -260,7 +260,8 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             await FlushPlans();
             Assert.Equal(Enumerable.Range(1, 100).Select(i => (long)i),
                 first.Array("items").Concat(second.Array("items")).Select(row => row.Number("id")));
-            var partitions = Scans().Select(n => n.Text("Relation Name")).Where(name => name.StartsWith("event_hot_d", StringComparison.Ordinal));
+            var partitions = Scans().Select(n => n.Text("Relation Name")).OfType<string>()
+                .Where(name => name.StartsWith("event_hot_d", StringComparison.Ordinal)).ToArray();
             Assert.NotEmpty(partitions);
             Assert.All(partitions, name => Assert.Equal("event_hot_d" + end.ToString("yyyyMMdd", CultureInfo.InvariantCulture), name));
 
@@ -303,7 +304,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             Assert.True(JsonNode.DeepEquals(full["items"], actual["items"]));
             Assert.Equal(full.Text("next_cursor"), actual.Text("next_cursor"));
             Assert.Equal(ip == "203.0.113.99" ? 0 : ip == "198.51.100.42" ? 3 : 5, actual.Array("items").Count);
-            Assert.Contains(Scans(), n => n.Text("Index Name").Contains("short_event_entity_keys", StringComparison.Ordinal));
+            Assert.Contains(Scans(), n => n.Text("Index Name")?.Contains("short_event_entity_keys", StringComparison.Ordinal) == true);
             var summary = await Search(false, JournalPart.Summary);
             foreach (string field in new[] { "journal_counts", "journal_event_count", "filtered_count" })
                 Assert.True(JsonNode.DeepEquals(full[field], summary[field]), field);
