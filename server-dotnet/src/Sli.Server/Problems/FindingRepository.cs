@@ -329,7 +329,10 @@ public sealed partial class ProblemRepository
         var period = new List<string>();
         if (!string.IsNullOrEmpty(query.From)) { args["from"] = query.From; period.Add("findings.last_seen_utc::timestamptz>=@from::timestamptz"); }
         if (!string.IsNullOrEmpty(query.To)) { args["to"] = query.To; period.Add("findings.last_seen_utc::timestamptz<@to::timestamptz"); }
-        clauses.AddRange(period);
+        // In the queue the period limits resolved problems only: nobody has closed the others yet.
+        if (query.QueueView is not null && period.Count > 0)
+            clauses.Add($"(({queueState})<>'resolved' or ({string.Join(" and ", period)}))");
+        else clauses.AddRange(period);
         if (!string.IsNullOrEmpty(query.Search)) {
             args["q"] = "%" + query.Search.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_") + "%";
             const string search = "(findings.title ilike @q or findings.actor ilike @q or findings.target ilike @q or findings.summary ilike @q or findings.rule_code ilike @q)";
@@ -400,7 +403,8 @@ public sealed partial class ProblemRepository
             // Read the visible rows once. The date and open predicates can use
             // their indexes without fetching every candidate again by ID.
             // Effective state and admission are still checked after the joins.
-            string candidates = openOnly ? openCandidates : string.Join(" and ", period);
+            string candidates = openOnly ? openCandidates
+                : $"({openCandidates}) or findings.status='deferred' or ({string.Join(" and ", period)})";
             storedPopulation = $"""
                 from (select * from problem_queue_visible543 findings where {candidates}) findings
                 """;
@@ -493,7 +497,7 @@ public sealed partial class ProblemRepository
                         case when f.rule_code in ('semantic.qw.password-spray','semantic.qw.password-brute-force')
                             and attack.facts is not null then (attack.facts->>'attempts')::bigint
                             else {occurrences} end as total) subject
-                    where @show_objects and nullif(trim(subject.name),'') is not null
+                    where @show_objects and f.id in (select id from active_buckets) and nullif(trim(subject.name),'') is not null
                         and trim(subject.name) !~* '^(sid:|S-1-)'
                     group by 1 order by count desc,events desc nulls last,name limit 5
                 ), buckets as (
