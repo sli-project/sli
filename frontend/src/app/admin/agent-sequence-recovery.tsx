@@ -22,7 +22,7 @@ function RecoveryDisclosure(props: Props) {
 }
 function RecoveryRecords({ agentId, hostName, active, timeZone, locked, setLocked }: Props & { locked: boolean; setLocked: (value: boolean) => void }) {
   const [revision, setRevision] = useState(0);
-  const query = useQuery({ queryKey: ["agent-sequence-recovery", agentId], queryFn: () => api.agentSequenceRecovery(agentId), retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false });
+  const query = useQuery({ queryKey: ["agent-sequence-recovery", agentId], queryFn: () => api.agentSequenceRecovery(agentId), retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, meta: { refetchOnReturn: false } });
   const gaps = query.data?.gaps;
   const preview = query.data?.recovery_preview;
   const valid = Array.isArray(gaps) && new Set(gaps.map((gap) => gap?.id)).size === gaps.length && gaps.every((gap) => gap && gap.agent_id === agentId && typeof gap.id === "string" && gap.id.length > 0
