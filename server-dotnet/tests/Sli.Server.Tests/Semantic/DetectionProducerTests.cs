@@ -80,6 +80,16 @@ public class DetectionProducerTests
         Assert.Equal("connection_lost", DetectionDiagnostics.Describe(new NpgsqlException("private", new IOException("private")), "source")["reason"]!.GetValue<string>());
         Assert.Equal("operation_cancelled", DetectionDiagnostics.Describe(new OperationCanceledException("private"), "source")["reason"]!.GetValue<string>());
     }
+    [Fact] public void Detection_failure_codes_name_the_cause_and_free_text_stays_out()
+    {
+        Assert.Equal("password_risk_lease_lost", DetectionDiagnostics.Describe(new InvalidOperationException("private", new DetectionFailure("password_risk_lease_lost")), "password_threshold")["reason"]!.GetValue<string>());
+        foreach (string text in new[] { "Private value 1", "user@example.test", new string('a', 81) })
+        {
+            var safe = DetectionDiagnostics.Describe(new DetectionFailure(text), "password_threshold");
+            Assert.Equal("operation_failed", safe["reason"]!.GetValue<string>());
+            Assert.DoesNotContain(text, safe.ToJsonString());
+        }
+    }
     [Fact] public void Acl_failures_report_only_allowlisted_nonzero_counts()
     {
         var diagnostics = new DetectionDiagnostics();
