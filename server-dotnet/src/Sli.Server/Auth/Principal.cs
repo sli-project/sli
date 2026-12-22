@@ -6,6 +6,7 @@ public sealed record SubjectRef(string SubjectType, long SubjectId);
 public sealed record Principal(string Type, long Id, string Role, string? Username = null,
     string? Label = null, long? ReportSubjectId = null)
 {
+    internal string? JournalAddress { get; init; }
     public long? UserId => Type == "session" ? Id : ReportSubjectId;
     public long? ApiKeyId => Type == "api_key" ? Id : null;
     public bool RestrictedReportKey => ReportSubjectId.HasValue;

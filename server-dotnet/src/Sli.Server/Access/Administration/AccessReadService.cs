@@ -4,6 +4,7 @@ using Npgsql;
 using NpgsqlTypes;
 using Sli.Server.Auth;
 using Sli.Server.Infrastructure;
+using Sli.Server.Problems;
 
 namespace Sli.Server.Access.Administration;
 
@@ -61,7 +62,8 @@ public sealed class AccessReadService(IPostgresConnectionFactory connections)
     }
 
     internal async Task<JsonObject> JournalAsync(DateTime from, DateTime to, int page, string[] actors,
-        string section, string result, string search, CancellationToken ct)
+        string section, string result, string search, CancellationToken ct, AccessDecision? reports = null,
+        string language = "")
     {
         const int size = 50;
         await using var connection = await connections.OpenAsync(ct);
@@ -122,7 +124,45 @@ public sealed class AccessReadService(IPostgresConnectionFactory connections)
             }
             if (failed) failures[key] = (stamp, item, 1);
         }
+        await reader.CloseAsync();
+        if (reports is not null)
+            await ResolveProblemTitlesAsync(connection, items, new ProblemAccess(reports), language, ct);
         return new() { ["items"] = items, ["actors"] = names, ["more"] = more };
+    }
+
+    private static async Task ResolveProblemTitlesAsync(NpgsqlConnection connection, JsonArray items,
+        ProblemAccess access, string language, CancellationToken ct)
+    {
+        var problems = items.OfType<JsonObject>().Where(row => row["object_kind"]?.ToString() == "problem")
+            .ToLookup(row => long.TryParse(row["object_key"]?.ToString(), out var id) ? id : 0);
+        var ids = problems.Select(group => group.Key).Where(id => id > 0).ToArray();
+        if (ids.Length == 0) return;
+        long[]? domains;
+        try { domains = access.Scope("security.queue").Domains(); }
+        catch (ProblemException ex) when (ex.Status == 403) { return; }
+
+        await using var cmd = new NpgsqlCommand($"""
+            select f.id, to_jsonb(title_data)
+            from public.findings f
+            cross join lateral (
+                select f.rule_code, f.title, f.actor, f.target, f.source, f.evidence_count, f.last_seen_utc,
+                    ({ProblemCohorts.PasswordFacts("f")}) - 'cohort_key' as presentation_facts
+            ) title_data
+            where f.id=any(@ids) and is_semantic_finding_published_v1(f.id)
+              and (f.rule_code<>'semantic.qw.file-acl-broad-write' or semantic_finding_in_domains_v265(f.id,null))
+              and (@domains::bigint[] is null or semantic_finding_in_domains_v265(f.id,@domains))
+            """, connection);
+        cmd.Parameters.AddWithValue("ids", ids);
+        cmd.Parameters.AddWithValue("domains", NpgsqlDbType.Array | NpgsqlDbType.Bigint, (object?)domains ?? DBNull.Value);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var finding = JsonNode.Parse(reader.GetString(1))!.AsObject();
+            var message = ProblemPresentation.RuleMessage(finding, "title", language, access);
+            var title = ProblemJson.Text(message["text"]);
+            if (string.IsNullOrWhiteSpace(title) || title == ProblemJson.Text(message["code"])) continue;
+            foreach (var row in problems[reader.GetInt64(0)]) row["object_name"] = title;
+        }
     }
 
     public async Task<object> GetAuditAsync(int limit, CancellationToken ct, bool collapse = false)

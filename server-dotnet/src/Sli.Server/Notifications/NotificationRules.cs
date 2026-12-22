@@ -180,7 +180,7 @@ public sealed partial class NotificationAdministrationRepository
         }
         await Audit(db, tx, actor, "notification_subscription_update", "notification", key.ToString(),
             new { operation = delete ? "delete" : create ? "create" : "update", revision }, ct);
-        await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, null, "notifications",
+        await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, actor.JournalAddress, "notifications",
             "notification_subscription_update", generated ? "notification_migrated_rule" : "notification_rule",
             key.ToString(), name, null, [], ct);
         await tx.CommitAsync(ct);
