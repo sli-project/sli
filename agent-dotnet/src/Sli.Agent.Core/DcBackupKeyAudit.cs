@@ -101,29 +101,7 @@ public static class DcBackupKeyAudit
 
     private static readonly XNamespace Ns = EventXml.Namespace;
 
-    // A network logon should never own the reserved LUID. Treat contradictory
-    // 4624 evidence as a veto even if policy excludes the logon from the packet.
-    internal static bool ConflictingLogon(string xml)
-    {
-        if (!xml.Contains("TargetLogonId", StringComparison.Ordinal)) return false;
-        try
-        {
-            var root = EventXml.ParseBounded(xml);
-            if (root.Element(Ns + "System")?.Element(Ns + "EventID")?.Value != "4624") return false;
-            var fields = root.Elements(Ns + "EventData").Elements(Ns + "Data");
-            return fields.Any(x => x.Attribute("Name")?.Value == "TargetLogonId" && Number(x.Value, out var id) && id == 0x3e7)
-                && fields.Any(x => x.Attribute("Name")?.Value switch
-                {
-                    "LogonType" => x.Value != "5" && x.Value != "0",
-                    "IpAddress" => x.Value is not ("" or "-" or "::1" or "127.0.0.1"),
-                    _ => false
-                });
-        }
-        catch (EventXmlException) { return true; }
-    }
-
-    // Only the reserved local SYSTEM session is eligible. Never infer locality from a machine name.
-    internal static bool IsSelfRead(XElement root, Guid? matchedKey, LocalController? dc)
+    internal static bool IsSelfRead(XElement root, Guid? matchedKey, LocalController? dc, DcLogonSessions sessions)
     {
         if (dc is null || string.IsNullOrEmpty(dc.Sid) || !Regex.IsMatch(dc.Sid, @"\AS-1-5-21-(?:[1-9][0-9]{0,9}-){3}[1-9][0-9]{0,9}\z")
             || dc.Sid.Split('-').Skip(4).Any(part => !uint.TryParse(part, out _))
@@ -151,20 +129,21 @@ public static class DcBackupKeyAudit
         string? Field(string name) => fields.GetValueOrDefault(name);
         bool Same(string name, string value) => value.Equals(Field(name), StringComparison.OrdinalIgnoreCase);
         var host = dc.HostName.Split('.');
-        if (Field("SubjectUserSid") != dc.Sid || !Same("SubjectUserName", host[0] + "$")
-            || !Same("SubjectDomainName", dc.NetbiosDomain) || !Same("SubjectLogonId", "0x3e7")
-            || !Same("ObjectType", "secret") || Field("ObjectServer") is not (null or "DS")
+        if (Field("SubjectUserSid") != dc.Sid && Field("SubjectUserSid") != "S-1-5-18" || !Same("SubjectUserName", host[0] + "$")
+            || !Same("SubjectDomainName", dc.NetbiosDomain) || !Number(Field("SubjectLogonId"), out var luid) || luid == 0
+            || !Same("ObjectType", "secret") && !Same("ObjectType", "%{bf967aae-0de6-11d0-a285-00aa003049e2}") || Field("ObjectServer") is not (null or "DS")
             || Field("AdditionalInfo") is not (null or "" or "-") || Field("AdditionalInfo2") is not (null or "" or "-")
             || !Number(Field("AccessMask"), out var mask) || mask is not (0x10 or 0x100 or 0x110)) return false;
-        if (matchedKey.HasValue) return true;
+        bool Local() => sessions.Matches(system, luid, dc, Field("SubjectUserSid")!, Field("SubjectUserName")!);
+        if (matchedKey.HasValue) return Local();
         // ReadObject already matched the full DN. Restrict suppression to canonical local names.
         var dn = Field("ObjectName");
         var suffix = ",CN=System,DC=" + string.Join(",DC=", host.Skip(1));
         if (dn is null || !dn.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return false;
         var key = dn["CN=BCKUPKEY_".Length..^suffix.Length];
         if (key.EndsWith(" Secret", StringComparison.OrdinalIgnoreCase)) key = key[..^7];
-        return key.Equals("P", StringComparison.OrdinalIgnoreCase) || key.Equals("PREFERRED", StringComparison.OrdinalIgnoreCase)
-            || Guid.TryParseExact(key, "B", out var id) && id != Guid.Empty;
+        return (key.Equals("P", StringComparison.OrdinalIgnoreCase) || key.Equals("PREFERRED", StringComparison.OrdinalIgnoreCase)
+            || Guid.TryParseExact(key, "B", out var id) && id != Guid.Empty) && Local();
     }
 
     internal static bool Number(string? text, out ulong result) =>

@@ -29,6 +29,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     Func<CancellationToken, Task<JsonObject?>>? hardwareReader = null,
     Func<CancellationToken, Task<JsonArray>>? softwareReader = null, ILogger<AgentRuntime>? logger = null) : IDisposable
 {
+    private readonly DcLogonSessions _dcLogons = OperatingSystem.IsWindows()
+        ? new(EventLogBookmarkSource.FindLogon) : new();
     private readonly AgentOptions _options = options.Value;
     private readonly IDurableFiles _files = CreateFiles();
     private readonly EventCatalog _catalog = EventCatalog.Load();
@@ -507,7 +509,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     DcBackupKeyAudit.ReadInventory(keyAudit?[DcBackupKeyAudit.Inventory]),
                     OperatingSystem.IsWindows() ? WindowsAuditApi.LapsAttributes : null,
                     OperatingSystem.IsWindows() && enrolled.ReadWindowsProductType() == "LanmanNT"
-                        ? WindowsAuditApi.ReadLocalController : null) : null;
+                        ? WindowsAuditApi.ReadLocalController : null, _dcLogons) : null;
                 var sigma = dc is null && assignment[WorkstationSigma.Key] is JsonObject grant && OperatingSystem.IsWindows()
                     && enrolled.ReadWindowsProductType() == "WinNT" && clock.GetElapsedTime(identityStarted) <= TimeSpan.FromMinutes(2)
                     ? WorkstationSigma.Read(grant, _identity.AgentId, sourceHostId, policy.Revision, workstation, clock.GetUtcNow()) : null;

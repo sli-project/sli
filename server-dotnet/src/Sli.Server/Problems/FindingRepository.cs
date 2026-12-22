@@ -226,6 +226,45 @@ public sealed partial class ProblemRepository
         query.QueueList && query.QueueView is not null && (query.Cohort is null ||
             ProblemCohorts.Parse(query.Cohort)[0]?.ToString() is "finding" or "rule-object" or "rule-source" or
                 "rule-entity" or "password" or "password-source" or "password-account-minute" or "password-guess-address");
+    // Events of a folded line that belong to the period: only its members active in a column of the chart count,
+    // each once. A line of merged password facts sums their attempts. Any other password line shows the facts of one
+    // member, chosen in the same order as the queue chooses them.
+    private static string GroupEvents(bool queueRead)
+    {
+        string members = queueRead ? "queue_group_members" : "queue_population";
+        string facts = queueRead ? "member.facts" : "member.member_facts";
+        string occurrences = queueRead ? "member.occurrences" : "member.member_occurrences";
+        string severity = queueRead ? "member.severity_label" : "member.member_severity";
+        string seen = queueRead ? "member.last_seen_utc" : "member.activity_last";
+        string kind = queueRead ? "member.problem_cohort::jsonb->>0" : "null::text";
+        return $"""
+            , group_events as (
+                select id,case
+                    when bool_or(merged) then
+                        case when count(facts->>'attempts')=count(*) then sum((facts->>'attempts')::bigint) end
+                    when (array_agg(facts order by place))[1] is not null then
+                        ((array_agg(facts order by place))[1]->>'attempts')::bigint
+                    else sum(occurrences) end as total
+                from (
+                    select active.id,chosen.facts,{occurrences} as occurrences,
+                        coalesce({kind} in ('password-source','password-guess-address'),false) as merged,
+                        row_number() over (partition by active.id order by
+                            coalesce(member.rule_code='semantic.qw.password-brute-force'
+                                and chosen.facts->>'password_success'='true',false) desc,
+                            case when {kind}='password-account-minute' then {(queueRead ? "member.status_rank" : "0")} end,
+                            case {severity} when 'critical' then 1 when 'high' then 2
+                                when 'medium' then 3 when 'low' then 4 else 5 end,
+                            case when {kind}='password-account-minute' then {(queueRead ? "member.account_source" : "false")} end desc,
+                            {seen} desc,member.id desc) as place
+                    from (select distinct id,member_id from active_members) active
+                    join {members} member on member.id=active.member_id
+                    cross join lateral (select case when member.rule_code in
+                        ('semantic.qw.password-brute-force','semantic.qw.password-spray') then {facts} end as facts) chosen
+                ) member_values
+                group by id
+            )
+            """;
+    }
     private const string PromotedSeverity = """
         case when findings.rule_code in ('semantic.qw.account-decoy','semantic.qw.file-decoy')
             or (findings.rule_code in ('semantic.qw.password-brute-force','semantic.qw.password-spray')
@@ -329,7 +368,10 @@ public sealed partial class ProblemRepository
         var period = new List<string>();
         if (!string.IsNullOrEmpty(query.From)) { args["from"] = query.From; period.Add("findings.last_seen_utc::timestamptz>=@from::timestamptz"); }
         if (!string.IsNullOrEmpty(query.To)) { args["to"] = query.To; period.Add("findings.last_seen_utc::timestamptz<@to::timestamptz"); }
-        clauses.AddRange(period);
+        // In the queue the period limits resolved problems only: nobody has closed the others yet.
+        if (query.QueueView is not null && period.Count > 0)
+            clauses.Add($"(({queueState})<>'resolved' or ({string.Join(" and ", period)}))");
+        else clauses.AddRange(period);
         if (!string.IsNullOrEmpty(query.Search)) {
             args["q"] = "%" + query.Search.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_") + "%";
             const string search = "(findings.title ilike @q or findings.actor ilike @q or findings.target ilike @q or findings.summary ilike @q or findings.rule_code ilike @q)";
@@ -400,7 +442,8 @@ public sealed partial class ProblemRepository
             // Read the visible rows once. The date and open predicates can use
             // their indexes without fetching every candidate again by ID.
             // Effective state and admission are still checked after the joins.
-            string candidates = openOnly ? openCandidates : string.Join(" and ", period);
+            string candidates = openOnly ? openCandidates
+                : $"({openCandidates}) or findings.status='deferred' or ({string.Join(" and ", period)})";
             storedPopulation = $"""
                 from (select * from problem_queue_visible543 findings where {candidates}) findings
                 """;
@@ -454,7 +497,7 @@ public sealed partial class ProblemRepository
             args["show_sources"] = false;
             string facts = query.GroupQueue ? "f.password_facts" : useStoredRows ? "source.password_facts" : ProblemCohorts.PasswordFacts("source");
             string aliases = query.GroupQueue ? "f.password_aliases" : useStoredRows ? "source.password_aliases" : "null::jsonb";
-            string occurrences = query.GroupQueue ? "f.occurrence_count" : useStoredRows ? "source.occurrences" : "1+greatest(source.repeat_count,0)";
+            string occurrences = useStoredRows ? "source.occurrences" : "1+greatest(source.repeat_count,0)";
             string counters = query.GroupQueue ? "queue_groups" : "trend_findings";
             string start = query.GroupQueue ? prefix : $"""
                 with trend_findings as materialized (
@@ -476,7 +519,7 @@ public sealed partial class ProblemRepository
                         countedAttempts, "bucket.starts", "bucket.ends")}
                 ), active_buckets as (
                     select distinct id,number from active_members
-                ), object_counts as (
+                ){(query.GroupQueue ? GroupEvents(useQueueRead) : "")}, object_counts as (
                     select left(trim(subject.name),256) as name,count(*) as count,
                         case when bool_and(f.rule_code <> 'semantic.qw.file-acl-broad-write' and subject.total is not null)
                             then sum(subject.total) end as events,
@@ -485,15 +528,18 @@ public sealed partial class ProblemRepository
                     from {counters} f
                     join {(useStoredRows ? "public.problem_queue_visible543" : "public.findings")} source on source.id=f.id
                     cross join lateral (select {facts} as facts,{aliases} as aliases) attack
+                    {(query.GroupQueue ? "join group_events on group_events.id=f.id" : "")}
                     cross join lateral (select
                         case when f.rule_code in ('semantic.qw.password-spray','semantic.qw.password-brute-force')
                             then case when @show_sources then
                             {PasswordOrigin("attack.facts", "attack.aliases", "source.source")} end
                             else source.target end as name,
+                        {(query.GroupQueue ? "group_events.total" : $"""
                         case when f.rule_code in ('semantic.qw.password-spray','semantic.qw.password-brute-force')
                             and attack.facts is not null then (attack.facts->>'attempts')::bigint
-                            else {occurrences} end as total) subject
-                    where @show_objects and nullif(trim(subject.name),'') is not null
+                            else {occurrences} end
+                        """)} as total) subject
+                    where @show_objects and f.id in (select id from active_buckets) and nullif(trim(subject.name),'') is not null
                         and trim(subject.name) !~* '^(sid:|S-1-)'
                     group by 1 order by count desc,events desc nulls last,name limit 5
                 ), buckets as (

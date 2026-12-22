@@ -12,7 +12,9 @@ internal static class ProblemCohorts
     internal static string Queue(string population, string where, string status, string accepted, string partition = "", bool owners = false, bool usePasswordProjection = false, bool useQueueRead = false, bool useStoredRows = false, bool activity = false) => Sql(useQueueRead ? "queue-stored-groups" : "queue-groups", usePasswordProjection, useStoredRows)
         .Replace("__POPULATION__", population).Replace("__WHERE__", where).Replace("__STATUS__", status).Replace("__ACCEPTED__", accepted)
         .Replace("__ACTIVITY_COLUMNS__", activity ?
-            "findings.rule_code,findings.last_seen_utc::timestamptz as activity_last,min(findings.created_at) over (partition by cohort.key__PARTITION__) as first_created," : "")
+            "findings.rule_code,findings.last_seen_utc::timestamptz as activity_last,min(findings.created_at) over (partition by cohort.key__PARTITION__) as first_created," +
+            // The trend counts a folded line from its members active in the period.
+            "password.facts as member_facts,counted.occurrences as member_occurrences,findings.severity as member_severity," : "")
         .Replace("__PARTITION__", partition)
         .Replace("__ACTIVITY_STATS__", activity ? "rule_code,min(created_at) over cohort as first_created," : "")
         .Replace("__ACTIVITY_GROUP__", activity ? "rule_code,view_key,owner,first_created," : "")
