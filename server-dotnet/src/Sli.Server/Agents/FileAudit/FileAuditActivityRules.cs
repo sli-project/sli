@@ -30,12 +30,54 @@ internal static class FileAuditActivityRules
         foreach(var snapshot in rows) { var kinds=snapshot["objects"]!.AsArray().OfType<JsonObject>().Where(x=>FoldPath(S(x["path"])!)==path).Select(x=>S(x["object_type"])!).Distinct().ToList(); if(kinds.Count==1) return (kinds[0],snapshot); }
         return ("unknown",null);
     }
+    private static string OriginalPath(JsonObject action) =>
+        FoldPath(S(action["old_path"]) ?? S(action["path"])!);
+
+    internal static IEnumerable<(string Scope, JsonArray Paths)> LookupScopes(JsonArray actions, int threshold, int seconds)
+    {
+        // rule_context orders by observation time. Include unknown kinds in this upper bound.
+        var changes = actions.OfType<JsonObject>().Where(a =>
+            S(a["operation"]) is "write" or "rename" or "delete" or "delete_right"
+            && S(a["object_type"]) != "directory" && S(a["outcome"]) == "success"
+            && !string.IsNullOrEmpty(S(a["subject_sid"])) && !string.IsNullOrEmpty(S(a["path"])));
+        foreach (var scope in changes.GroupBy(a => S(a["collection_scope_id"])!))
+        {
+            bool Possible(IEnumerable<JsonObject> account)
+            {
+                var window = new Queue<(DateTimeOffset At, string Path)>();
+                var counts = new Dictionary<string,int>();
+                foreach (var item in account)
+                {
+                    var at = T(item["observed_at"]);
+                    while (window.TryPeek(out var first) && first.At < at.AddSeconds(-seconds))
+                    {
+                        window.Dequeue();
+                        if (--counts[first.Path] == 0) counts.Remove(first.Path);
+                    }
+                    var path = OriginalPath(item);
+                    window.Enqueue((at,path));
+                    counts[path] = counts.GetValueOrDefault(path) + 1;
+                    if (counts.Count >= threshold) return true;
+                }
+                return false;
+            }
+            if (scope.GroupBy(a => S(a["subject_sid"])).Any(group => group.Count() >= threshold && Possible(group)))
+                yield return (scope.Key, new JsonArray(scope.Select(OriginalPath).Distinct()
+                    .Select(path => (JsonNode?)JsonValue.Create(path)).ToArray()));
+        }
+    }
+
     public static (JsonArray Results, int DistinctFiles, bool MissingKinds) Evaluate(
-        JsonArray actions,JsonObject config,string agent,string source,JsonArray snapshots,JsonObject? calendar)
+        JsonArray actions,JsonObject config,string agent,string source,JsonArray snapshots,JsonObject? calendar,
+        IReadOnlyDictionary<string,JsonObject>? crawls = null)
     {
         var zone=calendar is null ? null : WorkingTime.Validate(calendar);
         var roots=config["roots"]!.AsArray().OfType<JsonObject>().ToDictionary(x=>S(x["collection_scope_id"])!);
         var eligible=new Dictionary<string,(JsonObject Action,JsonObject? Snapshot)>();
+        var mass = new Dictionary<string,(JsonObject Action,JsonObject? Snapshot)>();
+        var paths = crawls?.ToDictionary(pair => pair.Key, pair => pair.Value["paths"]!.AsArray()
+            .OfType<JsonObject>().GroupBy(row => S(row["path"])!).ToDictionary(group => group.Key,
+                group => group.OrderByDescending(row => S(row["object_type"]) == "directory").First()));
         var orderedActions=actions.OfType<JsonObject>().OrderBy(x=>T(x["observed_at"])).ThenBy(x=>S(x["action_id"]),StringComparer.Ordinal);
         var knownKinds=new Dictionary<(string Scope,string Subject,string Path),string>();
         bool missingKinds = false;
@@ -48,11 +90,31 @@ internal static class FileAuditActivityRules
                 kind=knownKinds.GetValueOrDefault((scope,subject,FoldPath(S(item["old_path"]) ?? path)),"unknown");
             if(kind=="unknown") (kind,snapshot)=Inventory(item,snapshots);
             if(kind is "file" or "directory") knownKinds[(scope,subject,FoldPath(path))]=kind;
-            if(kind=="unknown" && op is "write" or "rename" or "delete") missingKinds = true;
-            if(kind!="file" || op=="delete_right") continue;
             string id=S(item["action_id"])!;
-            if(eligible.TryGetValue(id,out var old) && !PythonMetadataEquality.Equal(old.Action,item)) throw new InvalidDataException("file_audit_action_replay_conflict");
-            eligible[id]=(item,snapshot);
+            if(kind=="file" && op!="delete_right")
+            {
+                if(eligible.TryGetValue(id,out var old) && !PythonMetadataEquality.Equal(old.Action,item))
+                    throw new InvalidDataException("file_audit_action_replay_conflict");
+                eligible[id]=(item,snapshot);
+            }
+
+            // Never feed crawl-only classifications back to working time or reads.
+            if (op != "read")
+            {
+                if (paths is not null && paths.TryGetValue(scope,out var inventory))
+                {
+                    var known = inventory.GetValueOrDefault(OriginalPath(item));
+                    if (known is null && crawls![scope]["complete"]!.GetValue<bool>()) continue;
+                    if (kind == "unknown" && S(known?["object_type"]) == "directory") continue;
+                    if (kind == "unknown" && known is not null)
+                        (kind,snapshot) = ("file",known);
+                }
+                if (kind == "unknown") missingKinds = true;
+            }
+            if (kind != "file") continue;
+            if (mass.TryGetValue(id,out var prior) && !PythonMetadataEquality.Equal(prior.Action,item))
+                throw new InvalidDataException("file_audit_action_replay_conflict");
+            mass[id]=(item,snapshot);
         }
         var result=new List<JsonObject>();
         var ordered=eligible.Values.OrderBy(x=>T(x.Action["observed_at"])).ThenBy(x=>S(x.Action["action_id"]),StringComparer.Ordinal).ToList();
@@ -62,18 +124,33 @@ internal static class FileAuditActivityRules
         }
         int seconds=config["mass_operation_seconds"]!.GetValue<int>(),threshold=config["mass_operation_files"]!.GetValue<int>();
         int distinctFiles = 0;
-        foreach(var group in ordered.GroupBy(x=>(Scope:S(x.Action["collection_scope_id"])!,Subject:S(x.Action["subject_sid"])!,
+        foreach(var group in mass.Values.GroupBy(x=>(Scope:S(x.Action["collection_scope_id"])!,Subject:S(x.Action["subject_sid"])!,
             Read:S(x.Action["operation"])=="read"))) {
             var window=new List<(JsonObject Action,JsonObject? Snapshot)>(); (List<(JsonObject Action,JsonObject? Snapshot)> Rows,int Count)? selected=null;
             void Emit() { if(selected is null) return; var (rows,count)=selected.Value; var first=rows[0].Action;var last=rows[^1].Action;
                 var details=new JsonObject { ["distinct_files"]=count,["threshold"]=threshold,["window_seconds"]=seconds,["window_start"]=first["observed_at"]!.DeepClone(),["window_end"]=last["observed_at"]!.DeepClone() };
-                string operation=group.Key.Read ? "read" : rows.All(x=>S(x.Action["operation"])=="delete") ? "delete" : "write";
+                string operation=group.Key.Read ? "read" : rows.All(x=>S(x.Action["operation"]) is "delete" or "delete_right")
+                    && rows.Any(x=>S(x.Action["operation"])=="delete") ? "delete" : "write";
                 result.Add(Finding("file-audit.mass-"+operation,agent,source,group.Key.Scope,group.Key.Subject,S(last["observed_at"])!,rows.Select(x=>x.Action),rows.Where(x=>x.Snapshot is not null).Select(x=>x.Snapshot!),details)); selected=null; }
+            // For ordinary writes keep path counts incrementally. Renames need alias replay
+            // when the first event of a chain leaves the window.
+            bool aliases = group.Any(x => x.Action["old_path"] is not null);
+            var counts = new Dictionary<string,int>();
+            var recent = new Queue<(DateTimeOffset At,string Path)>();
             foreach(var row in group) {
-                var cutoff=T(row.Action["observed_at"]).AddSeconds(-seconds);
-                window.RemoveAll(x=>T(x.Action["observed_at"])<cutoff);
+                var at = T(row.Action["observed_at"]);
+                var cutoff = at.AddSeconds(-seconds);
+                while (recent.TryPeek(out var first) && first.At < cutoff)
+                {
+                    recent.Dequeue();
+                    window.RemoveAt(0);
+                    if (--counts[first.Path] == 0) counts.Remove(first.Path);
+                }
+                var path = FoldPath(S(row.Action["path"])!);
+                recent.Enqueue((at,path));
+                counts[path] = counts.GetValueOrDefault(path) + 1;
                 window.Add(row);
-                int count=DistinctFiles(window.Select(x=>x.Action));
+                int count = aliases ? DistinctFiles(window.Select(x=>x.Action)) : counts.Count;
                 if (!group.Key.Read) distinctFiles = Math.Max(distinctFiles,count);
                 if(count>=threshold) selected=(window.ToList(),count); else Emit();
             }

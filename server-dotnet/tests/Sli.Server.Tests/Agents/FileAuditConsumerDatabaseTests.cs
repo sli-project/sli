@@ -998,9 +998,112 @@ public class FileAuditConsumerDatabaseTests
     public Task Paged_unicode_apply_publishes_110_file_writes_while_a_backfill_drains(bool configuredSourceName) =>
         PublishPagedFileWritesAsync(configuredSourceName);
 
+    [Fact]
+    public async Task Known_paths_require_an_intact_scan_and_a_live_receipt()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct,throughVersion:714);
+        string migration = MigrationDirectory.Read(715).First().Path;
+        await fixture.Pg.ApplyFileAsync(migration,null,ct);
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration,"rollback.sql"),null,ct);
+        await fixture.Pg.ApplyFileAsync(migration,null,ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await Register(owner,ct);
+        var packet = await Seed(owner,ct,"write",4663);
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        Assert.Equal(0,await Number(owner,"""
+            select count(*) from pg_proc p cross join lateral aclexplode(p.proacl) acl
+            where p.proname='rule_known_paths715' and (acl.grantee=0
+                or has_function_privilege('adlog_notification_worker',p.oid,'execute'))
+            """,ct));
+        async Task<JsonObject> Lookup(Guid id,string paths = """["c:\\файл"]""")
+        {
+            await using var cmd = new NpgsqlCommand("""
+                select sli_plugin_file_audit.rule_known_paths715(@agent,@packet,'scope:files',
+                    '2026-12-11 UTC','2026-12-12 UTC',@paths)::text
+                """,app);
+            cmd.Parameters.AddWithValue("agent",Agent);
+            cmd.Parameters.AddWithValue("packet",id);
+            cmd.Parameters.AddWithValue("paths",NpgsqlDbType.Jsonb,paths);
+            return JsonNode.Parse((string)(await cmd.ExecuteScalarAsync(ct))!)!.AsObject();
+        }
+        await Assert.ThrowsAsync<PostgresException>(()=>Lookup(Guid.NewGuid()));
+        foreach (string invalid in new[]{"{}","[1]","["+string.Join(",",Enumerable.Repeat("\"x\"",4097))+"]"})
+            await Assert.ThrowsAsync<PostgresException>(()=>Lookup(packet.Id,invalid));
+        async Task Change(string sql,bool complete,int matches=1)
+        {
+            await PostCollectionPostgres.Sql(owner,sql,ct);
+            var result = await Lookup(packet.Id);
+            Assert.Equal(complete,result["complete"]!.GetValue<bool>());
+            Assert.Equal(matches,result["paths"]!.AsArray().Count);
+        }
+        await Change("""
+            insert into sli_plugin_file_audit.access_snapshots
+                (snapshot_id,agent_id,source_instance_id,collection_scope_id,observed_at,contract_version,
+                 completeness,snapshot_sha256,snapshot,unread_objects)
+            select md5(n::text)::uuid,id,host_id::text,'scope:files','2026-12-01 UTC'::timestamptz+n*interval '1 minute',
+                1,'partial',repeat('b',64),jsonb_build_object('scan_id',case when n>=3 then 'b' else 'a' end,
+                'page_number',case when n>=3 then n-3 else n end,'has_more',true,'objects',case when n=0 then
+                '[{"path":"C:/ФАЙЛ","object_type":"file"},{"path":"C:/Folder","object_type":"directory"}]'::jsonb
+                else '[]'::jsonb end),0 from sli_agents cross join generate_series(0,514) n
+            """,false,0);
+        async Task AssertFinishedPagePlan()
+        {
+            await PostCollectionPostgres.Sql(owner,"analyze sli_plugin_file_audit.access_snapshots",ct);
+            await using var cmd = new NpgsqlCommand("""
+                explain (analyze, format json)
+                select s.observed_at,s.snapshot_id,s.snapshot->>'scan_id',(s.snapshot->>'page_number')::int
+                from sli_plugin_file_audit.access_snapshots s
+                where s.agent_id=@agent and s.source_instance_id=(select host_id::text from sli_agents where id=@agent)
+                  and s.collection_scope_id='scope:files' and s.observed_at<='2026-12-11 UTC'
+                  and s.snapshot->'has_more'='false'::jsonb
+                order by s.observed_at desc,s.snapshot_id desc limit 1
+                """,owner);
+            cmd.Parameters.AddWithValue("agent",Agent);
+            Assert.Contains("file_audit_finished_snapshot715",(string)(await cmd.ExecuteScalarAsync(ct))!);
+        }
+        await AssertFinishedPagePlan();
+        await Change("""
+            update sli_plugin_file_audit.access_snapshots set snapshot=jsonb_set(snapshot,'{has_more}','false'),
+                observed_at='2026-12-11 01:00 UTC' where snapshot->>'scan_id'='a' and snapshot->>'page_number'='2'
+            """,false,0);
+        await Change("""
+            update sli_plugin_file_audit.access_snapshots set observed_at='2026-12-01 00:02 UTC'
+            where snapshot->>'scan_id'='a' and snapshot->>'page_number'='2'
+            """,true);
+        await AssertFinishedPagePlan();
+        await Change("update sli_plugin_file_audit.access_snapshots set unread_objects=1 where snapshot->>'page_number'='1'",false);
+        await Change("""
+            update sli_plugin_file_audit.access_snapshots set unread_objects=0;
+            insert into sli_plugin_file_audit.actions(action_id,contract_version,agent_id,source_instance_id,
+                collection_scope_id,observed_at,path,operation,outcome,projection_version,handle_id,server_process_id)
+            select repeat('c',64),1,id,host_id::text,'scope:files','2026-11-30 UTC','C:/Folder','delete_right',
+                'success',1,'1',2 from sli_agents
+            """,true);
+        await Change("update sli_plugin_file_audit.actions set observed_at='2026-12-12 UTC',path='C:/Other'",true);
+        await Change("update sli_plugin_file_audit.actions set path='C:/FOLDER'",false);
+        await Change("""
+            insert into sli_plugin_file_audit.actions(action_id,contract_version,agent_id,source_instance_id,
+                collection_scope_id,observed_at,path,operation,outcome,projection_version,handle_id,server_process_id)
+            select repeat('d',64),1,id,host_id::text,'scope:files','2026-12-12 UTC','c:/folder','delete',
+                'success',1,'1',2 from sli_agents
+            """,true);
+        await Change("update sli_plugin_file_audit.actions set handle_id=null",false);
+        await Change("""
+            delete from sli_plugin_file_audit.actions;
+            delete from sli_plugin_file_audit.access_snapshots where snapshot->>'page_number'='1'
+            """,false);
+    }
+
+    [Fact]
+    public Task Known_paths_are_queried_only_when_the_window_reaches_100_files() =>
+        PublishPagedFileWritesAsync(true, checkLookupThreshold:true);
+
     // onProblem lets another test work with the problem the detector has just published; the scenario stops there.
     internal static async Task PublishPagedFileWritesAsync(bool configuredSourceName,
-        Func<SqlPostgresFixture, NpgsqlConnection, long, string, Task>? onProblem = null)
+        Func<SqlPostgresFixture, NpgsqlConnection, long, string, Task>? onProblem = null, bool checkLookupThreshold = false)
     {
         const string root = @"C:\SLI-Lab-Files\Обмен";
         const string commandId = "paged-unicode-apply";
@@ -1013,7 +1116,7 @@ public class FileAuditConsumerDatabaseTests
         await fixture.Pg.ApplyFileAsync(Path.Combine(PostCollectionPostgres.Repository(),
             "config/postgres_migrations/462_file_actions_and_problems.sql"), null, ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
-        await SemanticOutboxThroughputPostgresTests.Seed(owner, 1, 149_998, ct);
+        if (!checkLookupThreshold) await SemanticOutboxThroughputPostgresTests.Seed(owner, 1, 149_998, ct);
         string lanes = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/463_semantic_outbox_lanes.sql");
         await fixture.Pg.ApplyFileAsync(lanes, null, ct);
         string episodes = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/464_file_ransom_episodes.sql");
@@ -1124,14 +1227,17 @@ public class FileAuditConsumerDatabaseTests
         }
 
         PacketRecord Row(int record, int eventId, string fields, bool failure = false, int? handle = null, string subject = sid,
-            DateTimeOffset? eventTime = null)
+            DateTimeOffset? eventTime = null, bool standaloneWrite = false)
         {
+            string handleFields = standaloneWrite ? "" : $$"""
+                <Data Name="SubjectLogonId">0x12</Data>
+                <Data Name="ProcessId">0x10</Data><Data Name="HandleId">0x{{(handle ?? (eventId == 4660 ? record - 1 : record)):x}}</Data>
+                """;
             string xml = $$"""
                 <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System>
                 <Provider Name="{{FileAuditPolicy.Provider}}"/><EventID>{{eventId}}</EventID><Keywords>{{(failure ? "0x8010000000000000" : "0x8020000000000000")}}</Keywords>
                 <EventRecordID>{{record}}</EventRecordID><TimeCreated SystemTime="{{(eventTime ?? referenceAt).UtcDateTime:O}}"/><Channel>Security</Channel></System>
-                <EventData><Data Name="SubjectUserSid">{{subject}}</Data><Data Name="SubjectLogonId">0x12</Data>
-                <Data Name="ProcessId">0x10</Data><Data Name="HandleId">0x{{(handle ?? (eventId == 4660 ? record - 1 : record)):x}}</Data>{{fields}}</EventData></Event>
+                <EventData><Data Name="SubjectUserSid">{{subject}}</Data>{{handleFields}}{{fields}}</EventData></Event>
                 """;
             return new PacketRecord("event_xml", record, EventXml.Parse(xml,source,"localhost","Security"));
         }
@@ -1155,7 +1261,42 @@ public class FileAuditConsumerDatabaseTests
         var wrongEvents = CollectionPacket.Make(source,"Security",generation,
             new JsonObject { ["after_record_id"] = null, ["last_record_id"] = 29 },
             Enumerable.Range(1,29).Select(record => Row(record,4625,"",failure:true)).ToArray(),"not_proven",Context(),now);
+        long? previous = 29;
+        long sequence = 1;
         var cursor = Bookmark(29);
+        if (checkLookupThreshold)
+        {
+            await fixture.Pg.ApplyMigrationsAsync(MigrationDirectory.Read(464).Select(m => m.Path),ct);
+            await PostCollectionPostgres.Sql(owner,"""
+                create or replace function sli_plugin_file_audit.rule_known_paths715(
+                    p_agent uuid,p_packet uuid,p_scope text,p_before timestamptz,p_end timestamptz,p_paths jsonb)
+                returns jsonb language plpgsql stable security definer set search_path=pg_catalog,pg_temp as $$
+                begin
+                    raise exception 'known_paths_lookup_called';
+                end $$;
+                """,ct);
+            generation = host.ToString("D");
+            previous = null;
+            sequence = 0;
+            cursor = Cursor.Start("bookmark");
+            Task ImportWrites(int first, int count)
+            {
+                var context = Context();
+                var kinds = new JsonObject();
+                context["object_kinds"] = kinds;
+                var writes = Enumerable.Range(first,count).Select(i =>
+                {
+                    kinds[i.ToString(System.Globalization.CultureInfo.InvariantCulture)] = "file";
+                    return Row(i,4663,Access(PathOf(i),"0x2"),standaloneWrite:true);
+                }).ToArray();
+                return ImportBurstBatch(writes,first+count-1,context);
+            }
+            for (int first = 1; first <= 99; first += 25)
+                await ImportWrites(first,Math.Min(25,100-first));
+            var error = await Assert.ThrowsAsync<PostgresException>(() => ImportWrites(100,1));
+            Assert.Equal("known_paths_lookup_called",error.MessageText);
+            return;
+        }
         var badSample = new Sample(FileAuditPolicy.ModuleId,host.ToString(),"Security",generation,Cursor.Start("bookmark"),cursor,wrongEvents,
             PolicyRevision:"2",ContinuityState:"not_proven",FilteredCount:0,LostCount:0);
         var badPacket = Packets.Make(signer,Agent.ToString(),1,badSample,now);
@@ -1173,8 +1314,44 @@ public class FileAuditConsumerDatabaseTests
         }
         Assert.Equal(0,await Number(owner,"select count(*) from sli_agent_packet_inbox",ct));
         Assert.Equal(0,await Number(owner,"select count(*) from sli_agent_receipts",ct));
-        long? previous = 29;
-        long sequence = 1;
+        await using var worker = new NpgsqlConnection(fixture.Dsn("sli_semantic_login"));
+        await worker.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(worker,"set role adlog_semantic_worker",ct);
+        async Task UpgradeAfterFirstPacket()
+        {
+            await using (var tx = await worker.BeginTransactionAsync(ct))
+            {
+                var sourceBinding = (await new SemanticSession(worker,tx).QueryAsync("""
+                    select source from public.default_detection_sources()
+                    where source#>>'{scope,plugin_id}'='sli.file-audit'
+                    """,ct)).Single()!["source"]!;
+                var scope = sourceBinding["scope"]!;
+                var config = sourceBinding["config"]!;
+                string checkpoint = Packets.Digest(new JsonObject
+                {
+                    ["scope"]=scope.DeepClone(), ["agent_id"]=sourceBinding["agent_id"]!.DeepClone(),
+                    ["policy_revision"]=1, ["evaluation_mode"]="enabled",
+                    ["source_policy_revision"]=config["policy_revision"]!.DeepClone(),
+                    ["threshold"]=config["mass_operation_files"]?.DeepClone() ?? JsonValue.Create(100),
+                    ["window_seconds"]=config["mass_operation_seconds"]?.DeepClone() ?? JsonValue.Create(300)
+                });
+                await using var legacy = new NpgsqlCommand("""
+                    insert into semantic_file_ransom_episodes(episode_key,checkpoint_key,scope_json,entity_key,first_seen,last_seen,incomplete)
+                    values(repeat('a',64),@checkpoint,@scope,@entity,@first,@last,true)
+                    """,owner);
+                legacy.Parameters.AddWithValue("checkpoint",checkpoint);
+                legacy.Parameters.AddWithValue("scope",NpgsqlDbType.Jsonb,scope.ToJsonString());
+                legacy.Parameters.AddWithValue("entity",Packets.Digest(new JsonArray(checkpoint,sid)));
+                legacy.Parameters.AddWithValue("first",referenceAt.AddHours(-1));
+                legacy.Parameters.AddWithValue("last",referenceAt.AddMinutes(-1));
+                await legacy.ExecuteNonQueryAsync(ct);
+                await tx.CommitAsync(ct);
+            }
+            await fixture.Pg.ApplyFileAsync(episodes, null, ct);
+            Assert.Equal(1, await Number(owner,"select count(*) from semantic_file_ransom_episodes where incomplete and sealed",ct));
+            await fixture.Pg.ApplyMigrationsAsync(MigrationDirectory.Read(465).Select(m => m.Path),ct);
+        }
+
         foreach (var batch in rows.Chunk(25))
         {
             long last = (long)batch[^1].RecordId!.Value;
@@ -1197,6 +1374,7 @@ public class FileAuditConsumerDatabaseTests
             await tx.CommitAsync(ct);
             cursor = next;
             previous = last;
+            if (sequence == 2) await UpgradeAfterFirstPacket();
         }
         Assert.Equal(sequence - 1, await Number(owner,"select count(*) from sli_agent_packet_inbox where imported_at is not null and envelope->>'module_id'='sli.file-audit'",ct));
 
@@ -1239,42 +1417,6 @@ public class FileAuditConsumerDatabaseTests
               and result#>>'{details,distinct_files}'='110' and result#>>'{details,threshold}'='100'
               and result#>>'{details,window_seconds}'='300' and finding_id is not null
             """,ct));
-        await using var worker = new NpgsqlConnection(fixture.Dsn("sli_semantic_login"));
-        await worker.OpenAsync(ct);
-        await PostCollectionPostgres.Sql(worker,"set role adlog_semantic_worker",ct);
-        await using (var tx = await worker.BeginTransactionAsync(ct))
-        {
-            var sourceBinding = (await new SemanticSession(worker,tx).QueryAsync("""
-                select source from public.default_detection_sources()
-                where source#>>'{scope,plugin_id}'='sli.file-audit'
-                """,ct)).Single()!["source"]!;
-            var scope = sourceBinding["scope"]!;
-            var config = sourceBinding["config"]!;
-            string checkpoint = Packets.Digest(new JsonObject
-            {
-                ["scope"]=scope.DeepClone(), ["agent_id"]=sourceBinding["agent_id"]!.DeepClone(),
-                ["policy_revision"]=1, ["evaluation_mode"]="enabled",
-                ["source_policy_revision"]=config["policy_revision"]!.DeepClone(),
-                ["threshold"]=config["mass_operation_files"]?.DeepClone() ?? JsonValue.Create(100),
-                ["window_seconds"]=config["mass_operation_seconds"]?.DeepClone() ?? JsonValue.Create(300)
-            });
-            await using var legacy = new NpgsqlCommand("""
-                insert into semantic_file_ransom_episodes(episode_key,checkpoint_key,scope_json,entity_key,first_seen,last_seen,incomplete)
-                values(repeat('a',64),@checkpoint,@scope,@entity,@first,@last,true)
-                """,owner);
-            legacy.Parameters.AddWithValue("checkpoint",checkpoint);
-            legacy.Parameters.AddWithValue("scope",NpgsqlDbType.Jsonb,scope.ToJsonString());
-            legacy.Parameters.AddWithValue("entity",Packets.Digest(new JsonArray(checkpoint,sid)));
-            legacy.Parameters.AddWithValue("first",referenceAt.AddHours(-1));
-            legacy.Parameters.AddWithValue("last",referenceAt.AddMinutes(-1));
-            await legacy.ExecuteNonQueryAsync(ct);
-            await tx.CommitAsync(ct);
-        }
-        await fixture.Pg.ApplyFileAsync(episodes, null, ct);
-        Assert.Equal(1, await Number(owner,"select count(*) from semantic_file_ransom_episodes where incomplete and sealed",ct));
-        foreach (var migration in MigrationDirectory.Read(465))
-            await fixture.Pg.ApplyFileAsync(migration.Path, null, ct);
-
         // Real attested AD inputs exercise both outbox lanes. The file detector
         // uses the same outbox worker that claims the live event.
         var fresh = DateTimeOffset.UtcNow.AddSeconds(-30);
@@ -1458,8 +1600,80 @@ public class FileAuditConsumerDatabaseTests
             Assert.Equal(burst + 2,await Number(owner,"select count(*) from semantic_file_ransom_episodes where not incomplete",ct));
             await FileAuditReportTests.CheckBurst(fixture,end,folder,burst+2,ct);
         }
+        // Repeat just the two matching pages, without the intervening foreign scan.
+        await PostCollectionPostgres.Sql(owner,"""
+            insert into sli_plugin_file_audit.access_snapshots
+                (snapshot_id,agent_id,source_instance_id,collection_scope_id,observed_at,contract_version,
+                 completeness,snapshot_sha256,snapshot,unread_objects)
+            select gen_random_uuid(),agent_id,source_instance_id,collection_scope_id,observed_at+interval '6 hours 5 minutes',
+                contract_version,completeness,snapshot_sha256,snapshot,unread_objects
+            from sli_plugin_file_audit.access_snapshots where snapshot->>'scan_id' in
+                (select snapshot->>'scan_id' from sli_plugin_file_audit.access_snapshots where snapshot->>'page_number'='0')
+            """,ct);
+        async Task ImportChanges(int minutes,int count,bool rename,bool copy=false,bool moved=false)
+        {
+            int record = checked((int)previous!.Value);
+            var at = now.AddMinutes(-minutes);
+            // Standalone writes omit optional handle fields to fit three packets. A rename carries two records per file.
+            foreach (var files in Enumerable.Range(0,count).Chunk(rename ? 12 : copy || moved ? 25 : 37))
+            {
+                var events = new List<PacketRecord>();
+                var kinds = new JsonObject();
+                // The folder's DELETE right arrives with the final writes in this packet.
+                if (moved && files[^1] == count-1)
+                {
+                    int folderHandle = record+1;
+                    events.Add(Row(++record,4656,Access(root,"0x110080"),handle:folderHandle,eventTime:at));
+                    events.Add(Row(++record,4663,Access(root,"0x10000"),handle:folderHandle,eventTime:at));
+                }
+                foreach (int index in files)
+                {
+                    var path = moved ? $@"{root}\moved\item-{index}.txt" : PathOf(copy ? 1000+index : index);
+                    int handle = record+1;
+                    if (rename) events.Add(Row(++record,4656,Access(path,"0x110080"),handle:handle,eventTime:at));
+                    events.Add(Row(++record,4663,Access(path,rename ? "0x10000" : "0x2"),handle:handle,
+                        eventTime:at.AddMilliseconds(1),standaloneWrite:!rename));
+                    if (!rename) kinds[record.ToString(System.Globalization.CultureInfo.InvariantCulture)] = "file";
+                }
+                var context = Context();
+                if (!rename) context["object_kinds"] = kinds;
+                await ImportBurstBatch(events.ToArray(),record,context);
+                at = at.AddSeconds(1);
+            }
+        }
+        async Task PublishChange(int expected)
+        {
+            await using (var tx = await worker.BeginTransactionAsync(ct))
+            {
+                var session = new SemanticSession(worker,tx);
+                var sources = await session.QueryAsync("""
+                    select source from public.default_detection_sources()
+                    where source#>>'{scope,plugin_id}'='sli.file-audit'
+                    """,ct);
+                var detection = await SemanticProduction.ManagedRansom(session,Assert.Single(sources)!["source"]!,now,ct,new DetectionDiagnostics());
+                Assert.Equal(0,detection.Failed);
+                await tx.CommitAsync(ct);
+            }
+            // A burst can queue both the opening result and later extensions.
+            var riskResult = await new SemanticProduction(null!,new(true,true,false,true,true,true),SemanticRuntimeSettings.FindingsMode,16)
+                .ProcessRisk(worker,ct,fileEpisodesOnly:true);
+            Assert.True(expected==riskResult.Number("published"),riskResult.ToJsonString());
+        }
+        await ImportChanges(100,110,false);
+        await PublishChange(1);
+        const string changes = "select count(*) from sli_plugin_file_audit.rule_results where rule_code in ('file-audit.mass-write','file-audit.mass-delete')";
+        long beforeCopy = await Number(owner,changes,ct);
+        await ImportChanges(85,150,false,copy:true);
+        Assert.Equal(beforeCopy,await Number(owner,changes,ct));
+        await PublishChange(0);
+        await ImportChanges(75,110,true);
+        await PublishChange(1);
+        await ImportChanges(45,120,false,moved:true);
+        await PublishChange(1);
+        Assert.Equal(7,await Number(owner,"select count(*) from semantic_file_ransom_episodes where not incomplete",ct));
+
         int nextRecord=checked((int)previous!.Value)+1;
-        var lostAt=now.AddHours(-1);
+        var lostAt=now.AddMinutes(-30);
         await ImportBurstBatch([Row(nextRecord,4663,Access(PathOf(1),"0x2"),eventTime:lostAt)],nextRecord,Context());
         var lostContext=Context();
         lostContext["lost_count"]=1;

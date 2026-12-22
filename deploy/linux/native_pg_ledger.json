@@ -944,6 +944,8 @@
     "config/postgres_migrations/713_file_audit_problem_domain.sql": "274d698984a4a9f5bb1185afdf9e3a10cd1c7f44eec9affdf0dd59ddd417463b",
     "config/postgres_migrations/714_file_alert_facts.rollback.sql": "dc6e82a88a623d785356ae44be5ff345cfd4902166529d01f602cdba584b01d2",
     "config/postgres_migrations/714_file_alert_facts.sql": "7925473180bebed1dc2670e3ae814750151855d5675e2bc992c875effc550de4",
+    "config/postgres_migrations/715_file_known_paths.rollback.sql": "4cf266d1ff79496bb389b3798898f79181ed727bf992b44f8e5dcbccdc91d6a6",
+    "config/postgres_migrations/715_file_known_paths.sql": "8dd8760463f09962f6f8d4ac54209dcf8ce7ee40354620508715aafdeb07f66e",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
