@@ -61,13 +61,18 @@ public sealed class ProblemEndpointTests
     {
         public readonly Repository Repo = new(); public readonly Authentication Auth = new();
         public HttpClient Client = null!; IHost host = null!;
-        public static async Task<Fixture> Start(bool allowed = true, AccessFacts? facts = null, TimeProvider? clock = null, IProblemRepository? repository = null)
+        public static async Task<Fixture> Start(bool allowed = true, AccessFacts? facts = null, TimeProvider? clock = null, IProblemRepository? repository = null, string? address = null)
         {
             var f = new Fixture(); var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Sli:AuthRequired"] = "true" }).Build();
             f.host = await new HostBuilder().ConfigureWebHost(web => web.UseTestServer().ConfigureServices(s => {
                 s.AddRouting(); s.AddLogging(); s.AddSingleton<IConfiguration>(config); s.AddSingleton(new AuthRequestPolicy(config)); s.AddSingleton(new TransportGate(config));
                 s.AddSingleton<IPrincipalAuthenticator>(f.Auth); s.AddSingleton<IAccessFactsRepository>(new FactsReader(allowed, facts)); s.AddSingleton<IProblemRepository>(repository ?? f.Repo); s.AddSingleton(clock ?? TimeProvider.System);
-            }).Configure(app => { app.UseRouting(); app.UseEndpoints(e => e.MapProblemLifecycle()); })).StartAsync(TestContext.Current.CancellationToken);
+            }).Configure(app => {
+                if (address != null) app.Use(async (context, next) => {
+                    context.Connection.RemoteIpAddress = System.Net.IPAddress.Parse(address);
+                    await next();
+                });
+                app.UseRouting(); app.UseEndpoints(e => e.MapProblemLifecycle()); })).StartAsync(TestContext.Current.CancellationToken);
             f.Client = f.host.GetTestClient(); f.Client.BaseAddress = new("https://localhost"); f.Client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en"); return f;
         }
         public async Task<(int Status, JsonObject Json)> Send(string method, string path, string? body)

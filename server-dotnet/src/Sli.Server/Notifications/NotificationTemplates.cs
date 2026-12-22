@@ -47,7 +47,7 @@ public sealed partial class NotificationAdministrationRepository
             string code = kind == "default" ? "notify.templateDefault" : "notify.kind." + kind;
             string title = ProblemJson.Text(ProblemPresentation.Message(code, language)["text"]);
             if (title == code) title = ProblemJson.Text(ProblemPresentation.Message("notify.unknownKind", language)["text"]);
-            await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, null, "notifications",
+            await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, actor.JournalAddress, "notifications",
                 reset ? "notification_template_reset" : "notification_template_saved", "notification_template",
                 kind + ":" + language, title + " · " + language.ToUpperInvariant(), null,
                 new JsonArray(new JsonObject { ["field"] = "text", ["redacted"] = true }), ct);

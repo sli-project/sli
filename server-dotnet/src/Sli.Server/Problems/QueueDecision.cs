@@ -182,7 +182,7 @@ public sealed partial class ProblemRepository
         if (comment) changes.Add(new JsonObject { ["field"] = "comment", ["redacted"] = true });
         if (changes.Count == 0) return;
         string key = finding["id"]!.ToString();
-        await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, null, "problems", "problem_decision",
+        await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, actor.JournalAddress, "problems", "problem_decision",
             "problem", key, ProblemJson.Text(finding["title"]), "/app/report/security.problems?id=" + key, changes, ct);
     }
 }

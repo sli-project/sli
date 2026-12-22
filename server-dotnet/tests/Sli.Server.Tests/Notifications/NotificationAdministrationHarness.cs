@@ -127,6 +127,8 @@ internal sealed class NotificationHarness : IAsyncDisposable
     public string Scope = "{\"kind\":\"all\"}"; public bool Reports = true, Deliveries = true, Configure = true, GlobalCapability = true, Queue = true;
     public bool Authenticated = true;
     private IHost? host; private HttpClient? http;
+    public INotificationAdministrationRepository? DatabaseRepository { get; init; }
+    public string? Address { get; init; }
     public NotificationHarness()
     { Files.Values["notification_telegram_token"] = Encoding.UTF8.GetBytes("1:synthetic"); Service = new(Files, Bot, "https://sli.invalid"); Client = new(Service); }
     private sealed class Auth(NotificationHarness harness) : IPrincipalAuthenticator
@@ -153,8 +155,13 @@ internal sealed class NotificationHarness : IAsyncDisposable
             {
                 s.AddRouting(); s.AddLogging(builder => builder.AddProvider(new Capture(Logs))); s.AddSingleton<IConfiguration>(config); s.AddSingleton(new AuthRequestPolicy(config)); s.AddSingleton(new TransportGate(config));
                 s.AddSingleton<IPrincipalAuthenticator>(new Auth(this)); s.AddSingleton<IAccessFactsRepository>(new Facts(this));
-                s.AddSingleton<INotificationAdministrationRepository>(Repository); s.AddSingleton<INotificationRecipientAccess>(Recipients); s.AddSingleton<INotificationSetupClient>(Client); s.AddScoped<NotificationAdministration>();
-            }).Configure(app => { app.UseRouting(); app.UseEndpoints(e => { e.MapNotificationAdministration(); e.MapFallback(c => { c.Response.StatusCode = 501; return Task.CompletedTask; }); }); })).StartAsync();
+                s.AddSingleton<INotificationAdministrationRepository>(DatabaseRepository ?? Repository); s.AddSingleton<INotificationRecipientAccess>(Recipients); s.AddSingleton<INotificationSetupClient>(Client); s.AddScoped<NotificationAdministration>();
+            }).Configure(app => {
+                if (Address != null) app.Use(async (context, next) => {
+                    context.Connection.RemoteIpAddress = System.Net.IPAddress.Parse(Address);
+                    await next();
+                });
+                app.UseRouting(); app.UseEndpoints(e => { e.MapNotificationAdministration(); e.MapFallback(c => { c.Response.StatusCode = 501; return Task.CompletedTask; }); }); })).StartAsync();
             http = host.GetTestClient(); http.BaseAddress = new Uri("https://sli.invalid");
         }
         var request = new HttpRequestMessage(new HttpMethod(method), path);
