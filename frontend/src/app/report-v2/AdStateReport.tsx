@@ -1,3 +1,4 @@
+import { formatTableTime } from "../../shared/date-time";
 import { Select } from "../../design-system/Select";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -103,9 +104,7 @@ function Fact({ row }: { row: Row }) {
   const { timeZone } = useTimeZone();
   const at = text(row.previous_at_utc);
   if (!at || !Number.isFinite(Date.parse(at))) return <span>{valueText(row)}</span>;
-  const stamp = new Intl.DateTimeFormat(getLocale(), {
-    timeZone, day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-  }).format(new Date(at));
+  const stamp = formatTableTime(at, timeZone);
   return <span className="sli-ds-muted">{valueText(row)} · <time dateTime={at}>{stamp}</time></span>;
 }
 

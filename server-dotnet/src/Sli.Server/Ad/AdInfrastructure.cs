@@ -192,7 +192,15 @@ internal static class AdInfrastructure
         }
     }
 
-    static void CertificateTemplateChecks(JsonObject attrs)
+    // A complete template without a finding is a resolution, not a missing observation.
+    internal static bool TemplateMeasured(JsonObject attrs, string field) =>
+        attrs["publishing_cas"] is JsonArray cas && (cas.Count == 0 || (field == "esc4"
+            ? attrs["write_trustees"] is JsonArray
+            : attrs["enroll_trustees"] is JsonArray trustees && (trustees.Count == 0 ||
+                attrs["extended_key_usage"] is JsonArray && (field != "esc1" ||
+                    attrs["certificate_name_flags"] is not null && attrs["enrollment_flags"] is not null && attrs["ra_signatures"] is not null))));
+
+    internal static void CertificateTemplateChecks(JsonObject attrs)
     {
         if (attrs["publishing_cas"] is not JsonArray { Count: > 0 }) return;
         if (attrs["write_trustees"] is JsonArray { Count: > 0 } writers)
@@ -249,7 +257,8 @@ internal static class AdInfrastructure
             {
                 if (templateKind != kind) continue;
                 var previous = history?.GetValueOrDefault((entity.Int("entity_id"), entity.Text("source_section")!, field));
-                if (!attrs.ContainsKey(field) && previous is null) continue;
+                if (!attrs.ContainsKey(field) && (previous is null ||
+                    kind == "certificate_template" && TemplateMeasured(attrs, field))) continue;
                 if (canonical?.ContainsKey(field) == true) continue;
                 var patch = field == "dc_patch" ? DcPatchLevel.Evaluate(attrs[field] as JsonObject, patchLevels ?? DcPatchLevel.Shipped) : default;
                 var actual = field == "dc_patch" ? JsonValue.Create(patch.Fact) : attrs.Text(field) == "not_collected" ? null : attrs[field];
@@ -282,7 +291,11 @@ internal static class AdInfrastructure
                         switch { true => "passed", false => "failed", _ => "not_evaluated" },
                     _ => string.IsNullOrEmpty(value) || new[] { "unknown", "unavailable", "timeout", "not_collected", "not_evaluated", "partial" }.Contains(value.ToLowerInvariant()) ? "not_evaluated" : value.Equals("passed", StringComparison.OrdinalIgnoreCase) ? "passed" : "failed"
                 };
-                if (qualification == "policy_not_defined" && actual is null) continue;
+                if (qualification == "policy_not_defined" && actual is null)
+                {
+                    if (previous is null) continue;
+                    qualification = "not_evaluated";
+                }
                 var row = (JsonObject)template.DeepClone();
                 if (field == "dc_patch")
                 {
@@ -311,6 +324,7 @@ internal static class AdInfrastructure
                 {
                     if (previous is null) continue;
                     actual = JsonNode.Parse(previous.Text("previous_json")!);
+                    value = actual?.ToString();
                     row["previous_at_utc"] = previous["previous_at_utc"]?.DeepClone();
                     row["observed_at_utc"] = previous["previous_at_utc"]?.DeepClone();
                 }

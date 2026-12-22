@@ -46,6 +46,8 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
     }
     public async Task<JsonObject> ReadAsync(AdV2Request request, Func<IEnumerable<string>, bool> fields, CancellationToken ct)
     {
+        if (request.Key == "ad.infrastructure" && !fields(AdV2Endpoints.Strings(AdV2Endpoints.Definitions[request.Key]!["required_fields"])))
+            return Result(request.Key, "denied");
         bool checks=request.Tab=="checks"&&request.Key is "ad.users.v2" or "ad.computers.v6";
         if(checks&&!fields(AdV2Endpoints.Strings(AdV2Endpoints.Definitions[request.Key]!["view_fields"]!["checks"])))return Result(request.Key,"denied");
         try{return await ReadCoreAsync(request,fields,ct);}
@@ -560,22 +562,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         int? days = setting is null ? null : int.Parse(
             InstallationSettings.Normalize(InstallationSettings.AdPasswordMaxAgeKey, setting.Text("value")!), CultureInfo.InvariantCulture);
         var observations = rows.Take(5000).ToArray();
-        var previous = await AdJson.ReadAsync(db, """
-            select distinct on (v.entity_id,v.source_section,f.key)
-                v.entity_id,v.source_section,f.key as field,f.value::text as previous_json,
-                v.last_observed_at_utc as previous_at_utc
-            from ad_context_entity_versions v
-            join ad_context_runs r on r.run_id=v.source_run_id and r.status='completed'
-            cross join lateral jsonb_each(v.attributes_json::jsonb->'attributes') f
-            where v.entity_id=any($1) and v.valid_to_utc is not null
-              and v.last_observed_at_utc >= now()-interval '31 days'
-              and v.source_section in ('domain_health','domain_posture') and f.key=any($2)
-              and jsonb_typeof(f.value) in ('string','number','boolean')
-              and lower(f.value #>> '{}') not in ('','unknown','unavailable','timeout','not_collected','not_evaluated','partial','—')
-            order by v.entity_id,v.source_section,f.key,v.last_observed_at_utc desc
-            """, ct, observations.Select(o => (long)o.Int("entity_id")).Distinct().ToArray(),
-                AdInfrastructure.ControlTemplates().Select(c => c.Field).Distinct().ToArray());
-        var history = previous.ToDictionary(r => (r.Int("entity_id"), r.Text("source_section")!, r.Text("field")!));
+        var history = await PreviousFacts(db, observations, request.Domains, ct);
         var controls = AdInfrastructure.Compose(observations, request.Params, days, history: history);
         var allControls=AdInfrastructure.Compose(observations,Obj(new{view=request.Params.Text("view")??"overview"}),days,history: history);
         if (request.Tab == "controls" && request.Action == "view" && request.Params.Text("include_previous") == "true")
@@ -597,5 +584,85 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         result["metrics"]=Array(new[]{("failed","Не пройдено","danger"),("not_evaluated","Не оценено","warning"),("policy_not_defined","Требование не задано","neutral"),("passed","Пройдено","success")}.Select(p=>Obj(new{key=p.Item1,label=p.Item2,value=allControls.Count(r=>r.Text("qualification")==p.Item1),tone=allControls.Any(r=>r.Text("qualification")==p.Item1)?p.Item3:"neutral",filter=new{qualification=p.Item1}})));
         result["limitations"]=AdInfrastructure.Limitations(coverage);
         return result;
+    }
+
+    static async Task<Dictionary<(long, string, string), JsonObject>> PreviousFacts(
+        NpgsqlConnection db, JsonObject[] observations, long[] domains, CancellationToken ct)
+    {
+        var accounts = observations.Where(o => o["krbtgt_account_id"] is not null)
+            .ToLookup(o => o.Int("krbtgt_account_id"));
+        var templates = observations.Where(o => o.Text("entity_type") == "certificate_template")
+            .Select(o => o.Int("entity_id")).ToArray();
+        var ids = observations.Select(o => o.Int("entity_id")).Concat(accounts.Select(g => g.Key)).Distinct().ToArray();
+        // The entity history index starts with entity_id. Only expand versions of the selected objects.
+        var previous = await AdJson.ReadAsync(db, """
+            select distinct on (v.entity_id,v.source_section,f.key,
+                    case when f.key in ('template','dc_patch','password_last_set_utc') then v.last_observed_at_utc end)
+                v.entity_id,v.source_section,f.key as field,f.value::text as previous_json,
+                v.last_observed_at_utc as previous_at_utc
+            from ad_context_entity_versions v
+            join entities_v2 e on e.id=v.entity_id and e.domain_id=any($3)
+            join ad_context_runs r on r.run_id=v.source_run_id and r.domain_id=e.domain_id and r.status='completed'
+            cross join lateral jsonb_each(case when v.entity_id=any($4) then
+                jsonb_build_object('template',v.attributes_json->'attributes') else v.attributes_json->'attributes' end) f
+            where v.entity_id=any($1) and v.valid_to_utc is not null
+              and v.last_observed_at_utc between now()-interval '31 days' and now()
+              and ((v.source_section in ('domain_health','domain_posture') and f.key=any($2))
+                or (v.source_section='directory_accounts' and f.key='password_last_set_utc'
+                    and (v.attributes_json#>>'{identity,object_sid}' like '%-502'
+                      or (v.attributes_json#>>'{identity,object_sid}' is null
+                          and lower(v.attributes_json#>>'{attributes,sam_account_name}')='krbtgt'))))
+              and case when f.key='template' then v.entity_id=any($4) and jsonb_typeof(f.value)='object'
+                  when f.key='dc_patch' then jsonb_typeof(f.value->'build')='number'
+                    and jsonb_typeof(f.value->'ubr')='number' and f.value->>'ubr' ~ '^[0-9]+$'
+                  else jsonb_typeof(f.value) in ('string','number','boolean')
+                    and lower(f.value #>> '{}') not in ('','unknown','unavailable','timeout','not_collected','not_evaluated','partial','—') end
+            order by v.entity_id,v.source_section,f.key,
+                case when f.key in ('template','dc_patch','password_last_set_utc') then v.last_observed_at_utc end desc,
+                v.last_observed_at_utc desc,v.id desc
+            """, ct, ids, AdInfrastructure.ControlTemplates().Select(c => c.Field)
+                .Except(["spooler_state", "krbtgt_password_days"]).Append("template").ToArray(), domains, templates);
+        var history = new Dictionary<(long, string, string), JsonObject>();
+        foreach (var dc in observations)
+            if (dc["previous_spooler"] is JsonObject service)
+                history[(dc.Int("entity_id"), "domain_health", "spooler_state")] = service;
+        // Derived facts can span several incomplete versions. A measured, resolved template
+        // must stop the search even when it produces no finding.
+        var measured = new HashSet<(long, string, string)>();
+        foreach (var prior in previous)
+        {
+            long id = prior.Int("entity_id");
+            string field = prior.Text("field")!;
+            string section = prior.Text("source_section")!;
+            if (history.ContainsKey((id, section, field))) continue;
+            if (field == "template")
+            {
+                var attrs = JsonNode.Parse(prior.Text("previous_json")!)!.AsObject();
+                AdInfrastructure.CertificateTemplateChecks(attrs);
+                foreach (var check in AdInfrastructure.ControlTemplates().Where(c => c.Kind == "certificate_template"))
+                    if (AdInfrastructure.TemplateMeasured(attrs, check.Field) && measured.Add((id, section, check.Field))
+                        && attrs[check.Field] is { } trustees)
+                        history[(id, section, check.Field)] = Obj(new
+                            { previous_json = trustees.ToJsonString(), previous_at_utc = prior["previous_at_utc"] });
+                continue;
+            }
+            if (field == "password_last_set_utc")
+            {
+                var password = new JsonObject { ["observed"] = prior["previous_at_utc"]?.DeepClone(), ["changed"] = JsonNode.Parse(prior.Text("previous_json")!) };
+                if (AdDcHygiene.PasswordDays(password) is not int age) continue;
+                prior["previous_json"] = age.ToString(CultureInfo.InvariantCulture);
+                foreach (var domain in accounts[id])
+                    history.TryAdd((domain.Int("entity_id"), domain.Text("source_section")!, "krbtgt_password_days"), prior);
+                continue;
+            }
+            if (field == "dc_patch")
+            {
+                var fact = DcPatchLevel.Evaluate(JsonNode.Parse(prior.Text("previous_json")!) as JsonObject, DcPatchLevel.Shipped).Fact;
+                if (fact is null or "—") continue;
+                prior["previous_json"] = JsonValue.Create(fact)!.ToJsonString();
+            }
+            history[(id, section, field)] = prior;
+        }
+        return history;
     }
 }
