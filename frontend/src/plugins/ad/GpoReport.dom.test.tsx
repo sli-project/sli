@@ -6,7 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { ReportRenderer } from "../../app/report-v2/ReportRenderer";
-import type { PolicyRow } from "./GpoPolicyCard";
+import type { Change, PolicyRow } from "./GpoPolicyCard";
 import { projectedSettings as displayLegacySettingRows, type Setting } from "./gpo-settings";
 import gpoDeclaration from "../../../../server-dotnet/src/Sli.Server/Gpo/declaration.json";
 
@@ -50,7 +50,7 @@ const details = {
     { id: "denied", trustee_name: "Example Team", permission: "GpoEdit", denied: true }],
   versions: [snapshot, { ...snapshot, observed_at: older, computer_directory_version: 6, computer_sysvol_version: 6 }],
 };
-const changes = [{ id: "change", object_id: "timeout", object_type: "gpo_setting", field: "value_display", kind: "attribute_changed",
+const changes: Change[] = [{ id: "change", object_id: "timeout", object_type: "gpo_setting", field: "value_display", kind: "attribute_changed",
   name: "Timeout", observed_at: newer, before_value: "900 seconds", after_value: "600 seconds" }];
 const snapshots = [
   { id: "snapshot-4", observed_at: newer, computer_directory_version: 12, computer_sysvol_version: 11 },
@@ -813,6 +813,66 @@ it("loads event facts only on demand and keeps the snapshot history usable if th
   expect(screen.queryByText(/No events with an exact policy match/)).toBeNull();
 });
 
+it("still treats legacy audit, metadata and certificate fields as XML", async () => {
+  rawSettings = ["PolicyTarget", "SettingValue", "Blocked", "Data"].map(setting_name => ({
+    id: setting_name, setting_name, side: "computer", path: "Extension/" + setting_name,
+    category: setting_name === "Data" ? "Certificates" : "AuditSetting",
+  }));
+  const original = changes.length;
+  for (const row of rawSettings) changes.push({ ...changes[0], id: row.id, object_id: row.id, name: row.id,
+    before_value: row.id === "Data" ? "private-certificate" : "1", after_value: "2" });
+  try {
+    openDetails("linked", "changes");
+    const table = (await screen.findByText(t("reports.gpo.audit.mode"))).closest("table")!;
+    expect(table.textContent).toContain(t("reports.gpo.audit.success") + " → " + t("reports.gpo.audit.failure"));
+    expect(table.textContent).toContain(t("reports.gpo.audit.path", { side: t("reports.gpo.audit.computer_configuration") }));
+    expect(table.textContent).not.toMatch(/private-certificate|PolicyTarget|SettingValue|Blocked/);
+  } finally {
+    changes.splice(original);
+  }
+});
+
+it.each(["en", "ru"] as const)("keeps template labels and values in history and comparisons (%s)", async locale => {
+  setLocale(locale);
+  const diff = locale === "ru" ? "Включено → Отключено" : "Enabled → Disabled";
+  const names = ["Data", "Blocked", "PolicyTarget", "SettingValue", "Extension", "AdmSetting"];
+  rawSettings = [...names, "RawData"].map(setting_name => ({
+    id: setting_name, setting_name, side: "computer", path: "Policy",
+    category: setting_name === "SettingValue" ? "Audit preferences" : "Certificates",
+    value_display: setting_name === "RawData" ? "значение скрыто" : "Disabled",
+  }));
+  const oldChanges = changes.length;
+  const oldComparison = comparison.length;
+  for (const row of rawSettings) {
+    const values = { before_value: "Enabled", after_value: row.value_display! };
+    changes.push({ ...changes[0], ...values, id: row.id, object_id: row.id, name: row.id });
+    comparison.push({ ...comparison[0], ...row, ...values, setting_name: row.id, path: "Policy" });
+  }
+  const removed = { ...changes[0], id: "gone", object_id: "gone", name: "Blocked", path: "Policy",
+    kind: "object_removed", field: "", before_value: "", after_value: "" };
+  changes.push(removed, { ...removed, id: "legacy", object_id: "legacy", path: "Security/Blocked" });
+  try {
+    openDetails("linked", "changes");
+    await screen.findByText("Data");
+    for (const name of names) {
+      expect(screen.getAllByText(name).some(cell => cell.closest("tr")?.textContent?.includes(diff))).toBe(true);
+    }
+    expect(screen.getAllByText("Blocked")).toHaveLength(2);
+    expect(screen.queryByText(/значение скрыто/)).toBeNull();
+    openDetails("linked", "versions");
+    const history = within(await screen.findByRole("table", { name: t("reports.gpo.version_history") }));
+    fireEvent.click(within(history.getByRole("row", { name: /7 \/ 7/ })).getByRole("button"));
+    await screen.findByText(t("reports.gpo.snapshot_comparison_equal"));
+    await chooseOption(screen.getByLabelText(t("reports.gpo.version_before"), { selector: "button" }), "snapshot-1");
+    await screen.findByText("Data");
+    for (const name of names) expect(screen.getByText(name).closest("tr")?.textContent).toContain(diff);
+    expect(screen.queryByText("RawData")).toBeNull();
+  } finally {
+    changes.splice(oldChanges);
+    comparison.splice(oldComparison);
+  }
+});
+
 it.each(["en", "ru"] as const)("shows one template with localized values in settings, changes and versions (%s)", async locale => {
   setLocale(locale);
   const enabled = locale === "ru" ? "Включено" : "Enabled";
@@ -822,9 +882,9 @@ it.each(["en", "ru"] as const)("shows one template with localized values in sett
   rawSettings = [template];
   projectedSettings = [template];
   visibleSettingRows = [template];
-  const change = { ...changes[0], object_id: template.id, name: "BitLocker", before_value: "Enabled", after_value: "Disabled" };
+  const change = { ...changes[0], id: "template-change", object_id: template.id, name: "BitLocker", before_value: "Enabled", after_value: "Disabled" };
   changes.push(change);
-  comparison.push({ ...comparison[0], setting_name: "BitLocker", path: "Policy", before_value: "Enabled", after_value: "Disabled" });
+  comparison.push({ ...comparison[0], id: "template-diff", setting_name: "BitLocker", path: "Policy", before_value: "Enabled", after_value: "Disabled" });
   try {
     openDetails("linked", "settings", template.id);
     const button = await screen.findByRole("button", { name: "BitLocker" });

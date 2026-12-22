@@ -354,6 +354,31 @@ public sealed class GpoReportTests
     }
 
     [Fact]
+    public async Task Template_purpose_and_removed_template_name_survive_projection()
+    {
+        var snapshot = ReviewSnapshot();
+        snapshot["settings"] = JsonNode.Parse("""
+            [{"id":"purpose","gpo_id":"synthetic-policy","side":"computer","path":"Policy","setting_name":"Purpose","value_display":"Encrypting File System"}]
+            """);
+        var store = new Store {
+            Pair = new JsonObject { ["state"] = "available", ["current"] = snapshot, ["domain_id"] = 1 },
+            PolicyHistory = new JsonObject { ["items"] = new JsonArray(new JsonObject {
+                ["object_type"] = "gpo_setting", ["object_id"] = "gone", ["kind"] = "object_removed",
+                ["before_value"] = """{"setting_name":"Blocked","path":"Policy"}"""
+            }) }
+        };
+        var request = Request(tab: "gpos") with { VisibleSettings = true, PolicyId = "synthetic-policy" };
+        var ct = TestContext.Current.CancellationToken;
+        var card = await GpoReport.QueryAsync(store, [1], request, ct);
+        Assert.Equal("Encrypting File System", Assert.Single(card["collections"].Rows("visible_setting_rows")).Text("value_display"));
+        var history = await GpoReport.QueryAsync(store, [1], request with { Tab = "changes" }, ct);
+        var removed = Assert.Single(history["collections"].Rows("changes"));
+        Assert.Equal("Blocked", removed.Text("name"));
+        Assert.Equal("Policy", removed.Text("path"));
+        Assert.Null(removed["before_value"]);
+    }
+
+    [Fact]
     public async Task Certificate_data_template_is_visible_and_counted_while_binary_and_masked_rows_are_hidden()
     {
         var snapshot = ReviewSnapshot();

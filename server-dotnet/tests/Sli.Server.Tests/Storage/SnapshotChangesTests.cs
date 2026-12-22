@@ -46,6 +46,8 @@ public sealed class SnapshotChangesTests
         var modern = Snapshot(first, second, other);
         var original = old.ToJsonString();
         foreach (var (before, after) in new[] {
+            (Snapshot(a, on, Row("ca", "Policy/Text/Name", "Caption A"), Row("cb", "Policy/Text/Name", "Caption B")),
+                Snapshot(Row("A", "Policy", "Enabled", "a", "on", "ca", "cb"))),
             (old, modern), (Snapshot(a, on), Snapshot(first)),
             (Snapshot(a, on, Row("n", "Policy/Numeric/Value", "2")), Snapshot(Row("A", "Policy", "Enabled\nCount: 2", "a", "on", "n"))) })
         {
@@ -53,6 +55,11 @@ public sealed class SnapshotChangesTests
             Assert.Empty(SnapshotChanges.Extract("gpo_v2", after, before));
         }
         Assert.Equal(original, old.ToJsonString());
+        Assert.Single(SnapshotChanges.Extract("gpo_v2", Snapshot(first), Snapshot(), (before, _) =>
+        {
+            Assert.Equal("Policy", before!["path"]!.ToString());
+            Assert.Equal("A", before["setting_name"]!.ToString());
+        }));
         static void Check(JsonObject before, JsonObject after, string kind, string id)
         {
             var change = Assert.Single(SnapshotChanges.Extract("gpo_v2", before, after));

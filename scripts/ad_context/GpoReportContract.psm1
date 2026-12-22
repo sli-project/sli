@@ -835,6 +835,7 @@ function ConvertTo-SLIGpoV2Settings {
     $script:ObservedAt = $ObservedAt
     $rows = New-Object System.Collections.ArrayList
     $templateIds = @{}
+    $templateParts = @{}
     $seenSettingFingerprints = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     $sideNodeName = if ($Side -eq "computer") { "Computer" } else { "User" }
     $sideNode = $Xml.SelectSingleNode("/*[local-name()='GPO']/*[local-name()='$sideNodeName']")
@@ -896,7 +897,21 @@ function ConvertTo-SLIGpoV2Settings {
                 $identity = "$GpoId|$Side|$category|$($entry.path)"
                 $seed = if ($template) { "$GpoId|$Side|Policy|$category|$($entry.name)" } else { "$identity|$($entry.name)" }
                 $fingerprint = SLIV2-Get-Sha256Hex -Text "$seed|$($entry.value)"
-                if (-not $seenSettingFingerprints.Add($fingerprint)) { continue }
+                $duplicate = -not $seenSettingFingerprints.Add($fingerprint)
+                if ($template -and (-not $duplicate -or $templateParts.ContainsKey($fingerprint))) {
+                    if (-not $duplicate) {
+                        $templateParts[$fingerprint] = [pscustomobject]@{
+                            ids = New-Object 'System.Collections.Generic.List[string]'
+                            seen = New-Object 'System.Collections.Generic.HashSet[string]'
+                        }
+                    }
+                    $parts = $templateParts[$fingerprint]
+                    foreach ($leaf in $group.SelectNodes("./*[local-name()!='Explain' and local-name()!='Supported']/descendant-or-self::*[not(*)]")) {
+                        $part = SLIV2-LeafSetting $leaf $extensionNode $extensionName $GpoId $Side
+                        if ($null -ne $part -and $parts.seen.Add($part.id)) { $parts.ids.Add($part.id) }
+                    }
+                }
+                if ($duplicate) { continue }
                 if ($rows.Count -ge $Maximum) {
                     return [pscustomobject][ordered]@{ rows = @($rows); truncated = $true; source_status = "partial" }
                 }
@@ -914,10 +929,7 @@ function ConvertTo-SLIGpoV2Settings {
                 }
                 if ($template) {
                     $templateIds[$id] = $true
-                    $setting['part_ids'] = @(foreach ($leaf in $group.SelectNodes("./*[local-name()!='Explain' and local-name()!='Supported']/descendant-or-self::*[not(*)]")) {
-                        $part = SLIV2-LeafSetting $leaf $extensionNode $extensionName $GpoId $Side
-                        if ($null -ne $part) { $part.id }
-                    })
+                    $setting['part_ids'] = $parts.ids
                 }
                 [void]$rows.Add([pscustomobject]$setting)
             }

@@ -63,7 +63,7 @@ internal static class GpoSettings
 
     private static JsonObject NormalizeEfsPurpose(JsonObject row)
     {
-        if (Value(row) != "Encrypting File System" || SettingKey(row.Text("setting_name")) != "purpose") return row;
+        if (IsTemplate(row) || Value(row) != "Encrypting File System" || SettingKey(row.Text("setting_name")) != "purpose") return row;
         var normalized = row.Copy();
         normalized["value_display"] = EfsPurposeOid;
         return normalized;

@@ -69,16 +69,20 @@ export const maskedValue = "значение скрыто";
 export const boundedGpoText = (value?: string | null) => typeof value === "string" ? value.slice(0, 2048) : undefined;
 export const isSid = (value: string) => /^S-\d+(?:-\d+)+$/i.test(value);
 export const isDn = (value: string) => /^(?:CN|OU|DC)=/i.test(value.trim());
-export const isBinarySetting = (name?: string, value?: string | null, category?: string) =>
-  !!value && (/^(?:0x)?(?:[a-f\d]{2}[\s:-]*){16,}$/i.test(value.trim())
+export const isTemplateSetting = (row: Pick<Setting, "path">) => row.path === "Policy";
+export const isBinarySetting = (row: Pick<Setting, "setting_name" | "path" | "category" | "value_display">) => {
+  const { setting_name: name, value_display: value, category } = row;
+  return !isTemplateSetting(row) && !!value && (/^(?:0x)?(?:[a-f\d]{2}[\s:-]*){16,}$/i.test(value.trim())
     || /^(?:data|rawdata|binary)$/i.test(name ?? "") && (/efs|certificate/i.test(category ?? "") || /^[a-z\d+/=\s]{32,}$/i.test(value)));
+};
 const settingKey = (name?: string) => (name ?? "").replace(/[\s_-]/g, "").toLowerCase();
 const leaf = (row: Setting) => row.setting_name?.toLowerCase();
 const audit = (row: Setting) => ["subcategoryguid", "subcategoryname"].includes(leaf(row) ?? "")
   || row.category === "AuditSetting" && ["auditsetting", "policytarget", "settingvalue", "inclusionsetting"].includes(leaf(row) ?? "");
 const legacyRegistry = (row: Setting) => /(?:^|\/)RegistrySetting(?:\/|$)/i.test(row.path ?? "") || row.category === "RegistrySetting";
 export const gpoSettingLabel = (value?: string) => value?.replace(/([a-z\d])([A-Z])/g, "$1 $2");
-export const gpoSettingMetadata = (name?: string) => ["blocked", "admsetting", "extension"].includes(name?.toLowerCase() ?? "");
+export const gpoSettingMetadata = (row: Pick<Setting, "path" | "setting_name">) =>
+  !isTemplateSetting(row) && ["blocked", "admsetting", "extension"].includes(row.setting_name?.toLowerCase() ?? "");
 
 const account = (row: Setting) => row.category === "Account Policy" || row.category === "Account" || /(?:^|\/)Account\//i.test(row.path ?? "");
 
@@ -133,11 +137,11 @@ export function displaySetting(row: Setting) {
   let path = row.path === maskedValue ? undefined : boundedGpoText(row.path);
   const rawValue = boundedGpoText(row.value_display);
   const masked = rawValue === maskedValue;
-  if (row.path === "Policy") return {
+  if (isTemplateSetting(row)) return {
     ...row, category: row.category ?? "", setting_name: row.setting_name ?? "", path: undefined, source_xml_path: undefined, principals: [] as string[], description: undefined,
     value_display: rawValue && templateValue(rawValue), masked,
   };
-  const value = isBinarySetting(name, rawValue, row.category) || rawValue && (isSid(rawValue) || isDn(rawValue)) ? undefined : rawValue;
+  const value = isBinarySetting(row) || rawValue && (isSid(rawValue) || isDn(rawValue)) ? undefined : rawValue;
   if (row.category === "AuditSetting") return {
     ...row, category: t("reports.gpo.audit.category"), path: auditPath(row.side),
     setting_name: auditSubcategory(name), value_display: masked ? t("reports.gpo.masked_setting") : auditMode(value) ?? value,
@@ -198,8 +202,8 @@ export function displaySettings(settings: Setting[]) {
   const result: Setting[] = [];
   for (const side of ["computer", "user"] as const) {
     const sideRows = settings.filter((row) => row.side === side);
-    result.push(...sideRows.filter((row) => row.path === "Policy"));
-    const records = sideRows.filter((row) => row.path !== "Policy");
+    result.push(...sideRows.filter(isTemplateSetting));
+    const records = sideRows.filter((row) => !isTemplateSetting(row));
     const audits = records.filter(audit);
     const guids = audits.filter((row) => leaf(row) === "subcategoryguid");
     const names = audits.filter((row) => leaf(row) === "subcategoryname");
@@ -233,7 +237,7 @@ export function displaySettings(settings: Setting[]) {
           : accountNames.length === 1 && accountValues.length === 1 ? accountValues[0].value_display : undefined });
     }
     for (const row of records) {
-      if (audit(row) || legacyRegistry(row) || gpoSettingMetadata(row.setting_name)) continue;
+      if (audit(row) || legacyRegistry(row) || gpoSettingMetadata(row)) continue;
       if (account(row) && row.category !== "Account Policy") continue;
       result.push(row);
     }
@@ -244,7 +248,7 @@ export function displaySettings(settings: Setting[]) {
 export function projectedSettings(settings: Setting[]) {
   const securityOptions = new Map<string, Setting[]>();
   for (const row of settings) {
-    if (row.path === "Policy" || !/^security\s*options$/i.test(row.category ?? "")) continue;
+    if (isTemplateSetting(row) || !/^security\s*options$/i.test(row.category ?? "")) continue;
     const parent = (row.source_xml_path ?? row.path ?? "").replace(/\/[^/]+$/, "");
     const key = JSON.stringify([row.side, row.extension, parent]);
     const group = securityOptions.get(key) ?? [];
@@ -262,7 +266,7 @@ export function projectedSettings(settings: Setting[]) {
         : names.length === 1 && values.length === 1 ? values[0].value_display : undefined });
     for (const value of values) fragments.add(value);
   }
-  return visibleSettings(settings.filter((row) => row.path === "Policy" || !fragments.has(row) && !isBinarySetting(row.setting_name, row.value_display, row.category))
+  return visibleSettings(settings.filter((row) => !fragments.has(row) && !isBinarySetting(row))
     .map((row) => displaySetting(replacements.get(row) ?? row)));
 }
 

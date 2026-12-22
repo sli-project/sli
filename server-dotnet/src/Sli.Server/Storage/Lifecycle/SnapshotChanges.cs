@@ -139,6 +139,11 @@ internal static class SnapshotChanges
         bool complete = Complete(previous) && Complete(current); var rows = new List<JsonObject>();
         void Append((string Kind, string Id) key, string kind, string field = "", JsonNode? old = null, JsonNode? value = null, string? related = null) {
             if (rows.Count >= 100000) throw new LifecycleBlocked("snapshot_history_batch_too_large");
+            // Keep removed setting labels in the verified, policy-only value channel.
+            if (key.Kind == "gpo_setting" && kind == "object_removed") {
+                var attributes = before[key].Attributes;
+                old = new JsonObject { ["setting_name"] = attributes["setting_name"]?.DeepClone(), ["path"] = attributes["path"]?.DeepClone() };
+            }
             rows.Add(new JsonObject { ["object_type"] = key.Kind, ["object_id"] = key.Id, ["kind"] = kind, ["field"] = field,
                 ["related_object_id"] = related ?? after.GetValueOrDefault(key)?.Related ?? before[key].Related,
                 ["before_sha256"] = old is null ? "" : LifecycleJson.Hash(old).ToLowerInvariant(), ["after_sha256"] = value is null ? "" : LifecycleJson.Hash(value).ToLowerInvariant() });

@@ -491,6 +491,9 @@ public sealed class DirectorySnapshotReaderTests
             }
             $second = '<Policy><Name>Other</Name><State>Disabled</State><Category>Display</Category></Policy>'
             $two = $x.Replace('</Extension>', "$second</Extension>")
+            $captionA = $x.Replace('</Policy>', '<Text><Name>Caption A</Name></Text></Policy>')
+            $captionB = $captionA.Replace('Caption A','Caption B')
+            $duplicate = $captionA.Replace('</Extension>', ([xml]$captionB).SelectSingleNode('//Policy').OuterXml + '</Extension>')
             $nested = @'
             <DropDownList><Name>Color:</Name><Value><Name>Blue</Name></Value></DropDownList>
             <EditText><Name>Title</Name><Value>Test</Value></EditText>
@@ -503,6 +506,9 @@ public sealed class DirectorySnapshotReaderTests
             [ordered]@{
                 engine = $PSVersionTable.PSVersion.ToString()
                 single = Rows $x
+                captions = @(Rows $duplicate)
+                captionA = (Rows $captionA).part_ids
+                captionB = (Rows $captionB).part_ids
                 changed = Rows ($x.Replace('Enabled','Disabled'))
                 two = @(Rows $two)
                 equal = @(Rows ($two.Replace('Disabled','Enabled')))
@@ -514,6 +520,9 @@ public sealed class DirectorySnapshotReaderTests
         var result = await DirectorySnapshotReader.RunCollectorAsync(policy.ModuleId, request, CancellationToken.None);
         Assert.StartsWith("5.1.", result["engine"]!.ToString());
         var single = result["single"]!;
+        var merged = Assert.Single(result["captions"]!.AsArray())!;
+        var expected = result["captionA"]!.AsArray().Concat(result["captionB"]!.AsArray()).Select(id => id!.ToString()).Distinct();
+        Assert.Equal(expected, merged["part_ids"]!.AsArray().Select(id => id!.ToString()));
         Assert.Equal("Policy", single["path"]!.ToString());
         Assert.Equal(single["id"]!.ToString(), result["changed"]!["id"]!.ToString());
         Assert.Equal(new[] {
