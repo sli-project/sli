@@ -105,7 +105,7 @@ internal static class FileAuditActivityRules
                 {
                     var known = inventory.GetValueOrDefault(OriginalPath(item));
                     if (known is null && crawls![scope]["complete"]!.GetValue<bool>()) continue;
-                    if (S(known?["object_type"]) == "directory") continue;
+                    if (kind == "unknown" && S(known?["object_type"]) == "directory") continue;
                     if (kind == "unknown" && known is not null)
                         (kind,snapshot) = ("file",known);
                 }

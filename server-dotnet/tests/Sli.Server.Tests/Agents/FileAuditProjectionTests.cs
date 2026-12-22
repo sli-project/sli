@@ -176,6 +176,19 @@ public class FileAuditProjectionTests
             return result;
         }
 
+        Add("write",99);
+        Add("write",1,200);
+        foreach (bool complete in new[] { false, true })
+        {
+            crawl["complete"]=complete;
+            actions[^1]!["object_type"]="file";
+            Check("write",100);
+            actions[^1]!["object_type"]="unknown";
+            var unknown = Run();
+            Assert.Equal(99,unknown.DistinctFiles);
+            Assert.Empty(unknown.Results);
+        }
+        actions.Clear();
         Add("write",150,300);
         Assert.Empty(Run().Results);
         Assert.False(Run().MissingKinds);

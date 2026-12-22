@@ -1080,9 +1080,13 @@ public class FileAuditConsumerDatabaseTests
             """,false);
     }
 
+    [Fact]
+    public Task Known_paths_are_queried_only_when_the_window_reaches_100_files() =>
+        PublishPagedFileWritesAsync(true, checkLookupThreshold:true);
+
     // onProblem lets another test work with the problem the detector has just published; the scenario stops there.
     internal static async Task PublishPagedFileWritesAsync(bool configuredSourceName,
-        Func<SqlPostgresFixture, NpgsqlConnection, long, string, Task>? onProblem = null)
+        Func<SqlPostgresFixture, NpgsqlConnection, long, string, Task>? onProblem = null, bool checkLookupThreshold = false)
     {
         const string root = @"C:\SLI-Lab-Files\Обмен";
         const string commandId = "paged-unicode-apply";
@@ -1095,7 +1099,7 @@ public class FileAuditConsumerDatabaseTests
         await fixture.Pg.ApplyFileAsync(Path.Combine(PostCollectionPostgres.Repository(),
             "config/postgres_migrations/462_file_actions_and_problems.sql"), null, ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
-        await SemanticOutboxThroughputPostgresTests.Seed(owner, 1, 149_998, ct);
+        if (!checkLookupThreshold) await SemanticOutboxThroughputPostgresTests.Seed(owner, 1, 149_998, ct);
         string lanes = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/463_semantic_outbox_lanes.sql");
         await fixture.Pg.ApplyFileAsync(lanes, null, ct);
         string episodes = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/464_file_ransom_episodes.sql");
@@ -1240,7 +1244,42 @@ public class FileAuditConsumerDatabaseTests
         var wrongEvents = CollectionPacket.Make(source,"Security",generation,
             new JsonObject { ["after_record_id"] = null, ["last_record_id"] = 29 },
             Enumerable.Range(1,29).Select(record => Row(record,4625,"",failure:true)).ToArray(),"not_proven",Context(),now);
+        long? previous = 29;
+        long sequence = 1;
         var cursor = Bookmark(29);
+        if (checkLookupThreshold)
+        {
+            await fixture.Pg.ApplyMigrationsAsync(MigrationDirectory.Read(464).Select(m => m.Path),ct);
+            await PostCollectionPostgres.Sql(owner,"""
+                create or replace function sli_plugin_file_audit.rule_known_paths715(
+                    p_agent uuid,p_packet uuid,p_scope text,p_before timestamptz,p_end timestamptz,p_paths jsonb)
+                returns jsonb language plpgsql stable security definer set search_path=pg_catalog,pg_temp as $$
+                begin
+                    raise exception 'known_paths_lookup_called';
+                end $$;
+                """,ct);
+            generation = host.ToString("D");
+            previous = null;
+            sequence = 0;
+            cursor = Cursor.Start("bookmark");
+            Task ImportWrites(int first, int count)
+            {
+                var context = Context();
+                var kinds = new JsonObject();
+                context["object_kinds"] = kinds;
+                var writes = Enumerable.Range(first,count).Select(i =>
+                {
+                    kinds[i.ToString(System.Globalization.CultureInfo.InvariantCulture)] = "file";
+                    return Row(i,4663,Access(PathOf(i),"0x2"),standaloneWrite:true);
+                }).ToArray();
+                return ImportBurstBatch(writes,first+count-1,context);
+            }
+            for (int first = 1; first <= 99; first += 25)
+                await ImportWrites(first,Math.Min(25,100-first));
+            var error = await Assert.ThrowsAsync<PostgresException>(() => ImportWrites(100,1));
+            Assert.Equal("known_paths_lookup_called",error.MessageText);
+            return;
+        }
         var badSample = new Sample(FileAuditPolicy.ModuleId,host.ToString(),"Security",generation,Cursor.Start("bookmark"),cursor,wrongEvents,
             PolicyRevision:"2",ContinuityState:"not_proven",FilteredCount:0,LostCount:0);
         var badPacket = Packets.Make(signer,Agent.ToString(),1,badSample,now);
@@ -1296,8 +1335,6 @@ public class FileAuditConsumerDatabaseTests
             await fixture.Pg.ApplyMigrationsAsync(MigrationDirectory.Read(465).Select(m => m.Path),ct);
         }
 
-        long? previous = 29;
-        long sequence = 1;
         foreach (var batch in rows.Chunk(25))
         {
             long last = (long)batch[^1].RecordId!.Value;
