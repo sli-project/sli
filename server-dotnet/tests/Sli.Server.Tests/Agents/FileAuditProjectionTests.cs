@@ -135,6 +135,103 @@ public class FileAuditProjectionTests
     }
 
     [Fact]
+    public void Mass_changes_use_only_existing_paths_when_the_share_scan_is_complete()
+    {
+        var config = JsonNode.Parse("""
+            {"roots":[{"collection_scope_id":"scope","path":"C:\\synthetic","important":true}],
+             "service_account_exclusions":[],"mass_operation_files":100,"mass_operation_seconds":300}
+            """)!.AsObject();
+        var calendar = JsonNode.Parse("""
+            {"timezone":"UTC","weekdays":[0,1,2,3,4],"start":"09:00","end":"17:00","excluded_dates":[],"exceptions":[]}
+            """)!.AsObject();
+        var paths = new JsonArray();
+        var crawl = new JsonObject { ["complete"]=true, ["paths"]=paths };
+        var scans = new Dictionary<string,JsonObject> { ["scope"]=crawl };
+        for (int i=0; i<=200; i++)
+            paths.Add(new JsonObject { ["path"]=$@"c:\synthetic\файл{i}", ["snapshot_id"]="page",
+                ["object_type"]=i==200 ? "directory" : "file" });
+
+        var actions = new JsonArray();
+        void Add(string op, int count, int start=0, string kind="file")
+        {
+            for (int i=start; i<start+count; i++)
+            {
+                var path = $"C:/synthetic/ФАЙЛ{i}";
+                actions.Add(new JsonObject {
+                    ["action_id"]=$"{op}-{i}", ["agent_id"]="a", ["source_instance_id"]="h",
+                    ["collection_scope_id"]="scope", ["subject_sid"]="S-1-1-0", ["operation"]=op,
+                    ["outcome"]="success", ["evidence"]=new JsonArray("e"), ["object_type"]=kind,
+                    ["correlation_state"]=op=="delete_right" ? "partial" : "complete",
+                    ["path"]=op=="rename" ? path+".moved" : path, ["old_path"]=op=="rename" ? path : null,
+                    ["observed_at"]="2026-10-07T00:00:00+00:00" });
+            }
+        }
+        (JsonArray Results,int DistinctFiles,bool MissingKinds) Run(bool use=true,bool night=false) =>
+            FileAuditActivityRules.Evaluate(actions,config,"a","h",[],night ? calendar : null,use ? scans : null);
+        JsonNode Check(string code,int count)
+        {
+            var result = Assert.Single(Run().Results)!;
+            Assert.Equal("file-audit.mass-"+code,result["rule_code"]!.ToString());
+            Assert.Equal(count,result["details"]!["distinct_files"]!.GetValue<int>());
+            return result;
+        }
+
+        Add("write",150,300);
+        Assert.Empty(Run().Results);
+        Assert.False(Run().MissingKinds);
+        Assert.Equal(150,Run(false).DistinctFiles);
+        Assert.Single(Run(false).Results);
+        crawl["complete"]=false;
+        Check("write",150);
+        crawl["complete"]=true;
+        Add("write",99);
+        Assert.Empty(Run().Results);
+        Add("write",1,99);
+        var ids = Check("write",100)["action_ids"]!.AsArray();
+        Assert.Equal(Enumerable.Range(0,100).Select(i=>$"write-{i}").Order(StringComparer.Ordinal),ids.Select(id=>id!.ToString()));
+        Add("write",20,100);
+        Check("write",120);
+
+        foreach (var pair in new[]{"delete","rename"})
+        {
+            actions.Clear();
+            Add("delete_right",150,kind:"unknown");
+            Assert.Equal("page",Assert.Single(Check("write",150)["snapshot_ids"]!.AsArray())!.ToString());
+            Assert.Single(Run(night:true).Results);
+            Add(pair,150);
+            Check(pair=="delete" ? "delete" : "write",150);
+        }
+        actions.Clear();
+        Add("delete_right",150,300,"unknown");
+        Assert.False(Run().MissingKinds);
+        crawl["complete"]=false;
+        Assert.True(Run().MissingKinds);
+        Assert.True(Run(false).MissingKinds);
+        Assert.Empty(Run().Results);
+        Assert.Empty(Run(false).Results);
+        actions.Clear();
+        Add("delete_right",100,kind:"unknown");
+        Add("delete_right",1,200,"unknown");
+        Check("write",100);
+        config["service_account_exclusions"] = new JsonArray("S-1-1-0");
+        Assert.Empty(Run().Results);
+        config["service_account_exclusions"] = new JsonArray();
+        crawl["complete"]=true;
+        actions.Clear();
+        Add("read",200);
+        Check("read",200);
+        Assert.True(JsonNode.DeepEquals(Run(false,true).Results,Run(true,true).Results));
+        actions.Clear();
+        Add("write",1,kind:"unknown");
+        Assert.True(JsonNode.DeepEquals(Run(false,true).Results,Run(true,true).Results));
+        Assert.Empty(FileAuditActivityRules.LookupScopes(actions,100,300));
+        Add("write",99,1);
+        Assert.Single(FileAuditActivityRules.LookupScopes(actions,100,300));
+        actions[^1]!["observed_at"]="2026-10-07T00:05:01+00:00";
+        Assert.Empty(FileAuditActivityRules.LookupScopes(actions,100,300));
+    }
+
+    [Fact]
     public void MassWriteRuleRequiresEvidenceAndDistinctFiles()
     {
         var config=JsonNode.Parse("{\"roots\":[{\"collection_scope_id\":\"scope\",\"path\":\"C:\\\\synthetic\",\"important\":true}],\"service_account_exclusions\":[],\"mass_operation_files\":2,\"mass_operation_seconds\":300}")!.AsObject();

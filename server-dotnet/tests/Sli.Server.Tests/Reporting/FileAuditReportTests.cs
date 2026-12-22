@@ -422,7 +422,7 @@ public sealed partial class FileAuditReportTests
         Assert.Contains(@"example.test\FixtureAdmin",title["text"]!.ToString());
         var action = ProblemPresentation.RuleMessage(finding,"next","ru",access)["text"]!.ToString();
         Assert.Contains(root,action);
-        Assert.Contains("Остановите процесс",action);
+        Assert.Contains("отключите его компьютер от сети",action);
     }
 
     internal static async Task CheckBurst(SqlPostgresFixture fixture, DateTimeOffset observed, string folder, int problems, CancellationToken ct)

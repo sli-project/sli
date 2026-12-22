@@ -163,8 +163,14 @@ public static class FileAuditInboxConsumer
                 continue;
             }
             var currentIds = hour.Select(row => Text(row["action_id"])).ToHashSet(StringComparer.Ordinal);
-            var evaluation = FileAuditActivityRules.Evaluate(context["actions"]!.AsArray(), policy.Value,
-                envelope.AgentId, envelope.SourceInstanceId, context["snapshots"]!.AsArray(), calendar);
+            var window = context["actions"]!.AsArray();
+            var crawls = new Dictionary<string,JsonObject>();
+            foreach (var (scope, paths) in FileAuditActivityRules.LookupScopes(window,policy.Number("mass_operation_files"),seconds))
+                crawls[scope] = (await Run("""
+                    select sli_plugin_file_audit.rule_known_paths715(@agent,@packet,@scope,@start,@end,@paths)::text
+                    """, ("scope",scope), ("start",first.AddSeconds(-seconds)), ("end",last), ("paths",paths)))!;
+            var evaluation = FileAuditActivityRules.Evaluate(window, policy.Value,
+                envelope.AgentId, envelope.SourceInstanceId, context["snapshots"]!.AsArray(), calendar, crawls);
             int resultCount = 0;
             foreach (var result in evaluation.Results.OfType<JsonObject>())
             {
@@ -174,7 +180,7 @@ public static class FileAuditInboxConsumer
             }
             LogFileRuleEvaluation(resultCount,evaluation.DistinctFiles,resultCount > 0 ? null
                 : evaluation.MissingKinds ? "incomplete_coverage"
-                : evaluation.DistinctFiles < policy.Number("mass_operation_files") ? "below_threshold" : "outside_window");
+                : evaluation.DistinctFiles < policy.Number("mass_operation_files") ? "below_threshold" : "outside_window", crawls.Values);
         }
         if (ruleResults.Count != 0)
             await Run("select sli_plugin_file_audit.publish_rules(@agent,@packet,null,@results)",
@@ -191,9 +197,17 @@ public static class FileAuditInboxConsumer
                 """, ("scope", Text(latest["collection_scope_id"])), ("observed", AgentAdDcUtc.Parse(Text(latest["observed_at"]))));
     }
 
-    private static void LogFileRuleEvaluation(int resultCount,int distinctFiles,string? reason) =>
+    private static void LogFileRuleEvaluation(int resultCount,int distinctFiles,string? reason,
+        ICollection<JsonObject>? crawls = null)
+    {
+        // For a multi-share packet report the weakest coverage and oldest finish.
+        var used = crawls?.OrderBy(row => row["complete"]!.GetValue<bool>())
+            .ThenBy(row => row["finished_at"]?.GetValue<string>()).FirstOrDefault();
         Console.Error.WriteLine("file_ransom_rule_evaluation:" + new JsonObject
         {
-            ["result_count"] = resultCount, ["distinct_files"] = distinctFiles, ["reason"] = reason
+            ["result_count"] = resultCount, ["distinct_files"] = distinctFiles, ["reason"] = reason,
+            ["crawl"] = used is null ? "not_needed" : used["complete"]!.GetValue<bool>() ? "complete" : "incomplete",
+            ["crawl_finished_at"] = used?["finished_at"]?.DeepClone()
         }.ToJsonString());
+    }
 }
