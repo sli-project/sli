@@ -46,16 +46,34 @@ public sealed partial class EntityReader
             args["end"] = end;
             args["end_day"] = DateOnly.FromDateTime(end);
         }
+        string sql = CandidateSql(exactFilter, dailyFilter, string.Join(" and ", filters), computerEvents, directoryEvents, knownKeys: true);
         if ((computerEvents || directoryEvents) && options.From is not null && options.To is not null)
         {
-            // A busy recorder/account can fill the page from the latest journal leaf.
-            // Only return early on a full page. Sparse matches use the entity GIN below.
-            var recent = await Read(RecentCandidates(exactFilter, string.Join(" and ", filters)), args, ct);
-            if (recent.Count == limit) return (recent, keys, domain);
+            // A busy recorder or account matches millions of rows in a month and fills the page from
+            // the last hour. Every slice is read completely, so a full page is the newest one.
+            foreach (var from in Slices((DateTime)args["start"], (DateTime)args["end"],
+                args.TryGetValue("before", out var before) ? (DateTime)before : null, Boundary, DateTime.UtcNow))
+            {
+                var slice = new Dictionary<string,object>(args) { ["start"] = from, ["first_day"] = DateOnly.FromDateTime(from) };
+                var recent = await Read(sql, slice, ct);
+                if (recent.Count == limit) return (recent, keys, domain);
+            }
         }
-        var rows = await Read(CandidateSql(exactFilter, dailyFilter, string.Join(" and ", filters),
-            computerEvents, directoryEvents, knownKeys: true), args, ct);
-        return (rows, keys, domain);
+        return (await Read(sql, args, ct), keys, domain);
+    }
+
+    internal static IEnumerable<DateTime> Slices(DateTime start, DateTime end, DateTime? before, DateTime boundary, DateTime now)
+    {
+        var top = new[] { end, before ?? end, now }.Min();
+        // Older days are stored as daily groups dated at midnight, so only whole days can be cut there.
+        var hour = top.AddHours(-1);
+        if (hour > start && hour >= boundary) yield return hour;
+        // An account attacked last week and quiet today still fills its page without the whole month.
+        foreach (int days in new[] { 1, 4, 16 })
+        {
+            var day = DateTime.SpecifyKind(top.AddDays(-days).Date, DateTimeKind.Utc);
+            if (day > start) yield return day;
+        }
     }
 
     internal static string CandidateSql(string exactFilter, string dailyFilter, string filter,
@@ -67,31 +85,6 @@ public sealed partial class EntityReader
             where {filter}
             order by e.time_created_utc desc,coalesce(e.id,0) desc,e.summary_key desc limit @limit
             """;
-
-    internal static string RecentCandidates(string exactFilter, string filter)
-    {
-        string Slice(string table, string visibility) => $"""
-            (
-                select h.event_id as id,h.time_created_utc,h.domain_id,h.event_kind,h.actor,h.target,h.source,h.computer,
-                       h.method,h.fields,(h.method->>'$server_id')::bigint as server_id,h.method->>'$channel' as channel,
-                       h.method->>'$provider' as provider_name,''::text as summary_key
-                from {table} h where h.time_created_utc>=@boundary {exactFilter} {visibility}
-                order by h.time_created_utc desc,h.event_id desc limit 512
-            )
-            """;
-        return $"""
-            with recent as materialized (
-                {Slice("event_hot", "")}
-                union all
-                {Slice("event_cold_facts", "and " + EntityShortSql.ColdFactVisibility("@boundary"))}
-            )
-            select e.id as event_db_id,s.id as server_id,e.domain_id,e.channel,e.summary_key,e.time_created_utc
-            from recent e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
-            where {filter} and (@key_domain::bigint is null or e.domain_id=@key_domain)
-              and public.short_event_entity_keys339(e.event_kind,e.actor,e.target,e.source,e.computer,e.method,e.fields) && @keys
-            order by e.time_created_utc desc,e.id desc limit @limit
-            """;
-    }
 
     Task<JsonArray> ShortEvidence(string[] keys, long? domain, long[] eventIds, string[] summaryKeys, bool technical, bool security, int limit, bool objectFacade, CancellationToken ct, bool computerEvents, bool directoryEvents, DateTime[] times)
     {
