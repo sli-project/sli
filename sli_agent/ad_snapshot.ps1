@@ -60,7 +60,7 @@ function Convert-Value([string]$Name, $Value) {
         } catch { $result.status = 'parse_error'; $result.sids = $null }
         return $result
     }
-    if ($Name -eq 'objectguid') { return [Guid]::new([byte[]]$Value).ToString() }
+    if ($Name -in 'objectguid','invocationid') { return [Guid]::new([byte[]]$Value).ToString() }
     if ($Name -in @('objectsid', 'sidhistory')) { return [Security.Principal.SecurityIdentifier]::new([byte[]]$Value, 0).Value }
     if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString('o') }
     if ($Value -is [byte[]]) { return $null } # No arbitrary binary fields.
@@ -163,7 +163,7 @@ function Search-Rows([string]$Dc, [string]$Base, [string]$Filter, [string[]]$Nam
         }
         [void]$searcher.PropertiesToLoad.AddRange($Names)
         $results = $searcher.FindAll()
-        $allowed = if ('ntsecuritydescriptor' -in $Names -or 'certificatetemplates' -in $Names) { $Names } else { $attributes }
+        $allowed = if ('invocationid' -in $Names -or 'ntsecuritydescriptor' -in $Names -or 'certificatetemplates' -in $Names) { $Names } else { $attributes }
         foreach ($row in $results) { Read-Properties $row.Properties $allowed }
         if ($results.Count -gt $limit) { throw 'agent_ad_size_limit' }
     } finally {
@@ -199,7 +199,9 @@ function Complete-Members($Properties) {
 
 function Collect([string]$Base, [string]$Filter, [string]$Kind, [string]$Section) {
     try {
-        foreach ($properties in @(Search-Rows $server $Base $Filter $attributes)) {
+        $names = $attributes
+        if ($Kind -eq 'domain_controller') { $names = $attributes + 'invocationid' }
+        foreach ($properties in @(Search-Rows $server $Base $Filter $names)) {
             if ($objects.Count -ge $limit) { throw 'agent_ad_size_limit' }
             if ($Kind -eq 'ad_group') {
                 try { Complete-Members $properties } catch { $states['directory_group_graph'] = 'partial' }
@@ -209,8 +211,9 @@ function Collect([string]$Base, [string]$Filter, [string]$Kind, [string]$Section
     } catch { $states[$Section] = 'partial' }
 }
 
+$healthDeadline = [int]$policy.capture_seconds - 6
 function Test-HealthBudget {
-    return $clock.Elapsed.TotalSeconds + 6 -lt [int]$policy.capture_seconds
+    return $clock.Elapsed.TotalSeconds -lt $healthDeadline
 }
 
 function Read-LocalHealth($Checks) {
@@ -415,13 +418,25 @@ $health = [Collections.Generic.List[object]]::new()
 $replication = [Collections.Generic.List[object]]::new()
 $ldapPosture = @{}
 $dcMetadata = @{}
+$hostByDn = @{}
+$hostByInvocation = @{}
+foreach ($controller in $controllers) {
+    if ($controller['distinguishedname'] -and $controller['dnshostname'] -match '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$') {
+        $hostByDn[$controller['distinguishedname']] = $controller['dnshostname']
+    }
+}
 foreach ($settings in @($objects | Where-Object { $_.kind -eq 'domain_controller' })) {
     try {
         $p = $settings.properties
+        $invocation = $p['invocationid']
+        $p.Remove('invocationid')
         $settingsDn = [string]$p.distinguishedname
         $parentDn = $settingsDn.Substring($settingsDn.IndexOf(',') + 1)
         $parents = @(Search-Rows $server $parentDn '(objectClass=server)' @('serverreference') $true)
         $computerDn = [string]$parents[0]['serverreference']
+        if ($invocation -and $invocation -ne [Guid]::Empty.ToString() -and $hostByDn[$computerDn]) {
+            $hostByInvocation[$invocation] = $hostByDn[$computerDn]
+        }
         $siteDn = ($settingsDn -split ',CN=Sites,', 2)[0]
         $dcMetadata[$computerDn.ToLowerInvariant()] = @{
             site_name = ($siteDn -split ',CN=')[-1]
@@ -589,8 +604,89 @@ function Read-ReplicationNeighbors([string]$Dc) {
     finally { $dcObject.Dispose() }
 }
 
+# Native directory RPC cannot be cancelled by stopping a PowerShell pipeline.
+# Resolve lazy properties inside the killable process as well.
+function Invoke-ReplicationRead([string]$Dc, [int]$Remaining) {
+    $start = $clock.Elapsed.TotalMilliseconds
+    $share = ($healthDeadline * 1000.0 - $start) / $Remaining
+    $worker = {
+        $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        Add-Type -AssemblyName System.DirectoryServices
+        Set-StrictMode -Version Latest
+        Read-ReplicationNeighbors $env:SLI_REPLICATION_DC | ForEach-Object {
+            $n = $_
+            $attempt = $n.LastAttemptedSync
+            $success = $n.LastSuccessfulSync
+            $row = @{ source_dc = $null; destination_dc = $env:SLI_REPLICATION_DC
+               naming_context = [string]$n.PartitionName
+               last_replication_attempt_utc = if ($attempt.Year -gt 1601) { $attempt.ToUniversalTime().ToString('o') } else { $null };
+               last_replication_success_utc = if ($success.Year -gt 1601) { $success.ToUniversalTime().ToString('o') } else { $null };
+               consecutive_failure_count = [int]$n.ConsecutiveFailureCount
+               last_replication_result = [int]$n.LastSyncResult
+               source_invocation_id = [string]$n.SourceInvocationId }
+            # Commit the facts first. A name line only updates the preceding row.
+            [Console]::Out.WriteLine(($row | ConvertTo-Json -Compress))
+            [Console]::Out.Flush()
+            try { $name = [string]$n.SourceServer } catch { $name = '' }
+            if ($name -match '^CN=NTDS Settings,CN=([^,]+),') { $name = $Matches[1] }
+            if ($name -match '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$') {
+                [Console]::Out.WriteLine(('name:' + $name))
+                [Console]::Out.Flush()
+            }
+        }
+    }
+    $command = ${function:Read-ReplicationNeighbors}.Ast.Extent.Text + "`n" + $worker.ToString()
+    $process = [Diagnostics.Process]::new()
+    $info = $process.StartInfo
+    $info.FileName = Join-Path $PSHOME 'powershell.exe'
+    $info.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $info.EnvironmentVariables['SLI_REPLICATION_DC'] = $Dc
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $started = $false
+    try {
+        # Include setup and leave a fraction of the same share for teardown.
+        $until = $start + $share * 0.97
+        if ($clock.Elapsed.TotalMilliseconds -ge $until) { return }
+        try { $started = $process.Start() } catch { return }
+        if (-not $started) { return }
+        $process.StandardInput.Close()
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $wait = [Math]::Max(0.0, $until - $clock.Elapsed.TotalMilliseconds)
+        $finished = $process.WaitForExit([int]$wait)
+        if (-not $finished) { $process.Kill() }
+        $failed = -not $finished -or $process.ExitCode -ne 0
+        $lines = $output.GetAwaiter().GetResult().Split([char]10)
+        $rows = [Collections.Generic.List[object]]::new()
+        # Only newline-terminated records survived the worker.
+        for ($i = 0; $i -lt $lines.Length - 1; $i++) {
+            $line = $lines[$i].TrimEnd([char]13)
+            if ($line.StartsWith('name:')) {
+                $rows[-1].source_dc = $line.Substring(5)
+            } else {
+                $row = $line | ConvertFrom-Json
+                $row.source_dc = $hostByInvocation[$row.source_invocation_id]
+                $rows.Add($row)
+            }
+        }
+        @{ rows = $rows.ToArray(); failed = $failed -or $lines[-1].Length -gt 0 }
+    } finally {
+        if ($started -and -not $process.HasExited) { $process.Kill() }
+        $process.Dispose()
+    }
+}
+
 if ($collectHealth -and (Test-HealthBudget)) { $srv = Read-DcSrvTargets } else { $srv = $null }
+$controllers = @($controllers | Sort-Object { $_['dnshostname'] -ine $LocalHost }, { $_['dnshostname'] })
+$remaining = $controllers.Count
 foreach ($controller in $controllers) {
+    $readCount = $remaining--
     $dc = [string]$controller['dnshostname']
     if (-not $controller['objectguid'] -or $dc -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$') {
         $states['domain_health'] = 'partial'
@@ -605,25 +701,26 @@ foreach ($controller in $controllers) {
     if ($null -ne $srv) { $checks.dns_state = if ($dc -in $srv.targets) { 'passed' } else { 'failed' } }
     if ($isLocal -and (Test-HealthBudget)) { Read-LocalHealth $checks }
     if (Test-HealthBudget) { $checks.connectivity_state = Read-Connectivity $dc }
-    if (Test-HealthBudget) { $checks.advertising_state = Read-Advertising $dc }
+    $down = -not $isLocal -and $checks.connectivity_state -eq 'failed'
+    if (-not $down -and (Test-HealthBudget)) { $checks.advertising_state = Read-Advertising $dc }
     if (@($checks.Values | Where-Object { $null -eq $_ }).Count) { $states['domain_health'] = 'partial' }
 
     $replicationError = 'replication_budget_exhausted'
     $linkCountBefore = $replication.Count
-    if (Test-HealthBudget) {
+    if ($down) {
+        $replicationError = 'replication_unavailable'
+    } elseif (Test-HealthBudget) {
         try {
-            $replicationError = 'replication_unavailable'
-            $neighbors = @(Read-ReplicationNeighbors $dc)
-            $replicationError = if ($controllers.Count -gt 1 -and -not $neighbors.Count) { 'replication_no_neighbors' }
-            if ($controllers.Count -eq 1 -and $neighbors.Count -eq 0) { $checks.replication_state = 'single_controller' }
-            foreach ($neighbor in $neighbors) {
-                if ($replication.Count -ge $limit) { $replicationError = 'replication_limit'; $states['domain_health'] = 'partial'; break }
-                $replication.Add(@{ source_dc = [string]$neighbor.SourceServer; destination_dc = $dc;
-                    naming_context = [string]$neighbor.PartitionName;
-                    last_replication_attempt_utc = if ($neighbor.LastReplicationAttempt.Year -gt 1601) { $neighbor.LastReplicationAttempt.ToUniversalTime().ToString('o') } else { $null };
-                    last_replication_success_utc = if ($neighbor.LastReplicationSuccess.Year -gt 1601) { $neighbor.LastReplicationSuccess.ToUniversalTime().ToString('o') } else { $null };
-                    consecutive_failure_count = [int]$neighbor.ConsecutiveFailureCount;
-                    last_replication_result = [int]$neighbor.LastReplicationResult })
+            $read = Invoke-ReplicationRead $dc $readCount
+            if ($null -ne $read) {
+                $neighbors = $read.rows
+                $replicationError = if ($read.failed) { $states['domain_health'] = 'partial'; 'replication_unavailable' }
+                                    elseif ($controllers.Count -gt 1 -and -not $neighbors.Count) { 'replication_no_neighbors' }
+                if (-not $read.failed -and $controllers.Count -eq 1 -and $neighbors.Count -eq 0) { $checks.replication_state = 'single_controller' }
+                foreach ($neighbor in $neighbors) {
+                    if ($replication.Count -ge $limit) { $replicationError = 'replication_limit'; $states['domain_health'] = 'partial'; break }
+                    $replication.Add($neighbor)
+                }
             }
         } catch { $replicationError = 'replication_unavailable'; $states['domain_health'] = 'partial' }
     }

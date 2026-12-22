@@ -157,12 +157,24 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
             var hostname = Text(props["dnshostname"], Text(props["name"]));
             records["domain_health"].Add(Entity("ad-infrastructure:ad_computer:" + hostname.ToLowerInvariant(), "domain_health", "ad_computer", Guid.Parse(Text(props["objectguid"])).ToString(), props["objectsid"], attrs));
         }
+        var anonymousLinks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in Rows(raw["replication"]))
         {
             var attrs = new JsonObject();
             foreach (var key in "source_dc destination_dc naming_context last_replication_attempt_utc last_replication_success_utc consecutive_failure_count last_replication_result".Split(' ')) attrs[key] = Copy(item[key]);
             var stable = string.Join('|', new[] { "source_dc", "destination_dc", "naming_context" }.Select(k => attrs[k]?.ToString() ?? "None"));
-            attrs["display_name"] = $"{Text(attrs["source_dc"], "None")} -> {Text(attrs["destination_dc"], "None")}";
+            if (string.IsNullOrWhiteSpace(attrs["source_dc"]?.ToString()))
+            {
+                if (Guid.TryParse(Text(item["source_invocation_id"]), out var invocation) && invocation != Guid.Empty)
+                    stable += $"|{invocation:D}";
+                else
+                {
+                    var ordinal = anonymousLinks[stable] = anonymousLinks.GetValueOrDefault(stable) + 1;
+                    stable += $"|{ordinal}";
+                }
+                attrs["display_name"] = Copy(attrs["destination_dc"]);
+            }
+            else attrs["display_name"] = $"{Text(attrs["source_dc"])} -> {Text(attrs["destination_dc"], "None")}";
             attrs["replication_state"] = JsonRead.TryInteger(attrs["consecutive_failure_count"], out var failures) &&
                 JsonRead.TryInteger(attrs["last_replication_result"], out var result)
                 ? JsonValue.Create(failures == 0 && result == 0 ? "passed" : "failed") : null;
