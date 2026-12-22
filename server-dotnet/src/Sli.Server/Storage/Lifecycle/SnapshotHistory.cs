@@ -6,8 +6,15 @@ using static Sli.Server.Storage.Lifecycle.LifecyclePostgres;
 
 namespace Sli.Server.Storage.Lifecycle;
 
-internal sealed class SnapshotHistory(NpgsqlDataSource source, Func<string, string?> get, Func<NpgsqlDataSource> deletion)
+internal sealed class SnapshotHistory()
 {
+    private readonly NpgsqlDataSource? source;
+    private readonly Func<string, string?>? settings;
+    private readonly Func<NpgsqlDataSource>? deletionSource;
+
+    internal SnapshotHistory(NpgsqlDataSource source, Func<string, string?> get, Func<NpgsqlDataSource> deletion) : this()
+        => (this.source, settings, deletionSource) = (source, get, deletion);
+
     static readonly string[] Families = ["users_v2", "computers_v6", "gpo_v2"];
     string step = "connect";
     internal async Task<JsonObject> RunAsync(bool apply, DateTime now, int limit, CancellationToken ct)
@@ -21,6 +28,8 @@ internal sealed class SnapshotHistory(NpgsqlDataSource source, Func<string, stri
     }
     async Task<JsonObject> RunCycleAsync(bool apply, DateTime now, int limit, CancellationToken ct)
     {
+        if (source is null || settings is not { } get || deletionSource is not { } deletion)
+            throw new InvalidOperationException("Lifecycle execution requires a data source");
         await using var db = await source.OpenConnectionAsync(ct); await using var tx = await db.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         step = "migration_check";
         var migrations = await Rows(db, tx, "select version from schema_migrations where (version=195 and name='ad_snapshot_history_composition') or (version=200 and name='agent_gpo_change_history') or (version=204 and name='agent_gpo_history_slot_timestamp')", ct);
@@ -29,14 +38,9 @@ internal sealed class SnapshotHistory(NpgsqlDataSource source, Func<string, stri
         step = "snapshot_lock";
         await Execute(db, tx, "select pg_advisory_xact_lock(hashtext('sli_ad_snapshot_change_history_v1'))", ct);
         step = "manifest_pending";
-        var pending = await Rows(db, tx, """
-            select m.manifest_id from ad_snapshot_manifests m where exists(
-              select 1 from ad_snapshot_manifest_sources s where s.manifest_id=m.manifest_id and s.family=any(@families)
-                and not exists(select 1 from ad_snapshot_history_confirmations h where h.manifest_id=m.manifest_id and h.family=s.family))
-            order by m.slot_start_utc,m.manifest_id limit @limit
-            """, ct, ("families", Families), ("limit", limit));
+        var pending = await PendingManifests(db, tx, Families, [], limit, ct);
         long records = 0;
-        foreach (var row in pending) records += await PublishManifest(db, tx, Guid.Parse(LifecycleJson.Text(row, "manifest_id")), ct);
+        foreach (var id in pending) records += await PublishManifest(db, tx, id, ct);
         List<JsonObject> gpo = [];
         if (Has(200)) {
             step = "gpo_pending";
@@ -73,7 +77,20 @@ internal sealed class SnapshotHistory(NpgsqlDataSource source, Func<string, stri
         }
         return result;
     }
-    internal async Task<long> PublishManifest(NpgsqlConnection db, NpgsqlTransaction tx, Guid id, CancellationToken ct)
+    internal static async Task<List<Guid>> PendingManifests(NpgsqlConnection db, NpgsqlTransaction? tx,
+        string[] families, Guid[] excluded, int limit, CancellationToken ct)
+    {
+        var rows = await Rows(db, tx, """
+            select m.manifest_id from ad_snapshot_manifests m where m.manifest_id <> all(@excluded) and exists(
+              select 1 from ad_snapshot_manifest_sources s where s.manifest_id=m.manifest_id and s.family=any(@families)
+                and not exists(select 1 from ad_snapshot_history_confirmations h where h.manifest_id=m.manifest_id and h.family=s.family))
+            order by m.slot_start_utc,m.manifest_id limit @limit
+            """, ct, ("excluded", excluded), ("families", families), ("limit", limit));
+        return rows.Select(row => Guid.Parse(LifecycleJson.Text(row, "manifest_id"))).ToList();
+    }
+
+    internal async Task<long> PublishManifest(NpgsqlConnection db, NpgsqlTransaction tx, Guid id, CancellationToken ct,
+        string[]? families = null)
     {
         step = "manifest_current";
         var current = (await Rows(db, tx, "select manifest_id,domain_id,slot_start_utc,coverage_state from ad_snapshot_manifests where manifest_id=@id", ct, ("id", id))).SingleOrDefault()
@@ -85,7 +102,7 @@ internal sealed class SnapshotHistory(NpgsqlDataSource source, Func<string, stri
         var members = await Rows(db, tx, "select family,source_id,observed_at_utc,encode(payload_sha256,'hex') as hash from ad_snapshot_manifest_sources where manifest_id=@id order by family", ct, ("id", id));
         var oldMembers = previous is null ? [] : await Rows(db, tx, "select family,source_id,observed_at_utc,encode(payload_sha256,'hex') as hash from ad_snapshot_manifest_sources where manifest_id=@id order by family", ct, ("id", Guid.Parse(LifecycleJson.Text(previous, "manifest_id"))));
         long count = 0;
-        foreach (string family in Families) {
+        foreach (string family in families ?? Families) {
             var member = members.SingleOrDefault(r => LifecycleJson.Text(r, "family") == family);
             if (member is null) continue;
             step = "manifest_confirmation_lookup";

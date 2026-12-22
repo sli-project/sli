@@ -1,0 +1,234 @@
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
+using Npgsql;
+using Sli.Agent.Core;
+using Sli.Server.Ad;
+using Sli.Server.Agents.SnapshotPublication;
+using Xunit;
+
+namespace Sli.Server.Tests.Agents;
+
+public sealed partial class PostCollectionDatabaseTests
+{
+    private static async Task<Guid[]> SeedHistoryAsync(NpgsqlConnection db, int count, CancellationToken ct)
+    {
+        var vector = Fixture("ad-publication-source-vector.json");
+        var computers = vector["families"]!["computers_v6"]!.AsObject();
+        var ids = new Guid[count];
+        for (int i = 0; i < count; i++)
+        {
+            var at = new DateTime(2026, 9, 1, 0, 0, 0, DateTimeKind.Utc).AddDays(i);
+            var stamp = at.ToString("yyyy-MM-ddTHH:mm:ssZ");
+            var users = AdJson.Obj(new {
+                metadata = new { observed_at = stamp, collection_status = "complete" },
+                users = new[] { new { id = "one", objectGuid = "10000000-0000-4000-8000-000000000001",
+                    displayName = "One", enabled = i != 2, department = i < 2 ? "OldDept" : "NewDept" } }
+            });
+            var metadata = computers["metadata"]!;
+            metadata["snapshot_id"] = Guid.NewGuid().ToString();
+            metadata["started_at"] = stamp;
+            metadata["completed_at"] = stamp;
+            computers["objects"]![0]!["ou"] = i < 2 ? "OldUnit" : "NewUnit";
+            computers["objects"]![0]!["enabled"] = i != 2;
+            await using var tx = await db.BeginTransactionAsync(ct);
+            string uid = await AdSourceSnapshots.UsersAsync(db, tx, 7, users, ct);
+            string cid = await AdSourceSnapshots.ComputersAsync(db, tx, 7, computers, vector["config"]!.AsObject(), ct);
+            await using var seed = new NpgsqlCommand("""
+                insert into ad_snapshot_manifests(manifest_id,domain_id,domain_sid,domain_dns,slot_start_utc,
+                    assembled_at_utc,contract_version,coverage_state,manifest_sha256)
+                select @id,id,domain_sid,fqdn,@at,@at,'sli.ad-snapshot-manifest/1.0','complete',sha256(uuid_send(@id))
+                from domains where id=7;
+                insert into ad_snapshot_manifest_sources(manifest_id,family,contract_id,source_id,observed_at_utc,source_state,payload_sha256)
+                select @id,'users_v2',contract_id,@uid,@at,'complete',payload_sha256 from users_report_v2_snapshots where snapshot_id::text=@uid
+                union all select @id,'computers_v6','computers',@cid,@at,'complete',payload_sha256 from computers_v6_source_snapshots where snapshot_uuid::text=@cid
+                """, db, tx);
+            seed.Parameters.AddWithValue("id", ids[i] = Guid.NewGuid());
+            seed.Parameters.AddWithValue("at", at);
+            seed.Parameters.AddWithValue("uid", uid);
+            seed.Parameters.AddWithValue("cid", cid);
+            await seed.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        return ids;
+    }
+
+    private static async Task ConfirmedAsync(NpgsqlConnection db, Guid[] expected, CancellationToken ct)
+    {
+        foreach (string family in new[] { "users_v2", "computers_v6" })
+        {
+            await using var check = new NpgsqlCommand("""
+                select array_agg(manifest_id order by observed_at) from ad_snapshot_history_confirmations where family=@family
+                """, db);
+            check.Parameters.AddWithValue("family", family);
+            Assert.Equal(expected, Assert.IsType<Guid[]>(await check.ExecuteScalarAsync(ct)));
+        }
+    }
+
+    [Fact]
+    public async Task HistorySurvivesRawExpiryWithIdenticalChangesAndFieldAccess()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ids = await SeedHistoryAsync(db, 3, ct);
+        var config = new ConfigurationBuilder().Build();
+        async Task<JsonObject> Read(string key, bool basic = false, int limit = 50)
+        {
+            var args = AdJson.Obj(new { period = new { from_utc = "2026-09-02T00:00:00Z", to_utc = "2026-09-04T00:00:00Z" } });
+            var request = new AdV2Request(key, "view", null, [7], args, "changes", null, false, limit, null, "UTC");
+            var source = AdJson.Obj(new { domain_id = 7, fqdn = "example.test", observed_at_utc = "2026-09-03T00:00:00Z", source_state = "complete" });
+            return await AdSnapshotChanges.ReadAsync(db, request, [source], fields => !basic || fields.All(f => f == "identity_basic"), ct, config);
+        }
+        async Task<JsonArray> Responses() => new(await Read("ad.users.v2"), await Read("ad.computers.v6"),
+            await Read("ad.users.v2", true), await Read("ad.users.v2", limit: 1), await Read("ad.computers.v6", limit: 1));
+        var raw = await Responses();
+        await new SnapshotCycleConsumer().RunOnceAsync(pg.ConnectionString, ct);
+        await ConfirmedAsync(db, ids, ct);
+        await using var first = new NpgsqlCommand("select count(*) from ad_snapshot_history_confirmations where manifest_id=@id and previous_manifest_id is null", db);
+        first.Parameters.AddWithValue("id", ids[0]);
+        Assert.Equal(2L, await first.ExecuteScalarAsync(ct));
+        var stored = await Responses();
+        Assert.Equal<JsonArray>(raw, stored, JsonNode.DeepEquals);
+        Assert.DoesNotContain("Dept", stored[2]!.ToJsonString());
+        await PostCollectionPostgres.Sql(db, """
+            delete from users_report_v2_snapshots where source_observed_at_utc<'2026-09-03';
+            delete from computers_v6_source_snapshots where source_completed_at_utc<'2026-09-03';
+            """, ct);
+        var retained = await Responses();
+        Assert.Equal<JsonArray>(raw, retained, JsonNode.DeepEquals);
+        foreach (var (index, suffix) in new[] { (0, "Dept"), (1, "Unit") })
+            Assert.Contains(retained[index]!["items"]!.AsArray(), row =>
+                row!["before"]?.ToString() == "Old" + suffix && row["after"]?.ToString() == "New" + suffix);
+    }
+
+    private static async Task<Guid> PendingAsync(NpgsqlConnection db, string module, CancellationToken ct)
+    {
+        var vector = Fixture(module == SnapshotPolicy.Ad ? "ad-publication-source-vector.json" : "gpo-publication-source-vector.json");
+        if (module == SnapshotPolicy.Gpo)
+        {
+            await using var domain = new NpgsqlCommand("update domains set domain_sid=@sid,fqdn=@dns where id=7", db);
+            domain.Parameters.AddWithValue("sid", vector["config"]!["domain_sid"]!.ToString());
+            domain.Parameters.AddWithValue("dns", vector["config"]!["domain_dns"]!.ToString());
+            await domain.ExecuteNonQueryAsync(ct);
+        }
+        var id = Guid.NewGuid();
+        await SeedAsync(db, Guid.NewGuid(), id, module, vector["config"]!.AsObject(),
+            vector["families"]!.AsObject().ToDictionary(p => p.Key, p => p.Value!.AsObject()),
+            vector["cycle"]?["slot_start_utc"]?.ToString() ?? "2026-10-08T11:00:00+00:00", ct);
+        return id;
+    }
+
+    [Fact]
+    public async Task HistoryPublishedInSamePassAsNewAdCycle()
+    {
+        using var environment = new PluginEnvironment();
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ad = await PendingAsync(db, SnapshotPolicy.Ad, ct);
+
+        var result = await new SnapshotCycleConsumer().RunOnceAsync(pg.ConnectionString, ct);
+        Assert.Empty(result.PendingReasons);
+        await using var check = new NpgsqlCommand("select manifest_id from sli_agent_snapshot_cycles where cycle_id=@ad and publication_state='published'", db);
+        check.Parameters.AddWithValue("ad", ad);
+        await ConfirmedAsync(db, [Assert.IsType<Guid>(await check.ExecuteScalarAsync(ct))], ct);
+    }
+
+    [Fact]
+    public async Task HistoryBackfillLeavesGpoCycleHistoryIntact()
+    {
+        using var environment = new PluginEnvironment();
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ids = await SeedHistoryAsync(db, 1, ct);
+        var gpo = await PendingAsync(db, SnapshotPolicy.Gpo, ct);
+        var result = await new SnapshotCycleConsumer().RunOnceAsync(pg.ConnectionString, ct);
+        Assert.Empty(result.PendingReasons);
+        await using var check = new NpgsqlCommand("select manifest_id from ad_snapshot_history_confirmations where family='gpo_v2'", db);
+        Assert.Equal(gpo, await check.ExecuteScalarAsync(ct));
+        await ConfirmedAsync(db, ids, ct);
+    }
+
+    [Fact]
+    public async Task HistoryDrainsFourThenTwoWithoutWritingGpoOrRepeatingRows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ids = await SeedHistoryAsync(db, 6, ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into ad_snapshot_manifest_sources(manifest_id,family,contract_id,source_id,observed_at_utc,source_state,payload_sha256)
+            select manifest_id,'gpo_v2','gpo',gen_random_uuid()::text,slot_start_utc,'complete',manifest_sha256
+            from ad_snapshot_manifests order by slot_start_utc limit 1
+            """, ct);
+        var consumer = new SnapshotCycleConsumer();
+        await consumer.RunOnceAsync(pg.ConnectionString, ct);
+        await ConfirmedAsync(db, ids[..4], ct);
+        await consumer.RunOnceAsync(pg.ConnectionString, ct);
+        await ConfirmedAsync(db, ids, ct);
+        await using var rows = new NpgsqlCommand("select count(*) from ad_snapshot_change_history", db);
+        var count = await rows.ExecuteScalarAsync(ct);
+        await consumer.RunOnceAsync(pg.ConnectionString, ct);
+        await ConfirmedAsync(db, ids, ct);
+        Assert.Equal(count, await rows.ExecuteScalarAsync(ct));
+        rows.CommandText = "select count(*) from ad_snapshot_history_confirmations where family='gpo_v2'";
+        Assert.Equal(0L, await rows.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
+    public async Task HistoryRollsBackBadPairsOnceAndKeepsPublishing()
+    {
+        using var environment = new PluginEnvironment();
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ids = await SeedHistoryAsync(db, 5, ct);
+        await PostCollectionPostgres.Sql(db, """
+            update computers_v6_source_snapshots set payload_json='{}' where source_completed_at_utc='2026-09-02'
+            """, ct);
+        var cycle = await PendingAsync(db, SnapshotPolicy.Ad, ct);
+        var consumer = new SnapshotCycleConsumer();
+        var previous = Console.Error;
+        using var log = new StringWriter();
+        try
+        {
+            Console.SetError(log);
+            var result = await consumer.RunOnceAsync(pg.ConnectionString, ct);
+            Assert.Empty(result.PendingReasons);
+            Assert.Empty(consumer.AdPublicationFailures());
+            await ConfirmedAsync(db, [ids[0], ids[3]], ct);
+            await consumer.RunOnceAsync(pg.ConnectionString, ct);
+        }
+        finally { Console.SetError(previous); }
+        var lines = log.ToString().Split('\n').Where(line => line.Contains("\"module\":\"ad\"") && line.Contains("\"stage\":\"history\"")).ToArray();
+        Assert.Equal(2, lines.Length);
+        Assert.All(lines, line => Assert.Contains("LifecycleBlocked", line));
+        await using var published = new NpgsqlCommand("select manifest_id from sli_agent_snapshot_cycles where cycle_id=@cycle and publication_state='published'", db);
+        published.Parameters.AddWithValue("cycle", cycle);
+        await ConfirmedAsync(db, [ids[0], ids[3], ids[4], Assert.IsType<Guid>(await published.ExecuteScalarAsync(ct))], ct);
+    }
+
+    [Fact]
+    public async Task HistoryRetriesTemporaryDatabaseFailureNextPass()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ids = await SeedHistoryAsync(db, 3, ct);
+        await PostCollectionPostgres.Sql(db, """
+            create function fail_once() returns trigger language plpgsql as $$
+            begin
+              raise exception 'retry' using errcode='40001';
+            end $$;
+            create trigger fail_history before insert on ad_snapshot_history_confirmations
+            for each row when (new.observed_at='2026-09-02' and new.family='computers_v6') execute function fail_once()
+            """, ct);
+        var consumer = new SnapshotCycleConsumer();
+        await consumer.RunOnceAsync(pg.ConnectionString, ct);
+        await ConfirmedAsync(db, ids[..1], ct);
+        await PostCollectionPostgres.Sql(db, "drop trigger fail_history on ad_snapshot_history_confirmations", ct);
+        await consumer.RunOnceAsync(pg.ConnectionString, ct);
+        await ConfirmedAsync(db, ids, ct);
+    }
+}

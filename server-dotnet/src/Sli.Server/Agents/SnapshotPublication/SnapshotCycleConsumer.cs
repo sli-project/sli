@@ -2,6 +2,7 @@ using Npgsql;
 using NpgsqlTypes;
 using System.Text.Json.Nodes;
 using Sli.Agent.Protocol;
+using Sli.Server.Storage.Lifecycle;
 using Sli.Server.Agents.Consumer;
 
 namespace Sli.Server.Agents.SnapshotPublication;
@@ -11,6 +12,8 @@ public sealed class SnapshotCycleConsumer
 {
     private (DateTime Slot, Guid Id)? after;
     private readonly Dictionary<Guid, SnapshotPublicationFailure> adFailures = new();
+    private readonly HashSet<Guid> invalidHistory = [];
+    private static readonly string[] AdFamilies = ["users_v2", "computers_v6"];
     private volatile SnapshotPublicationFailure[] latestAdFailures = [];
     internal JsonObject? Cursor { get; private set; }
     internal JsonArray AdPublicationFailures() => new(latestAdFailures
@@ -95,7 +98,51 @@ public sealed class SnapshotCycleConsumer
                 Cursor["workstation_inventory_domain_id"] = domain;
             }
         }
+        await PublishHistoryAsync(db, ct);
         return new(cycles.Count, completed, reasons) { Cursor = Cursor };
+    }
+
+    private async Task PublishHistoryAsync(NpgsqlConnection db, CancellationToken ct)
+    {
+        try
+        {
+            await using var available = new NpgsqlCommand("""
+                select to_regclass('public.ad_snapshot_manifests') is not null
+                   and to_regclass('public.ad_snapshot_manifest_sources') is not null
+                   and to_regclass('public.users_report_v2_snapshots') is not null
+                   and to_regclass('public.computers_v6_source_snapshots') is not null
+                   and to_regclass('public.ad_snapshot_history_confirmations') is not null
+                   and to_regclass('public.ad_snapshot_change_history') is not null
+                   and to_regprocedure('public.create_ad_snapshot_change_partition(timestamptz)') is not null
+                """, db);
+            if (await available.ExecuteScalarAsync(ct) is not true) return;
+            var pending = await SnapshotHistory.PendingManifests(db, null, AdFamilies, invalidHistory.ToArray(), 4, ct);
+            var history = new SnapshotHistory();
+            foreach (var id in pending)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await using var tx = await db.BeginTransactionAsync(ct);
+                    await LifecyclePostgres.Execute(db, tx,
+                        "select pg_advisory_xact_lock(hashtext('sli_ad_snapshot_change_history_v1'))", ct);
+                    await history.PublishManifest(db, tx, id, ct, AdFamilies);
+                    await tx.CommitAsync(ct);
+                }
+                catch (Exception error) when (error is LifecycleBlocked or InvalidDataException
+                    or System.Text.Json.JsonException or FormatException or OverflowException or ArgumentException)
+                {
+                    invalidHistory.Add(id);
+                    SnapshotPublicationFailure.Log("ad", "history", error);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception error)
+        {
+            // Connection and database failures stop this pass only.
+            SnapshotPublicationFailure.Log("ad", "history", error);
+        }
     }
 
     internal static string SafeReason(string code) => code is
