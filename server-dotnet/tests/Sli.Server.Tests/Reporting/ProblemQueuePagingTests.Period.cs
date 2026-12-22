@@ -111,19 +111,21 @@ public sealed partial class ProblemQueuePagingTests
     {
         await using var queue = await OldProblems.Start();
         await PostCollectionPostgres.Sql(queue.Owner, """
-            update findings set status='closed' where id not in (150,156,157,158,159,160,161);
+            -- 153 stays open whatever its status says: its accepted risk has expired.
+            update findings set status='closed' where id not in (150,153,156,157,158,159,160,161);
+            update findings set last_seen_utc=(now()-interval '15 days')::text where id=153;
             update findings set severity='critical' where id=157;
             update findings set severity='medium' where id in (159,160);
             update findings set last_seen_utc=(now()-interval '20 days')::text where id=161;
             update findings set last_seen_utc=(now()-interval '10 days')::text where id in (156,159);
             update findings set last_seen_utc=(now()-interval '1 hour')::text where id in (157,158,160);
             """, TestContext.Current.CancellationToken);
-        long[] expected = [157, 150, 158, 156, 161, 160, 159];
+        long[] expected = [157, 150, 158, 156, 153, 161, 160, 159];
         foreach (bool fold in new[] { false, true })
         {
             var loaded = new List<long>();
             string? cursor = null;
-            // Seven rows by two need four pages.
+            // Eight rows by two need four pages.
             for (int page = 0; page < 5; page++)
             {
                 var body = await queue.Read("open", fold, limit: 2, cursor: cursor);
