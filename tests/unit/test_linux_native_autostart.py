@@ -154,8 +154,17 @@ def test_apt_clean_install_enables_boot_only_after_acceptance(tmp_path, monkeypa
         assert calls.index(["systemctl", "stop", "sli-ready.service"]) < calls.index(reset)
         assert calls.index(reset) < calls.index(["systemctl", "start", "sli-ready.service"])
     else:
+        # A first start can fail before the backup units are written.
+        def command(argv, **kw):
+            calls.append(argv)
+            if any(str(name).startswith("sli-backup") for name in argv):
+                raise RuntimeError("native_install_command_failed")
+
+        monkeypatch.setattr(install, "command", command)
+        monkeypatch.setattr(runtime, "stop_writers", lambda: calls.append("writers-stopped"))
         with pytest.raises(RuntimeError, match="synthetic_health_failed"):
             install.configure("test")
+        assert "writers-stopped" in calls
         assert enable not in calls
         assert ["systemctl", "disable", "sli.target"] in calls
 

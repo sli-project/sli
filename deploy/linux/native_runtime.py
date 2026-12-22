@@ -760,9 +760,12 @@ def configure(config, *, fresh_archive=None):
             machine.write("/etc/systemd/system/" + name, body, 0o644)
         # Older upgrade coordinators call only the candidate runtime configure.
         # Restore absent units here, leaving installed budgets and masks intact.
+        # A fresh install has no accepted release yet: native_backup.configure
+        # renders these units there, with this host's budget and retention, and
+        # refuses to overwrite a differing file.
         from deploy.linux import native_backup
-        backup_units = native_backup.units()
-        for name in ("sli-backup.timer", "sli-backup.service"):
+        backup_units = native_backup.units() if (STATE / "installed.json").exists() else {}
+        for name in ("sli-backup.timer", "sli-backup.service") if backup_units else ():
             unit = "/usr/lib/systemd/system/" + name
             path = machine.path(unit)
             if not path.exists() and not path.is_symlink():
