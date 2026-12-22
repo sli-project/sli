@@ -21,15 +21,17 @@ internal sealed class FileAuditIngestService
         if(admit is null || input is not JsonObject report || !JsonRead.TryString(report["policy_revision"],out var revision)
             || !await AgentPolicyAssignments.FilePermissionsAvailableAsync(db,tx,ct))
             throw new AgentControlException("module_disabled",503);
-        await using var read=new NpgsqlCommand("select file_audit::text,rights_probe::text from public.sli_agents where id=@agent for update",db,tx);
+        await using var read=new NpgsqlCommand("select file_audit::text,rights_probe::text,coalesce(source_host_id,host_id)::text from public.sli_agents where id=@agent for update",db,tx);
         read.Parameters.AddWithValue("agent",identity.Id);
         JsonObject? state = null;
         Version? agentVersion = null;
+        string? source = null;
         await using (var row = await read.ExecuteReaderAsync(ct))
             if (await row.ReadAsync(ct))
             {
                 state = JsonNode.Parse(row.GetString(0)) as JsonObject;
                 agentVersion = FileAuditResult.ReportedAgentVersion(JsonNode.Parse(row.GetString(1)));
+                source = row.GetString(2);
             }
         if (state is null)
             throw new AgentControlException("module_disabled",503);
@@ -118,6 +120,21 @@ internal sealed class FileAuditIngestService
         store.Parameters.AddWithValue("agent",identity.Id);
         store.Parameters.AddWithValue("result",NpgsqlDbType.Jsonb,observation.ToJsonString());
         await store.ExecuteNonQueryAsync(ct);
+        foreach (var snapshot in snapshots.Values)
+        {
+            var copy = snapshot.DeepClone().AsObject();
+            copy["agent_id"] = identity.Id.ToString();
+            copy["source_instance_id"] = source;
+            var grants = FileAuditPermissionRules.BroadWriteGrants(copy, config);
+            if (grants.Count == 0) continue;
+
+            await using var publish = new NpgsqlCommand(
+                "select sli_plugin_file_audit.publish_rules(@agent, null, @command, @results)", db, tx);
+            publish.Parameters.AddWithValue("agent", identity.Id);
+            publish.Parameters.AddWithValue("command", command["command_id"]!.GetValue<string>());
+            publish.Parameters.AddWithValue("results", NpgsqlDbType.Jsonb, grants.ToJsonString());
+            await publish.ExecuteNonQueryAsync(ct);
+        }
 
         if (MergeReceipts(state, command, receipts, observedAt, check))
         {

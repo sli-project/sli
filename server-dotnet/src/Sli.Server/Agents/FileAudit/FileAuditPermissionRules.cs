@@ -8,6 +8,7 @@ namespace Sli.Server.Agents.FileAudit;
 // Source: file_audit/rules.py permission_findings and acl.py token_for.
 public static class FileAuditPermissionRules
 {
+    private const uint WriteBits = 0xd0046u;
     private static string S(JsonNode? value) => value!.GetValue<string>();
     private static bool B(JsonNode? value) => value is JsonValue v && v.TryGetValue<bool>(out var flag) && flag;
     private static string Fold(string path) => UnicodeLower.Lower(path.Replace('/','\\'));
@@ -28,6 +29,33 @@ public static class FileAuditPermissionRules
         for(int i=0;i<=local.Count;i++) { int previous=token.Count; foreach(var item in local.OfType<JsonObject>()) if(item["member_sids"]!.AsArray().Any(s=>token.Contains(S(s)))) token.Add(S(item["group_sid"])); if(token.Count==previous) break; }
         return (token,complete);
     }
+    public static JsonArray BroadWriteGrants(JsonObject snapshot, JsonObject config)
+    {
+        var findings = Evaluate(snapshot, config, new JsonObject());
+        var grants = new JsonArray();
+        var root = Fold(AgentFileAuditPolicy.NormalizePath(S(snapshot["share"]!["path"])));
+        var objects = snapshot["objects"]!.AsArray().OfType<JsonObject>().ToDictionary(o => S(o["path"]));
+        foreach (var finding in findings.OfType<JsonObject>())
+        {
+            if (S(finding["rule_code"]) != "file-audit.broad-write" || S(finding["subject_sid"]) != "S-1-1-0")
+                continue;
+            var details = finding["details"]!;
+            var path = S(details["path"]);
+            // The share repeats on every page. Below the root report only where write was granted.
+            bool include = S(details["layer"]) switch
+            {
+                "smb" => snapshot["page_number"]!.GetValue<int>() == 0,
+                "ntfs" => Fold(AgentFileAuditPolicy.NormalizePath(path)) == root
+                    || FileAuditAcl.Parse(S(objects[path]["dacl"])).Aces.Any(ace =>
+                        ace is { Kind: "A", Sid: "S-1-1-0", Inherited: false, InheritOnly: false }
+                        && (ace.Mask & WriteBits) != 0),
+                _ => false
+            };
+            if (include) grants.Add(finding.DeepClone());
+        }
+        return grants;
+    }
+
     public static JsonArray Evaluate(JsonObject snapshot,JsonObject config,JsonObject principals)
     {
         string scope=S(snapshot["collection_scope_id"]); var root=config["roots"]!.AsArray().OfType<JsonObject>().FirstOrDefault(r=>S(r["collection_scope_id"])==scope);
@@ -50,7 +78,7 @@ public static class FileAuditPermissionRules
                 if(principal.Count==0 && sid.StartsWith("S-1-5-21-",StringComparison.Ordinal)) results.Add(Finding("file-audit.acl-review",snapshot,sid,new JsonObject { ["path"]=path,["layer"]=layer,["reason"]="principal_not_observed" },"requires_review"));
                 bool broad=sid=="S-1-1-0" || principal["kind"]?.GetValue<string>()=="group" && B(principal["domain_users"]);
                 bool direct=principal["kind"]?.GetValue<string>()=="user" && acl.Aces.Any(a=>a.Sid==sid && a.Kind=="A" && !a.Inherited && !a.InheritOnly);
-                var codes=new List<string>(); if(broad && (mask & 0xd0046u)!=0) codes.Add("file-audit.broad-write"); if(direct) codes.Add("file-audit.direct-user-rights");
+                var codes=new List<string>(); if(broad && (mask & WriteBits)!=0) codes.Add("file-audit.broad-write"); if(direct) codes.Add("file-audit.direct-user-rights");
                 if(principal["kind"]?.GetValue<string>()=="user" && principal["enabled"] is JsonValue enabled && enabled.TryGetValue<bool>(out bool flag) && !flag) codes.Add("file-audit.disabled-account-rights");
                 uint? effective=layer=="ntfs" && complete && shareKnown ? FileAuditAcl.AccessMask(acl.Aces,token) & FileAuditAcl.AccessMask(shareAcl.Aces,token) : null;
                 foreach(string code in codes) results.Add(Finding(code,snapshot,sid,new JsonObject { ["path"]=path,["layer"]=layer,["ntfs_mask"]=layer=="ntfs"?JsonValue.Create(mask):null,["share_mask"]=layer=="smb"?JsonValue.Create(mask):null,["effective_smb_mask"]=effective is null?null:JsonValue.Create(effective.Value),["effective_smb_state"]=effective is null?"requires_review":"dacl_model",["limitations"]=new JsonArray("privileges_and_conditional_aces_not_evaluated"),["coverage_state"]=S(snapshot["completeness"]),["membership_complete"]=complete,["snapshot_sha256"]=S(snapshot["snapshot_sha256"]),["principal"]=principal.DeepClone() }));
