@@ -80,7 +80,7 @@ export function groupMembershipRowsView(items: Array<Record<string, unknown>>, f
     relation: t("entities.adRelations.relationGroupMembership"),
     groupName: groupNameOf(item),
     entityId: typeof item.related_entity_id === "number" || typeof item.related_entity_id === "string" ? item.related_entity_id : undefined,
-    membershipType: membershipTypeLabel(membershipTypeOf(item)),
+    membershipType: membershipTypeOf(item) ? membershipTypeLabel(membershipTypeOf(item)) : EMPTY_VALUE,
     source: relationSourceLabel(item),
     status: item.current === false ? t("entities.adRelations.stateHistorical") : t("entities.adRelations.stateCurrent"),
     observedAt: observedAt(item, formatTime),
