@@ -16,6 +16,13 @@ public sealed record NotificationJob(Guid Id,Guid Subscription,long Revision,str
 }
 public static class NotificationMessage
 {
+    internal static string ProblemLink(string baseUrl, long id)
+    {
+        baseUrl = baseUrl.TrimEnd('/');
+        if (!baseUrl.EndsWith("/app", StringComparison.Ordinal)) baseUrl += "/app";
+        return $"{baseUrl}/report/security.problems?id={id.ToString(CultureInfo.InvariantCulture)}";
+    }
+
     public static string Format(NotificationJob job, string baseUrl, JsonObject? finding, ProblemAccess? access,
         string language = "en", TimeZoneInfo? zone = null, string? template = null)
     {
@@ -107,7 +114,7 @@ public static class NotificationMessage
             string action = Line(ProblemJson.Text(row["next_text"]), 640);
             if (action.Length > 0) lines.Add(action);
         }
-        lines.Add($"{baseUrl}/report/security.problems?id={ProblemJson.Long(row["id"]).ToString(CultureInfo.InvariantCulture)}");
+        lines.Add(ProblemLink(baseUrl, ProblemJson.Long(row["id"])));
         string original = string.Join('\n', lines);
         if (template is null) return original;
 

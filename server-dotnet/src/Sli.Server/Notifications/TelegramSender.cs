@@ -6,7 +6,7 @@ namespace Sli.Server.Notifications;
 
 public sealed class TelegramSender(IHttpClientFactory clients,TelegramRequestState state)
 {
-    public async Task<TelegramOutcome> SendAsync(TelegramSettings settings,string text,CancellationToken ct,bool custom=false)
+    public async Task<TelegramOutcome> SendAsync(TelegramSettings settings,string text,CancellationToken ct,bool custom=false, System.Text.Json.Nodes.JsonObject? keyboard=null)
     {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
         state.Begin(settings.Proxy,deadline);
@@ -16,10 +16,15 @@ public sealed class TelegramSender(IHttpClientFactory clients,TelegramRequestSta
             request.Headers.ConnectionClose=true;
             text = NotificationTemplate.Bound(text);
             // Escape after truncation so an HTML entity can never be split. Markdown is inert in HTML mode.
-            request.Content = custom
-                ? JsonContent.Create(new { chat_id=settings.Chat, text=WebUtility.HtmlEncode(text), parse_mode="HTML",
-                    link_preview_options=new {is_disabled=true}, protect_content=true })
-                : JsonContent.Create(new { chat_id=settings.Chat,text,link_preview_options=new {is_disabled=true},protect_content=true });
+            var payload = new System.Text.Json.Nodes.JsonObject
+            {
+                ["chat_id"] = settings.Chat, ["text"] = custom ? WebUtility.HtmlEncode(text) : text,
+                ["link_preview_options"] = new System.Text.Json.Nodes.JsonObject { ["is_disabled"] = true },
+                ["protect_content"] = true
+            };
+            if (custom) payload["parse_mode"] = "HTML";
+            if (keyboard is not null) payload["reply_markup"] = keyboard;
+            request.Content = JsonContent.Create(payload);
             using var response=await clients.CreateClient("notification-telegram").SendAsync(request,HttpCompletionOption.ResponseHeadersRead,deadline.Token);
             if((int)response.StatusCode is >=300 and <400)return new("telegram_rejected");
             int retry=0;

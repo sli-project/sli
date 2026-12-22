@@ -84,6 +84,15 @@ internal static class AdInventoryRows
             return (user["exactLastLogon"], "partial lastLogon across DCs");
         return stamp is not null ? (user["lastLogonTimestamp"], "lastLogonTimestamp") : (null, null);
     }
+
+    internal static void PreferNewerLogon(JsonObject row, JsonObject? workplace)
+    {
+        if (Date(workplace?["at_utc"]) is not {} logon) return;
+        if (Date(row["activity_at"]) is {} activity && logon <= activity) return;
+        row["activity_at"] = PythonIso(logon);
+        row["activity_source"] = "windows_logon_event";
+    }
+
     public static JsonObject User(JsonObject user, string? observed, JsonObject? policy=null, JsonObject? exceptions=null, bool includeDetails = true, bool english = false)
     {
         SecurityFacts(user); DateTimeOffset? time = observed is null ? null : DateTimeOffset.Parse(observed, CultureInfo.InvariantCulture); var row = new JsonObject();

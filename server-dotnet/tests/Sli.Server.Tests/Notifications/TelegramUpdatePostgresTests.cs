@@ -10,7 +10,7 @@ using Xunit;
 
 namespace Sli.Server.Tests.Notifications;
 
-public sealed class TelegramUpdatePostgresTests
+public sealed partial class TelegramUpdatePostgresTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -38,7 +38,7 @@ public sealed class TelegramUpdatePostgresTests
         var problem = await SeedAlertAsync(fixture, job, Ct);
         await fixture.Pg.ApplyFileAsync(problemAccounts, null, Ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        var loop = TelegramUpdateWorker.PollOwnedAsync(worker, settings, () => Volatile.Read(ref settings), bot, stop.Token);
+        var loop = TelegramUpdateWorker.PollOwnedAsync(worker, settings, () => Volatile.Read(ref settings), bot, stop.Token, database);
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(Ct);

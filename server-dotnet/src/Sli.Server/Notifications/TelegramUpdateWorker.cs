@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Problems;
+using Sli.Server.Infrastructure;
 
 namespace Sli.Server.Notifications;
 
@@ -30,7 +31,7 @@ internal sealed class TelegramUpdateWorker(NotificationDatabase database, ILogge
         await using var db = await database.OpenAsync(ct);
         await using var claim = new NpgsqlCommand("select pg_try_advisory_lock(hashtextextended('sli.telegram.get_updates',0))", db);
         if (await claim.ExecuteScalarAsync(ct) is not true) return;
-        try { await PollOwnedAsync(db, settings, ReadSettings, bot, ct); }
+        try { await PollOwnedAsync(db, settings, ReadSettings, bot, ct, database); }
         finally
         {
             if (db.State == System.Data.ConnectionState.Open)
@@ -42,7 +43,7 @@ internal sealed class TelegramUpdateWorker(NotificationDatabase database, ILogge
     }
 
     internal static async Task PollOwnedAsync(NpgsqlConnection db, TelegramBotSettings settings,
-        Func<TelegramBotSettings?> readSettings, INotificationSetupBot bot, CancellationToken ct)
+        Func<TelegramBotSettings?> readSettings, INotificationSetupBot bot, CancellationToken ct, IPostgresConnectionFactory connections)
     {
         string generation = TelegramSettingsReader.BotGeneration(settings.Token);
         long? offset = null;
@@ -57,6 +58,11 @@ internal sealed class TelegramUpdateWorker(NotificationDatabase database, ILogge
             {
                 await using var prune = new NpgsqlCommand("delete from public.telegram_discovered_chats where seen_at < now() - interval '10 minutes'", db);
                 await prune.ExecuteNonQueryAsync(ct);
+                if (await TelegramProblemActions.InstalledAsync(db, null, ct))
+                {
+                    await using var expired = new NpgsqlCommand("delete from public.telegram_problem_actions708 where issued_at < now() - interval '24 hours'", db);
+                    await expired.ExecuteNonQueryAsync(ct);
+                }
                 nextPrune = now.AddMinutes(1);
             }
             if (now - lastUpdate >= TimeSpan.FromDays(1)) offset = null;
@@ -69,7 +75,7 @@ internal sealed class TelegramUpdateWorker(NotificationDatabase database, ILogge
                 // Resolve bindings again after the long poll so a changed destination cannot receive a reply.
                 var current = readSettings();
                 if (current is null || TelegramSettingsReader.BotGeneration(current.Token) != generation) return;
-                await HandleAsync(db, update, current, generation, bot, ct);
+                await HandleAsync(db, update, current, generation, bot, ct, connections);
                 lastUpdate = DateTimeOffset.UtcNow;
                 offset = Math.Max(offset ?? 0, id + 1);
             }
@@ -99,12 +105,36 @@ internal sealed class TelegramUpdateWorker(NotificationDatabase database, ILogge
     private static long? Number(JsonNode? node) => node is JsonValue value && value.TryGetValue<long>(out long number) ? number : null;
     private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 
-    private static async Task HandleAsync(NpgsqlConnection db, JsonObject update, TelegramBotSettings settings,
-        string generation, INotificationSetupBot bot, CancellationToken ct)
+    internal static async Task HandleAsync(NpgsqlConnection db, JsonObject update, TelegramBotSettings settings,
+        string generation, INotificationSetupBot bot, CancellationToken ct, IPostgresConnectionFactory connections)
     {
         ct.ThrowIfCancellationRequested();
         var callback = update["callback_query"] as JsonObject;
         var message = (callback is null ? update["message"] : callback["message"]) as JsonObject;
+        if (callback is not null && TelegramProblemActions.Parse(Text(callback["data"])) is Guid nonce)
+        {
+            if (Text(callback["id"]) is not { Length: >0 and <=128 } query) return;
+            var source = message?["chat"] as JsonObject;
+            long? actionChat = Number(source?["id"]);
+            long? sender = Number((callback["from"] as JsonObject)?["id"]);
+            var users = settings.Recipients.Where(pair => pair.Value == actionChat).Select(pair => pair.Key).Take(2).ToArray();
+            string language = "ru";
+            bool denied = true;
+            JsonObject? edit = null;
+            if (Text(source?["type"]) == "private" && actionChat is > 0 && sender == actionChat && users.Length == 1
+                && Number(message?["message_id"]) is > 0 and long messageId && Text(message?["text"]) is { Length: > 0 } original)
+            {
+                language = await NotificationLanguages.ReadAsync(db, null, users[0],
+                    new(settings.BaseUrl, actionChat.Value.ToString(CultureInfo.InvariantCulture), settings.Token, settings.Proxy), ct);
+                (denied, edit) = await TelegramProblemActions.ApplyAsync(db, connections, generation, actionChat.Value, users[0],
+                    messageId, nonce, original, language, ct);
+            }
+            var answer = new JsonObject { ["callback_query_id"] = query };
+            if (denied) answer["text"] = M("denied", language);
+            await ReplyAsync("answerCallbackQuery", answer);
+            if (edit is not null) await ReplyAsync("editMessageText", edit);
+            return;
+        }
         if (message?["chat"] is not JsonObject chat || Text(chat["type"]) != "private" ||
             Number(chat["id"]) is not long chatId || chatId is <1 or >9999999999999999) return;
 
@@ -121,7 +151,7 @@ internal sealed class TelegramUpdateWorker(NotificationDatabase database, ILogge
         async Task ReplyAsync(string method, JsonObject body)
         {
             try { await bot.RequestAsync(settings.Token, method, body, settings.Proxy, ct); }
-            catch (NotificationException) { /* Reply failure does not undo a saved language. */ }
+            catch (NotificationException) { /* A failed reply cannot undo a committed action or language choice. */ }
         }
         if (callback is not null)
         {

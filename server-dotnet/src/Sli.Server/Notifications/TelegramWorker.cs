@@ -95,11 +95,18 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
                         TelegramOutcome outcome;
                         if(!enabled || tls!="tls" || secret!="SLI_NOTIFY_TELEGRAM_TOKEN") outcome=new("telegram_not_configured");
                         else {
-                            TelegramSettings? settings=null;string? text=null;bool custom=false;
+                            TelegramSettings? settings=null;
                             try {settings=TelegramSettingsReader.Read(job.Recipient,Environment.GetEnvironmentVariable,ReadBounded);}
                             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or FormatException or JsonException or InvalidOperationException or System.Text.DecoderFallbackException){}
-                            if(settings is not null) (text,custom)=await NotificationAlert.RenderAsync(db,tx,job,settings.BaseUrl,recipientAccess,settings,ct);
-                            outcome=settings is null || text is null ? new("telegram_not_configured") : await sender.SendAsync(settings,text,ct,custom);
+                            if (settings is null) outcome = new("telegram_not_configured");
+                            else
+                            {
+                                var (text, custom, actions) = await NotificationAlert.RenderAsync(db, tx, job, settings.BaseUrl, recipientAccess, settings, ct);
+                                if (actions is not null && !await TelegramProblemActions.InstalledAsync(db, tx, ct)) actions = null;
+                                outcome = await sender.SendAsync(settings, text, ct, custom, actions?.Keyboard(settings.BaseUrl));
+                                if (actions is not null && outcome.MessageId is long message)
+                                    await actions.BindAsync(db, tx, job.Id, settings, message, ct);
+                            }
                         }
                         code=outcome.Code;retryAfter=outcome.RetryAfter;state=OutcomeState(code);
                         await using var cooldown=new NpgsqlCommand("update notification_channels set next_delivery_at=clock_timestamp()+(@seconds * interval '1 second') where kind='telegram'",db,tx);

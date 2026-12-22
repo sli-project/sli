@@ -206,6 +206,7 @@ public sealed class AdReportAdditionsTests
         var result = await store.ReadAsync(Request("ad.users.v2", "all"), _ => true, Ct);
         Assert.Equal("synthetic-ad", Assert.Single(result["items"]!.AsArray())!["last_workplace"]!.Text("computer"));
         Assert.Equal("rdp", result["items"]![0]!["last_workplace"]!.Text("kind"));
+        Assert.Equal(Now, result["items"]![0]!.Time("activity_at"));
         // Same SID, other domain: no observation may escape its snapshot's domain.
         await Snapshot(db, true, 2, Now.AddMinutes(1), [User(3, 3)]);
         result = await store.ReadAsync(Request("ad.users.v2", "all"), _ => true, Ct);

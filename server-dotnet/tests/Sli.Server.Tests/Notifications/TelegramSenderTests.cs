@@ -34,12 +34,22 @@ public class TelegramSenderTests
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
             Assert.Equal("HTML", body.RootElement.GetProperty("parse_mode").GetString());
             Assert.Equal("&lt;b&gt; &amp; **literal**", body.RootElement.GetProperty("text").GetString());
+            var rows = body.RootElement.GetProperty("reply_markup").GetProperty("inline_keyboard");
+            Assert.Equal("https://example.test/app/report/security.problems?id=42", rows[1][1].GetProperty("url").GetString());
+            Assert.False(rows[1][1].TryGetProperty("callback_data", out _));
+            Assert.Equal("Взял в работу", rows[0][0].GetProperty("text").GetString());
+            Assert.Equal("Отложить 1 ч", rows[0][1].GetProperty("text").GetString());
+            Assert.Equal("Это норма", rows[1][0].GetProperty("text").GetString());
+            Assert.Equal("Открыть", rows[1][1].GetProperty("text").GetString());
             state.MarkConnected();
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"ok\":true,\"result\":{\"message_id\":1}}") };
         });
         var sender = new TelegramSender(new Factory(handler), state);
-        Assert.Equal("accepted", (await sender.SendAsync(new("https://example.test", "-123", "1:synthetic", ""),
-            "<b> & **literal**", TestContext.Current.CancellationToken, custom: true)).Code);
+        var actions = new TelegramProblemActions(42, "ru");
+        var outcome = await sender.SendAsync(new("https://example.test", "-123", "1:synthetic", ""),
+            "<b> & **literal**", TestContext.Current.CancellationToken, custom: true, keyboard: actions.Keyboard("https://example.test"));
+        Assert.Equal("accepted", outcome.Code);
+        Assert.Equal(1L, outcome.MessageId);
     }
 
     [Fact]

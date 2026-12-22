@@ -363,7 +363,11 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
                 var workplaces = await AdLastWorkplace.ReadAsync(db, request.Domains,
                     accounts.Select(account => account.Key.Item2).Distinct().ToArray(), ct, configuration, request.Facts, request.Access, request.Action);
                 foreach (var (row, key) in accounts)
-                    if (workplaces.TryGetValue(key, out var workplace)) row["last_workplace"] = workplace.DeepClone();
+                {
+                    if (!workplaces.TryGetValue(key, out var workplace)) continue;
+                    row["last_workplace"] = workplace.DeepClone();
+                    AdInventoryRows.PreferNewerLogon(row, workplace);
+                }
                 return result;
             }
             if (request.Tab == "semantic")
