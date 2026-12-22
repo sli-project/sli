@@ -17,7 +17,12 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
     public Task Upgrade_uses_source_index_and_rollback_preserves_results() => Measure(45_000, 1_500);
 
     [Fact]
-    public async Task DpapiBackupKey_admitted_reads_and_replay_use_original_evidence()
+    public Task DpapiBackupKey_admitted_reads_and_replay_use_original_evidence() => BackupKeyReads(false);
+
+    [Fact(Explicit = true)]
+    public Task DpapiBackupKey_hourly_volume() => BackupKeyReads(true);
+
+    private async Task BackupKeyReads(bool measure)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -25,7 +30,7 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var dc = (Guid.NewGuid(), Guid.NewGuid(), 900001L, 1L);
         await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc.Item1, dc.Item2, dc.Item3, dc.Item4,
-            "dc.example.test", "Security", ct, completePolicy:true);
+            "DC01.example.test", "Security", ct, completePolicy:true);
         await PostCollectionPostgres.Sql(owner, """
             update domains set fqdn='example.test', netbios_name='EXAMPLE', domain_sid='S-1-5-21-100000001-200000002-300000003' where id=1;
             insert into storage_v2_entity_type(value) values('ad_computer') on conflict do nothing;
@@ -38,8 +43,14 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
             insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,last_observed_at_utc,content_sha256,attributes_json,source_run_id)
                 select id,'domain_health',now(),now(),sha256(natural_key::bytea),
                     '{"identity":{"kind":"ad_computer","object_sid":"S-1-5-21-100000001-200000002-300000003-1001"},
-                      "attributes":{"dns_host_name":"dc.example.test","infrastructure_role":"domain_controller","sam_account_name":"DC$"}}',
+                      "attributes":{"dns_host_name":"DC01.example.test","infrastructure_role":"domain_controller","sam_account_name":"DC01$"}}',
                     md5('dc')::uuid from entities_v2 where natural_key='synthetic-dc';
+            insert into ad_context_sections(run_id,section_name,status,record_count,duration_ms)
+                values(md5('dc')::uuid,'directory_accounts','complete',1,0);
+            insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,last_observed_at_utc,content_sha256,attributes_json,source_run_id)
+                select entity_id,'directory_accounts',now(),now(),sha256('directory'::bytea),
+                    jsonb_set(attributes_json,'{attributes,ip_addresses}','["fe80::1111:222:3333:4444"]'),source_run_id
+                from ad_context_entity_versions where source_section='domain_health';
             """,ct);
         await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
         await app.OpenAsync(ct);
@@ -49,14 +60,35 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
         await using var worker = await runtime.OpenAsync(ct);
         int seq = 0;
         var at = DateTimeOffset.UtcNow.AddMinutes(-1);
+        const string local = "fe80::1111:222:3333:4444";
+        async Task Logon(string ip, int offset, int kind = 4624)
+        {
+            var fields = new Dictionary<string,string> {
+                ["TargetUserSid"]="S-1-5-18", ["TargetUserName"]="DC01$", ["TargetDomainName"]="EXAMPLE.TEST",
+                ["TargetLogonId"]="0x33bb2d404", ["LogonType"]="3", ["IpAddress"]=ip,
+                ["AuthenticationPackageName"]="Kerberos", ["SubjectUserSid"]="S-1-0-0", ["SubjectUserName"]="-",
+                ["WorkstationName"]="-", ["ProcessName"]="-", ["ElevatedToken"]="%%1842", ["TargetLinkedLogonId"]="0x0"
+            };
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
+                await ShortEventAdmissionPostgresTests.SeedAsync(owner,ct,eventKinds:[kind],registered:dc,
+                    hostName:"DC01.example.test",nativeFields:kind==4624 ? fields : null,includeDefaultFields:false,
+                    occurredAt:at.AddMilliseconds(offset),packetId:Guid.NewGuid(),sequence:++seq,firstRecordId:seq*100),ct);
+        }
         async Task<string> Seed(string scenario, bool guid = false)
         {
             ++seq;
             var fields = DpapiBackupKeyTests.Fields(scenario);
-            var key = Guid.NewGuid();
+            if (fields.GetValueOrDefault("SubjectUserName") == "DC$") fields["SubjectUserName"]="DC01$";
+            if (scenario != "no-context" && scenario != "logon") fields["SubjectLogonId"]="0x33bb2d404";
+            if (scenario is "own" or "network" or "retry" or "restart" or "absent" or "missing-ip" or "wrong-name" or "wrong-domain")
+                fields["SubjectUserSid"]="S-1-5-18";
+            if (scenario == "wrong-name") fields["SubjectUserName"]="DC02$";
+            if (scenario == "wrong-domain") fields["SubjectDomainName"]="OTHER";
+            var key = Guid.Parse("11111111-2222-3333-4444-555555555555");
+            if (guid) fields["ObjectType"]="%{bf967aae-0de6-11d0-a285-00aa003049e2}";
             if (guid) fields["ObjectName"] = $"%{key:B}";
             var batch = await ShortEventAdmissionPostgresTests.SeedAsync(owner,ct,eventKinds:[4662],registered:dc,
-                nativeFields:fields,includeDefaultFields:false,occurredAt:at.AddMilliseconds(seq),packetId:Guid.NewGuid(),
+                hostName:"DC01.example.test",nativeFields:fields,includeDefaultFields:false,occurredAt:at.AddMilliseconds(seq),packetId:Guid.NewGuid(),
                 sequence:seq,firstRecordId:seq*100,backupKeys:guid ? new HashSet<Guid>{key} : null);
             await using (var import = await app.BeginTransactionAsync(ct))
             {
@@ -74,6 +106,8 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
             var ids = new List<string>();
             if (scenario == "foreign")
             {
+                ids.Add(await Seed("wrong-name",true));
+                ids.Add(await Seed("wrong-domain",true));
                 foreach (var name in DpapiBackupKeyTests.Foreign) ids.Add(await Seed(name));
             }
             else ids.Add(await Seed(scenario,guid));
@@ -92,7 +126,12 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
             foreach (var row in rows)
             {
                 var selected = AttackPrecursors.DetectEvents([row],now,null,null,controller);
-                if (scenario == "own") Assert.Empty(selected);
+                if (scenario == "own")
+                {
+                    Assert.NotNull(controller);
+                    Assert.Contains(row.Ref.NativeId,controller.LocalReads);
+                    Assert.Empty(selected);
+                }
                 else
                 {
                     var signal = Assert.Single(selected);
@@ -113,16 +152,84 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
                     await DetectionProducer.VerifyPrecursors(sql,signal,source,now,ct);
                 }
             }
-            var jobs = await DetectionProducer.RunPrecursors(sql,source,now,ct);
+            // Exercise episode claiming on the own/foreign pair and retry.
+            // Other cases already replay the persisted evidence above.
+            var jobs = scenario is "own" or "network" or "retry"
+                ? await DetectionProducer.RunPrecursors(sql,source,now,ct) : 0;
             await tx.CommitAsync(ct);
             return jobs;
+        }
+        await Logon(local,-500);
+        if (measure)
+        {
+            await Seed("own",true);
+            await PostCollectionPostgres.Sql(owner, """
+                create temp table templates as select * from event_hot where event_kind in (4624,4662);
+                create temp table bursts as
+                    select 5000000+n as id,case when n<=30000 then 4624 else 4662 end as kind,
+                        case when n<=617 then n when n<=30000 then n else (n-30001)%617+1 end as session,
+                        date_trunc('day',now()) + case when n<=617 then n*interval '5.8 seconds'
+                            when n<=30000 then n*interval '120 milliseconds'
+                            else ((n-30001)%617+1)*interval '5.8 seconds'+interval '500 milliseconds' end as at
+                    from generate_series(1,43982) n;
+                insert into storage_v2_event_identity_allocations(id,server_id,channel_id,event_record_id,time_created_utc,normalized_hash)
+                    select b.id,900001,c.id,b.id,b.at,sha256(int8send(b.id)) from bursts b
+                    join storage_v2_channel c on c.value='Security';
+                """,ct);
+            // Copy the two admitted templates into synthetic historical facts.
+            // The hot import and native replay are exercised in the regular test.
+            await PostCollectionPostgres.Sql(owner, """
+                insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,
+                    fields,source_sha256,event_record_id)
+                select b.id,b.at,b.kind,h.domain_id,h.computer,h.method,h.outcome,
+                    h.fields||jsonb_build_object(case when b.kind=4624 then 'TargetLogonId' else 'SubjectLogonId' end,
+                        '0x'||to_hex(b.session)),sha256(int8send(b.id)),b.id
+                from bursts b join templates h on h.event_kind=b.kind;
+                analyze event_cold_facts;
+                analyze storage_v2_event_identity_allocations;
+                """,ct);
+            await using var tx = await worker.BeginTransactionAsync(ct);
+            var sql = new DetectionSql(worker,tx);
+            var source = Assert.Single(await sql.Rows("select source from public.t109_detection_sources()",ct))["source"]!.AsObject();
+            var scope = PasswordScope.Read(source["scope"]);
+            var elapsed = new Stopwatch();
+            int quiet = 0;
+            foreach (int start in new[] {1,310})
+            {
+                var rows = await sql.Rows("""
+                    select id,time_created_utc as at,event_data_json as fields from public.semantic_event_source355
+                    where event_id=4662 and id>5000000 and (id-5030001)%617+1 between @start and @start+308
+                    """,ct,("start",start));
+                Assert.NotEmpty(rows);
+                var reads = rows.Select(r => new DetectionRow(new(scope,"core_event",r.Number("id").ToString(),new string('a',64)),
+                    D.Time(r["at"]),4662,"DC01.example.test",r["fields"]!.AsObject())).ToArray();
+                elapsed.Start();
+                var controller = await DetectionProducer.BackupKeyController(sql,source,scope,reads,ct);
+                elapsed.Stop();
+                Assert.NotNull(controller);
+                quiet += reads.Count(controller.OwnRead);
+            }
+            output.WriteLine($"13982 reads, 617 sessions, 30000 logons: {elapsed.Elapsed.TotalMilliseconds:F1} ms");
+            Assert.Equal(13982,quiet);
+            return;
         }
         Assert.Equal(0,await Read("own"));
         Assert.Equal(0,await Read("own",true));
         await using var empty = new NpgsqlCommand("select not exists(select from semantic_t109_episodes) and exists(select from semantic_t109_seen)",owner);
         Assert.Equal(true,await empty.ExecuteScalarAsync(ct));
-        Assert.Equal(1,await Read("mismatch"));
-        Assert.Equal(0,await Read("mismatch"));
+        await Logon("192.0.2.1",seq);
+        Assert.Equal(1,await Read("network",true));
+        Assert.Equal(0,await Read("retry",true));
+        await Logon("-",seq);
+        await Read("missing-ip",true);
+        await Logon(local,seq);
+        await Logon("",seq,4608);
+        await Read("restart",true);
+        at = at.AddSeconds(10);
+        await Read("absent",true);
+        await Logon(local,-500);
+
+
         await Read("foreign");
         await PostCollectionPostgres.Sql(owner,"update ad_context_sections set status='partial' where section_name='domain_health'",ct);
         await Read("unavailable");
@@ -144,11 +251,6 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
             update ad_context_entity_versions set valid_to_utc=clock_timestamp()
             where entity_id=(select id from entities_v2 where natural_key='duplicate-dc');
             """,ct);
-        await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
-            await ShortEventAdmissionPostgresTests.SeedAsync(owner,ct,eventKinds:[4624],registered:dc,
-                nativeFields:new Dictionary<string,string> { ["TargetLogonId"]="0x0003e7" },
-                occurredAt:at.AddSeconds(-1),packetId:Guid.NewGuid(),sequence:++seq,firstRecordId:seq*100),ct);
-        await Read("network");
     }
 
     [Fact(Explicit = true)]

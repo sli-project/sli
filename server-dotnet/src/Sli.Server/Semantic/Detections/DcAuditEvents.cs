@@ -1,3 +1,4 @@
+using System.Net;
 using System.Globalization;
 using Sli.Agent.Core;
 using System.Text.Json.Nodes;
@@ -27,7 +28,12 @@ internal static class DcAuditEvents
                 if (Uri.CheckHostName(dns) != UriHostNameType.Dns || domain.Length == 0 || name.Length == 0
                     || !Same(dns, name + "." + domain) || !Same(account, name + "$")
                     || !Matches(registeredHost) || !Matches(sourceName)) return null;
-                return new(proof, dns, sid, domain, D.Text(data["netbios"]), account);
+                var controller = new Controller(proof, dns, sid, domain, D.Text(data["netbios"]), account);
+                if (data["addresses"] is JsonArray addresses)
+                    foreach (var value in addresses)
+                        if (IPAddress.TryParse(D.Text(value), out var address))
+                            controller.Addresses.Add(address.MapToIPv6());
+                return controller;
             }
             catch (System.Text.Json.JsonException) { return null; }
             catch (ArgumentException) { return null; }
@@ -35,14 +41,32 @@ internal static class DcAuditEvents
 
         private static bool Same(string a, string b) => a.Length > 0 && a.Equals(b, StringComparison.OrdinalIgnoreCase);
 
+        private HashSet<IPAddress> Addresses { get; } = [];
+        internal HashSet<string> LocalReads { get; } = new(StringComparer.Ordinal);
+
+        private bool AccountMatches(string sid, string name, string domain) =>
+            (sid == Sid || sid == "S-1-5-18") && Same(name, Account)
+            && (Same(domain, Domain) || Same(domain, Netbios));
+
+        internal bool LocalLogon(JsonObject logon)
+        {
+            if (!Same(D.Text(logon["computer"]), Dns)
+                || !AccountMatches(D.Text(logon["sid"]), D.Text(logon["account"]), D.Text(logon["domain"]))
+                || D.Text(logon["workstation"]) is not ("" or "-") || D.Text(logon["conflict"]) == "yes") return false;
+            string ip = D.Text(logon["ip"]), type = D.Text(logon["type"]);
+            if (ip is "" or "-") return type == "5" || (type != "3" && D.Text(logon["session"]) == "3e7");
+            return type is "3" or "5" && IPAddress.TryParse(ip, out var address)
+                && (IPAddress.IsLoopback(address) || Addresses.Contains(address.MapToIPv6()));
+        }
+
         internal bool OwnRead(DetectionRow row) =>
             row.Ref.Scope.PluginId == "sli.windows.ad-dc" && row.Ref.Kind == "core_event"
             && row.Get("DcSnapshot") == Proof && Same(row.Host, Dns) && Same(row.Get("NativeComputer"), Dns)
-            && row.Get("SubjectUserSid") == Sid && Same(row.Get("SubjectUserName"), Account)
-            && (Same(row.Get("SubjectDomainName"), Domain) || Same(row.Get("SubjectDomainName"), Netbios))
+            && AccountMatches(row.Get("SubjectUserSid"), row.Get("SubjectUserName"), row.Get("SubjectDomainName"))
+            && (Same(row.Get("ObjectType"), "secret") || Same(row.Get("ObjectType"), "%{bf967aae-0de6-11d0-a285-00aa003049e2}"))
             && (row.Get("BackupKeyGuid") != "" || row.Get("ObjectName").EndsWith(
                 ",CN=System,DC=" + Domain.Replace(".", ",DC="), StringComparison.OrdinalIgnoreCase))
-            && Same(row.Get("SubjectLogonId"), "0x3e7")
+            && LocalReads.Contains(row.Ref.NativeId)
             && !OriginFields.Any(key => row.Get(key) is not ("" or "-"));
 
         internal static readonly string[] OriginFields = ["LogonType", "SourceAddress", "SourceIp", "ClientName",

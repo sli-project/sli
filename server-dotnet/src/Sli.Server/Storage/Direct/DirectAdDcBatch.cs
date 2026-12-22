@@ -60,7 +60,23 @@ internal sealed record DirectAdDcBatch(DirectRuntimeAuthorization Authorization,
                   and v.valid_to_utc is null and v.attributes_json#>>'{identity,kind}'='ad_computer'
             )
             select jsonb_build_object('sid',c.sid,'dns',c.dns,'domain',d.fqdn,'netbios',d.netbios_name,
-                'account',c.account,'domain_id',d.id)::text
+                'account',c.account,'domain_id',d.id,'addresses',(
+                    select case when count(*)=1 then (jsonb_agg(v.attributes_json#>'{attributes,ip_addresses}')->0) end
+                    from (
+                        select r.observed_at_utc,r.status,a.status as section_status
+                        from public.ad_context_runs r join public.ad_context_sections a using(run_id)
+                        where r.domain_id=@domain and r.source_pack_id='sli.windows.ad-context'
+                          and a.section_name='directory_accounts' and r.observed_at_utc<=statement_timestamp()
+                        order by r.observed_at_utc desc,r.created_at desc,r.run_id desc limit 1
+                    ) latest_directory
+                    join public.ad_context_entity_versions v on v.last_observed_at_utc=latest_directory.observed_at_utc
+                    join public.entities_v2 e on e.id=v.entity_id and e.domain_id=@domain
+                    where latest_directory.status='completed' and section_status='complete'
+                      and v.source_section='directory_accounts' and v.valid_to_utc is null
+                      and v.attributes_json#>>'{identity,kind}'='ad_computer'
+                      and v.attributes_json#>>'{identity,object_sid}'=c.sid
+                      and lower(v.attributes_json#>>'{attributes,dns_host_name}')=lower(c.dns)
+                ))::text
             from controllers c join public.domains d on d.id=@domain
             join public.servers s on s.domain_id=d.id and s.id=@server and s.is_active and s.role='domain_controller'
             where lower(c.dns)=lower(@host) and c.role='domain_controller'

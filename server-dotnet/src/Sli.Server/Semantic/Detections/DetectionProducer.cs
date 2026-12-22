@@ -610,28 +610,68 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
         // Check the authenticated origin, including installation and generation.
         // A matching network session may already have left the unseen T109 window.
         var binding = await sql.Rows("""
-            select min(domain_id) as domain_id from public.semantic_event_source355
+            select min(domain_id) as domain_id,min(server_id) as server_id,min(log_source_id) as log_source_id
+            from public.semantic_event_source355
             where time_created_utc between @first and @last and id=any(@ids) and event_id=4662
               and source_origin-'agent_id'-'log_source_id'=@scope::jsonb
               and source_origin->>'agent_id'=@agent
             having count(distinct id)=cardinality(@ids) and count(distinct domain_id)=1
                and count(distinct server_id)=1 and count(distinct log_source_id)=1
-               and not exists (
-                   select 1 from public.semantic_event_source355 l
-                   where l.event_id=4624 and l.source_origin->>'agent_id'=@agent
-                     and l.source_origin#>>'{source_instance_id}'=@scope::jsonb->>'source_instance_id'
-                     and l.source_origin-'agent_id'-'log_source_id'=@scope::jsonb
-                     and lower(l.event_data_json->>'TargetLogonId') ~ '^(0x0*3e7|0*999)$'
-                     and (l.event_data_json->>'LogonType' is distinct from '5'
-                         or coalesce(l.event_data_json->>'ClientAddress','-') not in ('','-','127.0.0.1','::1')
-                         or coalesce(l.event_data_json->>'SourceNetworkAddress','-') not in ('','-','127.0.0.1','::1')
-                         or coalesce(l.event_data_json->>'WorkstationName','-') not in ('','-')
-                         or coalesce(l.event_data_json->>'Workstation','-') not in ('','-')
-                         or coalesce(l.event_data_json->>'IpAddress','-') not in ('','-','127.0.0.1','::1')))
             """, ct, ("ids", ids), ("scope", scope.Document), ("agent", agent.ToString()),
             ("first", reads.Min(r => r.At)), ("last", reads.Max(r => r.At)));
-        return binding.Count == 1 ? DcAuditEvents.Controller.Resolve(reads[0].Get("DcSnapshot"),
+        var controller = binding.Count == 1 ? DcAuditEvents.Controller.Resolve(reads[0].Get("DcSnapshot"),
             D.Text(source["host_name"]), D.Text(source["config"]?["source_name"]), binding[0].Number("domain_id")) : null;
+        if (controller is null) return null;
+
+        // A burst on the controller follows its logon within a second. Bound
+        // both the index probe and the lifetime of a reused Windows logon ID.
+        static string Session(DetectionRow read)
+        {
+            var id = read.Get("SubjectLogonId");
+            return id.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                && ulong.TryParse(id.AsSpan(2), System.Globalization.NumberStyles.AllowHexSpecifier,
+                    System.Globalization.CultureInfo.InvariantCulture, out var n) && n != 0 ? n.ToString("x") : "";
+        }
+        var sessions = reads.GroupBy(Session).Where(g => g.Key != "" &&
+            g.Max(r => r.At) - g.Min(r => r.At) <= TimeSpan.FromSeconds(5)).ToDictionary(g => g.Key);
+        if (sessions.Count == 0) return controller;
+
+        // The view exposes the admitted principal IpAddress, TargetLogonId
+        // and method LogonType. Probe the source/time index once per session.
+        var logons = await sql.Rows("""
+            select s.session,l.time_created_utc as at,l.next_at,l.computer,l.target_user_sid as sid,l.target_user_name as account,
+                l.event_data_json->>'TargetDomainName' as domain,l.event_data_json->>'LogonType' as type,
+                l.event_data_json->>'IpAddress' as ip,l.event_data_json->>'WorkstationName' as workstation,
+                case when l.event_id=4608 or coalesce(l.event_data_json->>'Workstation','') not in ('','-')
+                    or coalesce(l.event_data_json->>'ClientAddress','') not in ('','-')
+                    or coalesce(l.event_data_json->>'SourceNetworkAddress','') not in ('','-') then 'yes' end as conflict
+            from unnest(@sessions,@starts,@ends) s(session,first_at,last_at)
+            cross join lateral (
+                select e.*,lead(e.time_created_utc) over (order by e.time_created_utc,e.event_record_id) as next_at
+                from public.semantic_event_source355 e
+                where e.source_origin#>>'{source_instance_id}'=@scope::jsonb->>'source_instance_id'
+                  and e.time_created_utc between s.first_at-interval '5 seconds' and s.last_at
+                  and e.event_id in (4624,4608) and e.server_id=@server and e.domain_id=@domain
+                  and e.log_source_id=@log and e.source_origin->>'agent_id'=@agent
+                  and e.source_origin-'agent_id'-'log_source_id'=@scope::jsonb
+                  and e.channel='Security' and e.provider_name='Microsoft-Windows-Security-Auditing'
+                  and (e.event_id=4608 or regexp_replace(lower(e.event_data_json->>'TargetLogonId'),'^0x0*','')=s.session)
+            ) l
+            limit 10001
+            """, ct, ("scope", scope.Document), ("agent", agent.ToString()), ("server", binding[0].Number("server_id")),
+            ("domain", binding[0].Number("domain_id")), ("log", binding[0].Number("log_source_id")),
+            ("sessions", sessions.Keys.ToArray()), ("starts", sessions.Values.Select(g => g.Min(r => r.At)).ToArray()),
+            ("ends", sessions.Values.Select(g => g.Max(r => r.At)).ToArray()));
+        if (logons.Count > 10000) return controller;
+        foreach (var logon in logons.Where(controller.LocalLogon))
+        {
+            var at = D.Time(logon["at"]);
+            var until = logon["next_at"] is null ? DateTimeOffset.MaxValue : D.Time(logon["next_at"]);
+            foreach (var read in sessions[D.Text(logon["session"])])
+                if (read.At > at && read.At < until && read.At - at <= TimeSpan.FromSeconds(5))
+                    controller.LocalReads.Add(read.Ref.NativeId);
+        }
+        return controller;
     }
 
     internal static async Task<int> RunPrecursors(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct)

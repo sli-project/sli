@@ -63,10 +63,13 @@ public sealed class DpapiBackupKeyTests
                 { Channel="Security", Provider="Microsoft-Windows-Security-Auditing" };
         }
         var own = Read("own",1);
+        controller.LocalReads.Add(own.Ref.NativeId);
         Assert.Empty(AttackPrecursors.DetectEvents([own],at.AddMinutes(1),null,null,controller));
         foreach (string scenario in Foreign)
         {
             var foreign = Read(scenario,2);
+            if (scenario is not ("logon" or "no-context")) controller.LocalReads.Add("2");
+            else controller.LocalReads.Remove("2");
             var finding = Assert.Single(AttackPrecursors.DetectEvents([own,foreign],at.AddMinutes(1),null,null,controller));
             Assert.Equal("high",AttackPrecursors.PolicyDefinition(finding)["risk"].Text("class"));
             Assert.Equal("2",DetectionRef.Read(finding["evidence_refs"]![0]).NativeId);
