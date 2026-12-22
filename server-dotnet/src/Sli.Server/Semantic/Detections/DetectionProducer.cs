@@ -281,11 +281,11 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                         ("scope", scope.Document), ("now", now));
                     continuity = retained.ToDictionary(row => D.Text(row["entity_key"]), row => new PasswordAttacks.SprayContinuity(
                         D.Text(row["episode_key"]), D.Time(row["first_at"]), D.Time(row["last_failure"])));
-                    foreach (var row in retained.Where(row => !row.Flag("history")))
+                    foreach (var (opening, last) in ReachableEpisodes(windows, retained.Where(row => !row.Flag("history"))
+                        .Select(row => (D.Time(row["first_at"]).AddTicks(-10), D.Time(row["last_failure"])))))
                     {
-                        var opening = D.Time(row["first_at"]).AddTicks(-10);
                         if (windowed && !live)
-                            windows.Add((opening, D.Time(row["last_failure"])));
+                            windows.Add((opening, last));
                         else if (opening < windows[0].From)
                             windows[0] = (opening, windows[0].Through);
                     }
@@ -415,6 +415,18 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             catch (PostgresException) when (!ct.IsCancellationRequested) { }
             throw;
         }
+    }
+
+    // Rows of a published episode are read again only when this pass can continue it.
+    // No rule joins failures more than the slow window apart. Without this limit one
+    // finished attack makes every later pass read all events since that attack began.
+    internal static (DateTimeOffset From, DateTimeOffset Through)[] ReachableEpisodes(
+        IReadOnlyCollection<(DateTimeOffset From, DateTimeOffset Through)> windows,
+        IEnumerable<(DateTimeOffset From, DateTimeOffset Through)> episodes)
+    {
+        var from = windows.Min(window => window.From) - PasswordAttacks.SlowWindow;
+        var through = windows.Max(window => window.Through) + PasswordAttacks.SlowWindow;
+        return episodes.Where(episode => episode.Through >= from && episode.From <= through).ToArray();
     }
 
     private static IEnumerable<(DateTimeOffset From, DateTimeOffset Through)> MergePasswordWindows(

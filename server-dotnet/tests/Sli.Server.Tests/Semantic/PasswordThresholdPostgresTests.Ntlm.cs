@@ -175,6 +175,22 @@ public sealed partial class PasswordThresholdPostgresTests
     }
 
     [Fact]
+    public void A_finished_attack_does_not_widen_a_later_live_pass()
+    {
+        static DateTimeOffset At(string value) => DateTimeOffset.Parse(value, CultureInfo.InvariantCulture);
+        (DateTimeOffset, DateTimeOffset)[] live = [(At("2026-12-22T05:45:00Z"), At("2026-12-22T06:00:00Z"))];
+        var finished = (At("2026-12-18T03:53:55Z"), At("2026-12-19T16:37:55Z"));
+        var continued = (At("2026-12-20T03:00:00Z"), At("2026-12-21T05:46:00Z"));
+        Assert.Equal([continued], DetectionProducer.ReachableEpisodes(live, [finished, continued]));
+
+        // A history pass that has not reached the attack yet leaves it for later as well.
+        (DateTimeOffset, DateTimeOffset)[] history = [(At("2026-12-16T00:00:00Z"), At("2026-12-16T01:00:00Z")),
+            (At("2026-12-16T09:00:00Z"), At("2026-12-16T10:00:00Z"))];
+        var next = (At("2026-12-17T09:00:00Z"), At("2026-12-17T11:00:00Z"));
+        Assert.Equal([next], DetectionProducer.ReachableEpisodes(history, [finished, next]));
+    }
+
+    [Fact]
     public void A_small_spray_keeps_every_member_in_the_signal()
     {
         var rows = Enumerable.Range(1, 300).Select(i => Validation(i, 0, $"fixture-{i}", ip: "203.0.113.7") with
