@@ -4,6 +4,7 @@ using System.Text;
 using Sli.Agent.Protocol;
 using Sli.Gpo.SnapshotModel;
 using Sli.Server.Agents.Ingress;
+using Sli.Server.Gpo;
 
 namespace Sli.Server.Storage.Lifecycle;
 
@@ -121,6 +122,18 @@ internal static class SnapshotChanges
     }
     internal static List<JsonObject> Extract(string family, JsonObject previous, JsonObject current, Action<JsonNode?, JsonNode?>? captureValues = null)
     {
+        if (family == "gpo_v2" && previous["settings"] is JsonArray oldRows && current["settings"] is JsonArray newRows
+            && oldRows.All(row => row is JsonObject) && newRows.All(row => row is JsonObject))
+        {
+            var aligned = GpoSettingFormat.Align(oldRows.Cast<JsonObject>().ToArray(), newRows.Cast<JsonObject>().ToArray());
+            if (aligned.Before.Length != oldRows.Count || aligned.After.Length != newRows.Count)
+            {
+                previous = previous.Copy();
+                current = current.Copy();
+                previous["settings"] = GpoJson.Array(aligned.Before);
+                current["settings"] = GpoJson.Array(aligned.After);
+            }
+        }
         var before = Objects(family, previous); var after = Objects(family, current);
         if (!Comparable(previous, current)) return [];
         bool complete = Complete(previous) && Complete(current); var rows = new List<JsonObject>();

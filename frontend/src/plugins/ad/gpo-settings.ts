@@ -115,11 +115,28 @@ function formatValue(value?: string, format?: DisplayFormat): string | undefined
   return t(`reports.gpo.unit.${format}.${form === "one" || form === "few" ? form : "other"}`, { value });
 }
 
+export function templateValue(text: string) {
+  return text.split("\n").map((line, index) => {
+    const separator = line.lastIndexOf(": ");
+    if (index > 0 && separator < 0) return line;
+    const split = index === 0 ? 0 : separator + 2;
+    const state = line.slice(split);
+    const translated = state === "Enabled" ? t("reports.gpo.configured_enabled")
+      : state === "Disabled" ? t("reports.gpo.configured_disabled")
+      : state === "Not Configured" ? t("reports.gpo.audit.not_configured") : state;
+    return line.slice(0, split) + translated;
+  }).join("\n");
+}
+
 export function displaySetting(row: Setting) {
   const name = row.setting_name === maskedValue ? undefined : boundedGpoText(row.setting_name);
   let path = row.path === maskedValue ? undefined : boundedGpoText(row.path);
   const rawValue = boundedGpoText(row.value_display);
   const masked = rawValue === maskedValue;
+  if (row.path === "Policy") return {
+    ...row, category: row.category ?? "", setting_name: row.setting_name ?? "", path: undefined, source_xml_path: undefined, principals: [] as string[], description: undefined,
+    value_display: rawValue && templateValue(rawValue), masked,
+  };
   const value = isBinarySetting(name, rawValue, row.category) || rawValue && (isSid(rawValue) || isDn(rawValue)) ? undefined : rawValue;
   if (row.category === "AuditSetting") return {
     ...row, category: t("reports.gpo.audit.category"), path: auditPath(row.side),
@@ -180,7 +197,9 @@ export function displaySetting(row: Setting) {
 export function displaySettings(settings: Setting[]) {
   const result: Setting[] = [];
   for (const side of ["computer", "user"] as const) {
-    const records = settings.filter((row) => row.side === side);
+    const sideRows = settings.filter((row) => row.side === side);
+    result.push(...sideRows.filter((row) => row.path === "Policy"));
+    const records = sideRows.filter((row) => row.path !== "Policy");
     const audits = records.filter(audit);
     const guids = audits.filter((row) => leaf(row) === "subcategoryguid");
     const names = audits.filter((row) => leaf(row) === "subcategoryname");
@@ -225,7 +244,7 @@ export function displaySettings(settings: Setting[]) {
 export function projectedSettings(settings: Setting[]) {
   const securityOptions = new Map<string, Setting[]>();
   for (const row of settings) {
-    if (!/^security\s*options$/i.test(row.category ?? "")) continue;
+    if (row.path === "Policy" || !/^security\s*options$/i.test(row.category ?? "")) continue;
     const parent = (row.source_xml_path ?? row.path ?? "").replace(/\/[^/]+$/, "");
     const key = JSON.stringify([row.side, row.extension, parent]);
     const group = securityOptions.get(key) ?? [];
@@ -243,7 +262,7 @@ export function projectedSettings(settings: Setting[]) {
         : names.length === 1 && values.length === 1 ? values[0].value_display : undefined });
     for (const value of values) fragments.add(value);
   }
-  return visibleSettings(settings.filter((row) => !fragments.has(row) && !isBinarySetting(row.setting_name, row.value_display, row.category))
+  return visibleSettings(settings.filter((row) => row.path === "Policy" || !fragments.has(row) && !isBinarySetting(row.setting_name, row.value_display, row.category))
     .map((row) => displaySetting(replacements.get(row) ?? row)));
 }
 

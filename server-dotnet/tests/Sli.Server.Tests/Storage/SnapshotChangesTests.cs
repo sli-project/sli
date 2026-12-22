@@ -21,6 +21,58 @@ public sealed class SnapshotChangesTests
         foreach(var vector in JsonNode.Parse(stream)!.AsArray()) yield return [vector!.AsObject()];
     }
 
+    [Fact]
+    public void TemplateUpgradeAndRollbackPreserveActualChanges()
+    {
+        static JsonObject Snapshot(params JsonObject[] rows) => new()
+        {
+            ["collection_status"] = "complete", ["settings"] = new JsonArray(rows.Select(r => r.DeepClone()).ToArray())
+        };
+        static JsonObject Row(string id, string path, string value, params string[] parts)
+        {
+            var row = new JsonObject { ["id"] = id, ["gpo_id"] = "demo", ["side"] = "computer",
+                ["path"] = path, ["setting_name"] = path == "Policy" ? id : path.Split('/').Last(), ["value_display"] = value };
+            if (parts.Length > 0) row["part_ids"] = new JsonArray(parts.Select(id => (JsonNode)JsonValue.Create(id)!).ToArray());
+            return row;
+        }
+        var a = Row("a", "Policy/Name", "A");
+        var b = Row("b", "Policy/Name", "B");
+        var on = Row("on", "Policy/State", "Enabled");
+        var off = Row("off", "Policy/State", "Disabled");
+        var other = Row("other", "Policy/Other", "Other");
+        var first = Row("A", "Policy", "Enabled", "a", "on");
+        var second = Row("B", "Policy", "Disabled", "b", "off");
+        var old = Snapshot(a, b, on, off, other, Row("help", "Policy/Explain", "Example"));
+        var modern = Snapshot(first, second, other);
+        var original = old.ToJsonString();
+        foreach (var (before, after) in new[] {
+            (old, modern), (Snapshot(a, on), Snapshot(first)),
+            (Snapshot(a, on, Row("n", "Policy/Numeric/Value", "2")), Snapshot(Row("A", "Policy", "Enabled\nCount: 2", "a", "on", "n"))) })
+        {
+            Assert.Empty(SnapshotChanges.Extract("gpo_v2", before, after));
+            Assert.Empty(SnapshotChanges.Extract("gpo_v2", after, before));
+        }
+        Assert.Equal(original, old.ToJsonString());
+        static void Check(JsonObject before, JsonObject after, string kind, string id)
+        {
+            var change = Assert.Single(SnapshotChanges.Extract("gpo_v2", before, after));
+            Assert.Equal(kind, change["kind"]!.ToString());
+            Assert.Equal(id, change["object_id"]!.ToString());
+        }
+        Check(old, Snapshot(first, other), "object_removed", "b");
+        Check(old, Snapshot(first, other, Row("B", "Policy", "Enabled", "b", "on")), "object_removed", "off");
+        Check(Snapshot(a, on), Snapshot(first, second), "object_added", "B");
+        var changed = Snapshot(Row("A", "Policy", "Disabled", "a", "off"));
+        Check(Snapshot(a, on), changed, "object_added", "A");
+        var diff = Assert.Single(SnapshotChanges.Extract("gpo_v2", Snapshot(first), changed, (before, after) =>
+        {
+            Assert.Equal("Enabled", before!.ToString());
+            Assert.Equal("Disabled", after!.ToString());
+        }));
+        Assert.Equal("attribute_changed", diff["kind"]!.ToString());
+        Assert.Equal("value_display", diff["field"]!.ToString());
+    }
+
     [Theory]
     [MemberData(nameof(Vectors))]
     public void Dirty_snapshots_match_python_rows_and_hashes_without_mutating_sources(JsonObject vector)

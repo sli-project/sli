@@ -764,6 +764,63 @@ function SLIV2-Get-UserRightSetting($Node) {
     [pscustomobject]@{ path = 'UserRightsAssignment'; name = $name; value = $value }
 }
 
+function SLIV2-LeafSetting($leaf, $extensionNode, $extensionName, $GpoId, $Side) {
+    $value = $leaf.InnerText
+    if ($null -ne $value) { $value = $value.Trim() }
+    if ([string]::IsNullOrWhiteSpace($value) -and $leaf.Attributes.Count -gt 0) {
+        $pairs = @($leaf.Attributes | ForEach-Object { "{0}={1}" -f $_.LocalName, $_.Value })
+        $value = $pairs -join "; "
+    }
+    if ([string]::IsNullOrWhiteSpace($value)) { return }
+
+    $path = SLIV2-Get-XmlNodePath -Node $leaf -StopNode $extensionNode
+    $category = if ($null -ne $leaf.ParentNode) { $leaf.ParentNode.LocalName } else { $extensionName }
+    $seed = "{0}|{1}|{2}|{3}|{4}|{5}" -f $GpoId, $Side, $extensionName, $path, $leaf.LocalName, $value
+    $fingerprint = SLIV2-Get-Sha256Hex -Text $seed
+    [pscustomobject]@{
+        id = SLIV2-New-StableId -Prefix 'setting' -Seed $seed
+        path = $path; category = $category; value = $value; fingerprint = $fingerprint
+    }
+}
+
+function SLIV2-ChildText($Node, $Key) {
+    $child = $Node.SelectSingleNode("./*[local-name()='$Key']")
+    if ($null -eq $child) { return '' }
+    $child.InnerText.Trim()
+}
+
+function SLIV2-TemplateValue($Node) {
+    $lines = @($Node.SelectSingleNode("./*[local-name()='State']").InnerText.Trim())
+    foreach ($field in $Node.SelectNodes('./*')) {
+        if ($field.LocalName -in 'Name','State','Category','Explain','Supported') { continue }
+        $label = (SLIV2-ChildText $field Name).TrimEnd(':')
+        $value = $field.SelectSingleNode("./*[local-name()='Value']")
+        $state = $field.SelectSingleNode("./*[local-name()='State']")
+        $parts = if ($field.LocalName -eq 'ListBox') {
+            foreach ($item in $field.SelectNodes(".//*[local-name()='Element']")) {
+                $pair = foreach ($key in 'Name','Data') {
+                    $text = (SLIV2-ChildText $item $key)
+                    if ($text) { $text }
+                }
+                $pair -join ' = '
+            }
+        } elseif ($null -ne $value) {
+            foreach ($part in $value.SelectNodes('descendant-or-self::*[not(*)]')) { $part.InnerText.Trim() }
+        } elseif ($null -ne $state) {
+            $state.InnerText.Trim()
+        } else {
+            foreach ($part in $field.SelectNodes("descendant-or-self::*[not(*)]")) {
+                if ($part.ParentNode -eq $field -and $part.LocalName -in 'Name','State') { continue }
+                $part.InnerText.Trim()
+            }
+        }
+        $text = ($parts | Where-Object { $_ }) -join ', '
+        if (-not $text -or $label.Contains('значение скрыто') -or $text.Contains('значение скрыто')) { continue }
+        if ($label) { $lines += "${label}: $text" } else { $lines += $text }
+    }
+    $lines -join "`n"
+}
+
 function ConvertTo-SLIGpoV2Settings {
     [CmdletBinding()]
     param(
@@ -777,6 +834,7 @@ function ConvertTo-SLIGpoV2Settings {
 
     $script:ObservedAt = $ObservedAt
     $rows = New-Object System.Collections.ArrayList
+    $templateIds = @{}
     $seenSettingFingerprints = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     $sideNodeName = if ($Side -eq "computer") { "Computer" } else { "User" }
     $sideNode = $Xml.SelectSingleNode("/*[local-name()='GPO']/*[local-name()='$sideNodeName']")
@@ -809,18 +867,24 @@ function ConvertTo-SLIGpoV2Settings {
         $accountGroup = "local-name()='Account' and *[local-name()='Name'] and *[local-name()='SettingNumber' or local-name()='SettingBoolean' or local-name()='SettingString']"
         $systemAccessGroup = "local-name()='SecurityOptions' and *[local-name()='SystemAccessPolicyName'] and not(*[local-name()='KeyName']) and *[local-name()='SettingNumber' or local-name()='SettingBoolean' or local-name()='SettingString']"
         $rightsGroup = "local-name()='UserRightsAssignment' and *[local-name()='Name']"
-        $settingGroups = "($registryGroup) or ($accountGroup) or ($systemAccessGroup) or ($rightsGroup)"
+        $templateGroup = "local-name()='Policy' and *[local-name()='Name'] and *[local-name()='State']"
+        $settingGroups = "($registryGroup) or ($accountGroup) or ($systemAccessGroup) or ($rightsGroup) or ($templateGroup)"
         $groups = $extensionNode.SelectNodes(".//*[$settingGroups]")
         foreach ($group in $groups) {
             $xmlPath = SLIV2-Get-XmlNodePath -Node $group -StopNode $extensionNode
             $systemAccessName = $group.SelectSingleNode("./*[local-name()='SystemAccessPolicyName' and not(../*[local-name()='KeyName'])]")
             $category = switch ($group.LocalName) {
+                'Policy' { (SLIV2-ChildText $group Category) }
                 'SecurityOptions' { if ($null -ne $systemAccessName) { 'SecurityOptions' } else { 'Registry' } }
                 'RegistrySetting' { 'Registry' }
                 'UserRightsAssignment' { 'User Rights Assignment' }
                 default { 'Account Policy' }
             }
-            $entries = if ($category -eq 'Registry') { @(SLIV2-Get-RegistrySettings $group) }
+            $template = $group.LocalName -eq 'Policy'
+            $entries = if ($template) {
+                [pscustomobject]@{ path = 'Policy'; name = $group.SelectSingleNode("./*[local-name()='Name']").InnerText.Trim(); value = SLIV2-TemplateValue $group }
+            }
+            elseif ($category -eq 'Registry') { @(SLIV2-Get-RegistrySettings $group) }
             elseif ($group.LocalName -eq 'UserRightsAssignment') { @(SLIV2-Get-UserRightSetting $group) }
             else {
                 $nameNode = if ($category -eq 'SecurityOptions') { $systemAccessName } else { $group.SelectSingleNode("./*[local-name()='Name']") }
@@ -830,19 +894,32 @@ function ConvertTo-SLIGpoV2Settings {
             }
             foreach ($entry in $entries) {
                 $identity = "$GpoId|$Side|$category|$($entry.path)"
-                $fingerprint = SLIV2-Get-Sha256Hex -Text "$identity|$($entry.name)|$($entry.value)"
+                $seed = if ($template) { "$GpoId|$Side|Policy|$category|$($entry.name)" } else { "$identity|$($entry.name)" }
+                $fingerprint = SLIV2-Get-Sha256Hex -Text "$seed|$($entry.value)"
                 if (-not $seenSettingFingerprints.Add($fingerprint)) { continue }
                 if ($rows.Count -ge $Maximum) {
                     return [pscustomobject][ordered]@{ rows = @($rows); truncated = $true; source_status = "partial" }
                 }
-                [void]$rows.Add([pscustomobject][ordered]@{
-                    id = SLIV2-New-StableId -Prefix 'setting' -Seed "$identity|$($entry.name)|$($entry.value)"
+                $id = SLIV2-New-StableId -Prefix 'setting' -Seed $seed
+                if (-not $template -or $templateIds.ContainsKey($id)) {
+                    $id = SLIV2-New-StableId -Prefix 'setting' -Seed "$seed|$($entry.value)"
+                }
+                $setting = [ordered]@{
+                    id = $id
                     gpo_id = $GpoId; gpo_name = $GpoName; side = $Side; extension = $extensionName
                     category = $category; path = $entry.path; setting_name = $entry.name; value_display = $entry.value
                     operation = 'Observed'; source_xml_path = "/GPO/$sideNodeName/ExtensionData/Extension/$xmlPath"
                     source_state = SLIV2-New-SourceState -Status 'observed' -Source 'Get-GPOReport XML normalizer' -Detail $null -Error $null -Coverage $null -Value $null
                     fingerprint = $fingerprint
-                })
+                }
+                if ($template) {
+                    $templateIds[$id] = $true
+                    $setting['part_ids'] = @(foreach ($leaf in $group.SelectNodes("./*[local-name()!='Explain' and local-name()!='Supported']/descendant-or-self::*[not(*)]")) {
+                        $part = SLIV2-LeafSetting $leaf $extensionNode $extensionName $GpoId $Side
+                        if ($null -ne $part) { $part.id }
+                    })
+                }
+                [void]$rows.Add([pscustomobject]$setting)
             }
         }
         $leafNodes = $extensionNode.SelectNodes(".//*[not(*)]")
@@ -853,31 +930,22 @@ function ConvertTo-SLIGpoV2Settings {
             }
             if ($leaf.LocalName -eq "Name" -and $leaf.ParentNode -eq $extensionNode) { continue }
 
-            $value = $leaf.InnerText
-            if ($null -ne $value) { $value = $value.Trim() }
-            if ([string]::IsNullOrWhiteSpace($value) -and $leaf.Attributes.Count -gt 0) {
-                $pairs = @($leaf.Attributes | ForEach-Object { "{0}={1}" -f $_.LocalName, $_.Value })
-                $value = $pairs -join "; "
-            }
-            if ([string]::IsNullOrWhiteSpace($value)) { continue }
-
-            $path = SLIV2-Get-XmlNodePath -Node $leaf -StopNode $extensionNode
-            $category = if ($null -ne $leaf.ParentNode) { $leaf.ParentNode.LocalName } else { $extensionName }
-            $seed = "{0}|{1}|{2}|{3}|{4}|{5}" -f $GpoId, $Side, $extensionName, $path, $leaf.LocalName, $value
-            $fingerprint = SLIV2-Get-Sha256Hex -Text $seed
+            $part = SLIV2-LeafSetting $leaf $extensionNode $extensionName $GpoId $Side
+            if ($null -eq $part) { continue }
+            $fingerprint = $part.fingerprint
             if (-not $seenSettingFingerprints.Add($fingerprint)) { continue }
             $setting = [ordered]@{
-                id              = SLIV2-New-StableId -Prefix "setting" -Seed $seed
+                id              = $part.id
                 gpo_id          = $GpoId
                 gpo_name        = $GpoName
                 side            = $Side
                 extension       = $extensionName
-                category        = $category
-                path            = $path
+                category        = $part.category
+                path            = $part.path
                 setting_name    = $leaf.LocalName
-                value_display   = $value
+                value_display   = $part.value
                 operation       = "Observed"
-                source_xml_path = "/GPO/$sideNodeName/ExtensionData/Extension/$path"
+                source_xml_path = "/GPO/$sideNodeName/ExtensionData/Extension/$($part.path)"
                 source_state    = SLIV2-New-SourceState -Status "observed" -Source "Get-GPOReport XML normalizer" -Detail $null -Error $null -Coverage $null -Value $null
                 fingerprint     = $fingerprint
             }

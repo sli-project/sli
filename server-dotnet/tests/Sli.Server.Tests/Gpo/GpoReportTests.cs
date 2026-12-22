@@ -55,6 +55,78 @@ public sealed class GpoReportTests
                   "source_states":{"report":{"status":"observed"},"sysvol_gpt":{"status":"observed"},"links":{"status":"observed"}},
                   "computer":{"enabled":true,"settings_count":0,"directory_version":1,"sysvol_version":1}}]}
         """)!.AsObject();
+    [Theory]
+    [InlineData("System/Credentials Delegation")]
+    [InlineData("System/Scripts")]
+    [InlineData("Control Panel/Display")]
+    [InlineData("Account")]
+    [InlineData("Display")]
+    public async Task TemplatesAreCountedOnceAndPartIdsStayPrivate(string category)
+    {
+        var snapshot = ReviewSnapshot();
+        snapshot["settings"] = new JsonArray(new JsonObject
+        {
+            ["id"] = "template", ["gpo_id"] = "synthetic-policy", ["side"] = "computer", ["category"] = category,
+            ["path"] = "Policy", ["setting_name"] = "Example", ["value_display"] = "Enabled",
+            ["part_ids"] = new JsonArray("internal-fragment")
+        });
+        var redacted = Sli.Gpo.SnapshotModel.GpoSnapshotDocument.Redact(JsonSerializer.SerializeToElement(snapshot));
+        var store = new Store { Pair = new JsonObject { ["state"] = "available", ["current"] = JsonNode.Parse(redacted.GetRawText()), ["domain_id"] = 1 } };
+        var ct = TestContext.Current.CancellationToken;
+        var request = Request(tab: "gpos") with { VisibleSettings = true };
+        var inventory = await GpoReport.QueryAsync(store, [1], request, ct);
+        var card = await GpoReport.QueryAsync(store, [1], request with { PolicyId = "synthetic-policy" }, ct);
+        Assert.Equal(1, Assert.Single(inventory.Rows("items")).Number("setting_count"));
+        Assert.Equal(1, Assert.Single(card.Rows("items")).Number("setting_count"));
+        var row = Assert.Single(card["collections"].Rows("visible_setting_rows"));
+        Assert.Equal(category, row.Text("category"));
+        Assert.Equal("Enabled", row.Text("value_display"));
+        Assert.DoesNotContain("part_ids", card.ToJsonString());
+        var tab = await GpoReport.QueryAsync(store, [1], Request(tab: "settings"), ct);
+        Assert.Single(tab["collections"].Rows("settings"));
+        Assert.DoesNotContain("part_ids", tab.ToJsonString());
+        var search = await GpoReport.QueryAsync(store, [1], Request(tab: "settings") with { Query = "fragment" }, ct);
+        Assert.Empty(search["collections"].Rows("settings"));
+    }
+
+    [Fact]
+    public async Task TemplateUpgradeDoesNotCreateAVersion()
+    {
+        const string id = "synthetic-policy";
+        var old = ReviewSnapshot();
+        old["settings"] = JsonNode.Parse("""
+            [{"id":"name","gpo_id":"synthetic-policy","side":"computer","path":"Policy/Name","setting_name":"Name","value_display":"Sample"},
+             {"id":"state","gpo_id":"synthetic-policy","side":"computer","path":"Policy/State","setting_name":"State","value_display":"Enabled"},
+             {"id":"other","gpo_id":"synthetic-policy","side":"computer","path":"Policy/Other","setting_name":"Other","value_display":"Demo"}]
+            """);
+        var modern = old.Copy();
+        modern["settings"] = new JsonArray(old["settings"]![2]!.DeepClone(), new JsonObject
+        {
+            ["id"] = "sample", ["gpo_id"] = id, ["side"] = "computer", ["path"] = "Policy",
+            ["setting_name"] = "Sample", ["value_display"] = "Enabled", ["part_ids"] = new JsonArray("name", "state")
+        });
+        Assert.Contains(GpoSettings.RowsFor(old.Rows("settings")), row => row.Text("path") == "Policy/Name");
+        Assert.Contains(GpoSettings.RowsFor(modern.Rows("settings")), row => row.Text("path") == "Policy/Other");
+        var store = new Store();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var request = Request() with { DomainId = 1, PolicyId = id };
+        store.Snapshots.Add((1, id, new(first, request.From, old)));
+        store.Snapshots.Add((1, id, new(second, request.To, modern)));
+        var ct = TestContext.Current.CancellationToken;
+        var list = await GpoSnapshotComparison.QueryAsync(store, request, ct);
+        Assert.Single(list["collections"].Rows("snapshots"));
+        var pair = request with { ComparePolicySnapshots = (first, second) };
+        var comparison = await GpoSnapshotComparison.QueryAsync(store, pair, ct);
+        Assert.Empty(comparison["collections"].Rows("snapshot_comparison"));
+        old["settings"] = modern["settings"]!.DeepClone();
+        old["settings"]![1]!["extension"] = "q1:Example";
+        modern["settings"]![1]!["extension"] = "q2:Example";
+        modern["settings"]![1]!["value_display"] = "Disabled";
+        comparison = await GpoSnapshotComparison.QueryAsync(store, pair, ct);
+        Assert.Equal("changed", Assert.Single(comparison["collections"].Rows("snapshot_comparison")).Text("kind"));
+    }
+
     [Fact] public async Task Agent_gpt_observation_and_owner_reach_the_policy_columns()
     {
         var snapshot=ReviewSnapshot();var policy=Assert.Single(snapshot.Rows("gpos"));
