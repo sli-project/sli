@@ -14,6 +14,97 @@ namespace Sli.Server.Tests.Semantic;
 public sealed class DpapiBackupKeyTests
 {
     private const string Rule = "semantic.qw.dc-dpapi-backup-key";
+    internal const string Sid = "S-1-5-21-100000001-200000002-300000003-1001";
+    internal static Dictionary<string,string> Fields(string scenario)
+    {
+        var fields = new Dictionary<string,string> {
+            ["SubjectUserName"]="DC$", ["SubjectUserSid"]=Sid, ["SubjectDomainName"]="EXAMPLE",
+            ["SubjectLogonId"]="0x3e7", ["ObjectName"]=Dn, ["ObjectType"]="secret", ["AccessMask"]="0x10"
+        };
+        switch (scenario)
+        {
+            case "admin": fields["SubjectUserName"]="Administrator"; fields["SubjectUserSid"]=Sid[..^4]+"500"; break;
+            case "system": fields["SubjectUserName"]="SYSTEM"; fields["SubjectUserSid"]="S-1-5-18"; fields["IpAddress"]="192.0.2.1"; break;
+            case "remote": fields["IpAddress"]="192.0.2.2"; break;
+            case "logon": fields["SubjectLogonId"]="0x123"; break;
+            case "other-dc": fields["SubjectUserName"]="DC02$"; fields["SubjectUserSid"]=Sid+"2"; break;
+            case "workstation": fields["SubjectUserName"]="PC$"; fields["SubjectUserSid"]=Sid+"3"; break;
+            case "user": fields["SubjectUserName"]="reader$"; fields["SubjectUserSid"]=Sid+"4"; break;
+            case "domain": fields["SubjectDomainName"]="other.example.test"; break;
+            case "no-name": fields.Remove("SubjectUserName"); break;
+            case "no-domain": fields.Remove("SubjectDomainName"); break;
+            case "no-context": fields.Remove("SubjectLogonId"); break;
+            case "missing": fields.Remove("SubjectUserSid"); break;
+            case "empty": fields["SubjectUserSid"]=""; break;
+            case "malformed": fields["SubjectUserSid"]=Sid+" "; break;
+            case "mismatch": fields["SubjectUserSid"]=Sid+"1"; break;
+        }
+        return fields;
+    }
+
+    internal static readonly string[] Foreign = ["admin","system","remote","logon","other-dc","workstation",
+        "user","domain","missing","empty","malformed","mismatch","no-name","no-domain","no-context"];
+
+    [Fact]
+    public void Only_verified_local_reads_leave_the_window_free()
+    {
+        var at = DateTimeOffset.Parse("2026-12-01T00:00:00Z");
+        var scope = new PasswordScope(Guid.NewGuid().ToString(), "sli.windows.ad-dc", "dc", "v1", "");
+        string proof = new JsonObject { ["sid"]=Sid, ["dns"]="dc.example.test", ["domain"]="example.test",
+            ["domain_id"]=1, ["account"]="DC$", ["netbios"]="EXAMPLE" }.ToJsonString();
+        var controller = DcAuditEvents.Controller.Resolve(proof,"dc","dc.example.test",1);
+        Assert.NotNull(controller);
+        DetectionRow Read(string scenario, int id)
+        {
+            var data = System.Text.Json.JsonSerializer.SerializeToNode(Fields(scenario))!.AsObject();
+            data["NativeComputer"]="dc.example.test";
+            data["DcSnapshot"]=proof;
+            return new(new(scope,"core_event",id.ToString(),new string('b',64)),at.AddSeconds(id),4662,"dc.example.test",data)
+                { Channel="Security", Provider="Microsoft-Windows-Security-Auditing" };
+        }
+        var own = Read("own",1);
+        Assert.Empty(AttackPrecursors.DetectEvents([own],at.AddMinutes(1),null,null,controller));
+        foreach (string scenario in Foreign)
+        {
+            var foreign = Read(scenario,2);
+            var finding = Assert.Single(AttackPrecursors.DetectEvents([own,foreign],at.AddMinutes(1),null,null,controller));
+            Assert.Equal("high",AttackPrecursors.PolicyDefinition(finding)["risk"].Text("class"));
+            Assert.Equal("2",DetectionRef.Read(finding["evidence_refs"]![0]).NativeId);
+        }
+        Assert.Single(AttackPrecursors.DetectEvents([own with {Host="other.example.test"}],at.AddMinutes(1),null,null,controller));
+        Assert.Null(DcAuditEvents.Controller.Resolve(proof,"other","dc",1));
+        Assert.Null(DcAuditEvents.Controller.Resolve(proof,"dc","dc",2));
+        Assert.Null(DcAuditEvents.Controller.Resolve(proof.Replace(Sid,Sid+"0x"),"dc","dc",1));
+        Assert.Single(AttackPrecursors.DetectEvents([own],at.AddMinutes(1)));
+        own.Fields!["keywords"]="0x8010000000000000";
+        Assert.Empty(AttackPrecursors.DetectEvents([own],at.AddMinutes(1)));
+    }
+
+    [Fact]
+    public void Native_xml_cannot_supply_a_controller_or_inventory_assertion()
+    {
+        var at = DateTimeOffset.Parse("2026-12-01T00:00:00Z");
+        var scope = new PasswordScope(Guid.NewGuid().ToString(),"sli.windows.ad-dc","dc","v1","");
+        var fields = Fields("own");
+        fields["DcSnapshot"]="untrusted";
+        fields["NativeComputer"]="other.example.test";
+        fields["BackupKeyGuid"]=Guid.NewGuid().ToString();
+        var xml = $"""
+            <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System>
+            <EventID>4662</EventID><TimeCreated SystemTime="{D.Stamp(at)}"/><Computer>dc.example.test</Computer>
+            <Provider Name="Microsoft-Windows-Security-Auditing"/><Channel>Security</Channel></System>
+            <EventData>{string.Concat(fields.Select(kv => $"<Data Name='{kv.Key}'>{kv.Value}</Data>"))}</EventData></Event>
+            """;
+        var row = Assert.Single(DetectionNative.ParseEvents(scope,[new JsonObject { ["source_xml"]=xml,
+            ["event_id"]=4662, ["native_id"]="1", ["occurred_at_utc"]=D.Stamp(at), ["sha256"]=new string('a',64) }]));
+        Assert.Equal(Sid,row.Get("SubjectUserSid"));
+        Assert.Equal("0x3e7",row.Get("SubjectLogonId"));
+        Assert.Equal("EXAMPLE",row.Get("SubjectDomainName"));
+        Assert.Equal("dc.example.test",row.Host);
+        Assert.Empty(row.Get("DcSnapshot"));
+        Assert.Empty(row.Get("BackupKeyGuid"));
+        Assert.Single(AttackPrecursors.DetectEvents([row],at));
+    }
     private const string Dn = "CN=BCKUPKEY_PREFERRED,CN=System,DC=example,DC=test";
 
     [Fact]

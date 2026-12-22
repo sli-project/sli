@@ -29,6 +29,53 @@ internal sealed record DirectAdDcBatch(DirectRuntimeAuthorization Authorization,
             var row = ShortEventRow.Create(item.Reservation.Id,Domain,item.Row,item.Projection,Server,backupKeys:BackupKeys,lapsAttributes:LapsAttributes);
             return row is null ? null : row with { PacketId=PacketId, PacketOrdinal=PacketOrdinals[index] };
         }).OfType<ShortEventRow>().ToArray();
+        if (!GenericEventLog) await BindBackupKeyController(db, tx, rows, Server, Domain, ct);
         await ShortEventWriter.WriteAsync(db,tx,rows,ct,genericEventLog:GenericEventLog);
+    }
+
+    // Only the admitted importer can read domain_health. The semantic worker's
+    // v301 snapshot reader is restricted to directory_accounts. Keep the
+    // observation with the event, never a decision supplied by the packet.
+    internal static async Task BindBackupKeyController(NpgsqlConnection db, NpgsqlTransaction tx,
+        ShortEventRow[] rows, long server, long domain, CancellationToken ct)
+    {
+        var hosts = rows.Where(r => r.Kind == 4662 && r.Fields.ContainsKey("NativeComputer"))
+            .Select(r => r.Fields["NativeComputer"]!).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (hosts is not [var host]) return;
+        await using var command = new NpgsqlCommand("""
+            with latest as (
+                select r.run_id,r.observed_at_utc,r.status,s.status as section_status
+                from public.ad_context_runs r join public.ad_context_sections s using(run_id)
+                where r.domain_id=@domain and r.source_pack_id='sli.windows.ad-context'
+                  and s.section_name='domain_health' and r.observed_at_utc<=statement_timestamp()
+                order by r.observed_at_utc desc,r.created_at desc,r.run_id desc limit 1
+            ), controllers as materialized (
+                select v.attributes_json#>>'{identity,object_sid}' as sid,
+                       v.attributes_json#>>'{attributes,dns_host_name}' as dns,
+                       v.attributes_json#>>'{attributes,sam_account_name}' as account,
+                       v.attributes_json#>>'{attributes,infrastructure_role}' as role
+                from latest r join public.ad_context_entity_versions v on v.last_observed_at_utc=r.observed_at_utc
+                join public.entities_v2 e on e.id=v.entity_id and e.domain_id=@domain
+                where r.status='completed' and r.section_status='complete' and v.source_section='domain_health'
+                  and v.valid_to_utc is null and v.attributes_json#>>'{identity,kind}'='ad_computer'
+            )
+            select jsonb_build_object('sid',c.sid,'dns',c.dns,'domain',d.fqdn,'netbios',d.netbios_name,
+                'account',c.account,'domain_id',d.id)::text
+            from controllers c join public.domains d on d.id=@domain
+            join public.servers s on s.domain_id=d.id and s.id=@server and s.is_active and s.role='domain_controller'
+            where lower(c.dns)=lower(@host) and c.role='domain_controller'
+              and (d.domain_sid is null or left(c.sid,length(d.domain_sid)+1)=d.domain_sid||'-')
+              and lower(s.hostname) in (lower(c.dns),lower(split_part(c.dns,'.',1)))
+              and (nullif(s.fqdn,'') is null or lower(s.fqdn)=lower(c.dns))
+              and (select count(*) from controllers x where lower(x.dns)=lower(c.dns) or x.sid=c.sid
+                   or lower(x.account)=lower(c.account))=1
+            """, db, tx);
+        command.Parameters.AddWithValue("domain", domain);
+        command.Parameters.AddWithValue("server", server);
+        command.Parameters.AddWithValue("host", host);
+        if (await command.ExecuteScalarAsync(ct) is not string proof || proof.Length > 1024) return;
+        for (int i = 0; i < rows.Length; ++i)
+            if (rows[i].Kind == 4662 && rows[i].DomainId == domain && rows[i].Fields.ContainsKey("NativeComputer"))
+                rows[i] = rows[i] with { Fields = new Dictionary<string,string?>(rows[i].Fields) { ["DcSnapshot"] = proof } };
     }
 }

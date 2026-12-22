@@ -9,6 +9,46 @@ namespace Sli.Server.Semantic.Detections;
 // channel in its payload. Security clears already have their own QW rule.
 internal static class DcAuditEvents
 {
+    internal sealed record Controller(string Proof, string Dns, string Sid, string Domain, string Netbios, string Account)
+    {
+        internal static Controller? Resolve(string proof, string registeredHost, string sourceName, long domainId)
+        {
+            if (proof.Length is 0 or > 1024 || domainId <= 0) return null;
+            try
+            {
+                if (JsonNode.Parse(proof) is not JsonObject data || data.Number("domain_id") != domainId) return null;
+                string dns = D.Text(data["dns"]), domain = D.Text(data["domain"]), sid = D.Text(data["sid"]);
+                string name = dns.Split('.')[0], account = D.Text(data["account"]);
+                var parts = sid.Split('-');
+                if (parts.Length != 8 || !sid.StartsWith("S-1-5-21-", StringComparison.Ordinal)
+                    || parts.Skip(4).Any(p => !uint.TryParse(p, NumberStyles.None, CultureInfo.InvariantCulture, out var n)
+                        || n == 0 || n.ToString(CultureInfo.InvariantCulture) != p)) return null;
+                bool Matches(string host) => Same(host, dns) || Same(host, name);
+                if (Uri.CheckHostName(dns) != UriHostNameType.Dns || domain.Length == 0 || name.Length == 0
+                    || !Same(dns, name + "." + domain) || !Same(account, name + "$")
+                    || !Matches(registeredHost) || !Matches(sourceName)) return null;
+                return new(proof, dns, sid, domain, D.Text(data["netbios"]), account);
+            }
+            catch (System.Text.Json.JsonException) { return null; }
+            catch (ArgumentException) { return null; }
+        }
+
+        private static bool Same(string a, string b) => a.Length > 0 && a.Equals(b, StringComparison.OrdinalIgnoreCase);
+
+        internal bool OwnRead(DetectionRow row) =>
+            row.Ref.Scope.PluginId == "sli.windows.ad-dc" && row.Ref.Kind == "core_event"
+            && row.Get("DcSnapshot") == Proof && Same(row.Host, Dns) && Same(row.Get("NativeComputer"), Dns)
+            && row.Get("SubjectUserSid") == Sid && Same(row.Get("SubjectUserName"), Account)
+            && (Same(row.Get("SubjectDomainName"), Domain) || Same(row.Get("SubjectDomainName"), Netbios))
+            && (row.Get("BackupKeyGuid") != "" || row.Get("ObjectName").EndsWith(
+                ",CN=System,DC=" + Domain.Replace(".", ",DC="), StringComparison.OrdinalIgnoreCase))
+            && Same(row.Get("SubjectLogonId"), "0x3e7")
+            && !OriginFields.Any(key => row.Get(key) is not ("" or "-"));
+
+        internal static readonly string[] OriginFields = ["LogonType", "SourceAddress", "SourceIp", "ClientName",
+            "RemoteAddress", "IpAddress", "ClientAddress", "SourceNetworkAddress", "Workstation", "WorkstationName"];
+    }
+
     internal const string Print = "qw.dc-printnightmare";
     internal const string NtlmV1 = "qw.dc-ntlmv1";
     internal const string Zerologon = "qw.dc-zerologon";
@@ -121,7 +161,7 @@ internal static class DcAuditEvents
             return null;
         // A 5156 alone is not a detection. Only the stateful producer can select a witness.
         if (row.EventId == 5156) return null;
-        if (row.EventId == 4662 && (Target(row) is null || Label(row.Get("SubjectUserName")) is null)) return null;
+        if (row.EventId == 4662 && Target(row) is null) return null;
         if (row.EventId == 104 && (Target(row) is not { } log || log.Equals("Security", StringComparison.OrdinalIgnoreCase)))
             return null;
         if (row.EventId == 4906 && D.Number(row.Fields?["CrashOnAuditFailValue"]) != 0) return null;

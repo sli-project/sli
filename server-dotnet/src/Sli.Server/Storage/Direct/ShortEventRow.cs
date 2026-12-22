@@ -105,7 +105,7 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
         if (!ldap && !certificates && !dpapi && !integrity && !session && !firewall && row["user_id"] is JsonValue user && user.TryGetValue<string>(out var userId)) data["$user_id"] = userId;
         JsonObject? policy = null;
         string? template = null, templateCn = null, templateDisplay = null;
-        string? machine = null;
+        string? machine = null, nativeComputer = null;
         data.Remove("$dfsr_sysvol");
         // UserData wraps named values in a provider namespace; the old generic
         // parser exposes only its top-level wrapper. Keep only named leaves.
@@ -118,6 +118,20 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             if (!workstation && projection.EventKind is 5136 or 5137 or 5141 or 6144 or 6145 or 1058)
                 policy = GpoEventIdentity.Project(root, projection.EventKind, projection.Channel, projection.Provider);
             machine = Bound(root.Element(XName.Get("System", EventXml.Namespace))?.Element(XName.Get("Computer", EventXml.Namespace))?.Value, limit);
+            if (projection.EventKind == 4662)
+            {
+                XNamespace win = EventXml.Namespace;
+                if (root.Elements(win+"System").ToArray() is [var system] &&
+                    system.Elements(win+"Computer").ToArray() is [var host] && !host.HasElements &&
+                    host.Value == machine && host.Value.Equals(row["computer_name"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase))
+                {
+                    var leaves = root.Elements(win+"EventData").Elements(win+"Data").ToLookup(e => (string?)e.Attribute("Name"));
+                    if (new[] { "SubjectUserSid", "SubjectUserName", "SubjectDomainName", "SubjectLogonId" }.All(key =>
+                        leaves[key].ToArray() is [var item] && !item.HasElements && item.Value == data.GetValueOrDefault(key)
+                        && item.Value == Bound(item.Value, key == "SubjectLogonId" ? 64 : limit)))
+                        nativeComputer = machine;
+                }
+            }
             if (ldap)
             {
                 var (ip, type) = DcLdapAudit.Observe(root);
@@ -230,6 +244,15 @@ internal sealed record ShortEventRow(long EventId, DateTime Time, int Kind, stri
             fields["LapsAttributeGuid"] = attribute.ToString("D");
         }
         if (backupKeyGuid is not null) fields["BackupKeyGuid"] = backupKeyGuid;
+        if (projection.EventKind == 4662 && fields.ContainsKey("SubjectLogonId"))
+        {
+            if (nativeComputer is not null) fields["NativeComputer"] = nativeComputer;
+            foreach (string key in new[] { "LogonType", "SourceAddress", "SourceIp", "ClientName", "RemoteAddress",
+                "IpAddress", "ClientAddress", "SourceNetworkAddress", "Workstation", "WorkstationName" })
+                if (data.TryGetValue(key, out var origin) && origin is not ("" or "-"))
+                    fields[key] = Bound(origin, limit) ?? "unknown";
+            if (rights.Length > 0) fields["replication_rights"] = string.Join(',', rights);
+        }
         if (workstation && projection.EventKind == 4688)
             fields["ParentProcessName"] = Pick(["ParentProcessName", "CreatorProcessName"], 256);
         // Keep the admitted source identity with the short row. Readers must not

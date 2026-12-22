@@ -1,4 +1,8 @@
 using System.Diagnostics;
+using Sli.Server.Semantic;
+using Sli.Server.Semantic.Detections;
+using Sli.Server.Semantic.Password;
+using Sli.Server.Storage.Direct;
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Tests.Agents;
@@ -11,6 +15,141 @@ public sealed class T109SourcePostgresTests(ITestOutputHelper output)
 {
     [Fact]
     public Task Upgrade_uses_source_index_and_rollback_preserves_results() => Measure(45_000, 1_500);
+
+    [Fact]
+    public async Task DpapiBackupKey_admitted_reads_and_replay_use_original_evidence()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var dc = (Guid.NewGuid(), Guid.NewGuid(), 900001L, 1L);
+        await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, dc.Item1, dc.Item2, dc.Item3, dc.Item4,
+            "dc.example.test", "Security", ct, completePolicy:true);
+        await PostCollectionPostgres.Sql(owner, """
+            update domains set fqdn='example.test', netbios_name='EXAMPLE', domain_sid='S-1-5-21-100000001-200000002-300000003' where id=1;
+            insert into storage_v2_entity_type(value) values('ad_computer') on conflict do nothing;
+            insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select id,'synthetic-dc','dc',1,sha256('dc'::bytea) from storage_v2_entity_type where value='ad_computer';
+            insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status)
+                values(md5('dc')::uuid,'sli.windows.ad-context','1',1,'full',now(),sha256('run'::bytea),'completed');
+            insert into ad_context_sections(run_id,section_name,status,record_count,duration_ms)
+                values(md5('dc')::uuid,'domain_health','complete',1,0);
+            insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,last_observed_at_utc,content_sha256,attributes_json,source_run_id)
+                select id,'domain_health',now(),now(),sha256(natural_key::bytea),
+                    '{"identity":{"kind":"ad_computer","object_sid":"S-1-5-21-100000001-200000002-300000003-1001"},
+                      "attributes":{"dns_host_name":"dc.example.test","infrastructure_role":"domain_controller","sam_account_name":"DC$"}}',
+                    md5('dc')::uuid from entities_v2 where natural_key='synthetic-dc';
+            """,ct);
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        await using var runtime = PasswordProducerRuntime.Create(
+            key => key == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        int seq = 0;
+        var at = DateTimeOffset.UtcNow.AddMinutes(-1);
+        async Task<string> Seed(string scenario, bool guid = false)
+        {
+            ++seq;
+            var fields = DpapiBackupKeyTests.Fields(scenario);
+            var key = Guid.NewGuid();
+            if (guid) fields["ObjectName"] = $"%{key:B}";
+            var batch = await ShortEventAdmissionPostgresTests.SeedAsync(owner,ct,eventKinds:[4662],registered:dc,
+                nativeFields:fields,includeDefaultFields:false,occurredAt:at.AddMilliseconds(seq),packetId:Guid.NewGuid(),
+                sequence:seq,firstRecordId:seq*100,backupKeys:guid ? new HashSet<Guid>{key} : null);
+            await using (var import = await app.BeginTransactionAsync(ct))
+            {
+                await DirectAdDcBatch.BindBackupKeyController(app,import,batch,dc.Item3,dc.Item4,ct);
+                await import.CommitAsync(ct);
+            }
+            if (scenario is "own" or "network" or "conflict") Assert.Contains("DcSnapshot",batch.Single().Fields.Keys);
+            if (scenario is "ambiguous" or "unavailable") Assert.DoesNotContain("DcSnapshot",batch.Single().Fields.Keys);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture,batch,ct);
+            return batch.Single().EventId.ToString();
+        }
+
+        async Task<int> Read(string scenario, bool guid = false)
+        {
+            var ids = new List<string>();
+            if (scenario == "foreign")
+            {
+                foreach (var name in DpapiBackupKeyTests.Foreign) ids.Add(await Seed(name));
+            }
+            else ids.Add(await Seed(scenario,guid));
+            await using var tx = await worker.BeginTransactionAsync(ct);
+            var sql = new DetectionSql(worker,tx);
+            var source = Assert.Single(await sql.Rows("select source from public.t109_detection_sources()",ct))["source"]!.AsObject();
+            var scope = PasswordScope.Read(source["scope"]);
+            var now = DateTimeOffset.UtcNow;
+            var raw = await sql.Rows("select * from public.read_t109_native(@scope::jsonb,@at,@now)",ct,
+                ("scope",scope.Document),("at",at.AddSeconds(-1)),("now",now));
+            var rows = DetectionNative.ParseEvents(scope,raw).Where(r=>ids.Contains(r.Ref.NativeId)).ToArray();
+            Assert.Equal(ids.Count,rows.Length);
+            if (scenario == "conflict") source["host_name"]="other.example.test";
+            var controller = await DetectionProducer.BackupKeyController(sql,source,scope,rows,ct);
+            if (scenario == "foreign") Assert.NotNull(controller);
+            foreach (var row in rows)
+            {
+                var selected = AttackPrecursors.DetectEvents([row],now,null,null,controller);
+                if (scenario == "own") Assert.Empty(selected);
+                else
+                {
+                    var signal = Assert.Single(selected);
+                    Assert.Equal("high",AttackPrecursors.PolicyDefinition(signal)["risk"].Text("class"));
+                    if (scenario == "unavailable")
+                    {
+                        await PostCollectionPostgres.Sql(owner,"update ad_context_sections set status='complete' where section_name='domain_health'",ct);
+                        await DetectionProducer.VerifyPrecursors(sql,signal,source,now,ct);
+                        await PostCollectionPostgres.Sql(owner,"update ad_context_sections set status='partial' where section_name='domain_health'",ct);
+                        await DetectionProducer.VerifyPrecursors(sql,signal,source,now,ct);
+                        await PostCollectionPostgres.Sql(owner,"""
+                            update ad_context_sections set status='complete' where section_name='domain_health';
+                            update ad_context_entity_versions set attributes_json=jsonb_set(attributes_json,
+                                '{identity,object_sid}','"S-1-5-21-100000001-200000002-300000003-1002"')
+                                where source_section='domain_health';
+                            """,ct);
+                    }
+                    await DetectionProducer.VerifyPrecursors(sql,signal,source,now,ct);
+                }
+            }
+            var jobs = await DetectionProducer.RunPrecursors(sql,source,now,ct);
+            await tx.CommitAsync(ct);
+            return jobs;
+        }
+        Assert.Equal(0,await Read("own"));
+        Assert.Equal(0,await Read("own",true));
+        await using var empty = new NpgsqlCommand("select not exists(select from semantic_t109_episodes) and exists(select from semantic_t109_seen)",owner);
+        Assert.Equal(true,await empty.ExecuteScalarAsync(ct));
+        Assert.Equal(1,await Read("mismatch"));
+        Assert.Equal(0,await Read("mismatch"));
+        await Read("foreign");
+        await PostCollectionPostgres.Sql(owner,"update ad_context_sections set status='partial' where section_name='domain_health'",ct);
+        await Read("unavailable");
+        await PostCollectionPostgres.Sql(owner,"""
+            update ad_context_entity_versions set attributes_json=jsonb_set(attributes_json,
+                '{identity,object_sid}','"S-1-5-21-100000001-200000002-300000003-1001"') where source_section='domain_health';
+            """,ct);
+        await Read("conflict");
+        await PostCollectionPostgres.Sql(owner,"""
+            insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select id,'duplicate-dc','dc',1,sha256('dc2'::bytea) from storage_v2_entity_type where value='ad_computer';
+            insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,last_observed_at_utc,content_sha256,attributes_json,source_run_id)
+                select e.id,v.source_section,v.valid_from_utc,v.last_observed_at_utc,v.content_sha256,v.attributes_json,v.source_run_id
+                from entities_v2 e cross join ad_context_entity_versions v
+                where e.natural_key='duplicate-dc' and v.source_section='domain_health';
+            """,ct);
+        await Read("ambiguous");
+        await PostCollectionPostgres.Sql(owner,"""
+            update ad_context_entity_versions set valid_to_utc=clock_timestamp()
+            where entity_id=(select id from entities_v2 where natural_key='duplicate-dc');
+            """,ct);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
+            await ShortEventAdmissionPostgresTests.SeedAsync(owner,ct,eventKinds:[4624],registered:dc,
+                nativeFields:new Dictionary<string,string> { ["TargetLogonId"]="0x0003e7" },
+                occurredAt:at.AddSeconds(-1),packetId:Guid.NewGuid(),sequence:++seq,firstRecordId:seq*100),ct);
+        await Read("network");
+    }
 
     [Fact(Explicit = true)]
     public Task Workstation_volume_does_not_drive_dc_read() => Measure(2_500_000, 80_000);

@@ -91,12 +91,17 @@ public static class AttackPrecursors
     }
 
     public static IReadOnlyList<JsonObject> DetectEvents(IReadOnlyList<DetectionRow> rows,DateTimeOffset now,PrecursorPolicy? policy=null,IEnumerable<string>? agentServices=null)
+        => DetectEvents(rows, now, policy, agentServices, null);
+
+    internal static IReadOnlyList<JsonObject> DetectEvents(IReadOnlyList<DetectionRow> rows, DateTimeOffset now,
+        PrecursorPolicy? policy, IEnumerable<string>? agentServices, DcAuditEvents.Controller? controller)
     {
         policy??=new();policy.Validate();D.Require(rows.Count<=10000,"t109_source_window_truncated");var result=new SortedDictionary<string,JsonObject>(StringComparer.Ordinal);
         var windows = new HashSet<string>();
         foreach (var row in rows.Where(r => r.At <= now))
         {
             if (EventReason(row, policy, agentServices) is not { } match) continue;
+            if (match.Rule == DcAuditEvents.BackupKey && controller?.OwnRead(row) == true) continue;
             string? entity = null, episode = null;
             if (match.Rule == DcAuditEvents.NtlmV1)
             {

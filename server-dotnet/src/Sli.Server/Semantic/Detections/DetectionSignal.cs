@@ -146,7 +146,15 @@ public static class DetectionNative
             // Cleared-log identity comes only from LogFileCleared, never System/Channel or EventData.
             if(eid==104) fields.Remove("Channel");
             // The schema match is attested by the DC packet, never by native EventData.
-            if(eid==4662) fields.Remove("LapsAttributeGuid");
+            if (eid == 4662)
+            {
+                fields.Remove("LapsAttributeGuid");
+                fields.Remove("BackupKeyGuid");
+                fields.Remove("NativeComputer");
+                fields.Remove("DcSnapshot");
+                if (root.Elements(ns+"System").Count() == 1 && system.Elements(ns+"Computer").ToArray() is [var computer]
+                    && !computer.HasElements) fields["NativeComputer"] = computer.Value;
+            }
             if(eid is 104 or 1102&&root.Element(ns+"UserData") is {} userData) {
                 XNamespace log="http://manifests.microsoft.com/win/2004/08/windows/eventlog";
                 D.Require(userData.Elements().Count()==1&&userData.Element(log+"LogFileCleared") is not null,"detection_native_fields");

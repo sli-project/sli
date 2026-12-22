@@ -600,6 +600,40 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
         }
     }
     internal static IReadOnlyList<DetectionRow> FileRows(PasswordScope scope,IEnumerable<JsonObject> rows,string host)=>rows.Select(row=>new DetectionRow(new(scope with{CollectionScopeId=D.Text(row["collection_scope_id"])},"file_audit_observation",D.Text(row["native_id"]),D.Text(row["sha256"])),D.Time(row["occurred_at_utc"]),Host:host,Record:row["document"]!.AsObject())).ToArray();
+    internal static async Task<DcAuditEvents.Controller?> BackupKeyController(IDetectionSql sql, JsonObject source,
+        PasswordScope scope, IReadOnlyList<DetectionRow> rows, CancellationToken ct)
+    {
+        if (scope.PluginId != "sli.windows.ad-dc" || !Guid.TryParse(source.Text("agent_id"), out var agent)) return null;
+        var reads = rows.Where(r => r.EventId == 4662 && r.Get("DcSnapshot") != "").ToArray();
+        if (reads.Length == 0 || reads.Any(r => r.Get("DcSnapshot") != reads[0].Get("DcSnapshot"))) return null;
+        var ids = reads.Select(r => long.Parse(r.Ref.NativeId, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+        // Check the authenticated origin, including installation and generation.
+        // A matching network session may already have left the unseen T109 window.
+        var binding = await sql.Rows("""
+            select min(domain_id) as domain_id from public.semantic_event_source355
+            where time_created_utc between @first and @last and id=any(@ids) and event_id=4662
+              and source_origin-'agent_id'-'log_source_id'=@scope::jsonb
+              and source_origin->>'agent_id'=@agent
+            having count(distinct id)=cardinality(@ids) and count(distinct domain_id)=1
+               and count(distinct server_id)=1 and count(distinct log_source_id)=1
+               and not exists (
+                   select 1 from public.semantic_event_source355 l
+                   where l.event_id=4624 and l.source_origin->>'agent_id'=@agent
+                     and l.source_origin#>>'{source_instance_id}'=@scope::jsonb->>'source_instance_id'
+                     and l.source_origin-'agent_id'-'log_source_id'=@scope::jsonb
+                     and lower(l.event_data_json->>'TargetLogonId') ~ '^(0x0*3e7|0*999)$'
+                     and (l.event_data_json->>'LogonType' is distinct from '5'
+                         or coalesce(l.event_data_json->>'ClientAddress','-') not in ('','-','127.0.0.1','::1')
+                         or coalesce(l.event_data_json->>'SourceNetworkAddress','-') not in ('','-','127.0.0.1','::1')
+                         or coalesce(l.event_data_json->>'WorkstationName','-') not in ('','-')
+                         or coalesce(l.event_data_json->>'Workstation','-') not in ('','-')
+                         or coalesce(l.event_data_json->>'IpAddress','-') not in ('','-','127.0.0.1','::1')))
+            """, ct, ("ids", ids), ("scope", scope.Document), ("agent", agent.ToString()),
+            ("first", reads.Min(r => r.At)), ("last", reads.Max(r => r.At)));
+        return binding.Count == 1 ? DcAuditEvents.Controller.Resolve(reads[0].Get("DcSnapshot"),
+            D.Text(source["host_name"]), D.Text(source["config"]?["source_name"]), binding[0].Number("domain_id")) : null;
+    }
+
     internal static async Task<int> RunPrecursors(IDetectionSql sql,JsonObject source,DateTimeOffset now,CancellationToken ct)
     {
         var scope=PasswordScope.Read(source["scope"]);var policies=await sql.Rows("select public.read_t109_policy() as policy",ct);var policy=PrecursorPolicy.Read(policies.Single()["policy"]);var rows=await sql.Rows("select * from public.read_t109_native(@scope::jsonb)",ct,("scope",scope.Document));D.Require(rows.Count<=10000&&rows.Sum(r=>(long)CanonicalJson.Length(r))<=16777216,"t109_source_window_truncated");
@@ -617,7 +651,8 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             var events = DetectionNative.ParseEvents(scope, rows).Where(row => !WindowsOwnTasks.Match(row)).ToArray();
             var native = await ExcludeAgentUpdateStops(sql, scope, events,
                 now, policy, context?["agent"]?["collection_policy"], pendingStops, ct);
-            var detected = AttackPrecursors.DetectEvents(native,now,policy,services).ToList();
+            var controller = await BackupKeyController(sql, source, scope, native, ct);
+            var detected = AttackPrecursors.DetectEvents(native,now,policy,services,controller).ToList();
             foreach (var row in native.Where(r => r.EventId == 5156 && r.At <= now && scope.PluginId == "sli.windows.ad-dc"))
             {
                 var decision = (await sql.Rows("""
