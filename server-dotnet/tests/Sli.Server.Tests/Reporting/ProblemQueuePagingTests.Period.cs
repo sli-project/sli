@@ -37,17 +37,26 @@ public sealed partial class ProblemQueuePagingTests
     public async Task Period2_OldProblemsInWorkDeferredAndWithExpiredRiskStayInTheQueue()
     {
         await using var queue = await OldProblems.Start();
-        foreach (bool fold in new[] { false, true })
+        // 153 is stored as closed: only its expired accepted risk opens it again.
+        Assert.Equal("closed", Assert.Single(await Rows(queue.Owner, "select status from findings where id=153"))["status"]!.ToString());
+        async Task Check()
         {
-            foreach (var (view, id) in new[] { ("active", 151L), ("deferred", 152L), ("open", 153L), ("current", 151L), ("current", 153L) })
+            foreach (bool fold in new[] { false, true })
             {
-                var page = await queue.Read(view, fold);
-                Assert.Contains(id, Ids(page));
-                Assert.Equal(Ids(page).Length, Count(page, view));
+                foreach (var (view, id) in new[] { ("active", 151L), ("deferred", 152L), ("open", 153L), ("current", 151L), ("current", 153L) })
+                {
+                    var page = await queue.Read(view, fold);
+                    Assert.Contains(id, Ids(page));
+                    Assert.Equal(Ids(page).Length, Count(page, view));
+                }
+                var all = await queue.Read("all", fold);
+                foreach (long id in new[] { 150L, 151, 152, 153 }) Assert.Contains(id, Ids(all));
+                Assert.DoesNotContain(153L, Ids(await queue.Read("resolved", fold)));
             }
-            var all = await queue.Read("all", fold);
-            foreach (long id in new[] { 150L, 151, 152, 153 }) Assert.Contains(id, Ids(all));
         }
+        await Check();
+        await queue.ReadWithoutStoredRows();
+        await Check();
     }
 
     [Fact]
@@ -86,11 +95,75 @@ public sealed partial class ProblemQueuePagingTests
     }
 
     [Fact]
+    public async Task Period4_FoldedPasswordLineCountsOnlyTheAttemptsOfItsMembersActiveInThePeriod()
+    {
+        await using var queue = await OldProblems.Start();
+        // The object of a password problem is its source address, shown to a reader of technical fields.
+        queue.Fields = ["security", "identity_basic", "technical"];
+        // Two guessing problems from one address are one line. 160 failed today, 161 has been quiet for weeks.
+        await PostCollectionPostgres.Sql(queue.Owner, """
+            update findings set status='closed' where id not in (160,161);
+            update finding_event_copies337 set event_kind=4625,
+                method=jsonb_set(method,'{$principals,IpAddress}','"198.51.100.8"') where finding_id in (160,161);
+            update finding_event_copies337 set time_created_utc=now()-interval '20 days' where finding_id=161;
+            update findings set rule_code='semantic.qw.password-brute-force',target='password-object',
+                password_threshold_facts418=jsonb_build_object('version',1,'account','fixture-account-'||id,'account_count',1,
+                    'attempts',case id when 160 then 21 else 400 end,'addresses',jsonb_build_array('198.51.100.8'),
+                    'address_count',1,'password_success',false),
+                last_seen_utc=(now()-case id when 160 then interval '1 hour' else interval '20 days' end)::text
+                where id in (160,161);
+            """, TestContext.Current.CancellationToken);
+        var line = Assert.Single((await queue.Read("open", true))["items"]!.AsArray(), row => row!["id"]!.GetValue<long>() == 160);
+        Assert.Equal(421, line!["queue_attack"]!["event_count"]!.GetValue<long>());
+        foreach (bool stored in new[] { true, false })
+        {
+            if (!stored) await queue.ReadWithoutStoredRows();
+            foreach (bool fold in new[] { false, true })
+                foreach (var (days, events) in new[] { (1, 21L), (30, 421L) })
+                {
+                    var target = Assert.Single((await queue.Trend(fold, days))["top_objects"]!.AsArray(),
+                        row => row!["name"]!.ToString() == "198.51.100.8");
+                    Assert.Equal(events, target!["events"]!.GetValue<long>());
+                }
+        }
+    }
+
+    [Fact]
     public async Task Period5_OldProblemsOutsideRightsOrSuppressedStayHiddenAndUncounted()
     {
         await using var queue = await OldProblems.Start();
+        queue.Fields = ["security", "identity_basic", "technical"];
+        int[] hidden = [155, 211, 213];
+        string[] kinds = ["title", "actor", "target", "source"];
+        var secrets = hidden.SelectMany(id => kinds.Select(kind => $"hidden-{kind}-{id}")).ToArray();
+        await PostCollectionPostgres.Sql(queue.Owner, """
+            update findings set title='hidden-title-'||id,actor='hidden-actor-'||id,target='hidden-target-'||id,
+                source='hidden-source-'||id where id in (155,211,213);
+            """, TestContext.Current.CancellationToken);
         foreach (bool fold in new[] { false, true })
         {
+            // Everything the restricted reader receives: rows with their nested fields, counters, the chart,
+            // the top objects and the content of the cursor.
+            var responses = new List<string>();
+            foreach (string view in new[] { "all", "current", "open" })
+                responses.Add((await queue.Read(view, fold)).ToJsonString());
+            var first = await queue.Read("open", fold, limit: 2);
+            responses.Add(first.ToJsonString());
+            responses.Add(DecodeCursor(first["next_cursor"]!.ToString()));
+            var trend = await queue.Trend(fold);
+            Assert.NotEmpty(trend["top_objects"]!.AsArray());
+            responses.Add(trend.ToJsonString());
+            foreach (string response in responses)
+                foreach (string secret in secrets) Assert.DoesNotContain(secret, response);
+            // The same values do reach a reader who may see these problems.
+            string visible = (await queue.Read("open", fold, allDomains: true, suppressed: true)).ToJsonString();
+            // A row of this rule shows the actor and the target; its title comes from the rule, its source is not sent.
+            foreach (int id in hidden)
+            {
+                Assert.Contains($"hidden-actor-{id}", visible);
+                Assert.Contains($"hidden-target-{id}", visible);
+            }
+
             var scoped = await queue.Read("open", fold);
             foreach (long id in new[] { 155L, 211, 213 }) Assert.DoesNotContain(id, Ids(scoped));
             Assert.Equal(1, Severity(scoped, "critical"));
@@ -163,9 +236,7 @@ public sealed partial class ProblemQueuePagingTests
             return result;
         }
         var stored = await Snapshot();
-        // Without this view the reader takes the path that does not use the stored rows.
-        await PostCollectionPostgres.Sql(queue.Owner,
-            "alter view public.problem_queue_visible543 rename to problem_queue_visible543_hidden", TestContext.Current.CancellationToken);
+        await queue.ReadWithoutStoredRows();
         Assert.Equal(stored, await Snapshot());
     }
 
@@ -174,6 +245,12 @@ public sealed partial class ProblemQueuePagingTests
     private static long Severity(JsonObject page, string severity) =>
         page["items"]!.AsArray().LongCount(row => row!["severity"]!.ToString() == severity);
 
+    private static string DecodeCursor(string cursor)
+    {
+        string base64 = cursor.Replace('-', '+').Replace('_', '/');
+        return System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(base64.PadRight((base64.Length + 3) / 4 * 4, '=')));
+    }
+
     // The usual population of the queue with several problems whose last activity was ten days ago.
     private sealed class OldProblems : IAsyncDisposable
     {
@@ -181,6 +258,7 @@ public sealed partial class ProblemQueuePagingTests
         private readonly ProblemRepository repository;
         private long domain;
         internal NpgsqlConnection Owner { get; }
+        internal string[] Fields { get; set; } = ["security", "identity_basic"];
 
         private OldProblems(SqlPostgresFixture fixture, NpgsqlConnection owner)
         {
@@ -196,7 +274,7 @@ public sealed partial class ProblemQueuePagingTests
             await fixture.StartAsync(ct);
             var queue = new OldProblems(fixture, await fixture.Pg.OpenAsync(ct));
             await SeedPopulation(queue.Owner, ct);
-            // 150 open critical, 151 in work, 152 deferred, 153 with an expired accepted risk, 154 closed,
+            // 150 open critical, 151 in work, 152 deferred, 153 closed with an expired accepted risk, 154 closed,
             // 155 in another domain, 211 without a domain witness, 213 suppressed.
             await PostCollectionPostgres.Sql(queue.Owner, """
                 insert into domains(forest_id,fqdn) select forest_id,'other.example.test' from domains where fqdn='example.test';
@@ -209,7 +287,7 @@ public sealed partial class ProblemQueuePagingTests
                 update findings set severity='critical' where id in (150,155,211,213);
                 update findings set target='a-quiet-object' where id=150;
                 update findings set status='active' where id=151;
-                update findings set status='closed' where id=154;
+                update findings set status='closed' where id in (153,154);
                 insert into finding_queue_deferrals(finding_id,until_at) values (152,now()+interval '1 day');
                 insert into semantic_suppressions(semantic_type,scope_kind,scope_value,kind,finding_id,reason,responsible_user_id,
                     created_at,expires_at,created_by)
@@ -221,7 +299,7 @@ public sealed partial class ProblemQueuePagingTests
         }
 
         private ProblemAccess Access(bool allDomains) => ProblemLifecycleTests.Access("security.queue",
-            allDomains ? """{"kind":"all"}""" : $$"""{"kind":"domain","ids":[{{domain}}]}""", fields: ["security", "identity_basic"]);
+            allDomains ? """{"kind":"all"}""" : $$"""{"kind":"domain","ids":[{{domain}}]}""", fields: Fields);
 
         internal Task<JsonObject> Read(string view, bool fold, int days = 1, bool allDomains = false, bool suppressed = false,
             int limit = 250, string? cursor = null)
@@ -247,6 +325,10 @@ public sealed partial class ProblemQueuePagingTests
             return repository.TrendAsync(new HomeSummaryQuery("v5", null, "UTC", "custom", now, window, window, window, true)
                 { Section = "trend", FoldTrend = fold, Language = "en" }, Access(false), TestContext.Current.CancellationToken);
         }
+
+        // Without this view the reader takes the path that does not use the stored rows.
+        internal Task ReadWithoutStoredRows() => PostCollectionPostgres.Sql(Owner,
+            "alter view public.problem_queue_visible543 rename to problem_queue_visible543_hidden", TestContext.Current.CancellationToken);
 
         public async ValueTask DisposeAsync()
         {

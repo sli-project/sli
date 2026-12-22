@@ -56,8 +56,8 @@ public sealed partial class ProblemQueuePagingTests
             var objects = trend["top_objects"]!.AsArray();
             Assert.Equal("synthetic-object", objects[0]!["name"]!.ToString());
             Assert.DoesNotContain(objects, row => row!["name"]!.ToString() == "object-150");
-            // The folded line holds every unresolved repeat, also those quiet before the period.
-            Assert.Equal(folded ? 148L : 2L, objects[0]!["events"]!.GetValue<long>());
+            // The folded line holds 148 repeats, but only the events of the two active in the period count.
+            Assert.Equal(2L, objects[0]!["events"]!.GetValue<long>());
             if (!folded) Assert.Equal(2L, objects[0]!["count"]!.GetValue<long>());
             var buckets = trend["items"]!.AsArray();
             Assert.Equal(24, buckets.Count);
