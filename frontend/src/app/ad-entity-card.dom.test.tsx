@@ -45,6 +45,43 @@ const groupObject = (tab: string, items: Record<string, unknown>[] = []): V4Obje
   events_state: "available", has_more_events: false, actions: [], provenance: [], limitations: [],
 });
 
+it("opens a group on Important with its open problem and keeps Members available", async () => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([
+    { id: 12, title_text: "Open group problem", severity: "medium", last_seen_utc: eventTime },
+  ]));
+  const view = mount("ad_group", "", {}, groupObject("groups"));
+  await screen.findByRole("link", { name: "Open group problem" });
+  const important = screen.getByRole("tab", { name: t("entities.card.important") });
+  expect(screen.getAllByRole("tab")[0]).toBe(important);
+  expect(important.getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("tab", { name: t("entities.card.members") })).toBeTruthy();
+  for (const tab of ["important", "findings"]) {
+    view.open("properties");
+    view.open(tab);
+    expect(screen.getByRole("tab", { name: t("entities.card.important") }).getAttribute("aria-selected")).toBe("true");
+  }
+});
+
+it("opens a group without problems on Properties", async () => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([]));
+  mount("ad_group", "", {}, groupObject("groups"));
+  await waitFor(() => expect(screen.queryByRole("tab", { name: t("entities.card.important") })).toBeNull());
+  expect(screen.getByRole("tab", { name: t("entities.card.properties") }).getAttribute("aria-selected")).toBe("true");
+});
+
+it("offers retry on Important when group problems fail to load", async () => {
+  const data = vi.spyOn(api, "reportV2Data").mockImplementation(async (key) => {
+    if (key === "security.problems") throw new Error("unavailable");
+    return report([]);
+  });
+  mount("ad_group", "", {}, groupObject("groups"));
+  await screen.findByText(t("entities.card.problemsError"));
+  expect(screen.getByRole("tab", { name: t("entities.card.important") }).getAttribute("aria-selected")).toBe("true");
+  data.mockResolvedValue(report([]));
+  fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+  await waitFor(() => expect(screen.queryByRole("tab", { name: t("entities.card.important") })).toBeNull());
+});
+
 it("loads members on demand, retries failures and appends the next page", async () => {
   const member = { entity_type: "ad_user", membership_type: "direct", last_observed_at_utc: eventTime };
   const members = vi.spyOn(api, "groupMembers").mockRejectedValueOnce(new Error("unavailable"))

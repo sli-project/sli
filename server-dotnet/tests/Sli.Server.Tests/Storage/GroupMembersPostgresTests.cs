@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Net;
+using Microsoft.AspNetCore.TestHost;
+using Sli.Server.Tests.Entities;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
@@ -15,14 +18,8 @@ namespace Sli.Server.Tests.Storage;
 
 public sealed class GroupMembersPostgresTests(ITestOutputHelper output)
 {
-    [Fact]
-    public async Task Current_members_are_distinct_scoped_and_paged_independently_of_parents()
+    static async Task Seed(NpgsqlConnection db, CancellationToken ct)
     {
-        var ct = TestContext.Current.CancellationToken;
-        await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct);
-        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
-        await db.OpenAsync(ct);
         await PostCollectionPostgres.Sql(db, """
             insert into storage_v2_entity_type(value) values('ad_group'),('ad_user') on conflict do nothing;
             insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
@@ -53,10 +50,113 @@ public sealed class GroupMembersPostgresTests(ITestOutputHelper output)
             analyze ad_context_relation_versions;
             analyze entities_v2;
             """, ct);
+    }
+
+    static EntityReadStore Store(SqlPostgresFixture fixture)
+    {
         var config = new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string,string?> { ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user") }).Build();
+        return new EntityReadStore(new PostgresConnectionFactory(config));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Closed_boundary_preserves_the_remaining_members(bool reopen)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await db.OpenAsync(ct);
+        await Seed(db, ct);
+        await PostCollectionPostgres.Sql(db, """
+            update ad_context_relation_versions set valid_to_utc=now()
+            where target_entity_id=10002 and source_entity_id>20150;
+            """, ct);
+        using var host = await EntityReadEndpointTests.GroupHost(() => Store(fixture));
+        using var client = host.GetTestClient();
+        const string path = "https://localhost/api/v1/objects/entity/10002?view=members";
+        var first = await Page(client, path, ct);
+        Assert.Equal(150, EntityReader.Number(first, "total"));
+        Assert.Equal(Enumerable.Range(20001, 100).Select(n => (long)n), Ids(first));
+        var cursor = first["next_cursor"]!.GetValue<string>();
+        await using var close = new NpgsqlCommand("""
+            update ad_context_relation_versions set valid_to_utc=now() where id=@cursor
+            """, db);
+        close.Parameters.AddWithValue("cursor", long.Parse(cursor, System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal(1, await close.ExecuteNonQueryAsync(ct));
+        if (reopen)
+            await PostCollectionPostgres.Sql(db, """
+                insert into ad_context_relation_versions(relation_key,relation_kind,source_entity_id,target_entity_id,
+                    source_section,domain_id,valid_from_utc,last_observed_at_utc,content_sha256,attributes_json,source_run_id)
+                select relation_key,relation_kind,source_entity_id,target_entity_id,source_section,domain_id,
+                    now(),now(),content_sha256,attributes_json,source_run_id
+                from ad_context_relation_versions where target_entity_id=10002 and source_entity_id=20100;
+                """, ct);
+        var second = await Page(client, path + "&cursor=" + cursor, ct);
+        Assert.Equal(reopen ? 150 : 149, EntityReader.Number(second, "total"));
+        Assert.Equal(Enumerable.Range(20101, 50).Select(n => (long)n), Ids(second));
+        Assert.Null(second["next_cursor"]);
+    }
+
+    static IEnumerable<long> Ids(JsonObject page) =>
+        page["items"]!.AsArray().OfType<JsonObject>().Select(row => EntityReader.Number(row, "entity_id"));
+
+    static async Task<JsonObject> Page(HttpClient client, string path, CancellationToken ct)
+    {
+        using var response = await client.GetAsync(path, ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))!.AsObject();
+    }
+
+    [Fact]
+    public async Task Mixed_case_names_page_in_order_and_cursors_stay_scoped()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await db.OpenAsync(ct);
+        await Seed(db, ct);
+        await PostCollectionPostgres.Sql(db, """
+            update ad_context_relation_versions set valid_to_utc=now()
+            where target_entity_id=10002 and source_entity_id>20120;
+            update entities_v2 set display_name=(case when id%2=0 then 'user-' else 'USER-' end)
+                ||lpad((20121-id)::text,3,'0') where id between 20001 and 20120;
+            """, ct);
+        using var host = await EntityReadEndpointTests.GroupHost(() => Store(fixture));
+        using var client = host.GetTestClient();
+        const string path = "https://localhost/api/v1/objects/entity/10002?view=members";
+        var first = await Page(client, path, ct);
+        var cursor = first["next_cursor"]!.ToString();
+        var second = await Page(client, path + "&cursor=" + cursor, ct);
+        Assert.Equal(Enumerable.Range(20001, 120).Reverse().Select(n => (long)n), Ids(first).Concat(Ids(second)));
+        Assert.Null(second["next_cursor"]);
+
+        await using var hidden = new NpgsqlCommand("""
+            select id from ad_context_relation_versions where target_entity_id=10001 and source_section='privileged_membership'
+            """, db);
+        var hiddenId = (await hidden.ExecuteScalarAsync(ct))!.ToString();
+        foreach (var invalid in new[] { cursor, hiddenId, "9223372036854775807" })
+        {
+            using var response = await client.GetAsync("https://localhost/api/v1/objects/entity/10001?view=members&cursor=" + invalid, ct);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Contains("invalid_entity_cursor", await response.Content.ReadAsStringAsync(ct));
+        }
+    }
+
+    [Fact]
+    public async Task Current_members_are_distinct_scoped_and_paged_independently_of_parents()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await db.OpenAsync(ct);
+        await Seed(db, ct);
+        await using var store = Store(fixture);
         using var host = new HostBuilder().UseContentRoot(PostCollectionPostgres.Repository()).Build();
-        await using var store = new EntityReadStore(new PostgresConnectionFactory(config));
         var directory = new EntityDirectoryReader(store, host.Services.GetRequiredService<IHostEnvironment>());
         var reader = new EntityReader(store, directory, host.Services);
         CapabilityDecisionSet caps = new(false, new HashSet<string> { "objects.view", "objects.privileges",

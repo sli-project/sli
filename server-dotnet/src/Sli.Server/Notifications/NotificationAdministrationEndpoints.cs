@@ -58,7 +58,8 @@ public static class NotificationAdministrationEndpoints
             var failure = services.GetRequiredService<TransportGate>().CheckTransport(context);
             if (failure is not null) { await DomainHttp.WriteFailureAsync(context, failure, ct); return; }
             var policy = services.GetRequiredService<AuthRequestPolicy>();
-            if (mutation && !policy.OriginAllowed(context, policy.Resolve(context))) throw new NotificationException("cross_origin_request_rejected", 403);
+            var identity = policy.Resolve(context);
+            if (mutation && !policy.OriginAllowed(context, identity)) throw new NotificationException("cross_origin_request_rejected", 403);
             Principal principal;
             if (policy.AuthRequired)
             {
@@ -74,6 +75,7 @@ public static class NotificationAdministrationEndpoints
                     throw new NotificationException("operator_token_required", 401);
                 principal = new("", 0, "operator");
             }
+            if (mutation) principal = principal with { JournalAddress = identity.Address };
             var facts = await services.GetRequiredService<IAccessFactsRepository>().LoadAsync(principal, ct);
             var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
             if (!mutation)

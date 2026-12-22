@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
+using Sli.Server.Access.Administration;
 using Npgsql;
 using Sli.Server.Auth;
 using Sli.Server.Infrastructure;
@@ -22,6 +24,102 @@ public sealed class NotificationRulePostgresTests
         => new NotificationAdministrationRepository(new Factory(fixture), new NotificationRecipientsStub()).RulesAsync(
             new Principal("session", 1, "admin", "platform-owner"), action, body?.DeepClone().AsObject(),
             ProblemLifecycleTests.Access("security.queue"), true, "en", TestContext.Current.CancellationToken);
+
+    [Fact]
+    public async Task Journal_resolves_one_page_in_the_requested_language_within_the_readers_domains()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await TelegramUpdatePostgresTests.SeedAlertAsync(fixture, new(
+            Guid.NewGuid(), Guid.NewGuid(), 1, "test_problem", Guid.NewGuid(), 1, 1, Guid.NewGuid(), DateTime.UtcNow, null, "live", 0), ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            update findings set rule_code='semantic.security.dc_scheduled_task_created',title='Stored title' where id=42;
+            insert into action_journal673(actor_kind,actor_name,section,action,object_kind,object_key,object_name,result)
+            select 'user','admin','problems','problem_decision','problem','42','Stored title','done'
+            from generate_series(1,49);
+            """, ct);
+        var service = new AccessReadService(new Factory(fixture));
+        var access = ProblemLifecycleTests.Access("security.queue");
+        await new ProblemRepository(new Factory(fixture), TimeProvider.System).QueueDecisionAsync(
+            new([42], "active", null, false, null, null, null), access, new("session", 1, "admin", "platform-owner"), ct);
+        async Task<JsonArray> Page(string language, ProblemAccess reader) =>
+            (await service.JournalAsync(DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddMinutes(1),
+                0, [], "problems", "", "", ct, reader.Decision, language))["items"]!.AsArray();
+
+        using var scope = new Activity("journal-page").Start();
+        int queries = 0;
+        using var listener = new ActivityListener {
+            ShouldListenTo = source => source.Name == "Npgsql",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStarted = activity => {
+                if (activity.TraceId == scope.TraceId && activity.Kind == ActivityKind.Client)
+                    Interlocked.Increment(ref queries);
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
+        // Include the same connection setup and fixture ownership checks in both measurements.
+        var denied = await Page("ru", ProblemLifecycleTests.Access("watch.registry"));
+        Assert.All(denied, row => Assert.Equal("Stored title", row!["object_name"]!.ToString()));
+        int baseline = Interlocked.Exchange(ref queries, 0);
+        var rows = await Page("ru", access);
+        Assert.Equal(50, rows.Count);
+        Assert.All(rows, row => Assert.Equal("На контроллере домена появилась новая задача", row!["object_name"]!.ToString()));
+        Assert.Equal(baseline + 1, queries);
+        Assert.All(await Page("en", access), row => Assert.Equal("New scheduled task on a domain controller", row!["object_name"]!.ToString()));
+        var restricted = ProblemLifecycleTests.Access("security.queue", """{"kind":"domain","ids":[99999]}""");
+        Assert.All(await Page("ru", restricted), row => Assert.Equal("Stored title", row!["object_name"]!.ToString()));
+        await PostCollectionPostgres.Sql(db, """
+            insert into action_journal673(actor_kind,actor_name,section,action,object_kind,object_key,object_name,result)
+            values('user','admin','problems','problem_decision','problem','99999','Deleted finding','done')
+            """, ct);
+        Assert.Equal("Deleted finding", (await Page("ru", access))[0]!["object_name"]!.ToString());
+    }
+
+    [Fact]
+    public async Task Journal_records_request_addresses_from_mutation_endpoints()
+    {
+        const string address = "192.0.2.45";
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var job = await TelegramUpdatePostgresTests.SeedAlertAsync(fixture, new(
+            Guid.NewGuid(), Guid.NewGuid(), 1, "test_problem", Guid.NewGuid(), 1, 1, Guid.NewGuid(), DateTime.UtcNow, null, "live", 0), ct);
+        var factory = new Factory(fixture);
+        await using var problems = await ProblemEndpointTests.Fixture.Start(
+            repository: new ProblemRepository(factory, TimeProvider.System), address: address);
+        Assert.Equal(200, (await problems.Send("POST", "/api/findings/queue-decisions", """{"ids":[42],"state":"active"}""")).Status);
+        Assert.Equal(200, (await problems.Send("POST", "/api/findings/42/status", """{"status":"review","note":"Checking"}""")).Status);
+
+        var repository = new NotificationAdministrationRepository(factory, new NotificationRecipientsStub());
+        await using var notifications = new NotificationHarness {
+            DatabaseRepository = repository, Address = address, Principal = new("session", 1, "admin", "platform-owner")
+        };
+        async Task Post(string path, string body)
+        {
+            using var response = await notifications.Request("POST", path, body);
+            Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(ct));
+        }
+        await Post(NotificationAdministrationEndpoints.Rules + "/templates",
+            """{"kind":"default","language":"en","body":"Updated {object}"}""");
+        var smtp = (await repository.ChannelsAsync(ct)).OfType<JsonObject>().Single(x => x["kind"]!.ToString() == "smtp");
+        await Post(NotificationAdministrationEndpoints.Channels + "/smtp", new JsonObject {
+            ["enabled"] = !smtp["enabled"]!.GetValue<bool>(), ["tls_mode"] = "tls",
+            ["revision"] = smtp["revision"]!.DeepClone(), ["secret_ref"] = "SLI_NOTIFY_SMTP_PASSWORD"
+        }.ToJsonString());
+        await Post($"{NotificationAdministrationEndpoints.Subscriptions}/{job.Subscription}/test",
+            new JsonObject { ["problem_id"] = Guid.NewGuid().ToString() }.ToJsonString());
+        await Post(NotificationAdministrationEndpoints.Rules, Rule().ToJsonString());
+        await using var db = await factory.OpenAsync(ct);
+        await using var command = new NpgsqlCommand("select action from action_journal673 where ip=@ip order by id", db);
+        command.Parameters.AddWithValue("ip", address);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var actions = new List<string>();
+        while (await reader.ReadAsync(ct)) actions.Add(reader.GetString(0));
+        Assert.Equal(["problem_decision", "problem_decision", "notification_template_saved",
+            "notification_channel_update", "notification_test", "notification_subscription_update"], actions);
+    }
 
     [Theory]
     [InlineData("queue", "problems", "problem_decision", "Synthetic finding")]

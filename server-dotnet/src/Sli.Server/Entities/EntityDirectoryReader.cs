@@ -146,11 +146,12 @@ public sealed class EntityDirectoryReader(IEntityReadStore store, IHostEnvironme
         return Allows("objects.groups") ? false : null;
     }
 
-    const string VisibleMembers = """
+    const string MemberRelations = """
         from ad_context_relation_versions
-        where target_entity_id=@id and valid_to_utc is null and relation_kind='member_of'
+        where target_entity_id=@id and relation_kind='member_of'
           and (@privileged or source_section <> 'privileged_membership')
         """;
+    const string VisibleMembers = MemberRelations + " and valid_to_utc is null";
 
     async Task<long> Total(int id, bool privileged, CancellationToken ct)
     {
@@ -173,7 +174,8 @@ public sealed class EntityDirectoryReader(IEntityReadStore store, IHostEnvironme
         string boundary = "";
         if (after > 0)
         {
-            var anchor = await store.ReadAsync("select source_entity_id " + VisibleMembers + " and id=@after", args, 5, ct);
+            // The relation may have closed since the previous page, but still identifies its sort boundary.
+            var anchor = await store.ReadAsync("select source_entity_id " + MemberRelations + " and id=@after", args, 5, ct);
             if (anchor.Count != 1) throw new EntityInputException("invalid_entity_cursor");
             args["anchor"] = EntityReader.Number(anchor[0]!.AsObject(), "source_entity_id");
             boundary = "where (lower(e.display_name), e.id) > (select lower(display_name), id from entities_v2 where id=@anchor)";

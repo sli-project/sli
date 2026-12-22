@@ -130,7 +130,10 @@ public sealed class EntityReadEndpointTests
         }
         public Task<JsonObject> RelationsAsync(long id, Func<long, CancellationToken, Task<bool>> admitted, CancellationToken ct) => throw new NotSupportedException();
     }
-    static async Task<IHost> Host(Store store, AccessFacts? facts = null, string role = "viewer", bool authenticated = true, EventReads? eventReads = null, string? contentRoot = null)
+    internal static Task<IHost> GroupHost(Func<IEntityReadStore> createStore) =>
+        Host(null, Facts(["objects.view", "objects.groups", "field.identity_basic", "field.technical"]), createStore: createStore);
+
+    static async Task<IHost> Host(Store? store, AccessFacts? facts = null, string role = "viewer", bool authenticated = true, EventReads? eventReads = null, string? contentRoot = null, Func<IEntityReadStore>? createStore = null)
     {
         // Resource checks are exercised here; real SQL/ACLs are covered by EntityShortReadsPostgresTests.
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Sli:AuthRequired"] = "true", ["Sli:Storage:ShortEventReads"] = "false" }).Build();
@@ -138,7 +141,7 @@ public sealed class EntityReadEndpointTests
         {
             services.AddRouting(); services.AddLogging(); services.AddSingleton<IConfiguration>(config); services.AddSingleton(new AuthRequestPolicy(config)); services.AddSingleton(new TransportGate(config));
             services.AddSingleton<IPrincipalAuthenticator>(new Auth(role, authenticated)); services.AddSingleton<IAccessFactsRepository>(new FactsReader(facts ?? Facts(role: role)));
-            services.AddSingleton<IEntityReadStore>(store); services.AddEntityReads();
+            services.AddScoped<IEntityReadStore>(_ => createStore?.Invoke() ?? store!); services.AddEntityReads();
             services.AddSingleton<IEventReadService>(eventReads ?? new EventReads());
         }).Configure(app => { app.UseRouting(); app.UseEndpoints(e => e.MapEntityReads()); })).StartAsync(TestContext.Current.CancellationToken);
     }

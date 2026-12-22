@@ -199,7 +199,7 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   const isGroup = entity.type === "ad_group" || entity.type === "group";
   const members = isGroup && object?.tabs.some((tab) => tab.available && (tab.id === "groups" || tab.id === "privileges"));
   const items = [
-    ...(!isGroup && showImportant ? [{ key: "important", label: t("entities.card.important") }] : []),
+    ...(showImportant ? [{ key: "important", label: t("entities.card.important") }] : []),
     { key: "properties", label: t("entities.card.properties") },
     ...(scope && user && allowInventory ? [{ key: "activity", label: t("reports.ad.users.card.activity") }] : []),
     ...(members ? [{ key: "members", label: t("entities.card.members") }] : []),
