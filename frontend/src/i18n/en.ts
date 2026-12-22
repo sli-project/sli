@@ -6070,6 +6070,7 @@ export const en: Record<MessageKey, string> = {
   "reports.ad.users.card.period": "For the period",
   "reports.ad.users.card.daily_logons": "Logons by day",
   "reports.ad.users.card.logons_per_day": "Logons per day",
+  "reports.ad.users.card.source_logon_event": "from a logon event",
   "reports.ad.users.card.source_event": "Security event log",
   "reports.ad.users.card.open_account": "Open account",
   "reports.ad.users.card.activity_error": "Could not load account activity.",

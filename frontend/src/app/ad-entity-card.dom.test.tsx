@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { api, type EntityWorkspaceDetail } from "../api/client";
 import type { ReportResultDto } from "../api/report-v2-types";
 import { buildChartOption } from "../design-system/Chart";
-import { t } from "../i18n";
+import { localeRuntime, setLocale, t } from "../i18n";
 import { TimeZoneContext } from "../shared/time-zone";
 import { AdEntityCard } from "./ad-entity-card";
 
@@ -70,6 +70,25 @@ it("scopes the counts by object and opens the failed checks that were counted", 
   expect(screen.queryByText("Example open problem")).toBeNull();
   expect(screen.getByText("Example failed check")).toBeTruthy();
   expect(data.mock.calls.find(([, params]) => params.get("tab") === "checks")?.[1].get("entity_id")).toBe("7");
+});
+
+it.each([
+  ["en", "from a logon event"],
+  ["ru", "по событию входа"],
+] as const)("labels the latest activity from a logon event in %s", async (locale, label) => {
+  vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+  setLocale(locale);
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([]));
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(report([{
+    activity_at: eventTime, activity_source: "windows_logon_event",
+  }]));
+  try {
+    mount("ad_user", "properties");
+    const activity = await screen.findByText(new RegExp(label));
+    expect(activity.textContent).toContain(locale === "en" ? "3:26:00 AM" : "03:26:00");
+  } finally {
+    setLocale("ru");
+  }
 });
 
 it("shows one latest activity with its source and formats repetitions in the app time zone", async () => {

@@ -78,6 +78,7 @@ export function UserStateMark({ enabled }: { enabled: boolean }) {
 }
 
 export function userActivitySource(value: unknown): string | null {
+  if (value === "windows_logon_event") return t("reports.ad.users.card.source_logon_event");
   if (value === "windows_event") return t("reports.ad.users.card.source_event");
   if (text(value)?.startsWith("partial lastLogon")) return t("reports.ad.users.card.source_dc_partial");
   if (value === "domain_controllers" || text(value)?.includes("lastLogon across")) return t("reports.ad.users.card.source_dc");
