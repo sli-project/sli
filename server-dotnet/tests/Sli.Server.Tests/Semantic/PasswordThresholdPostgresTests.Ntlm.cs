@@ -340,6 +340,54 @@ public sealed partial class PasswordThresholdPostgresTests
     }
 
     [Theory]
+    [InlineData("0x0", 10)]
+    [InlineData(null, 10)]
+    [InlineData("0xc000006a", 19)]
+    public async Task Ntlm_live_continuity_depends_on_the_first_new_failure(string? status, int expected)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var start = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-4));
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        int sequence = 0;
+        async Task Import(int minute, int index, int count, string status = "0xc000006a")
+        {
+            sequence++;
+            var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                registered: sequence == 1 ? null : (agent, agent, 900001, 1), packetId: Guid.NewGuid(),
+                sequence: sequence, firstRecordId: 20 * sequence, eventKinds: Enumerable.Repeat(4776, count).ToArray(),
+                nativeAccounts: Enumerable.Range(index, count).Select(i => $"fixture-{i}").ToArray(),
+                nativeWorkstations: Enumerable.Repeat("WS-01", count).ToArray(),
+                nativeAddresses: Enumerable.Repeat("-", count).ToArray(),
+                nativeCredentialStatus: status, occurredAt: start.AddMinutes(minute));
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, packet, ct);
+        }
+        await Import(0, 1, 10);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        var scope = await Scope(worker, ct);
+        // Admit the policy before the live lane sees its first event.
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(-1), ct);
+        async Task Check(DateTimeOffset at, int attempts)
+        {
+            int jobs = await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray, at, ct, live: true);
+            await Publish(runtime, worker, jobs, ct);
+            var facts = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct)).Facts;
+            Assert.Equal(start, D.Time(facts["first"]));
+            Assert.Equal(attempts, facts.Number("attempts"));
+            Assert.Equal(attempts, facts.Number("account_count"));
+        }
+        await Check(start.AddMinutes(1), 10);
+        // Leave history behind and process both sides of the boundary in one live pass.
+        if (status is not null) await Import(1439, 11, 1, status);
+        await Import(1441, 12, 8);
+        await Check(start.AddMinutes(1442), expected);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]

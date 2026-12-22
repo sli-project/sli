@@ -24,6 +24,9 @@ internal static partial class PasswordAttacks
     private static bool Ongoing(Episode? prior, DateTimeOffset latest) =>
         prior is { ClosedAt: null } && latest - prior.LastFailure <= SlowWindow;
 
+    private static DateTimeOffset? EarliestFailure(IEnumerable<DetectionRow> added) =>
+        added.Where(IsNtlmSprayFailure).Min(r => (DateTimeOffset?)r.At);
+
     private static bool Continues(SprayContinuity? opening, DateTimeOffset earliest) =>
         opening is not null && earliest - opening.LastFailure <= SlowWindow;
 
@@ -60,10 +63,10 @@ internal static partial class PasswordAttacks
             {
                 if (failures.Length == 0) continue;
                 var opening = openings?.GetValueOrDefault(entity);
-                var earliest = added.Min(r => r.At);
-                if (Continues(opening, earliest))
+                if (EarliestFailure(added) is { } earliest && Continues(opening, earliest))
                 {
-                    if (opening!.First < earliest - SlowWindow) window["lo"] = D.Stamp(opening.First);
+                    var lo = earliest - SlowWindow;
+                    window["lo"] = D.Stamp(opening!.First < lo ? opening.First : lo);
                 }
                 else if (failures[^1].At - failures[0].At <= TimeSpan.FromSeconds(policy.WindowSeconds) &&
                     failures.Select(r => TargetName(r.Get("TargetUserName"))).OfType<string>()
@@ -210,7 +213,8 @@ internal static partial class PasswordAttacks
             var opening = openings?.GetValueOrDefault(entity);
             var added = checks.Where(e => e.New).ToArray();
             Episode? episode = null;
-            if (added.Length > 0 && Continues(opening, added[0].Row.At) && !Ongoing(prior, added[^1].Row.At))
+            if (EarliestFailure(added.Select(e => e.Row)) is { } earliest && Continues(opening, earliest) &&
+                !Ongoing(prior, added[^1].Row.At))
             {
                 // Late history cannot supply the prefix of this live episode.
                 failures = failures.Where(e => e.Row.At >= opening!.First).ToArray();

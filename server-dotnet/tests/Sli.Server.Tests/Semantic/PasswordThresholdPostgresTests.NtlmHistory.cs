@@ -291,14 +291,46 @@ public sealed partial class PasswordThresholdPostgresTests
                 'fixture-'||(g%20),'synthetic','0xc0000064',4776,
                 case when g>1 and g<=@others+1 then 'other-'||(g%100) else 'WS-01' end
             from (select method from event_hot where method#>>'{$origin,source_instance_id}'=@instance limit 1) h
-            cross join generate_series(1::bigint,@total) g;
+            cross join generate_series(1::bigint,@total) g
+            where (g>1 and g<=@others+1)=@foreign_only;
             analyze failed_logon_spray_inputs555;
             """, owner) { CommandTimeout = 0 };
         seed.Parameters.AddWithValue("at", start);
         seed.Parameters.AddWithValue("total", attempts - 10 + unrelated);
         seed.Parameters.AddWithValue("others", unrelated);
         seed.Parameters.AddWithValue("instance", scope.SourceInstanceId);
+        seed.Parameters.AddWithValue("foreign_only", false);
         await seed.ExecuteNonQueryAsync(ct);
+        if (unrelated > 0)
+        {
+            await using var tx = await worker.BeginTransactionAsync(ct);
+            var sql = new DetectionSql(worker, tx);
+            var groups = new JsonArray(new JsonObject { ["domain"] = 1, ["host"] = "ws-01",
+                ["lo"] = D.Stamp(start), ["hi"] = D.Stamp(start.AddHours(30)) });
+            await using var reads = new NpgsqlCommand("""
+                select sum(seq_tup_read + idx_tup_fetch)::bigint
+                from pg_stat_xact_all_tables
+                where relid in (select relid from pg_partition_tree('public.event_hot')
+                                union select relid from pg_partition_tree('public.failed_logon_spray_inputs555'))
+                """, worker, tx);
+            async Task<long> MeasureReads()
+            {
+                long before = (long)(await reads.ExecuteScalarAsync(ct))!;
+                var page = (await sql.Rows("select public.ntlm_history620(@s,@groups,3000000,true,'[]') as page", ct,
+                    ("s", scope.Document), ("groups", groups))).Single()["page"]!;
+                long delta = (long)(await reads.ExecuteScalarAsync(ct))! - before;
+                Assert.Null(page["resume"]);
+                Assert.Equal(attempts, page["keys"]!.AsArray().Count);
+                output.WriteLine($"NTLM history read {delta} rows");
+                return delta;
+            }
+            long own = await MeasureReads();
+            seed.Parameters["foreign_only"].Value = true;
+            await seed.ExecuteNonQueryAsync(ct);
+            long mixed = await MeasureReads();
+            Assert.Equal(attempts, own);
+            Assert.InRange(mixed, own, 2 * own);
+        }
         await Publish(runtime, worker, await Poll(15), ct);
         int polls = 0, jobs;
         var watch = Stopwatch.StartNew();
@@ -318,14 +350,5 @@ public sealed partial class PasswordThresholdPostgresTests
         await Publish(runtime, worker, jobs, ct);
         var finding = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
         Assert.Equal(attempts, finding.Facts.Number("attempts"));
-        if (unrelated == 0) return;
-        await using var tx = await worker.BeginTransactionAsync(ct);
-        var sql = new DetectionSql(worker, tx);
-        var groups = new JsonArray(new JsonObject { ["domain"] = 1, ["host"] = "ws-01",
-            ["lo"] = D.Stamp(start), ["hi"] = D.Stamp(start.AddHours(30)) });
-        var page = (await sql.Rows("select public.ntlm_history620(@s,@groups,3000000,true,'[]') as page", ct,
-            ("s", scope.Document), ("groups", groups))).Single()["page"]!;
-        Assert.Null(page["resume"]);
-        Assert.Equal(attempts, page["keys"]!.AsArray().Count);
     }
 }
