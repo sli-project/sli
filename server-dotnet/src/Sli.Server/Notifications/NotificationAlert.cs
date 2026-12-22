@@ -161,6 +161,32 @@ internal static class NotificationAlert
             domain.Parameters.AddWithValue("domains", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint, (object?)domains ?? DBNull.Value);
             if (await domain.ExecuteScalarAsync(ct) is not true) throw new UnauthorizedAccessException();
         }
+        // Only names are added here: a problem without them goes with the general text, never blocked.
+        if (rule == "semantic.qw.file-ransom" && access is not null)
+        {
+            long[]? domains = null;
+            bool allowed = true;
+            try { domains = access.Scope("security.queue").Domains(); }
+            catch (ProblemException) { allowed = false; }
+            if (allowed)
+            {
+                await using var names = new NpgsqlCommand(
+                    "select public.notification_file_ransom_facts_714(@job,@lease,@domains,@identity,@technical)", db, tx);
+                names.Parameters.AddWithValue("job", job.Id);
+                names.Parameters.AddWithValue("lease", job.Lease);
+                names.Parameters.AddWithValue("domains", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint, (object?)domains ?? DBNull.Value);
+                names.Parameters.AddWithValue("identity", access.Fields("identity_basic"));
+                names.Parameters.AddWithValue("technical", access.Fields("technical"));
+                if (await names.ExecuteScalarAsync(ct) is string payload)
+                {
+                    var facts = JsonNode.Parse(payload)!.AsObject();
+                    finding["computer"] = facts["computer"]?.DeepClone();
+                    facts.Remove("computer");
+                    if (ProblemJson.Text(finding["actor"]).Length == 0) finding["actor"] = facts["actor"]?.DeepClone();
+                    finding["file_ransom_facts"] = facts;
+                }
+            }
+        }
         return (finding, zone, job.Resumed);
     }
 }

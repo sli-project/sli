@@ -108,7 +108,8 @@ public sealed partial class TelegramUpdatePostgresTests
         await fixture.Pg.ApplyFileAsync(migration, null, Ct);
     }
 
-    internal static async Task<NotificationJob> SeedAlertAsync(SqlPostgresFixture fixture, NotificationJob test, CancellationToken ct)
+    internal static async Task<NotificationJob> SeedAlertAsync(SqlPostgresFixture fixture, NotificationJob test, CancellationToken ct,
+        long finding = 42)
     {
         var problem = test with { Kind = "semantic_finding", Severity = "high" };
         await using var db = await fixture.Pg.OpenAsync(ct);
@@ -116,10 +117,10 @@ public sealed partial class TelegramUpdatePostgresTests
             insert into public.platform_settings(key,value,updated_by) values('server.timezone','Asia/Bangkok','synthetic')
                 on conflict(key) do update set value=excluded.value;
             insert into findings(id,fingerprint,rule_code,title,status,severity,source,actor,target,evidence_count,first_seen_utc,last_seen_utc)
-                values(42,'semantic:'||repeat('a',64),'semantic.qw.password-brute-force','Synthetic finding','new','high',
+                values(@finding,'semantic:'||repeat('a',64),'semantic.qw.password-brute-force','Synthetic finding','new','high',
                     'semantic-production','synthetic-actor','Administrator',1,'2026-11-21T20:00:15Z','2026-11-21T20:00:15Z');
             insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields,source_sha256,evidence_role)
-                select 42,1,'2026-11-21T20:00:15Z',4625,id,'Administrator','dc01.example.test',
+                select @finding,1,'2026-11-21T20:00:15Z',4625,id,'Administrator','dc01.example.test',
                     '{"$principals":{"TargetUserName":"Administrator","IpAddress":"192.0.2.10"}}',
                     '{}','{}',sha256('synthetic event'::bytea),'primary' from domains where fqdn='example.test';
             insert into semantic_security_scenarios(scenario_id,scenario_kind,result_class,identity_key,scenario_key,partition_key,
@@ -138,7 +139,7 @@ public sealed partial class TelegramUpdatePostgresTests
                     display_score,hard_critical,confidence,confidence_score,coverage_status,evaluation_ms)
                 values(@object,@object,'enabled','high',1,1,false,'low',1,'unknown',1);
             insert into semantic_finding_publications(scenario_id,finding_id,first_job_id,finding_fingerprint,published_evidence_count)
-                values(@object,42,@object,'semantic:'||repeat('a',64),1);
+                values(@object,@finding,@object,'semantic:'||repeat('a',64),1);
             insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
                 values(@subscription,1,1,'telegram',true);
             insert into notification_outbox(id,subscription_id,subscription_revision,object_kind,object_id,recipient_user_id,
@@ -146,6 +147,7 @@ public sealed partial class TelegramUpdatePostgresTests
                 values(@job,@subscription,1,'semantic_finding',@object,1,'telegram','sending',@lease,now()+interval '1 minute','high',@object);
             """, db);
         seed.Parameters.AddWithValue("object", problem.ObjectId);
+        seed.Parameters.AddWithValue("finding", finding);
         seed.Parameters.AddWithValue("subscription", problem.Subscription);
         seed.Parameters.AddWithValue("job", problem.Id);
         seed.Parameters.AddWithValue("lease", problem.Lease);

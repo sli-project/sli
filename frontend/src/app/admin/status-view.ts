@@ -199,7 +199,7 @@ const auditCategories = {
   filtering_platform_connection: "object",
 } as const;
 
-const auditOrder = new Map([...Object.keys(auditCategories), "powershell_script_block", "replication_rights_sacl",
+const auditOrder = new Map([...Object.keys(auditCategories), "process_command_line", "powershell_script_block", "replication_rights_sacl",
   "dpapi_backup_key_sacl", "adws_connections"].map((key, index) => [key, index]));
 
 export function statusAuditChecks(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[]) {
@@ -212,6 +212,7 @@ export function statusAuditChecks(health: AgentCollectionHealth | null | undefin
     const required = requirements.filter(missingAuditSetting);
     const issues = agent.audit_plan_issues ?? [];
     const rules = new Map<string, string>();
+    const partial = new Set<string>();
     const settings = new Map<string, { cause: string; rules: Set<string> }>();
     function add(key: string, cause?: string, rule?: string) {
       if (!settings.has(key)) {
@@ -223,6 +224,7 @@ export function statusAuditChecks(health: AgentCollectionHealth | null | undefin
     }
     for (const gap of agent.dc_detection_gaps ?? []) {
       if (!gap.missing.length) continue;
+      if (gap.partial) partial.add(gap.rule);
       rules.set(gap.rule, detectionName(gap.rule));
       for (const input of gap.missing) add(input.name, input.cause, gap.rule);
     }
@@ -237,7 +239,7 @@ export function statusAuditChecks(health: AgentCollectionHealth | null | undefin
     for (const issue of issues) add(issue.name, issue.state);
     if (!settings.size) return [];
 
-    const detections = [...rules.values()];
+    const detections = [...rules].filter(([id]) => !partial.has(id)).map(([, label]) => label);
     const ordered = [...settings].sort(([a], [b]) => (auditOrder.get(a) ?? auditOrder.size) - (auditOrder.get(b) ?? auditOrder.size));
     const entries = ordered.map(([key, item]) => {
       const row = requirements.find(value => value.subcategory === key);

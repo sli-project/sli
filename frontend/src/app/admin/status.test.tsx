@@ -1286,30 +1286,31 @@ function auditFixture(): typeof agent {
     failure: ["system_integrity", "detailed_directory_service_replication", "other_policy_change"].includes(subcategory),
     actual_success: false, actual_failure: false,
   }));
-  const gap = (rule: string, ...names: string[]) => ({ rule, missing: names.map(name =>
-    ({ name, event_id: 1, cause: required.some(row => row.subcategory === name) ? "managed_by_gpo" : "missing" })) });
+  const gap = (rule: string, ...names: string[]) => ({ rule,
+    partial: ["dc-printnightmare", "qw.agent-tamper", "qw.agent-silenced"].includes(rule), missing: names.map(name =>
+    ({ name, event_id: name.startsWith("process_") ? 4688 : 1, cause: required.some(row => row.subcategory === name) ? "managed_by_gpo" : "missing" })) });
   return { ...agent, windows_audit: { policy_revision: 1, reported_at: "2026-12-22T00:20:00Z", management_state: "blocked",
-    command_line_enabled: null, families: { domain_controller: { state: "missing", required, non_security_channels: [] } } },
+    command_line_enabled: false, families: { domain_controller: { state: "missing", required, non_security_channels: [] } } },
     dc_detection_gaps: [
       gap("dc-adws-client", "adws_connections"), gap("dc-dpapi-backup-key", "dpapi_backup_key_sacl"),
       gap("dc-printnightmare", "Microsoft-Windows-PrintService/Admin"), gap("dcsync", "replication_rights_sacl"),
       gap("dc-audit-loss", "system_integrity"), gap("dc-audit-recovery", "system_integrity"),
       gap("dc-time-changed", "security_state_change"),
       ...["qw.ransom-precursor", "qw.agent-tamper", "qw.agent-silenced"].map(rule =>
-        gap(rule, "process_creation", "powershell_script_block")),
+        gap(rule, "process_creation", "process_command_line", "powershell_script_block")),
     ], audit_plan_issues: required.map(row => ({ group: "processes", name: row.subcategory, state: row.state })) };
 }
 
-it.each(["en", "ru"] as const)("shows the ten detections and both sets of settings below the table (%s)", async locale => {
+it.each(["en", "ru"] as const)("shows seven stopped detections and both sets of settings below the table (%s)", async locale => {
   setLocale(locale);
   const source = auditFixture();
   const [check] = statusAuditChecks(health([source]), []);
-  expect(check.detections).toHaveLength(10);
-  expect(new Set(check.detections).size).toBe(10);
+  expect(check.detections).toHaveLength(7);
+  expect(new Set(check.detections).size).toBe(7);
   expect(check.detections.join(" ")).not.toMatch(/process_termination|завершения процессов|Process Termination/);
   expect(check.policy).toHaveLength(6);
-  expect(check.agent).toHaveLength(5);
-  expect(new Set([...check.policy, ...check.agent].map(row => row.name)).size).toBe(11);
+  expect(check.agent).toHaveLength(6);
+  expect(new Set([...check.policy, ...check.agent].map(row => row.name)).size).toBe(12);
   for (const row of source.windows_audit!.families.domain_controller!.required) {
     expect(check.policy.find(item => item.key === row.subcategory)).toMatchObject({ success: row.success, failure: row.failure });
   }
@@ -1319,8 +1320,8 @@ it.each(["en", "ru"] as const)("shows the ten detections and both sets of settin
   const table = await screen.findByRole("table", { name: t("systemStatus.auditChecks") });
   expect(within(table).getAllByRole("row")).toHaveLength(2);
   expect(table.textContent).toContain(locale === "ru"
-    ? "Не работают 10 обнаружений: 6 настроек аудита не включены в групповой политике, 5 записей аудита не включены в SLI"
-    : "10 detections are not running: 6 audit settings are not enabled in Group Policy, 5 audit entries are not enabled in SLI");
+    ? "Не работают 7 обнаружений: 6 настроек аудита не включены в групповой политике, 6 записей аудита не включены в SLI"
+    : "7 detections are not running: 6 audit settings are not enabled in Group Policy, 6 audit entries are not enabled in SLI");
   const toggle = within(table).getByRole("button", { name: locale === "ru" ? "Что включить" : "What to enable" });
   fireEvent.click(toggle);
   expect(document.activeElement).toBe(toggle);
@@ -1331,16 +1332,41 @@ it.each(["en", "ru"] as const)("shows the ten detections and both sets of settin
   expect(table.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(panel.textContent).toContain(locale === "ru" ? "Система → Аудит изменения состояния безопасности" : "System → Audit Security State Change");
-  expect(within(panel).getAllByRole("listitem")).toHaveLength(10);
+  expect(within(panel).getAllByRole("listitem")).toHaveLength(7);
+  for (const id of ["dc-printnightmare", "agent-tamper", "agent-silenced"] as const) {
+    const title = t(`security.problems.presentation.t109.${id}.title`);
+    const setting = id === "dc-printnightmare" ? "Microsoft-Windows-PrintService/Admin" : "process_command_line";
+    const row = within(panel).getByText(check.agent.find(item => item.key === setting)!.name).closest("tr")!;
+    expect(row.textContent).toContain(title);
+    expect(within(panel).getAllByRole("listitem").some(item => item.textContent?.includes(title))).toBe(false);
+  }
   const link = within(panel).getByRole("link", { name: t("systemStatus.audit.enable", { name: agent.name }) });
   expect(new URL((link as HTMLAnchorElement).href).searchParams.get("enable")?.split(",").sort()).toEqual([
-    "audit_adws_connections", "audit_dpapi_backup_key_sacl", "audit_event_channels", "audit_powershell_script_block", "audit_replication_rights_sacl"]);
+    "audit_adws_connections", "audit_dpapi_backup_key_sacl", "audit_event_channels", "audit_powershell_script_block", "audit_process_command_line", "audit_replication_rights_sacl"]);
   fireEvent.click(toggle);
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
   fireEvent.click(within(table).getByText(agent.name));
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
   fireEvent.keyDown(toggle, { key: "Escape" });
   expect(screen.queryByRole("complementary", { name: agent.name })).toBeNull();
+});
+
+it.each(["en", "ru"] as const)("shows only settings when every gap is partial (%s)", async locale => {
+  setLocale(locale);
+  const source = auditFixture();
+  source.dc_detection_gaps = source.dc_detection_gaps!.filter(gap => gap.partial);
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([source]));
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
+  const row = table.getByRole("row", { name: /LAB-DC01/ });
+  expect(row.textContent).toContain(locale === "ru"
+    ? "6 настроек аудита не включены в групповой политике, 3 записи аудита не включены в SLI"
+    : "6 audit settings are not enabled in Group Policy, 3 audit entries are not enabled in SLI");
+  expect(row.textContent).not.toMatch(/Не работают|not running/);
+  fireEvent.click(table.getByRole("button", { name: t("systemStatus.audit.toggle") }));
+  const panel = within(screen.getByRole("complementary", { name: agent.name }));
+  expect(panel.queryByRole("list")).toBeNull();
+  expect(panel.getByText(t("agents.auditPlan.process_command_line"))).toBeTruthy();
 });
 
 it("switches computers and leaves a single policy step unnumbered", async () => {
