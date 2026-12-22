@@ -15,13 +15,16 @@ public sealed record CollectResult(Sample? Sample, string? CatchUpChannel);
 /// The shared event meanings table bounds collection; a signed assignment may narrow it further.
 /// </summary>
 public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource source, EventCatalog catalog,
-    IReadOnlySet<Guid>? backupKeys = null, Func<IReadOnlySet<Guid>?>? lapsSchema = null)
+    IReadOnlySet<Guid>? backupKeys = null, Func<IReadOnlySet<Guid>?>? lapsSchema = null,
+    Func<LocalController?>? localController = null)
 {
     public const string ModuleId = "sli.windows.ad-dc";
     public const string PackId = "sli.windows.ad-dc";
     public const string EnvelopeChannel = "ad-dc";
 
     public AdDcConfig Config { get; } = config;
+
+    private bool _conflictingLogon;
 
     // The durable cursor requires a positive ID with every nonempty bookmark.
     // Keep an opaque bookmark only until a subsequent row supplies a durable position.
@@ -94,6 +97,9 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
         }
         if (batch.Rows.Count > limit) throw new AgentException("agent_ad_dc_range_invalid");
 
+        if (channel == "Security" && localController is not null)
+            _conflictingLogon |= batch.Rows.Any(row => DcBackupKeyAudit.ConflictingLogon(row.Xml));
+        var controller = new Lazy<LocalController?>(() => localController?.Invoke());
         var records = new List<PacketRecord>();
         var matchedKeys = new HashSet<Guid>();
         var matchedAttributes = new HashSet<Guid>();
@@ -180,8 +186,15 @@ public sealed class AdDcModule(string hostId, AdDcConfig config, IEventLogSource
             bool ldap = code is int ldapId && DcLdapAudit.Matches(ldapId, channel, provider);
             bool certificates = code is int certificateId && DcKerberosCertificateAudit.Matches(certificateId, channel, provider);
             if (allowed && (!(ldap || certificates) || Config.AllowEventIds is not null) && catalog.AcceptsPayload(parsed, backupKeys, out var matchedKey,
-                code == 4662 ? lapsSchema?.Invoke() : null, out var matchedAttribute))
+                code == 4662 ? lapsSchema?.Invoke() : null, out var matchedAttribute, out var keyOnly))
             {
+                if (keyOnly && !_conflictingLogon && channel == "Security" && provider == DcDpapiAudit.Provider
+                    && DcBackupKeyAudit.IsSelfRead(native, matchedKey, controller.Value))
+                {
+                    filtered++;
+                    progress = progress with { RecordId = (long)recordId, Bookmark = row.Bookmark, Generation = generation };
+                    continue;
+                }
                 if (ldap)
                     parsed = EventXml.Parse(DcLdapAudit.Minimize(native), Config.SourceName, Config.ConnectAddress, channel);
                 if (certificates)

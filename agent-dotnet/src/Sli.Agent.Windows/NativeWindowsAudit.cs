@@ -126,6 +126,24 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     $server = 'LDAP://' + $hostName + '/'
                 }
             """ + "\n" + TemplateContainerScript + "\n" + """
+                if ($request.localController) {
+                    # Follow the local DSA's server reference, never a name from the event.
+                    $hostName = [string]$dse.Properties['dnsHostName'][0]
+                    $machine = [Environment]::MachineName
+                    if ($hostName.Split('.')[0] -ine $machine -or $dse.Properties['isSynchronized'][0] -ne 'TRUE') { throw 'host' }
+                    $entry = [DirectoryServices.DirectoryEntry]::new(($server + $dse.Properties['serverName'][0]), [NullString]::Value, [NullString]::Value, $auth)
+                    $entry.PSBase.RefreshCache([string[]]@('serverReference'))
+                    $root = [DirectoryServices.DirectoryEntry]::new(($server + $entry.PSBase.Properties['serverReference'][0]), [NullString]::Value, [NullString]::Value, $auth)
+                    $root.PSBase.RefreshCache([string[]]@('objectSid','objectClass','dNSHostName','sAMAccountName','userAccountControl'))
+                    $props = $root.PSBase.Properties
+                    if ($props['objectClass'] -notcontains 'computer' -or $props['dnsHostName'][0] -ine $hostName -or
+                        $props['samAccountName'][0] -ine ($machine + '$') -or ([int]$props['userAccountControl'][0] -band 8194) -ne 8192) { throw 'host' }
+                    $sid = [Security.Principal.SecurityIdentifier]::new([byte[]]$props['objectSid'][0], 0)
+                    $account = $sid.Translate([Security.Principal.NTAccount]).Value.Split('\')
+                    if ($account.Count -ne 2 -or $account[1] -ine ($machine + '$')) { throw 'host' }
+                    @{ sid = $sid.Value; hostName = $hostName; netbios = $account[0] } | ConvertTo-Json -Compress
+                    return
+                }
                 if ($request.lapsSchema -eq $true) {
                     $schemaDn = [string]$dse.Properties['schemaNamingContext'][0]
                     if ([string]::IsNullOrWhiteSpace($schemaDn)) { throw 'schema' }
@@ -159,7 +177,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     if ($request.sddl -and $request.secretClass -cne $secretClass) { throw 'conflict' }
                     $step = 'bind'
                 }
-                if ($backup) {
+                if ($request.listBackupKeys) {
                     $container = [DirectoryServices.DirectoryEntry]::new(($server + 'CN=System,' + $domain), [NullString]::Value, [NullString]::Value, $auth)
                     $container.RefreshCache([string[]]@('distinguishedName'))
                     $step = 'search'
@@ -168,32 +186,31 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                     $search.ReferralChasing = [DirectoryServices.ReferralChasingOption]::None
                     $search.Filter = '(&(objectClass=secret)(cn=BCKUPKEY*))'
                     [void]$search.PropertiesToLoad.Add('distinguishedName')
+                    [void]$search.PropertiesToLoad.Add('objectGUID')
                     $search.PageSize = 100
                     $results = $search.FindAll()
                     $ids = @(foreach ($result in $results) {
                         $keyDn = [string]$result.Properties['distinguishedname'][0]
                         if ($keyDn -notmatch $request.secretPattern) { continue }
-                        # Resolve the immutable journal identity separately. Never fill the whole property cache.
-                        $step = 'bind'
-                        $entry = [DirectoryServices.DirectoryEntry]::new(($server + $keyDn), [NullString]::Value, [NullString]::Value, $auth)
-                        try {
-                            $entry.RefreshCache([string[]]@('objectGUID'))
-                            ([Guid]::new([byte[]]$entry.Properties['objectGUID'][0])).ToString('D')
-                        } finally { if ($null -ne $entry) { try { $entry.PSBase.Dispose() } catch {} } }
-                        $step = 'search'
+                        ([Guid]::new([byte[]]$result.Properties['objectguid'][0])).ToString('D')
                     })
-                    if ($request.listBackupKeys) {
-                        @{ objects = $ids } | ConvertTo-Json -Compress
-                        return
-                    }
+                    @{ objects = $ids } | ConvertTo-Json -Compress
+                    return
+                }
+                if ($backup) {
                     $id = ([Guid]::ParseExact($request.backupKey, 'D')).ToString('D')
-                    if ($ids -cnotcontains $id) { throw 'conflict' }
                     $dn = '<GUID=' + $id + '>'
-                    $step = 'bind'
                 }
                 $root = [DirectoryServices.DirectoryEntry]::new(($server + $dn), [NullString]::Value, [NullString]::Value, $auth)
                 # Bypass the Windows PowerShell ADSI adapter for DirectoryEntry members.
-                $root.PSBase.RefreshCache([string[]]@('objectGUID'))
+                if ($backup) {
+                    # Revalidate the journal target without enumerating its siblings.
+                    $root.PSBase.RefreshCache([string[]]@('objectGUID','distinguishedName','objectClass'))
+                    $keyDn = [string]$root.PSBase.Properties['distinguishedName'][0]
+                    if ($root.PSBase.Guid.ToString('D') -cne $id -or $keyDn -notmatch $request.secretPattern -or
+                        -not $keyDn.EndsWith((',CN=System,' + $domain), [StringComparison]::OrdinalIgnoreCase) -or
+                        $root.PSBase.Properties['objectClass'] -notcontains 'secret') { throw 'conflict' }
+                } else { $root.PSBase.RefreshCache([string[]]@('objectGUID')) }
                 $step = 'SACL read'
                 $root.PSBase.Options.SecurityMasks = [DirectoryServices.SecurityMasks]::Sacl
                 $root.PSBase.RefreshCache([string[]]@('ntSecurityDescriptor'))
@@ -218,12 +235,23 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 @{ step = $step; result = $cause.HResult; type = $type } | ConvertTo-Json -Compress
             }
             finally {
+                if ($null -ne $entry) { try { $entry.PSBase.Dispose() } catch {} }
                 if ($null -ne $results) { try { $results.Dispose() } catch {} }
                 if ($null -ne $search) { try { $search.Dispose() } catch {} }
                 if ($null -ne $container) { try { $container.PSBase.Dispose() } catch {} }
                 if ($null -ne $root) { try { $root.PSBase.Dispose() } catch {} }
                 if ($null -ne $dse) { try { $dse.PSBase.Dispose() } catch {} } }
             """;
+
+    public static LocalController? ReadLocalController()
+    {
+        try
+        {
+            var row = DomainRootRequest(new JsonObject { ["localController"] = true });
+            return new(row["sid"]!.ToString(), row["hostName"]!.ToString(), row["netbios"]!.ToString());
+        }
+        catch (Exception error) when (error is not OperationCanceledException) { return null; }
+    }
 
     private static IReadOnlySet<Guid>? _lapsAttributes;
     private static long _refreshLaps;
@@ -260,7 +288,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
                 throw new BackupKeyAuditException("privilege", unchecked((int)(0x80070000u | error.NativeStatus)), nameof(FileAuditNativeReadException));
             }
         }
-        using var privilege = request["lapsSchema"] is null ? EnablePrivilege() : null;
+        using var privilege = request["lapsSchema"] is null && request["localController"] is null ? EnablePrivilege() : null;
         using var process = new Process { StartInfo = new ProcessStartInfo {
             FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,

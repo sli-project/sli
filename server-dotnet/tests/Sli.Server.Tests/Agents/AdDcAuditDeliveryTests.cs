@@ -86,6 +86,28 @@ public sealed class AdDcAuditDeliveryTests
     }
 
     [Fact]
+    public void Legacy_controller_read_and_filtered_checkpoint_both_pass_ingress()
+    {
+        var root = EventXml.ParseBounded(Native(4662, "Security", Audit, 1, "ObjectName",
+            "CN=BCKUPKEY_PREFERRED,CN=System,DC=example,DC=test"));
+        foreach (var (name, value) in new[] { ("SubjectUserName", "fixture-dc$"), ("SubjectUserSid", Sid),
+            ("SubjectDomainName", "EXAMPLE"), ("SubjectLogonId", "0x3e7"), ("ObjectType", "secret"), ("AccessMask", "0x10") })
+            root.Element(Event + "EventData")!.Add(new XElement(Event + "Data", new XAttribute("Name", name), value));
+        var source = new FixedSource(_ => [root.ToString(SaveOptions.DisableFormatting)]);
+        var catalog = EventCatalog.Load();
+        var config = new JsonObject { ["source_name"] = Source, ["connect_address"] = Source, ["allow_event_ids"] = new JsonArray(4662) };
+        var policy = AgentAdDcValidator.NormalizePolicy(config, false);
+        Sample Capture(LocalController? dc) => new AdDcModule(Host, AdDcConfig.Parse(config, catalog), source, catalog,
+            localController: () => dc).Collect(null, Now, "Security").Sample!;
+        var legacy = Capture(null);
+        Assert.Single(AgentAdDcValidator.Validate(Bind(legacy, 1), legacy.Payload, policy, Source));
+        var current = Capture(new(Sid, Source, "EXAMPLE"));
+        Assert.Empty(AgentAdDcValidator.Validate(Bind(current, 1), current.Payload, policy, Source));
+        Assert.Equal(1, current.FilteredCount);
+        Assert.Equal(1, DcCursor.Parse(current.CursorAfter).Progress["Security"].RecordId);
+    }
+
+    [Fact]
     public void Backup_key_guid_matches_only_after_discovery_and_survives_packet_revalidation()
     {
         var key = Guid.NewGuid();
