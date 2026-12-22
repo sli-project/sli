@@ -187,9 +187,9 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
             await using var db = await connections.OpenAsync(ct);
             await using var tx = await db.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
             const string setup = "set transaction read only; set local statement_timeout='5000ms'; set local jit=off";
-            // The activity queries prune declarative partitions by time. Avoid
-            // checking the storage constraints again on each retained partition.
-            await Ws.Exec(db, part == "activity" ? setup + "; set local constraint_exclusion=off" : setup, ct);
+            // Fleet ranking and activity detail both prune declarative partitions by time.
+            // Avoid rechecking storage constraints on every retained partition.
+            await Ws.Exec(db, rowId is null || part == "activity" ? setup + "; set local constraint_exclusion=off" : setup, ct);
             bool hardwareAvailable = part is null && await WorkstationHardwareInventory.AvailableAsync(db, tx, ct);
             string basis = Population + ", selected as materialized (select a.* from bound a where " + selected.Sql + ") ";
             string pageSql = basis + ", page as materialized (select * from selected where @p0::text is null or station_id>@p0 order by station_id limit @p1) ";
