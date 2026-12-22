@@ -42,6 +42,45 @@ const protocolFlags = Object.keys(protocolConsents) as ProtocolConsent[];
 const isProtocol = (flag: string): flag is ProtocolConsent => Object.hasOwn(protocolConsents, flag);
 const flags = ["audit_event_channels", "audit_process_command_line", "audit_powershell_script_block", "audit_powershell_modules",
   "audit_gpo_children_sacl", "audit_replication_rights_sacl", "audit_dpapi_backup_key_sacl", "audit_certificate_templates_sacl", "audit_adws_connections", "manage_domain_root_sacl", ...protocolFlags] as const;
+type AuditFlag = (typeof flags)[number];
+
+export function auditEnableFlags(settings: string[]) {
+  const requested = settings.map(name => {
+    if (name.includes("/") || ["DNS Server", "DFS Replication", "Directory Service"].includes(name)) return "audit_event_channels";
+    if (name === "powershell_module_logging") return "audit_powershell_modules";
+    return "audit_" + name;
+  });
+  return flags.filter(flag => requested.includes(flag));
+}
+
+function initialAuditSelection(enable: string, agent: AgentItem, options?: AgentAuditPlanOption[]) {
+  const requested = enable.split(",");
+  const selected = new Set<string>();
+  const changes: Partial<Record<AuditFlag, boolean>> = {};
+  const available = new Set<string>(options?.map(option => option.group) ?? groups);
+  const missing = new Set(agent.windows_audit?.dc_settings?.filter(item => item.state === "missing").map(item => item.name));
+  for (const flag of flags) {
+    if (!requested.includes(flag)) continue;
+    const channelGroups = flag === "audit_event_channels" ? options?.filter(option =>
+      option.managed_event_channels.some(channel => missing.has(channel))).map(option => option.group) ?? [] : [];
+    // PrintService is added dynamically to Processes on supporting domain controllers.
+    if (flag === "audit_event_channels" && missing.has("Microsoft-Windows-PrintService/Admin")) channelGroups.push("processes");
+    const group = isProtocol(flag) ? protocolConsents[flag].group
+      : flag === "audit_process_command_line" ? "processes"
+      : flag.startsWith("audit_powershell_") ? "powershell"
+      : flag === "audit_replication_rights_sacl" || flag === "manage_domain_root_sacl" ? "directory_changes"
+      : flag === "audit_gpo_children_sacl" ? "group_policy"
+      : flag === "audit_event_channels" ? "processes" : flag.slice(6);
+    const matches = (channelGroups.length ? channelGroups : [group]).filter(item => available.has(item));
+    if (!matches.length) continue;
+    matches.forEach(item => selected.add(item));
+    // Sensitive Windows changes always require the administrator's own consent.
+    if (!isProtocol(flag) && !["audit_adws_connections", "audit_dpapi_backup_key_sacl", "audit_certificate_templates_sacl"].includes(flag))
+      changes[flag] = true;
+  }
+  return { selected: [...selected], changes };
+}
+
 export const auditPlanLabel = (name: string) => {
   const key = `agents.auditPlan.${name}` as MessageKey;
   const subcategory = `agents.auditSubcategory.${name}` as MessageKey;
@@ -82,15 +121,16 @@ function TaskObservations({ tasks, current, timeZone }: { tasks?: DcAuditTaskObs
   </details>)}</div> : null;
 }
 
-export function AgentAuditPlanControls({ agent, options, canManage, timeZone, onSaved, busy = false }: {
-  agent: AgentItem; options?: AgentAuditPlanOption[]; canManage: boolean; timeZone: string; onSaved: () => Promise<void>; busy?: boolean;
+export function AgentAuditPlanControls({ agent, options, enable = "", canManage, timeZone, onSaved, busy = false }: {
+  agent: AgentItem; options?: AgentAuditPlanOption[]; enable?: string; canManage: boolean; timeZone: string; onSaved: () => Promise<void>; busy?: boolean;
 }) {
   const report = agent.windows_audit;
   const descriptionId = useId();
-  const [selected, setSelected] = useState<string[]>([]);
+  const [initial] = useState(() => initialAuditSelection(canManage ? enable : "", agent, options));
+  const [selected, setSelected] = useState(initial.selected);
   const [adwsLimit, setAdwsLimit] = useState<string>();
-  const [manageOs, setManageOs] = useState(false);
-  const [changes, setChanges] = useState<Partial<Record<(typeof flags)[number], boolean>>>({});
+  const [manageOs, setManageOs] = useState(initial.selected.length > 0);
+  const [changes, setChanges] = useState(initial.changes);
   const [preview, setPreview] = useState<{ input: AgentAuditPlanInput; plan: AgentAuditPlan }>();
   const previewHeading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { if (preview) previewHeading.current?.focus(); }, [preview]);

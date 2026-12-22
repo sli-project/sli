@@ -8,3 +8,51 @@
   overflow: visible;
   max-width: none;
 }
+
+#status-audit-checks-panel aside {
+  padding: var(--sli-space-4);
+  background: var(--sli-surface-1);
+  border: 1px solid var(--sli-border);
+  border-radius: var(--sli-radius-panel);
+  overflow-wrap: anywhere;
+}
+#status-audit-checks-panel h3 {
+  margin: var(--sli-space-3) 0 var(--sli-space-1);
+  font-size: inherit;
+}
+#status-audit-checks-panel ul {
+  margin: 0;
+  padding-inline-start: var(--sli-space-5);
+}
+#status-audit-checks-panel pre {
+  margin: var(--sli-space-2) 0 0;
+  padding: var(--sli-space-2);
+  background: var(--sli-surface-2);
+  border-radius: var(--sli-radius-control);
+  white-space: pre-wrap;
+}
+#status-audit-checks-panel .sli-ds-form__actions {
+  margin-top: var(--sli-space-3);
+  flex-wrap: wrap;
+}
+#status-audit-checks-panel .sli-ds-button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  min-height: var(--sli-control-height);
+}
+/* Keep column names available to assistive technology in the compact detail tables. */
+#status-audit-checks-panel thead {
+  position: absolute;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+#status-audit-checks-panel table {
+  font-size: var(--sli-text-sm);
+}
+#status-audit-checks-panel td {
+  padding-block: var(--sli-space-1);
+}
+#status-audit-checks-panel table[aria-labelledby="audit-policy"] td:nth-child(2) {
+  white-space: nowrap;
+}

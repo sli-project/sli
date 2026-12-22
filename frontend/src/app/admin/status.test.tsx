@@ -12,7 +12,7 @@ import * as actions from "../operations-actions";
 import { OperationsPage } from "./operations";
 import { OverlayProvider } from "../../design-system";
 import { SystemStatusPage } from "./status";
-import { statusServices } from "./status-view";
+import { statusAuditChecks, statusServices } from "./status-view";
 
 
 function openRow(cell: HTMLElement) {
@@ -706,8 +706,8 @@ it.each(["ru", "en"] as const)("names checks blocked by missing DC auditing in %
   renderPage();
   const checks = await screen.findByRole("table", { name: locale === "ru" ? "Неработающие проверки" : "Checks not running" });
   expect(checks.textContent).toContain("LAB-DC01");
-  expect(openRow(within(checks).getAllByRole("cell", { name: agent.name })[0])
-    .getByRole("link", { name: t("systemStatus.auditOpen") })).toBeTruthy();
+  fireEvent.click(within(checks).getByRole("button"));
+  expect(screen.getByRole("link", { name: t("systemStatus.auditOpen") })).toBeTruthy();
   expect(screen.getByRole("table", { name: t("systemStatus.sources") }).textContent).toContain(locale === "ru" ? "Аудит Windows выключен" : "Windows auditing is off");
 });
 
@@ -1241,7 +1241,8 @@ it("shows unified compact dates and visible actions in first-run, agents and aud
   expect(agentsTable.getByText(expectedDate)).toBeTruthy();
 
   const checksTable = within(screen.getByRole("table", { name: t("systemStatus.auditChecks") }));
-  expect(checksTable.getByRole("link", { name: t("systemStatus.auditOpen") }).getAttribute("href"))
+  fireEvent.click(checksTable.getByRole("button"));
+  expect(screen.getByRole("link", { name: t("systemStatus.auditOpen") }).getAttribute("href"))
     .toBe(`/app/agents?agent_id=${agent.id}&configure=audit`);
   expect(checksTable.getByText(expectedDate)).toBeTruthy();
 });
@@ -1270,34 +1271,113 @@ it.each(["en", "ru"] as const)("renders DC detection names without unresolved pa
   }]));
   renderPage();
   const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
-  const drawer = openRow(table.getByText(agent.name));
+  fireEvent.click(table.getByText(agent.name));
+  const drawer = within(screen.getByRole("list"));
   expect(drawer.getByText(locale === "en" ? /New ADWS clients/ : /Новые клиенты ADWS/)).toBeTruthy();
   expect(drawer.getByText(t("security.problems.presentation.dcsync_title"))).toBeTruthy();
   expect(drawer.getByText(t("security.problems.presentation.new_admin_title"))).toBeTruthy();
   expect(drawer.queryByText(/4662|4720|5156|\{/)).toBeNull();
 });
 
-it("groups checks by cause per computer and keeps a single action for each group", async () => {
-  const missing = [{ event_id: 4907, name: "policy_changes", cause: "managed_by_gpo" }];
-  const source = { ...agent, dc_detection_gaps: [
-    { rule: "qw.dc-sacl-changed", missing },
-    { rule: "qw.agent-tamper", missing: [...missing, ...missing] },
-    { rule: "qw.dcsync", missing: [{ event_id: 4662, name: "directory_changes", cause: "access_denied" }] },
-  ] };
-  vi.mocked(api.setupStatus).mockResolvedValue(setup([source, { ...source, name: "DC2", id: "other", host_id: "other" }]));
+function auditFixture(): typeof agent {
+  const required = ["security_state_change", "system_integrity", "process_creation", "process_termination",
+    "detailed_directory_service_replication", "other_policy_change"].map(subcategory => ({
+    subcategory, state: "managed_by_gpo" as const, success: true, guid: "test",
+    failure: ["system_integrity", "detailed_directory_service_replication", "other_policy_change"].includes(subcategory),
+    actual_success: false, actual_failure: false,
+  }));
+  const gap = (rule: string, ...names: string[]) => ({ rule, missing: names.map(name =>
+    ({ name, event_id: 1, cause: required.some(row => row.subcategory === name) ? "managed_by_gpo" : "missing" })) });
+  return { ...agent, windows_audit: { policy_revision: 1, reported_at: "2026-12-22T00:20:00Z", management_state: "blocked",
+    command_line_enabled: null, families: { domain_controller: { state: "missing", required, non_security_channels: [] } } },
+    dc_detection_gaps: [
+      gap("dc-adws-client", "adws_connections"), gap("dc-dpapi-backup-key", "dpapi_backup_key_sacl"),
+      gap("dc-printnightmare", "Microsoft-Windows-PrintService/Admin"), gap("dcsync", "replication_rights_sacl"),
+      gap("dc-audit-loss", "system_integrity"), gap("dc-audit-recovery", "system_integrity"),
+      gap("dc-time-changed", "security_state_change"),
+      ...["qw.ransom-precursor", "qw.agent-tamper", "qw.agent-silenced"].map(rule =>
+        gap(rule, "process_creation", "powershell_script_block")),
+    ], audit_plan_issues: required.map(row => ({ group: "processes", name: row.subcategory, state: row.state })) };
+}
+
+it.each(["en", "ru"] as const)("shows the ten detections and both sets of settings below the table (%s)", async locale => {
+  setLocale(locale);
+  const source = auditFixture();
+  const [check] = statusAuditChecks(health([source]), []);
+  expect(check.detections).toHaveLength(10);
+  expect(new Set(check.detections).size).toBe(10);
+  expect(check.detections.join(" ")).not.toMatch(/process_termination|завершения процессов|Process Termination/);
+  expect(check.policy).toHaveLength(6);
+  expect(check.agent).toHaveLength(5);
+  expect(new Set([...check.policy, ...check.agent].map(row => row.name)).size).toBe(11);
+  for (const row of source.windows_audit!.families.domain_controller!.required) {
+    expect(check.policy.find(item => item.key === row.subcategory)).toMatchObject({ success: row.success, failure: row.failure });
+  }
+  expect(check.policy.find(row => row.key === "process_termination")?.detections).toEqual([]);
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([source]));
   renderPage();
-  const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
-  const row = table.getByRole("row", { name: /LAB-DC01.*групповой политикой · 2 проверки/ });
-  expect(within(row).getByRole("link").getAttribute("href")).toBe(`/app/agents?agent_id=${agent.id}&configure=audit`);
-  expect(table.getByRole("row", { name: /DC2.*групповой политикой · 2 проверки/ })).toBeTruthy();
-  expect(table.getByRole("row", { name: /LAB-DC01.*1 проверка/ })).toBeTruthy();
-  const drawer = openRow(row);
-  expect(drawer.getByText(t("security.problems.presentation.t109.dc-sacl-changed.title"))).toBeTruthy();
-  expect(drawer.getByText(t("security.problems.presentation.t109.agent-tamper.title"))).toBeTruthy();
-  expect(drawer.queryByText(/4907|4662/)).toBeNull();
+  const table = await screen.findByRole("table", { name: t("systemStatus.auditChecks") });
+  expect(within(table).getAllByRole("row")).toHaveLength(2);
+  expect(table.textContent).toContain(locale === "ru"
+    ? "Не работают 10 обнаружений: 6 настроек аудита не включены в групповой политике, 5 записей аудита не включены в SLI"
+    : "10 detections are not running: 6 audit settings are not enabled in Group Policy, 5 audit entries are not enabled in SLI");
+  const toggle = within(table).getByRole("button", { name: locale === "ru" ? "Что включить" : "What to enable" });
+  fireEvent.click(toggle);
+  expect(document.activeElement).toBe(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  const panel = screen.getByRole("complementary", { name: agent.name });
+  expect(panel.parentElement?.id).toBe(toggle.getAttribute("aria-controls"));
+  expect(panel.closest("section")).toBe(table.closest("section"));
+  expect(table.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(panel.textContent).toContain(locale === "ru" ? "Система → Аудит изменения состояния безопасности" : "System → Audit Security State Change");
+  expect(within(panel).getAllByRole("listitem")).toHaveLength(10);
+  const link = within(panel).getByRole("link", { name: t("systemStatus.audit.enable", { name: agent.name }) });
+  expect(new URL((link as HTMLAnchorElement).href).searchParams.get("enable")?.split(",").sort()).toEqual([
+    "audit_adws_connections", "audit_dpapi_backup_key_sacl", "audit_event_channels", "audit_powershell_script_block", "audit_replication_rights_sacl"]);
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(within(table).getByText(agent.name));
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.keyDown(toggle, { key: "Escape" });
+  expect(screen.queryByRole("complementary", { name: agent.name })).toBeNull();
 });
 
-it("links current plan shortfalls and legacy detector checks to the audit tab without exposing policy names", async () => {
+it("switches computers and leaves a single policy step unnumbered", async () => {
+  const source = auditFixture();
+  source.dc_detection_gaps = [];
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([source, { ...source, id: "other", host_id: "other", name: "DC2" }]));
+  renderPage();
+  const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
+  expect(table.getAllByRole("row")).toHaveLength(3);
+  fireEvent.click(table.getByText(agent.name));
+  expect(screen.getByRole("complementary", { name: agent.name })).toBeTruthy();
+  fireEvent.click(table.getByText("DC2"));
+  expect(screen.queryByRole("complementary", { name: agent.name })).toBeNull();
+  const panel = within(screen.getByRole("complementary", { name: "DC2" }));
+  expect(panel.getByRole("heading", { name: t("systemStatus.audit.gpo") })).toBeTruthy();
+  expect(panel.queryByText(t("systemStatus.audit.sli"))).toBeNull();
+  expect(panel.queryByRole("list")).toBeNull();
+});
+
+it("shows the settings without an enable action for a read-only viewer", async () => {
+  access.platform_owner = false;
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([auditFixture()]));
+  renderPage();
+  fireEvent.click(await screen.findByRole("button", { name: t("systemStatus.audit.toggle") }));
+  const panel = screen.getByRole("complementary", { name: agent.name });
+  expect(panel.textContent).toContain(t("agents.auditPlan.adws_connections"));
+  expect(panel.querySelector("a[href*='enable=']")).toBeNull();
+});
+
+it("omits checks when nothing is missing", async () => {
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([agent]));
+  renderPage();
+  await screen.findByText(agent.name);
+  expect(screen.queryByText(t("systemStatus.auditChecks"))).toBeNull();
+});
+
+it("shows reported policy names, legacy detections and other causes", async () => {
   const legacy = { guid: "synthetic-private-id", policy_name: "Private domain GPO", subcategory: "logon", state: "managed_by_gpo" as const,
     success: false, failure: true, actual_success: false, actual_failure: false, detections: [1] };
   vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent,
@@ -1307,11 +1387,12 @@ it("links current plan shortfalls and legacy detector checks to the audit tab wi
   }]));
   renderPage();
   const table = within(await screen.findByRole("table", { name: t("systemStatus.auditChecks") }));
-  const issue = table.getByText(/Недоступно · 1 проверка/);
-  const drawer = openRow(issue);
-  expect(drawer.getByText("DNS Server")).toBeTruthy();
-  expect(drawer.getByRole("link", { name: t("systemStatus.auditOpen") }).getAttribute("href"))
-    .toBe(`/app/agents?agent_id=${agent.id}&configure=audit`);
-  expect(table.getByText(/групповой политикой · 1 проверка/)).toBeTruthy();
-  expect(table.queryByText(/Private domain GPO|synthetic-private-id/)).toBeNull();
+  fireEvent.click(table.getByText(agent.name));
+  const panel = screen.getByRole("complementary", { name: agent.name });
+  expect(panel.textContent).toContain("Private domain GPO");
+  expect(panel.textContent).toContain(t("reports.gpo.audit.failure"));
+  expect(panel.textContent).toContain(t("agents.auditPlan.unavailable"));
+  expect(panel.textContent).toContain("DNS Server");
+  expect(within(panel).getAllByRole("listitem")).toHaveLength(1);
+  expect(panel.textContent).not.toContain("synthetic-private-id");
 });

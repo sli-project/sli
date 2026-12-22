@@ -510,3 +510,26 @@ it("keeps boot collection independent from Windows policy and blocks old agents"
     agent_id: agent.id, expected_revision: 7, groups: ["boot_configuration"], windows: null,
   }));
 });
+
+it("preselects audit work without approving sensitive changes or submitting the form", () => {
+  const preview = vi.spyOn(api, "previewAgentAuditPlan");
+  const save = vi.spyOn(api, "applyAgentAuditPlan");
+  const options = ["adws_connections", "dpapi_backup_key_sacl", "powershell", "directory_changes", "processes", "logons"]
+    .map(group => ({ group, managed_event_channels: group === "processes" ? ["Microsoft-Windows-PrintService/Admin"] : [] }));
+  render(<AgentAuditPlanControls agent={{ ...agent, dc_adws_v1: true, dc_dpapi_backup_key_v1: true }}
+    enable="audit_adws_connections,audit_dpapi_backup_key_sacl,audit_powershell_script_block,audit_replication_rights_sacl,audit_event_channels,logons,unknown"
+    options={options} canManage timeZone="UTC" onSaved={vi.fn()}/>);
+  for (const key of ["adws_connections", "dpapi_backup_key_sacl", "powershell", "directory_changes", "processes",
+    "audit_powershell_script_block", "audit_replication_rights_sacl"]) {
+    expect(checkbox(`agents.auditPlan.${key}` as MessageKey)).toHaveProperty("checked", true);
+  }
+  expect(screen.getByRole("checkbox", { name: /PrintService/ })).toHaveProperty("checked", true);
+  expect(checkbox("agents.auditPlan.logons")).toHaveProperty("checked", false);
+  expect(checkbox("agents.auditPlan.audit_dpapi_backup_key_sacl")).toHaveProperty("checked", false);
+  expect(checkbox("agents.auditPlan.audit_adws_connections")).toHaveProperty("checked", false);
+  expect(button("agents.auditPlan.preview")).toHaveProperty("disabled", true);
+  fireEvent.click(checkbox("agents.auditPlan.audit_adws_connections"));
+  expect(button("agents.auditPlan.preview")).toHaveProperty("disabled", false);
+  expect(preview).not.toHaveBeenCalled();
+  expect(save).not.toHaveBeenCalled();
+});
