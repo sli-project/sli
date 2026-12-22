@@ -6066,6 +6066,7 @@ export const ru = {
   "reports.ad.users.card.period": "За период",
   "reports.ad.users.card.daily_logons": "Входы по дням",
   "reports.ad.users.card.logons_per_day": "Входов в день",
+  "reports.ad.users.card.source_logon_event": "по событию входа",
   "reports.ad.users.card.source_event": "Журнал безопасности",
   "reports.ad.users.card.open_account": "Открыть учётную запись",
   "reports.ad.users.card.activity_error": "Не удалось загрузить активность учётной записи.",

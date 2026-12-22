@@ -58,7 +58,9 @@ internal static class AdUserCard
             {
                 var workplaces = await AdLastWorkplace.ReadAsync(db, [domain], [sid.ToLowerInvariant()], ct,
                     configuration, request.Facts, request.Access, request.Action);
-                card["last_workplace"] = workplaces.GetValueOrDefault((domain, sid.ToLowerInvariant()))?.DeepClone();
+                var workplace = workplaces.GetValueOrDefault((domain, sid.ToLowerInvariant()));
+                card["last_workplace"] = workplace?.DeepClone();
+                AdInventoryRows.PreferNewerLogon(card, workplace);
             }
             if (mode == "profile") return AdV2Store.Result(request.Key, "ok", [card]);
             var now = DateTimeOffset.UtcNow;
