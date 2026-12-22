@@ -233,6 +233,13 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
                 case when n=1 then '198.51.100.42' else '198.51.100.20' end,'dc01.example.test',
                 '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
             from generate_series(1,1200) n;
+            -- Keep the address hit on the compatibility path. Fill the
+            -- surrounding facts as the upgrade does, before testing pruning.
+            update event_cold_facts c set journal_search=journal_event_search542(row(c.*)::event_hot)
+                where event_id<>5001;
+            select gin_clean_pending_list(i.indexrelid) from pg_index i join pg_class t on t.oid=i.indrelid
+                join pg_class idx on idx.oid=i.indexrelid join pg_am am on am.oid=idx.relam
+                where t.relname like 'event_cold_facts_m%' and am.amname='gin';
             insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,source,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
             select (@end at time zone 'UTC')::date-30,sha256(convert_to('daily-'||n,'UTF8')),4624,1,'daily-user-'||n,'198.51.100.42','dc01.example.test',
                 '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}',8,
@@ -304,7 +311,10 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             Assert.True(JsonNode.DeepEquals(full["items"], actual["items"]));
             Assert.Equal(full.Text("next_cursor"), actual.Text("next_cursor"));
             Assert.Equal(ip == "203.0.113.99" ? 0 : ip == "198.51.100.42" ? 3 : 5, actual.Array("items").Count);
-            Assert.Contains(Scans(), n => n.Text("Index Name")?.Contains("short_event_entity_keys", StringComparison.Ordinal) == true);
+            var archiveScans = Scans().Where(n => n.Text("Relation Name")?.StartsWith("event_cold_facts_m",
+                StringComparison.Ordinal) == true).ToArray();
+            if (ip == "198.51.100.42") Assert.NotEmpty(archiveScans);
+            Assert.True(archiveScans.Sum(RowsExamined) < 1200, "Address search scanned the entire cold partition.");
             var summary = await Search(false, JournalPart.Summary);
             foreach (string field in new[] { "journal_counts", "journal_event_count", "filtered_count" })
                 Assert.True(JsonNode.DeepEquals(full[field], summary[field]), field);
@@ -399,6 +409,55 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
 
     private static bool IsOverviewPage(string sql) => sql.StartsWith("with recursive journal_overview_problems", StringComparison.Ordinal)
         || sql.StartsWith("with journal_overview_problems", StringComparison.Ordinal);
+
+    [Fact]
+    public async Task Search_waits_for_sql_and_an_aborted_search_releases_the_wait()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var host = await StartOverviewHost(new Connections(fixture));
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using var blocker = await fixture.Pg.OpenAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        foreach (bool cancel in new[] { false, true })
+        {
+            await using var transaction = await blocker.BeginTransactionAsync(ct);
+            await PostCollectionPostgres.Sql(blocker, "lock table event_hot in access exclusive mode", ct);
+            using var abort = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var request = host.Client.GetAsync(OverviewPath(end, "rows") + "&q=missing-example", abort.Token);
+            await using var activity = new NpgsqlCommand("""
+                select pid from pg_stat_activity where state='active' and wait_event_type='Lock'
+                    and query like '%event_hot%' and datname=current_database()
+                """, db);
+            using var observe = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            observe.CancelAfter(TimeSpan.FromSeconds(15));
+            int? pid;
+            while ((pid = (int?)await activity.ExecuteScalarAsync(observe.Token)) is null)
+            {
+                Assert.False(request.IsCompleted);
+                await Task.Delay(20, observe.Token);
+            }
+            if (cancel)
+            {
+                abort.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request.WaitAsync(observe.Token));
+                activity.CommandText = "select exists(select from pg_stat_activity where pid=@pid and state='active')";
+                activity.Parameters.AddWithValue("pid", pid.Value);
+                while ((bool)(await activity.ExecuteScalarAsync(observe.Token))!)
+                    await Task.Delay(20, observe.Token);
+            }
+            else
+            {
+                await Task.Delay(2100, ct);
+                await transaction.RollbackAsync(ct);
+                using var response = await request;
+                response.EnsureSuccessStatusCode();
+                Assert.Empty((await ReportFixture.Body(response))["items"]!.AsArray());
+            }
+        }
+    }
 
     [Fact]
     public async Task Aborting_an_overview_cancels_its_inflight_postgres_statement()

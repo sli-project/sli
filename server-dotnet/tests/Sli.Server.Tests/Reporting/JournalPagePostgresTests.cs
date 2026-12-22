@@ -38,6 +38,127 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
 
     }
 
+    private sealed class CountingSession(IReportSession db) : IReportSession
+    {
+        internal int Calls;
+        internal readonly List<(string Sql, object?[] Values)> Statements = [];
+        public Task<IReadOnlyList<JsonObject>> QueryAsync(string sql, IReadOnlyList<object?> values, CancellationToken ct)
+        {
+            Calls++;
+            Statements.Add((sql, values.ToArray()));
+            return db.QueryAsync(sql, values, ct);
+        }
+
+        public Task CommitAsync(CancellationToken ct) => db.CommitAsync(ct);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Long_search_batches_sparse_windows_and_matches_full_paging()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, """
+                insert into servers(id,domain_id,hostname,fqdn,role)
+                values (900001,1,'recorder','recorder.example.test','domain_controller');
+                update domains set netbios_name='LOCALPREFIX' where id=1;
+                select create_event_storage_partitions(current_date-30,current_date);
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,fields)
+                select n,current_date-n*interval '4 hours',4625,1,'needle','target','192.0.2.8','client.example.test',
+                    '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+                from generate_series(1,60) n;
+                insert into event_cold_facts select h.* from event_hot h where event_id>=30;
+                delete from event_hot where event_id>30;
+                insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,source,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+                select current_date-20,sha256('daily'::bytea),event_kind,domain_id,actor,source,computer,method,outcome,3,current_date-20,current_date-20
+                from event_hot where event_id=1;
+                insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+                select code,current_date-interval '1 hour'+delta,code,1,'border-user','other.example.test',
+                    '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                    '{}',data from (values
+                    (4624,interval '-1 second','{"TargetLogonId":"0x42","LogonType":"3"}'::jsonb),
+                    (4672,interval '0 seconds','{"SubjectLogonId":"0x42"}'::jsonb)) pair(code,delta,data);
+                select create_failed_logon_partitions535(current_date-1);
+                insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,attempts,first_at,last_at,samples)
+                values(current_date-1,1,900001,'client.example.test',4625,'192.0.2.8',3,current_date-1,current_date-1,'[{"name":"needle","count":3}]');
+                insert into servers(id,domain_id,hostname,fqdn,role)
+                values (900002,1,'second','second.example.test','domain_controller');
+                insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,attempts,first_at,last_at,samples)
+                select current_date-1,1,900002,'spray-'||n||'.example.test',4771,'198.51.100.'||n,1,current_date-1,current_date-1,
+                    '[{"name":"spray","count":1}]' from generate_series(1,40) n;
+                insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+                values(900,current_date-9,4720,1,'v6-user','2001:db8::8','v6.example.test',
+                    '{"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}');
+                update event_cold_facts c set journal_search=journal_event_search542(row(c.*)::event_hot) where event_id=900;
+                """, ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var db = new CountingSession(session);
+        async Task<JsonObject> Read(string term, bool collapse, bool pageOnly, string? cursor = null, long domain = 1, int days = 30)
+        {
+            var sql = new ReportQuery();
+            var query = new Dictionary<string, string>
+            {
+                ["time_from"] = end.AddDays(-days).ToString("O", CultureInfo.InvariantCulture),
+                ["time_to"] = end.ToString("O", CultureInfo.InvariantCulture),
+                ["q"] = term
+            };
+            if (cursor is not null) query["cursor"] = cursor;
+            db.Calls = 0;
+            return await JournalPage.ReadAsync(db, sql, " where event.domain_id=" + sql.Parameter(domain), new JsonObject(),
+                ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
+                query, new JournalOptions(collapse, null, null, "all", "", "", null)
+                    { PageOnly = pageOnly, Part = JournalPart.Rows }, 50, end.AddDays(-14), ct);
+        }
+
+        foreach (bool collapse in new[] { true, false })
+        foreach (var term in new[] { "needle", "192.0.2.8", "client.example.test", "4625", "recorder", @"LOCALPREFIX\needle", "absent" })
+        {
+            string? cursor = null;
+            int count = 0;
+            do
+            {
+                var expected = await Read(term, collapse, false, cursor);
+                var actual = await Read(term, collapse, true, cursor);
+                Assert.InRange(db.Calls, 1, 7);
+                Assert.Equal(expected["items"]!.ToJsonString(), actual["items"]!.ToJsonString());
+                Assert.Equal(expected["next_cursor"]?.ToString(), actual["next_cursor"]?.ToString());
+                count += actual["items"]!.AsArray().Count;
+                cursor = actual["next_cursor"]?.ToString();
+            } while (cursor is not null);
+            Assert.Equal(term switch { "absent" => 0, @"LOCALPREFIX\needle" => 61, "recorder" => collapse ? 63 : 64, _ => 62 }, count);
+        }
+        // An address outside IPv4 reaches the archive through its entity key.
+        var address = await Read("2001:db8::8", true, true);
+        Assert.Single(address["items"]!.AsArray());
+        Assert.Equal((await Read("2001:db8::8", true, false))["items"]!.ToJsonString(), address["items"]!.ToJsonString());
+        // A day is read window by window; its recorder names are still looked
+        // up once, however many counted rows the period holds.
+        db.Statements.Clear();
+        Assert.Equal(40, (await Read("second", true, true, days: 1))["items"]!.AsArray().Count);
+        var lookups = new List<long>();
+        void Visit(JsonNode node)
+        {
+            if (node["Alias"]?.ToString().StartsWith("recorder", StringComparison.Ordinal) == true)
+                lookups.Add(node["Actual Loops"]!.GetValue<long>());
+            foreach (var child in node["Plans"]?.AsArray() ?? [])
+                Visit(child!);
+        }
+        foreach (var (sql, values) in db.Statements.Where(s => s.Sql.Contains("failed_logon_counts", StringComparison.Ordinal)).ToArray())
+        {
+            var explained = (await session.QueryAsync("explain (analyze, format json) " + sql, values, ct)).Single();
+            Visit(explained["QUERY PLAN"]![0]!["Plan"]!);
+        }
+        Assert.NotEmpty(lookups);
+        Assert.All(lookups, loops => Assert.InRange(loops, 0, 1));
+        var pair = await Read("border-user", true, true);
+        Assert.Single(pair["items"]!.AsArray());
+        Assert.Equal((await Read("border-user", true, false))["items"]!.ToJsonString(), pair["items"]!.ToJsonString());
+        Assert.Empty((await Read("needle", true, true, domain: 2))["items"]!.AsArray());
+    }
+
     [Fact]
     public async Task Certificate_rows_use_requesters_even_with_legacy_serial_and_template_targets()
     {
