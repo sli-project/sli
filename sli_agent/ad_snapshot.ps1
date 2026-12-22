@@ -209,8 +209,9 @@ function Collect([string]$Base, [string]$Filter, [string]$Kind, [string]$Section
     } catch { $states[$Section] = 'partial' }
 }
 
+$healthDeadline = [int]$policy.capture_seconds - 6
 function Test-HealthBudget {
-    return $clock.Elapsed.TotalSeconds + 6 -lt [int]$policy.capture_seconds
+    return $clock.Elapsed.TotalSeconds -lt $healthDeadline
 }
 
 function Read-LocalHealth($Checks) {
@@ -589,8 +590,76 @@ function Read-ReplicationNeighbors([string]$Dc) {
     finally { $dcObject.Dispose() }
 }
 
+# Native directory RPC cannot be cancelled by stopping a PowerShell pipeline.
+# Resolve lazy properties inside the killable process as well.
+function Invoke-ReplicationRead([string]$Dc, [int]$Remaining) {
+    $start = $clock.Elapsed.TotalMilliseconds
+    $share = ($healthDeadline * 1000.0 - $start) / $Remaining
+    $worker = {
+        $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        Add-Type -AssemblyName System.DirectoryServices
+        $rows = foreach ($n in (Read-ReplicationNeighbors $env:SLI_REPLICATION_DC)) {
+            $source = $null
+            foreach ($field in 'SourceServer','SourceServerAddress','SourceServerName','SourceDsaDN') {
+                try { $name = [string]$n.$field } catch { continue }
+                if ($name -match '^CN=NTDS Settings,CN=([^,]+),') { $name = $Matches[1] }
+                if ($name -match '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$') { $source = $name; break }
+            }
+            if ($n.PSObject.Properties['LastSyncResult']) {
+                $attempt = $n.LastAttemptedSync
+                $success = $n.LastSuccessfulSync
+                $result = $n.LastSyncResult
+            } else {
+                $attempt = $n.LastReplicationAttempt
+                $success = $n.LastReplicationSuccess
+                $result = $n.LastReplicationResult
+            }
+            @{ source_dc = $source; destination_dc = $env:SLI_REPLICATION_DC
+               naming_context = [string]$n.PartitionName
+               last_replication_attempt_utc = if ($attempt.Year -gt 1601) { $attempt.ToUniversalTime().ToString('o') } else { $null };
+               last_replication_success_utc = if ($success.Year -gt 1601) { $success.ToUniversalTime().ToString('o') } else { $null };
+               consecutive_failure_count = [int]$n.ConsecutiveFailureCount
+               last_replication_result = [int]$result }
+        }
+        @{ rows = @($rows) } | ConvertTo-Json -Depth 4 -Compress
+    }
+    $command = ${function:Read-ReplicationNeighbors}.Ast.Extent.Text + "`n" + $worker.ToString()
+    $process = [Diagnostics.Process]::new()
+    $info = $process.StartInfo
+    $info.FileName = Join-Path $PSHOME 'powershell.exe'
+    $info.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $info.EnvironmentVariables['SLI_REPLICATION_DC'] = $Dc
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $started = $false
+    try {
+        # Include setup and leave a fraction of the same share for teardown.
+        $until = $start + $share * 0.97
+        if ($clock.Elapsed.TotalMilliseconds -ge $until) { return }
+        try { $started = $process.Start() } catch { return }
+        if (-not $started) { return }
+        $process.StandardInput.Close()
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $wait = [Math]::Max(0.0, $until - $clock.Elapsed.TotalMilliseconds)
+        if (-not $process.WaitForExit([int]$wait) -or $process.ExitCode -ne 0) { throw 'replication_unavailable' }
+        $output.GetAwaiter().GetResult() | ConvertFrom-Json
+    } finally {
+        if ($started -and -not $process.HasExited) { $process.Kill() }
+        $process.Dispose()
+    }
+}
+
 if ($collectHealth -and (Test-HealthBudget)) { $srv = Read-DcSrvTargets } else { $srv = $null }
+$controllers = @($controllers | Sort-Object { $_['dnshostname'] -ine $LocalHost }, { $_['dnshostname'] })
+$remaining = $controllers.Count
 foreach ($controller in $controllers) {
+    $readCount = $remaining--
     $dc = [string]$controller['dnshostname']
     if (-not $controller['objectguid'] -or $dc -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$') {
         $states['domain_health'] = 'partial'
@@ -605,25 +674,25 @@ foreach ($controller in $controllers) {
     if ($null -ne $srv) { $checks.dns_state = if ($dc -in $srv.targets) { 'passed' } else { 'failed' } }
     if ($isLocal -and (Test-HealthBudget)) { Read-LocalHealth $checks }
     if (Test-HealthBudget) { $checks.connectivity_state = Read-Connectivity $dc }
-    if (Test-HealthBudget) { $checks.advertising_state = Read-Advertising $dc }
+    $down = -not $isLocal -and $checks.connectivity_state -eq 'failed'
+    if (-not $down -and (Test-HealthBudget)) { $checks.advertising_state = Read-Advertising $dc }
     if (@($checks.Values | Where-Object { $null -eq $_ }).Count) { $states['domain_health'] = 'partial' }
 
     $replicationError = 'replication_budget_exhausted'
     $linkCountBefore = $replication.Count
-    if (Test-HealthBudget) {
+    if ($down) {
+        $replicationError = 'replication_unavailable'
+    } elseif (Test-HealthBudget) {
         try {
-            $replicationError = 'replication_unavailable'
-            $neighbors = @(Read-ReplicationNeighbors $dc)
-            $replicationError = if ($controllers.Count -gt 1 -and -not $neighbors.Count) { 'replication_no_neighbors' }
-            if ($controllers.Count -eq 1 -and $neighbors.Count -eq 0) { $checks.replication_state = 'single_controller' }
-            foreach ($neighbor in $neighbors) {
-                if ($replication.Count -ge $limit) { $replicationError = 'replication_limit'; $states['domain_health'] = 'partial'; break }
-                $replication.Add(@{ source_dc = [string]$neighbor.SourceServer; destination_dc = $dc;
-                    naming_context = [string]$neighbor.PartitionName;
-                    last_replication_attempt_utc = if ($neighbor.LastReplicationAttempt.Year -gt 1601) { $neighbor.LastReplicationAttempt.ToUniversalTime().ToString('o') } else { $null };
-                    last_replication_success_utc = if ($neighbor.LastReplicationSuccess.Year -gt 1601) { $neighbor.LastReplicationSuccess.ToUniversalTime().ToString('o') } else { $null };
-                    consecutive_failure_count = [int]$neighbor.ConsecutiveFailureCount;
-                    last_replication_result = [int]$neighbor.LastReplicationResult })
+            $read = Invoke-ReplicationRead $dc $readCount
+            if ($null -ne $read) {
+                $neighbors = $read.rows
+                $replicationError = if ($controllers.Count -gt 1 -and -not $neighbors.Count) { 'replication_no_neighbors' }
+                if ($controllers.Count -eq 1 -and $neighbors.Count -eq 0) { $checks.replication_state = 'single_controller' }
+                foreach ($neighbor in $neighbors) {
+                    if ($replication.Count -ge $limit) { $replicationError = 'replication_limit'; $states['domain_health'] = 'partial'; break }
+                    $replication.Add($neighbor)
+                }
             }
         } catch { $replicationError = 'replication_unavailable'; $states['domain_health'] = 'partial' }
     }

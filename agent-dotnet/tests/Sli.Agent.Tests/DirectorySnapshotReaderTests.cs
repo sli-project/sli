@@ -7,7 +7,7 @@ using Xunit;
 
 namespace Sli.Agent.Tests;
 
-public sealed class DirectorySnapshotReaderTests
+public sealed class DirectorySnapshotReaderTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private const string Domain = "example.test";
     private const string LocalDc = "dc.example.test";
@@ -536,6 +536,128 @@ public sealed class DirectorySnapshotReaderTests
         Assert.Contains("LDAP RootDSE", error.Detail);
         Assert.Contains("Win32Exception, HResult 0x80004005, native error 5", error.Detail);
         Assert.DoesNotContain("fixture private", error.Detail);
+    }
+
+    [Theory]
+    [InlineData("down", true)]
+    [InlineData("hangRemote", false)]
+    [InlineData("hangLocal", true)]
+    [InlineData("healthy", true)]
+    [InlineData("healthy", false)]
+    [InlineData("denied", true)]
+    [InlineData("missing", false)]
+    public async Task PartnerReplication(string scenario, bool remoteFirst)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const int seconds = 14;
+        const string remote = "aa.example.test";
+        var policy = Policy();
+        var request = DirectorySnapshotReader.Request(policy);
+        request["local_dc"] = LocalDc;
+        request["local_host"] = LocalDc;
+        request["policy"]!["capture_seconds"] = seconds;
+        ReplaceFunction(request, "New-Entry", RootDse);
+        ReplaceFunction(request, "Search-Rows", $$"""
+            function Search-Rows($Dc,$Base,$Filter) {
+                if ($Filter -eq '(objectClass=domainDNS)') {
+                    @{ objectsid=$policy.domain_sid; objectguid='440c6e5e-25aa-4bc0-a94c-5442eef94a10'; objectclass=@('domainDNS') }
+                }
+                if ($Filter -like '*userAccountControl*') {
+                    $a = @{ objectguid='440c6e5e-25aa-4bc0-a94c-5442eef94a11'; objectclass=@('computer'); dnshostname='{{LocalDc}}'; name='DC'; distinguishedname='CN=DC,DC=example,DC=test' }
+                    $b = @{ objectguid='440c6e5e-25aa-4bc0-a94c-5442eef94a12'; objectclass=@('computer'); dnshostname='{{remote}}'; name='AA'; distinguishedname='CN=AA,DC=example,DC=test' }
+                    if (${{(remoteFirst ? "true" : "false")}}) { $b; $a } else { $a; $b }
+                }
+            }
+            """);
+        foreach (var name in new[] { "Read-LocalHealth", "Read-LocalPatchLevel", "Read-DcSrvTargets" })
+            ReplaceFunction(request, name, $"function {name} {{ @{{}} | Out-Null }}");
+        ReplaceFunction(request, "Read-DcRootDse", $$"""
+            function Read-DcRootDse($Dc) {
+                if ($Dc -eq '{{remote}}') {
+                    Add-Type -AssemblyName System.DirectoryServices.Protocols
+                    if ('{{scenario}}' -eq 'down') { throw [DirectoryServices.Protocols.LdapException]::new(81) }
+                    if ('{{scenario}}' -eq 'denied') { throw [UnauthorizedAccessException]::new() }
+                }
+                $Dc
+            }
+            """);
+        ReplaceFunction(request, "Read-LdapPosture", "function Read-LdapPosture { @{} }");
+        var marker = Path.GetTempFileName();
+        var path = marker.Replace("'", "''");
+        try
+        {
+            ReplaceFunction(request, "Invoke-DcLocator", $$"""
+                function Invoke-DcLocator($Dc) {
+                    [IO.File]::AppendAllText('{{path}}', "locator:$Dc;")
+                }
+                """);
+            ReplaceFunction(request, "Read-ReplicationNeighbors", $$"""
+                function Read-ReplicationNeighbors($Dc) {
+                    [IO.File]::AppendAllText('{{path}}', "read:$Dc;")
+                    $local = $Dc -eq '{{LocalDc}}'
+                    if (('{{scenario}}' -eq 'hangLocal' -and $local) -or ('{{scenario}}' -eq 'hangRemote' -and !$local)) {
+                        [Threading.Thread]::Sleep(60000)
+                    }
+                    $source = if ($local) { '{{remote}}' } else { '{{LocalDc}}' }
+                    $failed = '{{scenario}}' -eq 'down'
+                    foreach ($part in 'DC=example','CN=Configuration','CN=Schema','DC=DomainDnsZones','DC=ForestDnsZones') {
+                        $row = [pscustomobject]@{ SourceServer=$source; PartitionName=$part;
+                            LastAttemptedSync=[datetime]'2026-11-28T17:00:00Z'; LastSuccessfulSync=[datetime]'2026-11-28T16:00:00Z';
+                            ConsecutiveFailureCount=2*[int]$failed; LastSyncResult=1722*[int]$failed }
+                        if ('{{scenario}}' -eq 'missing') {
+                            $row.SourceServer = ''
+                            $row; $row
+                            $row = $row.PSObject.Copy()
+                            $row | Add-Member NoteProperty SourceServerAddress $source
+                        }
+                        $row
+                    }
+                }
+                """);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(seconds + 3));
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var raw = await DirectorySnapshotReader.RunCollectorAsync(policy.ModuleId, request, timeout.Token);
+            timer.Stop();
+            output.WriteLine($"{scenario} completed in {timer.Elapsed.TotalSeconds:F3} s");
+            Assert.True(timer.Elapsed.TotalSeconds < seconds, timer.Elapsed.ToString());
+            var trace = File.ReadAllText(marker);
+            var health = raw["health"]!.AsArray();
+            Assert.Equal(LocalDc, health[0]!["properties"]!["dnshostname"]!.ToString());
+            var rows = raw["replication"]!.AsArray();
+            if (scenario == "down")
+            {
+                Assert.DoesNotContain(remote, trace);
+                Assert.Null(health[1]!["checks"]!["advertising_state"]);
+                Assert.Equal("failed", health[1]!["checks"]!["connectivity_state"]!.ToString());
+                Assert.All(rows, row => {
+                    Assert.Equal(1722, row!["last_replication_result"]!.GetValue<int>());
+                    Assert.Equal(2, row["consecutive_failure_count"]!.GetValue<int>());
+                });
+            }
+            if (scenario is "down" or "hangRemote" or "hangLocal")
+            {
+                var localHang = scenario == "hangLocal";
+                if (scenario != "down") Assert.Contains("read:" + (localHang ? LocalDc : remote), trace);
+                Assert.Equal("replication_unavailable", health[localHang ? 0 : 1]!["replication_error"]!.ToString());
+                Assert.Equal(5, rows.Count);
+                Assert.All(rows, row => Assert.Equal(localHang ? remote : LocalDc, row!["destination_dc"]!.ToString()));
+                return;
+            }
+            Assert.Contains("read:" + remote, trace);
+            if (scenario != "missing")
+            {
+                Assert.Equal(Enumerable.Repeat(LocalDc, 5).Concat(Enumerable.Repeat(remote, 5)),
+                    rows.Select(r => r!["destination_dc"]!.ToString()));
+                return;
+            }
+            var links = AdSnapshotModule.Normalize(raw, policy, Helpers.Now)["ad_domain_health"].Data["records"]!.AsArray()
+                .Where(r => r!["identity"]!["kind"]!.ToString() == "replication_link").ToArray();
+            Assert.Equal(30, links.Select(r => r!["identity"]!["object_guid"]!.ToString()).Distinct().Count());
+            Assert.Equal(20, links.Count(r => string.IsNullOrEmpty(r!["attributes"]!["source_dc"]?.ToString())));
+            Assert.Contains(links, r => r!["attributes"]!["source_dc"]?.ToString() == remote &&
+                r["attributes"]!["last_replication_success_utc"]?.ToString() == "2026-11-28T16:00:00.0000000Z");
+        }
+        finally { File.Delete(marker); }
     }
 
     private static SnapshotPolicy Policy(string name = "ad-full")
