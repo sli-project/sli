@@ -11,6 +11,7 @@ end $$;
 
 set local role adlog_file_audit_owner;
 drop function sli_plugin_file_audit.rule_known_paths715(uuid,uuid,text,timestamptz,timestamptz,jsonb);
+drop index sli_plugin_file_audit.file_audit_finished_snapshot715;
 reset role;
 set local role adlog_storage_owner;
 delete from public.schema_migrations where version=715 and name='file_known_paths';

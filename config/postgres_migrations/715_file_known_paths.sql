@@ -10,6 +10,10 @@ do $$ begin
 end $$;
 
 set local role adlog_file_audit_owner;
+create index file_audit_finished_snapshot715 on sli_plugin_file_audit.access_snapshots
+    (agent_id,source_instance_id,collection_scope_id,observed_at desc,snapshot_id desc)
+    where snapshot->'has_more'='false'::jsonb;
+
 create function sli_plugin_file_audit.rule_known_paths715(
     p_agent uuid,p_packet uuid,p_scope text,p_before timestamptz,p_end timestamptz,p_paths jsonb)
 returns jsonb language plpgsql stable security definer set search_path=pg_catalog,pg_temp as $$

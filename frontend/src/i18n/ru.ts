@@ -9849,6 +9849,7 @@ export const ru = {
   "agents.auditPlan.stale": "Настройки изменились после предпросмотра. Обновите предпросмотр перед применением.",
   "agents.auditPlan.error": "Не удалось обработать план аудита. Проверьте агент и повторите попытку.",
   "agents.auditPlan.history": "План аудита назначен",
+  "agents.auditPlan.process_command_line": "Командная строка в событиях создания процессов",
   "agents.auditPlan.powershell_script_block": "Журналирование блоков сценариев PowerShell",
   "agents.auditPlan.ok": "Включено",
   "agents.auditPlan.missing": "Отключено",

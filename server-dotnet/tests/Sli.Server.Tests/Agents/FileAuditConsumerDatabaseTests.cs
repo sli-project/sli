@@ -1044,19 +1044,36 @@ public class FileAuditConsumerDatabaseTests
                 (snapshot_id,agent_id,source_instance_id,collection_scope_id,observed_at,contract_version,
                  completeness,snapshot_sha256,snapshot,unread_objects)
             select md5(n::text)::uuid,id,host_id::text,'scope:files','2026-12-01 UTC'::timestamptz+n*interval '1 minute',
-                1,'partial',repeat('b',64),jsonb_build_object('scan_id',case when n=3 then 'b' else 'a' end,
-                'page_number',n%3,'has_more',true,'objects',case when n=0 then
+                1,'partial',repeat('b',64),jsonb_build_object('scan_id',case when n>=3 then 'b' else 'a' end,
+                'page_number',case when n>=3 then n-3 else n end,'has_more',true,'objects',case when n=0 then
                 '[{"path":"C:/ФАЙЛ","object_type":"file"},{"path":"C:/Folder","object_type":"directory"}]'::jsonb
-                else '[]'::jsonb end),0 from sli_agents cross join generate_series(0,3) n
+                else '[]'::jsonb end),0 from sli_agents cross join generate_series(0,514) n
             """,false,0);
+        async Task AssertFinishedPagePlan()
+        {
+            await PostCollectionPostgres.Sql(owner,"analyze sli_plugin_file_audit.access_snapshots",ct);
+            await using var cmd = new NpgsqlCommand("""
+                explain (analyze, format json)
+                select s.observed_at,s.snapshot_id,s.snapshot->>'scan_id',(s.snapshot->>'page_number')::int
+                from sli_plugin_file_audit.access_snapshots s
+                where s.agent_id=@agent and s.source_instance_id=(select host_id::text from sli_agents where id=@agent)
+                  and s.collection_scope_id='scope:files' and s.observed_at<='2026-12-11 UTC'
+                  and s.snapshot->'has_more'='false'::jsonb
+                order by s.observed_at desc,s.snapshot_id desc limit 1
+                """,owner);
+            cmd.Parameters.AddWithValue("agent",Agent);
+            Assert.Contains("file_audit_finished_snapshot715",(string)(await cmd.ExecuteScalarAsync(ct))!);
+        }
+        await AssertFinishedPagePlan();
         await Change("""
             update sli_plugin_file_audit.access_snapshots set snapshot=jsonb_set(snapshot,'{has_more}','false'),
-                observed_at='2026-12-11 01:00 UTC' where snapshot->>'page_number'='2'
+                observed_at='2026-12-11 01:00 UTC' where snapshot->>'scan_id'='a' and snapshot->>'page_number'='2'
             """,false,0);
         await Change("""
             update sli_plugin_file_audit.access_snapshots set observed_at='2026-12-01 00:02 UTC'
-            where snapshot->>'page_number'='2'
+            where snapshot->>'scan_id'='a' and snapshot->>'page_number'='2'
             """,true);
+        await AssertFinishedPagePlan();
         await Change("update sli_plugin_file_audit.access_snapshots set unread_objects=1 where snapshot->>'page_number'='1'",false);
         await Change("""
             update sli_plugin_file_audit.access_snapshots set unread_objects=0;
