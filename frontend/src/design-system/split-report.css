@@ -56,7 +56,7 @@
 .sli-ds-split-report__toolbar .sli-ds-field { min-width: min(17rem, 100%); margin: 0; }
 .sli-ds-split-report__toolbar .sli-ds-field[data-grow] { flex: 1; max-width: none; }
 .sli-ds-split-report__toolbar .sli-ds-field[data-grow] input { max-width: none; }
-.sli-ds-split-report__toolbar .sli-ds-field input { width: 100%; }
+.sli-ds-split-report__toolbar .sli-ds-field input:not(:where([type="checkbox"], [type="radio"])) { width: 100%; }
 .sli-ds-split-report__toolbar .sli-ds-field[data-search] { position: relative; }
 .sli-ds-split-report__toolbar .sli-ds-field[data-search] .sli-ds-icon {
   position: absolute;
