@@ -21,9 +21,16 @@ internal static partial class PasswordAttacks
     private static string StationKey(long domain, string station) =>
         D.Hash(new JsonArray("ntlm", domain, UnicodeCaseFold.Fold(station)));
 
+    private static bool Ongoing(Episode? prior, DateTimeOffset latest) =>
+        prior is { ClosedAt: null } && latest - prior.LastFailure <= SlowWindow;
+
+    private static bool Continues(SprayContinuity? opening, DateTimeOffset earliest) =>
+        opening is not null && earliest - opening.LastFailure <= SlowWindow;
+
     internal static async Task<bool> WarmNtlm(IDetectionSql sql, PasswordScope scope, PasswordThresholdPolicy policy,
         List<DetectionRow> rows, IReadOnlySet<long> fresh, IReadOnlyDictionary<string, Episode> active,
-        long end, bool live, CancellationToken ct, JsonObject? progress = null, DateTimeOffset passAt = default)
+        long end, bool live, CancellationToken ct, JsonObject? progress = null, DateTimeOffset passAt = default,
+        IReadOnlyDictionary<string, SprayContinuity>? openings = null)
     {
         var windows = new JsonArray();
         foreach (var group in rows.Where(r => r.EventId == 4776 && Station(r) is not null)
@@ -37,9 +44,9 @@ internal static partial class PasswordAttacks
                 ["lo"] = D.Stamp(added.Min(r => r.At) - SlowWindow), ["hi"] = D.Stamp(added.Max(r => r.At))
             };
             var failures = group.Where(IsNtlmSprayFailure).ToArray();
-            bool ongoing = active.TryGetValue(StationKey(group.Key.Domain, group.Key.Host), out var current) &&
-                current.ClosedAt is null && added.Max(r => r.At) - current.LastFailure <= SlowWindow;
-            if (ongoing)
+            string entity = StationKey(group.Key.Domain, group.Key.Host);
+            active.TryGetValue(entity, out var current);
+            if (Ongoing(current, added.Max(r => r.At)))
             {
                 // A later success needs one native failure, not a replay of a busy workstation's day.
                 if (current!.Successful) continue;
@@ -52,7 +59,13 @@ internal static partial class PasswordAttacks
             else
             {
                 if (failures.Length == 0) continue;
-                if (failures[^1].At - failures[0].At <= TimeSpan.FromSeconds(policy.WindowSeconds) &&
+                var opening = openings?.GetValueOrDefault(entity);
+                var earliest = added.Min(r => r.At);
+                if (Continues(opening, earliest))
+                {
+                    if (opening!.First < earliest - SlowWindow) window["lo"] = D.Stamp(opening.First);
+                }
+                else if (failures[^1].At - failures[0].At <= TimeSpan.FromSeconds(policy.WindowSeconds) &&
                     failures.Select(r => TargetName(r.Get("TargetUserName"))).OfType<string>()
                         .Select(UnicodeCaseFold.Fold).Distinct().Take(policy.SprayAccounts).Count() >= policy.SprayAccounts) continue;
             }
@@ -178,7 +191,7 @@ internal static partial class PasswordAttacks
 
     private static IEnumerable<JsonObject> EvaluateNtlm(PasswordScope scope, PasswordThresholdPolicy policy, Event[] events,
         IReadOnlyDictionary<string, Episode> active, DateTimeOffset now, List<JsonObject> ipSignals,
-        Action<JsonObject, JsonObject>? saveState)
+        Action<JsonObject, JsonObject>? saveState, IReadOnlyDictionary<string, SprayContinuity>? openings)
     {
         var span = TimeSpan.FromSeconds(policy.WindowSeconds);
         var byHost = events.Where(e => e.DomainId > 0 && e.Row.EventId is 4776 or 4625 && Station(e.Row) is not null)
@@ -194,7 +207,28 @@ internal static partial class PasswordAttacks
                 .OrderBy(e => e.Row.At).ThenBy(e => e.Id).ToArray();
             if (checks.Length == 0) continue;
             var failures = checks.Where(e => IsNtlmSprayFailure(e.Row)).ToArray();
-            var episode = prior?.ClosedAt is null && checks[^1].Row.At - prior?.LastFailure <= SlowWindow ? prior : null;
+            var opening = openings?.GetValueOrDefault(entity);
+            var added = checks.Where(e => e.New).ToArray();
+            Episode? episode = null;
+            if (added.Length > 0 && Continues(opening, added[0].Row.At) && !Ongoing(prior, added[^1].Row.At))
+            {
+                // Late history cannot supply the prefix of this live episode.
+                failures = failures.Where(e => e.Row.At >= opening!.First).ToArray();
+            }
+            else
+            {
+                DateTimeOffset NextCheck(DateTimeOffset after) =>
+                    failures.FirstOrDefault(e => e.Row.At > after)?.Row.At ?? checks[^1].Row.At;
+                if (prior is { ClosedAt: null } && NextCheck(prior.LastFailure) - prior.LastFailure <= SlowWindow)
+                    episode = prior;
+                var known = prior?.LastFailure;
+                if (opening is not null && (known is null || opening.LastFailure > known)) known = opening.LastFailure;
+                if (known is { } lastKnown && NextCheck(lastKnown) - lastKnown > SlowWindow)
+                {
+                    episode = null;
+                    failures = failures.Where(e => e.Row.At > lastKnown).ToArray();
+                }
+            }
             var counted = episode is null ? QualifyingFailures(failures, policy)
                 : failures.Where(e => e.New && e.Row.At >= episode.First).ToArray();
             if (episode is null && counted.Length == 0) continue;

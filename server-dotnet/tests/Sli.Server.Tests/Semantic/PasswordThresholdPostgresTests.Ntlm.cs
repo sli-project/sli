@@ -338,4 +338,166 @@ public sealed partial class PasswordThresholdPostgresTests
         await fixture.Pg.ApplyFileAsync(migration, null, ct);
         Assert.Equal(true, await probe.ExecuteScalarAsync(ct));
     }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Long_ntlm_live_counts_survive_a_day_and_history_catchup(bool burst, bool history)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var start = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-4));
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        int sequence = 0;
+        async Task Import(int hour, int index, int count)
+        {
+            sequence++;
+            var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                registered: sequence == 1 ? null : (agent, agent, 900001, 1), packetId: Guid.NewGuid(),
+                sequence: sequence, firstRecordId: 20 * sequence, eventKinds: Enumerable.Repeat(4776, count).ToArray(),
+                nativeAccounts: Enumerable.Range(index, count).Select(i => $"fixture-{i}").ToArray(),
+                nativeWorkstations: Enumerable.Repeat("WS-01", count).ToArray(),
+                nativeAddresses: Enumerable.Repeat("-", count).ToArray(),
+                nativeCredentialStatus: "0xc000006a", occurredAt: start.AddHours(hour));
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, packet, ct);
+        }
+        await Import(0, 1, 10);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        var scope = await Scope(worker, ct);
+        // Admit the policy before the live lane sees its first event.
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(-1), ct);
+        async Task<JsonObject> Check(int hour, int attempts, int accounts, bool live = true)
+        {
+            int jobs = await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray,
+                start.AddHours(hour).AddMinutes(1), ct, live);
+            // History may resubmit a signal the live lane has already published.
+            await Publish(runtime, worker, live ? jobs : (await QueuedPasswordJobs(owner, ct)).Length, ct);
+            var facts = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct)).Facts;
+            Assert.Equal(start, D.Time(facts["first"]));
+            Assert.Equal(attempts, facts.Number("attempts"));
+            Assert.Equal(accounts, facts.Number("account_count"));
+            return facts;
+        }
+        await Check(0, 10, 10);
+        if (history) await Check(0, 10, 10, false);
+        await Import(15, 11, 1);
+        await Check(15, 11, 11);
+        if (history) await Check(15, 11, 11, false);
+        await Import(30, burst ? 3 : 12, burst ? 10 : 1);
+        var last = await Check(30, burst ? 21 : 12, 12);
+        if (history)
+        {
+            await Import(42, 13, 1);
+            await Check(42, 13, 13);
+            await Import(46, 14, 1);
+            await Check(46, 14, 14);
+            await Check(46, 14, 14, false);
+        }
+        else if (!burst)
+        {
+            await Import(63, 21, 8);
+            var unchanged = await Check(63, 12, 12);
+            Assert.Equal(last.Text("last"), unchanged.Text("last"));
+            await Import(64, 29, 2);
+            var jobs = await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray,
+                start.AddHours(64).AddMinutes(1), ct, live: true);
+            await Publish(runtime, worker, jobs, ct);
+            var wave = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct), f => D.Time(f.Facts["first"]) == start.AddHours(63));
+            Assert.Equal(10, wave.Facts.Number("attempts"));
+        }
+
+        async Task<long> Openings(DateTimeOffset through, PasswordScope? other = null)
+        {
+            await using var read = new NpgsqlCommand("select count(*) from public.read_ntlm_openings716(@s::jsonb,@at)", worker);
+            read.Parameters.AddWithValue("s", (other ?? scope).Document.ToJsonString());
+            read.Parameters.AddWithValue("at", through);
+            return (long)(await read.ExecuteScalarAsync(ct))!;
+        }
+        if (burst)
+        {
+            var other = Guid.NewGuid();
+            await ShortEventAdmissionPostgresTests.RegisterDcAsync(owner, other, other, 900002, 1, "dc2.example.test", "Security", ct);
+            var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [4776],
+                nativeAccounts: ["fixture-other"], nativeWorkstations: ["WS-01"], nativeAddresses: ["-"],
+                nativeCredentialStatus: "0xc000006a", registered: (other, other, 900002, 1), hostName: "dc2.example.test",
+                packetId: Guid.NewGuid(), firstRecordId: 101, occurredAt: start);
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, packet, ct);
+            Assert.Equal(0, await Openings(start.AddDays(3), await Scope(worker, ct, other.ToString())));
+        }
+        Assert.Equal(0, await Openings(start.AddSeconds(-1)));
+        Assert.Equal(1, await Openings(start.AddDays(3)));
+        await PostCollectionPostgres.Sql(owner, "update findings set status='closed', closed_at=now() where password_threshold_facts418 ? 'workstation'", ct);
+        Assert.Equal(0, await Openings(start.AddDays(3)));
+    }
+
+    [Fact]
+    public void Ntlm_batch_continues_from_the_next_failure_and_excludes_a_disconnected_prefix()
+    {
+        var initial = Enumerable.Range(1, 10).Select(i => Validation(i, 0, $"fixture-{i}")).ToArray();
+        var signal = Assert.Single(Detect(initial));
+        var active = new Dictionary<string, PasswordAttacks.Episode>
+        {
+            [signal.Text("entity_key")!] = PasswordAttacks.Episode.Read(signal.Text("episode_key")!, PasswordAttacks.Validate(signal))
+        };
+        JsonObject[] Batch(params DetectionRow[] batch) => PasswordAttacks.Evaluate(NtlmScope, PasswordAttacks.Spray,
+            new(), [..initial, ..batch], 10, active, NtlmStart.AddHours(36)).ToArray();
+        var continued = Assert.Single(Batch(Validation(11, 600, "a"), Validation(12, 1800, "b")));
+        Assert.Equal(12, PasswordAttacks.Validate(continued).Number("attempts"));
+        var wave = Enumerable.Range(11, 10).Select(i => Validation(i, 1980, $"fixture-{i}")).ToArray();
+        Assert.Empty(Batch(wave[..8]));
+        var next = PasswordAttacks.Validate(Assert.Single(Batch(wave)));
+        Assert.Equal(10, next.Number("attempts"));
+        Assert.Equal(NtlmStart.AddHours(33), D.Time(next["first"]));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Only_workstation_publication_preserves_larger_prior_counts(bool workstation)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var start = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1));
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        async Task Import(int sequence, int count)
+        {
+            var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                registered: sequence == 1 ? null : (agent, agent, 900001, 1), packetId: Guid.NewGuid(),
+                sequence: sequence, firstRecordId: sequence * 20, eventKinds: Enumerable.Repeat(workstation ? 4776 : 4625, count).ToArray(),
+                nativeAccounts: Enumerable.Range(1, count).Select(i => $"fixture-{sequence}-{i}").ToArray(),
+                nativeWorkstations: Enumerable.Repeat("WS-01", count).ToArray(),
+                nativeAddresses: Enumerable.Repeat(workstation ? "-" : "192.0.2.11", count).ToArray(),
+                nativeCredentialStatus: "0xc000006a", occurredAt: start.AddMinutes(sequence));
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, packet, ct);
+        }
+        await Import(1, 10);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(61), ct);
+        var original = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        await using var adjust = new NpgsqlCommand("""
+            update findings set password_threshold_facts418=password_threshold_facts418||
+                jsonb_build_object('attempts',30,'account_count',20,'first',@first::text) where id=@id
+            """, owner);
+        adjust.Parameters.AddWithValue("first", D.Stamp(start));
+        adjust.Parameters.AddWithValue("id", original.Id);
+        await adjust.ExecuteNonQueryAsync(ct);
+        await Import(2, 1);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(121), ct);
+        var current = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct)).Facts;
+        Assert.Equal(workstation ? 30 : 11, current.Number("attempts"));
+        Assert.Equal(workstation ? 20 : 11, current.Number("account_count"));
+        Assert.Equal(workstation ? start : start.AddMinutes(1), D.Time(current["first"]));
+        Assert.Equal(start.AddMinutes(2), D.Time(current["last"]));
+        Assert.Equal(start.AddMinutes(2), D.Time(current["last_failure"]));
+    }
 }

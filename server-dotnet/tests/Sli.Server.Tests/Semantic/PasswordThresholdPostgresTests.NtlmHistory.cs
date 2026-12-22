@@ -225,4 +225,107 @@ public sealed partial class PasswordThresholdPostgresTests
             Assert.True(n["Actual Rows"]!.GetValue<double>() + n["Rows Removed by Filter"]!.GetValue<double>() <= 8193);
         });
     }
+
+    [Fact]
+    public async Task Migration_716_upgrades_714_and_restores_publication_on_rollback()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 714);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var file = MigrationDirectory.Read(716).Single(m => m.Version == 716).Path;
+        await using var definition = new NpgsqlCommand(
+            "select pg_get_functiondef('public.publish_password_threshold_facts418(bigint,uuid)'::regprocedure)", owner);
+        var before = await definition.ExecuteScalarAsync(ct);
+        await fixture.Pg.ApplyFileAsync(file, null, ct);
+        await using var permissions = new NpgsqlCommand("""
+            select array_agg(pg_get_userbyid(a.grantee)::text) from pg_proc p, lateral aclexplode(p.proacl) a
+            where p.oid=to_regprocedure('public.read_ntlm_openings716(jsonb,timestamptz)')
+              and a.grantee<>p.proowner and a.privilege_type='EXECUTE'
+            """, owner);
+        Assert.Equal(new[] { "adlog_semantic_worker" }, await permissions.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(file, ".rollback.sql"), null, ct);
+        Assert.Equal(before, await definition.ExecuteScalarAsync(ct));
+        Assert.Equal(DBNull.Value, await permissions.ExecuteScalarAsync(ct));
+        await fixture.Pg.ApplyFileAsync(file, null, ct);
+        Assert.Equal(new[] { "adlog_semantic_worker" }, await permissions.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
+    public Task Long_ntlm_reads_only_its_station_among_20000_other_failures() => MeasureNtlmPass(12, 20000);
+
+    [Fact(Explicit = true)]
+    public Task Long_ntlm_pass_with_100000_failures() => MeasureNtlmPass(100000, 0);
+
+    private async Task MeasureNtlmPass(int attempts, int unrelated)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var start = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-3));
+        var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: Enumerable.Repeat(4776, 10).ToArray(),
+            nativeAccounts: Enumerable.Range(1, 10).Select(i => $"fixture-{i}").ToArray(),
+            nativeWorkstations: Enumerable.Repeat("WS-01", 10).ToArray(),
+            nativeAddresses: Enumerable.Repeat("-", 10).ToArray(),
+            nativeCredentialStatus: "0xc000006a", occurredAt: start);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, packet, ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        var scope = await Scope(worker, ct);
+        // Admit the policy before the live lane sees its first event.
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(-1), ct);
+        Task<int> Poll(int hour) => DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray,
+            start.AddHours(hour).AddMinutes(1), ct, live: true);
+        await Publish(runtime, worker, await Poll(0), ct);
+        await using var seed = new NpgsqlCommand("""
+            select public.create_failed_logon_partitions535(@at::date);
+            select public.create_failed_logon_partitions535(@at::date+1);
+            insert into failed_logon_spray_inputs555(time_created_utc,event_id,event_record_id,domain_id,computer,origin,
+                source_sha256,source,account,provider,status,validation_kind,workstation)
+            select @at + case when g=1 then interval '15 hours' when g=@total then interval '30 hours'
+                else interval '16 hours' + (g%45000)*interval '1 second' end,
+                2000000+g,g,1,'dc.example.test',h.method->'$origin',sha256(int8send(g)),'-',
+                'fixture-'||(g%20),'synthetic','0xc0000064',4776,
+                case when g>1 and g<=@others+1 then 'other-'||(g%100) else 'WS-01' end
+            from (select method from event_hot where method#>>'{$origin,source_instance_id}'=@instance limit 1) h
+            cross join generate_series(1::bigint,@total) g;
+            analyze failed_logon_spray_inputs555;
+            """, owner) { CommandTimeout = 0 };
+        seed.Parameters.AddWithValue("at", start);
+        seed.Parameters.AddWithValue("total", attempts - 10 + unrelated);
+        seed.Parameters.AddWithValue("others", unrelated);
+        seed.Parameters.AddWithValue("instance", scope.SourceInstanceId);
+        await seed.ExecuteNonQueryAsync(ct);
+        await Publish(runtime, worker, await Poll(15), ct);
+        int polls = 0, jobs;
+        var watch = Stopwatch.StartNew();
+        do
+        {
+            jobs = await Poll(30);
+            polls++;
+            output.WriteLine($"Poll {polls} cumulative time {watch.Elapsed.TotalSeconds:F3}s");
+            if (jobs == 0)
+            {
+                await using var pages = new NpgsqlCommand("select max(page) from ntlm_pages702 where live", owner);
+                Assert.Equal(polls * 4, await pages.ExecuteScalarAsync(ct));
+            }
+        } while (jobs == 0);
+        watch.Stop();
+        output.WriteLine($"{attempts} attempts in {polls} polls, {watch.Elapsed.TotalSeconds:F3}s");
+        await Publish(runtime, worker, jobs, ct);
+        var finding = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(attempts, finding.Facts.Number("attempts"));
+        if (unrelated == 0) return;
+        await using var tx = await worker.BeginTransactionAsync(ct);
+        var sql = new DetectionSql(worker, tx);
+        var groups = new JsonArray(new JsonObject { ["domain"] = 1, ["host"] = "ws-01",
+            ["lo"] = D.Stamp(start), ["hi"] = D.Stamp(start.AddHours(30)) });
+        var page = (await sql.Rows("select public.ntlm_history620(@s,@groups,3000000,true,'[]') as page", ct,
+            ("s", scope.Document), ("groups", groups))).Single()["page"]!;
+        Assert.Null(page["resume"]);
+        Assert.Equal(attempts, page["keys"]!.AsArray().Count);
+    }
 }
