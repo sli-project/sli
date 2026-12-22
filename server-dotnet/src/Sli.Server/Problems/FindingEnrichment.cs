@@ -134,9 +134,16 @@ public sealed partial class ProblemRepository
         rule is "semantic.security.audit_controls_changed" or "semantic.security.dc_scheduled_task_created" or "semantic.security.scheduled_task_created";
 
     private const string DnValue = """(?:\\[,=+<>#;"\\ ]|[^\\,=+<>;"\x00-\x1f])+""";
-    private static readonly Regex MemberDistinguishedName = new(
-        @"\ACN=(" + DnValue + @"),(?:[A-Z][A-Z0-9-]*=" + DnValue + @",)*[A-Z][A-Z0-9-]*=" + DnValue + @"\z",
+    private static readonly Regex ObjectDistinguishedName = new(
+        @"\A[A-Z][A-Z0-9-]*=(" + DnValue + @"),(?:[A-Z][A-Z0-9-]*=" + DnValue + @",)*[A-Z][A-Z0-9-]*=" + DnValue + @"\z",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    internal static string? DirectoryObjectName(string value)
+    {
+        var commonName = ObjectDistinguishedName.Match(value);
+        return commonName.Success
+            ? Regex.Replace(commonName.Groups[1].Value, @"\\([,=+<>#;""\\ ])", "$1").Trim() : null;
+    }
 
     internal const string ShortDetectionPresentationSql = DetectionPresentationSql;
     internal const string DetectionPresentationSql = """
@@ -197,10 +204,9 @@ public sealed partial class ProblemRepository
                 facts["member"] = member is null || distinguishedName
                     ? Clean(witness["membership_member_sid"]) : member;
                 // The event's member DN can still identify the participant while its SID is absent from AD snapshots.
-                var commonName = distinguishedName && ProblemJson.Text(witness["membership_member_name"]).Length <= 512
-                    ? MemberDistinguishedName.Match(member!) : Match.Empty;
-                facts["member_dn_label"] = commonName.Success
-                    ? Regex.Replace(commonName.Groups[1].Value, @"\\([,=+<>#;""\\ ])", "$1").Trim() : null;
+                facts["member_dn_label"] = distinguishedName && member!.StartsWith("CN=", StringComparison.OrdinalIgnoreCase)
+                    && ProblemJson.Text(witness["membership_member_name"]).Length <= 512
+                    ? DirectoryObjectName(member) : null;
                 facts["group"] = Clean(witness["target_user_name"]);
             }
             if (rule == "semantic.security.dc_scheduled_task_created") facts["command"] = Clean(witness["task_command"]);

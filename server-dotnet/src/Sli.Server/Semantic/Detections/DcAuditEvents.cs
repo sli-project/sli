@@ -91,7 +91,8 @@ internal static class DcAuditEvents
         {
             "msds-keycredentiallink" when row.Get("ObjectClass").ToLowerInvariant() is "user" or "computer"
                 && row.Get("OperationType") is "%%14674" or "Value Added" => Shadow,
-            "ntsecuritydescriptor" when System.Text.RegularExpressions.Regex.IsMatch(target,
+            "ntsecuritydescriptor" when row.Get("OperationType") is not ("%%14675" or "Value Deleted")
+                && System.Text.RegularExpressions.Regex.IsMatch(target,
                 @"\ACN=AdminSDHolder,CN=System(?:,DC=[a-z0-9_-]+)+\z",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant) => Admin,
             "sidhistory" => History,

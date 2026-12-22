@@ -59,18 +59,40 @@ public sealed class AdBackdoorTests
         return data;
     }
 
-    private static JsonObject Native(int id, Dictionary<string,string> data, string keywords = "0x8020000000000000")
+    private static JsonObject Native(int id, Dictionary<string,string> data, string keywords = "0x8020000000000000", int record = 100)
     {
         var fields = string.Concat(data.Select(pair => new XElement("Data", new XAttribute("Name",pair.Key),pair.Value)));
         string xml = $"""
             <Event xmlns="{EventXml.Namespace}">
               <System><Provider Name="Microsoft-Windows-Security-Auditing"/><EventID>{id}</EventID>
                 <Keywords>{keywords}</Keywords><TimeCreated SystemTime="2026-12-18T12:00:00Z"/>
-                <EventRecordID>100</EventRecordID><Channel>Security</Channel><Computer>dc.example.test</Computer>
+                <EventRecordID>{record}</EventRecordID><Channel>Security</Channel><Computer>dc.example.test</Computer>
               </System><EventData>{fields}</EventData>
             </Event>
             """;
         return EventXml.Parse(xml, "dc.example.test", "dc.example.test", "Security");
+    }
+
+    [Fact]
+    public void Descriptor_replacement_matches_only_the_added_event()
+    {
+        var scope = new PasswordScope(Guid.Empty.ToString(), "sli.windows.ad-dc", "dc", "v1", "");
+        var fields = Fields(5136, "nTSecurityDescriptor", Admin, type: "container");
+        fields["OpCorrelationID"] = Guid.NewGuid().ToString("B");
+        JsonObject Event(int record, string operation)
+        {
+            fields["OperationType"] = operation;
+            var native = Native(5136, fields, record: record);
+            return new JsonObject {
+                ["source_xml"] = native["xml"]!.DeepClone(), ["event_id"] = 5136,
+                ["native_id"] = record.ToString(), ["sha256"] = new string(record == 100 ? 'a' : 'b', 64),
+                ["occurred_at_utc"] = native["time_created"]!.DeepClone() };
+        }
+        var rows = DetectionNative.ParseEvents(scope, [Event(100, "%%14675"), Event(101, "%%14674")]).ToArray();
+        Assert.Equal(2, rows.Length);
+        var match = Assert.Single(rows, row => DcAuditEvents.Match(row) is not null);
+        Assert.Equal("%%14674", match.Get("OperationType"));
+        Assert.Equal(DcAuditEvents.Admin, DcAuditEvents.Match(match)?.Rule);
     }
 
     [Theory]
@@ -78,16 +100,22 @@ public sealed class AdBackdoorTests
     [InlineData("msDS-KeyCredentialLink", "computer", "%%14674", Dn, DcAuditEvents.Shadow)]
     [InlineData("msDS-KeyCredentialLink", "group", "%%14674", Dn, null)]
     [InlineData("msDS-KeyCredentialLink", "user", "%%14675", Dn, null)]
-    [InlineData("nTSecurityDescriptor", "container", "%%14675", Admin, DcAuditEvents.Admin)]
+    [InlineData("nTSecurityDescriptor", "container", "%%14675", Admin, null)]
+    [InlineData("nTSecurityDescriptor", "container", "Value Deleted", Admin, null)]
+    [InlineData("nTSecurityDescriptor", "container", "%%14674", Admin, DcAuditEvents.Admin)]
+    [InlineData("nTSecurityDescriptor", "container", "other", Admin, DcAuditEvents.Admin)]
+    [InlineData("nTSecurityDescriptor", "container", null, Admin, DcAuditEvents.Admin)]
     [InlineData("nTSecurityDescriptor", "container", "%%14674", "CN=other," + Admin, null)]
     [InlineData("description", "container", "%%14674", Admin, null)]
     [InlineData("sIDHistory", "user", "%%14675", Dn, DcAuditEvents.History)]
     [InlineData("description", "user", "%%14674", Dn, null)]
     public void Directory_change_requires_the_specific_attribute_and_object(string attribute, string type,
-        string operation, string dn, string? rule)
+        string? operation, string dn, string? rule)
     {
         var scope = new PasswordScope(Guid.Empty.ToString(), "sli.windows.ad-dc", "dc", "v1", "");
-        var native = Native(5136, Fields(5136, attribute, dn, operation, type));
+        var fields = Fields(5136, attribute, dn, operation ?? "", type);
+        if (operation is null) fields.Remove("OperationType");
+        var native = Native(5136, fields);
         var row = Assert.Single(DetectionNative.ParseEvents(scope, [new JsonObject {
             ["source_xml"] = native["xml"]!.DeepClone(), ["event_id"] = 5136, ["native_id"] = "100",
             ["occurred_at_utc"] = native["time_created"]!.DeepClone(), ["sha256"] = new string('a',64) }]));

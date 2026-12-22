@@ -739,8 +739,13 @@ public static class ProblemPresentation
         row["assigned_to_text"] = assigned.Length > 0 ? assigned : ProblemJson.Text(messages["assigned_to_text"]?["text"]);
         var entities = ProblemJson.Array(finding["entities"]).OfType<JsonObject>();
         if (queue) entities = entities.Where(e => !(ProblemJson.Text(e["entity_role"]) == "source_host" && Regex.IsMatch(ProblemJson.Text(e["display_name"]), @"\A[0-9]+\z")));
+        // Stored queue previews can still have actor-first entity order.
+        if (queue && ProblemRepository.DirectoryObjectRules.Contains(rule))
+            entities = entities.OrderByDescending(e => ProblemJson.Text(e["entity_role"]) is "target" or "target_entity");
         var entityMessages = entities.Select(e => {
             string value = ProblemJson.Text(e["display_name"]).Trim();
+            if (queue && ProblemJson.Text(e["entity_type"]) == "object" && ProblemRepository.DirectoryObjectName(value) is { Length: > 0 } name)
+                return JsonValue.Create(name);
             if (queue && ProblemRepository.Sid(value) is not null)
                 return finding["_queue_names"]?[value]?.DeepClone() ?? M("security.problems.actor.unknown");
             return identity["principals"]?[value]?["label"]?.DeepClone() ?? Principal(value, ProblemJson.Text(e["entity_role"]) == "source_host") ?? M("security.problems.entity.unknown");
