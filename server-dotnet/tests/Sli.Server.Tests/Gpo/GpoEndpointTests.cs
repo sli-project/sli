@@ -128,6 +128,7 @@ public sealed class GpoEndpointTests
         else { Assert.Equal(new long[]{1},store.Domains);Assert.Equal(1,store.Reads);if(suffix.StartsWith("/export",StringComparison.Ordinal)) {Assert.Equal("text/csv",response.Content.Headers.ContentType!.MediaType);Assert.True(response.Headers.Contains("X-Sli-Export-Rows"));Assert.StartsWith("sli-ad.gpo.v2-complete-",response.Content.Headers.ContentDisposition!.FileName!.Trim('"'));} }
     }
     [Theory] [InlineData("")] [InlineData("/data")] [InlineData("/export.csv")] [InlineData("/rows/gpo-a/detail")]
+    [InlineData("/data?tab=gpos&policy_id=synthetic-policy&domain=1&visible_settings=1")]
     public async Task Every_route_rejects_missing_rights_before_data(string suffix)
     {
         var store=new GpoReportTests.Store();using var host=await Host(store,allowed:false);using var client=host.GetTestClient();using var response=await client.GetAsync(Prefix+suffix,TestContext.Current.CancellationToken);Assert.Equal(HttpStatusCode.Forbidden,response.StatusCode);Assert.Equal(0,store.Reads);

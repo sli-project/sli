@@ -57,7 +57,9 @@ internal static class GpoSnapshotComparison
             var next = new Version(snapshot with { Payload = null, PreviousPayload = null }, policy is null ? new() : GpoInventory.Versions(policy), Rows(payload, policyId));
             if (current is not null && (!JsonNode.DeepEquals(current.Numbers, next.Numbers) || !SameVersion(current.Rows, next.Rows)))
                 choices.Add(Choice(current));
-            // In descending order this keeps the earliest observation of the same version.
+            else if (current is not null && current.Rows.Any(Sli.Agent.Protocol.GpoPasswordPolicy.IsReadable)
+                && !next.Rows.Any(Sli.Agent.Protocol.GpoPasswordPolicy.IsReadable))
+                continue; // Keep a readable observation when the earlier collector masked the same version.
             current = next;
         }
         if (current is not null)

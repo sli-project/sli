@@ -11,6 +11,12 @@ it.each(["en", "ru"] as const)("formats GPO facts in %s without turning a certif
   const value = (setting_name: string, value_display: string) => displaySetting({
     id: "setting", side: "computer", category: "Account Policy", setting_name, value_display,
   }).value_display;
+  expect(value("mAximumPasswordAge", "42")).toBe(value("MaximumPasswordAge", "42"));
+  const reversible = displaySetting({ id: "flag", side: "computer", category: "Account Policy",
+    setting_name: "cleartextpassword", value_display: "false" });
+  expect(reversible.setting_name).toBe(locale === "en" ? "Store passwords using reversible encryption"
+    : "Хранить пароли с обратимым шифрованием");
+  expect(reversible.value_display).toBe(value("PasswordComplexity", "0"));
   expect(value("Option", "true")).toBe(locale === "en" ? "Yes" : "Да");
   expect(value("Option", "false")).toBe(locale === "en" ? "No" : "Нет");
   expect(value("MaximumPasswordAge", "0")?.toLowerCase()).toBe(locale === "en" ? "never" : "никогда");

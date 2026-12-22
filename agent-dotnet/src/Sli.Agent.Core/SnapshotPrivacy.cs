@@ -39,16 +39,18 @@ public static class SnapshotPrivacy
             foreach (var (key, value) in obj) redacted[key] = Secrets.Contains(Normalize(key)) ? new JsonObject { ["redacted"] = true } : Mask(value, false);
             return redacted;
         }
-        var named = obj.Any(p => Named.Contains(p.Key.ToLowerInvariant()) && JsonRead.TryString(p.Value, out var s) && Sensitive(s));
+        var named = GpoPasswordPolicy.HasEmptyName(obj) || obj.Any(p => Named.Contains(p.Key.ToLowerInvariant()) && JsonRead.TryString(p.Value, out var s) && Sensitive(s));
         bool HasPath(string area) => new[] { "path", "source_xml_path" }.Any(k => JsonRead.TryString(obj[k], out var p) && Regex.IsMatch(p, "(?:^|/)" + area + "(?:/|$)", RegexOptions.IgnoreCase));
         var script = HasPath("scripts?") || JsonRead.TryString(obj["kind"], out var kind) && Regex.IsMatch(kind, "(?:^|/)scripts?(?:/|$)", RegexOptions.IgnoreCase);
         var registryFact = HasPath("registry") || string.Equals(obj["kind"]?.ToString(), "registry", StringComparison.OrdinalIgnoreCase);
+        var account = named && !script && !registryFact && GpoPasswordPolicy.IsReadable(obj);
         var result = new JsonObject();
         foreach (var (key, value) in obj)
         {
             var normalized = Normalize(key); var lower = key.ToLowerInvariant();
             if (Raw.Contains(normalized) || normalized.StartsWith("rawsysvol", StringComparison.Ordinal) || normalized.StartsWith("rawxml", StringComparison.Ordinal)) continue;
-            if (key is "redacted_fields" or "sensitive_value_present" or "truncated_fields") result[key] = value?.DeepClone();
+            if (account && key is "setting_name" or "value_display") result[key] = value?.DeepClone();
+            else if (key is "redacted_fields" or "sensitive_value_present" or "truncated_fields") result[key] = value?.DeepClone();
             else if (Sensitive(key) || normalized == "key" && !registry && JsonRead.TryString(value, out var path) && !Regex.IsMatch(path, @"\A(?:HKEY_[A-Z_]+|HKLM|HKCU|HKCR|HKU|Software|System)(?:\\|$)", RegexOptions.IgnoreCase)
                 || named && Values.Contains(lower) || script && (Values.Contains(lower) || lower is "command" or "arguments" or "parameters") && !ScriptValue(value))
                 result[key] = value is null ? null : JsonValue.Create(Hidden);
