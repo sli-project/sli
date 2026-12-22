@@ -15,6 +15,66 @@ namespace Sli.Server.Tests.Problems;
 public sealed class ProblemAutoClosePostgresTests
 {
     [Fact]
+    public async Task Sweep_records_committed_batches_once_and_rollback_keeps_the_journal()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 709);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        // Exercise the intervening version even on branches where 709 is still pending.
+        await PostCollectionPostgres.Sql(db, """
+            insert into schema_migrations(version,name) values(709,'fixture_previous') on conflict(version) do nothing;
+            """, ct);
+        var migration = MigrationDirectory.Read(710).Single(row => row.Version == 710).Path;
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        await using var worker = new NpgsqlConnection(fixture.Dsn("sli_storage_lifecycle_delete_login"));
+        await worker.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(worker, "set role adlog_storage_lifecycle_delete", ct);
+        Assert.Equal(false, await ReadAsync(worker, "select has_table_privilege(current_user,'public.action_journal673','insert')", ct));
+        Assert.Equal(false, await ReadAsync(db, """
+            select has_function_privilege('adlog_user','public.record_problem_autoclose710(bigint)','execute')
+            """, ct));
+        foreach (var value in new[] { "null", "0", "-1" })
+        {
+            var invalid = await Assert.ThrowsAsync<PostgresException>(() =>
+                ReadAsync(worker, $"select public.record_problem_autoclose710({value})", ct));
+            Assert.Equal("22023", invalid.SqlState);
+        }
+
+        const string seed = """
+            insert into findings(id,fingerprint,rule_code,title,status,severity,last_seen_utc)
+            select n,'sweep-'||n,'synthetic-rule','Synthetic problem','new','high',(now()-interval '15 days')::text
+            from generate_series(1001,1501) n;
+            """;
+        await PostCollectionPostgres.Sql(db, seed, ct);
+        Task Sweep() => LifecycleRuntime.CloseInactiveProblemsAsync(worker, DateTime.UtcNow, _ => { }, ct);
+        await Sweep();
+        await Sweep();
+        const string entries = """
+            select array_agg(changes->0->>'after' order by id) from action_journal673
+            where action='problems_autoclosed'
+            """;
+        Assert.Equal(new[] { "501" }, Assert.IsType<string[]>(await ReadAsync(db, entries, ct)));
+        Assert.Equal(true, await ReadAsync(db, """
+            select actor_kind='sli' and actor_name='SLI' and section='problems' and object_kind='problem_autoclose'
+                and object_key='sweep' and object_name='SLI' and link is null and result='done'
+                and changes='[{"field":"closed","after":"501"}]'::jsonb
+            from action_journal673 where action='problems_autoclosed'
+            """, ct));
+
+        await PostCollectionPostgres.Sql(db, """
+            update findings set status='new' where id between 1001 and 1501;
+            alter table findings add constraint fail_second_batch check(id<>1501 or status<>'closed');
+            """, ct);
+        var failure = await Assert.ThrowsAsync<PostgresException>(Sweep);
+        Assert.Equal("fail_second_batch", failure.ConstraintName);
+        Assert.Equal(new[] { "501", "500" }, Assert.IsType<string[]>(await ReadAsync(db, entries, ct)));
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        Assert.Equal(true, await ReadAsync(db, "select to_regprocedure('public.record_problem_autoclose710(bigint)') is null", ct));
+        Assert.Equal(new[] { "501", "500" }, Assert.IsType<string[]>(await ReadAsync(db, entries, ct)));
+    }
+
+    [Fact]
     public async Task Upgrade_closes_1200_in_batches_and_refreshes_queue_and_home()
     {
         var ct = TestContext.Current.CancellationToken;

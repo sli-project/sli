@@ -932,6 +932,8 @@
     "config/postgres_migrations/707_detection_read_cost.sql": "1536969a72a824accbb60c36280c94d5aba04440316152942641b0ee2782be03",
     "config/postgres_migrations/708_telegram_problem_actions.rollback.sql": "28fed01df482a31c08905f2a9b4194af75e2ba839b41def018c5cb7bff962e65",
     "config/postgres_migrations/708_telegram_problem_actions.sql": "ae22cf7713a98099aef5ab7b6f593815a56f25d63cb1fa8521dbda60d758e410",
+    "config/postgres_migrations/710_autoclose_journal.rollback.sql": "49dab8e45c9a73c8afbe22b8700b5d296b8aeba032ed8e8b6507faafa4692f44",
+    "config/postgres_migrations/710_autoclose_journal.sql": "0a6d1037b27c3869e2ffdf931c37a579eda693c64777365bc7324d419897381c",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
