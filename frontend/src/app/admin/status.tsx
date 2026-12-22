@@ -9,6 +9,7 @@ import { formatDate, formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { downloadOperationsExport } from "../operations-actions";
 import { overdueSnapshots, statusAdDcImportIssue, statusAdPublicationIssues, statusAuditChecks, statusPasswordRules, statusServices, statusSourceHosts, statusSources } from "./status-view";
+import { auditEnableFlags } from "./agent-audit-plan";
 import { RestoreAgentAction } from "./agent-restore-action";
 import { agentCounts, useAgentSetup } from "./agent-state";
 import { securityEventAgeFacts, validSecurityEventAge } from "./agent-event-age-view";
@@ -192,15 +193,31 @@ type StatusRow = {
   action?: ReactNode;
 };
 
-function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLabel, showDetails }: {
+function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLabel, showDetails, inlinePanel }: {
   id: string; title: string; rows: StatusRow[]; pending?: boolean; retry?: () => unknown;
   empty?: string; nameLabel?: string; timeLabel?: string; showDetails?: boolean;
+  inlinePanel?: (id: string) => ReactNode;
 }) {
   const [selectedId, setSelectedId] = useState<string>();
   const selected = rows.find((row) => row.id === selectedId);
   useEffect(() => {
     if (selectedId && (!selected || retry)) setSelectedId(undefined);
   }, [selectedId, selected, retry]);
+  const panelId = id + "-panel";
+  function activate(row: StatusRow) {
+    setSelectedId(inlinePanel && selectedId === row.id ? undefined : row.id);
+    if (inlinePanel) document.getElementById(id + "-" + row.id)?.focus();
+  }
+  useEffect(() => {
+    if (!inlinePanel || !selectedId) return;
+    function close(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      document.getElementById(id + "-" + selectedId)?.focus();
+      setSelectedId(undefined);
+    }
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [id, inlinePanel, selectedId]);
   const checkedLabel = timeLabel ?? t("systemStatus.lastCheck");
   const missingCheck = EMPTY_VALUE;
   const columns: TableColumn<StatusRow>[] = [
@@ -213,7 +230,12 @@ function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLab
       </> : row.state },
     { key: "checked", label: checkedLabel, render: (row) => row.checked || missingCheck },
   ];
-  if (showDetails) columns.push({
+  if (inlinePanel) columns.push({
+    key: "action", label: t("systemStatus.action"), align: "end",
+    render: row => <Button id={id + "-" + row.id} aria-expanded={selectedId === row.id} aria-controls={panelId}
+      onClick={event => { event.stopPropagation(); activate(row); }}>{t("systemStatus.audit.toggle")}</Button>,
+  });
+  else if (showDetails) columns.push({
     key: "details", label: t("systemStatus.details"),
     renderHeader: () => <span className="sli-ds-sr-only">{t("systemStatus.details")}</span>,
     align: "end",
@@ -229,9 +251,10 @@ function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLab
     {pending ? <LoadingRegion><TableSkeleton columns={columns.length}/></LoadingRegion>
       : retry ? <p role="status">{t("systemStatus.failed", { table: title })} <Button onClick={() => void retry()}>{t("systemStatus.retry")}</Button></p>
       : rows.length ? <DataTable wrapCells columns={columns} rows={rows} rowKey={(row) => row.id} labelledBy={id} showFooter={false}
-        onRowClick={(row) => setSelectedId(row.id)} selectedKey={selectedId}/>
+        onRowClick={activate} selectedKey={selectedId}/>
       : empty ? <p>{empty}</p> : null}
-    {selected && !retry ? <DetailDrawer open title={selected.name} onClose={() => setSelectedId(undefined)} footer={selected.action}>
+    {inlinePanel ? <div id={panelId} hidden={!selected}>{selected && inlinePanel(selected.id)}</div>
+      : selected && !retry ? <DetailDrawer open title={selected.name} onClose={() => setSelectedId(undefined)} footer={selected.action}>
       <FactList facts={[
         { label: t("systemStatus.state"), value: selected.state },
         { label: checkedLabel, value: selected.checked || missingCheck },
@@ -239,6 +262,56 @@ function StatusArea({ id, title, rows, pending, retry, empty, nameLabel, timeLab
       ]}/>
     </DetailDrawer> : null}
   </section>;
+}
+
+type AuditCheck = ReturnType<typeof statusAuditChecks>[number];
+type AuditSetting = AuditCheck["agent"][number];
+
+export function AuditChecks({ checks, checked, canManage }: { checks: AuditCheck[]; checked?: string; canManage: boolean }) {
+  if (!checks.length) return null;
+  return <StatusArea id="status-audit-checks" title={t("systemStatus.auditChecks")} nameLabel={t("systemStatus.computer")}
+    rows={checks.map(check => ({ ...check, checked }))}
+    inlinePanel={id => <AuditPanel check={checks.find(check => check.id === id)!} canManage={canManage}/>}/>;
+}
+
+function AuditPanel({ check, canManage }: { check: AuditCheck; canManage: boolean }) {
+  const { policy, agent, other, detections } = check;
+  const numbered = policy.length > 0 && agent.length > 0;
+  const policies = [...new Set(policy.flatMap(row => row.policyName ? [row.policyName] : []))];
+  const flags = auditEnableFlags(agent.map(row => row.key));
+  const setting: TableColumn<AuditSetting> = { key: "setting", label: t("systemStatus.audit.setting"), wrap: true, value: row => row.name };
+  const affected: TableColumn<AuditSetting> = { key: "detections", label: t("systemStatus.audit.detections"), wrap: true,
+    render: row => row.detections.join("; ") || EMPTY_VALUE };
+  return <aside aria-label={check.name}>
+    <strong>{check.name}</strong>
+    {detections.length > 0 && <>
+      <h3>{t("systemStatus.audit.list", { count: detections.length })}</h3>
+      <ul>{detections.map((name, index) => <li key={index}>{name}</li>)}</ul>
+    </>}
+    {policy.length > 0 && <>
+      <h3 id="audit-policy">{numbered && "1. "}{t("systemStatus.audit.gpo")}</h3>
+      <small>{policies.map(name => t("systemStatus.audit.policyName", { name }) + " ")}{t("systemStatus.audit.path")}</small>
+      <DataTable compact density="compact" labelledBy="audit-policy" rows={policy} rowKey={row => row.key} showFooter={false} wrapCells
+        columns={[setting, { key: "mask", label: t("reports.gpo.audit.mode"), wrap: true, render: row =>
+          row.success ? t(row.failure ? "reports.gpo.audit.both" : "reports.gpo.audit.success")
+            : row.failure ? t("reports.gpo.audit.failure") : EMPTY_VALUE }, affected]}/>
+      <pre><code>{"gpupdate /force\nauditpol /get /category:*"}</code></pre>
+    </>}
+    {agent.length > 0 && <>
+      <h3 id="audit-agent">{numbered && "2. "}{t("systemStatus.audit.sli")}</h3>
+      <DataTable compact density="compact" labelledBy="audit-agent" rows={agent} rowKey={row => row.key} showFooter={false} wrapCells columns={[setting, affected]}/>
+      {canManage && <div className="sli-ds-form__actions">
+        {flags.length > 0 && <a className="sli-ds-button" data-variant="primary" href={check.href + "&enable=" + flags.map(encodeURIComponent).join(",")}>
+          {t("systemStatus.audit.enable", { name: check.name })}</a>}
+        <a className="sli-ds-button" href={check.href}>{t("systemStatus.auditOpen")}</a>
+      </div>}
+    </>}
+    {other.length > 0 && <>
+      <h3 id="audit-other">{t("systemStatus.audit.other")}</h3>
+      <DataTable compact density="compact" labelledBy="audit-other" rows={other} rowKey={row => row.key} showFooter={false} wrapCells
+        columns={[setting, { key: "cause", label: t("systemStatus.state"), wrap: true, value: row => row.cause }, affected]}/>
+    </>}
+  </aside>;
 }
 
 function agentLink(href: string) {
@@ -631,13 +704,7 @@ export function SystemStatusPage() {
     {canViewOperations ? <StatusArea id="status-services" title={t("systemStatus.services")} pending={operations.isPending}
       retry={operations.isError || !workers || workers.status === "unavailable" ? operations.refetch : undefined}
       empty={t("systemStatus.noServices")} rows={services}/> : null}
-    {auditChecks.length ? <StatusArea id="status-audit-checks" title={t("systemStatus.auditChecks")} nameLabel={t("systemStatus.computer")}
-      rows={auditChecks.map((check) => ({ ...check, checked: lastCheck,
-        facts: [{ label: t("systemStatus.auditChecks"), value: <ul>
-          {check.checks.map((label, index) => <li key={index}>{label}</li>)}
-        </ul> }],
-        action: canViewAgents ? <a className="sli-ds-button" href={check.href}>{t("systemStatus.auditOpen")}</a> : null,
-      }))}/> : null}
+    <AuditChecks checks={auditChecks} checked={lastCheck} canManage={canViewAgents}/>
     {canViewOperations ? <section className="sli-ds-home-section" aria-labelledby="status-storage">
       <h2 id="status-storage" className="sli-ds-section-title">{t("operations.page.title")}</h2>
       {backupProblem && <div role="status">{t("systemStatus.backupFailed")} · {formatDateTime(backupDate, timeZone)} · {resolveMessage({ code: backupReason }, t("backupRuns.generic"))}</div>}

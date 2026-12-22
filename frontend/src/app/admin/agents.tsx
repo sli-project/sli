@@ -258,7 +258,7 @@ function AgentsContent() {
   const filter: AgentFilter = filterParam === "silent" || filterParam === "auditOff" || filterParam === "disabled" ? filterParam : "all";
   const listSearch = () => {
     const search = new URLSearchParams(location.searchStr);
-    for (const key of ["agent_id", "configure", "register"]) search.delete(key);
+    for (const key of ["agent_id", "configure", "enable", "register"]) search.delete(key);
     return Object.fromEntries(search);
   };
   const setQuickFilter = (value: AgentFilter) => {
@@ -544,6 +544,7 @@ function AgentsContent() {
       </section> : null}
       {activeCardTab === "audit" ? <section>
         {dcAudit ? <AgentAuditPlanControls key={selected.id} agent={selected}
+          enable={params.get("configure") === "audit" && params.get("agent_id") === selected.id ? params.get("enable") ?? "" : ""}
           options={inventory.data?.pages[0]?.audit_plan_options ?? card.data?.audit_plan_options}
           canManage={Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"))} busy={action.isPending} timeZone={timeZone}
           onSaved={async () => {

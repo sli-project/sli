@@ -134,12 +134,6 @@ export function statusAdPublicationIssues(workers: RuntimeWorker[], timeZone: st
   });
 }
 
-function missingAudit(agent: AgentCollectionHealth["items"][number]) {
-  const audit = agent.windows_audit;
-  if (!audit || audit.policy_revision !== agent.policy_revision || ["disabled", "paused"].includes(agent.state)) return [];
-  return (audit.families.domain_controller?.required ?? []).filter(missingAuditSetting);
-}
-
 const detectionNames: Record<string, MessageKey> = {
   "l1-dc-scheduled-task-created": "security.problems.presentation.dc_scheduled_task_title",
   "l1-dc-service-installed": "security.problems.presentation.dc_service_installed_title",
@@ -158,6 +152,7 @@ const detectionNames: Record<string, MessageKey> = {
 };
 
 function detectionName(rule: string) {
+  if (rule.startsWith("dc-") || rule === "dcsync") rule = "qw." + rule;
   const key = detectionNames[rule] ?? `security.problems.presentation.${rule.replace(/^qw\.(?!password-)/, "t109.")}.title` as MessageKey;
   const title = Object.hasOwn(ru, key) ? t(key) : "";
   if (title && !/\{\w+\}/u.test(title)) return title;
@@ -167,51 +162,106 @@ function detectionName(rule: string) {
 }
 
 const auditCauses: Record<string, MessageKey> = {
-  managed_by_gpo: "systemStatus.auditPolicy", missing: "systemStatus.auditOff",
   unavailable: "agents.auditPlan.unavailable", conflict: "agents.auditPlan.conflict",
   access_denied: "agents.auditPlan.access_denied", unsupported: "systemStatus.auditUnavailable",
   read_error: "systemStatus.auditReadError",
 };
+
+const auditCategories = {
+  other_system_events: "system",
+  security_state_change: "system",
+  system_integrity: "system",
+  security_system_extension: "system",
+  process_creation: "tracking",
+  process_termination: "tracking",
+  dpapi_activity: "tracking",
+  pnp_activity: "tracking",
+  directory_service_access: "ds",
+  directory_service_changes: "ds",
+  detailed_directory_service_replication: "ds",
+  audit_policy_change: "policy",
+  authentication_policy_change: "policy",
+  authorization_policy_change: "policy",
+  other_policy_change: "policy",
+  mpssvc_rule_level_policy_change: "policy",
+  logon: "logon",
+  logoff: "logon",
+  special_logon: "logon",
+  kerberos_authentication_service: "account",
+  kerberos_service_ticket_operations: "account",
+  credential_validation: "account",
+  user_account_management: "management",
+  security_group_management: "management",
+  computer_account_management: "management",
+  other_account_management: "management",
+  file_share: "object",
+  other_object_access: "object",
+  filtering_platform_connection: "object",
+} as const;
+
+const auditOrder = new Map([...Object.keys(auditCategories), "powershell_script_block", "replication_rights_sacl",
+  "dpapi_backup_key_sacl", "adws_connections"].map((key, index) => [key, index]));
 
 export function statusAuditChecks(health: AgentCollectionHealth | null | undefined, domains: SetupDomain[]) {
   return activeSourceAgents(health, domains).flatMap(agent => {
     if (["disabled", "paused"].includes(agent.state)) return [];
     const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
     const href = `/app/agents?agent_id=${encodeURIComponent(agent.id)}&configure=audit`;
-    const groups = new Map<string, Map<string, string>>();
-    const add = (cause: string, id: string, label: string) => {
-      const checks = groups.get(cause) ?? new Map<string, string>();
-      checks.set(id, label);
-      groups.set(cause, checks);
-    };
-    const missing = missingAudit(agent);
-    for (const row of missing) {
-      const cause = row.state === "managed_by_gpo" ? row.state : "missing";
+    const audit = agent.windows_audit;
+    const requirements = audit && audit.policy_revision === agent.policy_revision ? audit.families.domain_controller?.required ?? [] : [];
+    const required = requirements.filter(missingAuditSetting);
+    const issues = agent.audit_plan_issues ?? [];
+    const rules = new Map<string, string>();
+    const settings = new Map<string, { cause: string; rules: Set<string> }>();
+    function add(key: string, cause?: string, rule?: string) {
+      if (!settings.has(key)) {
+        const row = required.find(item => item.subcategory === key);
+        settings.set(key, { cause: cause ?? issues.find(item => item.name === key)?.state
+          ?? (row?.state === "managed_by_gpo" ? row.state : "missing"), rules: new Set() });
+      }
+      if (rule) settings.get(key)!.rules.add(rule);
+    }
+    for (const gap of agent.dc_detection_gaps ?? []) {
+      if (!gap.missing.length) continue;
+      rules.set(gap.rule, detectionName(gap.rule));
+      for (const input of gap.missing) add(input.name, input.cause, gap.rule);
+    }
+    for (const row of required) {
+      add(row.subcategory);
       if (!agent.dc_detection_gaps) for (const number of row.detections ?? []) {
         const label = auditDetectionName(number).replace(/^\d+\. /, "");
-        add(cause, String(number), label === EMPTY_VALUE ? t("systemStatus.auditCheck") : label);
-      }
-      if (row.domain_changes) add(cause, "domain", t("agents.auditDomainChanges"));
-    }
-    const covered = new Set<string>();
-    for (const gap of agent.dc_detection_gaps ?? []) {
-      for (const input of gap.missing) {
-        covered.add(input.name);
-        const cause = input.cause ?? agent.audit_plan_issues?.find(issue => issue.name === input.name)?.state
-          ?? missing.find(row => row.subcategory === input.name)?.state ?? "missing";
-        add(cause, gap.rule, detectionName(gap.rule));
+        rules.set(String(number), label === EMPTY_VALUE ? t("systemStatus.auditCheck") : label);
+        add(row.subcategory, undefined, String(number));
       }
     }
-    for (const issue of agent.audit_plan_issues ?? []) {
-      if (covered.has(issue.name)) continue;
-      const label = auditPlanLabel(issue.name);
-      add(issue.state, issue.name, label === issue.name && /[_/]/.test(label) ? auditPlanLabel(issue.group) : label);
-    }
-    return [...groups].map(([cause, checks]) => ({
-      id: `${agent.id}:${cause}`, name, href, checks: [...checks.values()],
-      state: [t(Object.hasOwn(auditCauses, cause) ? auditCauses[cause] : "systemStatus.auditUnavailable"),
-        pluralKey("systemStatus.auditCount", checks.size)].join(" · "),
-    }));
+    for (const issue of issues) add(issue.name, issue.state);
+    if (!settings.size) return [];
+
+    const detections = [...rules.values()];
+    const ordered = [...settings].sort(([a], [b]) => (auditOrder.get(a) ?? auditOrder.size) - (auditOrder.get(b) ?? auditOrder.size));
+    const entries = ordered.map(([key, item]) => {
+      const row = requirements.find(value => value.subcategory === key);
+      const issue = issues.find(value => value.name === key);
+      const category = Object.hasOwn(auditCategories, key) ? auditCategories[key as keyof typeof auditCategories] : undefined;
+      const label = auditPlanLabel(key);
+      const setting = category ? t(`systemStatus.audit.category.${category}`) + " → " +
+        t(`systemStatus.audit.item.${key as keyof typeof auditCategories}`)
+        : key.includes("/") ? t("systemStatus.audit.channel", { name: key.replace(/^Microsoft-Windows-/, "") })
+        : label === key && issue && key.includes("_") ? auditPlanLabel(issue.group) : label;
+      return { key, name: setting, cause: item.cause, success: row?.success, failure: row?.failure,
+        policyName: row?.policy_name, detections: [...item.rules].map(id => rules.get(id)!) };
+    });
+    const policy = entries.filter(item => item.cause === "managed_by_gpo");
+    const agentSettings = entries.filter(item => item.cause === "missing");
+    const other = entries.filter(item => !["managed_by_gpo", "missing"].includes(item.cause))
+      .map(item => ({ ...item, cause: t(Object.hasOwn(auditCauses, item.cause) ? auditCauses[item.cause] : "systemStatus.auditUnavailable") }));
+    const summary = [
+      policy.length && pluralKey("systemStatus.audit.policyCount", policy.length),
+      agentSettings.length && pluralKey("systemStatus.audit.agentCount", agentSettings.length),
+      ...new Set(other.map(item => item.cause)),
+    ].filter(Boolean).join(", ");
+    const state = detections.length ? pluralKey("systemStatus.audit.blocked", detections.length) + ": " + summary : summary;
+    return [{ id: agent.id, name, href, state, detections, policy, agent: agentSettings, other }];
   });
 }
 
