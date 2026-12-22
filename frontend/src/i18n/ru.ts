@@ -1955,7 +1955,7 @@ export const ru = {
   "workstations.flagship.noc_aria": "Сводка защиты и сигналов парка рабочих станций",
   "workstations.flagship.noc.show": "Показать сводку",
   "workstations.flagship.noc.hide": "Скрыть сводку",
-  "workstations.flagship.noc.protection": "Защита: BitLocker {bitlocker}/{total} · Defender {defender}/{total}",
+  "workstations.flagship.noc.protection": "Защита: BitLocker {bitlocker} · Defender {defender}",
   "workstations.flagship.noc.signals": "Сигналы",
   "workstations.flagship.noc.software": "Нежелательное ПО",
   "workstations.flagship.noc.folders": "Папки",

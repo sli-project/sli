@@ -1856,33 +1856,50 @@ internal static class WorkstationControlsReader
 
     private static string? ResolveLastUser(JsonObject station, List<JsonObject> stationEvents)
     {
-        if (station["last_interactive_login"] is JsonObject login && login["account"] is JsonObject acc)
+        static string? Interactive(string? name, string? domain, string? sid)
         {
-            string? name = acc.Text("name");
-            if (!string.IsNullOrWhiteSpace(name))
+            if (string.IsNullOrWhiteSpace(name)) return null;
+            int slash = name.LastIndexOf('\\');
+            if (slash >= 0)
             {
-                string? dom = acc.Text("domain");
-                return !string.IsNullOrWhiteSpace(dom) ? $"{dom}\\{name}" : name;
+                domain = name[..slash];
+                name = name[(slash + 1)..];
             }
+            string user = name.Trim().ToUpperInvariant();
+            if (user is "" or "-" or "SYSTEM" or "LOCAL SERVICE" or "NETWORK SERVICE" or "ANONYMOUS LOGON"
+                or "DEFAULTACCOUNT" or "WDAGUTILITYACCOUNT" || user.EndsWith('$')
+                || user.StartsWith("S-1-", StringComparison.Ordinal)
+                || user.StartsWith("DWM-", StringComparison.Ordinal)
+                || user.StartsWith("UMFD-", StringComparison.Ordinal)
+                || user is "CODEXSANDBOXONLINE" or "CODEXSANDBOXOFFLINE"
+                || domain?.ToUpperInvariant() is "NT AUTHORITY" or "NT SERVICE" or "WINDOW MANAGER" or "FONT DRIVER HOST" or "IIS APPPOOL"
+                || sid is "S-1-5-18" or "S-1-5-19" or "S-1-5-20" or "S-1-5-7"
+                || sid?.StartsWith("S-1-5-80-", StringComparison.Ordinal) == true
+                || sid?.StartsWith("S-1-5-82-", StringComparison.Ordinal) == true
+                || sid?.StartsWith("S-1-5-90-", StringComparison.Ordinal) == true
+                || sid?.StartsWith("S-1-5-96-", StringComparison.Ordinal) == true) return null;
+            return !string.IsNullOrWhiteSpace(domain) && domain != "-" ? $"{domain}\\{name}" : name;
         }
 
+        string? saved = null;
+        DateTimeOffset observed = DateTimeOffset.MinValue;
+        if (station["last_interactive_login"] is JsonObject login && login["account"] is JsonObject acc
+            && login["logon_type"]?.ToString() is "2" or "10" or "11"
+            && DateTimeOffset.TryParse(login.Text("observed_at"), CultureInfo.InvariantCulture, DateTimeStyles.None, out observed))
+            saved = Interactive(acc.Text("name"), acc.Text("domain"), acc.Text("sid"));
+
+        // Authorized events are newest first. The actor can be the service initiating the logon.
         foreach (var ev in stationEvents)
         {
             if (Ws.Number(ev, "event_kind") != 4624) continue;
-            string? logonType = ev["outcome"]?.Text("LogonType")
-                ?? ev["method"]?.Text("LogonType")
-                ?? ev["fields"]?.Text("LogonType");
-            if (logonType is not ("2" or "10" or "11")) continue;
-            var principals = ev["method"]?["$principals"] as JsonObject;
-            string? tgtUser = principals?.Text("TargetUserName");
-            string? tgtDom = principals?.Text("TargetDomainName");
-            if (!string.IsNullOrWhiteSpace(tgtUser) && tgtUser is not ("-" or "S-1-0-0"))
-                return !string.IsNullOrWhiteSpace(tgtDom) && tgtDom != "-" ? $"{tgtDom}\\{tgtUser}" : tgtUser;
-            string? actor = ev.Text("actor");
-            if (!string.IsNullOrWhiteSpace(actor) && actor is not ("-" or "S-1-0-0"))
-                return actor;
+            string? Field(string key) => (ev["method"]?["$principals"]?[key] ?? ev["fields"]?[key])?.ToString();
+            string? type = (ev["outcome"]?["LogonType"] ?? ev["method"]?["LogonType"])?.ToString() ?? Field("LogonType");
+            if (type is not ("2" or "10" or "11") || Field("VirtualAccount")?.ToUpperInvariant() is "%%1842" or "YES" or "TRUE" or "1") continue;
+            string? user = Interactive(Field("TargetUserName") ?? ev.Text("target"), Field("TargetDomainName"), Field("TargetUserSid"));
+            if (user != null)
+                return saved != null && observed > Ws.Time(ev.Text("time_created_utc")) ? saved : user;
         }
-        return null;
+        return saved;
     }
 
     private static JsonObject BuildHwSpec(JsonObject? inventory)

@@ -1959,7 +1959,7 @@ export const en: Record<MessageKey, string> = {
   "workstations.flagship.noc_aria": "Workstation fleet posture and signals summary",
   "workstations.flagship.noc.show": "Show summary",
   "workstations.flagship.noc.hide": "Hide summary",
-  "workstations.flagship.noc.protection": "Protection: BitLocker {bitlocker}/{total} · Defender {defender}/{total}",
+  "workstations.flagship.noc.protection": "Protection: BitLocker {bitlocker} · Defender {defender}",
   "workstations.flagship.noc.signals": "Signals",
   "workstations.flagship.noc.software": "Unwanted software",
   "workstations.flagship.noc.folders": "Folders",

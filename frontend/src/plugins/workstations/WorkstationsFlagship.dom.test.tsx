@@ -683,6 +683,9 @@ describe("Workstations Flagship 5-tab workspace", () => {
       unobserve() {}
       disconnect() {}
     });
+    Object.assign(controlsState.posture_summary, {
+      bitlocker_off: 0, bitlocker_unknown: 1, defender_ok: 0, defender_degraded: 0, defender_unknown: 2,
+    });
     const view = mount();
     const fleet = await screen.findByRole("table", { name: t("workstations.overview.stations") });
     await within(fleet).findAllByText("AC");
@@ -705,6 +708,8 @@ describe("Workstations Flagship 5-tab workspace", () => {
     expect(getComputedStyle(tabs).flexWrap).toBe("nowrap");
     expect(summary().textContent).toContain("Нежелательное ПО 2");
     expect(summary().textContent).toContain("Папки 1");
+    expect(summary().textContent).toContain("BitLocker 1/1 · Defender —");
+    expect(summary().textContent).toContain("Сигналы 3");
     expect(within(summary()).queryByText("Защита парка")).toBeNull();
     fireEvent.click(within(summary()).getByRole("button", { name: "Показать сводку" }));
     checkCards();
