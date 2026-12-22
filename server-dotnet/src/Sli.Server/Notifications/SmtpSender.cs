@@ -16,22 +16,36 @@ public sealed class MailKitSmtpSessionFactory:ISmtpSessionFactory {public ISmtpS
 public sealed class SmtpResponseBudget(Action? progress=null):IProtocolLogger
 {
     private long count;
+    // Last reply that refused the credentials; only the numeric code is kept, never the reply text.
+    public int? CredentialRefusal {get;private set;}
     public IAuthenticationSecretDetector? AuthenticationSecretDetector {get;set;}
     public void LogConnect(Uri uri){}
     public void LogClient(byte[] buffer,int offset,int count){progress?.Invoke();}
-    public void LogServer(byte[] buffer,int offset,int count){progress?.Invoke();this.count+=count;if(this.count>65536)throw new IOException("smtp_response_limit");}
+    public void LogServer(byte[] buffer,int offset,int count){progress?.Invoke();this.count+=count;if(this.count>65536)throw new IOException("smtp_response_limit");
+        if(count>=3 && buffer.AsSpan(offset,3) is var code && (code.SequenceEqual("535"u8) || code.SequenceEqual("534"u8)))CredentialRefusal=code[2]=='5'?535:534;}
     public void Dispose(){}
 }
-internal sealed class MailKitSmtpSession(Action progress):ISmtpSession
+internal sealed class MailKitSmtpSession:ISmtpSession
 {
-    private readonly SmtpClient client=new(new SmtpResponseBudget(progress)){Timeout=5000};
+    private readonly SmtpResponseBudget budget;
+    private readonly SmtpClient client;
+    public MailKitSmtpSession(Action progress){budget=new(progress);client=new(budget){Timeout=5000};}
     public async Task ConnectAsync(SmtpSettings settings,string tls,CancellationToken ct)
     {
         client.LocalDomain=settings.Sender[(settings.Sender.LastIndexOf('@')+1)..];
         if(settings.Proxy.Length>0){var proxy=new Uri(settings.Proxy);client.ProxyClient=new HttpProxyClient(proxy.Host,proxy.Port);}
         await client.ConnectAsync(settings.Host,settings.Port,tls=="tls"?SecureSocketOptions.SslOnConnect:SecureSocketOptions.StartTls,ct);
     }
-    public Task AuthenticateAsync(SmtpSettings settings,CancellationToken ct)=>client.AuthenticateAsync(settings.User,settings.Password,ct);
+    public Task AuthenticateAsync(SmtpSettings settings,CancellationToken ct)=>AuthenticateAsync(client,budget,settings,ct);
+    internal static async Task AuthenticateAsync(SmtpClient client,SmtpResponseBudget budget,SmtpSettings settings,CancellationToken ct)
+    {
+        try {await client.AuthenticateAsync(settings.User,settings.Password,ct);}
+        catch(Exception e) when(budget.CredentialRefusal is not null && (e is IOException or SmtpProtocolException))
+        {
+            // Gmail refuses the credentials and hangs up; MailKit then fails on its next mechanism and hides the refusal.
+            throw new MailKit.Security.AuthenticationException("smtp_auth_refused",new SmtpCommandException(SmtpErrorCode.UnexpectedStatusCode,(SmtpStatusCode)budget.CredentialRefusal!.Value,"smtp_auth_refused"));
+        }
+    }
     public async Task SendAsync(MimeMessage message,CancellationToken ct)=>await client.SendAsync(message,ct);
     public void Dispose()=>client.Dispose();
 }
