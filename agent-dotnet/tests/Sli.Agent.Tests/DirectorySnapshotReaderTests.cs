@@ -478,6 +478,70 @@ public sealed class DirectorySnapshotReaderTests
     }
 
     [Fact]
+    public async Task EmbeddedTemplatesKeepLegacyIdsAndGovernanceFacts()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var policy = Policy("gpo-full");
+        var request = DirectorySnapshotReader.Request(policy);
+        request["collector"] = """
+            param($Policy, $LocalDc, $LocalSysvol)
+            $x = '<GPO><Computer><ExtensionData><Extension><Policy><Name>Sample</Name><State>Enabled</State><Category>System/Scripts</Category><Explain>Demo</Explain><Supported>Demo</Supported><Numeric><Name>Count:</Name><Value>42</Value></Numeric></Policy></Extension></ExtensionData></Computer></GPO>'
+            function Rows($xml) {
+                (ConvertTo-SLIGpoV2Settings -Xml ([xml]$xml) -GpoId fixture -GpoName Fixture -Side computer -Maximum 50 -ObservedAt now).rows
+            }
+            $second = '<Policy><Name>Other</Name><State>Disabled</State><Category>Display</Category></Policy>'
+            $two = $x.Replace('</Extension>', "$second</Extension>")
+            $captionA = $x.Replace('</Policy>', '<Text><Name>Caption A</Name></Text></Policy>')
+            $captionB = $captionA.Replace('Caption A','Caption B')
+            $duplicate = $captionA.Replace('</Extension>', ([xml]$captionB).SelectSingleNode('//Policy').OuterXml + '</Extension>')
+            $nested = @'
+            <DropDownList><Name>Color:</Name><Value><Name>Blue</Name></Value></DropDownList>
+            <EditText><Name>Title</Name><Value>Test</Value></EditText>
+            <CheckBox><Name>Show</Name><State>Disabled</State></CheckBox>
+            <ListBox><Name>Items</Name><ExplicitValue>true</ExplicitValue><Additive>true</Additive><Value>
+            <Element><Name>A</Name><Data>1</Data></Element><Element><Data>2</Data></Element></Value></ListBox>
+            <MultiText><Value><String>One</String><String>Two</String></Value></MultiText>
+            <Text><Name>Caption</Name></Text><EditText><Name>Example password</Name><Value>invented-private</Value></EditText>
+            '@
+            [ordered]@{
+                engine = $PSVersionTable.PSVersion.ToString()
+                single = Rows $x
+                captions = @(Rows $duplicate)
+                captionA = (Rows $captionA).part_ids
+                captionB = (Rows $captionB).part_ids
+                changed = Rows ($x.Replace('Enabled','Disabled'))
+                two = @(Rows $two)
+                equal = @(Rows ($two.Replace('Disabled','Enabled')))
+                conflict = @(Rows ($two.Replace('Other','Sample').Replace('Display','System/Scripts')))
+                nested = Rows ($x.Replace('</Policy>', "$nested</Policy>"))
+                facts = (ConvertFrom-SLIGpoReportXml $x).attributes.gpo_settings
+            } | ConvertTo-Json -Depth 12 -Compress
+            """;
+        var result = await DirectorySnapshotReader.RunCollectorAsync(policy.ModuleId, request, CancellationToken.None);
+        Assert.StartsWith("5.1.", result["engine"]!.ToString());
+        var single = result["single"]!;
+        var merged = Assert.Single(result["captions"]!.AsArray())!;
+        var expected = result["captionA"]!.AsArray().Concat(result["captionB"]!.AsArray()).Select(id => id!.ToString()).Distinct();
+        Assert.Equal(expected, merged["part_ids"]!.AsArray().Select(id => id!.ToString()));
+        Assert.Equal("Policy", single["path"]!.ToString());
+        Assert.Equal(single["id"]!.ToString(), result["changed"]!["id"]!.ToString());
+        Assert.Equal(new[] {
+            "setting-047ca226-48a6-4a5c-be04-cf4ffc3eddf3", "setting-d337b506-1bd2-866a-d43a-391739b1b5be",
+            "setting-31b83a95-48f0-97c2-1cf0-fd47236707db", "setting-5af4ad94-4c8c-64d1-077e-4f75a186d525",
+            "setting-f5703cb5-d990-1dde-2eb1-d36e15075e6d"
+        }, single["part_ids"]!.AsArray().Select(id => id!.ToString()));
+        Assert.Equal("c24bdaf78444bd5c6bc094901ce2bad80cb0a2cc4ef53ab3aa9f844de05e42b4",
+            Assert.Single(result["facts"]!.AsArray())!["sha256"]!.ToString());
+        Assert.Equal(new[] { "System/Scripts", "Display" }, result["two"]!.AsArray().Select(r => r!["category"]!.ToString()));
+        Assert.Equal("Disabled", result["two"]![1]!["value_display"]!.ToString());
+        Assert.Equal(2, result["equal"]!.AsArray().Count);
+        Assert.Equal(2, result["conflict"]!.AsArray().Select(r => r!["id"]!.ToString()).Distinct().Count());
+        Assert.Equal("Enabled\nCount: 42\nColor: Blue\nTitle: Test\nShow: Disabled\nItems: A = 1, 2\nOne, Two",
+            result["nested"]!["value_display"]!.ToString());
+        Assert.DoesNotContain("invented-private", result.ToJsonString());
+    }
+
+    [Fact]
     public async Task EmbeddedGpoNormalizerKeepsAuditModesAndEachRightWithItsMembers()
     {
         if (!OperatingSystem.IsWindows()) return;

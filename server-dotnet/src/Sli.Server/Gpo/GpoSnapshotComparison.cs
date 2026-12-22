@@ -20,7 +20,7 @@ internal interface IGpoSnapshotReadStore
 internal static class GpoSnapshotComparison
 {
     readonly record struct SettingKey(string Side, string Extension, string Path, string Name);
-    sealed record Version(GpoPolicySnapshot Snapshot, JsonObject Numbers, Dictionary<SettingKey, Dictionary<string, JsonObject>> Settings);
+    sealed record Version(GpoPolicySnapshot Snapshot, JsonObject Numbers, JsonObject[] Rows);
 
     internal static async Task<JsonObject> QueryAsync(IGpoSnapshotReadStore store, GpoRequest request, CancellationToken ct)
     {
@@ -42,7 +42,8 @@ internal static class GpoSnapshotComparison
         if (before is null || after is null)
             return GpoReport.Result("empty", coverage: new JsonObject { ["snapshot_comparison_state"] = "unavailable" });
 
-        return GpoReport.Result("ok", collections: new JsonObject { ["snapshot_comparison"] = Compare(Settings(before, policyId), Settings(after, policyId)) });
+        var aligned = GpoSettingFormat.Align(Rows(before, policyId), Rows(after, policyId));
+        return GpoReport.Result("ok", collections: new JsonObject { ["snapshot_comparison"] = Compare(Settings(aligned.Before), Settings(aligned.After)) });
     }
 
     private static async Task<JsonArray> VersionChoicesAsync(IAsyncEnumerable<GpoPolicySnapshot> snapshots, string policyId, CancellationToken ct)
@@ -53,8 +54,8 @@ internal static class GpoSnapshotComparison
         {
             if (snapshot.Payload is not { } payload) continue;
             var policy = payload.Rows("gpos").FirstOrDefault(row => row.Text("id") == policyId);
-            var next = new Version(snapshot, policy is null ? new() : GpoInventory.Versions(policy), Settings(payload, policyId));
-            if (current is not null && (!JsonNode.DeepEquals(current.Numbers, next.Numbers) || !SameSettings(current.Settings, next.Settings)))
+            var next = new Version(snapshot with { Payload = null, PreviousPayload = null }, policy is null ? new() : GpoInventory.Versions(policy), Rows(payload, policyId));
+            if (current is not null && (!JsonNode.DeepEquals(current.Numbers, next.Numbers) || !SameVersion(current.Rows, next.Rows)))
                 choices.Add(Choice(current));
             // In descending order this keeps the earliest observation of the same version.
             current = next;
@@ -70,6 +71,12 @@ internal static class GpoSnapshotComparison
             row["observed_at"] = Iso(version.Snapshot.ObservedAt);
             return row;
         }
+    }
+
+    private static bool SameVersion(JsonObject[] before, JsonObject[] after)
+    {
+        var aligned = GpoSettingFormat.Align(before, after);
+        return SameSettings(Settings(aligned.Before), Settings(aligned.After));
     }
 
     private static bool SameSettings(Dictionary<SettingKey, Dictionary<string, JsonObject>> before,
@@ -119,12 +126,17 @@ internal static class GpoSnapshotComparison
         }
     }
 
-    private static Dictionary<SettingKey, Dictionary<string, JsonObject>> Settings(JsonObject snapshot, string policyId)
+    private static JsonObject[] Rows(JsonObject snapshot, string policyId) =>
+        snapshot.Rows("settings").Where(row => row.Text("gpo_id") == policyId).ToArray();
+
+    private static Dictionary<SettingKey, Dictionary<string, JsonObject>> Settings(JsonObject[] rows)
     {
-        var settings = Array(snapshot.Rows("settings").Where(row => row.Text("gpo_id") == policyId));
+        var settings = Array(rows);
         var redacted = JsonNode.Parse(GpoSnapshotDocument.Redact(JsonSerializer.SerializeToElement(settings)).GetRawText());
         // The collector's row ID changes with the value or the collection format.
-        return GpoSettings.RowsFor(redacted.Rows()).GroupBy(row => row.Text("category") == "Registry" && row.Text("path").Length > 0
+        return GpoSettings.RowsFor(redacted.Rows()).GroupBy(row => GpoSettings.IsTemplate(row)
+                ? new SettingKey(row.Text("side"), "", row.Text("category"), row.Text("setting_name"))
+                : row.Text("category") == "Registry" && row.Text("path").Length > 0
                 ? new SettingKey(row.Text("side"), "", row.Text("path").ToUpperInvariant(), "")
                 : new SettingKey(row.Text("side"), row.Text("extension"), row.Text("path"), row.Text("setting_name")))
             .ToDictionary(group => group.Key, group => group.GroupBy(row => row["value_display"]?.ToJsonString() ?? "null")

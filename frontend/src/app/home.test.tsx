@@ -606,3 +606,14 @@ it("clears Home selections on tab changes and starts work on the visible selecti
   fireEvent.click(await screen.findByRole("button", { name: "Save decision" }));
   await waitFor(() => expect(decide).toHaveBeenCalledWith({ ids: [12], state: "active" }));
 });
+
+it.each(["en", "ru"] as const)("localizes GPO changes on Home in %s", async locale => {
+  setLocale(locale);
+  vi.mocked(api.homePeriod).mockResolvedValue({ ...example, changes: { ...example.changes, items: [
+    { at: "2026-11-22T01:25:00Z", name: "Example desktop", kind: "gpo", label: "Example option",
+      operation: "attribute_changed", before: "Enabled", after: "Disabled" },
+  ] } });
+  show();
+  const table = (await screen.findByText("Example desktop")).closest("table")!;
+  expect(table.textContent).toContain(locale === "ru" ? "Включено → Отключено" : "Enabled → Disabled");
+});
