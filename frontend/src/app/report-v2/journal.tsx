@@ -536,7 +536,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
   } : {});
   if (values.scope === "all") overviewLinks.set("scope", "all");
   const summaryParams = new URLSearchParams(fixedParams);
-  summaryParams.set("journal_part", "summary");
+  summaryParams.set("journal_part", overview ? "overview_summary" : "summary");
   summaryParams.set("limit", "1");
   const needsSummary = first?.journal_summary_pending === true && Boolean(windowBounds);
   const summary = useQuery({
@@ -699,7 +699,7 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     }}/>;
   const loadFailure = journalText(values.q ? "search_failed" : "load_failed");
   const failed = data.isError && !data.isFetchNextPageError || first?.state === "error";
-  const histogram = overview && first?.state !== "empty" && first?.items.length ? first.histogram : undefined;
+  const histogram = overview && first?.state !== "empty" && first?.items.length ? periodSummary?.histogram : undefined;
   return <Tabs items={tabs} active={active} onChange={(key) => change({ ...values, view: key })}>
     <ReportLayout title={definition.title} domain={typeof values.domain === "string" ? values.domain : undefined}
       controls={{
@@ -740,9 +740,9 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
               x: histogram.interval === "day" ? bucket.at.slice(0, 10) : bucket.at, y: bucket[outcome],
             })),
           })) }}/> : null}
-        {overview && windowBounds && typeof first?.journal_change_count === "number" && first.journal_change_count > 0
+        {overview && windowBounds && typeof periodSummary?.journal_change_count === "number" && periodSummary.journal_change_count > 0
         ? <div className="sli-ds-link-list">
-          <span>{journalText("changes_in_period", { count: formatNumber(first.journal_change_count) })}</span>
+          <span>{journalText("changes_in_period", { count: formatNumber(periodSummary.journal_change_count) })}</span>
           <a href={`/app/report/security.events.chains?${overviewLinks}`}>{journalText("open_changes")}</a>
         </div> : null}
         {(overview || active === "authentication" || active === "failures") && !finding && windowBounds && !failed &&

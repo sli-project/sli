@@ -207,6 +207,122 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
     private static readonly JournalOptions Options = new(true, null, null, "all", "", "", 1);
 
     [Fact]
+    public async Task Mixed_retention_pages_stop_on_the_newest_day_and_match_the_full_journal()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero).AddHours(12);
+        var boundary = end.AddHours(-12).AddDays(-14);
+        await using (var db = await fixture.Pg.OpenAsync(ct))
+        await using (var seed = new NpgsqlCommand("""
+            insert into servers(id,domain_id,hostname,fqdn,role) values(900001,1,'dc01','dc01.example.test','domain_controller');
+            select create_event_storage_partitions((@end at time zone 'UTC')::date-30,(@end at time zone 'UTC')::date);
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select n, @end - n*interval '1 second',4624,1,'user-'||n,'192.0.2.10','dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{"LogonType":"3"}'
+            from generate_series(1,120) n;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 1000+n*10+s, @end-interval '12 hours'-n*interval '1 day'+s*interval '1 second',4625,1,
+                'repeat-user','192.0.2.11','dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                '{"Status":"0xc000006a"}','{"LogonType":"3"}'
+            from generate_series(1,13) n cross join unnest(array[-2,-1,1,2]) s;
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 5000+n,@end-interval '20 days'-n*interval '1 second',4624,1,'cold-user',
+                case when n=1 then '198.51.100.42' else '198.51.100.20' end,'dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+            from generate_series(1,1200) n;
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,source,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            select (@end at time zone 'UTC')::date-30,sha256(convert_to('daily-'||n,'UTF8')),4624,1,'daily-user-'||n,'198.51.100.42','dc01.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}',8,
+                @end-interval '30 days',@end-interval '30 days'+interval '1 hour' from generate_series(1,2) n;
+            analyze event_hot;
+            analyze event_cold_facts;
+            """, db))
+        {
+            seed.Parameters.AddWithValue("end", end);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        var plans = new PlannedConnections(fixture);
+        await using var session = await new ReportDatabase(plans).OpenAsync(false, ct);
+        IEnumerable<JsonNode> Scans() => plans.Statements.SelectMany(s => PlanNodes(s["Plan"]!))
+            .Where(n => n.Number("Actual Loops") > 0);
+        // A notice for the previous command can arrive with the next read.
+        async Task FlushPlans() => await session.QueryAsync("select 1", [], ct);
+        foreach (bool collapse in new[] { true, false })
+        {
+            var options = Options with { Collapse = collapse, Domain = null, PageOnly = true };
+            await FlushPlans();
+            plans.Statements.Clear();
+            var first = await ReadAsync(session, options, end.AddDays(-30), end, boundary, ct);
+            var second = await ReadAsync(session, options, end.AddDays(-30), end, boundary, ct, first.Text("next_cursor"));
+            await FlushPlans();
+            Assert.Equal(Enumerable.Range(1, 100).Select(i => (long)i),
+                first.Array("items").Concat(second.Array("items")).Select(row => row.Number("id")));
+            var partitions = Scans().Select(n => n.Text("Relation Name")).OfType<string>()
+                .Where(name => name.StartsWith("event_hot_d", StringComparison.Ordinal)).ToArray();
+            Assert.NotEmpty(partitions);
+            Assert.All(partitions, name => Assert.Equal("event_hot_d" + end.ToString("yyyyMMdd", CultureInfo.InvariantCulture), name));
+
+            var sparseEnd = end.AddHours(-12);
+            string? cursor = null;
+            for (int page = 0; page < 2; page++)
+            {
+                var actual = await ReadAsync(session, options, end.AddDays(-30), sparseEnd, boundary, ct, cursor, limit: 7);
+                var full = await ReadAsync(session, options with { PageOnly = false }, end.AddDays(-30), sparseEnd, boundary, ct, cursor, limit: 7);
+                Assert.True(JsonNode.DeepEquals(full["items"], actual["items"]));
+                Assert.All(actual.Array("items"), row => Assert.Equal(collapse ? 2L : 1L, row.Number("event_count")));
+                Assert.True(actual.Flag("has_more"));
+                Assert.Equal(full.Text("next_cursor"), actual.Text("next_cursor"));
+                cursor = actual.Text("next_cursor");
+            }
+        }
+
+        var daily = Options with { Domain = null, PageOnly = true };
+        var firstDay = end.AddDays(-30);
+        var dayOne = await ReadAsync(session, daily, firstDay, firstDay.AddHours(2), boundary, ct, limit: 1);
+        var dayTwo = await ReadAsync(session, daily, firstDay, firstDay.AddHours(2), boundary, ct, dayOne.Text("next_cursor"), limit: 1);
+        var allDaily = await ReadAsync(session, daily with { PageOnly = false }, firstDay, firstDay.AddHours(2), boundary, ct);
+        Assert.True(dayOne.Flag("has_more"));
+        Assert.False(dayTwo.Flag("has_more"));
+        Assert.True(JsonNode.DeepEquals(allDaily.Array("items")[0], dayOne.Array("items").Single()));
+        Assert.True(JsonNode.DeepEquals(allDaily.Array("items")[1], dayTwo.Array("items").Single()));
+
+        foreach (string ip in new[] { "192.0.2.11", "198.51.100.42", "203.0.113.99" })
+        {
+            var query = new Dictionary<string, string> { ["q"] = ip, ["time_from"] = end.AddDays(-30).ToString("O"),
+                ["time_to"] = end.ToString("O") };
+            Task<JsonObject> Search(bool pageOnly, JournalPart part = JournalPart.Full) => JournalPage.ReadAsync(session, new ReportQuery(), "", new JsonObject(),
+                ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"], query,
+                Options with { Domain = null, PageOnly = pageOnly, Part = part, IncludePeriodMetadata = true }, 5, boundary, ct);
+            var full = await Search(false);
+            await FlushPlans();
+            plans.Statements.Clear();
+            var actual = await Search(true);
+            await FlushPlans();
+            Assert.True(JsonNode.DeepEquals(full["items"], actual["items"]));
+            Assert.Equal(full.Text("next_cursor"), actual.Text("next_cursor"));
+            Assert.Equal(ip == "203.0.113.99" ? 0 : ip == "198.51.100.42" ? 3 : 5, actual.Array("items").Count);
+            Assert.Contains(Scans(), n => n.Text("Index Name")?.Contains("short_event_entity_keys", StringComparison.Ordinal) == true);
+            var summary = await Search(false, JournalPart.Summary);
+            foreach (string field in new[] { "journal_counts", "journal_event_count", "filtered_count" })
+                Assert.True(JsonNode.DeepEquals(full[field], summary[field]), field);
+        }
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+        var overview = Options with { Domain = null, Overview = new(access, false), IncludePeriodMetadata = true, Part = JournalPart.Overview };
+        var pageResult = await ReadAsync(session, overview, end.AddDays(-30), end, boundary, ct);
+        Assert.True(pageResult.Flag("journal_summary_pending"));
+        Assert.Null(pageResult["histogram"]);
+        Assert.Equal(50, pageResult.Array("items").Count);
+        var totals = await ReadAsync(session, overview with { Part = JournalPart.OverviewSummary }, end.AddDays(-30), end, boundary, ct);
+        Assert.Empty(totals.Array("items"));
+        Assert.Equal(1336, totals["histogram"].Array("buckets").Sum(bucket => bucket.Number("success")));
+        Assert.Equal(52, totals["histogram"].Array("buckets").Sum(bucket => bucket.Number("failure")));
+    }
+
+    [Fact]
     public async Task Hot_overview_first_page_fits_the_read_and_statement_budgets()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -524,7 +640,12 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
             var options = Options with { Overview = new(access, false), IncludePeriodMetadata = true, Part = JournalPart.Overview };
             await using var db = await database.OpenAsync(false, ct);
-            return await ReadAsync(db, options, midnight.AddDays(-2), midnight.AddHours(4), midnight.AddHours(-12), ct);
+            Task<JsonObject> ReadPart(JournalPart part) => ReadAsync(db, options with { Part = part },
+                midnight.AddDays(-2), midnight.AddHours(4), midnight.AddHours(-12), ct);
+            var page = await ReadPart(JournalPart.Overview);
+            Assert.True(page.Flag("journal_summary_pending"));
+            page["histogram"] = (await ReadPart(JournalPart.OverviewSummary))["histogram"]?.DeepClone();
+            return page;
         }
 
         var initial = await Read();

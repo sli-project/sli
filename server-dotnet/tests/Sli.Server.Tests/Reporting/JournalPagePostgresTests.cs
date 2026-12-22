@@ -510,7 +510,7 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
             Assert.False(row["journal_expandable"]!.GetValue<bool>());
         });
         var dailyStart = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-20), TimeSpan.Zero);
-        var daily = await Read(options, start: dailyStart, end: dailyStart.AddHours(3));
+        var daily = await Read(options, start: dailyStart, end: dailyStart.AddHours(3), includePeriodMetadata: true);
         Assert.Equal(2m * long.MaxValue, daily["journal_event_count"]!.GetValue<decimal>());
         Assert.Equal(2m * long.MaxValue, daily["journal_counts"]!["all"]!.GetValue<decimal>());
         Assert.Equal((decimal)long.MaxValue, daily["journal_counts"]!["accounts"]!.GetValue<decimal>());

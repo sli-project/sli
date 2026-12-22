@@ -385,6 +385,7 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
             "rows" => JournalPart.Rows,
             "summary" => JournalPart.Summary,
             "overview" => JournalPart.Overview,
+            "overview_summary" => JournalPart.OverviewSummary,
             _ => JournalPart.Full,
         };
         if (part != JournalPart.Full && (c.Action != "view" || expand.HasValue || before.HasValue ||
@@ -393,9 +394,10 @@ public sealed partial class EventsJournalReader(ReportRunner runner, IAccessFact
         if (finding.HasValue && (c.WorkstationServerId.HasValue || source is not null))
             throw new ReportRequestException("report_parameter_invalid:finding");
         bool defaultOverview = c.Action == "view" && view == "all" && !finding.HasValue && !expand.HasValue && !before.HasValue
-            && c.WorkstationServerId is null && source is null && part == JournalPart.Overview
+            && c.WorkstationServerId is null && source is null && part is JournalPart.Overview or JournalPart.OverviewSummary
             && c.Params["hide_open_problem_evidence"] is null && c.Params.Text("q").Trim().Length == 0 && pivot.Length == 0
             && reason.Length == 0 && !eventCode.HasValue && string.IsNullOrEmpty(computer) && string.IsNullOrEmpty(sourceIp);
+        if (part == JournalPart.OverviewSummary && !defaultOverview) throw new ReportRequestException("report_parameter_invalid:journal_part");
         bool interactive = reason.Length > 0 || defaultOverview || finding.HasValue || eventCode.HasValue || !string.IsNullOrEmpty(computer) || !string.IsNullOrEmpty(sourceIp) ||
             c.Params["hide_open_problem_evidence"] is not null || part != JournalPart.Full;
         bool useJournal = c.Params.Text("q").Trim().Length > 0 || interactive || source is not null || c.WorkstationServerId.HasValue || c.Params["collapse"] is not null || expand.HasValue || before.HasValue || result.Length > 0 ||

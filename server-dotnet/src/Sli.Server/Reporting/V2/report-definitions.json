@@ -2155,7 +2155,8 @@
         "options": [
           { "value": "rows", "label": "Rows" },
           { "value": "summary", "label": "Summary" },
-          { "value": "overview", "label": "Overview" }
+          { "value": "overview", "label": "Overview" },
+          { "value": "overview_summary", "label": "Overview summary" }
         ]
       },
       {
