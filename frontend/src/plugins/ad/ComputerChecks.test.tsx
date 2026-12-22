@@ -328,7 +328,8 @@ it("opens every open state for the computer and keeps the scope in the queue req
       if (url.searchParams.get("limit") === "1") return page({ coverage: { open_by_severity: { high: 3 } } });
       const { searchParams: params } = url;
       const scoped = params.get("domain") === "8" && params.get("entity_id") === "1" && params.get("population") === "open";
-      return page({ state: "ok", items: scoped ? related : [...related, finding(24, "closed", "Synthetic closed")] });
+      const items = scoped ? related : [...related, finding(24, "closed", "Synthetic closed")];
+      return page({ state: "ok", items, filtered_count: items.length, coverage: { open_by_severity: { high: items.length } } });
     }
     if (url.pathname.endsWith("/security.problems")) return {
       ...definition, key: "security.problems", title: "Проблемы", archetype: "queue", export: false, views: [],
@@ -344,6 +345,9 @@ it("opens every open state for the computer and keeps the scope in the queue req
   show({ reportKey: "security.problems", initialSearch: target.search });
   for (const name of [/Synthetic new/, /Synthetic active/, /Synthetic review/])
     expect(await screen.findByRole("link", { name })).toBeTruthy();
+  // The card's number is the number of rows of the list its link opens.
+  expect(screen.getAllByRole("link", { name: /Synthetic (new|active|review|closed)/ })).toHaveLength(3);
+  expect(target.searchParams.has("fold")).toBe(false);
   expect(screen.queryByRole("link", { name: /Synthetic closed/ })).toBeNull();
   const count = requests.find((params) => params.get("entity_id") === "1" && params.get("limit") === "1");
   const queue = requests.find((params) => params.get("entity_id") === "1" && params.get("limit") === "50");
@@ -351,7 +355,8 @@ it("opens every open state for the computer and keeps the scope in the queue req
     expect(params?.get("domain")).toBe("8");
     expect(params?.get("population")).toBe("open");
     expect(params?.get("queue_view")).toBe("all");
-    expect(params?.get("fold")).toBe("false");
+    // Folded like the queue, so one line there is one problem here.
+    expect(params?.has("fold")).toBe(false);
     expect(params?.has("time_from")).toBe(false);
     expect(params?.has("time_to")).toBe(false);
   }
