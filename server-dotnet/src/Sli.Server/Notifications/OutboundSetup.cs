@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Sli.Server.Access.Administration;
 using Sli.Server.Auth;
 
 namespace Sli.Server.Notifications;
@@ -57,6 +58,7 @@ internal static class OutboundSetup
             {
                 var response = await setup.RequestAsync("outbound_save", actor.Id, request, ct);
                 if (NotificationInput.Positive(response, "revision") != revision + 1) throw Invalid();
+                body["changes"] = response["changes"]?.DeepClone();
             }, ct);
             return new() { ["revision"] = revision + 1 };
         }
@@ -108,6 +110,13 @@ internal static class OutboundSetup
         if (previous is not null) versions.Add(previous.DeepClone());
         config["outbound"] ??= new JsonObject();
         config["outbound"]![kind] = versions;
-        return new() { ["revision"] = revision + 1 };
+        var changes = kind == "syslog" ? AssignmentAudit.SettingsChanges(previous, settings, "host", "port") : new JsonArray();
+        if (kind == "webhook")
+        {
+            foreach (string field in new[] { "url", "secret" })
+                if ((previous?[field]?.ToString() ?? "") != settings[field]?.ToString())
+                    changes.Add(new JsonObject { ["setting"] = field, ["secret"] = true });
+        }
+        return new() { ["revision"] = revision + 1, ["changes"] = changes };
     }
 }

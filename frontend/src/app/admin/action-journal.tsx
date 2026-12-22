@@ -14,6 +14,9 @@ const domainLabel: MessageKey = "actions.domain";
 const connectAddressLabel: MessageKey = "actions.address";
 
 const settingLabels: Record<string, MessageKey> = {
+  assignee: "actions.assignee", classification: "actions.classification", until: "problems.queue.until",
+  comment: "actions.comment", text: "actions.text", closed: "actions.closed", reviewed: "actions.reviewed",
+  secret: "access.audit.settings.secret",
   role: "access.admin.users.col.role", password: "actions.password", api_key: "actions.apiKey",
   captured_at: "actions.captured", netbios_name: "actions.netbios", is_archived: "actions.archive",
   domain: domainLabel, connect_address: connectAddressLabel, dc_audit_groups: "actions.groups",
@@ -49,16 +52,21 @@ const settingLabels: Record<string, MessageKey> = {
 const icons = { login: "lock", access: "users", agents: "computer", platform: "settings", storage: "database",
   sources: "entity", detections: "shield", notifications: "bell" } as const;
 type Section = keyof typeof icons;
-const sectionName = (key: string) => Object.hasOwn(icons, key) ? t(('actions.' + key) as MessageKey) : "SLI";
+const sectionName = (key: string) => key === "problems" || key === "workstations" ? t(`actions.${key}`)
+  : Object.hasOwn(icons, key) ? t(('actions.' + key) as MessageKey) : "SLI";
 const resultName = (value: ActionItem["result"]) => t(('actions.' + value) as MessageKey);
 const fieldName = (field: string) => t(Object.hasOwn(settingLabels, field) ? settingLabels[field] : "actions.setting");
-const objectName = (item: ActionItem) => item.object_kind === "platform_setting" ? fieldName(item.object_key)
+const objectName = (item: ActionItem) => !item.object_name && (item.object_kind === "problem"
+  || item.object_kind === "notification_template" || item.object_kind === "notification_channel")
+  ? t(`actions.${item.object_kind}`) : item.object_kind === "platform_setting" ? fieldName(item.object_key)
   : item.object_kind === "notification_migrated_rule" ? migratedName(item.object_name) : item.object_name;
 const who = (item: ActionItem) => item.actor_kind === "telegram" ? "Telegram: " + item.actor_name : item.actor_name;
 const actionName = (item: ActionItem) => {
   if (item.action === "login") return item.result === "done" ? t("actions.loginOk")
     : t("actions.failedLogin") + (item.attempts ? " ×" + item.attempts : "");
-  if (["backup", "restore", "api_key_issued", "api_key_revoked", "sigma_enabled", "sigma_disabled", "audit_plan"].includes(item.action))
+  if (["backup", "restore", "api_key_issued", "api_key_revoked", "sigma_enabled", "sigma_disabled", "audit_plan",
+    "problem_decision", "problem_exclusion_added", "problem_exclusion_removed", "notification_template_saved",
+    "notification_template_reset", "notification_channel_update", "notification_test", "problems_autoclosed"].includes(item.action))
     return t(("actions." + item.action) as MessageKey);
   if (item.action === "initial_admin_password_changed") return t("access.audit.actions.initial_admin_password_changed");
   const label = auditActionLabel(item.action, item.object_key);
@@ -67,6 +75,10 @@ const actionName = (item: ActionItem) => {
 
 function valueText(field: string, value?: string | null) {
   if (value == null) return "—";
+  if (field === "state" && ["new", "active", "deferred", "closed", "false_positive"].includes(value))
+    return t(("problems.queue.state." + value) as MessageKey);
+  if (field === "classification" && ["fixed", "expected", "false_positive"].includes(value))
+    return t(("problems.queue.reason." + value) as MessageKey);
   if (field === "role") {
     if (value === "admin") return t("access.admin.roles.admin.label");
     if (value === "operator") return t("access.people.role.operator");
@@ -75,7 +87,7 @@ function valueText(field: string, value?: string | null) {
   return value === "true" ? t("actions.yes") : value === "false" ? t("actions.no") : value;
 }
 
-function changeText(change: ActionChange) {
+function changeText(change: ActionChange, section: string) {
   const parts: string[] = [];
   for (const key of ["added", "removed"] as const) {
     const delta = change[key];
@@ -83,7 +95,7 @@ function changeText(change: ActionChange) {
       + (delta.names.length ? ": " + delta.names.join(", ") : "") + (delta.names.length < delta.count ? "…" : ""));
   }
   return {
-    field: fieldName(change.field),
+    field: section === "problems" && change.field === "state" ? t("actions.state") : fieldName(change.field),
     before: change.redacted ? "—" : valueText(change.field, change.before),
     after: change.redacted ? t("access.audit.settings.changed") : parts.join("; ") || valueText(change.field, change.after),
   };
@@ -107,7 +119,7 @@ function csvRow(values: string[]) {
 
 function details(item: ActionItem) {
   if (!item.changes.length) return t("actions.noChanges");
-  const rows = item.changes.map(changeText);
+  const rows = item.changes.map(change => changeText(change, item.section));
   return <DataTable compact columns={detailColumns()} rows={rows} rowKey={row => String(rows.indexOf(row))}
     caption={t("actions.details")} showFooter={false} stickyHeader={false}/>;
 }
@@ -158,7 +170,7 @@ export function ActionJournalPage() {
         for (const item of batch.items) {
           const cells = [when(item, true), who(item), sectionName(item.section), actionName(item), objectName(item), resultName(item.result), item.ip ?? ""];
           if (!item.changes.length) chunks.push(csvRow([...cells, "", "", ""]));
-          for (const change of item.changes) chunks.push(csvRow([...cells, ...Object.values(changeText(change))]));
+          for (const change of item.changes) chunks.push(csvRow([...cells, ...Object.values(changeText(change, item.section))]));
         }
         if (!batch.more) break;
       }

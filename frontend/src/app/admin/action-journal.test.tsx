@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { api, ApiResponseError, type ActionItem } from "../../api/client";
-import { t } from "../../i18n";
+import { getLocale, localeRuntime, setLocale, t } from "../../i18n";
 import { ActionJournalPage, journalCsvCell } from "./action-journal";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -19,6 +19,32 @@ const row: ActionItem = {
 function mount() {
   render(<QueryClientProvider client={new QueryClient()}><ActionJournalPage/></QueryClientProvider>);
 }
+
+it.each(["en", "ru"] as const)("shows problem and notification actions in %s", async locale => {
+  const previous = getLocale();
+  vi.spyOn(localeRuntime, "reload").mockImplementation(() => {});
+  try {
+    setLocale(locale);
+    const actions = [
+      ["problem_decision", "Problem decision", "Решение по проблеме"],
+      ["problem_exclusion_added", "Exclusion added", "Добавлено исключение"],
+      ["problem_exclusion_removed", "Exclusion removed", "Удалено исключение"],
+      ["notification_template_saved", "Message template changed", "Изменён шаблон сообщения"],
+      ["notification_template_reset", "Original template restored", "Возвращён исходный шаблон"],
+      ["notification_channel_update", "Channel changed", "Изменён канал"],
+      ["notification_test", "Test message sent", "Отправлено пробное сообщение"],
+      ["problems_autoclosed", "Problems closed after no new events", "Закрыты проблемы без новых событий"],
+    ];
+    vi.spyOn(api, "actionJournal").mockResolvedValue({ items: actions.map(([action], id) => ({
+      ...row, id: id + 1, action, section: action.startsWith("problem") ? "problems" : "notifications",
+      object_key: "telegram", changes: [],
+    })), actors: [], more: false });
+    mount();
+    for (const [, en, ru] of actions) expect(await screen.findByText(locale === "en" ? en : ru)).toBeTruthy();
+  } finally {
+    setLocale(previous);
+  }
+});
 
 it("shows both identities and the Telegram problem decision", async () => {
   vi.spyOn(api, "actionJournal").mockResolvedValue({ items: [

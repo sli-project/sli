@@ -141,7 +141,7 @@ public static class ProblemEndpoints
                 {
                     using var body = await AuthJsonBody.ReadAsync(context, ct); var value = JsonNode.Parse(body.RootElement.GetRawText(), documentOptions: new JsonDocumentOptions { MaxDepth = 1000 })!.AsObject();
                     string actor = ProblemJson.Actor(principal, !statusUpdate);
-                    response = statusUpdate ? await repository.StatusAsync(id, FindingStatusInput.Parse(value, actor), actor, CancellationToken.None) :
+                    response = statusUpdate ? await repository.StatusAsync(id, FindingStatusInput.Parse(value, actor) with { JournalActor = principal }, actor, CancellationToken.None) :
                         await repository.RiskAsync(id, RiskInput.Parse(value, actor, services.GetRequiredService<TimeProvider>().GetUtcNow()), CancellationToken.None);
                 }
             }

@@ -114,19 +114,21 @@ internal static class WorkstationSoftwareEndpoints
             throw new WorkstationException("workstation_software_change_not_found", 404);
         await using var command = new NpgsqlCommand("""
             with current as materialized (
-                select id,reviewed_at,reviewed_by from public.workstation_software_changes566
+                select id,reviewed_at,reviewed_by,coalesce(after_entry->>'name',before_entry->>'name') as program
+                from public.workstation_software_changes566
                 where id=@id and server_id=@server and domain_id=@domain and source_id=@source for update
             ), updated as (
                 update public.workstation_software_changes566 c
                 set reviewed_at=case when @reviewed then statement_timestamp() end,reviewed_by=case when @reviewed then @actor end
                 from current where c.id=current.id and (current.reviewed_at is not null)<>@reviewed
-                returning c.id,c.reviewed_at,c.reviewed_by,true as changed
+                returning c.id,c.reviewed_at,c.reviewed_by,current.program,true as changed
             ), result as (
                 select * from updated
                 union all select current.*,false from current where not exists(select 1 from updated)
             )
             select jsonb_build_object('change_id',id,'review_state',case when reviewed_at is null then 'not_reviewed' else 'reviewed' end,
-                'reviewed_at_utc',reviewed_at,'reviewed_by',reviewed_by,'changed',changed)::text from result
+                'reviewed_at_utc',reviewed_at,'reviewed_by',reviewed_by,'changed',changed,
+                'program',program)::text from result
             """, db, tx);
         WorkstationSoftwareInventory.BindStation(command, station.Number("server_id"), station.Number("domain_id"), source);
         command.Parameters.AddWithValue("id", id);
@@ -136,9 +138,16 @@ internal static class WorkstationSoftwareEndpoints
             throw new WorkstationException("workstation_software_change_not_found", 404);
         var result = JsonNode.Parse(json)!.AsObject();
         if (result["changed"]!.GetValue<bool>())
+        {
             await AssignmentAudit.AppendEventAsync(tx, new(principal.Type, principal.Id > 0 ? principal.Id : null),
                 "workstation_software_review_changed", null, null, "workstation_software_change", id.ToString("D"), null,
                 new { station_id = station.Text("station_id"), reviewed }, address, ct);
+            await ActionJournal.AppendAsync(tx, principal.Type, principal.Id, principal.Username, address,
+                "workstations", "workstation_software_review_changed", "workstation_software_change", id.ToString("D"),
+                result["program"]?.ToString() ?? "Software", null,
+                ActionJournal.Diff(new() { ["reviewed"] = !reviewed }, new() { ["reviewed"] = reviewed }), ct);
+        }
+        result.Remove("program");
         result.Remove("changed");
         return result;
     }

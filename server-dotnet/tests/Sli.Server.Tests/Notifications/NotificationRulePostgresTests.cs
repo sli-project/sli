@@ -3,6 +3,7 @@ using Npgsql;
 using Sli.Server.Auth;
 using Sli.Server.Infrastructure;
 using Sli.Server.Notifications;
+using Sli.Server.Problems;
 using Sli.Server.Tests.Agents;
 using Sli.Server.Tests.Problems;
 using Sli.Server.Tests.Storage;
@@ -21,6 +22,117 @@ public sealed class NotificationRulePostgresTests
         => new NotificationAdministrationRepository(new Factory(fixture), new NotificationRecipientsStub()).RulesAsync(
             new Principal("session", 1, "admin", "platform-owner"), action, body?.DeepClone().AsObject(),
             ProblemLifecycleTests.Access("security.queue"), true, "en", TestContext.Current.CancellationToken);
+
+    [Theory]
+    [InlineData("queue", "problems", "problem_decision", "Synthetic finding")]
+    [InlineData("card", "problems", "problem_decision", "Synthetic finding")]
+    [InlineData("template", "notifications", "notification_template_saved", "Default · EN")]
+    [InlineData("channel", "notifications", "notification_channel_update", "Email")]
+    [InlineData("test", "notifications", "notification_test", "Telegram")]
+    public async Task Journal_records_only_committed_changes(string operation, string section, string action, string name)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var job = await TelegramUpdatePostgresTests.SeedAlertAsync(fixture, new(
+            Guid.NewGuid(), Guid.NewGuid(), 1, "test_problem", Guid.NewGuid(), 1, 1, Guid.NewGuid(), DateTime.UtcNow, null, "live", 0), ct);
+        var actor = new Principal("session", 1, "admin", "platform-owner");
+        var factory = new Factory(fixture);
+        var notifications = new NotificationAdministrationRepository(factory, new NotificationRecipientsStub());
+        var problems = new ProblemRepository(factory, TimeProvider.System);
+        await using var db = await factory.OpenAsync(ct);
+        async Task<JsonArray> Single(string key)
+        {
+            await using var cmd = new NpgsqlCommand("""
+                select section,actor_kind,actor_name,object_name,changes::text from action_journal673 where action=@key
+                """, db);
+            cmd.Parameters.AddWithValue("key", key);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal(section, reader.GetString(0));
+            Assert.Equal("user", reader.GetString(1));
+            Assert.Equal("platform-owner", reader.GetString(2));
+            Assert.Equal(name, reader.GetString(3));
+            string changes = reader.GetString(4);
+            Assert.DoesNotContain("synthetic-private", changes);
+            Assert.False(await reader.ReadAsync(ct));
+            return JsonNode.Parse(changes)!.AsArray();
+        }
+
+        switch (operation)
+        {
+            case "queue":
+                var access = ProblemLifecycleTests.Access("security.queue");
+                await problems.QueueDecisionAsync(new([42], "active", null, false, null, null, "synthetic-private"), access, actor, ct);
+                await problems.QueueDecisionAsync(new([42], "active", null, false, null, null, null), access, actor, ct);
+                break;
+            case "card":
+                var input = FindingStatusInput.Parse(new() { ["status"] = "active", ["note"] = "synthetic-private" }, actor.Username!);
+                await problems.StatusAsync(42, input with { JournalActor = actor }, actor.Username!, ct);
+                break;
+            case "template":
+                var template = new JsonObject { ["kind"] = "default", ["language"] = "en", ["body"] = "synthetic-private {object}" };
+                await Call(fixture, "templates", template);
+                await Call(fixture, "templates", template);
+                template["body"] = NotificationTemplate.BuiltIn("en");
+                await Call(fixture, "templates", template);
+                await Call(fixture, "templates", template);
+                Assert.True(JsonNode.DeepEquals(await Single("notification_template_reset"), JsonNode.Parse("""[{"field":"text","redacted":true}]""")));
+                break;
+            case "channel":
+                var smtp = (await notifications.ChannelsAsync(ct)).OfType<JsonObject>().Single(x => x["kind"]!.ToString() == "smtp");
+                var metadata = new JsonObject { ["revision"] = smtp["revision"]!.DeepClone(),
+                    ["enabled"] = smtp["enabled"]!.DeepClone(), ["tls_mode"] = smtp["tls_mode"]!.DeepClone(),
+                    ["changes"] = JsonNode.Parse("""[{"setting":"smtp_password","secret":true,"value":"synthetic-private-password"}]""") };
+                await notifications.SmtpSaveAsync(actor, metadata, () => Task.CompletedTask, _ => Task.CompletedTask, ct);
+                break;
+            case "test":
+                var problem = Guid.NewGuid();
+                await notifications.EnqueueAsync(actor, job.Subscription.ToString(), problem, ct, channelAudit: true);
+                await notifications.EnqueueAsync(actor, job.Subscription.ToString(), problem, ct, channelAudit: true);
+                break;
+        }
+        var changes = await Single(action);
+        if (section == "problems")
+        {
+            Assert.Contains(changes, c => c!["field"]!.ToString() == "state" && c["before"]!.ToString() == "new" && c["after"]!.ToString() == "active");
+            Assert.Contains(changes, c => c!["field"]!.ToString() == "comment" && c["redacted"]!.GetValue<bool>());
+        }
+        else if (operation == "test") Assert.Empty(changes);
+        else
+        {
+            var field = Assert.Single(changes)!;
+            Assert.Equal(operation == "template" ? "text" : "smtp_password", field["field"]!.ToString());
+            Assert.True(field["redacted"]!.GetValue<bool>());
+        }
+    }
+
+    [Fact]
+    public async Task Token_changes_are_redacted_and_rolled_back_journal_entries_are_invisible()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var factory = new Factory(fixture);
+        var repository = new NotificationAdministrationRepository(factory, new NotificationRecipientsStub());
+        var actor = new Principal("session", 1, "admin", "platform-owner");
+        await repository.AuditSetupAsync(actor, "telegram", "token", "completed", ct,
+            JsonNode.Parse("""[{"setting":"telegram_token","secret":true,"value":"synthetic-private-token"}]""")!.AsArray());
+        await using var db = await factory.OpenAsync(ct);
+        await using var read = new NpgsqlCommand("""
+            select changes::text from action_journal673 where action='notification_channel_update' and object_name='Telegram'
+            """, db);
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            await Sli.Server.Access.Administration.ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username,
+                null, "notifications", "notification_channel_update", "notification_channel", "telegram", "Telegram", null, new(), ct);
+            await tx.RollbackAsync(ct);
+        }
+        await using var rows = await read.ExecuteReaderAsync(ct);
+        Assert.True(await rows.ReadAsync(ct));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""[{"field":"telegram_token","redacted":true}]"""), JsonNode.Parse(rows.GetString(0))));
+        Assert.False(await rows.ReadAsync(ct));
+    }
 
     private static JsonObject Rule() => JsonNode.Parse("""
         {"name":"Ops' team","enabled":true,"object_kind":"semantic_finding","minimum_severity":"high",
@@ -52,6 +164,12 @@ public sealed class NotificationRulePostgresTests
         Assert.Empty((await Call(fixture, "templates"))["items"]!.AsArray());
         await Call(fixture, "templates", Input("default", "en", "Default {source_ip}"));
         await Call(fixture, "templates", Input(kind, "ru", "RU {объект}"));
+        await using (var app = await new Factory(fixture).OpenAsync(ct))
+        await using (var saved = new NpgsqlCommand("""
+            select object_name from action_journal673 where action='notification_template_saved'
+                and object_key='qw.password-brute-force:ru'
+            """, app))
+            Assert.Equal("Подбор паролей · RU", await saved.ExecuteScalarAsync(ct));
         await using var delivery = new NotificationDatabase(fixture.Dsn("sli_notification_login"));
         await using var worker = await delivery.OpenAsync(ct);
         await using var tx = await worker.BeginTransactionAsync(ct);

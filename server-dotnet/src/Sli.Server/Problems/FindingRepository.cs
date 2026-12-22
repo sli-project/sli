@@ -54,6 +54,9 @@ public sealed partial class ProblemRepository
                 insert into finding_status_history(finding_id,old_status,new_status,changed_by,note)
                 values(@id,@old,@status,@actor,@note)
                 """, args, ct);
+            await JournalDecisionAsync(tx, input.JournalActor ?? new("", 0, "", Username: actor),
+                current, (string)args["old"]!, input.Status, change.Assignee,
+                input.Note is not null || change.Reason != current["status_reason"]?.ToString(), null, null, null, ct);
         }
         updated["status_history"] = await Rows(tx, "select id,finding_id,old_status,new_status,changed_at,changed_by,note from finding_status_history where finding_id=@id order by id desc limit 50", args, ct);
         await tx.CommitAsync(ct);

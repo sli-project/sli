@@ -269,6 +269,10 @@ public sealed class WorkstationSoftwareInventoryTests(ITestOutputHelper output)
             select count(*) from access_audit_v4 where action='workstation_software_review_changed' and actor_id=7
                 and details_json->>'reviewed'='true'
             """, ct));
+        Assert.Equal(1L, await Ws.Scalar(owner, """
+            select count(*) from action_journal673 where action='workstation_software_review_changed'
+                and section='workstations' and object_name=@p0 and changes->0->>'after'='true'
+            """, ct, appeared["after"].Text("name")));
         using (var reset = await Review(false)) Assert.Equal(HttpStatusCode.OK, reset.StatusCode);
         Assert.Equal("not_reviewed", Items(await ReadAsync(host, "?mode=changes&scope=user", ct))[0].Text("review_state"));
         using (var reviewed = await Review(true)) Assert.Equal(HttpStatusCode.OK, reviewed.StatusCode);

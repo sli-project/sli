@@ -114,7 +114,7 @@ internal static class ActionJournal
         p.AddWithValue("action", action);
         p.AddWithValue("object", kind);
         p.AddWithValue("key", Limit(key));
-        p.AddWithValue("display", Limit(string.IsNullOrWhiteSpace(name) ? "SLI" : name));
+        p.AddWithValue("display", Limit(string.IsNullOrWhiteSpace(name) || Guid.TryParse(name, out _) ? "SLI" : name));
         p.AddWithValue("link", NpgsqlDbType.Text, (object?)link ?? DBNull.Value);
         p.AddWithValue("result", result);
         p.AddWithValue("changes", NpgsqlDbType.Jsonb, changes.ToJsonString());
