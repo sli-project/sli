@@ -35,11 +35,12 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
             }
         }
         catch (NotificationException ex) when (ex.Code == "invalid_notification_request") { throw new NotificationException("invalid_notification_channel_metadata"); }
+        var changes = new JsonArray();
         if (action != "status") await repository.AuditSetupAsync(actor, "telegram", action, "requested", ct);
         if (action == "token")
         {
             await setup.RequestAsync("verify", actor.Id, body, ct);
-            await repository.TelegramChannelAsync(actor, false, action, "verified", ct);
+            await repository.TelegramChannelAsync(actor, false, action, "verified", ct, changes);
         }
         if (action == "test")
         {
@@ -60,7 +61,6 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
         var result = await setup.RequestAsync(action, actor.Id, body, ct);
         if (action is "token" or "proxy" or "bind")
         {
-            var changes = new JsonArray();
             if (action == "token") changes.Add(new JsonObject { ["setting"] = "telegram_token", ["secret"] = true });
             if (result.ContainsKey("previous_proxy_url"))
             {
@@ -92,7 +92,7 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
                 if (existing is not null) values["revision"] = existing["revision"]!.DeepClone();
                 await repository.SaveSubscriptionAsync(actor, existing?["id"]!.GetValue<string>(), values, ct, channelAudit: true);
             }
-            await repository.TelegramChannelAsync(actor, enableAfterBinding, action, "completed", ct);
+            await repository.TelegramChannelAsync(actor, enableAfterBinding, action, "completed", ct, changes);
         }
         if (action == "status")
         {

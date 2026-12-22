@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Sli.Server.Auth;
+using Sli.Server.Access.Administration;
+using Npgsql;
 
 namespace Sli.Server.Problems;
 
@@ -73,7 +75,7 @@ public sealed partial class ProblemRepository
             assignee = ProblemJson.Text(responsible["username"]);
         }
         var rows = await Rows(tx, """
-            select f.id, f.status, f.assigned_to
+            select f.id, f.title, f.status, f.status_reason, f.assigned_to
             from findings f where f.id=any(@ids) and is_semantic_finding_published_v1(f.id)
               and (f.rule_code<>'semantic.qw.file-acl-broad-write' or semantic_finding_in_domains_v265(f.id,null))
               and (@domains::bigint[] is null or semantic_finding_in_domains_v265(f.id,@domains::bigint[]))
@@ -155,9 +157,32 @@ public sealed partial class ProblemRepository
                 """, args, ct);
             await Audit(tx, principal, "finding_queue_decision", "finding", id.ToString(CultureInfo.InvariantCulture),
                 new JsonObject { ["from"] = old, ["to"] = next, ["decision"] = decision }, ct);
+            await JournalDecisionAsync(tx, principal, row, old, next, newAssignee, input.Comment is not null,
+                input.Classification, deferred ? oldUntil : null, input.Until ?? (input.State is null && deferred ? oldUntil : null), ct);
             changed++;
         }
         await tx.CommitAsync(ct);
         return new JsonObject { ["status"] = "ok", ["changed"] = changed };
+    }
+
+    private static async Task JournalDecisionAsync(NpgsqlTransaction tx, Principal actor, JsonObject finding,
+        string old, string next, string? assignee, bool comment, string? classification,
+        DateTimeOffset? previousUntil, DateTimeOffset? until, CancellationToken ct)
+    {
+        string? prior = finding["status_reason"]?.ToString();
+        var before = new JsonObject { ["state"] = old, ["assignee"] = finding["assigned_to"]?.DeepClone(),
+            ["until"] = previousUntil?.ToUniversalTime() };
+        var after = new JsonObject { ["state"] = next, ["assignee"] = assignee, ["until"] = until?.ToUniversalTime() };
+        if (classification is not null)
+        {
+            if (old == next && prior is "fixed" or "expected" or "false_positive") before["classification"] = prior;
+            after["classification"] = classification;
+        }
+        var changes = ActionJournal.Diff(before, after);
+        if (comment) changes.Add(new JsonObject { ["field"] = "comment", ["redacted"] = true });
+        if (changes.Count == 0) return;
+        string key = finding["id"]!.ToString();
+        await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, null, "problems", "problem_decision",
+            "problem", key, ProblemJson.Text(finding["title"]), "/app/report/security.problems?id=" + key, changes, ct);
     }
 }

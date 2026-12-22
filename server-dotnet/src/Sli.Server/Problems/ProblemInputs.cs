@@ -161,6 +161,7 @@ public sealed record RegistryQuery(string? Id, string? Cursor, long? Revision, l
 
 public sealed record FindingStatusInput(string Status, string? Note, bool AssigneeSupplied, string? Assignee, bool ReasonSupplied, string? Reason)
 {
+    internal Sli.Server.Auth.Principal? JournalActor { get; init; }
     public static readonly string[] Statuses = ["new", "active", "review", "confirmed", "false_positive", "closed", "repeated"];
     public static readonly IReadOnlyDictionary<string, string[]> Transitions = new Dictionary<string, string[]> {
         ["new"] = ["active", "review", "confirmed", "false_positive", "closed"], ["active"] = ["review", "confirmed", "false_positive", "closed", "repeated"],

@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Access.Administration;
 using Sli.Server.Agents.SnapshotPublication;
 using Sli.Server.Auth;
 using Sli.Server.Problems;
@@ -31,15 +32,26 @@ public sealed partial class NotificationAdministrationRepository
             return await TemplatePreviewAsync(db, kind, language, body, access, operations, ct);
 
         await using var tx = await db.BeginTransactionAsync(ct);
-        if (kind == "default" && body == NotificationTemplate.BuiltIn(language))
-            await Execute(db, tx, "delete from public.notification_templates703 where kind=@kind and language=@language",
-                ct, ("kind", kind), ("language", language));
-        else
-            await Execute(db, tx, """
+        bool reset = body == NotificationTemplate.BuiltIn(language);
+        var changed = kind == "default" && reset
+            ? await Mutate(db, tx, "delete from public.notification_templates703 where kind=@kind and language=@language returning kind",
+                ct, ("kind", kind), ("language", language))
+            : await Mutate(db, tx, """
                 insert into public.notification_templates703(kind,language,body) values(@kind,@language,@body)
                 on conflict(kind,language) do update set body=excluded.body
+                where notification_templates703.body is distinct from excluded.body returning kind
                 """, ct, ("kind", kind), ("language", language), ("body", body));
         await Audit(db, tx, actor, "notification_subscription_update", "notification_template", kind, new { language }, ct);
+        if (changed is not null)
+        {
+            string code = kind == "default" ? "notify.templateDefault" : "notify.kind." + kind;
+            string title = ProblemJson.Text(ProblemPresentation.Message(code, language)["text"]);
+            if (title == code) title = ProblemJson.Text(ProblemPresentation.Message("notify.unknownKind", language)["text"]);
+            await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, null, "notifications",
+                reset ? "notification_template_reset" : "notification_template_saved", "notification_template",
+                kind + ":" + language, title + " · " + language.ToUpperInvariant(), null,
+                new JsonArray(new JsonObject { ["field"] = "text", ["redacted"] = true }), ct);
+        }
         await tx.CommitAsync(ct);
         return new() { ["kind"] = kind, ["language"] = language, ["body"] = body };
     }
