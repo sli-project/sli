@@ -178,7 +178,7 @@ internal static partial class PasswordAttacks
 
     private static IEnumerable<JsonObject> EvaluateNtlm(PasswordScope scope, PasswordThresholdPolicy policy, Event[] events,
         IReadOnlyDictionary<string, Episode> active, DateTimeOffset now, List<JsonObject> ipSignals,
-        Action<string, JsonObject>? saveState)
+        Action<JsonObject, JsonObject>? saveState)
     {
         var span = TimeSpan.FromSeconds(policy.WindowSeconds);
         var byHost = events.Where(e => e.DomainId > 0 && e.Row.EventId is 4776 or 4625 && Station(e.Row) is not null)
@@ -286,18 +286,20 @@ internal static partial class PasswordAttacks
                 ["account_attempts"] = D.Array(sample, m => JsonValue.Create(m.Count)),
                 ["account_first_seen"] = D.Array(sample, m => JsonValue.Create(D.Stamp(m.First)))
             };
+            JsonObject? full = null;
             if (saveState is not null && ordered.Length > sample.Length)
             {
-                var full = facts.DeepClone().AsObject();
+                full = facts.DeepClone().AsObject();
                 full["account_members"] = D.Array(ordered, m => JsonValue.Create(m.Name));
                 full["account_attempts"] = D.Array(ordered, m => JsonValue.Create(m.Count));
                 full["account_first_seen"] = D.Array(ordered, m => JsonValue.Create(D.Stamp(m.First)));
-                saveState(entity, full);
             }
             string key = episode?.Key ?? D.Hash(new JsonArray(Spray, entity, counted[0].Id));
-            yield return DetectionSignal.Create(Spray, "threshold", D.Text(Execution(scope, Spray, policy)["rule_sha256"]),
+            var signal = DetectionSignal.Create(Spray, "threshold", D.Text(Execution(scope, Spray, policy)["rule_sha256"]),
                 entity, key, proof.Distinct().Take(50), last, now, succeeded ? "high" : "medium",
                 "password_threshold_context", new() { ["policy"] = policy.Document, ["facts"] = facts });
+            if (full is not null) saveState!(signal, full);
+            yield return signal;
         }
         foreach (var signal in ipSignals)
             if (!merged.Contains(signal)) yield return signal;

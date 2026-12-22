@@ -134,6 +134,59 @@ public sealed partial class PasswordThresholdPostgresTests
     }
 
     [Fact]
+    public void A_spray_over_60000_names_from_one_address_stays_within_the_signal_limit()
+    {
+        var active = new Dictionary<string, PasswordAttacks.Episode>();
+        JsonObject? state = null, facts = null;
+        foreach (var batch in Enumerable.Range(1, 60000).Chunk(30000))
+        {
+            var rows = batch.Select(i => Validation(i, 0, $"attacked-account-{i}", ip: "203.0.113.7") with
+                { At = NtlmStart.AddMilliseconds(i * 50) }).ToArray();
+            JsonObject? owner = null;
+            var signal = Assert.Single(PasswordAttacks.Evaluate(NtlmScope, PasswordAttacks.Spray, new(),
+                rows, batch[0] - 1, active, rows[^1].At, saveState: (key, full) => (owner, state) = (key, full)));
+            facts = PasswordAttacks.Validate(signal);
+            Assert.InRange(PasswordJson.SpacedSize(signal), 1, 524288);
+            Assert.Same(signal, owner);
+            active[signal.Text("entity_key")!] = PasswordAttacks.Episode.Read(signal.Text("episode_key")!, state!);
+        }
+        Assert.Equal(60000, facts!.Number("attempts"));
+        Assert.Equal(60000, facts.Number("account_count"));
+        var members = facts["account_members"]!.AsArray();
+        Assert.InRange(members.Count, 1000, 59999);
+        Assert.Equal("attacked-account-60000", members[0]!.ToString());
+        Assert.Equal(60000, state!["account_members"]!.AsArray().Count);
+        Assert.Equal(60000, state["account_attempts"]!.AsArray().Count);
+        Assert.Equal(60000, state["account_first_seen"]!.AsArray().Count);
+    }
+
+    [Fact]
+    public void Guessing_from_30000_addresses_stays_within_the_signal_limit()
+    {
+        var rows = Enumerable.Range(1, 30000).Select(i => Validation(i, 0, "attacked", ip: $"2001:db8:aaaa:bbbb:cccc:dddd:{i:x}:1") with
+            { At = NtlmStart.AddMilliseconds(i * 10) }).ToArray();
+        JsonObject? state = null;
+        var signal = Assert.Single(PasswordAttacks.Evaluate(NtlmScope, PasswordAttacks.Brute, new(), rows, 0,
+            new Dictionary<string, PasswordAttacks.Episode>(), rows[^1].At, saveState: (_, full) => state = full));
+        var facts = PasswordAttacks.Validate(signal);
+        Assert.InRange(PasswordJson.SpacedSize(signal), 1, 524288);
+        Assert.Equal(30000, facts.Number("address_count"));
+        Assert.Equal(30000, state!["address_members"]!.AsArray().Count);
+    }
+
+    [Fact]
+    public void A_small_spray_keeps_every_member_in_the_signal()
+    {
+        var rows = Enumerable.Range(1, 300).Select(i => Validation(i, 0, $"fixture-{i}", ip: "203.0.113.7") with
+            { At = NtlmStart.AddSeconds(i) }).ToArray();
+        bool saved = false;
+        var signal = Assert.Single(PasswordAttacks.Evaluate(NtlmScope, PasswordAttacks.Spray, new(), rows, 0,
+            new Dictionary<string, PasswordAttacks.Episode>(), rows[^1].At, saveState: (_, _) => saved = true));
+        Assert.Equal(300, PasswordAttacks.Validate(signal)["account_members"]!.AsArray().Count);
+        Assert.False(saved);
+    }
+
+    [Fact]
     public void Ntlm_hour_at_40000_validations_keeps_exact_totals_across_pages()
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -144,7 +197,7 @@ public sealed partial class PasswordThresholdPostgresTests
             var rows = batch.Select(i => Validation(i, (i - 1) * 60 / 40000, $"fixture-{i % 1100}")).ToArray();
             JsonObject? saved = null;
             var signal = Assert.Single(PasswordAttacks.Evaluate(NtlmScope, PasswordAttacks.Spray, new(),
-                rows, batch[0] - 1, active, rows[^1].At, saveNtlmState: (_, state) => saved = state));
+                rows, batch[0] - 1, active, rows[^1].At, saveState: (_, state) => saved = state));
             last = PasswordAttacks.Validate(signal);
             active[signal.Text("entity_key")!] = PasswordAttacks.Episode.Read(signal.Text("episode_key")!, saved ?? last);
         }

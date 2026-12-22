@@ -137,21 +137,26 @@ internal static partial class PasswordAttacks
         IReadOnlyList<DetectionRow> rows, long cursor, IReadOnlyDictionary<string, Episode> active, DateTimeOffset now,
         bool prioritizeLive = false, bool excludeUnknown = true,
         IReadOnlyDictionary<string, SprayContinuity>? continuity = null, IReadOnlySet<long>? freshIds = null,
-        Action<JsonObject>? publishSuccess = null, Action<string, JsonObject>? saveNtlmState = null)
+        Action<JsonObject>? publishSuccess = null, Action<JsonObject, JsonObject>? saveState = null)
     {
         bool spray = rule == Spray;
         var events = rows.Where(row => !spray || row.EventId != 4776 || Station(row) is not null)
             .Select(row => Normalize(row, cursor, freshIds)).OfType<Event>()
             .Where(e => !e.Kerberos || D.Number(e.Row.Fields?["Status"]) == 0x18).ToArray();
-        var signals = EvaluateAddresses(scope, rule, policy, events, active, now, prioritizeLive, excludeUnknown, continuity, publishSuccess);
+        var signals = EvaluateAddresses(scope, rule, policy, events, active, now, prioritizeLive, excludeUnknown, continuity, publishSuccess, saveState);
         if (!spray || !events.Any(e => e.Row.EventId == 4776))
             return signals;
-        return EvaluateNtlm(scope, policy, events, active, now, signals.ToList(), saveNtlmState);
+        return EvaluateNtlm(scope, policy, events, active, now, signals.ToList(), saveState);
     }
+
+    // A signal is limited to 512 KiB, and an address can try tens of thousands of names.
+    // The signal carries the newest members that fit; the episode state keeps them all.
+    private const int MemberBytes = 384 * 1024;
 
     private static IEnumerable<JsonObject> EvaluateAddresses(PasswordScope scope, string rule, PasswordThresholdPolicy policy,
         Event[] events, IReadOnlyDictionary<string, Episode> active, DateTimeOffset now, bool prioritizeLive, bool excludeUnknown,
-        IReadOnlyDictionary<string, SprayContinuity>? continuity, Action<JsonObject>? publishSuccess)
+        IReadOnlyDictionary<string, SprayContinuity>? continuity, Action<JsonObject>? publishSuccess,
+        Action<JsonObject, JsonObject>? saveState)
     {
         bool spray = rule == Spray;
         var successes = events.Where(e => e.DomainId > 0 && e.Success && (e.New || publishSuccess is not null))
@@ -243,7 +248,7 @@ internal static partial class PasswordAttacks
                 }
             }
 
-            JsonObject Emit()
+            JsonObject Emit(out JsonObject state)
             {
                 var current = episode!;
                 var facts = new JsonObject { ["version"] = 1, ["attempts"] = current.Attempts,
@@ -262,12 +267,27 @@ internal static partial class PasswordAttacks
                     .ThenBy(key => key, StringComparer.Ordinal).ToArray()
                     : members.Keys.ToArray();
                 facts[sampleKey] = D.Array(memberOrder.Take(20), key => JsonValue.Create(members[key]));
-                facts[memberKey] = D.Array(memberOrder, key => JsonValue.Create(members[key]));
-                if (spray)
+                int fitting = 0;
+                for (int bytes = 0; fitting < memberOrder.Length; fitting++)
                 {
-                    facts["account_attempts"] = D.Array(memberOrder, key => JsonValue.Create(memberAttempts[key]));
-                    facts["account_first_seen"] = D.Array(memberOrder, key => memberFirstSeen[key] is { } at ? JsonValue.Create(D.Stamp(at)) : null);
+                    // Separators, an attempt counter and a timestamp next to every account name.
+                    bytes += PasswordJson.SpacedSize(JsonValue.Create(members[memberOrder[fitting]])) + (spray ? 64 : 2);
+                    if (bytes > MemberBytes) break;
                 }
+                void SetMembers(JsonObject target, string[] order)
+                {
+                    target[memberKey] = D.Array(order, key => JsonValue.Create(members[key]));
+                    if (!spray) return;
+                    target["account_attempts"] = D.Array(order, key => JsonValue.Create(memberAttempts[key]));
+                    target["account_first_seen"] = D.Array(order, key => memberFirstSeen[key] is { } at ? JsonValue.Create(D.Stamp(at)) : null);
+                }
+                state = facts;
+                if (fitting < memberOrder.Length)
+                {
+                    state = facts.DeepClone().AsObject();
+                    SetMembers(state, memberOrder);
+                }
+                SetMembers(facts, memberOrder[..fitting]);
                 var context = new JsonObject { ["policy"] = policy.Document, ["facts"] = facts };
                 string severity = !spray && current.Successful ? "critical" : "high";
                 IEnumerable<Event> retained = firstRefs.Concat(recentRefs);
@@ -278,9 +298,11 @@ internal static partial class PasswordAttacks
                     retained = initial.Concat(recentRefs.Where(e => e.Id != failedId).TakeLast(49 - initial.Length))
                         .Append(successfulLogon);
                 }
-                return DetectionSignal.Create(rule, "threshold", D.Text(Execution(scope, rule, policy)["rule_sha256"]), entity,
+                var signal = DetectionSignal.Create(rule, "threshold", D.Text(Execution(scope, rule, policy)["rule_sha256"]), entity,
                     current.Key, retained.Select(e => e.Row.Ref), current.Last, now, severity,
                     "password_threshold_context", context);
+                if (fitting < memberOrder.Length) saveState?.Invoke(signal, state);
+                return signal;
             }
 
             foreach (var e in group.OrderBy(e => e.Row.At).ThenBy(e => e.Id))
@@ -290,8 +312,8 @@ internal static partial class PasswordAttacks
                 {
                     if (changed)
                     {
-                        var signal = Emit();
-                        if (!spray) episode = episode with { Facts = signal["password_threshold_context"]!["facts"]!.AsObject() };
+                        var signal = Emit(out var state);
+                        if (!spray) episode = episode with { Facts = state };
                         yield return signal;
                     }
                     if (!spray) previousBurst = episode;
@@ -360,7 +382,7 @@ internal static partial class PasswordAttacks
                 }
                 last = e; changed = true;
             }
-            if (changed) yield return Emit();
+            if (changed) yield return Emit(out _);
         }
     }
 

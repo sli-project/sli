@@ -339,11 +339,11 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     return 0;
                 }
                 var successes = new List<JsonObject>();
-                var ntlmStates = new Dictionary<string, JsonObject>();
+                var fullStates = new Dictionary<JsonObject, JsonObject>(ReferenceEqualityComparer.Instance);
                 var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now,
                     prioritizeLive: batched, excludeUnknown: schema.Flag("failed_logon_counts"), continuity: continuity, freshIds: freshIds,
                     publishSuccess: schema.Flag("standalone_success") ? successes.Add : null,
-                    saveNtlmState: live ? null : ntlmStates.Add);
+                    saveState: live ? null : fullStates.Add);
                 if (live) signals = signals.Where(signal => D.Time(signal["occurred_at_utc"]) >= now - PasswordAttacks.LiveWindow);
                 // The episode locks are shared with the live lane only for its short commit.
                 // Losing a whole history pass to a one-second wait would cost far more.
@@ -368,10 +368,10 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                         }
                     }
                     if (!live)
-                        foreach (var episode in episodes)
+                        for (int i = 0; i < batch.Length; i++)
                         {
-                            var state = episode.Copy();
-                            if (ntlmStates.Remove(D.Text(state!["entity_key"]), out var full)) state["facts"] = full;
+                            var state = episodes[i].Copy();
+                            if (fullStates.Remove(batch[i], out var full)) state!["facts"] = full;
                             states.Add(state);
                         }
                     if (batched)
