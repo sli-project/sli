@@ -63,8 +63,10 @@ public sealed class FileAlertNamesPostgresTests
     private static async Task CheckAsync(SqlPostgresFixture fixture, NpgsqlConnection owner, long problem, string root)
     {
         var ct = TestContext.Current.CancellationToken;
+        // Outside working time the scenario also makes a finding for every written file, so no id is fixed.
+        long free = Assert.IsType<long>(await Scalar(owner, "select (coalesce(max(id),0)+1000)::bigint from findings", ct));
         var other = await TelegramUpdatePostgresTests.SeedAlertAsync(fixture, new(Guid.NewGuid(), Guid.NewGuid(), 1,
-            "test_problem", Guid.NewGuid(), 1, 1, Guid.NewGuid(), DateTime.UtcNow, null, "live", 0), ct);
+            "test_problem", Guid.NewGuid(), 1, 1, Guid.NewGuid(), DateTime.UtcNow, null, "live", 0), ct, free);
         var scenario = Assert.IsType<Guid>(await Scalar(owner,
             $"select scenario_id from semantic_finding_publications where finding_id={problem} limit 1", ct));
         var file = other with { Id = Guid.NewGuid(), ObjectId = scenario, Lease = Guid.NewGuid() };
