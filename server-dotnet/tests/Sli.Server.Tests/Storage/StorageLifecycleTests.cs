@@ -115,6 +115,34 @@ public sealed class StorageLifecycleTests
         Assert.Equal(new[] { "inbox", "outbox" }, session.Phases);
         Assert.Equal(Now.AddDays(-1), Assert.Single(session.OutboxCalls).Cutoff);
     }
+    [Theory]
+    [InlineData(10, 3, 5)]
+    [InlineData(0, 20, 26)]
+    public async Task Long_inbox_pass_rests_while_other_queue_work_keeps_its_schedule(int passMinutes, int least, int most)
+    {
+        using var state = new State(); var session = new Session();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        DateTime now = Now;
+        session.Inbox = _ =>
+        {
+            now = now.AddMinutes(passMinutes);
+            return Task.FromResult(Session.Page("last_scanned_packet_id", Guid.NewGuid()));
+        };
+        var outputs = new List<JsonObject>();
+        var worker = new StorageLifecycleWorker(session, state.Files, () => now, (wait, token) =>
+        {
+            now += wait;
+            if (now >= Now.AddHours(5.5)) stop.Cancel();
+            token.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }, heartbeatDelay: (_, token) => Task.Delay(Timeout.Infinite, token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.RunAsync(new(), outputs.Add, stop.Token));
+        Assert.InRange(session.InboxCalls.Count, least, most);
+        Assert.InRange(session.OutboxCalls.Count, 15, 26);
+        // A cycle without a pass still reports the last one.
+        Assert.All(outputs.Where(o => o["status"]?.ToString() == "ok"),
+            o => Assert.Equal("complete", o["agent_inbox_retention"]?["status"]?.ToString()));
+    }
     [Fact]
     public async Task Queues_drain_more_than_fifty_batches_and_aggregate_holds_without_stalling_other_lanes()
     {
