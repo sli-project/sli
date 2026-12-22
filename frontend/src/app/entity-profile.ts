@@ -4,7 +4,7 @@ type Field = { value: unknown; observation: Record<string, unknown>; observedAt:
 type ProfileField = Field & { key: string; label: string; note?: string };
 
 /** Select a short profile explicitly; aliases and duplicate contacts stay out of it. */
-export function shortEntityProfile(type: string, fields: Map<string, Field>, name: string) {
+export function shortEntityProfile(type: string, fields: Map<string, Field>, name: string, membersTotal: number | null = null) {
   const selected: ProfileField[] = [];
   const used = new Set<string>();
   const add = (key: string, aliases: string[] = [key], fallback?: unknown) => {
@@ -55,7 +55,7 @@ export function shortEntityProfile(type: string, fields: Map<string, Field>, nam
   } else if (["ad_group", "group"].includes(type)) {
     add("group_category", ["group_category", "group_type"]);
     add("group_scope");
-    add("members_count", ["members_count", "member_count", "members"], null);
+    add("members_count", [], membersTotal);
   }
   const technical: ProfileField[] = [];
   for (const [key, field] of fields) {
@@ -72,7 +72,7 @@ export function entityProfileValue(key: string, value: unknown, format: (value: 
   if (key === "enabled" && typeof value === "boolean") return t(value ? "entities.profile.stateEnabled" : "entities.profile.stateDisabled");
   if (typeof value === "boolean") return t(value ? "entities.profile.yes" : "entities.profile.no");
   if (key === "last_logon" || key === "password_last_set" || key.endsWith("_utc")) return format(String(value));
-  if ((key === "groups_count" || key === "members_count") && Array.isArray(value)) return String(new Set(value.map((item) => JSON.stringify(item))).size);
+  if (key === "groups_count" && Array.isArray(value)) return String(new Set(value.map((item) => JSON.stringify(item))).size);
   if (key === "ou" && typeof value === "string") {
     const units = [...value.matchAll(/(?:^|,)\s*OU=((?:\\.|[^,\\])+)/gi)].map((match) => match[1].replace(/\\(.)/g, "$1"));
     if (units.length) return units.reverse().join(" / ");

@@ -48,7 +48,8 @@ public static class ProblemEndpoints
             var services = context.RequestServices; var policy = services.GetRequiredService<AuthRequestPolicy>();
             var failure = services.GetRequiredService<TransportGate>().CheckTransport(context);
             if (failure is not null) { await AuthResponse.ErrorAsync(context, failure.Code, failure.StatusCode, ct, login: false); return; }
-            if (mutation && !policy.OriginAllowed(context, policy.Resolve(context))) { await AuthResponse.ErrorAsync(context, "cross_origin_request_rejected", 403, ct, login: false); return; }
+            var identity = policy.Resolve(context);
+            if (mutation && !policy.OriginAllowed(context, identity)) { await AuthResponse.ErrorAsync(context, "cross_origin_request_rejected", 403, ct, login: false); return; }
             Principal principal;
             if (policy.AuthRequired)
             {
@@ -65,6 +66,7 @@ public static class ProblemEndpoints
                 { await AuthResponse.ErrorAsync(context, "operator_token_required", 401, ct, login: false); return; }
                 principal = new("", 0, "operator");
             }
+            if (mutation) principal = principal with { JournalAddress = identity.Address };
             var facts = await services.GetRequiredService<IAccessFactsRepository>().LoadAsync(principal, ct);
             var access = new ProblemAccess(new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts)));
             string language = context.Request.Headers.AcceptLanguage.ToString(); var query = context.Request.Query;

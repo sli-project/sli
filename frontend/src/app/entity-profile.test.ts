@@ -25,14 +25,17 @@ it("selects user fields by importance and removes duplicate contact attributes",
 it("uses separate computer and group profiles without dropping technical attributes", () => {
   const fields = entityProfileFields([{ context_kind: "entity", attributes: {
     display_name: "Example object", operating_system: "Example OS", enabled: true,
-    distinguished_name: "CN=Example,OU=Devices,DC=example,DC=invalid", group_category: "Security", group_scope: "Global", member_count: 4,
+    distinguished_name: "CN=Example,OU=Devices,DC=example,DC=invalid", group_category: "Security", group_scope: "Global",
   } }]);
   const computer = shortEntityProfile("ad_computer", fields, "fallback");
   expect(computer.selected.map((field) => field.key)).toEqual(["display_name", "operating_system", "enabled", "ou"]);
   expect(computer.selected.find((field) => field.key === "ou")?.value).toBe("OU=Devices,DC=example,DC=invalid");
   expect(computer.technical.some((field) => field.key === "distinguished_name")).toBe(true);
   expect(shortEntityProfile("ad_group", fields, "fallback").selected.map((field) => field.key)).toEqual(["display_name", "group_category", "group_scope", "members_count"]);
-  expect(shortEntityProfile("ad_group", fields, "fallback").selected.at(-1)?.value).toBe(4);
+  for (const total of [173, 0, null]) {
+    const count = shortEntityProfile("ad_group", fields, "fallback", total).selected.at(-1)!;
+    expect(entityProfileValue(count.key, count.value, String)).toBe(total === null ? "—" : String(total));
+  }
 });
 
 it("keeps distinct alias values as technical attributes and never infers a zero count", () => {

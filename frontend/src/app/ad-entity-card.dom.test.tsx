@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
-import { api, type EntityWorkspaceDetail } from "../api/client";
+import { api, type V4ObjectDetail, type EntityWorkspaceDetail } from "../api/client";
 import type { ReportResultDto } from "../api/report-v2-types";
 import { buildChartOption } from "../design-system/Chart";
 import { localeRuntime, setLocale, t } from "../i18n";
@@ -23,20 +23,93 @@ const workspace = (type: string) => ({
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-function mount(type: string, tab = "", flags: Partial<EntityWorkspaceDetail["entity"]> = {}) {
+function mount(type: string, tab = "", flags: Partial<EntityWorkspaceDetail["entity"]> = {}, object?: V4ObjectDetail) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   const selectTab = vi.fn();
   const data = workspace(type);
   Object.assign(data.entity, flags);
   const renderCard = (requestedTab: string) => <QueryClientProvider client={client}>
     <TimeZoneContext.Provider value={{ timeZone: zone, setTimeZone: () => undefined }}>
-      <AdEntityCard data={data} fields={new Map()} requestedTab={requestedTab} selectTab={selectTab}
+      <AdEntityCard data={data} object={object} fields={new Map()} requestedTab={requestedTab} selectTab={selectTab}
         location="/app/entities/7" returnTo="/app/objects" timeZone={zone}/>
     </TimeZoneContext.Provider>
   </QueryClientProvider>;
   const view = render(renderCard(tab));
   return { selectTab, open: (value: string) => view.rerender(renderCard(value)) };
 }
+
+const groupObject = (tab: string, items: Record<string, unknown>[] = []): V4ObjectDetail => ({
+  api_version: "v4", state: "available", object: { object_type: "ad_group", object_id: "7" },
+  tabs: [{ id: tab, label: tab, available: true }], directory_context: { items },
+  identity_links: [], identity_contract: "", current_states: [], findings: [], events: [],
+  events_state: "available", has_more_events: false, actions: [], provenance: [], limitations: [],
+});
+
+it("opens a group on Important with its open problem and keeps Members available", async () => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([
+    { id: 12, title_text: "Open group problem", severity: "medium", last_seen_utc: eventTime },
+  ]));
+  const view = mount("ad_group", "", {}, groupObject("groups"));
+  await screen.findByRole("link", { name: "Open group problem" });
+  const important = screen.getByRole("tab", { name: t("entities.card.important") });
+  expect(screen.getAllByRole("tab")[0]).toBe(important);
+  expect(important.getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("tab", { name: t("entities.card.members") })).toBeTruthy();
+  for (const tab of ["important", "findings"]) {
+    view.open("properties");
+    view.open(tab);
+    expect(screen.getByRole("tab", { name: t("entities.card.important") }).getAttribute("aria-selected")).toBe("true");
+  }
+});
+
+it("opens a group without problems on Properties", async () => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([]));
+  mount("ad_group", "", {}, groupObject("groups"));
+  await waitFor(() => expect(screen.queryByRole("tab", { name: t("entities.card.important") })).toBeNull());
+  expect(screen.getByRole("tab", { name: t("entities.card.properties") }).getAttribute("aria-selected")).toBe("true");
+});
+
+it("offers retry on Important when group problems fail to load", async () => {
+  const data = vi.spyOn(api, "reportV2Data").mockImplementation(async (key) => {
+    if (key === "security.problems") throw new Error("unavailable");
+    return report([]);
+  });
+  mount("ad_group", "", {}, groupObject("groups"));
+  await screen.findByText(t("entities.card.problemsError"));
+  expect(screen.getByRole("tab", { name: t("entities.card.important") }).getAttribute("aria-selected")).toBe("true");
+  data.mockResolvedValue(report([]));
+  fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+  await waitFor(() => expect(screen.queryByRole("tab", { name: t("entities.card.important") })).toBeNull());
+});
+
+it("loads members on demand, retries failures and appends the next page", async () => {
+  const member = { entity_type: "ad_user", membership_type: "direct", last_observed_at_utc: eventTime };
+  const members = vi.spyOn(api, "groupMembers").mockRejectedValueOnce(new Error("unavailable"))
+    .mockResolvedValueOnce({ total: 2, items: [{ ...member, entity_id: 9, display_name: "Child" }], next_cursor: "12" })
+    .mockResolvedValueOnce({ total: 2, items: [{ ...member, membership_type: undefined, display_name: "Second" }], next_cursor: null });
+  const object = groupObject("privileges", [
+    { context_kind: "relation", related_display_name: "Parent", relation_direction: "member_of" },
+  ]);
+  const view = mount("ad_group", "properties", {}, object);
+  expect(members).not.toHaveBeenCalled();
+  view.open("members");
+  await screen.findByText("Не удалось загрузить участников группы.");
+  fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+  expect((await screen.findByRole("link", { name: "Child" })).getAttribute("href")).toContain("/app/entities/9?");
+  expect(screen.queryByText("Parent")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Показать ещё" }));
+  // A reader without the privilege field gets no membership type: a dash, not a guess.
+  expect((await screen.findByText("Second")).closest("tr")?.textContent).toContain("—");
+  expect(screen.queryByRole("link", { name: "Second" })).toBeNull();
+  expect(screen.getByText("Child")).toBeTruthy();
+  expect(members.mock.calls.at(-1)?.[1]).toBe("12");
+});
+
+it("shows the empty group only after a successful read", async () => {
+  vi.spyOn(api, "groupMembers").mockResolvedValue({ total: 0, items: [], next_cursor: null });
+  mount("group", "members", {}, groupObject("groups"));
+  await screen.findByText("В группе нет участников.");
+});
 
 it("scopes the counts by object and opens the failed checks that were counted", async () => {
   const data = vi.spyOn(api, "reportV2Data").mockImplementation(async (key, params) => {

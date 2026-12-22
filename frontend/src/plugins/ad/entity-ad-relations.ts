@@ -7,7 +7,7 @@ export type PrivilegePathRowView = { classification: string; groupName: string; 
 const text = (value: unknown, fallback = EMPTY_VALUE) => value === null || value === undefined || value === "" ? fallback : String(value);
 const record = (value: unknown): Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-function membershipTypeLabel(value: unknown): string {
+export function membershipTypeLabel(value: unknown): string {
   const normalized = text(value, "unknown").toLocaleLowerCase("ru-RU");
   if (normalized === "primary") return t("reports.ad.users.card.primary");
   if (normalized === "direct") return t("entities.adRelations.membershipDirect");
@@ -21,7 +21,7 @@ function membershipTypeLabel(value: unknown): string {
  * A relation that explicitly names another kind is not a group membership.
  */
 function isMembershipRelation(item: Record<string, unknown>): boolean {
-  if (item.context_kind !== "relation") return false;
+  if (item.context_kind !== "relation" || item.relation_direction === "member") return false;
   const kind = record(item.attributes).relation_kind ?? item.relation_kind;
   return kind === undefined || kind === null || String(kind).toLocaleLowerCase("ru-RU") === "member_of";
 }
@@ -34,6 +34,11 @@ function relationSourceLabel(item: Record<string, unknown>): string {
   if (isPrivilegedRelation(item)) return t("entities.adRelations.sourcePrivileged");
   if (item.relation_class === "vpn" || /vpn/i.test(text(item.source_section, ""))) return t("entities.adRelations.sourceVpn");
   return t("entities.adRelations.sourceAdContext");
+}
+
+function observedAt(item: Record<string, unknown>, formatTime: (value: string) => string) {
+  const stamp = item.last_observed_at_utc ?? item.observed_at_utc;
+  return stamp ? formatTime(String(stamp)) : EMPTY_VALUE;
 }
 
 function membershipTypeOf(item: Record<string, unknown>): unknown {
@@ -65,7 +70,7 @@ function memberOfAttributeRows(items: Array<Record<string, unknown>>, formatTime
       membershipType: t("entities.adRelations.membershipDirect"),
       source: t("entities.adRelations.sourceMemberOf"),
       status: item.current === false ? t("entities.adRelations.stateHistorical") : t("entities.adRelations.stateCurrent"),
-      observedAt: item.observed_at_utc ? formatTime(String(item.observed_at_utc)) : EMPTY_VALUE,
+      observedAt: observedAt(item, formatTime),
     }));
   });
 }
@@ -78,7 +83,7 @@ export function groupMembershipRowsView(items: Array<Record<string, unknown>>, f
     membershipType: membershipTypeLabel(membershipTypeOf(item)),
     source: relationSourceLabel(item),
     status: item.current === false ? t("entities.adRelations.stateHistorical") : t("entities.adRelations.stateCurrent"),
-    observedAt: item.observed_at_utc ? formatTime(String(item.observed_at_utc)) : EMPTY_VALUE,
+    observedAt: observedAt(item, formatTime),
   }));
   const known = new Set(relationRows.map((row) => row.groupName.toLocaleLowerCase("ru-RU")));
   const attributeRows = memberOfAttributeRows(items, formatTime).filter((row) => !known.has(row.groupName.toLocaleLowerCase("ru-RU")));
@@ -94,7 +99,7 @@ export function privilegePathRowsView(items: Array<Record<string, unknown>>, for
       path: t("entities.adRelations.pathFormat", { type: membershipTypeLabel(membershipTypeOf(item)), name: groupName }),
       targetObjectId: text(item.related_entity_id),
       evidenceId: text(item.context_evidence_id),
-      observedAt: item.observed_at_utc ? formatTime(String(item.observed_at_utc)) : EMPTY_VALUE,
+      observedAt: observedAt(item, formatTime),
     };
   });
 }

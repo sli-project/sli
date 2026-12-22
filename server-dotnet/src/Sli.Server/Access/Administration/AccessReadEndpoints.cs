@@ -59,7 +59,8 @@ public static class AccessReadEndpoints
                         context.Response.Headers.CacheControl = "no-store";
                         var journal = await service.JournalAsync(start.UtcDateTime, end.UtcDateTime, page,
                             Values(context, "actor"), context.Request.Query["section"].ToString(),
-                            context.Request.Query["result"].ToString(), context.Request.Query["q"].ToString(), ct);
+                            context.Request.Query["result"].ToString(), context.Request.Query["q"].ToString(), ct,
+                            loaded.Reports, context.Request.Headers.AcceptLanguage.ToString());
                         await DomainHttp.WriteAsync(context, journal, 200, ct);
                         return;
                     }

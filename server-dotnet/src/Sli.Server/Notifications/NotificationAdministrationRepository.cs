@@ -171,7 +171,7 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
                 changes.Add(new JsonObject { ["field"] = field, ["redacted"] = true });
         }
         if (!test && changes.Count == 0) return;
-        await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, null, "notifications",
+        await ActionJournal.AppendAsync(tx, actor.Type, actor.Id, actor.Username, actor.JournalAddress, "notifications",
             test ? "notification_test" : "notification_channel_update", "notification_channel", kind, name, null, changes, ct);
     }
 

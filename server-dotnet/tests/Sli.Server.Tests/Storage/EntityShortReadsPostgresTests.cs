@@ -189,6 +189,24 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
         }
     }
 
+    [Theory]
+    [InlineData("2026-12-22T10:30:00Z", null, "2026-12-22T09:30:00Z", "2026-12-21T00:00:00Z 2026-12-18T00:00:00Z 2026-12-06T00:00:00Z")]
+    // The next page starts where the previous one ended.
+    [InlineData("2026-12-22T10:30:00Z", "2026-12-20T05:00:00Z", "2026-12-20T04:00:00Z", "2026-12-19T00:00:00Z 2026-12-16T00:00:00Z 2026-12-04T00:00:00Z")]
+    // Before the boundary events are grouped by day: an hour would cut a group in two.
+    [InlineData("2026-12-22T10:30:00Z", "2026-12-05T05:00:00Z", null, "2026-12-04T00:00:00Z 2026-12-01T00:00:00Z")]
+    // A period that ends in the future is read from the current moment.
+    [InlineData("2027-01-01T00:00:00Z", null, "2026-12-22T10:00:00Z", "2026-12-21T00:00:00Z 2026-12-18T00:00:00Z 2026-12-06T00:00:00Z")]
+    // The slice never starts before the chosen period.
+    [InlineData("2026-11-23T00:30:00Z", null, null, null)]
+    public void Card_reads_the_newest_slices_before_the_whole_period(string to, string? before, string? hour, string? days)
+    {
+        static DateTime Utc(string value) => DateTimeOffset.Parse(value, System.Globalization.CultureInfo.InvariantCulture).UtcDateTime;
+        var expected = new[] { hour }.Concat(days?.Split(' ') ?? []).OfType<string>().Select(Utc);
+        Assert.Equal(expected, EntityReader.Slices(Utc("2026-11-22T10:30:00Z"), Utc(to), before is null ? null : Utc(before),
+            Utc("2026-12-08T00:00:00Z"), Utc("2026-12-22T11:00:00Z")));
+    }
+
     [Fact(Explicit = true)]
     public async Task Card_first_pages_on_one_million_events()
     {
@@ -262,7 +280,7 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
             select e.id from short_events e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
             where {filter} order by e.time_created_utc desc,coalesce(e.id,0) desc,e.summary_key desc limit @limit
             """, false, false);
-        await Measure("Computer after", EntityReader.RecentCandidates(window, filter), false, true);
+        await Measure("Computer after", EntityReader.CandidateSql(window, "", filter, true, false, knownKeys: true), false, true);
         await Measure("Activity before", AdAccountEvents.Source(null, scope: " and h.domain_id=$4",
             filter: " and h.event_kind in (4624,4625) and (upper(h.actor)=$5 or (h.event_kind=4625 and lower(h.actor)=any($6)))")
             + AdUserCard.ActivitySql, true, false);
