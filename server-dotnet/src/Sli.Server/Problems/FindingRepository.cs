@@ -784,6 +784,11 @@ public sealed partial class ProblemRepository
             ["semantic_runtime"] = runtime, ["limitations"] = limitations };
         return result;
     }
+    internal static readonly string[] DirectoryObjectRules = [
+        "semantic.qw.dc-adminsdholder", "semantic.qw.dc-sid-history",
+        "semantic.qw.dc-shadow-credentials", "semantic.qw.dc-laps-read"
+    ];
+
     internal static async Task AttachDetails(NpgsqlTransaction tx, JsonArray rows, CancellationToken ct, bool queueList = false, bool storedPreview = false)
     {
         var ids = rows.OfType<JsonObject>().Where(r => !queueList || !ProblemPresentation.IsPasswordFinding(ProblemJson.Text(r["rule_code"])))
@@ -799,9 +804,14 @@ public sealed partial class ProblemRepository
                 from finding_event_details337 e where finding_id=any(@ids)) ranked
             where rn<=20 order by finding_id,time_created_utc desc,event_db_id desc
             """, args, ct);
+        args["objectFirstIds"] = rows.OfType<JsonObject>()
+            .Where(row => DirectoryObjectRules.Contains(ProblemJson.Text(row["rule_code"])))
+            .Select(row => ProblemJson.Long(row["id"])).ToArray();
         var entities = storedPreview ? new JsonArray() : await Rows(tx, """
             with deduplicated as(select distinct finding_id,entity_type,display_name,entity_role from finding_entities where finding_id=any(@ids) and coalesce(display_name,'')<>''),
-            ranked as(select *,row_number() over(partition by finding_id order by case entity_role when 'actor' then 1 when 'target' then 2 when 'source' then 3 else 4 end,display_name) as rn from deduplicated)
+            ranked as(select *,row_number() over(partition by finding_id order by
+                case when finding_id=any(@objectFirstIds) and entity_role in ('target','target_entity') then 0
+                     else case entity_role when 'actor' then 1 when 'target' then 2 when 'source' then 3 else 4 end end,display_name) as rn from deduplicated)
             select finding_id,entity_type,display_name,entity_role from ranked where rn<=25 order by finding_id,rn
             """, args, ct);
         var history = queueList || storedPreview ? new JsonArray() : await Rows(tx, """

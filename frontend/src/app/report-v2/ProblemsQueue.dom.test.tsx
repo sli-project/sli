@@ -98,6 +98,18 @@ it.each(["en", "ru"] as const)("keeps the NTLM workstation title and fact in %s"
   expect(link.closest("td")?.textContent).toContain(fact);
 });
 
+it("shows the changed directory object and initiator in their own columns", async () => {
+  const title = "AdminSDHolder permissions changed";
+  renderQueue(() => page([{ ...second, rule_code: "semantic.qw.dc-adminsdholder", title_text: title,
+    entity_messages: ["AdminSDHolder", "Administrator", "LAB-DC01"], actor_text: "Administrator" }]));
+  const row = (await screen.findByRole("link", { name: title })).closest("tr")!;
+  const headers = within(row.closest("table")!).getAllByRole("columnheader");
+  const cells = within(row).getAllByRole("cell");
+  const column = (label: string) => cells[headers.findIndex(header => header.textContent?.includes(label))];
+  expect(column(t("problems.queue.object")).textContent).toMatch(/^AdminSDHolder/);
+  expect(column(t("problems.queue.actor")).textContent).toContain("Administrator");
+});
+
 it("links the event initiator and computer independently of the reporting host", async () => {
   const user = userEvent.setup();
   renderQueue(() => page([{ ...second, title_text: "Security log cleared", entity_text: "dc01",

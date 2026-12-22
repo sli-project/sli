@@ -31,6 +31,43 @@ public sealed class ProblemIdentityLabelsTests
         ["request_index"] = index, ["label"] = name, ["observed_at_utc"] = Snapshot, ["source_run_id"] = "synthetic-run", ["entity_id"] = 14
     };
     static string? Text(JsonNode? n) => n?.ToString();
+    [Theory]
+    [InlineData("semantic.qw.dc-adminsdholder", "CN=AdminSDHolder,CN=System,DC=example,DC=test", "AdminSDHolder")]
+    [InlineData("semantic.qw.dc-adminsdholder", @"CN=Doe\, John,OU=Test,DC=example,DC=test", "Doe, John")]
+    [InlineData("semantic.qw.dc-adminsdholder", "plain name", "plain name")]
+    [InlineData("semantic.qw.dc-shadow-credentials", "OU=Test,DC=example,DC=test", "Test")]
+    public void Queue_preserves_initiator_and_directory_identifiers(string rule, string target, string first)
+    {
+        var raw = Row("Administrator");
+        raw["rule_code"] = rule;
+        raw["target"] = target;
+        raw["entities"] = new JsonArray(
+            new JsonObject { ["entity_role"] = "actor", ["entity_type"] = "user", ["display_name"] = "Administrator" },
+            new JsonObject { ["entity_role"] = "source_host", ["entity_type"] = "computer", ["display_name"] = "LAB-DC01" },
+            new JsonObject { ["entity_role"] = "target_entity", ["entity_type"] = "object", ["display_name"] = target });
+        var access = ProblemLifecycleTests.Access("security.queue");
+        var view = ProblemPresentation.Finding(raw, access, "en", queue: true);
+        Assert.Equal(first, Text(view["entity_messages"]![0]));
+        Assert.Equal("Administrator", Text(view["actor_text"]));
+        var card = ProblemPresentation.Finding(raw, access, "en", queue: true, includeDescription: true);
+        Assert.Contains(target, Text(card["entity_identifiers"]));
+        Assert.Contains(target, Text(ProblemPresentation.Finding(raw, access, "en")["entity_text"]));
+    }
+
+    [Fact]
+    public void Password_spray_keeps_actor_first_and_uses_source_in_queue()
+    {
+        var raw = Row("operator");
+        raw["rule_code"] = "semantic.qw.password-spray";
+        raw["source"] = "192.0.2.28";
+        raw["entities"] = new JsonArray(
+            new JsonObject { ["entity_role"] = "actor", ["display_name"] = "operator" },
+            new JsonObject { ["entity_role"] = "target", ["display_name"] = "account" });
+        Assert.Equal("operator", Text(View(raw)["entity_messages"]![0]));
+        var queue = ProblemPresentation.Finding(raw, ProblemLifecycleTests.Access("security.queue"), "en", queue: true);
+        Assert.Equal("192.0.2.28", Text(queue["actor_text"]));
+    }
+
     static JsonObject View(JsonObject raw, string locale = "ru") => ProblemPresentation.Finding(raw, ProblemLifecycleTests.Access("security.queue"), locale);
     static JsonObject Home(string value, JsonObject? context = null) => ProblemPresentation.IdentityObject(value, context ?? new(), "EXAMPLE");
     static async Task<JsonArray> Attach(JsonObject raw, JsonArray? labels = null, bool fail = false,

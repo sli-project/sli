@@ -73,7 +73,7 @@ public sealed partial class AdDcImportPerformanceTests
                 fields["ObjectGUID"] = guid;
                 fields["ObjectClass"] = record >= 7 ? "user" : "container";
                 fields["AttributeLDAPDisplayName"] = attribute;
-                fields["OperationType"] = record is 2 or 4 or 8 ? "%%14675" : "%%14674";
+                fields["OperationType"] = record == 8 ? "%%14675" : "%%14674";
             }
             else
             {
