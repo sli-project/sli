@@ -860,6 +860,19 @@ for (const link of ['/app/report/security.problems?id=1', '/app/report/security.
   });
 }
 
+test('a long problem title wraps and keeps the card actions on a narrow screen', async ({ page }) => {
+  await installStandardFixtures(page, 8);
+  await page.setViewportSize({ width: 908, height: 900 });
+  await page.goto('/app/report/security.problems?id=1');
+  const header = page.locator('[data-problem-card] .sli-ds-header__row');
+  await expect(header).toBeVisible();
+  const right = await header.evaluate(row => {
+    row.querySelector('h1')!.textContent = 'Учётную запись добавили в группу администраторов домена и сразу использовали для входа';
+    return Math.max(...[row, ...row.querySelectorAll('h1, button, a')].map(node => node.getBoundingClientRect().right));
+  });
+  expect(right).toBeLessThanOrEqual(await page.evaluate(() => document.documentElement.clientWidth));
+});
+
 test('computer checks: a short list fits without data commentary', async ({ page }, testInfo) => {
   const { unexpected } = await installStandardFixtures(page, 6);
   await page.goto('/app/report/ad.computers.v6?tab=checks');
