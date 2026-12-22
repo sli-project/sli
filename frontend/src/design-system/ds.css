@@ -995,6 +995,8 @@ button.sli-ds-activity__day:hover, button.sli-ds-activity__day:focus-visible { o
   margin: 0;
   accent-color: var(--sli-accent);
 }
+:is(.sli-ds-modal, .sli-ds-drawer) .sli-ds-check { white-space: normal; }
+.sli-ds-table__columns .sli-ds-check { white-space: nowrap; }
 .sli-ds-table td .sli-ds-check { min-height: 0; }
 .sli-ds-check > input[role="switch"] {
   appearance: none;
