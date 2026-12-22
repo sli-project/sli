@@ -98,7 +98,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                 }
             if (identity && scope.PluginId=="sli.windows.ad-dc" && live==false)
             {
-                if (passwordFailure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(passwordFailure);
+                if (passwordFailure is not null) { sourceDiagnostics.Step = "password_threshold"; System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(passwordFailure); }
                 return passwordJobs;
             }
             int jobs = 0;
@@ -116,7 +116,8 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                 sourceDiagnostics.Step = "source_commit";
                 await tx.CommitAsync(ct);
             }
-            if (passwordFailure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(passwordFailure);
+            // The source pass committed; the failure belongs to the password rules, not to that commit.
+            if (passwordFailure is not null) { sourceDiagnostics.Step = "password_threshold"; System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(passwordFailure); }
             return jobs + passwordJobs;
         }
         if(Work is null || Runtime is null) {

@@ -78,6 +78,8 @@ internal sealed class DetectionDiagnostics
         "observe_password_failure_v2", "read_pending_file_acl_portions_v265", "read_file_acl_results"
     ];
     internal string Step { get; set; } = "source";
+    private static bool Code(string value) => value.Length is >= 3 and <= 80 && value[0] is >= 'a' and <= 'z'
+        && value.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_');
     private readonly Dictionary<string, JsonObject> failures = new(StringComparer.Ordinal);
     private readonly List<JsonObject> fileRansomEvaluations = [];
     internal void FileRansom(JsonObject evaluation) => fileRansomEvaluations.Add(evaluation);
@@ -99,6 +101,9 @@ internal sealed class DetectionDiagnostics
                 if (Reasons.Contains(pg.MessageText)) reason = pg.MessageText;
             }
             else if (Reasons.Contains(current.Message)) reason = current.Message;
+            // DetectionFailure carries only literal codes from the detection code; the shape check
+            // keeps any accidental free text out. Without it the cause was logged as operation_failed.
+            else if (current is DetectionFailure failure && reason == "operation_failed" && Code(failure.Message)) reason = failure.Message;
             else if (current is TimeoutException && state is null) reason = "client_timeout";
             else if (current is OperationCanceledException && state is null) reason = "operation_cancelled";
             else if (current is IOException or System.Net.Sockets.SocketException && state is null && reason == "operation_failed") reason = "connection_lost";
