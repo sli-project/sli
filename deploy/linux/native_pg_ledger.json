@@ -936,6 +936,8 @@
     "config/postgres_migrations/709_file_audit_acl_server_name.sql": "f0b00ebfeaafd4a265b7f49699af4613bb099155f1b0f1fb53000cd36e56c86f",
     "config/postgres_migrations/710_autoclose_journal.rollback.sql": "49dab8e45c9a73c8afbe22b8700b5d296b8aeba032ed8e8b6507faafa4692f44",
     "config/postgres_migrations/710_autoclose_journal.sql": "0a6d1037b27c3869e2ffdf931c37a579eda693c64777365bc7324d419897381c",
+    "config/postgres_migrations/711_file_decoy_pending.rollback.sql": "c3190fa06fd23c73d3c9a6a6a448326e4627f0d0e9c610b4418ca87c638a562d",
+    "config/postgres_migrations/711_file_decoy_pending.sql": "c3c5d9f6a4b50c7af2f4f01b17fcc6ac282098eca60842d0fa0de610ac0b0df8",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
