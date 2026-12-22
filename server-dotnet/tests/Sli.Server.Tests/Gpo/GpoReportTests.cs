@@ -354,6 +354,30 @@ public sealed class GpoReportTests
     }
 
     [Fact]
+    public async Task Certificate_data_template_is_visible_and_counted_while_binary_and_masked_rows_are_hidden()
+    {
+        var snapshot = ReviewSnapshot();
+        snapshot["settings"] = JsonNode.Parse("""
+            [
+              {"id":"template","gpo_id":"synthetic-policy","side":"computer","category":"Certificates","setting_name":"Data","path":"Policy","value_display":"Enabled"},
+              {"id":"binary","gpo_id":"synthetic-policy","side":"computer","category":"Certificates","setting_name":"Data","path":"Certificates/Data","value_display":"Enabled"},
+              {"id":"masked","gpo_id":"synthetic-policy","side":"computer","category":"Certificates","setting_name":"Data","path":"Policy","value_display":"значение скрыто"}
+            ]
+            """);
+        var store = new Store { Pair = new JsonObject { ["state"] = "available", ["current"] = snapshot, ["domain_id"] = 1 } };
+        var request = Request(tab: "gpos") with { VisibleSettings = true };
+        var ct = TestContext.Current.CancellationToken;
+        var inventory = Assert.Single((await GpoReport.QueryAsync(store, [1], request, ct)).Rows("items"));
+        var card = await GpoReport.QueryAsync(store, [1], request with { PolicyId = "synthetic-policy" }, ct);
+
+        var visible = Assert.Single(card["collections"].Rows("visible_setting_rows"));
+        Assert.Equal("template", visible.Text("id"));
+        Assert.Equal("Enabled", visible.Text("value_display"));
+        Assert.Equal(1, inventory.Number("setting_count"));
+        Assert.Equal(1, Assert.Single(card.Rows("items")).Number("setting_count"));
+    }
+
+    [Fact]
     public async Task Visible_counts_deduplicate_formatted_values_and_omit_binary_option_values()
     {
         var snapshot = ReviewSnapshot();

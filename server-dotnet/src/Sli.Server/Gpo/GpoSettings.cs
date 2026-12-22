@@ -78,6 +78,7 @@ internal static class GpoSettings
 
     private static bool IsBinary(JsonObject row)
     {
+        if (IsTemplate(row)) return false;
         string value = Value(row);
         if (value.Length == 0) return false;
         string category = row.Text("category");

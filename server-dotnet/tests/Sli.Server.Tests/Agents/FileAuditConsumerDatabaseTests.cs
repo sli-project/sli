@@ -995,7 +995,12 @@ public class FileAuditConsumerDatabaseTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Paged_unicode_apply_publishes_110_file_writes_while_a_backfill_drains(bool configuredSourceName)
+    public Task Paged_unicode_apply_publishes_110_file_writes_while_a_backfill_drains(bool configuredSourceName) =>
+        PublishPagedFileWritesAsync(configuredSourceName);
+
+    // onProblem lets another test work with the problem the detector has just published; the scenario stops there.
+    internal static async Task PublishPagedFileWritesAsync(bool configuredSourceName,
+        Func<SqlPostgresFixture, NpgsqlConnection, long, string, Task>? onProblem = null)
     {
         const string root = @"C:\SLI-Lab-Files\Обмен";
         const string commandId = "paged-unicode-apply";
@@ -1319,6 +1324,11 @@ public class FileAuditConsumerDatabaseTests
             """,ct));
         long problem = await Number(owner,"select id from public.findings_active where rule_code='semantic.qw.file-ransom'",ct);
         await AssertProblemDomain(app, problem, ct);
+        if (onProblem is not null)
+        {
+            await onProblem(fixture, owner, problem, root);
+            return;
+        }
         if (!configuredSourceName) return;
         await PostCollectionPostgres.Sql(owner, """
             insert into sli_plugin_file_audit.actions(action_id,contract_version,agent_id,source_instance_id,
