@@ -266,10 +266,10 @@ it("opens computer event history with a 50-row request and hides empty attention
 });
 
 it("keeps the DC heartbeat separate from the latest successful logon and shows open problems", async () => {
-  vi.spyOn(api, "reportV2Data").mockImplementation(async (key, params) => {
+  const data = vi.spyOn(api, "reportV2Data").mockImplementation(async (key, params) => {
     if (key === "events.journal" && params.get("event_code") === "4624" && params.get("limit") === "1")
       return report([{ event_id: 4624, time_created_utc: eventTime }]);
-    if (key === "security.problems" && params.get("fold") === "false" && params.get("entity_id") === "7")
+    if (key === "security.problems" && !params.has("fold") && params.get("entity_id") === "7")
       return report([{ id: 15, title_text: "Open DC problem", severity: "high", last_seen_utc: eventTime }]);
     if (params.get("tab") !== "computers") return report([]);
     return report([{ entity_id: 7, domain_id: 1, computer_type: "domain_controller", dns_host_name: "dc.example.test",
@@ -283,6 +283,31 @@ it("keeps the DC heartbeat separate from the latest successful logon and shows o
   const logon = await screen.findByText((value) => value.includes(source));
   expect(logon.textContent).toContain("03:26");
   expect(logon.textContent).not.toContain("07:00");
+  expect(data.mock.calls.filter(([key]) => key === "security.problems").every(([, params]) => !params.has("fold"))).toBe(true);
+});
+
+it("counts folded problem lines on the computer card and opens a folded line as its group", async () => {
+  const data = vi.spyOn(api, "reportV2Data").mockImplementation(async (key, params) => {
+    if (key === "security.problems") return report([
+      { id: 31, title_text: "Folded problem", severity: "high", last_seen_utc: eventTime, occurrence_count: 4,
+        problem_cohort: ["rule-object", "synthetic-rule", "object"] },
+      { id: 32, title_text: "Single problem", severity: "medium", last_seen_utc: eventTime, occurrence_count: 1,
+        problem_cohort: ["finding", 32] },
+    ], { coverage: { open_by_severity: { high: 1, medium: 1 } } });
+    return params.get("tab") === "computers" ? report([{ entity_id: 7, computer_type: "domain_controller" }]) : report([]);
+  });
+  mount("ad_computer");
+  const folded = await screen.findByRole("link", { name: "Folded problem" });
+  expect(folded.closest("td")?.textContent).toBe("Folded problem ×4");
+  expect(screen.getByRole("link", { name: "Single problem" }).closest("td")?.textContent).toBe("Single problem");
+  const list = new URL((await screen.findByRole("link", { name: /2 →/ })).getAttribute("href")!, "http://localhost").searchParams;
+  const request = data.mock.calls.find(([key]) => key === "security.problems")![1];
+  expect(request.has("fold")).toBe(false);
+  for (const key of ["domain", "entity_id", "population", "queue_view"]) expect(list.get(key)).toBe(request.get(key));
+  expect(list.has("fold")).toBe(false);
+  const opened = new URL(folded.getAttribute("href")!, "http://localhost").searchParams;
+  expect(opened.get("id")).toBe("31");
+  expect(opened.get("group")).toBe("1");
 });
 
 it("shows observed computer DNS and LAPS expiry metadata in the full properties view", async () => {
