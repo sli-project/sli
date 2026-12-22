@@ -940,6 +940,8 @@
     "config/postgres_migrations/711_file_decoy_pending.sql": "c3c5d9f6a4b50c7af2f4f01b17fcc6ac282098eca60842d0fa0de610ac0b0df8",
     "config/postgres_migrations/712_journal_cold_search.rollback.sql": "3e00ff2a502b736ca56a6c261e6eff770ef813221b310a0acedda3a73b22772c",
     "config/postgres_migrations/712_journal_cold_search.sql": "100019b22af3fe28b895f140be062a380debfe6dc170e090230b2426fec5e42c",
+    "config/postgres_migrations/713_file_audit_problem_domain.rollback.sql": "03613dcb1c586148b5d9b9137267b73e49151275d763609b7cca9a4fcbe38c04",
+    "config/postgres_migrations/713_file_audit_problem_domain.sql": "274d698984a4a9f5bb1185afdf9e3a10cd1c7f44eec9affdf0dd59ddd417463b",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
