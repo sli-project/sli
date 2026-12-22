@@ -320,16 +320,21 @@ def accepted(tmp_path, monkeypatch, config):
     monkeypatch.setattr(native, "document", lambda path: installed if path.name == "installed.json" else json.loads(path.read_text()))
     monkeypatch.setattr(native, "configuration", lambda: config)
     monkeypatch.setattr(native, "observe", lambda root, state: ("18.6", ["26.8.35.10"] * 2, deepcopy(ledger)))
-    monkeypatch.setattr(native_host, "administrative_lock", lambda: nullcontext())
+    lock_waits = []
+    monkeypatch.setattr(native_host, "administrative_lock",
+                        lambda *, wait=False: lock_waits.append(wait) or nullcontext())
     monkeypatch.setattr(native_host.Host, "receipt", lambda self: None)
     monkeypatch.setattr(native_host, "validate_identity", lambda: None)
-    return SimpleNamespace(root=source, manifest=manifest, installed=installed, ledger=ledger, transactions=transactions)
+    return SimpleNamespace(root=source, manifest=manifest, installed=installed, ledger=ledger, transactions=transactions,
+                           lock_waits=lock_waits)
 
 
 def test_ready_checks_inventory_without_migrating(accepted, monkeypatch):
     from deploy.linux import migrate
     monkeypatch.setattr(migrate, "migrate", lambda: pytest.fail("ready must never migrate"))
     assert native.ready()
+    # The probe outlasts a short SLI command that holds the host lock.
+    assert accepted.lock_waits == [True]
 
 
 def test_upgrade_readiness_still_rejects_live_ledger_drift(accepted, monkeypatch):
@@ -341,6 +346,7 @@ def test_upgrade_readiness_still_rejects_live_ledger_drift(accepted, monkeypatch
 
     monkeypatch.setattr(native, 'observe', observe)
     assert native.ready(postgres_password='synthetic')
+    assert accepted.lock_waits == [False]  # the upgrade waiter owns the retries
     live_ledger[0]['name'] = 'different'
     with pytest.raises(ValueError, match='ledger_mismatch'):
         native.ready(postgres_password='synthetic')

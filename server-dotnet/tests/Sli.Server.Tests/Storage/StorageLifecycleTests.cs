@@ -115,6 +115,36 @@ public sealed class StorageLifecycleTests
         Assert.Equal(new[] { "inbox", "outbox" }, session.Phases);
         Assert.Equal(Now.AddDays(-1), Assert.Single(session.OutboxCalls).Cutoff);
     }
+    [Fact]
+    public async Task Busy_table_at_startup_is_retried_at_once_and_does_not_read_the_inbox_again()
+    {
+        using var state = new State(); var session = new Session();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        DateTime now = Now;
+        session.Inbox = _ =>
+        {
+            now = now.AddMinutes(10);
+            return Task.FromResult(Session.Page("last_scanned_packet_id", Guid.NewGuid()));
+        };
+        int attempts = 0;
+        session.Partition = _ => ++attempts == 1
+            ? throw new Npgsql.PostgresException("synthetic", "ERROR", "ERROR", "55P03")
+            : Task.FromResult(new JsonObject());
+        var waits = new List<TimeSpan>();
+        var worker = new StorageLifecycleWorker(session, state.Files, () => now, (wait, token) =>
+        {
+            waits.Add(wait);
+            now += wait;
+            if (attempts == 2) stop.Cancel();
+            token.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }, heartbeatDelay: (_, token) => Task.Delay(Timeout.Infinite, token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.RunAsync(new(), _ => { }, stop.Token));
+        Assert.Equal(TimeSpan.FromSeconds(StorageLifecycleWorker.LockRetrySeconds), waits[0]);
+        Assert.Equal(TimeSpan.FromSeconds(StorageLifecycleWorker.InboxIntervalSeconds), waits[1]);
+        Assert.Single(session.InboxCalls);
+    }
+
     [Theory]
     [InlineData(10, 3, 5)]
     [InlineData(0, 20, 26)]

@@ -91,7 +91,7 @@ def test_ready_checks_postgres_pin_without_retired_provider(tmp_path, monkeypatc
                 "migration_ledger": [{"version": 1}], "roles": [["test"]], "plugins": {"test": {}}}
     installed = manifest | {"release": str(tmp_path), "manifest_sha256": "accepted"}
     monkeypatch.setattr(ch, "configured_mode", lambda root=Path("/"): selected)
-    monkeypatch.setattr(host, "administrative_lock", nullcontext)
+    monkeypatch.setattr(host, "administrative_lock", lambda **kw: nullcontext())
     monkeypatch.setattr(host.Host, "receipt", lambda self: None)
     monkeypatch.setattr(host, "validate_identity", lambda: None)
     monkeypatch.setattr(native_runtime, "no_transaction", lambda: None)
@@ -148,7 +148,7 @@ def test_fresh_lifecycle_waits_for_postgres_before_migration_and_readiness(tmp_p
     monkeypatch.setattr(native_install, "preserve_recovery", lambda *a: calls.append("recovery"))
     monkeypatch.setattr(host, "Host", lambda: SimpleNamespace(receipt=lambda: None, configure=lambda: calls.append("host"),
                                                              postgres_system_identifier=lambda: '123456789'))
-    monkeypatch.setattr(host, "administrative_lock", nullcontext)
+    monkeypatch.setattr(host, "administrative_lock", lambda **kw: nullcontext())
     monkeypatch.setattr(host, "validate_identity", lambda: None)
     monkeypatch.setattr(host, "MOUNT", str(tmp_path / "empty-data"))
     monkeypatch.setattr(native_runtime, "no_transaction", lambda: None)
