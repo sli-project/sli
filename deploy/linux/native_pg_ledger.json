@@ -942,6 +942,8 @@
     "config/postgres_migrations/712_journal_cold_search.sql": "100019b22af3fe28b895f140be062a380debfe6dc170e090230b2426fec5e42c",
     "config/postgres_migrations/713_file_audit_problem_domain.rollback.sql": "03613dcb1c586148b5d9b9137267b73e49151275d763609b7cca9a4fcbe38c04",
     "config/postgres_migrations/713_file_audit_problem_domain.sql": "274d698984a4a9f5bb1185afdf9e3a10cd1c7f44eec9affdf0dd59ddd417463b",
+    "config/postgres_migrations/714_file_alert_facts.rollback.sql": "dc6e82a88a623d785356ae44be5ff345cfd4902166529d01f602cdba584b01d2",
+    "config/postgres_migrations/714_file_alert_facts.sql": "7925473180bebed1dc2670e3ae814750151855d5675e2bc992c875effc550de4",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
