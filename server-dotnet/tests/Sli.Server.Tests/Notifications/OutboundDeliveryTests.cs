@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json.Nodes;
 using Sli.Server.Notifications;
+using Sli.Server.Tests.Problems;
 using Xunit;
 
 namespace Sli.Server.Tests.Notifications;
@@ -18,6 +19,63 @@ public sealed class OutboundDeliveryTests
     private const string Secret = "synthetic-signing-value";
     private const string LinuxReason = "Linux loopback TLS only. Windows Schannel cannot acquire the ephemeral self-signed server credential.";
     public static bool Linux => OperatingSystem.IsLinux();
+
+    private static readonly NotificationJob FileJob = new(Guid.Empty, Guid.Empty, 1, "semantic_finding",
+        Guid.Empty, 1, 1, Guid.Empty, DateTime.UnixEpoch, "high", "live", 0);
+
+    private static JsonObject FileFinding(string? folder) => new()
+    {
+        ["id"] = 42, ["rule_code"] = "semantic.qw.file-ransom", ["severity"] = "high",
+        ["computer"] = "fs.example.test", ["first_seen_utc"] = "2026-12-19T00:00:00Z",
+        ["last_seen_utc"] = "2026-12-19T00:12:00Z",
+        ["file_ransom_facts"] = new JsonObject { ["actor"] = "operator", ["folder"] = folder }
+    };
+
+    [Theory]
+    [InlineData("en", @"D:\Archive\")]
+    [InlineData("ru", "D:\\Архив\"]\r\n\u0001отдел\\")]
+    [InlineData("en", "long")]
+    public void StandardFileMessagesShareTheLocalizedAction(string language, string folder)
+    {
+        if (folder == "long") folder = @"D:\Archive\" + new string('я', 2000);
+        var finding = FileFinding(folder);
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+        var problem = OutboundProblem.From(FileJob, finding, access, language, "https://example.test/app");
+        string action = NotificationMessage.Format(FileJob, "https://example.test", finding, access, language).Split('\n')[^2];
+        Assert.Contains(folder.StartsWith(@"D:\Archive\") ? @"D:\Archive\" : "Архив\"]", action);
+        Assert.InRange(action.Length, 1, 640);
+        string syslog = Encoding.UTF8.GetString(problem.Syslog());
+        Assert.Multiple(
+            () => Assert.Contains(" | " + action + " | ", syslog),
+            () => Assert.Equal(action, JsonNode.Parse(problem.Json())!["fix"]?.GetValue<string>()));
+        Assert.DoesNotContain(syslog, char.IsControl);
+        var custom = problem with { Message = "custom" };
+        Assert.Null(JsonNode.Parse(custom.Json())!["fix"]);
+        Assert.EndsWith("\uFEFFcustom", Encoding.UTF8.GetString(custom.Syslog()));
+    }
+
+    [Theory]
+    [InlineData(null, true, true)]
+    [InlineData(@"D:\Hidden\", false, true)]
+    [InlineData(@"D:\Hidden\", true, false)]
+    public void MissingAmbiguousOrRestrictedFolderKeepsOriginalBytes(string? folder, bool identity, bool technical)
+    {
+        var fields = new List<string> { "security" };
+        if (identity) fields.Add("identity_basic");
+        if (technical) fields.Add("technical");
+        var access = ProblemLifecycleTests.Access("security.queue", fields: fields.ToArray());
+        // The facts query returns null for multiple distinct directories.
+        var finding = FileFinding(folder);
+        var problem = OutboundProblem.From(FileJob, finding, access, "en", "https://example.test/app");
+        var original = new OutboundProblem(problem.Id, problem.Kind, problem.Title, problem.Importance,
+            problem.Object, problem.FirstSeen, problem.LastSeen, problem.Link);
+        Assert.Equal(original.Json(), problem.Json());
+        Assert.Equal(original.Syslog(), problem.Syslog());
+        finding["file_ransom_facts"]!.AsObject().Remove("folder");
+        var absent = OutboundProblem.From(FileJob, finding, access, "en", "https://example.test/app");
+        Assert.Equal(original.Json(), absent.Json());
+        Assert.Equal(original.Syslog(), absent.Syslog());
+    }
 
     [Fact]
     public async Task SetupIsWriteOnlyAndRejectsInsecureUrls()
