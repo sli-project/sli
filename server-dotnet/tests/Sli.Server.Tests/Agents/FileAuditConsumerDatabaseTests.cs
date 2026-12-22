@@ -16,6 +16,7 @@ using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle.Security;
 using Sli.Server.InstallationSetup;
 using Sli.Server.Semantic;
+using Sli.Server.Semantic.Password;
 using Sli.Server.Tests.Semantic;
 using Sli.Server.Tests.Reporting;
 using Sli.Server.Tests.Storage;
@@ -521,6 +522,163 @@ public class FileAuditConsumerDatabaseTests
         Assert.Equal(new[] { 1, 3, 5, 6, 7, 8 }, (int[])(await times.ExecuteScalarAsync(ct))!);
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
         Assert.Equal(0, await Number(owner, $"select count(*) from schema_migrations where version={version}", ct));
+    }
+
+    [Fact]
+    public async Task Broad_write_grants_survive_paging_and_publish_one_domain_problem()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await Register(owner, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            update sli_agents set collection_policy=jsonb_set(collection_policy,'{manage_windows_audit}','true'),
+                assigned_modules=assigned_modules #- '{0,config,source_name}'
+            """, ct);
+        var (_, _, policy) = AgentFileAuditValidatorTests.ActionPacket();
+        policy.Value.Remove("source_name");
+        const string commandId = "broad-write-check";
+        var identity = new AgentIdentity(Agent, AgentFileAuditValidatorTests.ActionHost, new string('a',64), "active");
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        await using (var tx = await app.BeginTransactionAsync(ct))
+        {
+            var access = new CapabilityDecisionSet(true, new HashSet<string>(), new HashSet<string>(), [],
+                new Dictionary<string,System.Text.Json.JsonElement>());
+            await new FileAuditControlService(new AgentControlAudit()).Enqueue(app, tx, new JsonObject {
+                ["agent_id"]=Agent.ToString(), ["expected_revision"]=1, ["config"]=policy.Value.DeepClone(),
+                ["enabled"]=true, ["activate_collection"]=true,
+                ["command"]=new JsonObject { ["contract_id"]="sli.file-audit.audit-command.v1", ["command_id"]=commandId,
+                    ["action"]="apply", ["policy_revision"]="2", ["collection_scope_ids"]=new JsonArray("scope:files") }
+            }, new Principal("session",1,"admin"), access, ct);
+            await tx.CommitAsync(ct);
+        }
+
+        var now = Iso8601.Truncate(DateTimeOffset.UtcNow).AddMinutes(-2);
+        const string write = "D:PAI(A;OICI;0x1301bf;;;WD)";
+        JsonObject Page(string scan, int page, int seconds, string dacl)
+        {
+            var report = ReportForRoot(policy, "directory", now.AddSeconds(seconds), commandId);
+            var snapshot = report["snapshots"]![0]!.AsObject();
+            snapshot["scan_id"] = scan;
+            snapshot["page_number"] = page;
+            snapshot["has_more"] = page == 0;
+            snapshot["completeness"] = "partial";
+            snapshot["share"]!["dacl"] = dacl;
+            var item = snapshot["objects"]![0]!;
+            item["sacl"] = "S:(AU;SA;FW;;;WD)";
+            item["dacl"] = dacl;
+            if (page == 1)
+            {
+                item["path"] = @"C:\Files\child";
+                item["object_id"] = "child";
+                item["object_type"] = "file";
+                item["dacl"] = "D:(A;ID;0x1301bf;;;WD)";
+            }
+            snapshot.Remove("snapshot_id");
+            snapshot.Remove("snapshot_sha256");
+            var hash = Packets.Digest(snapshot);
+            snapshot["snapshot_sha256"] = hash;
+            snapshot["snapshot_id"] = AuthAudit.Uuid5(commandId + hash).ToString();
+            var receipt = report["scopes"]![0]!;
+            receipt["state"] = "partial";
+            receipt["reason_code"] = "coverage_incomplete";
+            return report;
+        }
+        async Task Accept(JsonObject report)
+        {
+            await using var tx = await app.BeginTransactionAsync(ct);
+            var result = await new FileAuditIngestService(null!).Ingest(app, tx, identity, report, ct, () => new MemoryStream());
+            Assert.Equal("accepted", result["status"]!.ToString());
+            await tx.CommitAsync(ct);
+        }
+        var resource = new JsonObject {
+            ["agent_id"]=Agent.ToString(), ["plugin_id"]="sli.file-audit",
+            ["source_instance_id"]=AgentFileAuditValidatorTests.ActionHost.ToString(), ["collection_scope_id"]="scope:files"
+        };
+        await using (var installation = new NpgsqlCommand("select installation_id::text from semantic_default_installation", owner))
+            resource["installation_id"] = (string)(await installation.ExecuteScalarAsync(ct))!;
+        async Task<JsonArray> Permissions()
+        {
+            await using var rows = new NpgsqlCommand("""
+                select (sli_plugin_file_audit.report_rows(jsonb_build_array(@root::jsonb),'permissions',
+                    now()-interval '1 day',now(),null,true,null,null,null,100)->'items')::text
+                """, app);
+            rows.Parameters.AddWithValue("root", resource.ToJsonString());
+            return JsonNode.Parse((string)(await rows.ExecuteScalarAsync(ct))!)!.AsArray();
+        }
+
+        await Accept(Page(Guid.NewGuid().ToString(), 0, 0, "D:(A;;FW;;;BA)"));
+        await Accept(Page(Guid.NewGuid().ToString(), 0, 1, "unparseable"));
+        const string count = "select count(*) from sli_plugin_file_audit.rule_results";
+        Assert.Equal(0, await Number(owner, count, ct));
+        Assert.Empty(await Permissions());
+
+        await using var worker = new NpgsqlConnection(fixture.Dsn("sli_semantic_login"));
+        await worker.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(worker, "set role adlog_semantic_worker", ct);
+        var production = new SemanticProduction(null!, new(true,true,false,true,true,true), SemanticRuntimeSettings.FindingsMode, 1);
+        long? problem = null;
+        for (int round = 1; round <= 2; round++)
+        {
+            var scan = Guid.NewGuid().ToString();
+            var first = Page(scan, 0, 10 * round, write);
+            string snapshot = first["snapshots"]![0]!["snapshot_id"]!.ToString();
+            await Accept(first);
+            Assert.Equal(2 * round, await Number(owner, count, ct));
+            await Accept(first);
+            Assert.Equal(2 * round, await Number(owner, count, ct));
+            await using (var links = new NpgsqlCommand("""
+                select count(distinct r.result_id) from sli_plugin_file_audit.rule_results r
+                join sli_plugin_file_audit.rule_snapshots s using(result_id)
+                where r.rule_code='file-audit.broad-write' and s.snapshot_id=@snapshot
+                """, owner))
+            {
+                links.Parameters.AddWithValue("snapshot", Guid.Parse(snapshot));
+                Assert.Equal(2L, await links.ExecuteScalarAsync(ct));
+            }
+            var rows = await Permissions();
+            Assert.Equal(["ntfs","smb"], rows.Select(r => r!["details"]!["layer"]!.ToString()).Order());
+            Assert.All(rows, r => Assert.Equal(snapshot, r!["snapshot_id"]!.ToString()));
+            await Accept(Page(scan, 1, 10 * round + 1, write));
+            Assert.True(JsonNode.DeepEquals(rows, await Permissions()));
+            Assert.Equal(2 * round, await Number(owner, count, ct));
+
+            await using (var tx = await worker.BeginTransactionAsync(ct))
+            {
+                var session = new SemanticSession(worker, tx);
+                var page = Assert.Single(await session.QueryAsync("select public.read_file_acl_results($1::jsonb) as page", ct, resource))!["page"]!;
+                Assert.True(page["diagnostics"]!.AsObject().Count == 0, page["diagnostics"]!.ToJsonString());
+                Assert.Equal(["verified","verified"], page["items"]!.AsArray().Select(v => v!["status"]!.ToString()));
+                var definition = DefaultDetectionDefinitions.Read()["qw.file-acl-broad-write"]!.DeepClone();
+                var execution = definition["source_selector"]!["execution"]!;
+                execution["resource"] = resource.DeepClone();
+                string key = "default:qw.file-acl-broad-write:" + PasswordJson.Hash(execution)[..32];
+                var admission = Assert.Single(await session.QueryAsync("select public.ensure_default_qw_policy($1,1,$2) as admitted",
+                    ct, key, CanonicalJson.Serialize(definition, ensureAscii: false)));
+                Assert.True(admission.Flag("admitted"));
+                var jobs = await SemanticProduction.RunFileAclResource(session, resource, ct);
+                Assert.True(jobs.Number("jobs") > 0, jobs.ToJsonString());
+                await tx.CommitAsync(ct);
+            }
+            var risk = await production.ProcessRisk(worker, ct);
+            Assert.True(risk.Number("failed") == 0 && (round > 1 || risk.Number("published") == 1), risk.ToJsonString());
+            const string published = """
+                from public.findings_active where rule_code='semantic.qw.file-acl-broad-write'
+                and public.is_semantic_finding_published_v1(id)
+                """;
+            Assert.Equal(1, await Number(owner, "select count(*) " + published, ct));
+            var id = await Number(owner, "select id " + published, ct);
+            problem ??= id;
+            Assert.Equal(problem, id);
+            await using var visible = new NpgsqlCommand("""
+                select public.semantic_finding_in_domains_v265(@id,array[1::bigint])
+                   and not public.semantic_finding_in_domains_v265(@id,array[2::bigint])
+                """, app);
+            visible.Parameters.AddWithValue("id", id);
+            Assert.Equal(true, await visible.ExecuteScalarAsync(ct));
+        }
     }
 
     [Fact]
