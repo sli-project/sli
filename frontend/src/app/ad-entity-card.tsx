@@ -50,7 +50,7 @@ function GroupMembers({ id, location, format }: { id: string; location: string; 
     key: String(index),
     id: exactNavigationId(member.entity_id, "entity_id"),
     name: member.display_name || EMPTY_VALUE,
-    membershipType: membershipTypeLabel(member.membership_type),
+    membershipType: member.membership_type ? membershipTypeLabel(member.membership_type) : EMPTY_VALUE,
     observedAt: format(member.last_observed_at_utc),
   }));
   if (!rows.length) return <p>{t("entities.card.noMembers")}</p>;

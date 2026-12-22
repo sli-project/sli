@@ -1117,7 +1117,7 @@ export type VpnConnectionsReport = {
 
 export type GroupMembersPage = {
   total: number;
-  items: Array<{ entity_id?: number | string; entity_type: string; display_name?: string; membership_type: string | null; last_observed_at_utc: string }>;
+  items: Array<{ entity_id?: number | string; entity_type: string; display_name?: string; membership_type?: string | null; last_observed_at_utc: string }>;
   next_cursor: string | null;
 };
 

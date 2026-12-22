@@ -86,7 +86,7 @@ it("loads members on demand, retries failures and appends the next page", async 
   const member = { entity_type: "ad_user", membership_type: "direct", last_observed_at_utc: eventTime };
   const members = vi.spyOn(api, "groupMembers").mockRejectedValueOnce(new Error("unavailable"))
     .mockResolvedValueOnce({ total: 2, items: [{ ...member, entity_id: 9, display_name: "Child" }], next_cursor: "12" })
-    .mockResolvedValueOnce({ total: 2, items: [{ ...member, display_name: "Second" }], next_cursor: null });
+    .mockResolvedValueOnce({ total: 2, items: [{ ...member, membership_type: undefined, display_name: "Second" }], next_cursor: null });
   const object = groupObject("privileges", [
     { context_kind: "relation", related_display_name: "Parent", relation_direction: "member_of" },
   ]);
@@ -98,7 +98,8 @@ it("loads members on demand, retries failures and appends the next page", async 
   expect((await screen.findByRole("link", { name: "Child" })).getAttribute("href")).toContain("/app/entities/9?");
   expect(screen.queryByText("Parent")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Показать ещё" }));
-  await screen.findByText("Second");
+  // A reader without the privilege field gets no membership type: a dash, not a guess.
+  expect((await screen.findByText("Second")).closest("tr")?.textContent).toContain("—");
   expect(screen.queryByRole("link", { name: "Second" })).toBeNull();
   expect(screen.getByText("Child")).toBeTruthy();
   expect(members.mock.calls.at(-1)?.[1]).toBe("12");

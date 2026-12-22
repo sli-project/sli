@@ -199,11 +199,13 @@ public sealed class EntityDirectoryReader(IEntityReadStore store, IHostEnvironme
         if (rows.Count > 100) { rows.RemoveAt(100); next = rows[99]!["cursor_id"]!.ToString(); }
         bool technical = EntityReader.Allows(caps, "field.technical", entity);
         bool identity = EntityReader.Allows(caps, "field.identity_basic", entity);
+        bool membership = EntityReader.Allows(caps, "field." + Categories["membership_type"], entity);
         foreach (var row in rows.OfType<JsonObject>())
         {
             row.Remove("cursor_id");
             if (!technical) row.Remove("entity_id");
             if (!identity) row.Remove("display_name");
+            if (!membership) row.Remove("membership_type");
         }
         return new() { ["total"] = await Total(id, privileged, ct), ["items"] = rows, ["next_cursor"] = next };
     }

@@ -207,6 +207,8 @@ public sealed class GroupMembersPostgresTests(ITestOutputHelper output)
         Assert.All(visible["items"]!.AsArray(), row => {
             Assert.False(row!.AsObject().ContainsKey("entity_id"));
             Assert.False(row.AsObject().ContainsKey("display_name"));
+            // The membership type is a privilege field in the directory view; the members list hides it from the same readers.
+            Assert.False(row.AsObject().ContainsKey("membership_type"));
         });
         var card = await reader.Object(group, "entity", 30, basic, ct, true);
         Assert.Equal("2", card!["directory_context"]!["members_total"]!.ToString());
