@@ -22,7 +22,11 @@ public sealed partial class PostCollectionDatabaseTests
             var users = AdJson.Obj(new {
                 metadata = new { observed_at = stamp, collection_status = "complete" },
                 users = new[] { new { id = "one", objectGuid = "10000000-0000-4000-8000-000000000001",
-                    displayName = "One", enabled = i != 2, department = i < 2 ? "OldDept" : "NewDept" } }
+                    displayName = "One", enabled = i != 2, department = i < 2 ? "OldDept" : "NewDept",
+                    userPrincipalName = i < 2 ? "one@example.test" : "two@example.test",
+                    mail = i < 2 ? "oldcontact@example.test" : "newcontact@example.test",
+                    ou = i < 2 ? "OldOffice" : "NewOffice",
+                    memberships = new { direct = new[] { i < 2 ? "OldGroup" : "NewGroup" } } } }
             });
             var metadata = computers["metadata"]!;
             metadata["snapshot_id"] = Guid.NewGuid().ToString();
@@ -89,7 +93,13 @@ public sealed partial class PostCollectionDatabaseTests
         Assert.Equal(2L, await first.ExecuteScalarAsync(ct));
         var stored = await Responses();
         Assert.Equal<JsonArray>(raw, stored, JsonNode.DeepEquals);
-        Assert.DoesNotContain("Dept", stored[2]!.ToJsonString());
+        var full = stored[0]!["items"]!.AsArray();
+        foreach (var field in new[] { "department", "mail", "ou", "enabled", "OldGroup", "NewGroup" })
+            Assert.Contains(full, row => row!["field"]?.ToString() == field);
+        var basic = stored[2]!;
+        Assert.Equal("userPrincipalName", Assert.Single(basic["items"]!.AsArray())!["field"]?.ToString());
+        foreach (var hidden in new[] { "Dept", "contact@example.test", "Office", "enabled", "Group" })
+            Assert.DoesNotContain(hidden, basic.ToJsonString());
         await PostCollectionPostgres.Sql(db, """
             delete from users_report_v2_snapshots where source_observed_at_utc<'2026-09-03';
             delete from computers_v6_source_snapshots where source_completed_at_utc<'2026-09-03';
@@ -210,16 +220,47 @@ public sealed partial class PostCollectionDatabaseTests
     }
 
     [Fact]
-    public async Task HistoryRetriesTemporaryDatabaseFailureNextPass()
+    public async Task HistorySkipsInvalidSourceIdAndDependentPairOnlyOnce()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ids = await SeedHistoryAsync(db, 4, ct);
+        await PostCollectionPostgres.Sql(db, """
+            update ad_snapshot_manifest_sources set source_id='broken'
+            where family='users_v2' and observed_at_utc='2026-09-02'
+            """, ct);
+        var consumer = new SnapshotCycleConsumer();
+        await consumer.RunOnceAsync(pg.ConnectionString, ct);
+        await ConfirmedAsync(db, [ids[0], ids[3]], ct);
+        // Repair the source so a retry would now produce confirmations.
+        await PostCollectionPostgres.Sql(db, """
+            update ad_snapshot_manifest_sources s set source_id=u.snapshot_id::text
+            from users_report_v2_snapshots u where s.source_id='broken' and s.payload_sha256=u.payload_sha256
+            """, ct);
+        await consumer.RunOnceAsync(pg.ConnectionString, ct);
+        await ConfirmedAsync(db, [ids[0], ids[3]], ct);
+        await new SnapshotCycleConsumer().RunOnceAsync(pg.ConnectionString, ct);
+        await ConfirmedAsync(db, ids, ct);
+    }
+
+    [Theory]
+    [InlineData("40001")]
+    [InlineData("40P01")]
+    [InlineData("55P03")]
+    [InlineData("53000")]
+    [InlineData("57014")]
+    [InlineData("42501")]
+    public async Task HistoryRetriesDatabaseFailureNextPass(string sqlState)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
         await using var db = await pg.OpenAsync(ct);
         var ids = await SeedHistoryAsync(db, 3, ct);
-        await PostCollectionPostgres.Sql(db, """
+        await PostCollectionPostgres.Sql(db, $"""
             create function fail_once() returns trigger language plpgsql as $$
             begin
-              raise exception 'retry' using errcode='40001';
+              raise exception 'retry' using errcode='{sqlState}';
             end $$;
             create trigger fail_history before insert on ad_snapshot_history_confirmations
             for each row when (new.observed_at='2026-09-02' and new.family='computers_v6') execute function fail_once()

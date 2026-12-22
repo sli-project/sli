@@ -130,7 +130,9 @@ public sealed class SnapshotCycleConsumer
                     await tx.CommitAsync(ct);
                 }
                 catch (Exception error) when (error is LifecycleBlocked or InvalidDataException
-                    or System.Text.Json.JsonException or FormatException or OverflowException or ArgumentException)
+                    or System.Text.Json.JsonException or FormatException or OverflowException or ArgumentException
+                    || error is PostgresException pg && (pg.SqlState.StartsWith("22", StringComparison.Ordinal)
+                        || pg.SqlState.StartsWith("23", StringComparison.Ordinal)))
                 {
                     invalidHistory.Add(id);
                     SnapshotPublicationFailure.Log("ad", "history", error);
