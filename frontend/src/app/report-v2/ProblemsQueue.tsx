@@ -522,15 +522,27 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         groupParams.delete("page");
         try {
           const group = await find(groupParams);
-          if (group) return { item: group, grouped: true };
+          if (group) return { item: group, grouped: true, domain };
         } catch (error) {
           if (error instanceof ApiResponseError && [401, 403].includes(error.status)) throw error;
         }
       }
       const item = await find(params);
-      return item ? { item, grouped: false } : null;
+      if (item) return { item, grouped: false, domain };
+      if (!domain) return null;
+      // A linked problem can be outside the selected domain; without one the server applies the reader's rights.
+      const anyDomain = new URLSearchParams(params);
+      anyDomain.delete("domain");
+      const outside = await find(anyDomain);
+      return outside ? { item: outside, grouped: false, domain: "" } : null;
     } });
   const detailRow = details.data ? problemRow(details.data.item) : null;
+  const detailDomain = details.data?.domain ?? domain;
+  const notFound = !details.isPending && !details.isError;
+  const missingDetails = details.isPending ? <StateView state="loading"/>
+    : notFound ? <p role="status">{t("problem.case.err.finding_not_found")}</p>
+    : details.error instanceof ApiResponseError && [401, 403].includes(details.error.status) ? <StateView state="denied"/>
+    : <StateView state="error" detail={t("problems.queue.detailsFailed")} onRetry={() => void details.refetch()}/>;
   const active = detailRow && listed && groupedDetails && !details.data?.grouped
     ? { ...listed, links: detailRow.links, related: detailRow.related, history: detailRow.history, originalIdentities: detailRow.originalIdentities, action: detailRow.action || listed.action }
     : detailRow ?? listed;
@@ -953,14 +965,12 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
 
   const canEvidence = !active?.fileEpisode && Boolean(definition.detail) && typeof definition.detail === "object" && definition.detail.query_available !== false;
   if (selected !== null && !preview) {
-    if (!active) return <ReportLayout title={definition.title} showDomain={false}
+    if (!active) return <ReportLayout title={notFound ? t("problems.queue.problemNumber", { id: selected }) : definition.title} showDomain={false}
       actions={<Button autoFocus onClick={() => select(null)}>{t("problems.queue.closeDetails")}</Button>}>
-      {details.isPending ? <StateView state="loading"/> : details.isError
-        ? <StateView state="error" detail={t("problems.queue.detailsFailed")} onRetry={() => void details.refetch()}/>
-        : <StateView state="unavailable" detail={t("problems.queue.detailsFailed")}/>}
+      {missingDetails}
     </ReportLayout>;
     return <ProblemPanel key={active.id} row={active} detailError={details.isError}
-      retryDetails={() => void details.refetch()} domain={domain} zone={timeZone} openEntity={openEntity} canManage={canManage}
+      retryDetails={() => void details.refetch()} domain={detailDomain} zone={timeZone} openEntity={openEntity} canManage={canManage}
       canAssign={showAssignment} canEvidence={canEvidence}
       showEvents={showEvents}
       canHistory={!definition.access?.hidden_categories?.some((category) => category === "raw_evidence" || category === "identity_basic")}
@@ -1076,13 +1086,13 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
         fetching={home.context.isFetching} retry={home.refresh}/>}
     </ReportLayout>
     {preview && !denied && (active
-      ? <ProblemPreview key={active.id} row={active} domain={domain} zone={timeZone} openEntity={openEntity}
-          domainName={definition.filter_options.domain?.find((option) => option.value === domain)?.label}
+      ? <ProblemPreview key={active.id} row={active} domain={detailDomain} zone={timeZone} openEntity={openEntity}
+          domainName={definition.filter_options.domain?.find((option) => option.value === detailDomain)?.label}
           canManage={canManage} canEvidence={canEvidence} onClose={() => select(null)}
           href={`/app/?${detailSearch(active.id, !groupedDetails)}`}
           onChange={(state) => decide(state === "deferred" ? "defer" : "state", [active.id], state, groupedDetails ? [active] : [])}/>
       : <DetailDrawer open title={t("problems.queue.title")} onClose={() => select(null)} className="sli-problem-preview">
-          {details.isPending ? <StateView state="loading"/> : <StateView state="error" detail={t("problems.queue.detailsFailed")} onRetry={() => void details.refetch()}/>}
+          {missingDetails}
         </DetailDrawer>)}
   </>;
 }

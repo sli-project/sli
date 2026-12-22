@@ -3,6 +3,7 @@ import { chooseOption } from "../../../tests/select-option";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
@@ -653,4 +654,114 @@ it("shows the owner filter once assigned operators exist", async () => {
   }));
   await screen.findByRole("link", { name: "Password spray" });
   expect(screen.getByLabelText("Assignee", { selector: "button" })).toBeTruthy();
+});
+
+// A link from Telegram or mail names the problem only, so the screen starts from the default domain.
+function openLink(search: string, single: (params: URLSearchParams) => ReportResultDto) {
+  window.history.replaceState(null, "", `/app/report/security.problems?${search}`);
+  vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+  const report = definitions.find((report) => report.key === key)!;
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue({ ...definition, default_domain_id: 7, params: report.params as ReportDefinitionDto["params"] });
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  const reads = vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => params.has("id") ? single(params) : page([problem]));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  const root = createRootRoute();
+  const route = createRoute({ getParentRoute: () => root, path: "/report/security.problems",
+    component: () => <ReportRenderer reportKey={key}/> });
+  const router = createRouter({ routeTree: root.addChildren([route]), basepath: "/app" });
+  render(<QueryClientProvider client={client}><OverlayProvider><RouterProvider router={router}/></OverlayProvider></QueryClientProvider>);
+  return () => reads.mock.calls.map(([, params]) => params).filter((params) => params.has("id"));
+}
+const onlyOutsideDomains = (status: string) => (params: URLSearchParams) =>
+  page(params.has("domain") ? [] : [{ ...third, status }]);
+const journalQuery = async () => {
+  const panel = await problemPage("Audit policy changed");
+  const link = await within(panel).findByRole<HTMLAnchorElement>("link", { name: "Open in event journal" });
+  return Object.fromEntries(new URL(link.href).searchParams);
+};
+const evidenceDomain = () => vi.mocked(api.reportV2Detail).mock.calls.map(([, , params]) => params.get("domain"));
+
+it.each([
+  ["id=43", "active"],
+  ["id=43&domain=8", "closed"],
+])("opens a linked problem found outside the selected domain for %s", async (search, status) => {
+  const singles = openLink(search, onlyOutsideDomains(status));
+  expect(await journalQuery()).toEqual({ finding: "43", view: "all", hide_open_problem_evidence: "off" });
+  expect(singles().map((params) => params.get("domain"))).toEqual([new URLSearchParams(search).get("domain") ?? "7", null]);
+  expect(evidenceDomain()).toEqual([null]);
+  expect(window.location.search).toBe(`?${search}`);
+});
+
+it("keeps the selected domain for a linked problem found in it", async () => {
+  const singles = openLink("id=43", () => page([third]));
+  expect(await journalQuery()).toEqual({ finding: "43", domain: "7", view: "all", hide_open_problem_evidence: "off" });
+  expect(singles().map((params) => params.get("domain"))).toEqual(["7"]);
+  expect(evidenceDomain()).toEqual(["7"]);
+});
+
+it("asks once without a domain when all domains are selected", async () => {
+  const singles = openLink("id=43&scope=all", () => page([third]));
+  await problemPage("Audit policy changed");
+  expect(singles().map((params) => params.get("domain"))).toEqual([null]);
+});
+
+it("says a linked problem was not found without presenting a failure", async () => {
+  const singles = openLink("id=43", () => page([]));
+  expect((await screen.findByText(t("problem.case.err.finding_not_found"))).getAttribute("role")).toBe("status");
+  expect(screen.getByRole("heading", { level: 1, name: t("problems.queue.problemNumber", { id: 43 }) })).toBeTruthy();
+  expect(screen.getByRole("button", { name: t("problems.queue.closeDetails") })).toBeTruthy();
+  expect(screen.queryByText(t("state.unavailable.text"))).toBeNull();
+  expect(screen.queryByText(t("problems.queue.detailsFailed"))).toBeNull();
+  expect(screen.queryByRole("button", { name: t("state.retry") })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(singles()).toHaveLength(2);
+});
+
+it("keeps a server failure as an error that repeats the same request", async () => {
+  const singles = openLink("id=43", () => { throw new ApiResponseError(500); });
+  expect(await screen.findByText(t("reports.states.error.title"))).toBeTruthy();
+  expect(singles().map((params) => params.get("domain"))).toEqual(["7"]);
+  await userEvent.click(screen.getByRole("button", { name: t("state.retry") }));
+  await waitFor(() => expect(singles().map((params) => params.get("domain"))).toEqual(["7", "7"]));
+});
+
+it.each([401, 403])("shows a refused linked problem as no access for %i", async (code) => {
+  const singles = openLink("id=43", () => { throw new ApiResponseError(code); });
+  expect(await screen.findByText(t("state.denied.title"))).toBeTruthy();
+  expect(screen.queryByRole("button", { name: t("state.retry") })).toBeNull();
+  expect(singles()).toHaveLength(1);
+});
+
+async function openQuickView(single: (params: URLSearchParams) => ReportResultDto) {
+  let gone = false;
+  vi.spyOn(api, "problemsTrend").mockRejectedValue(new ApiResponseError(500));
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue({ ...definition, default_domain_id: 7 });
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) =>
+    !gone ? page([problem]) : params.has("id") ? single(params) : page([]));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OverlayProvider>
+    <ReportRenderer reportKey={key} startScreen initialSearch="domain=7"/>
+  </OverlayProvider></QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("link", { name: "Password spray" }));
+  await screen.findByRole("dialog");
+  gone = true;
+  await client.refetchQueries({ queryKey: ["report-v2", "data"] });
+}
+
+it("says in the quick view that a problem which has gone was not found", async () => {
+  await openQuickView(() => page([]));
+  const text = await screen.findByText(t("problem.case.err.finding_not_found"));
+  expect(text.getAttribute("role")).toBe("status");
+  const drawer = within(text.closest<HTMLElement>('[role="dialog"]')!);
+  expect(drawer.queryByRole("alert")).toBeNull();
+  expect(drawer.queryByRole("button", { name: t("state.retry") })).toBeNull();
+});
+
+it("does not name the selected domain for a problem found outside it", async () => {
+  await openQuickView((params) => page(params.has("domain") ? [] : [problem]));
+  const drawer = within(await screen.findByRole("dialog"));
+  const journal = await drawer.findByRole("link", { name: t("problems.drawer.journal") });
+  await waitFor(() => expect(journal.getAttribute("href")).not.toContain("domain="));
+  expect(drawer.queryByText(/\(example\.test\)/)).toBeNull();
 });
