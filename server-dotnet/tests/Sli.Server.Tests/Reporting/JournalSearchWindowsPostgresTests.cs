@@ -1,0 +1,307 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Npgsql;
+using Sli.Server.Infrastructure;
+using Sli.Server.Reporting;
+using Sli.Server.Tests.Agents;
+using Xunit;
+
+namespace Sli.Server.Tests.Reporting;
+
+public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
+{
+    private sealed class Connections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
+    {
+        public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");
+    }
+
+    private sealed class RecordingSession(IReportSession db) : IReportSession
+    {
+        internal readonly List<(string Sql, object?[] Values)> Statements = [];
+        public Task<IReadOnlyList<JsonObject>> QueryAsync(string sql, IReadOnlyList<object?> values, CancellationToken ct)
+        {
+            Statements.Add((sql, values.ToArray()));
+            return db.QueryAsync(sql, values, ct);
+        }
+
+        public Task CommitAsync(CancellationToken ct) => db.CommitAsync(ct);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private static readonly DateTimeOffset End = new(DateTime.UtcNow.Date, TimeSpan.Zero);
+
+    // Password guessing seen by several domain controllers: every attempt is a
+    // 4625 with the address and a 4776 without it, one millisecond later.
+    private static string Guessing(int firstId, int pairs, string account, string from, string step, int recorders,
+        string table = "event_hot") => $$"""
+        insert into {{table}}(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+        select {{firstId}}+n*2+side,timestamptz '{{End:O}}'+interval '{{from}}'+n*interval '{{step}}'+side*interval '1 millisecond',
+               case side when 0 then 4625 else 4776 end,1,'{{account}}','dc.example.test',
+               jsonb_build_object('$server_id',900001+n%{{recorders}},'$channel','Security',
+                   '$provider','Microsoft-Windows-Security-Auditing','$principals',jsonb_build_object(
+                       'TargetUserName','{{account}}','IpAddress',case side when 0 then '192.0.2.7' end)),
+               '{"Status":"0xc000006a"}','{"LogonType":"3"}'
+        from generate_series(0,{{pairs - 1}}) n cross join generate_series(0,1) side;
+        """;
+
+    private static async Task<SqlPostgresFixture> SeedAsync(string events, CancellationToken ct)
+    {
+        var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        // Seeding tens of thousands of indexed events outlasts the default command timeout.
+        await using var seed = new NpgsqlCommand($"""
+            insert into servers(id,domain_id,hostname,fqdn,role)
+            select 900000+n,1,'dc'||n,'dc'||n||'.example.test','domain_controller' from generate_series(1,12) n;
+            select create_event_storage_partitions(current_date-30,current_date);
+            {events}
+            analyze event_hot;
+            analyze event_cold_facts;
+            """, db) { CommandTimeout = 0 };
+        await seed.ExecuteNonQueryAsync(ct);
+        return fixture;
+    }
+
+    private static Task<JsonObject> ReadAsync(IReportSession db, string term, CancellationToken ct, bool pageOnly = true,
+        string? cursor = null, int limit = 50, JournalPart part = JournalPart.Rows, bool collapse = true)
+    {
+        var sql = new ReportQuery();
+        var query = new Dictionary<string, string>
+        {
+            ["time_from"] = End.AddDays(-30).ToString("O", CultureInfo.InvariantCulture),
+            ["time_to"] = End.ToString("O", CultureInfo.InvariantCulture),
+            ["q"] = term,
+        };
+        if (cursor is not null) query["cursor"] = cursor;
+        return JournalPage.ReadAsync(db, sql, " where event.domain_id=" + sql.Parameter(1L), new JsonObject(),
+            ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"], query,
+            new JournalOptions(collapse, null, null, "all", "", "", null)
+                { PageOnly = pageOnly, Part = part, IncludePeriodMetadata = true }, limit, End.AddDays(-14), ct);
+    }
+
+    // The statement without windows reads the whole period at once.
+    private static async Task<JsonObject> ReferenceAsync(SqlPostgresFixture fixture, string term, CancellationToken ct,
+        string? cursor = null, int limit = 50)
+    {
+        await using var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        await db.QueryAsync("set local enable_nestloop=off", [], ct);
+        return await ReadAsync(db, term, ct, pageOnly: false, cursor: cursor, limit: limit);
+    }
+
+    // The number of matching events inside the time range of each page statement.
+    private static async Task<long[]> HydratedAsync(SqlPostgresFixture fixture, RecordingSession session, string account,
+        CancellationToken ct)
+    {
+        await using var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var counts = new List<long>();
+        foreach (var (sql, values) in session.Statements.Where(s => s.Sql.Contains("short_events", StringComparison.Ordinal)))
+        {
+            var range = Regex.Match(sql, @"h\.time_created_utc>=(@p\d+) and h\.time_created_utc<(@p\d+)");
+            Assert.True(range.Success);
+            object? Value(int group) => values[int.Parse(range.Groups[group].Value[2..], CultureInfo.InvariantCulture)];
+            var row = (await db.QueryAsync("""
+                select count(*) as events from (
+                    select 1 from event_hot where time_created_utc>=@p0 and time_created_utc<@p1 and actor=@p2
+                    union all select 1 from event_cold_facts where time_created_utc>=@p0 and time_created_utc<@p1 and actor=@p2) matched
+                """, [Value(1), Value(2), account], ct)).Single();
+            counts.Add(row["events"]!.GetValue<long>());
+        }
+        return counts.ToArray();
+    }
+
+    private static string CommonAndRare() =>
+        // A quiet last two hours, 20,000 pairs in the eight hours before them,
+        // and one rare name spread over the period.
+        Guessing(1, 20000, "guess-account", "-10 hours", "1440 milliseconds", 12) + $$"""
+        insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+        select 100000+n,timestamptz '{{End:O}}'-n*interval '2 days 20 hours',4625,1,'rare-account','dc.example.test',
+               '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+        from generate_series(1,10) n;
+        """;
+
+    [Fact]
+    public async Task Common_word_page_hydrates_a_bounded_number_of_events_per_statement()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = await SeedAsync(CommonAndRare(), ct);
+        await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var db = new RecordingSession(session);
+        var clock = Stopwatch.StartNew();
+        var page = await ReadAsync(db, "guess-account", ct);
+        output.WriteLine($"common word: {clock.ElapsedMilliseconds} ms, {db.Statements.Count} database calls");
+
+        long[] hydrated = await HydratedAsync(fixture, db, "guess-account", ct);
+        output.WriteLine("hydrated per page statement: " + string.Join(", ", hydrated));
+        var rows = page["items"]!.AsArray();
+        Assert.Equal(50, rows.Count);
+        var times = rows.Select(row => DateTimeOffset.Parse(row!["time_created_utc"]!.ToString(), CultureInfo.InvariantCulture)).ToArray();
+        Assert.Equal(times.OrderDescending(), times);
+        Assert.InRange(hydrated.Max(), 1, 12000);
+        var expected = await ReferenceAsync(fixture, "guess-account", ct);
+        Assert.Equal(expected["items"]!.ToJsonString(), rows.ToJsonString());
+        Assert.Equal(expected["next_cursor"]?.ToString(), page["next_cursor"]?.ToString());
+    }
+
+    [Fact]
+    public async Task Rare_word_and_missing_word_match_the_full_page()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = await SeedAsync(CommonAndRare(), ct);
+        foreach (var (term, count) in new[] { ("rare-account", 10), ("absent-word", 0) })
+        {
+            var times = new List<double>();
+            int calls = 0;
+            string items = "";
+            long largest = 0;
+            for (int run = 0; run < 5; run++)
+            {
+                await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+                var db = new RecordingSession(session);
+                var clock = Stopwatch.StartNew();
+                items = (await ReadAsync(db, term, ct))["items"]!.ToJsonString();
+                times.Add(clock.Elapsed.TotalMilliseconds);
+                calls = db.Statements.Count;
+                largest = (await HydratedAsync(fixture, db, term, ct)).Max();
+            }
+            output.WriteLine(FormattableString.Invariant(
+                $"{term}: median {times.Order().ElementAt(2):F0} ms, {calls} database calls, at most {largest} events in a statement"));
+            Assert.Equal(count, JsonNode.Parse(items)!.AsArray().Count);
+            Assert.Equal((await ReferenceAsync(fixture, term, ct))["items"]!.ToJsonString(), items);
+        }
+    }
+
+    [Fact]
+    public async Task Cursor_walks_bursts_and_gaps_without_losing_or_repeating_rows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        // Two bursts days apart, a third one in the archive, then a daily group
+        // and counted attempts.
+        await using var fixture = await SeedAsync(
+            Guessing(1, 3000, "walk-account", "-3 hours", "800 milliseconds", 4)
+            + Guessing(10001, 3000, "walk-account", "-4 days", "800 milliseconds", 4)
+            + Guessing(20001, 1500, "walk-account", "-20 days", "800 milliseconds", 2, "event_cold_facts") + $$"""
+            insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
+            select current_date-25,sha256('walk'::bytea),4625,1,'walk-account','dc.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}',5,
+                current_date-25,current_date-25;
+            select create_failed_logon_partitions535(current_date-2);
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,attempts,first_at,last_at,samples)
+            values(current_date-2,1,900001,'counted.example.test',4625,'192.0.2.9',3,current_date-2,current_date-2,
+                '[{"name":"walk-account","count":3}]');
+            """, ct);
+        var expected = await ReferenceAsync(fixture, "walk-account", ct, limit: 200);
+        Assert.Null(expected["next_cursor"]);
+        var all = expected["items"]!.AsArray();
+        Assert.InRange(all.Count, 30, 199);
+
+        await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var walked = new JsonArray();
+        string? cursor = null;
+        do
+        {
+            var page = await ReadAsync(session, "walk-account", ct, cursor: cursor, limit: 9);
+            foreach (var row in page["items"]!.AsArray())
+                walked.Add(row!.DeepClone());
+            cursor = page["next_cursor"]?.ToString();
+            Assert.True(walked.Count <= all.Count, "The cursor repeats rows.");
+        } while (cursor is not null);
+        Assert.Equal(all.ToJsonString(), walked.ToJsonString());
+    }
+
+    [Fact]
+    public async Task Cursor_inside_a_dense_burst_hydrates_one_bucket()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        // Six buckets of 3,000 matches each in the last hour, twelve rows per bucket.
+        await using var fixture = await SeedAsync(
+            Guessing(1, 9000, "burst-account", "-1 hour", "400 milliseconds", 12), ct);
+        await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        // Fifteen rows end inside the second bucket.
+        string cursor = (await ReadAsync(session, "burst-account", ct, limit: 15))["next_cursor"]!.ToString();
+        var db = new RecordingSession(session);
+        var page = await ReadAsync(db, "burst-account", ct, cursor: cursor, limit: 8);
+
+        long[] hydrated = await HydratedAsync(fixture, db, "burst-account", ct);
+        output.WriteLine("hydrated per page statement: " + string.Join(", ", hydrated));
+        Assert.InRange(Assert.Single(hydrated), 1, 3100);
+        var expected = await ReferenceAsync(fixture, "burst-account", ct, cursor: cursor, limit: 8);
+        Assert.Equal(expected["items"]!.ToJsonString(), page["items"]!.ToJsonString());
+        Assert.Equal(expected["next_cursor"]?.ToString(), page["next_cursor"]?.ToString());
+    }
+
+    [Fact]
+    public async Task Validation_without_an_address_stays_alone_between_conflicting_addresses()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        // Offsets are milliseconds from the validation of each account. The
+        // nearest logon is one millisecond away; a second address at most two
+        // seconds from the validation makes its source ambiguous.
+        (string Account, int Logon, string Address, int? Other, string? OtherAddress, bool Paired)[] cases =
+        [
+            ("one-address", -1, "192.0.2.1", 900, "192.0.2.1", true),
+            ("two-addresses", -1, "192.0.2.1", 900, "192.0.2.2", false),
+            ("two-seconds-after", -1, "192.0.2.1", 2000, "192.0.2.2", false),
+            ("over-two-after", -1, "192.0.2.1", 2001, "192.0.2.2", true),
+            ("two-seconds-before", 1, "192.0.2.1", -2000, "192.0.2.2", false),
+            ("over-two-before", 1, "192.0.2.1", -2001, "192.0.2.2", true),
+            ("old-change", -2000, "192.0.2.1", -2001, "192.0.2.2", true),
+            ("same-instant", -1, "192.0.2.1", -1, "192.0.2.2", false),
+        ];
+        var values = new List<string>();
+        for (int i = 0; i < cases.Length; i++)
+        {
+            var (account, logon, address, other, otherAddress, _) = cases[i];
+            values.Add($"({i * 10 + 1},{i},{logon},4625,'{account}','{address}')");
+            values.Add($"({i * 10 + 2},{i},0,4776,'{account}',null)");
+            values.Add($"({i * 10 + 3},{i},{other},4625,'{account}','{otherAddress}')");
+        }
+        await using var fixture = await SeedAsync($$"""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+            select id,timestamptz '{{End:O}}'-interval '1 hour'+slot*interval '1 minute'+ms*interval '1 millisecond',kind,1,name,
+                'dc.example.test',jsonb_build_object('$server_id',900001,'$channel','Security',
+                    '$provider','Microsoft-Windows-Security-Auditing',
+                    '$principals',jsonb_build_object('TargetUserName',name,'IpAddress',address)),
+                '{"Status":"0xc000006a"}','{}'
+            from (values {{string.Join(",", values)}}) samples(id,slot,ms,kind,name,address);
+            """, ct);
+        await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var rows = (await ReadAsync(session, "", ct, limit: 100, collapse: false))["items"]!.AsArray();
+        var listed = rows.Select(row => row!["id"]!.GetValue<long>()).ToHashSet();
+        for (int i = 0; i < cases.Length; i++)
+            Assert.True(cases[i].Paired != listed.Contains(i * 10 + 2), cases[i].Account);
+    }
+
+    [Theory]
+    [InlineData("totals-account")]
+    [InlineData("4625")]
+    public async Task Summary_counts_are_absent_above_the_bound_and_exact_at_it(string term)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        // Half of the facts also have their archived copy; a copy is one match.
+        await using var fixture = await SeedAsync($$"""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+            select n,timestamptz '{{End:O}}'-n*interval '10 seconds',4625,1,'totals-account','dc.example.test',
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+            from generate_series(1,20001) n;
+            insert into event_cold_facts select h.* from event_hot h where h.event_id<=10000;
+            """, ct);
+        await using (var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct))
+        {
+            var db = new RecordingSession(session);
+            var above = await ReadAsync(db, term, ct, pageOnly: false, limit: 1, part: JournalPart.Summary);
+            Assert.Equal("empty", above["state"]!.ToString());
+            foreach (string field in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_facets" })
+                Assert.False(above.ContainsKey(field), field);
+            Assert.DoesNotContain(db.Statements, s => s.Sql.Contains("short_events", StringComparison.Ordinal));
+        }
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(seed, "delete from event_hot where event_id=20001", ct);
+        await using var again = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var exact = await ReadAsync(again, term, ct, pageOnly: false, limit: 1, part: JournalPart.Summary);
+        Assert.Equal(20000, exact["journal_event_count"]!.GetValue<long>());
+        Assert.Equal(20000, exact["journal_counts"]!["all"]!.GetValue<long>());
+        Assert.NotNull(exact["filtered_count"]);
+    }
+}

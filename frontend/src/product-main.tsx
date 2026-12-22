@@ -36,6 +36,7 @@ import { InvestigationCasePage } from "./app/case-page";
 import { EntityCardPage, objectRouteRedirect } from "./app/entity-card";
 import { InstalledPluginPage } from "./plugins/routes";
 import { legacyLogonsHref, legacySecurityEventsHref } from "./app/report-v2/legacy";
+import { cancelQueriesWhileAway } from "./app/page-restore";
 import { InvestigationsRoutePage } from "./app/investigation-route";
 import "./design-system/tokens.css";
 import "./design-system/ds.css";
@@ -119,4 +120,5 @@ const uiKit = createRoute({ getParentRoute: () => rootRoute, path: "/ui-kit", co
 const router = createRouter({ routeTree: rootRoute.addChildren([overview, legacyOverview, reports, workstations, adReportLegacy, reportData, problems, adReport, usersReport, usersV2Report, computersReport, computersV5Report, computersV6Report, whatWhereWhenReport, gpoReport, gpoV2Report, privilegedReport, vpnReport, vpnConnections, securityEventsReport, reportV2, pluginUi, search, objects, objectDetail, actionJournal, access, accessCenter, accessUser, accessRequests, reportStudio, reportManagement, reportEditor, reportBuilder, events, eventDetail, investigations, cases, investigationCase, scenarios, entities, entityDetail, operations, sourceDetail, projectReadiness, settings, platformSettings, accountRegistries, adAccounts, notifications, plugins, setup, agents.addChildren([agentCard]), admin, ...createAdminPlaceholderRoutes(rootRoute), uiKit]), basepath: "/app", parseSearch: parseShellSearch, stringifySearch: stringifyShellSearch });
 declare module "@tanstack/react-router" { interface Register { router: typeof router } }
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: shouldRetryQuery } } });
+cancelQueriesWhileAway(queryClient);
 createRoot(document.getElementById("root")!).render(<React.StrictMode><QueryClientProvider client={queryClient}><RouterProvider router={router} /></QueryClientProvider></React.StrictMode>);
