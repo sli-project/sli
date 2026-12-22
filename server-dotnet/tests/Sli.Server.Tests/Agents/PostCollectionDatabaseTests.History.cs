@@ -10,7 +10,7 @@ namespace Sli.Server.Tests.Agents;
 
 public sealed partial class PostCollectionDatabaseTests
 {
-    private static async Task<Guid[]> SeedHistoryAsync(NpgsqlConnection db, int count, CancellationToken ct)
+    private static async Task<Guid[]> SeedHistoryAsync(NpgsqlConnection db, int count, CancellationToken ct, bool brokenMembership = false)
     {
         var vector = Fixture("ad-publication-source-vector.json");
         var computers = vector["families"]!["computers_v6"]!.AsObject();
@@ -28,6 +28,11 @@ public sealed partial class PostCollectionDatabaseTests
                     ou = i < 2 ? "OldOffice" : "NewOffice",
                     memberships = new { direct = new[] { i < 2 ? "OldGroup" : "NewGroup" } } } }
             });
+            if (brokenMembership && i == 1)
+                users["users"]![0]!["memberships"] = "broken";
+            // The affected user leaves, so the next pair does not compare the same malformed field again.
+            if (brokenMembership && i >= 2)
+                users["users"]![0]!["objectGuid"] = "10000000-0000-4000-8000-000000000002";
             var metadata = computers["metadata"]!;
             metadata["snapshot_id"] = Guid.NewGuid().ToString();
             metadata["started_at"] = stamp;
@@ -242,6 +247,91 @@ public sealed partial class PostCollectionDatabaseTests
         await ConfirmedAsync(db, [ids[0], ids[3]], ct);
         await new SnapshotCycleConsumer().RunOnceAsync(pg.ConnectionString, ct);
         await ConfirmedAsync(db, ids, ct);
+    }
+
+    [Fact]
+    public async Task HistoryRetriesMalformedMembershipOnlyAfterRestart()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ids = await SeedHistoryAsync(db, 5, ct, brokenMembership: true);
+        var consumer = new SnapshotCycleConsumer();
+        var previous = Console.Error;
+        using var log = new StringWriter();
+        try
+        {
+            Console.SetError(log);
+            await consumer.RunOnceAsync(pg.ConnectionString, ct);
+            await ConfirmedAsync(db, [ids[0], ids[2], ids[3]], ct);
+            await consumer.RunOnceAsync(pg.ConnectionString, ct);
+            await ConfirmedAsync(db, [ids[0], ids[2], ids[3], ids[4]], ct);
+        }
+        finally { Console.SetError(previous); }
+        var line = Assert.Single(log.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        var entry = JsonNode.Parse(line)!;
+        Assert.Equal(ids[1].ToString(), entry["manifest_id"]?.ToString());
+        Assert.Equal("users_v2", entry["family"]?.ToString());
+        Assert.Equal(nameof(InvalidOperationException), entry["exception_type"]?.ToString());
+        Assert.DoesNotContain("broken", line);
+        Assert.DoesNotContain("One", line);
+
+        await using var rows = new NpgsqlCommand("""
+            select jsonb_agg(to_jsonb(h) order by record_kind,record_id)::text
+            from ad_snapshot_change_history h where manifest_id<>@id
+            """, db);
+        rows.Parameters.AddWithValue("id", ids[1]);
+        var good = Assert.IsType<string>(await rows.ExecuteScalarAsync(ct));
+        await using var check = new NpgsqlCommand("select count(*) from ad_snapshot_change_history where manifest_id=@id", db);
+        check.Parameters.AddWithValue("id", ids[1]);
+        Assert.Equal(0L, await check.ExecuteScalarAsync(ct));
+
+        await using var repair = new NpgsqlCommand("""
+            select payload_json::text from users_report_v2_snapshots where source_observed_at_utc='2026-09-02'
+            """, db);
+        var payload = JsonNode.Parse(Assert.IsType<string>(await repair.ExecuteScalarAsync(ct)))!.AsObject();
+        payload["users"]![0]!["memberships"] = AdJson.Obj(new { direct = new[] { "ChangedGroup" } });
+        repair.CommandText = """
+            update users_report_v2_snapshots set payload_json=@payload::jsonb,payload_sha256=@hash
+            where source_observed_at_utc='2026-09-02';
+            update ad_snapshot_manifest_sources set payload_sha256=@hash where manifest_id=@id and family='users_v2'
+            """;
+        repair.Parameters.AddWithValue("payload", payload.ToJsonString());
+        repair.Parameters.AddWithValue("hash", GpoIdentityWriter.Hash(payload, false));
+        repair.Parameters.AddWithValue("id", ids[1]);
+        await repair.ExecuteNonQueryAsync(ct);
+        await new SnapshotCycleConsumer().RunOnceAsync(pg.ConnectionString, ct);
+        await ConfirmedAsync(db, ids, ct);
+        check.CommandText += " and family='users_v2' and record_kind='changes'";
+        Assert.True((long)(await check.ExecuteScalarAsync(ct))! > 0);
+        Assert.Equal(good, await rows.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
+    public async Task HistoryLogsEveryInvalidManifestWithoutPartialWrites()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ids = await SeedHistoryAsync(db, 5, ct);
+        await PostCollectionPostgres.Sql(db, "update ad_snapshot_manifest_sources set source_id='broken' where family='computers_v6'", ct);
+        var consumer = new SnapshotCycleConsumer();
+        var previous = Console.Error;
+        using var log = new StringWriter();
+        try
+        {
+            Console.SetError(log);
+            await consumer.RunOnceAsync(pg.ConnectionString, ct);
+            await consumer.RunOnceAsync(pg.ConnectionString, ct);
+        }
+        finally { Console.SetError(previous); }
+        var lines = log.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => JsonNode.Parse(line)!).ToArray();
+        Assert.Equal(ids, lines.Select(row => row["manifest_id"]!.GetValue<Guid>()));
+        Assert.All(lines, row => Assert.Equal("22P02", row["sql_state"]?.ToString()));
+        await using var check = new NpgsqlCommand("""
+            select (select count(*) from ad_snapshot_history_confirmations) + (select count(*) from ad_snapshot_change_history)
+            """, db);
+        Assert.Equal(0L, await check.ExecuteScalarAsync(ct));
     }
 
     [Theory]

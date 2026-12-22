@@ -1,3 +1,4 @@
+import { templateValue } from "../plugins/ad/gpo-settings";
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api/client";
@@ -151,7 +152,7 @@ function changeFact(row: HomeChange) {
     return <>{label && <>{t(label)} · </>}{diff(formatPolicyValue(row.before, row.field), formatPolicyValue(row.after, row.field))}</>;
   }
   const operation = row.operation === "object_added" ? t("home.gpo.added") : row.operation === "object_removed" ? t("home.gpo.removed") : t("home.gpo.changed");
-  return <>{row.label && <>{row.label} · </>}{row.before !== null || row.after !== null ? diff(row.before, row.after) : operation}</>;
+  return <>{row.label && <>{row.label} · </>}{row.before !== null || row.after !== null ? diff(row.before && templateValue(row.before), row.after && templateValue(row.after)) : operation}</>;
 }
 
 function Changes({ data, zone, pending, fetching, retry }: {

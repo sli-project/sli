@@ -127,13 +127,24 @@ internal static class GpoPolicyCard
             var history = await store.PolicyHistoryAsync([domain], from, to, policyId, policy.Text("guid"), ct);
             window = new JsonObject { ["from_utc"] = Iso(from), ["to_utc_exclusive"] = Iso(to) };
             coverage["policy_history_state"] = history["state"]?.DeepClone();
-            var names = rawSettings.ToDictionary(row => row.Text("id"), row => row.Text("setting_name"));
+            var settingsById = rawSettings.ToDictionary(row => row.Text("id"));
             var targets = rawLinks.ToDictionary(row => row.Text("id"), row => row.Text("scope_name"));
             data["changes"] = Array(history.Rows("items").Where(Displayable).Select(change => {
                 var row = Project(change, "id", "object_id", "object_type", "kind", "field", "observed_at",
                     "before_value", "after_value", "before_sha256", "after_sha256");
+                var setting = settingsById.GetValueOrDefault(change.Text("object_id"));
+                if (change.Text("object_type") == "gpo_setting")
+                {
+                    if (change.Text("kind") == "object_removed")
+                    {
+                        row.Remove("before_value");
+                        if (change.Text("before_value") is { Length: > 0 } previous)
+                            setting = JsonNode.Parse(previous) as JsonObject;
+                    }
+                    row["path"] = Bounded(setting?["path"]);
+                }
                 string? name = change.Text("object_type") switch {
-                    "gpo_setting" => names.GetValueOrDefault(change.Text("object_id")),
+                    "gpo_setting" => setting?.Text("setting_name"),
                     "gpo_link" => targets.GetValueOrDefault(change.Text("object_id")),
                     _ => null,
                 };

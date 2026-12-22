@@ -315,7 +315,7 @@ it("hides the journal link when access to previously loaded evidence is removed"
 it("shows the file episode response without an empty journal events section", async () => {
   const user = userEvent.setup();
   const title = "Mass file changes · Files · 110 files in 1 min";
-  const next = "Check the account and folder. Stop the process.";
+  const next = "Ask the user; if it was not them, disconnect their computer from the network.";
   renderQueue(() => page([{ ...second, rule_code: "semantic.qw.file-ransom", title_text: title, next_text: next }]));
   await user.click(await screen.findByRole("link", { name: title }));
   const panel = await problemPage(title);

@@ -29,10 +29,12 @@ internal static class GpoSettings
     private static readonly Regex RegistryHive = new(@"\A(?:hklm|hkey_local_machine|hkcu|hkey_current_user|machine|user)\\", SettingPattern);
     private static readonly Regex CamelCase = new(@"([a-z0-9])([A-Z])", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
+    internal static bool IsTemplate(JsonObject row) => row.Text("path") == "Policy";
+
     internal static IEnumerable<JsonObject> VisibleRows(IReadOnlyList<JsonObject> rows)
     {
         var securityOptions = new Dictionary<JsonObject, JsonObject?>();
-        foreach (var group in rows.Where(row => SecurityOptionsCategory.IsMatch(row.Text("category")))
+        foreach (var group in rows.Where(row => !IsTemplate(row) && SecurityOptionsCategory.IsMatch(row.Text("category")))
                      .GroupBy(row => (row.Text("side"), Extension: row["extension"]?.ToString(), OptionParent(row))))
         {
             var leaves = group.ToLookup(row => SettingKey(Leaf(row)));
@@ -61,7 +63,7 @@ internal static class GpoSettings
 
     private static JsonObject NormalizeEfsPurpose(JsonObject row)
     {
-        if (Value(row) != "Encrypting File System" || SettingKey(row.Text("setting_name")) != "purpose") return row;
+        if (IsTemplate(row) || Value(row) != "Encrypting File System" || SettingKey(row.Text("setting_name")) != "purpose") return row;
         var normalized = row.Copy();
         normalized["value_display"] = EfsPurposeOid;
         return normalized;
@@ -76,6 +78,7 @@ internal static class GpoSettings
 
     private static bool IsBinary(JsonObject row)
     {
+        if (IsTemplate(row)) return false;
         string value = Value(row);
         if (value.Length == 0) return false;
         string category = row.Text("category");
@@ -92,6 +95,7 @@ internal static class GpoSettings
         string name = row.Text("setting_name");
         string path = row.Text("path");
         string rawValue = Value(row);
+        if (IsTemplate(row)) return (side, category, name, "", rawValue, "");
         string value = Sid.IsMatch(rawValue) || DistinguishedName.IsMatch(rawValue.Trim()) ? "" : rawValue;
         if (Hidden(name)) name = "";
         if (Hidden(path)) path = "";
@@ -182,7 +186,8 @@ internal static class GpoSettings
         foreach (var group in settings.Where(row => row.Text("side") is "computer" or "user")
                      .GroupBy(row => (Side: row.Text("side"), Extension: row.Text("extension"))))
         {
-            var rows = group.ToArray();
+            foreach (var row in group.Where(IsTemplate)) yield return Project(row);
+            var rows = group.Where(row => !IsTemplate(row)).ToArray();
             foreach (var row in AuditRows(rows.Where(IsAudit).ToArray()))
                 yield return row;
             foreach (var legacy in rows.Where(IsRegistry).GroupBy(row => Parent(row, InPath(row, "RegistrySetting") ? "RegistrySetting" : "SecurityOptions")))

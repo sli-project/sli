@@ -14,6 +14,7 @@ internal sealed record OutboundProblem(string Id, string Kind, string Title, str
     DateTimeOffset FirstSeen, DateTimeOffset LastSeen, string Link)
 {
     internal string? Message { get; init; }
+    private string? FileAction { get; init; }
 
     internal static OutboundProblem From(NotificationJob job, JsonObject finding, ProblemAccess access, string language, string baseUrl)
     {
@@ -30,7 +31,11 @@ internal sealed record OutboundProblem(string Id, string Kind, string Title, str
         return new(number, NotificationMessage.Line(ProblemJson.Text(finding["rule_code"]), 128),
             NotificationMessage.Line(NotificationMessage.SeverityTitle(finding, ProblemJson.Text(row["title_text"]), language), 384), job.Severity!,
             NotificationMessage.Line(ProblemJson.Text(row["entity_text"]), 160), first, last,
-            baseUrl + "/report/security.problems?id=" + number);
+            baseUrl + "/report/security.problems?id=" + number)
+        {
+            FileAction = ProblemJson.Text(row["presentation_messages"]?["next_text"]?["code"]) ==
+                "security.problems.presentation.file_ransom_next_named" ? NotificationMessage.ActionLine(row) : null
+        };
     }
 
     internal byte[] Json()
@@ -41,6 +46,7 @@ internal sealed record OutboundProblem(string Id, string Kind, string Title, str
             first_seen = FirstSeen, last_seen = LastSeen, link = Link
         })!.AsObject();
         if (Message is not null) payload["message"] = Message;
+        else if (FileAction is not null) payload["fix"] = FileAction;
         return JsonSerializer.SerializeToUtf8Bytes(payload);
     }
 
@@ -51,7 +57,8 @@ internal sealed record OutboundProblem(string Id, string Kind, string Title, str
         string time = LastSeen.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", CultureInfo.InvariantCulture);
         static string Escape(string s) => NotificationMessage.Line(s, 128).Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("]", "\\]");
         string header = $"<{pri}>1 {time} - SLI - problem [problem id=\"{Escape(Id)}\" kind=\"{Escape(Kind)}\"] ";
-        string message = $"\uFEFF{NotificationMessage.Line(Title, 384)} | {Importance} | {NotificationMessage.Line(Object, 160)} | {time} | {Link}";
+        string action = FileAction is null ? "" : FileAction + " | ";
+        string message = $"\uFEFF{NotificationMessage.Line(Title, 384)} | {Importance} | {NotificationMessage.Line(Object, 160)} | {time} | {action}{Link}";
         if (Message is not null) message = "\uFEFF" + Message.Replace('\n', ' ').Replace('\r', ' ').Replace('\t', ' ');
         return Encoding.UTF8.GetBytes(header + message);
     }

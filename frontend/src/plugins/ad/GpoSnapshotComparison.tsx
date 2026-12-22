@@ -71,7 +71,7 @@ export function GpoSnapshotComparison({ reportKey, domain, policyId, revision, o
   </div>;
 
   const differences = (comparison.data?.collections?.snapshot_comparison as Difference[] | undefined)?.filter((row) =>
-    ![row.before_value, row.after_value].some((value) => value === maskedValue || isBinarySetting(row.setting_name, value, row.category)));
+    ![row.before_value, row.after_value].some((value) => value === maskedValue || isBinarySetting({ ...row, value_display: value })));
   const columns: TableColumn<Difference>[] = [
     { key: "setting_name", label: t("reports.gpo.parameter"), width: "49%", render: (row) => {
       const setting = displaySetting(row);

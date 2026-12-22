@@ -111,7 +111,7 @@ public static class NotificationMessage
         if (facts.Count > 0) lines.Add(string.Join(" · ", facts));
         if (ProblemPresentation.HasRuleMessage(rule, "next", language) ||
             ProblemJson.Text(row["presentation_messages"]?["next_text"]?["code"]).StartsWith("security.problems.presentation.", StringComparison.Ordinal)) {
-            string action = Line(ProblemJson.Text(row["next_text"]), 640);
+            string action = ActionLine(row);
             if (action.Length > 0) lines.Add(action);
         }
         lines.Add(ProblemLink(baseUrl, ProblemJson.Long(row["id"])));
@@ -140,9 +140,11 @@ public static class NotificationMessage
             ["time"] = hasEvidenceTime ? LocalTime(evidence) :
                 ProblemJson.Stamp(finding["last_seen_utc"] ?? finding["first_seen_utc"], out var seen) ? LocalTime(seen) : "",
             ["count"] = count > 0 ? count.ToString(CultureInfo.InvariantCulture) : "",
-            ["duration"] = duration, ["fix"] = Safe(row["next_text"], 640), ["link"] = lines[^1]
+            ["duration"] = duration, ["fix"] = ActionLine(row), ["link"] = lines[^1]
         });
     }
+
+    internal static string ActionLine(JsonObject row) => Line(ProblemJson.Text(row["next_text"]), 640);
 
     static string FormatTime(DateTimeOffset at, TimeZoneInfo? zone) =>
         TimeZoneInfo.ConvertTime(at, zone ?? TimeZoneInfo.Local).ToString("dd.MM HH:mm", CultureInfo.InvariantCulture);

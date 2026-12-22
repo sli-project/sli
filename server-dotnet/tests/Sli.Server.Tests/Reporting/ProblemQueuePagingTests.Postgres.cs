@@ -139,10 +139,11 @@ public sealed partial class ProblemQueuePagingTests
             return await reader.QueryAsync(context with { Params = filters }, ct);
         }
         var page = await Queue();
-        Assert.Equal(3, page["filtered_count"]!.GetValue<long>());
-        Assert.Equal(3, page["series"]!["queue_counts"]!["current"]!.GetValue<long>());
+        // Every finding here is unresolved, so the day holds the same lines as the month.
+        Assert.Equal(64, page["filtered_count"]!.GetValue<long>());
+        Assert.Equal(64, page["series"]!["queue_counts"]!["current"]!.GetValue<long>());
         Assert.Equal(0, page["series"]!["queue_counts"]!["resolved"]!.GetValue<long>());
-        Assert.True((await Queue(days: 30))["series"]!["queue_counts"]!["current"]!.GetValue<long>() > 3);
+        Assert.Equal(64, (await Queue(days: 30))["series"]!["queue_counts"]!["current"]!.GetValue<long>());
         var actors = (await Queue(@"EXAMPLE\hcadmin"))["items"]!.AsArray();
         Assert.Equal(2, actors.Count);
         Assert.All(actors, row => Assert.Equal(@"EXAMPLE\hcadmin", row!["actor_text"]!.ToString()));
@@ -269,10 +270,11 @@ public sealed partial class ProblemQueuePagingTests
         var queue = await reader.QueryAsync(context, ct);
         Console.WriteLine($"LAB-shaped Problems query: {timer.Elapsed.TotalMilliseconds:F0} ms");
         var rows = queue["items"]!.AsArray().OfType<JsonObject>().ToArray();
-        Assert.Equal(4, queue["filtered_count"]!.GetValue<long>());
+        Assert.Equal(5, queue["filtered_count"]!.GetValue<long>());
         Assert.False(queue["series"]!["show_assignment"]!.GetValue<bool>());
         Assert.Equal(15, rows[0]["id"]!.GetValue<long>());
-        Assert.DoesNotContain(rows, row => row["id"]!.GetValue<long>() == 16);
+        // Nine days without activity, still open, so still in the week's queue.
+        Assert.Contains(rows, row => row["id"]!.GetValue<long>() == 16);
         Assert.Equal("Administrator", Assert.Single(rows[0]["queue_attack"]!["accounts"]!.AsArray())!.ToString());
         Assert.Equal(880435, rows[0]["queue_attack"]!["event_count"]!.GetValue<long>());
         Assert.Equal(38, rows[0]["queue_attack"]!["addresses"]!.AsArray().Count);

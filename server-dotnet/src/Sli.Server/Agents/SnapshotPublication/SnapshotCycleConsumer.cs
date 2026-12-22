@@ -12,6 +12,7 @@ public sealed class SnapshotCycleConsumer
 {
     private (DateTime Slot, Guid Id)? after;
     private readonly Dictionary<Guid, SnapshotPublicationFailure> adFailures = new();
+    // Memory only: failed manifests remain unconfirmed and a server restart retries them.
     private readonly HashSet<Guid> invalidHistory = [];
     private static readonly string[] AdFamilies = ["users_v2", "computers_v6"];
     private volatile SnapshotPublicationFailure[] latestAdFailures = [];
@@ -102,6 +103,19 @@ public sealed class SnapshotCycleConsumer
         return new(cycles.Count, completed, reasons) { Cursor = Cursor };
     }
 
+    // List only pass-stopping failures so an unexpected comparison error cannot starve the queue.
+    private static bool StopsHistoryPass(Exception error, CancellationToken ct)
+    {
+        if (error is OperationCanceledException && ct.IsCancellationRequested) return true;
+        for (Exception? cause = error; cause != null; cause = cause.InnerException)
+        {
+            if (cause is PostgresException pg && (pg.SqlState.StartsWith("22", StringComparison.Ordinal)
+                || pg.SqlState.StartsWith("23", StringComparison.Ordinal))) continue;
+            if (cause is NpgsqlException or IOException or TimeoutException) return true;
+        }
+        return false;
+    }
+
     private async Task PublishHistoryAsync(NpgsqlConnection db, CancellationToken ct)
     {
         try
@@ -121,21 +135,24 @@ public sealed class SnapshotCycleConsumer
             foreach (var id in pending)
             {
                 ct.ThrowIfCancellationRequested();
+                string? family = null;
                 try
                 {
                     await using var tx = await db.BeginTransactionAsync(ct);
                     await LifecyclePostgres.Execute(db, tx,
                         "select pg_advisory_xact_lock(hashtext('sli_ad_snapshot_change_history_v1'))", ct);
-                    await history.PublishManifest(db, tx, id, ct, AdFamilies);
+                    foreach (var current in AdFamilies)
+                    {
+                        family = current;
+                        await history.PublishManifest(db, tx, id, ct, [current]);
+                    }
+                    family = null;
                     await tx.CommitAsync(ct);
                 }
-                catch (Exception error) when (error is LifecycleBlocked or InvalidDataException
-                    or System.Text.Json.JsonException or FormatException or OverflowException or ArgumentException
-                    || error is PostgresException pg && (pg.SqlState.StartsWith("22", StringComparison.Ordinal)
-                        || pg.SqlState.StartsWith("23", StringComparison.Ordinal)))
+                catch (Exception error) when (!StopsHistoryPass(error, ct))
                 {
                     invalidHistory.Add(id);
-                    SnapshotPublicationFailure.Log("ad", "history", error);
+                    SnapshotPublicationFailure.Log("ad", "history", error, id, family);
                 }
             }
         }

@@ -84,6 +84,12 @@ internal static class GpoReport
         if(tab is "scopes" or "settings" or "permissions" or "wmi" or "quality")
         {
             var rows=tab=="quality"?GpoInventory.Quality(snapshot).OfType<JsonObject>():snapshot.Rows(tab=="wmi"?"wmi_filters":tab);
+            if (tab == "settings") rows = rows.Select(row =>
+            {
+                var copy = row.Copy();
+                copy.Remove("part_ids");
+                return copy;
+            });
             var selected=rows.Where(r=>Contains(r,request.Query)).Take(tab=="quality"?int.MaxValue:10000).Select(r=>r.Copy()).ToArray();
             foreach(var row in selected) { if(tab=="scopes") row["link_count"]=(row["direct_link_ids"] as JsonArray)?.Count??0;if(tab=="wmi") row["used_by"]=(row["used_by_gpo_ids"] as JsonArray)?.Count??0;if(tab=="permissions") row["trustee"]=row.Text("trustee_name") is {Length:>0} name?name:row.Text("trustee_sid"); }
             if(tab!="quality") selected=selected.Take(2000).ToArray();collections[tab]=Array(selected);
