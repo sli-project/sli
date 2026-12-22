@@ -940,6 +940,11 @@ describe("Workstations Flagship 5-tab workspace", () => {
     // Add folder modal
     fireEvent.click(screen.getByRole("button", { name: t("workstations.flagship.controls.add_folder_btn") }));
     const addDialog = await screen.findByRole("dialog", { name: t("workstations.flagship.modal.folder_title") });
+    expect(within(addDialog).queryByRole("button", { name: /^[A-Z]:\\/ })).toBeNull();
+    expect(addDialog.textContent).not.toMatch(/SACL|DACL|GPO|Object Access/);
+    for (const key of ["op_write_delete", "op_permissions", "op_denials", "op_read"] as const) {
+      expect(within(addDialog).getByRole("checkbox", { name: new RegExp(t(`workstations.flagship.controls.${key}`)) })).toBeTruthy();
+    }
     await chooseOption(within(addDialog).getByRole("button", { name: /Workstation/ }), "ws-it-014");
     fireEvent.change(within(addDialog).getByLabelText(t("workstations.flagship.modal.folder_path")), {
       target: { value: "C:\\Secrets" },
@@ -948,12 +953,22 @@ describe("Workstations Flagship 5-tab workspace", () => {
     await waitFor(() =>
       expect(calls.some((c) => c.method === "POST" && c.path.endsWith("/folder-audits"))).toBe(true),
     );
+    expect(calls.find((c) => c.method === "POST" && c.path.endsWith("/folder-audits"))!.body).toEqual({
+      station_key: "ws-it-014",
+      local_path: "C:\\Secrets",
+      recursive: true,
+      audit_read: false,
+      audit_write_delete: true,
+      audit_permissions: true,
+      audit_denials: true,
+    });
     expect(await screen.findByText("C:\\Secrets")).toBeTruthy();
 
     // Revoke folder modal
     const revokeBtns = screen.getAllByRole("button", { name: t("workstations.flagship.controls.revoke_btn") });
     fireEvent.click(revokeBtns[0]);
     const revokeDialog = await screen.findByRole("dialog", { name: t("workstations.flagship.modal.revoke_title") });
+    expect(revokeDialog.textContent).not.toMatch(/SACL|DACL/);
     fireEvent.click(within(revokeDialog).getByRole("button", { name: t("workstations.flagship.modal.revoke_confirm") }));
     await waitFor(() =>
       expect(calls.some((c) => c.method === "DELETE" && c.path.includes("/folder-audits/"))).toBe(true),

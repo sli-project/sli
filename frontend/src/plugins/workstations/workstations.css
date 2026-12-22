@@ -5,7 +5,7 @@
 .sli-workstations .sli-ds-report > .sli-ds-filters { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; }
 .sli-workstations .sli-ds-filters__fields { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(12rem, .8fr) minmax(22rem, 1.5fr); gap: var(--sli-space-3); align-items: start; }
 .sli-workstations .sli-ds-field { min-width: 0; max-width: none; display: grid; grid-template-columns: minmax(0, 1fr); }
-.sli-workstations .sli-ds-field input, .sli-workstations .sli-ds-field select { min-width: 0; width: 100%; }
+.sli-workstations .sli-ds-field input:not(:where([type="checkbox"], [type="radio"])), .sli-workstations .sli-ds-field select { min-width: 0; width: 100%; }
 .sli-workstations .sli-ds-filters__actions { justify-self: start; justify-content: flex-start; margin-left: 0; }
 .sli-workstations .sli-ds-period__custom { display: grid; grid-template-columns: auto minmax(0, 1fr); }
 .sli-workstations .sli-ds-period__custom input { min-width: 0; max-width: 100%; }

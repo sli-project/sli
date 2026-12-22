@@ -5,13 +5,6 @@ import { getLocale, t } from "../../i18n";
 import { createFolderAudit, deleteFolderAudit, updateUnwantedCategory } from "./controls-api";
 import type { FleetPostureRow, FolderAuditTarget, UnwantedCategory } from "./controls-types";
 
-const FOLDER_PRESETS = [
-  { label: "C:\\Finance\\Reports", path: "C:\\Finance\\Reports" },
-  { label: "C:\\1C_Export", path: "C:\\1C_Export" },
-  { label: "C:\\Users\\admin\\.ssh", path: "C:\\Users\\admin\\.ssh" },
-  { label: "D:\\Contracts", path: "D:\\Contracts" },
-];
-
 const SW_PRESETS = ["LM Studio", "UltraViewer", "Radmin Viewer", "WireGuard"];
 
 function useEscapeClose(open: boolean, onClose: () => void) {
@@ -170,23 +163,7 @@ export function FolderAuditModal({
                 className="sli-ws-mono"
                 value={localPath}
                 onChange={(e) => setLocalPath(e.target.value)}
-                placeholder={t("workstations.flagship.modal.folder_path_placeholder")}
               />
-              <div className="sli-ws-preset-row">
-                {FOLDER_PRESETS.map((preset) => (
-                  <button
-                    key={preset.path}
-                    type="button"
-                    className="sli-ds-chip"
-                    onClick={() => setLocalPath(preset.path)}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-              <p className="sli-ws-muted sli-ws-text-xs" style={{ margin: "4px 0 0" }}>
-                {t("workstations.flagship.modal.folder_path_hint")}
-              </p>
             </div>
 
             <div className="sli-ds-field">
@@ -233,11 +210,6 @@ export function FolderAuditModal({
                   </Checkbox>
                 </div>
               </div>
-            </div>
-
-            <div className="sli-ws-kv">
-              <span className="sli-ws-kv__label">{t("workstations.flagship.modal.folder_preview_label")}</span>
-              <span className="sli-ws-kv__val">{t("workstations.flagship.modal.folder_preview_text")}</span>
             </div>
           </div>
           <div className="sli-ds-modal__footer">

@@ -8,6 +8,6 @@
 .agent-actions-menu .agent-actions-danger { color: var(--sli-danger); }
 .agent-confirmation { min-height: 0; padding: var(--sli-space-4); overflow-y: auto; overflow-wrap: anywhere; }
 .agent-confirmation h2 { margin: 0; font-size: var(--sli-text-lg); }
-.agent-confirmation-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sli-space-2); }
+.agent-confirmation-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sli-space-2); margin-top: var(--sli-space-4); }
 .agent-confirmation .sli-ds-button[data-danger] { color: var(--sli-danger); border-color: var(--sli-danger); background: var(--sli-danger-soft); }
 .agent-confirmation :focus-visible { outline: 2px solid var(--sli-focus); outline-offset: 2px; }

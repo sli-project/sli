@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using Sli.Server.Notifications;
 using Xunit;
@@ -105,6 +107,57 @@ public class SmtpDeliveryTests
         var result=await sender.SendAsync(settings,"tls",job,"synthetic",CancellationToken.None);
         Assert.True(session.SendCalled);Assert.Equal("smtp_outcome_unknown",result.Code);Assert.True(result.InternalError);
         Assert.Equal("delivery_unknown",SmtpOutcome.State(result.Code));
+    }
+    [Theory]
+    [InlineData("535-5.7.8 Username and Password not accepted.\r\n535 5.7.8 synthetic", true, null, "smtp_auth_failed")]
+    [InlineData("534 5.7.9 Application-specific password required.", true, null, "smtp_auth_failed")]
+    [InlineData("454 4.7.0 Too many login attempts, please try again later.", true, null, "smtp_unavailable")]
+    [InlineData("504 5.5.4 Unrecognized authentication type.", true, null, "smtp_unavailable")]
+    [InlineData("535 5.7.8 Rejected.", false, "535 5.7.8 Rejected.", "smtp_auth_failed")]
+    [InlineData("535 5.7.8 Rejected.", false, "235 2.7.0 Accepted.", "accepted")]
+    public async Task LoginRejectionIsReportedWhenTheServerHangsUp(string first,bool hangUp,string? second,string expected)
+    {
+        using var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();
+        var server=ServeAsync(listener,first,hangUp,second);
+        var settings=new SmtpSettings("127.0.0.1",((IPEndPoint)listener.LocalEndpoint).Port,"svc","svc@example.com","to@example.com","https://sli.invalid","synthetic","");
+        var job=new NotificationJob(Guid.NewGuid(),Guid.NewGuid(),1,"test_problem",Guid.NewGuid(),7,1,Guid.NewGuid(),DateTime.UtcNow,null,"live",0);
+        var result=await new SmtpSender(new LoopbackFactory()).SendAsync(settings,"starttls",job,"synthetic",CancellationToken.None);
+        Assert.Equal(expected,result.Code);
+        await server.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+    private static async Task ServeAsync(TcpListener listener,string first,bool hangUp,string? second)
+    {
+        using var peer=await listener.AcceptTcpClientAsync();using var stream=peer.GetStream();
+        using var reader=new StreamReader(stream,Encoding.ASCII);await using var writer=new StreamWriter(stream,Encoding.ASCII){NewLine="\r\n",AutoFlush=true};
+        try {
+            await writer.WriteLineAsync("220 mail.invalid ESMTP");
+            while(await reader.ReadLineAsync() is {} line) {
+                if(line.StartsWith("EHLO",StringComparison.Ordinal))await writer.WriteLineAsync("250-mail.invalid\r\n250 AUTH PLAIN LOGIN");
+                else if(line.StartsWith("AUTH PLAIN",StringComparison.Ordinal)){await writer.WriteLineAsync(first);if(hangUp)return;}
+                else if(line=="AUTH LOGIN") {
+                    await writer.WriteLineAsync("334 VXNlcm5hbWU6");await reader.ReadLineAsync();
+                    await writer.WriteLineAsync("334 UGFzc3dvcmQ6");await reader.ReadLineAsync();
+                    await writer.WriteLineAsync(second);
+                }
+                else if(line=="DATA") {
+                    await writer.WriteLineAsync("354 go");
+                    while(await reader.ReadLineAsync() is {} body && body!="."){}
+                    await writer.WriteLineAsync("250 queued");
+                }
+                else await writer.WriteLineAsync("250 ok");
+            }
+        } catch(IOException){}
+    }
+    private sealed class LoopbackFactory:ISmtpSessionFactory {public ISmtpSession Create(Action progress)=>new LoopbackSession(progress);}
+    private sealed class LoopbackSession:ISmtpSession
+    {
+        private readonly SmtpResponseBudget budget;
+        private readonly MailKit.Net.Smtp.SmtpClient client;
+        public LoopbackSession(Action progress){budget=new(progress);client=new(budget){Timeout=5000};}
+        public Task ConnectAsync(SmtpSettings settings,string tls,CancellationToken ct)=>client.ConnectAsync(settings.Host,settings.Port,MailKit.Security.SecureSocketOptions.None,ct);
+        public Task AuthenticateAsync(SmtpSettings settings,CancellationToken ct)=>MailKitSmtpSession.AuthenticateAsync(client,budget,settings,ct);
+        public async Task SendAsync(MimeKit.MimeMessage message,CancellationToken ct)=>await client.SendAsync(message,ct);
+        public void Dispose()=>client.Dispose();
     }
     private sealed class CountingFactory:ISmtpSessionFactory
     {
