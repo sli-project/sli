@@ -47,6 +47,7 @@ public sealed class EntityReadEndpointTests
         public JsonArray? DirectoryRows { get; set; }
         public JsonArray? CountsRows { get; set; }
         public JsonArray? EntityRows { get; set; }
+        public string? DirectoryType { get; set; }
         public bool Computer { get; set; }
         public int EventCode = 4624;
         public bool Interpretation;
@@ -59,7 +60,9 @@ public sealed class EntityReadEndpointTests
             if (HistoryUnavailable) throw new Sli.Server.Storage.Lifecycle.LifecycleBlocked("entity_history_readback_mismatch");
             JsonArray result;
             if (sql.Contains("resolve_entity_identity_v2(@id) limit 1", StringComparison.Ordinal))
-                result = Convert.ToInt64(args["id"]) == 99 ? new() : Computer
+                result = Convert.ToInt64(args["id"]) == 99 ? new() : DirectoryType != null
+                    ? new JsonArray(new JsonObject { ["id"] = 1, ["entity_type"] = DirectoryType, ["domain_id"] = 1 })
+                    : Computer
                     ? Rows("""[{"id":1,"entity_type":"ad_computer","domain_id":1,"server_id":2}]""")
                     : Rows("""[{"id":1,"entity_type":"account","domain_id":1,"server_id":2}]""");
             else if (sql.StartsWith("select domain_id,natural_keys from", StringComparison.Ordinal)) result = KeyRows;
@@ -192,10 +195,44 @@ public sealed class EntityReadEndpointTests
         Assert.Contains(@"coalesce(entity.display_name,'') !~ '\$(?:@|$)'", store.Reads[0].Sql, StringComparison.Ordinal);
     }
     // Parity vectors from tests/access/test_object_ad_relations_v4.py, at the SQL-store boundary.
+    [Fact]
+    public async Task Members_validate_scope_type_permission_and_cursor_after_preflight()
+    {
+        const string path = "https://localhost/api/v1/objects/entity/1?view=members";
+        var ct = TestContext.Current.CancellationToken;
+        var store = new Store { DirectoryType = "ad_group" };
+        using var denied = await Host(store, Facts(["objects.view"]));
+        using var restricted = denied.GetTestClient();
+        using var forbidden = await restricted.GetAsync(path, ct);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        Assert.Contains("objects.groups", await forbidden.Content.ReadAsStringAsync(ct));
+        using var scoped = await Host(store, Facts(deny: """{"capability_key":"objects.view","effect":"deny","scope_json":{"kind":"domain","ids":[1]}}"""));
+        using var scopedClient = scoped.GetTestClient();
+        using var hidden = await scopedClient.GetAsync(path, ct);
+        using var missing = await scopedClient.GetAsync(path.Replace("/1?", "/99?"), ct);
+        Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+        Assert.Equal(await missing.Content.ReadAsStringAsync(ct), await hidden.Content.ReadAsStringAsync(ct));
+        using var host = await Host(store);
+        using var client = host.GetTestClient();
+        using var invalid = await client.GetAsync(path + "&cursor=bad", ct);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Contains("invalid_entity_cursor", await invalid.Content.ReadAsStringAsync(ct));
+        store.DirectoryType = "ad_user";
+        using var user = await client.GetAsync(path, ct);
+        Assert.Equal(HttpStatusCode.BadRequest, user.StatusCode);
+        Assert.Contains("invalid_entity_view", await user.Content.ReadAsStringAsync(ct));
+        store.DirectoryType = null;
+        store.DirectoryRows = new JsonArray(AdRelation("directory_group_graph", 11, "Team"));
+        var legacy = JsonNode.Parse(await client.GetStringAsync("https://localhost/api/v1/entities/1", ct))!;
+        Assert.False(legacy["ad_context"]!.AsObject().ContainsKey("members_total"));
+        var row = Assert.Single(legacy["ad_context"]!["items"]!.AsArray())!.AsObject();
+        Assert.False(row.ContainsKey("relation_direction"));
+    }
+
     static JsonObject AdRelation(string section, int groupId, string name) => new()
     {
         ["context_evidence_id"] = groupId, ["context_kind"] = "relation", ["source_section"] = section,
-        ["related_entity_id"] = groupId, ["related_display_name"] = name,
+        ["relation_direction"] = "member_of", ["related_entity_id"] = groupId, ["related_display_name"] = name,
         ["valid_to_utc"] = null, ["observed_at_utc"] = "2026-10-02T12:00:00Z",
         ["attributes_json"] = new JsonObject { ["source_section"] = section, ["membership_type"] = "direct", ["record_key"] = "k" }
     };

@@ -213,7 +213,9 @@ public sealed partial class EntityReader(IEntityReadStore store, EntityDirectory
         }
         if (view is null or "directory")
         {
-            try { context = await directory.ReadAsync(id, ct, preflight["directory_account"] is null); }
+            bool groupDirectory = objectFacade && view == "directory" && Text(item, "type") is "ad_group" or "group";
+            try { context = await directory.ReadAsync(id, ct, preflight["directory_account"] is null, groupDirectory,
+                groupDirectory ? EntityDirectoryReader.MemberAccess(caps, preflight) : null); }
             catch (Exception ex) when ((TimedOut(ex) && !ct.IsCancellationRequested) || ex is InvalidOperationException { Message: "plugin_update_draining" or "plugin_not_installed" })
             { context = new() { ["entity_id"] = id, ["resolution"] = "temporarily_unavailable", ["items"] = new JsonArray(), ["returned_count"] = 0, ["bounded"] = true }; contextState = "temporarily_unavailable"; }
             context = EntityDirectoryReader.Project(context, caps, preflight, objectFacade);

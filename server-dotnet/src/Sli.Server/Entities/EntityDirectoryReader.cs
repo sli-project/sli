@@ -18,7 +18,7 @@ public sealed class EntityDirectoryReader(IEntityReadStore store, IHostEnvironme
                null::bigint as related_entity_id, null::text as related_display_name,
                version.valid_from_utc, version.valid_to_utc,
                version.last_observed_at_utc, version.current,
-               version.source_section, version.attributes_json
+               version.source_section, version.attributes_json, null::text as relation_direction
         from (
             select *, (valid_to_utc is null) as current
             from ad_context_entity_versions where entity_id=@id
@@ -50,10 +50,11 @@ public sealed class EntityDirectoryReader(IEntityReadStore store, IHostEnvironme
                case when relation.source_entity_id=@id then target_entity.display_name else source_entity.display_name end as related_display_name,
                relation.valid_from_utc, relation.valid_to_utc,
                relation.last_observed_at_utc, relation.current,
-               relation.source_section, relation.attributes_json
+               relation.source_section, relation.attributes_json,
+               case when relation.source_entity_id=@id then 'member_of' else 'member' end as relation_direction
         from (
             select *, (valid_to_utc is null) as current
-            from ad_context_relation_versions where source_entity_id=@id or target_entity_id=@id
+            from ad_context_relation_versions where source_entity_id=@id or (not @parents and target_entity_id=@id)
             order by (valid_to_utc is null) desc, last_observed_at_utc desc offset 0
         ) relation
         join lateral (
@@ -78,37 +79,136 @@ public sealed class EntityDirectoryReader(IEntityReadStore store, IHostEnvironme
         limit @limit
         
         """;
-    public async Task<JsonObject> ReadAsync(int id, CancellationToken ct, bool allowAlias = true)
+    public async Task<JsonObject> ReadAsync(int id, CancellationToken ct, bool allowAlias = true, bool groupDirectory = false, bool? memberAccess = null)
     {
-        if (!new FileAuditHookAdmission(host).Present("sli.ad")) throw new InvalidOperationException("plugin_not_installed");
-        using var admission = AgentAssignmentPluginAdmission.Enter("sli.ad", Environment.GetEnvironmentVariable("SLI_PLUGIN_RUNTIME_DIR"), Environment.GetEnvironmentVariable("SLI_PLUGIN_LOCK_DIR"));
+        using var admission = Enter();
+        if (groupDirectory)
+        {
+            var (resolved, resolution) = await ResolveGroup(id, ct);
+            var result = await Context(resolved, ct, true);
+            result["entity_id"] = id;
+            result["resolution"] = resolution;
+            if (resolution is "shared_entity_id" or "exact_alias") result["ad_context_entity_id"] = resolved;
+            result["members_total"] = memberAccess is bool privileged ? await Total(resolved, privileged, ct) : null;
+            return result;
+        }
         var direct = await Context(id, ct);
         if (((JsonArray)direct["items"]!).Count > 0) { direct["ad_context_entity_id"] = id; direct["resolution"] = "shared_entity_id"; return direct; }
         if (!allowAlias) return direct;
+        var (contextId, reason) = await Alias(id, ct);
+        if (reason != "exact_alias") return new() { ["entity_id"] = id, ["resolution"] = reason, ["items"] = new JsonArray(), ["returned_count"] = 0, ["bounded"] = true };
+        var context = await Context(contextId, ct);
+        context["entity_id"] = id; context["ad_context_entity_id"] = contextId; context["resolution"] = reason;
+        return context;
+    }
+
+    IDisposable Enter()
+    {
+        if (!new FileAuditHookAdmission(host).Present("sli.ad")) throw new InvalidOperationException("plugin_not_installed");
+        return AgentAssignmentPluginAdmission.Enter("sli.ad", Environment.GetEnvironmentVariable("SLI_PLUGIN_RUNTIME_DIR"), Environment.GetEnvironmentVariable("SLI_PLUGIN_LOCK_DIR"));
+    }
+
+    async Task<(int Id, string Resolution)> ResolveGroup(int id, CancellationToken ct)
+    {
+        var direct = await store.ReadAsync("""
+            select 1 where exists (select from ad_context_entity_versions where entity_id=@id)
+                or exists (select from ad_context_relation_versions where source_entity_id=@id or target_entity_id=@id)
+            """, new Dictionary<string, object> { ["id"] = id }, 3, ct);
+        return direct.Count > 0 ? (id, "shared_entity_id") : await Alias(id, ct);
+    }
+
+    async Task<(int Id, string Resolution)> Alias(int id, CancellationToken ct)
+    {
         var runtime = (await store.ReadAsync("""
             select entity.id,entity.domain_id,entity.natural_key,entity.display_name,details.attributes_json
             from entities_v2 entity left join entity_details_v2 details on details.entity_id=entity.id where entity.id=@id limit 1
             """, new Dictionary<string, object> { ["id"] = id }, 3, ct)).OfType<JsonObject>().FirstOrDefault();
-        JsonObject Empty(string resolution) => new() { ["entity_id"] = id, ["resolution"] = resolution, ["items"] = new JsonArray(), ["returned_count"] = 0, ["bounded"] = true };
-        if (runtime is null) return Empty("not_found");
+        if (runtime is null) return (id, "not_found");
         var aliases = new List<(string Kind, string Value)>();
         string sid = runtime["attributes_json"]?["sid"]?.ToString().Trim() ?? "";
         if (sid.Length > 0) aliases.Add(("object_sid", sid));
         foreach (var value in new[] { EntityReader.Text(runtime, "display_name").Split('\\').Last().Trim(), EntityReader.Text(runtime, "natural_key").Split(':').Last().Trim() })
             if (value.Length > 0 && !aliases.Any(a => a.Kind == "sam_account_name" && a.Value.Equals(value, StringComparison.OrdinalIgnoreCase))) aliases.Add(("sam_account_name", value));
-        if (runtime["domain_id"] is null || aliases.Count == 0) return Empty("no_exact_alias");
+        if (runtime["domain_id"] is null || aliases.Count == 0) return (id, "no_exact_alias");
         var args = new Dictionary<string, object> { ["domain"] = EntityReader.Number(runtime, "domain_id") };
         var terms = new List<string>();
         for (int i = 0; i < aliases.Count; i++) { terms.Add($"(alias_type=@kind{i} and normalized_value=lower(@value{i}))"); args[$"kind{i}"] = aliases[i].Kind; args[$"value{i}"] = aliases[i].Value; }
         var resolved = await store.ReadAsync($"select distinct entity_id from ad_context_entity_aliases where domain_id=@domain and ({string.Join(" or ", terms)}) order by entity_id limit 2", args, 3, ct);
-        if (resolved.Count != 1) return Empty(resolved.Count == 0 ? "not_observed" : "ambiguous");
+        if (resolved.Count != 1) return (id, resolved.Count == 0 ? "not_observed" : "ambiguous");
         int contextId = checked((int)EntityReader.Number((JsonObject)resolved[0]!, "entity_id"));
-        var context = await Context(contextId, ct); context["entity_id"] = id; context["ad_context_entity_id"] = contextId; context["resolution"] = "exact_alias";
-        return context;
+        return (contextId, "exact_alias");
     }
-    async Task<JsonObject> Context(int id, CancellationToken ct)
+
+    internal static bool? MemberAccess(CapabilityDecisionSet caps, JsonObject entity)
     {
-        var rows = await store.ReadAsync(ContextSql, new Dictionary<string, object> { ["id"] = id, ["limit"] = 50 }, 5, ct);
+        bool Allows(string key) => EntityReader.Allows(caps, key, entity);
+        if (Allows("field.privilege") && Allows("objects.privileges")) return true;
+        return Allows("objects.groups") ? false : null;
+    }
+
+    const string VisibleMembers = """
+        from ad_context_relation_versions
+        where target_entity_id=@id and valid_to_utc is null and relation_kind='member_of'
+          and (@privileged or source_section <> 'privileged_membership')
+        """;
+
+    async Task<long> Total(int id, bool privileged, CancellationToken ct)
+    {
+        var rows = await store.ReadAsync("select count(distinct source_entity_id) as total " + VisibleMembers,
+            new Dictionary<string, object> { ["id"] = id, ["privileged"] = privileged }, 5, ct);
+        return EntityReader.Number(rows[0]!.AsObject(), "total");
+    }
+
+    internal async Task<JsonObject> Members(JsonObject entity, CapabilityDecisionSet caps, string? cursor, CancellationToken ct)
+    {
+        bool privileged = MemberAccess(caps, entity) ?? throw new UnauthorizedAccessException();
+        long after = 0;
+        if (cursor is not null && (!long.TryParse(cursor, System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out after) || after <= 0))
+            throw new EntityInputException("invalid_entity_cursor");
+        using var admission = Enter();
+        var (id, _) = await ResolveGroup(checked((int)EntityReader.Number(entity, "id")), ct);
+        var args = new Dictionary<string, object> { ["id"] = id, ["privileged"] = privileged, ["after"] = after };
+        // A relation reference keeps both restricted sort fields out of the cursor.
+        string boundary = "";
+        if (after > 0)
+        {
+            var anchor = await store.ReadAsync("select source_entity_id " + VisibleMembers + " and id=@after", args, 5, ct);
+            if (anchor.Count != 1) throw new EntityInputException("invalid_entity_cursor");
+            args["anchor"] = EntityReader.Number(anchor[0]!.AsObject(), "source_entity_id");
+            boundary = "where (lower(e.display_name), e.id) > (select lower(display_name), id from entities_v2 where id=@anchor)";
+        }
+        var rows = await store.ReadAsync($$"""
+            with visible as (
+                select source_entity_id, id, last_observed_at_utc,
+                       coalesce(attributes_json#>>'{attributes,membership_type}',attributes_json->>'membership_type') as membership_type
+                {{VisibleMembers}}
+            ), members as (
+                select distinct on (source_entity_id) * from visible
+                order by source_entity_id, (membership_type='direct') desc nulls last, last_observed_at_utc desc, id desc
+            )
+            select e.id as entity_id, t.value as entity_type, e.display_name, m.membership_type, m.last_observed_at_utc, m.id as cursor_id
+            from members m join entities_v2 e on e.id=m.source_entity_id
+            join storage_v2_entity_type t on t.id=e.entity_type_id
+            {{boundary}}
+            order by lower(e.display_name), e.id limit 101
+            """, args, 5, ct);
+        string? next = null;
+        if (rows.Count > 100) { rows.RemoveAt(100); next = rows[99]!["cursor_id"]!.ToString(); }
+        bool technical = EntityReader.Allows(caps, "field.technical", entity);
+        bool identity = EntityReader.Allows(caps, "field.identity_basic", entity);
+        foreach (var row in rows.OfType<JsonObject>())
+        {
+            row.Remove("cursor_id");
+            if (!technical) row.Remove("entity_id");
+            if (!identity) row.Remove("display_name");
+        }
+        return new() { ["total"] = await Total(id, privileged, ct), ["items"] = rows, ["next_cursor"] = next };
+    }
+
+    async Task<JsonObject> Context(int id, CancellationToken ct, bool parents = false)
+    {
+        var rows = await store.ReadAsync(ContextSql, new Dictionary<string, object> { ["id"] = id, ["limit"] = 50, ["parents"] = parents }, 5, ct);
         foreach (var row in rows.OfType<JsonObject>())
         {
             row["attributes"] = row["attributes_json"] is JsonObject attrs ? attrs.DeepClone() : new JsonObject();
@@ -131,7 +231,7 @@ public sealed class EntityDirectoryReader(IEntityReadStore store, IHostEnvironme
     internal static JsonObject Project(JsonObject context, CapabilityDecisionSet caps, JsonObject entity, bool facade)
     {
         bool Allows(string key) => EntityReader.Allows(caps, key, entity);
-        bool privilege = Allows("field.privilege") && Allows("objects.privileges");
+        bool privilege = MemberAccess(caps, entity) == true;
         bool relations = privilege || facade && Allows("objects.groups");
         var result = (JsonObject)context.DeepClone(); var items = new JsonArray();
         foreach (var source in ((JsonArray)context["items"]!).OfType<JsonObject>())
@@ -161,7 +261,7 @@ public sealed class EntityDirectoryReader(IEntityReadStore store, IHostEnvironme
                 if (!result.ContainsKey(key)) result[key] = null;
             foreach (var item in items.OfType<JsonObject>())
             {
-                item.Remove("last_observed_at_utc"); item.Remove("relation_class");
+                item.Remove("last_observed_at_utc"); item.Remove("relation_class"); item.Remove("relation_direction");
                 foreach (string key in new[] { "context_evidence_id", "source_run_id", "observed_at_utc", "integrity_sha256", "subject_entity_id", "subject_display_name", "related_entity_id", "related_display_name", "valid_from_utc", "valid_to_utc" })
                     if (!item.ContainsKey(key)) item[key] = null;
                 if (!item.ContainsKey("source_section")) item["source_section"] = "";

@@ -9,7 +9,7 @@ import { browserTimeZone, formatDateTime } from "../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../shared/format";
 import { AccountWatch } from "./account-watch";
 import { entityProfileValue, shortEntityProfile } from "./entity-profile";
-import { groupMembershipRowsView } from "./entity-ad-relations";
+import { groupMembershipRowsView, membershipTypeLabel } from "./entity-ad-relations";
 import { eventEvidenceHref, exactNavigationId } from "./event-presentation";
 import { withReturnTo } from "./report-v2/legacy";
 import { objectTypeLabel } from "./report-labels";
@@ -33,6 +33,38 @@ function AttentionTable({ rows, format }: { rows: AttentionRow[]; format: (value
     { key: "title", label: t("entities.card.attentionItem"), render: (row) => row.href ? <a href={row.href}>{row.title}</a> : row.title },
     { key: "time", label: t("entities.section.events.colTime"), render: (row) => format(row.time) },
   ]}/>;
+}
+
+function GroupMembers({ id, location, format }: { id: string; location: string; format: (value: string) => string }) {
+  const query = useInfiniteQuery({
+    queryKey: ["entity-group-members", id],
+    queryFn: ({ pageParam, signal }) => api.groupMembers(id, pageParam, signal),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+    retry: false,
+  });
+  if (query.isPending) return <StateView state="loading"/>;
+  if (query.error instanceof ApiResponseError && query.error.status === 403) return <StateView state="denied"/>;
+  if (!query.data) return <StateView state="error" detail={t("entities.card.membersError")} onRetry={() => void query.refetch()}/>;
+  const rows = query.data.pages.flatMap((page) => page.items).map((member, index) => ({
+    key: String(index),
+    id: exactNavigationId(member.entity_id, "entity_id"),
+    name: member.display_name || EMPTY_VALUE,
+    membershipType: membershipTypeLabel(member.membership_type),
+    observedAt: format(member.last_observed_at_utc),
+  }));
+  if (!rows.length) return <p>{t("entities.card.noMembers")}</p>;
+  return <><DataTable caption={t("entities.card.members")} rows={rows} rowKey={(row) => row.key}
+    hasMore={query.hasNextPage} loadingMore={query.isFetchingNextPage} onLoadMore={() => void query.fetchNextPage()}
+    columns={[
+      { key: "name", label: t("entities.card.member"), render: (row) => row.id
+        ? <a href={withReturnTo(`/app/entities/${row.id}`, location)}>{row.name}</a> : row.name },
+      { key: "membershipType", label: t("entities.section.groups.colMembershipType") },
+      { key: "observedAt", label: t("entities.section.groups.colObserved") },
+    ]}/>
+    {query.isError ? <div role="alert">{t("entities.card.membersError")} <Button
+      onClick={() => void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())}>{t("state.retry")}</Button></div> : null}
+  </>;
 }
 
 function EntityEvents({ data, bounds, zone, returnTo }: {
@@ -164,18 +196,21 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
   const showImportant = noAttention || attention.length > 0
     || allowInventory && (checks.isLoading || checks.isError || checks.data?.state === "error" || checks.data?.state === "denied")
     || allowProblems && (open.query.isLoading || open.query.isError || open.query.data?.state === "error");
+  const isGroup = entity.type === "ad_group" || entity.type === "group";
+  const members = isGroup && object?.tabs.some((tab) => tab.available && (tab.id === "groups" || tab.id === "privileges"));
   const items = [
-    ...(showImportant ? [{ key: "important", label: t("entities.card.important") }] : []),
+    ...(!isGroup && showImportant ? [{ key: "important", label: t("entities.card.important") }] : []),
     { key: "properties", label: t("entities.card.properties") },
     ...(scope && user && allowInventory ? [{ key: "activity", label: t("reports.ad.users.card.activity") }] : []),
-    ...((privileges || object?.tabs.some((tab) => tab.id === "groups" && tab.available))
+    ...(members ? [{ key: "members", label: t("entities.card.members") }] : []),
+    ...((members || privileges || object?.tabs.some((tab) => tab.id === "groups" && tab.available))
       ? [{ key: "groups", label: t("entities.card.groups") }] : []),
     { key: "events", label: t("entities.tab.events") },
   ];
   const active = items.some((item) => item.key === wanted) ? wanted : items[0].key;
   const groups = groupMembershipRowsView((object?.directory_context.items ?? []).filter((row) => row.current !== false), format);
   const groupCount = groups.length || (Array.isArray(card.data?.direct_memberships) ? card.data.direct_memberships.length : null);
-  const profile = shortEntityProfile(entity.type, fields, name).selected
+  const profile = shortEntityProfile(entity.type, fields, name, object?.directory_context.members_total).selected
     .filter((field) => field.key !== "last_logon")
     .filter((field) => !user || !["display_name", "enabled", "locked", "groups_count"].includes(field.key) && (field.key !== "sam_account_name" || !login))
     .map((field) => ({ label: field.label, value: user && ["department", "title"].includes(field.key)
@@ -233,10 +268,11 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
         {user ? <UserRawData row={accountRaw}/> : null}
         {directoryUser && entity.watchable ? <AccountWatch key={entity.id} entityId={entity.id} accountName={login ?? name}/> : null}
       </> : null}
+      {active === "members" ? <GroupMembers id={String(entity.id)} location={location} format={format}/> : null}
       {active === "groups" ? <>{privileges && card.data ? <UserPrivileges row={card.data} showMemberships={groups.length === 0}/> : null}{groups.length ? <DataTable caption={t("entities.card.groups")} rows={groups} showFooter={false}
         rowKey={(row) => `${row.entityId ?? row.groupName}:${row.membershipType}`} columns={[
           { key: "groupName", label: t("entities.section.groups.colGroupObject"), render: (row) => {
-            if (!user) return row.groupName;
+            if (!user && !isGroup) return row.groupName;
             const group = userDisplayText(row.groupName);
             const groupId = exactNavigationId(row.entityId, "entity_id");
             return group && groupId ? <a href={withReturnTo(`/app/entities/${groupId}`, location)}>{group}</a> : group;

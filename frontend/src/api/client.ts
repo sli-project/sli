@@ -1115,12 +1115,18 @@ export type VpnConnectionsReport = {
   branches?: Record<string, unknown>;
 };
 
+export type GroupMembersPage = {
+  total: number;
+  items: Array<{ entity_id?: number | string; entity_type: string; display_name?: string; membership_type: string | null; last_observed_at_utc: string }>;
+  next_cursor: string | null;
+};
+
 export type V4ObjectDetail = {
   api_version: "v4"; state: string;
   object: { object_type: string; object_id: string; display_name?: string | null; natural_key?: string | null; first_seen_utc?: string | null; last_seen_utc?: string | null; latest_state?: Record<string, unknown> | null };
   identity_links: Array<Record<string, unknown>>; identity_contract: string;
   tabs: Array<{ id: string; label: string; available: boolean }>;
-  current_states: Array<Record<string, unknown>>; directory_context: { resolution?: string; items?: Array<Record<string, unknown>> };
+  current_states: Array<Record<string, unknown>>; directory_context: { members_total?: number | null; resolution?: string; items?: Array<Record<string, unknown>> };
   findings: Array<Record<string, unknown>>;
   events: Array<Record<string, unknown>>; events_state: "available" | "temporarily_unavailable" | "forbidden"; has_more_events: boolean; actions: string[];
   provenance: Array<{ source: string; observed_at_utc?: string | null; freshness: string }>;
@@ -2663,6 +2669,11 @@ export const api = {
   setSetupDomainControllerEnabled: (hostname: string, enabled: boolean) => requestMutation<{ item: { hostname: string; enabled: boolean; previous_enabled: boolean } }>(`/api/v1/setup/domain-controllers/${encodeURIComponent(hostname)}`, "POST", { enabled }),
   updatePlatformSetting: (key: string, value: string) => requestMutation<{ item: PlatformSetting }>(`/api/v1/platform-settings/${encodeURIComponent(key)}`, "POST", { value }),
   v4Objects: (params = new URLSearchParams(), signal?: AbortSignal) => request<{ api_version: "v4"; query: string; object_type?: string | null; state: string; items: V4ObjectItem[]; has_more: boolean; scope_filtered?: boolean; limits: Record<string, unknown> }>(`/api/v1/objects?${params.toString()}`, signal),
+  groupMembers: (id: string, cursor: string | null, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ view: "members" });
+    if (cursor) params.set("cursor", cursor);
+    return request<GroupMembersPage>(`/api/v1/objects/entity/${encodeURIComponent(id)}?${params}`, signal);
+  },
   v4Object: (objectType: string, objectId: string, directoryOnly = false) => request<V4ObjectDetail>(`/api/v1/objects/${encodeURIComponent(objectType)}/${encodeURIComponent(objectId)}${directoryOnly ? "?view=directory" : ""}`),
   v4Datasets: () => request<{ api_version: "v4"; items: V4Dataset[]; arbitrary_sql_allowed: false }>("/api/v1/reports/datasets"),
   v4ReportDefinitions: () => request<{ api_version: "v4"; items: V4ReportDefinition[]; limit: number; total_count: string }>("/api/v1/reports/definitions?limit=200"),
