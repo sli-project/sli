@@ -7,6 +7,26 @@ namespace Sli.Server.Tests.Ad;
 
 public sealed class AdInventoryTests
 {
+    [Fact]
+    public void Missing_services_keep_only_an_observed_previous_fact()
+    {
+        var dc = HealthEntity(1, "ad_computer", "dc01.example.test", new()
+        {
+            ["infrastructure_role"] = "domain_controller", ["services_state"] = "not_collected",
+        });
+        var history = new Dictionary<(long, string, string), JsonObject>();
+        Assert.Empty(AdInfrastructure.Compose([dc], new(), history: history));
+        history[(1, "domain_health", "services_state")] = new()
+        {
+            ["previous_json"] = "\"passed\"", ["previous_at_utc"] = "2026-12-21T09:05:00Z",
+        };
+        var row = Assert.Single(AdInfrastructure.Compose([dc], new(), history: history));
+        Assert.Equal("not_evaluated", row.Text("qualification"));
+        Assert.Equal("passed", row.Text("actual_value"));
+        Assert.Equal("2026-12-21T09:05:00Z", row.Text("observed_at_utc"));
+        Assert.Contains("2026-12-21T09:05:00Z", AdInfrastructure.CsvControls(new JsonArray(row)));
+    }
+
     [Fact] public void User_rows_keep_known_observations_separate_from_unavailable_facts()
     {
         using var stream=typeof(AdInventoryTests).Assembly.GetManifestResourceStream("Sli.Server.Tests.Ad.inventory-reference.json")!;

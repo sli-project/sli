@@ -65,15 +65,6 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         {
             "controls" when request.Action == "detail" => await AdParameterHistory.DetailAsync(db, request, ct),
             "parameter_changes"=>await AdParameterHistory.ChangesAsync(db,request,ct),
-            "ntlm_events" when fields(["identity_basic", "technical", "security"]) => await AdNtlmEvents.ReadAsync(db, request, configuration, ct),
-            "ntlm_events" => throw new AdAccessException("report_field_categories_not_allowed"),
-            "replication_events" => await AdReplicationEvents.ReadAsync(db, request, configuration, ct),
-            "dpapi_activity" when fields(["security"]) && request.Action != "export" => await AdDpapiActivity.ReadAsync(db, request, configuration, ct),
-            "dpapi_activity" => throw new AdAccessException("report_field_categories_not_allowed"),
-            "ldap_audit" => await AdLdapAuditEvents.ReadAsync(db, request, configuration, ct),
-            "spn_collisions"=>await AdInfrastructureExtras.SpnAsync(db,request,ct),
-            "privileged_changes"=>await AdInfrastructureExtras.PrivilegedAsync(db,request,ct),
-            "changes"=>await AdSnapshotHistory.ReadAsync(db,request,configuration,ct),
             _=>await Infrastructure(db,request,ct)
         };
         else if (request.Key == "ad.new-logon-pairs") result = await AdLogonPairs.ReadAsync(db, request, configuration, ct);
@@ -100,7 +91,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
     {
         var result = Result(request.Key, "empty", coverage: Coverage([]));
         result["filtered_count"] = 0;
-        if (request.Tab is "changes" or "replication_events" or "ldap_audit" or "ntlm_events" or "dpapi_activity") result["collections"]![request.Tab] = new JsonArray();
+        if (request.Tab == "changes") result["collections"]![request.Tab] = new JsonArray();
         return result;
     }
     internal static async Task<List<JsonObject>> Snapshots(NpgsqlConnection db, string family, long[] domains, CancellationToken ct,
@@ -542,11 +533,6 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         join storage_v2_entity_type entity_type on entity_type.id=computer.entity_type_id where finding.entity_id=any($1) and entity_type.value='ad_computer'
         order by finding.last_seen_utc desc,finding.id desc limit 201
         """;
-    internal const string AdInfrastructureSemanticSql = $"""
-        select distinct finding.id as finding_id,finding.entity_id,finding.title,finding.severity,finding.status,finding.summary,finding.why_it_matters,finding.recommended_action,finding.last_seen_utc
-        from ({Problems.ProblemRepository.OpenObjectFindings}) finding where finding.entity_id=any($1)
-        order by finding.last_seen_utc desc,finding.id desc limit 201
-        """;
     internal const string AdUsersSemanticSql = $"""
         select entity_id,count(distinct id) as finding_count from ({Problems.ProblemRepository.OpenObjectFindings}) finding
         where entity_id=any($1) group by entity_id
@@ -574,8 +560,24 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         int? days = setting is null ? null : int.Parse(
             InstallationSettings.Normalize(InstallationSettings.AdPasswordMaxAgeKey, setting.Text("value")!), CultureInfo.InvariantCulture);
         var observations = rows.Take(5000).ToArray();
-        var controls = AdInfrastructure.Compose(observations, request.Params, days);
-        var allControls=AdInfrastructure.Compose(observations,Obj(new{view=request.Params.Text("view")??"overview"}),days);
+        var previous = await AdJson.ReadAsync(db, """
+            select distinct on (v.entity_id,v.source_section,f.key)
+                v.entity_id,v.source_section,f.key as field,f.value::text as previous_json,
+                v.last_observed_at_utc as previous_at_utc
+            from ad_context_entity_versions v
+            join ad_context_runs r on r.run_id=v.source_run_id and r.status='completed'
+            cross join lateral jsonb_each(v.attributes_json::jsonb->'attributes') f
+            where v.entity_id=any($1) and v.valid_to_utc is not null
+              and v.last_observed_at_utc >= now()-interval '31 days'
+              and v.source_section in ('domain_health','domain_posture') and f.key=any($2)
+              and jsonb_typeof(f.value) in ('string','number','boolean')
+              and lower(f.value #>> '{}') not in ('','unknown','unavailable','timeout','not_collected','not_evaluated','partial','—')
+            order by v.entity_id,v.source_section,f.key,v.last_observed_at_utc desc
+            """, ct, observations.Select(o => (long)o.Int("entity_id")).Distinct().ToArray(),
+                AdInfrastructure.ControlTemplates().Select(c => c.Field).Distinct().ToArray());
+        var history = previous.ToDictionary(r => (r.Int("entity_id"), r.Text("source_section")!, r.Text("field")!));
+        var controls = AdInfrastructure.Compose(observations, request.Params, days, history: history);
+        var allControls=AdInfrastructure.Compose(observations,Obj(new{view=request.Params.Text("view")??"overview"}),days,history: history);
         if (request.Tab == "controls" && request.Action == "view" && request.Params.Text("include_previous") == "true")
             await AdParameterHistory.AddPreviousAsync(db, request, controls, ct);
         var coverageRows=await AdJson.ReadAsync(db,"""
@@ -594,12 +596,6 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         result["filtered_count"]=controls.Count;
         result["metrics"]=Array(new[]{("failed","Не пройдено","danger"),("not_evaluated","Не оценено","warning"),("policy_not_defined","Требование не задано","neutral"),("passed","Пройдено","success")}.Select(p=>Obj(new{key=p.Item1,label=p.Item2,value=allControls.Count(r=>r.Text("qualification")==p.Item1),tone=allControls.Any(r=>r.Text("qualification")==p.Item1)?p.Item3:"neutral",filter=new{qualification=p.Item1}})));
         result["limitations"]=AdInfrastructure.Limitations(coverage);
-        if(request.Tab=="semantic")
-        {
-            var semanticEntities=rows.Take(5000).ToArray();long[] semanticIds=AdInfrastructure.SemanticEntityIds(semanticEntities,request.Params);
-            var semantic=await AdJson.ReadAsync(db,AdInfrastructureSemanticSql,ct,semanticIds);
-            result["collections"]!["semantic"]=AdInfrastructure.SemanticRows(semantic,semanticEntities,request.Params);
-        }
         return result;
     }
 }
