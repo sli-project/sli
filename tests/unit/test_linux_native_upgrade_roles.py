@@ -77,6 +77,10 @@ def test_legacy_coordinator_configures_new_worker_without_ledger_change(monkeypa
     monkeypatch.setattr(runtime.subprocess, 'run', systemctl)
     monkeypatch.setattr(runtime.clickhouse, 'configured_mode', lambda root=None: 'native')
     monkeypatch.setattr(runtime, 'release_rendered_unit', lambda *a, saved_directory='units': None)
+    state = tmp_path / 'state'  # every upgrade starts from an accepted release
+    state.mkdir()
+    (state / 'installed.json').write_text('{}')
+    monkeypatch.setattr(runtime, 'STATE', state)
     monkeypatch.setattr(runtime, 'configuration', lambda: {
         'schema_version': 1, 'profiles': ['light'], 'radius_pilot': False,
         'bind': '192.0.2.1', 'health_url': 'https://192.0.2.1:8443/api/health/ready'})

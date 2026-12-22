@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -905,11 +905,12 @@ def configure(release, *, operation_locked=False):
         # Do not declare a partially accepted install reusable. No automatic destructive retry.
         try:
             if writers_configured:
-                if schedule is None:
-                    command(["systemctl", "disable", "--now", BACKUP_TIMER])
-                else:
-                    command(["systemctl", "stop", BACKUP_TIMER])
-                command(["systemctl", "stop", "sli-backup.service", "sli-backup-drill.service"], timeout=600)
+                for argv in (["disable", "--now", BACKUP_TIMER] if schedule is None else ["stop", BACKUP_TIMER],
+                             ["stop", "sli-backup.service"], ["stop", "sli-backup-drill.service"]):
+                    # A first start can fail before these units exist. Cleanup must
+                    # still stop the writers and must not replace the original error.
+                    with suppress(RuntimeError, subprocess.TimeoutExpired):
+                        command(["systemctl", *argv], timeout=600)
                 runtime.stop_writers()
         finally:
             atomic(STATE / "package-install.json", dict(receipt_base, **preparation, status="failed"))

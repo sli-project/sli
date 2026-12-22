@@ -734,6 +734,9 @@ def test_configure_retires_legacy_writers_before_reload_without_starting(config,
     monkeypatch.setattr(native.subprocess, "run", lambda argv, **kw: calls.append(argv))
     monkeypatch.setattr(native, "systemd", lambda service, **kw: {
         "LoadState": "loaded", "ActiveState": "inactive", "MainPID": "0", "ControlGroup": ""})
+    monkeypatch.setattr(native, "STATE", tmp_path / "state")
+    native.STATE.mkdir()
+    (native.STATE / "installed.json").write_text("{}")  # an upgrade of an accepted release
     timer = "/usr/lib/systemd/system/sli-backup.timer"
     if timer_installed:
         machine.path(timer).parent.mkdir(parents=True, exist_ok=True)

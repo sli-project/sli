@@ -889,3 +889,35 @@ def test_s5_restore_real_postgres_before_payload_retention(tmp_path, monkeypatch
     # the source in place or silently migrate the recovered schema to 351.
     assert execute(source, "select max(version) from schema_migrations;") == "351"
     assert execute(source, "select count(*) from sli_agent_packet_inbox where packet is null;") == "1"
+
+
+def test_fresh_install_leaves_backup_units_to_the_backup_configuration(runtime_host, monkeypatch):
+    """The two configure steps share files, and Host.write refuses a differing one."""
+    from deploy.linux import backup_policy, native_backup
+
+    system = runtime_host
+    monkeypatch.setattr(runtime, "STATE", system.root / "state")  # no accepted release yet
+    write = system.machine.write
+
+    def refusing_write(name, body, mode=0o644):
+        path = system.machine.path(name)
+        if path.exists() and path.read_text(encoding="utf-8") != body:
+            raise host.configuration_conflict(str(name))
+        write(name, body, mode)
+
+    system.machine.write = refusing_write
+    system.machine.require_backup_mount = lambda: None
+    system.machine.backup_space_estimate = lambda root: {"capture_bytes": 1}
+    monkeypatch.setattr(host, "MOUNT", str(system.root))
+    monkeypatch.setattr(native_backup, "capture_volume_admission", lambda *a, **kw: {"status": "admitted"})
+    monkeypatch.setattr(backup_policy, "filesystem", lambda path: "synthetic")
+    monkeypatch.setattr(native_backup, "systemd_budget", lambda path: 300)
+    monkeypatch.setattr(native_backup, "preserve_accepted_start_timeout", lambda path, body, budget: body)
+    monkeypatch.setattr(native_backup, "command", lambda argv, **kw: b"")
+
+    runtime.configure({"schema_version": 1, "profiles": ["light"], "radius_pilot": False,
+                       "health_url": "https://192.0.2.10:443/api/health/ready"})
+    native_backup.configure()
+
+    service = system.machine.path("/usr/lib/systemd/system/sli-backup.service").read_text(encoding="utf-8")
+    assert "SLI_BACKUP_RETENTION=" in service and "TimeoutStartSec=300" in service

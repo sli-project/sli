@@ -247,6 +247,9 @@ jobs:
             > "$logs/services.log" 2>&1 || true
           docker exec sli-install-e2e journalctl -b --no-pager -t sli-setup \
             > "$logs/setup.log" 2>&1 || true
+          # Whole boot journal and unit states: a failed systemctl inside setup is otherwise invisible.
+          docker exec sli-install-e2e journalctl -b --no-pager -n 4000 > "$logs/journal.log" 2>&1 || true
+          docker exec sli-install-e2e systemctl status --no-pager --full 'sli*' > "$logs/units.log" 2>&1 || true
           docker exec sli-install-e2e bash /install-e2e.sh diagnostics \
             > "$logs/upgrade.log" 2>&1 || true
       - name: Upload failure diagnostics
