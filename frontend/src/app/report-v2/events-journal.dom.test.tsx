@@ -189,6 +189,38 @@ it("links a collapsed problem and domain changes, and expands only the attempts 
   expect(screen.queryByRole("img", { name: /Events by hour/ })).toBeNull();
 });
 
+it("shows the overview page before its chart and requests totals for the same window", async () => {
+  const requests: URLSearchParams[] = [];
+  let resolveSummary!: (response: Response) => void;
+  const summary = new Promise<Response>((resolve) => { resolveSummary = resolve; });
+  const bounds = { ...windowBounds, from_utc: "2026-10-23T02:00:00Z" };
+  const response = { contract_id: "sli.report-result.v2", report_key: "events.journal", window: bounds,
+    next_cursor: null, has_more: false, metrics: [], series: {}, filter_options: {}, coverage: {}, limitations: [] };
+  window.history.replaceState(null, "", "/app/report/events.journal?period=30d&domain=7");
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), window.location.origin);
+    if (!url.pathname.endsWith("/data")) return Response.json(definition);
+    requests.push(url.searchParams);
+    return url.searchParams.get("journal_part") === "overview"
+      ? Response.json({ ...response, state: "ok", items: [exact], journal_summary_pending: true })
+      : summary;
+  }));
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <ReportRenderer reportKey="events.journal"/>
+  </QueryClientProvider>);
+  await screen.findByText(exact.title_text);
+  await waitFor(() => expect(requests[1]?.get("journal_part")).toBe("overview_summary"));
+  expect(Object.fromEntries(requests[1])).toMatchObject({
+    domain: "7", period: "custom", from: bounds.from_utc, to: bounds.to_utc_exclusive,
+  });
+  expect(screen.queryByRole("img", { name: /Events by day/ })).toBeNull();
+  resolveSummary(Response.json({ ...response, state: "empty", items: [], journal_change_count: 2,
+    histogram: { interval: "day", buckets: [{ at: bounds.from_utc, success: 1, failure: 2 }] } }));
+  await screen.findByRole("img", { name: /Events by day/ });
+  expect(screen.getByText(exact.title_text)).toBeTruthy();
+  expect(screen.getByText("Source events for domain changes in this period · 2")).toBeTruthy();
+});
+
 it("keeps the tabs and omits the histogram for an empty journal", async () => {
   journal({ state: "empty", items: [] });
   await screen.findByText("No events in this period");

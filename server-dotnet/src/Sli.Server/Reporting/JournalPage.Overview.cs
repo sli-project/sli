@@ -132,11 +132,29 @@ internal static partial class JournalPage
         string visible = $"not (({changes}) is true) and not (({problemEvidence}) is true)";
         string hotLogons = "";
         string[] chartSources = sources;
-        if (coverHotLogons && interval == "hour" && result is null)
+        if (coverHotLogons && result is null)
         {
             // Counted attempts and cold facts stay in journal_scope. Only
             // native hot rows are represented by the exact hourly outcomes.
             chartSources = sources.Where(part => !part.Contains("from event_hot h where ", StringComparison.Ordinal)).ToArray();
+            string dailyLogons = "";
+            if (chartSources.Any(part => part.Contains("from event_cold_daily d", StringComparison.Ordinal)))
+            {
+                // Aggregate retained days by the same grant key as the hourly
+                // counters. Do not sort or join individual daily payloads.
+                chartSources = chartSources.Where(part => !part.Contains("from event_cold_daily d", StringComparison.Ordinal)).ToArray();
+                dailyLogons = $"""
+                    union all
+                    select d.day::timestamp at time zone 'UTC',d.domain_id,(d.method->>'$server_id')::bigint,
+                           {JournalOutcome("d.method->>'$channel'", "d.method->>'$provider'", "d.event_kind", "d.outcome")},
+                           d.method->'$origin'->>'plugin_id'='sli.workstations',sum(d.event_count)::bigint
+                    from event_cold_daily d
+                    where d.day>=({from} at time zone 'UTC')::date and d.day<({boundary} at time zone 'UTC')::date
+                      and d.day<=(({to}-interval '1 microsecond') at time zone 'UTC')::date
+                      and d.first_seen_utc>={from} and d.event_kind=any({logonKinds})
+                    group by 1,2,3,4,5
+                    """;
+            }
             string domainFilter = domain is null ? "" : $"and event.domain_id={domain}";
             if (archivedDomains is not null)
                 domainFilter = $"and (event.domain_id={domain} or (server.role='workstation' and event.workstation and event.domain_id=any({archivedDomains})))";
@@ -159,6 +177,7 @@ internal static partial class JournalPage
                     select hour,domain_id,server_id,result,workstation,events
                     from public.journal_codes629 join journal_hours using(hour,bucket)
                     where native and event_kind=any({logonKinds})
+                    {dailyLogons}
                 ) event
                 join servers server on server.id=event.server_id and server.domain_id=event.domain_id
                 cross join lateral (select 'Security'::text as value) channel
@@ -343,7 +362,13 @@ internal static partial class JournalPage
         ), timeline as (
             select time_created_utc,id,summary_key,false as problem from event_page
             union all
-            select time_created_utc,null::bigint,summary_key,true from journal_overview_problems
+            -- Older problems cannot fill gaps left by pairs and repeats while
+            -- the next unread event might still precede them in the timeline.
+            select p.time_created_utc,null::bigint,p.summary_key,true from journal_overview_problems p
+            where (select count(*) from journal_overview_window)<step.fetch_count
+               or (p.time_created_utc,0::bigint,p.summary_key)>=(
+                   select time_created_utc,coalesce(id,0),summary_key from journal_overview_window
+                   order by time_created_utc,coalesce(id,0),summary_key limit 1)
         ), page_keys as materialized (
             select event.* from timeline event {after}
             order by time_created_utc desc,coalesce(id,0) desc,summary_key desc limit {limit}
@@ -355,7 +380,7 @@ internal static partial class JournalPage
         {memberLookup}
         """;
 
-    private static string OverviewMetadataSql(string after, string limit, bool showAttempts, bool batchPage)
+    private static string OverviewMetadataSql(string after, string limit, bool showAttempts, bool batchPage, bool deferOverview)
     {
         // The single metadata row applies transaction-local settings for the
         // next page plan without issuing separate SET commands per request.
@@ -373,7 +398,7 @@ internal static partial class JournalPage
         return $"""
             select set_config('join_collapse_limit','1',true) as join_collapse_limit,
                 {batchSettings}
-                journal_overview_meta.*, array(select id from journal_open_findings) as problem_ids, (
+                {(deferOverview ? "" : "journal_overview_meta.*,")} array(select id from journal_open_findings) as problem_ids, (
                 select coalesce(jsonb_agg(jsonb_build_object(
                     'time_created_utc',p.time_created_utc,'first_seen_utc',p.first_at,'last_seen_utc',p.time_created_utc,
                     'event_count',p.attempts,'summary_key',p.summary_key,'day',(p.time_created_utc at time zone 'UTC')::date,
@@ -385,7 +410,7 @@ internal static partial class JournalPage
                     {after}
                     order by event.time_created_utc desc,event.summary_key desc limit {limit}
                 ) p join journal_open_findings f on f.id=p.finding_id
-            ) as problem_items from journal_overview_meta
+            ) as problem_items {(deferOverview ? "" : "from journal_overview_meta")}
             """;
     }
 
