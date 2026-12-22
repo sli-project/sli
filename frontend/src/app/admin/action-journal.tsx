@@ -56,7 +56,8 @@ const sectionName = (key: string) => key === "problems" || key === "workstations
   : Object.hasOwn(icons, key) ? t(('actions.' + key) as MessageKey) : "SLI";
 const resultName = (value: ActionItem["result"]) => t(('actions.' + value) as MessageKey);
 const fieldName = (field: string) => t(Object.hasOwn(settingLabels, field) ? settingLabels[field] : "actions.setting");
-const objectName = (item: ActionItem) => !item.object_name && (item.object_kind === "problem"
+const objectName = (item: ActionItem) => item.object_kind === "problem_autoclose" ? t("actions.problems")
+  : !item.object_name && (item.object_kind === "problem"
   || item.object_kind === "notification_template" || item.object_kind === "notification_channel")
   ? t(`actions.${item.object_kind}`) : item.object_kind === "platform_setting" ? fieldName(item.object_key)
   : item.object_kind === "notification_migrated_rule" ? migratedName(item.object_name) : item.object_name;
@@ -155,7 +156,9 @@ export function ActionJournalPage() {
     { key: "section", label: t("actions.section"), render: row => sectionName(row.section) },
     { key: "action", label: t("access.audit.action"), wrap: true, render: row => <>
       <span data-section-icon title={sectionName(row.section)} aria-label={sectionName(row.section)} role="img">
-        <Icon name={Object.hasOwn(icons, row.section) ? icons[row.section as Section] : "events"}/></span>{actionName(row)}</> },
+        <Icon name={Object.hasOwn(icons, row.section) ? icons[row.section as Section] : "events"}/></span>{actionName(row)}
+      {row.action === "problems_autoclosed" && row.changes.map(change => change.field === "closed" && change.after && !change.redacted
+        ? <small key={change.field}>{t("actions.closed")}: {change.after}</small> : null)}</> },
     { key: "object_name", label: t("actions.object"), wrap: true, render: row =>
       row.link && /^\/app\/[a-z0-9./?=_-]+$/i.test(row.link) && !row.link.includes("..")
         ? <a href={row.link} onClick={event => event.stopPropagation()}>{objectName(row)}</a> : objectName(row) },

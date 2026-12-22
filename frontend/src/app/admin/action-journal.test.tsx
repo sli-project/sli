@@ -33,14 +33,21 @@ it.each(["en", "ru"] as const)("shows problem and notification actions in %s", a
       ["notification_template_reset", "Original template restored", "Возвращён исходный шаблон"],
       ["notification_channel_update", "Channel changed", "Изменён канал"],
       ["notification_test", "Test message sent", "Отправлено пробное сообщение"],
-      ["problems_autoclosed", "Problems closed after no new events", "Закрыты проблемы без новых событий"],
+      ["problems_autoclosed", "Problems without new events closed", "Закрыты проблемы без новых событий"],
     ];
     vi.spyOn(api, "actionJournal").mockResolvedValue({ items: actions.map(([action], id) => ({
       ...row, id: id + 1, action, section: action.startsWith("problem") ? "problems" : "notifications",
       object_key: "telegram", changes: [],
+      ...(action === "problems_autoclosed" ? {
+        actor_kind: "sli" as const, actor_name: "SLI", ip: undefined, link: undefined,
+        object_kind: "problem_autoclose", object_key: "sweep", object_name: "SLI", changes: [{ field: "closed", after: "501" }],
+      } : {}),
     })), actors: [], more: false });
     mount();
     for (const [, en, ru] of actions) expect(await screen.findByText(locale === "en" ? en : ru)).toBeTruthy();
+    const sweep = within(screen.getByText(locale === "en" ? "Closed: 501" : "Закрыто: 501").closest("tr")!);
+    expect(sweep.getByText("SLI")).toBeTruthy();
+    expect(sweep.getAllByText(locale === "en" ? "Problems" : "Проблемы")).toHaveLength(2);
   } finally {
     setLocale(previous);
   }

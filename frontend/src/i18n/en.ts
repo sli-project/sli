@@ -2972,7 +2972,7 @@ export const en: Record<MessageKey, string> = {
   "actions.notification_template_reset": "Original template restored",
   "actions.notification_channel_update": "Channel changed",
   "actions.notification_test": "Test message sent",
-  "actions.problems_autoclosed": "Problems closed after no new events",
+  "actions.problems_autoclosed": "Problems without new events closed",
   "actions.problems": "Problems",
   "actions.workstations": "Workstations",
   "actions.problem": "Problem",
