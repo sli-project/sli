@@ -3,7 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 namespace Sli.Server.Notifications;
-public sealed record TelegramOutcome(string Code,int RetryAfter=0);
+public sealed record TelegramOutcome(string Code,int RetryAfter=0,long? MessageId=null);
 public static class TelegramTransport
 {
     public static TelegramOutcome ParseResponse(int status,string body,int retryAfter)
@@ -15,7 +15,7 @@ public static class TelegramTransport
             if(p.ValueKind!=JsonValueKind.Object)return new("telegram_outcome_unknown");
             if(status==200 && p.TryGetProperty("ok",out var ok) && ok.ValueKind==JsonValueKind.True)
             {
-                if(p.TryGetProperty("result",out var result) && result.ValueKind==JsonValueKind.Object && result.TryGetProperty("message_id",out var id) && id.TryGetInt64(out var number) && number>0)return new("accepted");
+                if(p.TryGetProperty("result",out var result) && result.ValueKind==JsonValueKind.Object && result.TryGetProperty("message_id",out var id) && id.TryGetInt64(out var number) && number>0)return new("accepted",MessageId:number);
                 return new("telegram_outcome_unknown");
             }
             if(!p.TryGetProperty("ok",out var bad) || bad.ValueKind!=JsonValueKind.False || !p.TryGetProperty("error_code",out var error) || !error.TryGetInt32(out int code) || code!=status)return new("telegram_outcome_unknown");
