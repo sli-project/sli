@@ -979,7 +979,9 @@ def ready(*, postgres_password=None):
     from deploy.linux.installed_state import native_ledger_matches
     from deploy.linux.native_pg_inventory import verify_ledger
 
-    with host.administrative_lock():
+    # Another SLI command can hold the lock for a second or two; a probe that
+    # gives up reports a healthy server as failed. The upgrade waiter retries itself.
+    with host.administrative_lock(wait=True) if postgres_password is None else host.administrative_lock():
         host.Host().receipt()
         host.validate_identity()
         no_transaction()

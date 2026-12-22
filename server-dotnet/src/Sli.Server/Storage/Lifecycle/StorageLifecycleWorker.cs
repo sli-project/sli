@@ -39,6 +39,9 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
     // Most queued packets are held for days, and a pass reads all of them. A pass
     // that takes long rests nine times as long, so it uses at most a tenth of the time.
     const int InboxRestFactor = 9;
+    // Another writer can hold a table for a moment, for example while every service
+    // starts at once. Retry before the next health probe instead of a whole interval later.
+    internal const int LockRetrySeconds = 15;
     DateTime nextInboxDrain = DateTime.MinValue;
     JsonObject? lastInboxDrain;
     void ReportProgress(string phase, JsonObject result, bool advanced = true)
@@ -243,7 +246,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                     nextProblemAutoClose = started.AddHours(1);
                     autoCloseIncomplete = false;
                 }
-                result = await CycleAsync(options, ct, output, inboxOnly, drainInbox: !inboxOnly || started >= nextInboxDrain);
+                result = await CycleAsync(options, ct, output, inboxOnly, drainInbox: started >= nextInboxDrain);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception error) {
@@ -264,7 +267,8 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
             result["last_successful_watermark"] = watermark; result["watermark_updated_at"] = updated;
             result["result_digest"] = LifecycleJson.Hash(result).ToLowerInvariant();
             files.Write("storage-lifecycle-last.json", result); output((JsonObject)result.DeepClone());
-            int wait = status == "partial" ? 0 : status == "blocked" ? 300 : interval;
+            int wait = status == "partial" ? 0 : status == "blocked" ? 300
+                : status == "failed" && LifecycleJson.Text(result, "reason") == "purge_lock_unavailable" ? LockRetrySeconds : interval;
             if (autoCloseIncomplete) wait = Math.Min(wait, 300);
             // Queue-only cycles must also wake for the next full cycle when it falls between polls.
             if (nextFullCycle > ended) wait = Math.Min(wait, (int)Math.Ceiling((nextFullCycle - ended).TotalSeconds));
