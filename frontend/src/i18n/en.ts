@@ -9853,6 +9853,7 @@ export const en: Record<MessageKey, string> = {
   "agents.auditPlan.stale": "Settings changed after the preview. Refresh the preview before applying.",
   "agents.auditPlan.error": "The audit plan could not be processed. Check the agent and try again.",
   "agents.auditPlan.history": "Audit plan submitted",
+  "agents.auditPlan.process_command_line": "Command line in process creation events",
   "agents.auditPlan.powershell_script_block": "PowerShell script block logging",
   "agents.auditPlan.ok": "Enabled",
   "agents.auditPlan.missing": "Disabled",
