@@ -36,6 +36,11 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
     private const string ProblemAutoCloseRun = "problem-autoclose-last.json";
     JsonObject? progress;
     JsonObject? confirmedProgress;
+    // Most queued packets are held for days, and a pass reads all of them. A pass
+    // that takes long rests nine times as long, so it uses at most a tenth of the time.
+    const int InboxRestFactor = 9;
+    DateTime nextInboxDrain = DateTime.MinValue;
+    JsonObject? lastInboxDrain;
     void ReportProgress(string phase, JsonObject result, bool advanced = true)
     {
         result["active_phase"] = phase;
@@ -51,7 +56,8 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         (step["status"]?.ToString() == "partial" && step["candidate_count"]?.GetValue<int>() > 0);
     internal static readonly TimeSpan ReceiptPause = TimeSpan.FromMilliseconds(500);
 
-    internal async Task<JsonObject> CycleAsync(LifecycleOptions options, CancellationToken ct, Action<JsonObject>? output = null, bool inboxOnly = false)
+    internal async Task<JsonObject> CycleAsync(LifecycleOptions options, CancellationToken ct, Action<JsonObject>? output = null, bool inboxOnly = false,
+        bool drainInbox = true)
     {
         long cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
         DateTime started = Now;
@@ -112,7 +118,14 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         }
         int batch = options.BatchSize;
         // Drain the inbox at startup and independently of partition maintenance.
-        await Drain("agent_inbox_retention", "inbox_retention", "last_scanned_packet_id", (a, received) => session.RetainInboxAsync(cutoff, received, a, batch, ct));
+        if (drainInbox)
+        {
+            DateTime drainStarted = Now;
+            await Drain("agent_inbox_retention", "inbox_retention", "last_scanned_packet_id", (a, received) => session.RetainInboxAsync(cutoff, received, a, batch, ct));
+            nextInboxDrain = Now + InboxRestFactor * (Now - drainStarted);
+            lastInboxDrain = (JsonObject?)state["agent_inbox_retention"]?.DeepClone();
+        }
+        else state["agent_inbox_retention"] = lastInboxDrain?.DeepClone();
         if (!inboxOnly) {
             ReportProgress("partition_retention", state, advanced: false);
             await session.EnsureLocksAsync(ct);
@@ -230,7 +243,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
                     nextProblemAutoClose = started.AddHours(1);
                     autoCloseIncomplete = false;
                 }
-                result = await CycleAsync(options, ct, output, inboxOnly);
+                result = await CycleAsync(options, ct, output, inboxOnly, drainInbox: !inboxOnly || started >= nextInboxDrain);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception error) {
