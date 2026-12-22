@@ -75,6 +75,60 @@ public sealed class EntityAccessProjectionTests
         Assert.True(JsonNode.DeepEquals(expected, actual), actual.ToJsonString());
     }
 
+    // The agent's membership key ends with direct or primary and carries the domain SID and object GUIDs.
+    [Theory]
+    [InlineData("direct")]
+    [InlineData("primary")]
+    public void AdContextNeverReturnsTheRecordKey(string membership)
+    {
+        const string domainSid = "s-1-5-21-100000001-200000002-300000003";
+        const string member = "00000000-0000-4000-8000-00000000000a";
+        const string group = "00000000-0000-4000-8000-00000000000b";
+        var source = Object($$$"""
+            {
+              "entity_id": 7,
+              "resolution": "shared_entity_id",
+              "returned_count": 2,
+              "bounded": true,
+              "items": [
+                {
+                  "context_kind": "entity",
+                  "source_section": "directory_accounts",
+                  "subject_display_name": "Alice",
+                  "attributes": {"record_key": "ad:{{{domainSid}}}:{{{member}}}", "attributes": {"display_name": "Alice"}}
+                },
+                {
+                  "context_kind": "relation",
+                  "source_section": "directory_group_graph",
+                  "related_display_name": "Team",
+                  "attributes": {
+                    "record_key": "member-of:ad:{{{domainSid}}}:{{{member}}}:ad:{{{domainSid}}}:{{{group}}}:{{{membership}}}",
+                    "attributes": {"membership_type": "{{{membership}}}", "source_section": "directory_group_graph"}
+                  }
+                }
+              ]
+            }
+            """);
+
+        var restricted = EntityDirectoryReader.Project(source,
+            Capabilities("objects.view", "objects.groups", "field.identity_basic"), new() { ["id"] = 7 }, facade: true);
+
+        Assert.Single(restricted["items"]!.AsArray(), item => item!["related_display_name"]?.ToString() == "Team");
+        var json = restricted.ToJsonString();
+        foreach (var secret in new[] { "record_key", membership, "s-1-5-21", member, group })
+            Assert.DoesNotContain(secret, json, StringComparison.OrdinalIgnoreCase);
+
+        var caps = Capabilities("objects.view", "objects.groups", "field.identity_basic", "field.privilege",
+            "objects.privileges", "field.technical");
+        foreach (bool facade in new[] { true, false })
+        {
+            var full = EntityDirectoryReader.Project(source, caps, new() { ["id"] = 7 }, facade);
+            var relation = Assert.Single(full["items"]!.AsArray(), item => item!["context_kind"]!.ToString() == "relation")!;
+            Assert.Equal(membership, relation["attributes"]!["membership_type"]!.ToString());
+            Assert.DoesNotContain("record_key", full.ToJsonString());
+        }
+    }
+
     [Fact]
     public void AdContextPreservesTypedGroupRelationWhenAuthorized()
     {
