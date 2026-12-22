@@ -142,7 +142,7 @@ begin
         if not exists(select 1 from sli_plugin_file_audit.audit_receipts receipt
             where receipt.command_id=command.command_id and receipt.agent_id=snap.agent_id
               and receipt.source_instance_id=snap.source_instance_id and receipt.policy_revision=command.policy_revision
-              and receipt.collection_scope_id=snap.collection_scope_id and receipt.state in ('verified','partial')
+              and receipt.collection_scope_id=snap.collection_scope_id and receipt.state in ('verified','partial','blocked')
               and receipt.observed_at=snap.observed_at) then continue; end if;
         domain:=public.file_audit_server_domain_709(public.agent_current_runtime_v296(p_agent),policy->>'source_name');
         if domain is null then continue; end if;
@@ -203,6 +203,117 @@ begin
     end if;
     return jsonb_build_object('resource',resource,'domain_id',episode_domain);
 exception when no_data_found or too_many_rows or invalid_text_representation then return null;
+end $function$;
+CREATE OR REPLACE FUNCTION public.file_acl_native_verdict_v265(resource jsonb, result_id text, result_sha256 text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $function$
+declare r sli_plugin_file_audit.rule_results%rowtype; s sli_plugin_file_audit.access_snapshots%rowtype;
+    provenance jsonb; config jsonb; current_config jsonb; details jsonb; native_details jsonb; object jsonb; descriptor text;
+    native_mask jsonb; mask bigint; count_links integer; subject text; selected_snapshot uuid; expected_id text;
+begin
+    if public.file_acl_resource_allowed_v265(resource) is not true then return jsonb_build_object('status','source_unbound'); end if;
+    select * into r from sli_plugin_file_audit.rule_results q
+      where q.result_id=file_acl_native_verdict_v265.result_id
+        and q.result_sha256=file_acl_native_verdict_v265.result_sha256
+        and q.agent_id::text=resource->>'agent_id' and q.source_instance_id=resource->>'source_instance_id'
+        and q.collection_scope_id=resource->>'collection_scope_id';
+    if not found or r.result_sha256<>encode(sha256(convert_to(r.result::text,'UTF8')),'hex') then
+      return jsonb_build_object('status','result_hash_mismatch'); end if;
+    if r.rule_version<>1 or r.conclusion_state<>'observed'
+       or r.rule_code not in ('file-audit.broad-write','file-audit.direct-user-rights')
+       or r.result->>'result_id' is distinct from r.result_id
+       or r.result->>'rule_code' is distinct from r.rule_code
+       or jsonb_typeof(r.result->'rule_version') is distinct from 'number'
+       or r.result->>'rule_version' is distinct from '1'
+       or r.result->>'agent_id' is distinct from r.agent_id::text
+       or r.result->>'source_instance_id' is distinct from r.source_instance_id
+       or r.result->>'collection_scope_id' is distinct from r.collection_scope_id
+       or r.result->>'conclusion_state' is distinct from 'observed'
+       or r.result->'action_ids' is distinct from '[]'::jsonb
+       or r.result-array['result_id','rule_code','rule_version','agent_id','source_instance_id','collection_scope_id',
+           'subject_sid','observed_at','conclusion_state','action_ids','snapshot_ids','details']<>'{}'::jsonb
+       or (select count(*) from jsonb_object_keys(r.result))<>12 then
+      return jsonb_build_object('status','blocked_result_detail_subset'); end if;
+    select count(*),min(q.snapshot_id::text)::uuid into count_links,selected_snapshot
+      from (select rs.snapshot_id from sli_plugin_file_audit.rule_snapshots rs
+        where rs.result_id=r.result_id order by rs.snapshot_id limit 2) q;
+    if count_links<>1 or r.result->'snapshot_ids' is distinct from jsonb_build_array(selected_snapshot::text) then
+      return jsonb_build_object('status','snapshot_proof_mismatch'); end if;
+    select * into s from sli_plugin_file_audit.access_snapshots q where q.snapshot_id=selected_snapshot
+      and q.agent_id=r.agent_id and q.source_instance_id=r.source_instance_id and q.collection_scope_id=r.collection_scope_id;
+    if not found then return jsonb_build_object('status','snapshot_proof_mismatch'); end if;
+    provenance:=public.file_audit_snapshot_provenance_v264(r.agent_id,s.snapshot_id);
+    if provenance is null then
+      select p.policy into config from sli_plugin_file_audit.policy_revisions p
+        where p.agent_id=r.agent_id and p.source_instance_id=r.source_instance_id
+          and p.revision::text=s.snapshot->>'policy_revision';
+      if found then
+        if public.file_audit_server_domain_709(r.agent_id,config->>'source_name') is null then
+          return jsonb_build_object('status','verified_excluded');
+        end if;
+      end if;
+    end if;
+    if provenance is null or r.result->>'observed_at' is distinct from s.snapshot->>'observed_at_utc'
+       or r.observed_at is distinct from s.observed_at then return jsonb_build_object('status','snapshot_proof_mismatch'); end if;
+    select p.policy into strict config from sli_plugin_file_audit.policy_revisions p
+      where p.agent_id=r.agent_id and p.source_instance_id=r.source_instance_id
+        and p.revision=(provenance->>'policy_revision')::bigint;
+    details:=r.result->'details'; subject:=r.result->>'subject_sid';
+    if jsonb_typeof(details) is distinct from 'object' or subject is null or subject !~ '^S-1-([0-9]+-)*[0-9]+$'
+       or details-array['path','layer','ntfs_mask','share_mask','effective_smb_mask','effective_smb_state',
+         'limitations','coverage_state','membership_complete','snapshot_sha256','principal']<>'{}'::jsonb
+       or (select count(*) from jsonb_object_keys(details))<>11 then
+      return jsonb_build_object('status','blocked_result_detail_subset'); end if;
+    if coalesce(config->'service_account_exclusions','[]'::jsonb) ? subject then
+      return jsonb_build_object('status','blocked_result_detail_subset'); end if;
+    select m->'config' into strict current_config from public.sli_agents a
+      cross join lateral jsonb_array_elements(a.assigned_modules) m
+      where a.id=r.agent_id and a.status='active' and m->>'module_id'='sli.file-audit' and m->'enabled'='true'::jsonb;
+    if coalesce(current_config->'service_account_exclusions','[]'::jsonb) ? subject then
+      return jsonb_build_object('status','owner_denied'); end if;
+    if details->>'layer'='ntfs' then
+      select value into strict object from jsonb_array_elements(s.snapshot->'objects')
+        where value->>'path'=details->>'path';
+      descriptor:=object->>'dacl';
+    elsif details->>'layer'='smb' and coalesce(config->>'source_kind','server')='server'
+          and details->>'path'=s.snapshot#>>'{share,path}' then descriptor:=s.snapshot#>>'{share,dacl}';
+    else return jsonb_build_object('status','blocked_result_detail_subset'); end if;
+    native_mask:=public.file_acl_dacl_mask_v265(descriptor,array[subject],r.rule_code='file-audit.direct-user-rights');
+    if native_mask->'supported' is distinct from 'true'::jsonb then return jsonb_build_object('status','unsupported_descriptor'); end if;
+    mask:=(native_mask->>'mask')::bigint;
+    if r.rule_code='file-audit.direct-user-rights' then
+      if octet_length(details::text)>4096 then return jsonb_build_object('status','blocked_result_detail_subset'); end if;
+      expected_id:=encode(sha256(convert_to(public.file_audit_snapshot_canonical_v264(jsonb_build_array(
+        r.rule_code,1,jsonb_build_array(r.agent_id::text,r.source_instance_id,r.collection_scope_id),subject,
+        '[]'::jsonb,jsonb_build_array(s.snapshot_id::text),details)),'UTF8')),'hex');
+      if expected_id<>r.result_id then return jsonb_build_object('status','producer_identity_mismatch'); end if;
+      return jsonb_build_object('status',case when (mask&852038)=0 then 'verified_excluded' else 'blocked_direct_ad_proof_unsupported' end);
+    end if;
+    -- A non-Everyone SID is unknown here; do not label it Domain Users from
+    -- caller principal fields or a SID suffix.
+    if subject<>'S-1-1-0' then return jsonb_build_object('status','blocked_broad_principal_unsupported'); end if;
+    native_details:=jsonb_build_object('path',details->>'path','layer',details->>'layer',
+      'ntfs_mask',case when details->>'layer'='ntfs' then mask else null end,
+      'share_mask',case when details->>'layer'='smb' then mask else null end,
+      'effective_smb_mask',null,'effective_smb_state','requires_review',
+      'limitations',jsonb_build_array('privileges_and_conditional_aces_not_evaluated'),
+      'coverage_state',s.completeness,'membership_complete',false,'snapshot_sha256',s.snapshot_sha256,'principal','{}'::jsonb);
+    if details<>native_details or (mask&852038)=0 then return jsonb_build_object('status','blocked_result_detail_subset'); end if;
+    expected_id:=encode(sha256(convert_to(public.file_audit_snapshot_canonical_v264(jsonb_build_array(
+      r.rule_code,1,jsonb_build_array(r.agent_id::text,r.source_instance_id,r.collection_scope_id),subject,
+      '[]'::jsonb,jsonb_build_array(s.snapshot_id::text),native_details)),'UTF8')),'hex');
+    if expected_id<>r.result_id then return jsonb_build_object('status','producer_identity_mismatch'); end if;
+    return jsonb_build_object('status','verified','severity','medium','resource',resource,'result',r.result,
+      'result_sha256',r.result_sha256,'snapshot',s.snapshot,'config',config,'provenance',provenance,
+      'grant_mask',mask,'evidence_ref',jsonb_build_object('scope',jsonb_build_object(
+        'installation_id',resource->>'installation_id','plugin_id','sli.file-audit','source_instance_id',r.source_instance_id,
+        'source_generation','audit-command:'||(provenance->>'command_id'),'collection_scope_id',r.collection_scope_id),
+        'storage_kind','file_audit_snapshot','native_id',s.snapshot_id::text,'sha256',s.snapshot_sha256));
+exception when no_data_found or too_many_rows or invalid_text_representation or numeric_value_out_of_range then
+    return jsonb_build_object('status','blocked_result_detail_subset');
 end $function$;
 reset role;
 insert into public.schema_migrations(version,name) values(709,'file_audit_acl_server_name');

@@ -524,14 +524,19 @@ public class FileAuditConsumerDatabaseTests
         Assert.Equal(0, await Number(owner, $"select count(*) from schema_migrations where version={version}", ct));
     }
 
-    [Fact]
-    public async Task Broad_write_grants_survive_paging_and_publish_one_domain_problem()
+    [Theory]
+    [InlineData("partial", true)]
+    [InlineData("blocked", true)]
+    [InlineData("partial", false)]
+    public async Task Broad_write_grants_survive_paging_and_publish_one_domain_problem(string scopeState, bool registered)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await Register(owner, ct);
+        if (!registered)
+            await PostCollectionPostgres.Sql(owner, "delete from servers where id=900227", ct);
         await PostCollectionPostgres.Sql(owner, """
             update sli_agents set collection_policy=jsonb_set(collection_policy,'{manage_windows_audit}','true'),
                 assigned_modules=assigned_modules #- '{0,config,source_name}'
@@ -582,8 +587,8 @@ public class FileAuditConsumerDatabaseTests
             snapshot["snapshot_sha256"] = hash;
             snapshot["snapshot_id"] = AuthAudit.Uuid5(commandId + hash).ToString();
             var receipt = report["scopes"]![0]!;
-            receipt["state"] = "partial";
-            receipt["reason_code"] = "coverage_incomplete";
+            receipt["state"] = scopeState;
+            receipt["reason_code"] = scopeState == "blocked" ? "management_disabled" : "coverage_incomplete";
             return report;
         }
         async Task Accept(JsonObject report)
@@ -619,6 +624,29 @@ public class FileAuditConsumerDatabaseTests
         await worker.OpenAsync(ct);
         await PostCollectionPostgres.Sql(worker, "set role adlog_semantic_worker", ct);
         var production = new SemanticProduction(null!, new(true,true,false,true,true,true), SemanticRuntimeSettings.FindingsMode, 1);
+        const string published = """
+            from public.findings_active where rule_code='semantic.qw.file-acl-broad-write'
+            and public.is_semantic_finding_published_v1(id)
+            """;
+        async Task AssertVerdicts(string snapshot, string status)
+        {
+            await using var query = new NpgsqlCommand("""
+                select public.file_acl_native_verdict_v265(@resource::jsonb,r.result_id,r.result_sha256)->>'status'
+                from sli_plugin_file_audit.rule_results r
+                join sli_plugin_file_audit.rule_snapshots s using(result_id)
+                where s.snapshot_id=@snapshot
+                """, owner);
+            query.Parameters.AddWithValue("resource", resource.ToJsonString());
+            query.Parameters.AddWithValue("snapshot", Guid.Parse(snapshot));
+            await using var reader = await query.ExecuteReaderAsync(ct);
+            for (int i = 0; i < 2; i++)
+            {
+                Assert.True(await reader.ReadAsync(ct));
+                Assert.Equal(status, reader.GetString(0));
+            }
+            Assert.False(await reader.ReadAsync(ct));
+        }
+
         long? problem = null;
         for (int round = 1; round <= 2; round++)
         {
@@ -645,6 +673,22 @@ public class FileAuditConsumerDatabaseTests
             Assert.True(JsonNode.DeepEquals(rows, await Permissions()));
             Assert.Equal(2 * round, await Number(owner, count, ct));
 
+            if (!registered && round == 1)
+            {
+                await AssertVerdicts(snapshot, "verified_excluded");
+                await using var excluded = await worker.BeginTransactionAsync(ct);
+                var result = await SemanticProduction.RunFileAclResource(new SemanticSession(worker, excluded), resource, ct);
+                Assert.Equal(0, result.Number("jobs"));
+                Assert.Equal("verified_excluded", Assert.Single(result["diagnostics"]!.AsObject()).Key);
+                await excluded.CommitAsync(ct);
+                Assert.Equal(0, await Number(owner, "select count(*) " + published, ct));
+                await PostCollectionPostgres.Sql(owner, """
+                    insert into servers(id,domain_id,hostname,fqdn,role,is_active)
+                    values(900227,1,'files','files.example.test','file_server',true)
+                    """, ct);
+                continue;
+            }
+            await AssertVerdicts(snapshot, "verified");
             await using (var tx = await worker.BeginTransactionAsync(ct))
             {
                 var session = new SemanticSession(worker, tx);
@@ -663,11 +707,7 @@ public class FileAuditConsumerDatabaseTests
                 await tx.CommitAsync(ct);
             }
             var risk = await production.ProcessRisk(worker, ct);
-            Assert.True(risk.Number("failed") == 0 && (round > 1 || risk.Number("published") == 1), risk.ToJsonString());
-            const string published = """
-                from public.findings_active where rule_code='semantic.qw.file-acl-broad-write'
-                and public.is_semantic_finding_published_v1(id)
-                """;
+            Assert.True(risk.Number("failed") == 0 && (problem is not null || risk.Number("published") == 1), risk.ToJsonString());
             Assert.Equal(1, await Number(owner, "select count(*) " + published, ct));
             var id = await Number(owner, "select id " + published, ct);
             problem ??= id;
@@ -678,6 +718,12 @@ public class FileAuditConsumerDatabaseTests
                 """, app);
             visible.Parameters.AddWithValue("id", id);
             Assert.Equal(true, await visible.ExecuteScalarAsync(ct));
+            if (round == 2 && registered && scopeState == "partial")
+            {
+                await PostCollectionPostgres.Sql(owner,
+                    "delete from sli_plugin_file_audit.audit_receipts where command_id='broad-write-check'", ct);
+                await AssertVerdicts(snapshot, "snapshot_proof_mismatch");
+            }
         }
     }
 

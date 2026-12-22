@@ -19,6 +19,7 @@ public class FileAuditAclServerName709Tests
         }
         const string proofs = """
             from pg_proc where oid in ('public.file_audit_snapshot_provenance_v264(uuid,uuid)'::regprocedure,
+              'public.file_acl_native_verdict_v265(jsonb,text,text)'::regprocedure,
               'public.file_acl_link_binding_v265(bigint,uuid,text,text,text,text,text)'::regprocedure)
             """;
         const string authority = "select jsonb_agg(jsonb_build_array(proowner,proacl,prosecdef,proconfig) order by oid)::text " + proofs;

@@ -88,6 +88,21 @@ public static class EntityReadEndpoints
                 await DomainHttp.WriteAsync(context, summary, 200, ct);
                 return;
             }
+            if (objects && EntityReadInput.First(query, "view") == "members")
+            {
+                string actual = EntityReader.Text(entity, "entity_type");
+                if (actual is not ("ad_group" or "group") || type != "entity" && type != actual)
+                    throw new EntityInputException("invalid_entity_view");
+                if (EntityDirectoryReader.MemberAccess(caps, entity) is null)
+                {
+                    await DomainHttp.WriteAsync(context, new { error = caps.Decide("objects.groups").Reason, required_capability = "objects.groups" }, 403, ct);
+                    return;
+                }
+                var directory = services.GetRequiredService<EntityDirectoryReader>();
+                var members = await directory.Members(entity, caps, EntityReadInput.First(query, "cursor"), ct);
+                await DomainHttp.WriteAsync(context, members, 200, ct);
+                return;
+            }
             var access = new ReportEligibility().Compose(facts, caps);
             var payload = objects ? await reader.Object(entity, type!, eventLimit, caps, ct, EntityReadInput.First(query, "view") == "directory")
                 : vpn ? await reader.Vpn(entity, options!, caps, access, ct)
@@ -99,6 +114,8 @@ public static class EntityReadEndpoints
         }
         catch (Sli.Server.Storage.Lifecycle.LifecycleBlocked)
         { await DomainHttp.WriteAsync(context, new { error = "entity_history_unavailable", state = "unavailable", message = "История сущности временно недоступна. Повторите запрос позже." }, 503, ct); }
+        catch (InvalidOperationException error) when (error.Message is "plugin_not_installed" or "plugin_update_draining")
+        { await DomainHttp.WriteAsync(context, new { error = error.Message, state = "unavailable" }, 503, ct); }
         catch (EntityInputException error)
         {
             var body = new System.Text.Json.Nodes.JsonObject { ["error"] = error.Message };

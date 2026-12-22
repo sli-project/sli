@@ -36,7 +36,7 @@ const v4 = (items: Array<Record<string, unknown>>, patch: Partial<V4ObjectDetail
 async function render(tab: string, data: EntityWorkspaceDetail, object: V4ObjectDetail, search = SEARCH) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(["entity", "7", entityWorkspaceApiParameters(search, 50).toString()], data);
-  client.setQueryData(["v4", "object", "entity", "7", ...(["ad_user", "ad_computer", "ad_group"].includes(data.entity.type) ? ["directory"] : [])], object);
+  client.setQueryData(["v4", "object", "entity", "7", ...(["ad_user", "ad_computer", "ad_group", "group"].includes(data.entity.type) ? ["directory"] : [])], object);
   const root = createRootRoute();
   const route = createRoute({ getParentRoute: () => root, path: "/entities/$entityId", component: EntityCardPage });
   const router = createRouter({ routeTree: root.addChildren([route]), basepath: "/app", history: createMemoryHistory({ initialEntries: [`/app/entities/7?${search ? `${search}&` : ""}tab=${tab}`] }) });
@@ -45,6 +45,27 @@ async function render(tab: string, data: EntityWorkspaceDetail, object: V4Object
 }
 
 const tabLabels = (html: string) => [...html.matchAll(/role="tab"[^>]*>([^<]+)</g)].map((match) => match[1]);
+
+it("separates group members from parent groups and shows the latest observation", async () => {
+  const data = workspace({ entity: { ...workspace().entity, type: "ad_group" } });
+  const object = v4([], { directory_context: { members_total: 173, items: [
+    { ...relation("directory_group_graph", 8, "Parent"), relation_direction: "member_of", last_observed_at_utc: "2026-12-22T06:00:00Z" },
+    { ...relation("privileged_membership", 9, "Child"), relation_direction: "member" },
+  ] } }, "ad_group");
+  const properties = await render("properties", data, object);
+  expect(tabLabels(properties)).toEqual(["Свойства", "Участники", "Группы", "События"]);
+  expect(properties).toContain("Количество членов");
+  expect(properties).toContain("173");
+  const groups = await render("groups", data, object);
+  expect(groups).toContain("/app/entities/8?");
+  expect(groups).toContain("Parent");
+  expect(groups).not.toContain("Child");
+  expect(groups).toContain("22.12");
+  expect(tabLabels(await render("", data, { ...object, tabs: [] }))).not.toContain("Участники");
+  for (const type of ["ad_user", "ad_computer"]) {
+    expect(tabLabels(await render("", workspace({ entity: { ...data.entity, type } }), v4([], {}, type)))).not.toContain("Участники");
+  }
+});
 
 it("opens AD computers on Properties when there is nothing to review and hides collection internals", async () => {
   const html = await render("", workspace({ entity: { ...workspace().entity, type: "ad_computer" } }),

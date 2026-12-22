@@ -932,8 +932,8 @@
     "config/postgres_migrations/707_detection_read_cost.sql": "1536969a72a824accbb60c36280c94d5aba04440316152942641b0ee2782be03",
     "config/postgres_migrations/708_telegram_problem_actions.rollback.sql": "28fed01df482a31c08905f2a9b4194af75e2ba839b41def018c5cb7bff962e65",
     "config/postgres_migrations/708_telegram_problem_actions.sql": "ae22cf7713a98099aef5ab7b6f593815a56f25d63cb1fa8521dbda60d758e410",
-    "config/postgres_migrations/709_file_audit_acl_server_name.rollback.sql": "ab0a37b27bd64751ee6a5d2c1b58f67503d606471824e5cadd2ff78eb0a237ca",
-    "config/postgres_migrations/709_file_audit_acl_server_name.sql": "22ca05a9f95ba2a985c01650b5dc3fa2f1f8dbcf5cfbd21d7e8b6983491be78b",
+    "config/postgres_migrations/709_file_audit_acl_server_name.rollback.sql": "0dc9d2ef35bcb89609574e78de484598c0ffade56eea0cc10e74b77a968b565b",
+    "config/postgres_migrations/709_file_audit_acl_server_name.sql": "f0b00ebfeaafd4a265b7f49699af4613bb099155f1b0f1fb53000cd36e56c86f",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
