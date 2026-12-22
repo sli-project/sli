@@ -51,7 +51,9 @@ public sealed class ObjectProvenanceV4Tests
                 Assert.Equal(new long[] { Id }, Assert.IsType<long[]>(args["ids"]));
                 return Task.FromResult(new JsonArray());
             }
-            Assert.Equal(Id, Convert.ToInt32(args["id"]));
+            if (args.TryGetValue("keys", out var keys))
+                Assert.Equal(new[] { "name:account" }, Assert.IsType<string[]>(keys));
+            else Assert.Equal(Id, Convert.ToInt32(args["id"]));
             if (sql.Contains("resolve_entity_identity_v2(@id)", StringComparison.Ordinal))
                 return Task.FromResult(new JsonArray(new JsonObject { ["id"] = Id, ["entity_type"] = Type, ["domain_id"] = 1, ["server_id"] = Server }));
             Assert.False(RejectHydration, "Hidden entity must not be hydrated");
@@ -59,11 +61,13 @@ public sealed class ObjectProvenanceV4Tests
             if (sql.Contains("state.status as latest_state_status", StringComparison.Ordinal))
                 result = new(new JsonObject { ["id"] = Id, ["entity_type"] = Type, ["display_name"] = DisplayName, ["natural_key"] = "example.test\\account" });
             else if (sql.Contains("from entity_state_current", StringComparison.Ordinal)) result = new();
+            else if (sql.StartsWith("select domain_id,natural_keys from", StringComparison.Ordinal))
+                result = Rows("""[{"domain_id":1,"natural_keys":["name:account"]}]""");
             else if (sql.Contains("from ad_context_entity_versions", StringComparison.Ordinal))
                 result = new(new JsonObject { ["context_kind"] = "entity", ["source_section"] = "gpo_governance", ["observed_at_utc"] = ContextAt, ["attributes_json"] = new JsonObject() });
             else if (sql.Contains("select e.id as event_db_id,s.id as server_id", StringComparison.Ordinal))
                 result = Events ? Rows("""[{"event_db_id":12,"server_id":9,"domain_id":2,"channel":"Security"}]""") : new();
-            else if (sql.Contains("link.natural_key=any(keys.natural_keys)", StringComparison.Ordinal))
+            else if (sql.Contains("link.natural_key=any(@keys)", StringComparison.Ordinal))
             {
                 Assert.Equal(new long[] { 12 }, (long[])args["event_ids"]);
                 Assert.Empty((string[])args["summary_keys"]);
@@ -190,7 +194,7 @@ public sealed class ObjectProvenanceV4Tests
         var store = new Store { Events = true, DeniedField = denied }; using var host = await Host(store, Facts(denied));
         var body = await Object(host, store);
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expected), body["events"]), $"Actual events: {body["events"]}");
-        Assert.Single(store.Reads, sql => sql.Contains("link.natural_key=any(keys.natural_keys)", StringComparison.Ordinal));
+        Assert.Single(store.Reads, sql => sql.Contains("link.natural_key=any(@keys)", StringComparison.Ordinal));
     }
     [Theory]
     [InlineData("Shared display name")]

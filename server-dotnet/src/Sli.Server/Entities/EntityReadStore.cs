@@ -36,6 +36,8 @@ public sealed class EntityReadStore(IPostgresConnectionFactory connections) : IE
             await using var command = new NpgsqlCommand(sql, db, tx) { CommandTimeout = 0 };
             foreach (var (key, value) in parameters)
                 if (value is JsonNode node) command.Parameters.AddWithValue(key, NpgsqlDbType.Jsonb, node.ToJsonString());
+                else if (key == "keys") command.Parameters.AddWithValue(key, NpgsqlDbType.Array | NpgsqlDbType.Text, value);
+                else if (key == "key_domain") command.Parameters.AddWithValue(key, NpgsqlDbType.Bigint, value);
                 else command.Parameters.AddWithValue(key, value);
             var result = new JsonArray();
             await using (var reader = await command.ExecuteReaderAsync(ct))

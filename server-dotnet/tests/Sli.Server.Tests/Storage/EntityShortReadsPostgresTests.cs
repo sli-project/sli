@@ -58,6 +58,137 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
         await ShortEventWriter.WriteAsync(db,tx,rows,ct); await tx.CommitAsync(ct);
     }
 
+    const string CardFilter = "e.channel is not null and e.provider_name is not null";
+    const string CardWindow = " and h.time_created_utc>=@start and h.time_created_utc<@end";
+
+    static async Task SeedCards(NpgsqlConnection db, int others, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            select create_event_storage_partitions(@day-1,@day);
+            insert into servers(id,domain_id,hostname,role,is_active) values(900001,1,'dc.example.test','domain_controller',true);
+            insert into storage_v2_entity_type(value) values('ad_user'),('ad_group'),('ad_computer'),('ip_address') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select n,t.id,k,label,d,sha256(n::text::bytea) from (values
+                    (10001,'ad_user','sid:'||@sid,'Operator',1),
+                    (10002,'ad_computer','guid:00000000-0000-4000-8000-000000000001','dc.example.test',1),
+                    (10003,'ad_group','name:team','Team',1),
+                    (10004,'ip_address','ip:192.0.2.1','Source',null)
+                ) e(n,type,k,label,d) join storage_v2_entity_type t on t.value=e.type;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,computer,actor,target,source,method,outcome,fields)
+                select 10000*day_offset+n,@now-day_offset*interval '1 day'+case when n=4 then interval '1 hour' else interval '0' end,
+                    4728,1,case when n<=4 then 'dc.example.test' else 'other.example.test' end,
+                    case when n<=4 then @sid else 'other'||n end,case when n<=4 then 'team' end,case when n<=4 then '192.0.2.1' end,
+                    '{"$server_id":"900001","$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+                from generate_series(0,1) day_offset cross join generate_series(1,4+@others) n;
+            analyze event_hot;
+            """, db);
+        cmd.Parameters.AddWithValue("day", DateOnly.FromDateTime(Now));
+        cmd.Parameters.AddWithValue("now", Now);
+        cmd.Parameters.AddWithValue("sid", Sid);
+        cmd.Parameters.AddWithValue("others", others);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    [Fact]
+    public async Task Card_events_use_the_entity_key_index()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await db.OpenAsync(ct);
+        await SeedCards(db, 2000, ct);
+        await PostCollectionPostgres.Sql(db, "set role adlog_user", ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        await using var indexes = new NpgsqlCommand("""
+            select indexname from pg_indexes where schemaname='public' and tablename like 'event_hot_d%'
+                and indexdef like '%short_event_entity_keys339%'
+            """, db, tx);
+        var names = new HashSet<string>();
+        await using (var rows = await indexes.ExecuteReaderAsync(ct))
+            while (await rows.ReadAsync(ct)) names.Add(rows.GetString(0));
+
+        static IEnumerable<JsonNode> Nodes(JsonNode node)
+        {
+            yield return node;
+            if (node["Plans"] is JsonArray children)
+                foreach (var child in children)
+                    foreach (var nested in Nodes(child!)) yield return nested;
+        }
+
+        async Task<JsonNode[]> Plan(bool known)
+        {
+            var sql = EntityReader.CandidateSql(CardWindow, "", CardFilter, false, true, known);
+            await using var cmd = new NpgsqlCommand("explain (format json) " + sql, db, tx);
+            cmd.Parameters.AddWithValue("boundary", Now.Date.AddDays(-14));
+            cmd.Parameters.AddWithValue("start", Now.Date.AddDays(-1));
+            cmd.Parameters.AddWithValue("end", Now.Date.AddDays(1));
+            cmd.Parameters.AddWithValue("limit", 51);
+            cmd.Parameters.AddWithValue("id", 10001);
+            cmd.Parameters.AddWithValue("keys", new[] { "sid:" + Sid.ToLowerInvariant() });
+            cmd.Parameters.AddWithValue("key_domain", 1L);
+            var nodes = Nodes(JsonNode.Parse((string)(await cmd.ExecuteScalarAsync(ct))!)![0]!["Plan"]!).ToArray();
+            output.WriteLine($"knownKeys={known}: " + string.Join(", ", nodes.Select(n => n["Node Type"] + " " + (n["Index Name"] ?? n["Relation Name"]))));
+            return nodes;
+        }
+        bool KeyScan(JsonNode n) => names.Contains(n["Index Name"]?.ToString() ?? "")
+            && n["Node Type"]!.ToString().Contains("Index", StringComparison.Ordinal)
+            && n["Index Cond"]?.ToString().Contains("&&", StringComparison.Ordinal) == true;
+        bool HotSeq(JsonNode n) => n["Node Type"]!.ToString() == "Seq Scan"
+            && n["Relation Name"]?.ToString().StartsWith("event_hot_d", StringComparison.Ordinal) == true;
+        await Plan(false);
+        var plan = await Plan(true);
+        if (!plan.Any(KeyScan) || plan.Any(HotSeq))
+        {
+            output.WriteLine("Retrying small fixture with enable_seqscan=off");
+            await PostCollectionPostgres.Sql(db, "set local enable_seqscan=off", ct);
+            plan = await Plan(true);
+        }
+        Assert.Contains(plan, KeyScan);
+        Assert.DoesNotContain(plan, HotSeq);
+    }
+
+    [Fact]
+    public async Task Card_events_with_known_keys_return_the_same_page()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await db.OpenAsync(ct);
+        await SeedCards(db, 0, ct);
+        var config = Config(fixture.Dsn("adlog_user"));
+        using var host = new HostBuilder().ConfigureAppConfiguration(c => c.AddConfiguration(config)).Build();
+        await using var store = new EntityReadStore(new PostgresConnectionFactory(config));
+        var reader = Reader(store, host.Services);
+        foreach (int id in new[] { 10001, 10002, 10003, 10004 })
+        {
+            var entity = (await reader.Preflight(id, ct))!;
+            var start = Now.AddDays(-1);
+            var end = Now.AddHours(1);
+            var options = new EntityReadOptions(2, From: start.ToString("O"), To: end.ToString("O"), View: "events");
+            var args = new Dictionary<string,object> { ["id"]=id, ["boundary"]=Now.Date.AddDays(-14),
+                ["start"]=start, ["end"]=end, ["limit"]=2 };
+            string filter = CardFilter;
+            foreach (var expected in new[] { new long[] { 3, 2 }, new long[] { 1, 10004 } })
+            {
+                var sql = EntityReader.CandidateSql(CardWindow, "", filter, id == 10002, id is 10001 or 10003, knownKeys: false);
+                var reference = await reader.Read(sql, args, ct);
+                var page = (await reader.Detail(entity, options, Caps, false, ct))!;
+                static long Id(JsonNode? row) => EntityReader.Number(row!.AsObject(), "event_db_id");
+                Assert.Equal(expected, reference.Select(Id));
+                Assert.Equal(reference.Select(Id), page["events"]!.AsArray().Select(Id));
+                var cursor = page["next_cursor"]!;
+                options = options with { BeforeTime = cursor["time_utc"]!.ToString(), BeforeId = Id(cursor),
+                    BeforeSummaryKey = cursor["summary_key"]?.ToString() };
+                filter = CardFilter + " and (e.time_created_utc,coalesce(e.id,0),e.summary_key)<(@before,@before_id,@before_group)";
+                args["before"] = DateTimeOffset.Parse(options.BeforeTime).UtcDateTime;
+                args["before_id"] = options.BeforeId.Value;
+                args["before_group"] = options.BeforeSummaryKey ?? "";
+            }
+        }
+    }
+
     [Fact(Explicit = true)]
     public async Task Card_first_pages_on_one_million_events()
     {
@@ -110,6 +241,8 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
                 cmd.Parameters.AddWithValue("start", Now.AddDays(-30));
                 cmd.Parameters.AddWithValue("end", Now);
                 cmd.Parameters.AddWithValue("id", 10001);
+                cmd.Parameters.AddWithValue("keys", new[] { "server:dc.example.test" });
+                cmd.Parameters.AddWithValue("key_domain", 1L);
                 cmd.Parameters.AddWithValue("limit", 51);
             }
             var plan = (string)(await cmd.ExecuteScalarAsync(ct))!;
@@ -129,7 +262,7 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
             select e.id from short_events e join servers s on s.id=e.server_id and s.domain_id=e.domain_id
             where {filter} order by e.time_created_utc desc,coalesce(e.id,0) desc,e.summary_key desc limit @limit
             """, false, false);
-        await Measure("Computer after", EntityReader.RecentCandidates(window, filter, true), false, true);
+        await Measure("Computer after", EntityReader.RecentCandidates(window, filter), false, true);
         await Measure("Activity before", AdAccountEvents.Source(null, scope: " and h.domain_id=$4",
             filter: " and h.event_kind in (4624,4625) and (upper(h.actor)=$5 or (h.event_kind=4625 and lower(h.actor)=any($6)))")
             + AdUserCard.ActivitySql, true, false);
@@ -189,6 +322,8 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
             cmd.Parameters.AddWithValue("boundary", Now.Date.AddDays(-14));
             cmd.Parameters.AddWithValue("start", Now.Date);
             cmd.Parameters.AddWithValue("id", 10001);
+                cmd.Parameters.AddWithValue("keys", new[] { "server:dc.example.test" });
+                cmd.Parameters.AddWithValue("key_domain", 1L);
             return cmd;
         }
         await using (var selected = Read(sql))
@@ -248,9 +383,7 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
         using var host = new HostBuilder().ConfigureAppConfiguration(c => c.AddConfiguration(Config(fixture.Dsn("adlog_user")))).Build();
         await using var store = new EntityReadStore(new PostgresConnectionFactory(Config(fixture.Dsn("adlog_user"))));
         var reader = new EntityReader(store,new EntityDirectoryReader(store,host.Services.GetRequiredService<IHostEnvironment>()),host.Services);
-        var candidates = typeof(EntityReader).GetMethod("EvidenceCandidates",BindingFlags.Instance|BindingFlags.NonPublic)!
-            .CreateDelegate<Func<int,EntityReadOptions,int,CancellationToken,Task<JsonArray>>>(reader);
-        var rows = await candidates(10001,new(),20,ct);
+        var rows = (await reader.ShortEvidenceCandidates(10001,new(),20,ct)).Rows;
         Assert.Equal(1001,EntityReader.Number(Assert.Single(rows)!.AsObject(),"event_db_id"));
         // Future partitions inherit lookup indexes without an operations step.
         await store.DisposeAsync();
