@@ -14,6 +14,7 @@ using Sli.Server.Agents.Ingress;
 using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle.Security;
+using Sli.Server.Problems;
 using Sli.Server.InstallationSetup;
 using Sli.Server.Semantic;
 using Sli.Server.Semantic.Password;
@@ -73,6 +74,24 @@ public class FileAuditConsumerDatabaseTests
     }
     private static async Task<long> Number(NpgsqlConnection db,string sql,CancellationToken ct)
     { await using var cmd=new NpgsqlCommand(sql,db);return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct)); }
+    // The problem belongs to the domain of its server: the queue shows it there and nowhere else.
+    private static async Task AssertProblemDomain(NpgsqlConnection app, long problem, CancellationToken ct)
+    {
+        foreach (var (domain, expected) in new[] { (1L, true), (2L, false) })
+        {
+            await using var check = new NpgsqlCommand("select public.semantic_finding_in_domains_v265(@id,@domains)", app);
+            check.Parameters.AddWithValue("id", problem);
+            check.Parameters.AddWithValue("domains", new[] { domain });
+            Assert.Equal(expected, (bool)(await check.ExecuteScalarAsync(ct))!);
+            var queue = ProblemRepository.FindingsQueries(
+                new FindingQuery(null, null, null, null, null, null, null, [domain], 50, false)
+                { QueueView = "open", QueueList = true, PageQueue = true }, useQueueRead: true, useStoredRows: true);
+            await using var page = new NpgsqlCommand("select count(*) from (" + queue.Page + ") q where q.id=@problem", app);
+            foreach (var (name, value) in queue.Arguments) page.Parameters.AddWithValue(name, value ?? DBNull.Value);
+            page.Parameters.AddWithValue("problem", problem);
+            Assert.Equal(expected ? 1L : 0L, (long)(await page.ExecuteScalarAsync(ct))!);
+        }
+    }
     private static async Task Write(NpgsqlConnection db,Guid packet,JsonArray rows,CancellationToken ct)
     {
         await using var cmd=new NpgsqlCommand("select write_file_actions389(@packet,@rows)",db);
@@ -973,12 +992,15 @@ public class FileAuditConsumerDatabaseTests
         Assert.Equal(2, await Number(owner, "select count(*) from sli_plugin_file_audit.access_snapshots where completeness='partial'", ct));
     }
 
-    [Fact]
-    public async Task Paged_unicode_apply_publishes_110_file_writes_while_a_backfill_drains()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Paged_unicode_apply_publishes_110_file_writes_while_a_backfill_drains(bool configuredSourceName)
     {
         const string root = @"C:\SLI-Lab-Files\Обмен";
         const string commandId = "paged-unicode-apply";
-        const string source = "files.example.test";
+        // Without a configured source_name the agent sends the source id as the packet header.
+        string source = configuredSourceName ? "files.example.test" : AgentFileAuditValidatorTests.ActionHost.ToString();
         const string sid = "S-1-5-21-100000001-200000002-300000003-1001";
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -1014,6 +1036,15 @@ public class FileAuditConsumerDatabaseTests
             """,ct);
         var (_, _, policy) = AgentFileAuditValidatorTests.ActionPacket();
         policy.Roots[0]!["path"] = root;
+        if (!configuredSourceName)
+        {
+            // The configuration made by the server, on a domain controller.
+            policy.Value.Remove("source_name");
+            await PostCollectionPostgres.Sql(owner, """
+                update sli_agents set assigned_modules=assigned_modules #- '{0,config,source_name}';
+                update servers set role='domain_controller' where id=900227;
+                """, ct);
+        }
         var now = Iso8601.Truncate(DateTimeOffset.UtcNow);
         var observed = now.AddMilliseconds(-31);
         var referenceAt = now.AddHours(-8);
@@ -1287,6 +1318,8 @@ public class FileAuditConsumerDatabaseTests
             where rule_code='semantic.qw.file-ransom' and public.is_semantic_finding_published_v1(id)
             """,ct));
         long problem = await Number(owner,"select id from public.findings_active where rule_code='semantic.qw.file-ransom'",ct);
+        await AssertProblemDomain(app, problem, ct);
+        if (!configuredSourceName) return;
         await PostCollectionPostgres.Sql(owner, """
             insert into sli_plugin_file_audit.actions(action_id,contract_version,agent_id,source_instance_id,
                 collection_scope_id,observed_at,subject_sid,path,operation,outcome,projection_version)

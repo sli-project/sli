@@ -630,6 +630,175 @@ public sealed class ColdIndexAndDomainCachePostgresTests(ITestOutputHelper outpu
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 
+    [Fact]
+    public async Task File_event_problems_without_a_source_name_belong_to_the_domain_of_the_agent_server()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        int previous = MigrationDirectory.Read().Where(m => m.Version < 713).Max(m => m.Version);
+        var later = await fixture.RollbackAfterAsync(previous, ct);
+        var installation = Guid.Parse("10000000-0000-4000-8000-000000000001");
+
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await ExecAsync(owner, """
+            insert into domains(id,forest_id,fqdn)
+            select 2,forest_id,'other.example.test' from domains where id=1 on conflict do nothing;
+            insert into servers(id,domain_id,hostname,fqdn,role,is_active)
+            values
+                (921,1,'fa','fa.example.test','file_server',true),
+                (922,2,'fb','fb.other.example.test','file_server',true),
+                (923,1,'foff','foff.example.test','file_server',false),
+                (924,1,'ftwin','ftwin.example.test','file_server',true),
+                (925,2,'ftwin','ftwin.other.example.test','file_server',true),
+                (926,1,'fdis','fdis.example.test','file_server',true),
+                (927,1,'fnamed','fnamed.example.test','file_server',true),
+                (928,1,'fdc','fdc.example.test','domain_controller',true),
+                (929,1,'dc1','dc1.example.test','domain_controller',true);
+            insert into semantic_default_installation(installation_id) values(@inst) on conflict do nothing;
+            """, ct, ("inst", installation));
+
+        foreach (var (agent, host, role, status) in new (string, string, string?, string)[]
+        {
+            ("a", "FA.example.test", "file_server", "active"), ("b", "fb", "file_server", "active"),
+            ("none", "fnone", "file_server", "active"), ("off", "foff", "file_server", "active"),
+            ("twin", "ftwin", "file_server", "active"), ("disabled", "fdis", "file_server", "disabled"),
+            ("foreign", "fdc", "file_server", "active"), ("dc", "dc1", null, "active"),
+        })
+            await ExecAsync(owner, """
+                insert into sli_agents(id,host_id,key_fingerprint,instance_name,status,registration_host_name,machine_role)
+                values(md5(@agent)::uuid,md5('host:'||@agent)::uuid,encode(sha256(convert_to(@agent,'UTF8')),'hex'),@agent,@status,@host,@role)
+                """, ct, ("agent", agent), ("host", host), ("role", role), ("status", status));
+
+        // One scope is one source of one agent. A header of "id" is the source id itself; "none" is a packet without a header source.
+        int packet = 0;
+        async Task Evidence(long finding, string agent, params string[] headers)
+        {
+            string key = $"{finding}:{agent}";
+            await ExecAsync(owner, """
+                insert into findings(id,fingerprint,rule_code,title,status,severity,source,actor,target,evidence_count,first_seen_utc,last_seen_utc)
+                values(@finding,'semantic:'||encode(sha256(convert_to(@finding::text,'UTF8')),'hex'),'semantic.qw.file-ransom',
+                    'File finding','new','high','src','actor','target',1,now()::text,now()::text)
+                on conflict do nothing;
+                insert into finding_evidence_source_bindings(
+                    principal_oid,principal_name,installation_id,plugin_id,source_instance_id,source_generation,collection_scope_id,storage_kind,agent_id)
+                select oid,rolname,@inst,'sli.file-audit',md5(@key)::uuid::text,@key,'root-1','file_audit_observation',md5(@agent)::uuid
+                from pg_roles where rolname='sli_semantic_login';
+                insert into sli_plugin_file_audit.observations(
+                    evidence_key,agent_id,source_instance_id,collection_scope_id,channel,provider,generation,
+                    record_id,event_id,event_version,observed_at,policy_revision,core_evidence_ref,payload_sha256,normalized)
+                values(encode(sha256(convert_to(@key,'UTF8')),'hex'),md5(@agent)::uuid,md5(@key)::uuid::text,'root-1','Security',
+                    'Microsoft-Windows-Security-Auditing',@key,1,4663,1,now(),1,'ref-'||@key,repeat('f',64),'{}');
+                insert into finding_evidence_refs(finding_id,installation_id,plugin_id,source_instance_id,source_generation,collection_scope_id,storage_kind,native_id,sha256)
+                values(@finding,@inst,'sli.file-audit',md5(@key)::uuid::text,@key,'root-1','file_audit_observation',
+                    encode(sha256(convert_to(@key,'UTF8')),'hex'),repeat('f',64));
+                """, ct, ("finding", finding), ("agent", agent), ("key", key), ("inst", installation));
+            foreach (var header in headers)
+                await ExecAsync(owner, """
+                    insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt)
+                    values(md5(@agent)::uuid,'sli.file-audit',@n,md5('packet:'||@n)::uuid,repeat('b',64),
+                        jsonb_build_object('module_id','sli.file-audit','source_instance_id',md5(@key)::uuid::text,'generation',@key,'sequence',@n),
+                        '{"status":"committed"}');
+                    insert into sli_agent_packet_inbox(packet_id,envelope,packet,event_rows,imported_at)
+                    values(md5('packet:'||@n)::uuid,
+                        jsonb_build_object('module_id','sli.file-audit','source_instance_id',md5(@key)::uuid::text,'generation',@key,'sequence',@n),
+                        jsonb_build_object('header',case @header when 'none' then '{}'::jsonb
+                            when 'id' then jsonb_build_object('source',md5(@key)::uuid::text)
+                            else jsonb_build_object('source',@header) end),
+                        '[]',now());
+                    """, ct, ("agent", agent), ("n", ++packet), ("key", key), ("header", header));
+        }
+
+        await Evidence(2001, "a", "id");
+        await Evidence(2002, "none", "id");
+        await Evidence(2003, "off", "id");
+        await Evidence(2004, "twin", "id");
+        await Evidence(2005, "disabled", "id");
+        await Evidence(2006, "a", "id");
+        await Evidence(2006, "b", "id");
+        await Evidence(2007, "a", "id", "none");
+        await Evidence(2008, "b", "FNAMED");
+        await Evidence(2009, "a", "id");
+        await Evidence(2010, "foreign", "id");
+        await Evidence(2011, "dc", "id");
+        await Evidence(2012, "a", "id");
+        await Evidence(2013, "a", "id", "fb");
+
+        // 2009 adds a Windows event of domain A; 2012 adds a directory record of domain A, which takes the mixed-evidence branch.
+        await ExecAsync(owner, """
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields,source_sha256,evidence_role)
+            values(2009,9001,now(),4625,1,'dc1','{"$channel":"Security"}','{}','{}',sha256('c1'::bytea),'semantic_scenario');
+            insert into storage_v2_entity_type(value) values('ad_user') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select 9501,id,'ad:1:user1','User 1',1,sha256('u1'::bytea)
+                from storage_v2_entity_type where value='ad_user';
+            insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status)
+                values(md5('run-1')::uuid,'sli.windows.ad-context','1',1,'full',now()-interval '1 hour',sha256('run-1'::bytea),'completed');
+            insert into ad_context_sections(run_id,section_name,status,record_count)
+                values(md5('run-1')::uuid,'directory_accounts','complete',1);
+            insert into ad_context_evidence(id,evidence_key,source_pack_id,source_run_id,evidence_type,locator_json,observed_at_utc,integrity_sha256)
+                values(9501,'adctx:1:user1','sli.windows.ad-context',md5('run-1')::uuid,'entity_observation',
+                    '{"section":"directory_accounts","record_key":"ad:1:user1"}',now()-interval '1 hour',sha256('ev-1'::bytea));
+            insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,last_observed_at_utc,content_sha256,attributes_json,source_run_id)
+                values(9501,'directory_accounts',now()-interval '2 hours',now()-interval '1 hour',sha256('ver-1'::bytea),
+                    '{"record_key":"ad:1:user1"}',md5('run-1')::uuid);
+            """, ct);
+        await ExecAsync(owner, """
+            insert into finding_evidence_refs(finding_id,installation_id,plugin_id,source_instance_id,source_generation,collection_scope_id,storage_kind,native_id,sha256)
+            select 2012,@inst,'sli.ad-snapshot','domain:1','directory-v1','','ad_directory_observation','9501',r.sha256
+            from public.identity_snapshot_rows_v301(
+                jsonb_build_object('plugin_id','sli.ad-snapshot','source_instance_id','domain:1','source_generation','directory-v1','collection_scope_id',''),
+                array[9501::bigint]) r
+            """, ct, ("inst", installation));
+        Assert.Equal(1L, await new NpgsqlCommand(
+            "select count(*) from finding_evidence_refs where finding_id=2012 and storage_kind='ad_directory_observation'", owner).ExecuteScalarAsync(ct));
+
+        await using var reader = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await reader.OpenAsync(ct);
+        // Answers for: all domains as null, domain A, domain B, the list of both.
+        async Task<string> Visible(long finding)
+        {
+            var answers = "";
+            foreach (var domains in new long[]?[] { null, [1], [2], [1, 2] })
+                answers += await CheckDomainAsync(reader, finding, domains, ct) ? "Y" : "n";
+            return answers;
+        }
+
+        Assert.Equal("nnnn", await Visible(2001));
+        var named = await Visible(2008);
+        Assert.Equal("YYnY", named);
+
+        await fixture.Pg.ApplyMigrationsAsync(Enumerable.Reverse(later), ct);
+        await ExecAsync(owner, "select pg_stat_reset()", ct);
+
+        foreach (var (finding, expected) in new (long, string)[]
+        {
+            (2001, "YYnY"), // one active server of the agent name in A
+            (2002, "nnnn"), // no server
+            (2003, "nnnn"), // inactive server
+            (2004, "nnnn"), // the same name in A and B
+            (2005, "YYnY"), // disabled agent keeps its problems
+            (2006, "YnnY"), // two agents, servers in A and B
+            (2007, "nnnn"), // source id and no header source in one generation
+            (2008, named),  // a configured server name is resolved by name, as before
+            (2009, "YYnY"), // file event and Windows event of A
+            (2010, "nnnn"), // the server of this name is a domain controller, the agent is a file server
+            (2011, "YYnY"), // no machine role means domain controller
+            (2012, "YYnY"), // file event and directory record of A
+            (2013, "nnnn"), // one generation points at A by id and at B by name
+        })
+            Assert.Equal((finding, expected), (finding, await Visible(finding)));
+
+        await PostCollectionPostgres.Sql(reader, "select pg_stat_force_next_flush()", ct);
+        await PostCollectionPostgres.Sql(owner, "select pg_stat_clear_snapshot()", ct);
+        Assert.Equal(0L, await new NpgsqlCommand(
+            "select seq_scan+coalesce(idx_scan,0) from pg_stat_user_tables where relname='sli_agent_packet_inbox'", owner).ExecuteScalarAsync(ct));
+
+        await ExecAsync(owner, "update servers set role='workstation' where id=928", ct);
+        Assert.Equal("nnnn", await Visible(2010));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
     private static async Task ExecAsync(NpgsqlConnection conn, string sql, CancellationToken ct, params (string Key, object? Value)[] args)
     {
         await using var cmd = new NpgsqlCommand(sql, conn) { CommandTimeout = 0 };
