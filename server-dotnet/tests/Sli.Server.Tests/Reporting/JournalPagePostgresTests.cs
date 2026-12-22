@@ -90,7 +90,7 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
                     '[{"name":"spray","count":1}]' from generate_series(1,40) n;
                 insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
                 values(900,current_date-9,4720,1,'v6-user','2001:db8::8','v6.example.test',
-                    '{"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}');
+                    '{"$server_id":900002,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}');
                 update event_cold_facts c set journal_search=journal_event_search542(row(c.*)::event_hot) where event_id=900;
                 """, ct);
         var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
