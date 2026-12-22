@@ -18,7 +18,7 @@ import { EntityChangesLink, useEntityOpenProblems, useEntityReportAccess } from 
 import { UserLogonActivity, useUserCardDetail, UserPrivileges, UserRawData } from "../plugins/ad/UserCard";
 import { userActivitySource, userDeviations, userDisplayText, userObjects, userText } from "../plugins/ad/UserChecks";
 
-type AttentionRow = { id: string; title: string; severity: unknown; time: string | null; href?: string };
+type AttentionRow = { id: string; title: string; severity: unknown; time: string | null; href?: string; repeats?: number };
 const ranks = ["critical", "high", "medium", "low"];
 const rank = (value: unknown) => typeof value === "string" && ranks.includes(value) ? ranks.indexOf(value) : ranks.length;
 const stamp = (value: unknown) => Date.parse(userText(value) ?? "") || 0;
@@ -30,7 +30,8 @@ function AttentionTable({ rows, format }: { rows: AttentionRow[]; format: (value
   const ordered = [...rows].sort((left, right) => rank(left.severity) - rank(right.severity) || stamp(right.time) - stamp(left.time));
   return <DataTable caption={t("entities.card.important")} rows={ordered} rowKey={(row) => row.id} showFooter={false} columns={[
     { key: "severity", label: t("entities.card.severity"), render: (row) => <SeverityBadge severity={row.severity}/> },
-    { key: "title", label: t("entities.card.attentionItem"), render: (row) => row.href ? <a href={row.href}>{row.title}</a> : row.title },
+    { key: "title", label: t("entities.card.attentionItem"), render: (row) => <>{row.href ? <a href={row.href}>{row.title}</a> : row.title}
+      {row.repeats ? <> ×{formatNumber(row.repeats)}</> : null}</> },
     { key: "time", label: t("entities.section.events.colTime"), render: (row) => format(row.time) },
   ]}/>;
 }
@@ -173,7 +174,13 @@ export function AdEntityCard({ data, object, fields, requestedTab, selectTab, re
     if (!rowId || !title) return [];
     const params = new URLSearchParams(open.params);
     params.set("id", rowId);
-    return [{ id: `problem:${rowId}`, title, severity: row.severity, time: userText(row.last_seen_utc),
+    // A folded line opens the whole group and shows its size, as in the queue.
+    if (row.problem_cohort) params.set("group", "1");
+    const occurrences = Number(row.occurrence_count);
+    const [attack] = userObjects([row.queue_attack]);
+    const repeats = row.problem_cohort && occurrences > 1 && !attack?.guess_address_group
+      && occurrences !== Number(attack?.event_count) ? occurrences : undefined;
+    return [{ id: `problem:${rowId}`, title, severity: row.severity, time: userText(row.last_seen_utc), repeats,
       href: withReturnTo(`/app/report/security.problems?${params}`, location) }];
   });
   const checkRows = (allowInventory ? checks.data?.items ?? [] : []).flatMap((row) => {

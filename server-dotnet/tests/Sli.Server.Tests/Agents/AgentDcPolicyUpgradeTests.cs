@@ -360,6 +360,82 @@ public sealed class AgentDcPolicyUpgradeTests
     }
 
     [Fact]
+    public void Every_detection_has_nonempty_groups_of_its_own_events()
+    {
+        foreach (var (_, events, needs) in SetupCollectionHealth.DcDetections())
+        {
+            Assert.NotEmpty(needs);
+            foreach (var group in needs)
+            {
+                Assert.NotEmpty(group);
+                Assert.Empty(group.Except(events));
+            }
+        }
+    }
+
+    [Fact]
+    public void Alternative_events_keep_detections_running_but_correlation_requires_every_group()
+    {
+        static JsonObject Gap(string rule, params int[] omitted)
+        {
+            var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+            var config = agent["assigned_modules"]![0]!["config"]!;
+            var ids = config["allow_event_ids"]!.AsArray();
+            foreach (var id in ids.ToArray())
+                if (omitted.Contains(int.Parse(id!.ToString()))) ids.Remove(id);
+            config["channels"]![DcCursor.PrintAdmin] = false;
+            if (omitted.Contains(7045)) config["channels"]!["System"] = false;
+            return Assert.Single(SetupCollectionHealth.DcDetectionGaps(agent, [], DateTimeOffset.UtcNow)!,
+                gap => gap!["rule"]!.ToString() == rule)!.AsObject();
+        }
+
+        var tamper = Gap("qw.agent-tamper", 4688, 4104);
+        Assert.True(tamper["partial"]!.GetValue<bool>());
+        Assert.Equal(["4688", "4104"], tamper["missing"]!.AsArray().Select(input => input!["event_id"]!.ToString()));
+        Assert.False(Gap("qw.ransom-precursor", 4688, 4104).ContainsKey("partial"));
+        Assert.True(Gap(DcAuditEvents.Print)["partial"]!.GetValue<bool>());
+        Assert.False(Gap(DcAuditEvents.Print, 4697, 7045).ContainsKey("partial"));
+        Assert.False(Gap(IdentityAttacks.GoldenTicket, 4768).ContainsKey("partial"));
+        Assert.False(Gap(IdentityAttacks.NewAdmin, 4720).ContainsKey("partial"));
+        Assert.True(Gap("qw.privileged-group-addition", 4720)["partial"]!.GetValue<bool>());
+        Assert.False(Gap(PasswordAttacks.Success, 4624).ContainsKey("partial"));
+        Assert.False(Gap(PasswordAttacks.Success, 4625, 4771).ContainsKey("partial"));
+        Assert.True(Gap(PasswordAttacks.Success, 4625)["partial"]!.GetValue<bool>());
+    }
+
+    [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(null, true, false)]
+    [InlineData(false, true, true)]
+    public void Command_line_requires_current_negative_readback(bool? enabled, bool creation, bool stale)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var at = now.AddDays(stale ? -1 : 0).UtcDateTime;
+        var agent = AgentEnrollmentService.UpgradeDcPolicy(Legacy(), [])!;
+        agent["applied_policy_revision"] = 7L;
+        agent["windows_audit"] = JsonSerializer.SerializeToNode(new
+        {
+            policy_revision = 7L, reported_at = at, checked_at = at, dc_audit_support = "v1",
+            command_line_enabled = enabled,
+            dc_settings = new[] { new { name = "process_creation", enabled = creation },
+                new { name = DcAuditPlan.ScriptBlock, enabled = false } }
+        });
+        var gaps = SetupCollectionHealth.DcDetectionGaps(agent, [], now)!;
+        foreach (var rule in new[] { "qw.ransom-precursor", "qw.agent-tamper", "qw.agent-silenced" })
+        {
+            var gap = gaps.SingleOrDefault(item => item!["rule"]!.ToString() == rule);
+            var missing = gap?["missing"]?.AsArray() ?? [];
+            Assert.Equal(!stale && enabled == false, missing.Any(input => input!["name"]!.ToString() == "process_command_line"
+                && input["event_id"]!.ToString() == "4688" && input["cause"]!.ToString() == "missing"));
+            Assert.Equal(!stale && !creation, missing.Any(input => input!["name"]!.ToString() == "process_creation"));
+            if (!stale && rule == "qw.ransom-precursor")
+                Assert.Equal(enabled != false, gap!.AsObject().ContainsKey("partial"));
+        }
+    }
+
+    [Fact]
     public void Status_uses_current_audit_readback_and_reports_refused_channels_and_missing_groups()
     {
         var now = DateTimeOffset.UtcNow;

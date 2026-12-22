@@ -24,6 +24,21 @@ public sealed class SnapshotModuleTests : IDisposable
         : GpoSnapshotModule.Normalize(v["raw"]!.AsObject(), p, () => FamilyId);
 
     [Theory]
+    [InlineData("System/Credentials Delegation")]
+    [InlineData("System/Scripts")]
+    [InlineData("Control Panel/Display")]
+    public void TemplateCategoryDoesNotMaskState(string category)
+    {
+        var scenario = Scenario("gpo-full");
+        scenario["raw"]!["snapshot"]!["settings"] = new JsonArray(new JsonObject
+        {
+            ["category"] = category, ["path"] = "Policy", ["setting_name"] = "Example", ["value_display"] = "Enabled"
+        });
+        var data = Normalize(scenario, Policy("gpo-full"))["gpo_v2"].Data;
+        Assert.Equal("Enabled", data["settings"]![0]!["value_display"]!.ToString());
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void HealthCensusIsIndependentOfWhichControllersReturnedChecks(bool completed)

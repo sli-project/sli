@@ -10,7 +10,24 @@ namespace Sli.Server.InstallationSetup;
 public static partial class SetupCollectionHealth
 {
     // Only event inputs. Snapshot, file and NPS rules have other sources.
-    internal static IEnumerable<(string Rule, int[] Events)> DcDetections()
+    internal static IEnumerable<(string Rule, int[] Events, int[][] Needs)> DcDetections()
+    {
+        foreach (var (rule, events) in DcDetectionEvents())
+        {
+            int[][] needs = rule switch
+            {
+                IdentityAttacks.GoldenTicket or IdentityAttacks.GoldenEncryption or IdentityAttacks.GoldenSid
+                    or IdentityAttacks.PassTicket => events.Select(code => new[] { code }).ToArray(),
+                PasswordAttacks.Success => [[4624], [4625, 4771]],
+                IdentityAttacks.NewAdmin => [[4720], [4728, 4732, 4756]],
+                "qw.privileged-group-addition" => [[4728, 4732, 4756]],
+                _ => [events]
+            };
+            yield return (rule, events, needs);
+        }
+    }
+
+    private static IEnumerable<(string Rule, int[] Events)> DcDetectionEvents()
     {
         foreach (var group in DcAuditEvents.Events.GroupBy(pair => pair.Value.Id))
             yield return (group.Key, group.Select(pair => pair.Key).ToArray());
@@ -119,9 +136,10 @@ public static partial class SetupCollectionHealth
             || code is (4625 or 4766 or 4771 or 4776 or 4794 or 4723 or 4724) && missingFailure.Contains(name);
 
         var gaps = new JsonArray();
-        foreach (var (rule, events) in DcDetections())
+        foreach (var (rule, events, needs) in DcDetections())
         {
             var missing = new JsonArray();
+            var unavailable = new HashSet<int>();
             foreach (int code in events)
             {
                 var channel = code switch { 104 or 7036 or 7040 or 7045 or >= 5827 and <= 5831 => "System", 4104 => DcAuditPlan.PowerShell,
@@ -142,15 +160,25 @@ public static partial class SetupCollectionHealth
                     : !channels.Contains(channel) || refused.Contains(channel) || failed.Contains(channel) ? channel
                     : allowed?.Contains(code) == false || groups?.Contains(group) == false ? group
                     : Subcategory(code) is { } name && MissingAudit(name, code) ? name : null;
+                if (code == 4688 && rule is ("qw.ransom-precursor" or "qw.agent-tamper" or "qw.agent-silenced")
+                    && observed && report!["command_line_enabled"]?.GetValue<bool>() == false)
+                {
+                    unavailable.Add(code);
+                    missing.Add(new JsonObject { ["event_id"] = code, ["name"] = "process_command_line", ["cause"] = "missing" });
+                }
                 if (reason is not null)
                 {
+                    unavailable.Add(code);
                     string cause = reason == "unavailable" ? "unsupported"
                         : reason == channel && refused.Contains(channel) ? "read_error"
                         : causes.GetValueOrDefault(reason, "missing");
                     missing.Add(new JsonObject { ["event_id"] = code, ["name"] = reason, ["cause"] = cause });
                 }
             }
-            if (missing.Count > 0) gaps.Add(new JsonObject { ["rule"] = rule, ["missing"] = missing });
+            if (missing.Count == 0) continue;
+            var gap = new JsonObject { ["rule"] = rule, ["missing"] = missing };
+            if (needs.All(group => group.Any(code => !unavailable.Contains(code)))) gap["partial"] = true;
+            gaps.Add(gap);
         }
         return gaps;
     }

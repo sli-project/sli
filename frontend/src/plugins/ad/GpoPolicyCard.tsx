@@ -7,7 +7,7 @@ import { Icon } from "../../design-system/Icon";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { counted, t, type MessageKey } from "../../i18n";
 import { auditLeaf, auditLeafLabel, auditLeafValue } from "./gpo-audit-setting";
-import { boundedGpoText, displaySetting, displaySettings, gpoSettingMetadata, isBinarySetting, isDn, isSid, maskedValue, projectedSettings, type Setting } from "./gpo-settings";
+import { boundedGpoText, displaySetting, displaySettings, gpoSettingMetadata, isBinarySetting, isTemplateSetting, templateValue, isDn, isSid, maskedValue, projectedSettings, type Setting } from "./gpo-settings";
 import { GpoSnapshotComparison, type Versions } from "./GpoSnapshotComparison";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { GpoChangePeriod, groupPolicyLinks, PolicyCardLinks, periods, sides, type GpoPeriod, type LinkRow, type Side } from "./GpoPolicyTables";
@@ -33,7 +33,7 @@ export type PolicyRow = Versions & {
 };
 type Permission = { id: string; trustee_name?: string; trustee_sid?: string; permission?: string; denied?: boolean; inherited?: boolean };
 type Ace = Permission & { rights?: string[]; ace_index?: number; access_mask?: number; object_type?: string; propagation_flags?: number };
-export type Change = { id: string; object_id: string; object_type: string; field: string; kind: string; name?: string;
+export type Change = { id: string; object_id: string; object_type: string; field: string; kind: string; name?: string; path?: string;
   observed_at?: string; before_value?: string | null; after_value?: string | null; related_object_id?: string;
   before_sha256?: string; after_sha256?: string };
 type PolicyEvent = { event_id: number; observed_at: string; controller?: string | null; channel: string; actor?: string | null };
@@ -421,28 +421,37 @@ function CopyValue({ value, label = t("reports.gpo.copy") }: { value: string; la
   }}>{state === "ready" ? label : t(state === "copied" ? "reports.gpo.copied" : "reports.gpo.copy_failed")}</button>;
 }
 
-export const visibleChanges = (changes: Change[]) =>
-  changes.filter(change => change.object_type !== "gpo_setting" || !gpoSettingMetadata(change.name));
+function changeSetting(change: Change, byId?: Map<string, Setting>) {
+  const setting = byId?.get(change.object_id);
+  return { ...setting, setting_name: change.name ?? setting?.setting_name, path: change.path ?? setting?.path };
+}
+
+export const visibleChanges = (changes: Change[], byId?: Map<string, Setting>) =>
+  changes.filter(change => change.object_type !== "gpo_setting" || !gpoSettingMetadata(changeSetting(change, byId)));
 
 export function PolicyChanges({ changes, settings = [], policyNames }: {
   changes: Change[]; settings?: Setting[]; policyNames?: Map<string, string>;
 }) {
   const byId = new Map(settings.map((setting) => [setting.id, setting]));
   const display = new Map(displaySettings(settings).map((setting) => [setting.id, setting]));
-  const displayed = visibleChanges(changes).map((change) => {
+  const displayed = visibleChanges(changes, byId).map((change) => {
     const setting = change.object_type === "gpo_setting" ? byId.get(change.object_id) : undefined;
-    const leaf = auditLeaf(setting?.setting_name, setting?.path, setting?.category, setting?.extension);
+    const row = changeSetting(change, byId);
+    const template = change.object_type === "gpo_setting" && isTemplateSetting(row);
+    const leaf = template ? undefined : auditLeaf(setting?.setting_name, setting?.path, setting?.category, setting?.extension);
     if (!leaf) {
       const renderValue = (value?: string | null) => {
         const text = boundedGpoText(value);
-        if (!text || text === maskedValue || isBinarySetting(change.name, text, setting?.category) || isSid(text) || isDn(text)) return undefined;
+        if (!text || text === maskedValue || isBinarySetting({ ...row, value_display: text })) return undefined;
+        if (template && change.field === "value_display") return templateValue(text);
+        if (isSid(text) || isDn(text)) return undefined;
         if (change.object_type === "gpo_setting" && change.field === "value_display" && setting) {
           const formatted = displaySetting({ ...setting, value_display: text });
           return formatted.principals.length ? principalCount(formatted.principals) : formatted.value_display;
         }
         return change.object_type === "gpo_setting" && /^(?:path|category|setting_name)$/.test(change.field) ? undefined : text;
       };
-      return { ...change, name: display.get(change.object_id)?.setting_name
+      return { ...change, name: template ? boundedGpoText(row.setting_name) : display.get(change.object_id)?.setting_name
         ?? (change.object_type === "gpo_link" ? boundedGpoText(change.name) : undefined),
       before_value: renderValue(change.before_value), after_value: renderValue(change.after_value) };
     }

@@ -15,7 +15,7 @@ export function useEntityReportAccess(key: string) {
 }
 
 export function useEntityOpenProblems(scope: EntityScope | null, allowed: boolean, limit = 1) {
-  const filter = { ...scope, population: "open", queue_view: "all", fold: "false" };
+  const filter = { ...scope, population: "open", queue_view: "all" };
   const query = useQuery({
     queryKey: ["report-v2", "entity-open-problems", scope, limit],
     enabled: allowed && scope !== null,

@@ -227,11 +227,11 @@ public sealed partial class PasswordThresholdPostgresTests
     }
 
     [Fact]
-    public async Task Migration_716_upgrades_714_and_restores_publication_on_rollback()
+    public async Task Migration_716_upgrades_715_and_restores_publication_on_rollback()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 714);
+        await fixture.StartAsync(ct, throughVersion: 715);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var file = MigrationDirectory.Read(716).Single(m => m.Version == 716).Path;
         await using var definition = new NpgsqlCommand(
