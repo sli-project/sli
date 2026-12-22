@@ -287,11 +287,8 @@
   }
 }
 
-[data-problem-card] .sli-ds-header__title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+/* A title on one line widens the whole header and pushes the actions off the screen. */
+[data-problem-card] .sli-ds-header__title { overflow-wrap: anywhere; }
 
 /* Home quick view. Keep the palette local to the drawer. */
 .sli-problem-preview {
