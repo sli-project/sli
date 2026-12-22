@@ -327,13 +327,50 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
     // A heartbeat opens its own connection, and a failure there says nothing about the pass.
     // Retention goes on and the next tick reports again; if failures persist, the stale
     // heartbeat itself marks the service as not ready.
-    async Task<bool> TryHeartbeatAsync(string status, string phase, int interval, JsonObject details, CancellationToken ct)
+    internal Action<string> HeartbeatDiagnostic { get; init; } = line => Console.Error.WriteLine(line);
+
+    static string SafeIdentifier(string? name) =>
+        name is { Length: > 0 and <= 64 } && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '<' or '>' or '$') ? name : "-";
+
+    static string SafePhase(string? phase) => phase switch {
+        "processing" or "waiting_for_lock" or "sleep" or "error" or "completed" or "failed" or "partial" or "blocked"
+        or "agent_inbox_retention" or "agent_receipt_retention" or "semantic_outbox_retention" or "account_check_cleanup"
+        or "partition_retention" or "journal_hourly_refresh" or "problem_autoclose" or "file_audit_check_receipt_retention" => phase,
+        _ => "-"
+    };
+
+    internal static string HeartbeatMessage(Exception error, string phase, JsonObject details)
+    {
+        string operation = "-", effective = "-", progressPhase = "-", site = "-", line = "-";
+        try {
+            if (error.Data[typeof(LifecycleRuntime.HeartbeatFailure)] is LifecycleRuntime.HeartbeatFailure failure) {
+                if (Enum.IsDefined(failure.Operation)) operation = failure.Operation.ToString();
+                effective = SafePhase(failure.Phase);
+            }
+        } catch { /* Exception.Data can be unavailable. */ }
+        string field = phase == "processing" ? "active_phase" : "phase";
+        try {
+            if (details[field] is JsonValue value && value.TryGetValue<string>(out var name))
+                progressPhase = SafePhase(name);
+        } catch { /* Malformed details must not interrupt retention. */ }
+        try {
+            var frame = new System.Diagnostics.StackTrace(error, true).GetFrame(0);
+            if (frame?.GetMethod() is { } method)
+                site = SafeIdentifier(method.DeclaringType?.Name) + "." + SafeIdentifier(method.Name);
+            if (frame?.GetFileLineNumber() is > 0 and var number) line = number.ToString(CultureInfo.InvariantCulture);
+        } catch { /* Symbols and reflection are optional. */ }
+        string label = phase == "processing" ? "active_phase" : "result_phase";
+        return $"storage_lifecycle_heartbeat_failed:{SafeIdentifier(error.GetType().Name)}:{SafeIdentifier(error.InnerException?.GetType().Name)}" +
+            $" requested_phase={SafePhase(phase)} effective_phase={effective} {label}={progressPhase} operation={operation} site={site} line={line}";
+    }
+
+    internal async Task<bool> TryHeartbeatAsync(string status, string phase, int interval, JsonObject details, CancellationToken ct)
     {
         try { await session.HeartbeatAsync(status, phase, interval, details, ct); return true; }
         catch (Exception error) when (!ct.IsCancellationRequested)
         {
-            Console.Error.WriteLine("storage_lifecycle_heartbeat_failed:" + error.GetType().Name + ":" +
-                (error.InnerException?.GetType().Name ?? "-") + ":" + LifecycleJson.Failure(error));
+            try { HeartbeatDiagnostic(HeartbeatMessage(error, phase, details)); }
+            catch { /* A failed diagnostic must not stop retention. */ }
             return false;
         }
     }

@@ -20,7 +20,7 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
     readonly DateTime started = DateTime.UtcNow;
     string? lastSuccess;
     int waitingForLock;
-    void WaitingForLock(bool value) => Volatile.Write(ref waitingForLock,value ? 1 : 0);
+    internal void WaitingForLock(bool value) => Volatile.Write(ref waitingForLock,value ? 1 : 0);
     internal LifecycleRuntime(Func<string, string?> get, LifecycleFiles files)
     {
         this.get = get; this.files = files;
@@ -142,7 +142,63 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
         try { if (await cmd.ExecuteScalarAsync(ct) is not true) throw new LifecycleBlocked("storage_lifecycle_lock_lost"); }
         catch (NpgsqlException) { /* A disconnected backend has already released its session locks. */ }
     }
+    internal enum HeartbeatOperation { build_details, open_connection, prepare_command, serialize_bind, execute, dispose_command, dispose_connection }
+    internal sealed record HeartbeatFailure(HeartbeatOperation Operation, string Phase);
+    internal Action<HeartbeatOperation>? HeartbeatStage { get; init; }
+
     public async Task HeartbeatAsync(string status, string phase, int interval, JsonObject result, CancellationToken ct)
+    {
+        var operation = HeartbeatOperation.build_details;
+        void Enter(HeartbeatOperation stage)
+        {
+            operation = stage;
+            HeartbeatStage?.Invoke(stage);
+        }
+
+        async ValueTask DisposeResourceAsync(IAsyncDisposable resource, HeartbeatOperation stage)
+        {
+            // Successful cleanup during unwinding must leave the original stage intact.
+            try {
+                await resource.DisposeAsync();
+                HeartbeatStage?.Invoke(stage);
+            }
+            catch { operation = stage; throw; }
+        }
+
+        try {
+            Enter(HeartbeatOperation.build_details);
+            var details = HeartbeatDetails(ref phase, result);
+            Enter(HeartbeatOperation.open_connection);
+            var db = await source.OpenConnectionAsync(ct);
+            try {
+                Enter(HeartbeatOperation.prepare_command);
+                var cmd = new NpgsqlCommand("""
+                    insert into runtime_worker_heartbeats(worker_name,worker_id,process_pid,status,phase,expected_interval_seconds,details_json,started_at,heartbeat_at,updated_at)
+                    values('storage_lifecycle',@worker,@pid,@status,@phase,@interval,@details,@started,now(),now())
+                    on conflict(worker_name) do update set worker_id=excluded.worker_id,process_pid=excluded.process_pid,status=excluded.status,
+                      phase=excluded.phase,expected_interval_seconds=excluded.expected_interval_seconds,details_json=excluded.details_json,
+                      started_at=case when runtime_worker_heartbeats.worker_id=excluded.worker_id then runtime_worker_heartbeats.started_at else excluded.started_at end,
+                      heartbeat_at=now(),updated_at=now()
+                    """, db);
+                try {
+                    Enter(HeartbeatOperation.serialize_bind);
+                    cmd.Parameters.AddWithValue("worker", workerId); cmd.Parameters.AddWithValue("pid", Environment.ProcessId); cmd.Parameters.AddWithValue("status", status); cmd.Parameters.AddWithValue("phase", phase);
+                    cmd.Parameters.AddWithValue("interval", interval); cmd.Parameters.AddWithValue("details", NpgsqlDbType.Jsonb, LifecycleJson.Canonical(details)); cmd.Parameters.AddWithValue("started", started);
+                    Enter(HeartbeatOperation.execute);
+                    await cmd.ExecuteNonQueryAsync(ct);
+                }
+                finally { await DisposeResourceAsync(cmd, HeartbeatOperation.dispose_command); }
+            }
+            finally { await DisposeResourceAsync(db, HeartbeatOperation.dispose_connection); }
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested) {
+            try { error.Data[typeof(HeartbeatFailure)] = new HeartbeatFailure(operation, phase); }
+            catch { /* Diagnostic metadata is best effort. */ }
+            throw;
+        }
+    }
+
+    JsonObject HeartbeatDetails(ref string phase, JsonObject result)
     {
         if (phase == "sleep" && LifecycleJson.Text(result, "status") is "ok" or "disabled") lastSuccess = result["ended_at_utc"]?.ToString();
         var details = new JsonObject {
@@ -188,18 +244,7 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
             phase = "waiting_for_lock";
             details["lifecycle_phase"] = phase;
         }
-        await using var db = await source.OpenConnectionAsync(ct);
-        await using var cmd = new NpgsqlCommand("""
-            insert into runtime_worker_heartbeats(worker_name,worker_id,process_pid,status,phase,expected_interval_seconds,details_json,started_at,heartbeat_at,updated_at)
-            values('storage_lifecycle',@worker,@pid,@status,@phase,@interval,@details,@started,now(),now())
-            on conflict(worker_name) do update set worker_id=excluded.worker_id,process_pid=excluded.process_pid,status=excluded.status,
-              phase=excluded.phase,expected_interval_seconds=excluded.expected_interval_seconds,details_json=excluded.details_json,
-              started_at=case when runtime_worker_heartbeats.worker_id=excluded.worker_id then runtime_worker_heartbeats.started_at else excluded.started_at end,
-              heartbeat_at=now(),updated_at=now()
-            """, db);
-        cmd.Parameters.AddWithValue("worker", workerId); cmd.Parameters.AddWithValue("pid", Environment.ProcessId); cmd.Parameters.AddWithValue("status", status); cmd.Parameters.AddWithValue("phase", phase);
-        cmd.Parameters.AddWithValue("interval", interval); cmd.Parameters.AddWithValue("details", NpgsqlDbType.Jsonb, LifecycleJson.Canonical(details)); cmd.Parameters.AddWithValue("started", started);
-        await cmd.ExecuteNonQueryAsync(ct);
+        return details;
     }
     JsonObject Capacity()
     {

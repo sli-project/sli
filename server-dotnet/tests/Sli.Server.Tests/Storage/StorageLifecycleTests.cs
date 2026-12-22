@@ -4,6 +4,8 @@ using System.Threading.Channels;
 using Npgsql;
 using Sli.Server.Storage.Lifecycle;
 using Xunit;
+using Operation = Sli.Server.Storage.Lifecycle.LifecycleRuntime.HeartbeatOperation;
+using Failure = Sli.Server.Storage.Lifecycle.LifecycleRuntime.HeartbeatFailure;
 
 namespace Sli.Server.Tests.Storage;
 
@@ -45,10 +47,10 @@ public sealed class StorageLifecycleTests
         public Task<bool> TryLockAsync(string name, CancellationToken ct) => Task.FromResult(ProcessLock);
         public Task EnsureLocksAsync(CancellationToken ct) { if (LostLock) throw new LifecycleBlocked("storage_lifecycle_lock_lost"); return Task.CompletedTask; }
         public Task ReleaseLockAsync(string name, CancellationToken ct) => Task.CompletedTask;
-        internal int FailedBeats;
-        public Task HeartbeatAsync(string status, string phase, int interval, JsonObject details, CancellationToken ct) {
-            if (status != "starting" && FailedBeats > 0) throw FailedBeats-- % 2 == 0 ? new Npgsql.NpgsqlException("synthetic connection failure") : new InvalidOperationException("synthetic failure");
-            Beats.Add((status, phase, interval, (JsonObject)details.DeepClone())); return Task.CompletedTask;
+        internal Func<string, JsonObject, CancellationToken, Task>? Publish;
+        public async Task HeartbeatAsync(string status, string phase, int interval, JsonObject details, CancellationToken ct) {
+            if (Publish is not null) await Publish(phase, details, ct);
+            Beats.Add((status, phase, interval, (JsonObject)details.DeepClone()));
         }
         public Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct,
             TimeSpan? processingBudget = null, Action<JsonObject>? progress = null)
@@ -425,11 +427,23 @@ public sealed class StorageLifecycleTests
         }
     }
     [Fact]
-    public async Task Failed_heartbeats_are_retried_and_do_not_stop_retention()
+    public async Task Heartbeat_invalid_operation_reports_stage_and_retries()
     {
         using var state = new State();
         var ct = TestContext.Current.CancellationToken;
-        var session = new Session { FailedBeats = 2 };
+        var attempts = new List<JsonObject>();
+        var diagnostics = new List<string>();
+        var session = new Session { Publish = (phase, details, _) => {
+            if (phase == "processing") {
+                attempts.Add((JsonObject)details.DeepClone());
+                if (attempts.Count == 1) {
+                    var error = new InvalidOperationException("synthetic failure");
+                    error.Data[typeof(Failure)] = new Failure(Operation.execute, phase);
+                    throw error;
+                }
+            }
+            return Task.CompletedTask;
+        } };
         var batches = Channel.CreateUnbounded<TaskCompletionSource<JsonObject>>();
         session.Inbox = stop =>
         {
@@ -438,28 +452,149 @@ public sealed class StorageLifecycleTests
             return batch.Task.WaitAsync(stop);
         };
         var ticks = Channel.CreateUnbounded<TaskCompletionSource>();
-        var worker = new StorageLifecycleWorker(session, state.Files, () => Now, heartbeatDelay: (_, stop) =>
+        var delays = new List<TimeSpan>();
+        var worker = new StorageLifecycleWorker(session, state.Files, () => Now, heartbeatDelay: (delay, stop) =>
         {
+            delays.Add(delay);
             var tick = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Assert.True(ticks.Writer.TryWrite(tick));
             return tick.Task.WaitAsync(stop);
-        });
+        }) { HeartbeatDiagnostic = diagnostics.Add };
         var run = worker.RunAsync(new(Once: true), _ => { }, ct);
         (await batches.Reader.ReadAsync(ct)).SetResult(Session.Page("last_scanned_packet_id", Guid.NewGuid(), "partial"));
         var last = await batches.Reader.ReadAsync(ct);
         var pulse = await ticks.Reader.ReadAsync(ct);
-        for (int attempt = 0; attempt < 3; attempt++)
-        {
-            pulse.SetResult();
-            pulse = await ticks.Reader.ReadAsync(ct);
-        }
-        // Two failed attempts, then the same progress is published.
-        Assert.Equal(0, session.FailedBeats);
+        pulse.SetResult();
+        pulse = await ticks.Reader.ReadAsync(ct);
+        Assert.Single(session.Beats);
+        pulse.SetResult();
+        await ticks.Reader.ReadAsync(ct);
+        Assert.All(delays, delay => Assert.Equal(TimeSpan.FromSeconds(30), delay));
+        Assert.True(JsonNode.DeepEquals(attempts[0], attempts[1]));
         Assert.Equal(["starting", "running"], session.Beats.Select(beat => beat.Status));
-        session.FailedBeats = 1;
         last.SetResult(Session.Page("last_scanned_packet_id", Guid.NewGuid()));
         Assert.Equal(0, await run);
         Assert.Contains("partitions", session.Phases);
+        var line = Assert.Single(diagnostics);
+        Assert.StartsWith("storage_lifecycle_heartbeat_failed:InvalidOperationException:-", line);
+        Assert.Contains("requested_phase=processing effective_phase=processing active_phase=agent_inbox_retention operation=execute", line);
+        Assert.DoesNotContain("synthetic", line);
+        Assert.Equal("completed", session.Beats.Last().Details["phase"]?.ToString());
+    }
+
+    sealed class StageFault(Operation target, Exception error)
+    {
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        internal void Inject(Operation current)
+        {
+            if (current == target) throw error;
+        }
+    }
+
+    [Fact]
+    public async Task Heartbeat_reports_runtime_failure_stage()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var state = new State();
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        foreach (var stage in Enum.GetValues<Operation>()) {
+            var original = new InvalidOperationException("synthetic", new IOException());
+            await using var runtime = new LifecycleRuntime(
+                key => key == "ADLOG_PG_DSN" ? fixture.Dsn("sli_storage_lifecycle_login") : null,
+                state.Files) { HeartbeatStage = new StageFault(stage, original).Inject };
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                runtime.HeartbeatAsync("running", "processing", 30, new(), ct));
+            Assert.Same(original, error);
+            Assert.Equal(new Failure(stage, "processing"), error.Data[typeof(Failure)]);
+            var line = StorageLifecycleWorker.HeartbeatMessage(error, "processing", new());
+            Assert.Contains("InvalidOperationException:IOException", line);
+            Assert.Contains($"operation={stage} ", line);
+            Assert.Contains("site=StageFault.Inject ", line);
+        }
+    }
+
+    [Fact]
+    public async Task Heartbeat_reports_effective_lock_phase()
+    {
+        using var state = new State();
+        await using var runtime = new LifecycleRuntime(
+            key => key == "ADLOG_PG_DSN" ? "Host=example.test;Database=test;Username=test;Password=synthetic" : null,
+            state.Files) { HeartbeatStage = stage => {
+                if (stage == Operation.open_connection) throw new InvalidOperationException();
+            } };
+        runtime.WaitingForLock(true);
+        var lines = new List<string>();
+        var worker = new StorageLifecycleWorker(runtime, state.Files) { HeartbeatDiagnostic = lines.Add };
+        Assert.False(await worker.TryHeartbeatAsync("running", "processing", 30,
+            new() { ["active_phase"] = "partition_retention" }, TestContext.Current.CancellationToken));
+        Assert.Contains("requested_phase=processing effective_phase=waiting_for_lock active_phase=partition_retention operation=open_connection", Assert.Single(lines));
+    }
+
+    [Fact]
+    public async Task Heartbeat_redacts_untrusted_details()
+    {
+        const string secret = "password=synthetic\r\nSELECT private FROM packets";
+        var error = new InvalidOperationException(secret, new IOException(secret, new Exception(secret)));
+        error.Data[typeof(Failure)] = new Failure((Operation)999, secret);
+        error.Data["sql"] = secret;
+        using var state = new State();
+        var lines = new List<string>();
+        var session = new Session { Publish = (_, _, _) => throw error };
+        var worker = new StorageLifecycleWorker(session, state.Files) { HeartbeatDiagnostic = lines.Add };
+        Assert.False(await worker.TryHeartbeatAsync(secret, secret, 30, new() { ["phase"] = secret }, TestContext.Current.CancellationToken));
+        var line = Assert.Single(lines);
+        Assert.True(line.Length <= 512);
+        Assert.DoesNotMatch(@"[\r\n]|password|synthetic|SELECT|private|packets", line);
+        Assert.Contains("InvalidOperationException:IOException requested_phase=- effective_phase=- result_phase=- operation=-", line);
+    }
+
+    [Fact]
+    public async Task Heartbeat_missing_symbols_and_details_are_safe()
+    {
+        var error = new InvalidOperationException();
+        error.Data[typeof(Failure)] = "untrusted";
+        Assert.EndsWith("effective_phase=- active_phase=- operation=- site=- line=-",
+            StorageLifecycleWorker.HeartbeatMessage(error, "processing", new() { ["active_phase"] = new JsonObject() }));
+        using var state = new State();
+        var session = new Session { Publish = (phase, _, _) => phase == "sleep" ? Task.FromException(error) : Task.CompletedTask };
+        var lines = new List<string>();
+        var worker = new StorageLifecycleWorker(session, state.Files) { HeartbeatDiagnostic = lines.Add };
+        Assert.Equal(0, await worker.RunAsync(new(Once: true), _ => { }, TestContext.Current.CancellationToken));
+        Assert.Contains("result_phase=completed", Assert.Single(lines));
+        Assert.Contains("partitions", session.Phases);
+    }
+
+    [Fact]
+    public async Task Heartbeat_cancellation_is_propagated()
+    {
+        using var state = new State();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var session = new Session { Publish = (_, _, ct) => Task.Delay(Timeout.Infinite, ct) };
+        var lines = new List<string>();
+        var worker = new StorageLifecycleWorker(session, state.Files) { HeartbeatDiagnostic = lines.Add };
+        var task = worker.TryHeartbeatAsync("running", "processing", 30, new(), stop.Token);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+        Assert.Empty(lines);
+    }
+
+    [Fact]
+    public async Task Heartbeat_failure_does_not_change_purge_failure_reporting()
+    {
+        using var state = new State();
+        var session = new Session {
+            Partition = _ => throw new IOException(),
+            Publish = (phase, _, _) => phase == "error" ? throw new NpgsqlException("synthetic") : Task.CompletedTask
+        };
+        var lines = new List<string>();
+        var worker = new StorageLifecycleWorker(session, state.Files) { HeartbeatDiagnostic = lines.Add };
+        Assert.Equal(2, await worker.RunAsync(new(Once: true), _ => { }, TestContext.Current.CancellationToken));
+        var result = state.Files.Read("storage-lifecycle-last.json")!;
+        Assert.Equal("purge_verification_or_io_failed", result["reason"]?.ToString());
+        Assert.Equal("IOException", result["error_type"]?.ToString());
+        Assert.Contains("result_phase=failed", Assert.Single(lines));
+        Assert.DoesNotContain("purge", lines[0]);
     }
     [Fact]
     public async Task Shutdown_cancels_pending_partition_work_without_writing_success()
