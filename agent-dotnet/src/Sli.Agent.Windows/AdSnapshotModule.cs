@@ -165,8 +165,13 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
             var stable = string.Join('|', new[] { "source_dc", "destination_dc", "naming_context" }.Select(k => attrs[k]?.ToString() ?? "None"));
             if (string.IsNullOrWhiteSpace(attrs["source_dc"]?.ToString()))
             {
-                var ordinal = anonymousLinks[stable] = anonymousLinks.GetValueOrDefault(stable) + 1;
-                stable += $"|{ordinal}";
+                if (Guid.TryParse(Text(item["source_invocation_id"]), out var invocation) && invocation != Guid.Empty)
+                    stable += $"|{invocation:D}";
+                else
+                {
+                    var ordinal = anonymousLinks[stable] = anonymousLinks.GetValueOrDefault(stable) + 1;
+                    stable += $"|{ordinal}";
+                }
                 attrs["display_name"] = Copy(attrs["destination_dc"]);
             }
             else attrs["display_name"] = $"{Text(attrs["source_dc"])} -> {Text(attrs["destination_dc"], "None")}";
