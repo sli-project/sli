@@ -127,6 +127,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     {
         // Restart, changed assignment and command always force a fresh native read.
         // Brief readback checks also catch the next group-policy refresh after an apply.
+        var inventory = new Lazy<Guid[]>(api.BackupKeyObjects);
         var cacheable = policy.AdDc is not null && policy.FileAuditMasks.Count == 0;
         var maxAge = policy.Control.DcAuditGroups is not null || policy.DcLdapAuditReportV1 || policy.AuthSmbDcLogs || policy.HostIntegrityReport
             || policy.SessionReport || policy.FirewallAudit || policy.FirewallAuditPlanSupported || policy.DcPatchReportV1
@@ -149,7 +150,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             {
                 try
                 {
-                    setting[DcBackupKeyAudit.Inventory] = DcBackupKeyAudit.Report(api.BackupKeyObjects());
+                    setting[DcBackupKeyAudit.Inventory] = DcBackupKeyAudit.Report(inventory.Value);
                     return cached;
                 }
                 catch (Exception error) when (error is not OperationCanceledException)
@@ -159,7 +160,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             }
         }
         if (_cached is null || _revision != policy.Revision) _verifyUntil = now.AddMinutes(2);
-        var report = ReconcileNow(policy, now);
+        var report = ReconcileNow(policy, now, inventory);
         _cached = report["windows_audit"]?["management_state"]?.ToString() == "unknown" ? null : (JsonObject)report.DeepClone();
         _revision = policy.Revision; _checkedAt = now;
         _ldapSupported = policy.DcLdapAuditReportV1;
@@ -176,7 +177,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         return report;
     }
 
-    private JsonObject ReconcileNow(AgentPolicy policy, DateTimeOffset now)
+    private JsonObject ReconcileNow(AgentPolicy policy, DateTimeOffset now, Lazy<Guid[]> inventory)
     {
         var workstationProfile = policy.AdDc is null ? policy.Control.WorkstationAuditGroups : null;
         var scopedAudit = (policy.AdDc is not null || workstationProfile is not null) && policy.FileAuditMasks.Count == 0;
@@ -457,7 +458,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             report["checked_at"] = Iso8601.Format(now);
             report[FirewallAuditPlan.Observation] = new FirewallAuditManager(directory, files, api).Reconcile(policy);
         }
-        var settings = new DcAuditSettings(directory, files, api).Reconcile(policy.AdDc is null ? null : policy.Control,
+        var settings = new DcAuditSettings(directory, files, api, inventory).Reconcile(policy.AdDc is null ? null : policy.Control,
             policy.OptionalDcLogs, policy.NtlmDcLog, policy.AuthSmbDcLogs, policy.AuthSmbManagement, policy.FirewallAudit);
         if (settings.Blocked && management != "unknown") report["management_state"] = "blocked";
         if (policy.AdDc is not null)

@@ -5,7 +5,7 @@ namespace Sli.Agent.Core;
 
 // Separate from the legacy audit backup. Missing DWORD and explicit zero must
 // remain distinct on restoration. Channels have a boolean native value.
-internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWindowsAuditApi api)
+internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWindowsAuditApi api, Lazy<Guid[]> inventory)
 {
     private readonly string _path = Path.Combine(directory, "dc-settings.json");
 
@@ -163,7 +163,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 if (enableKeys)
                 {
                     step = "search";
-                    keys = api.BackupKeyObjects();
+                    keys = inventory.Value;
                 }
                 status = "missing";
                 if (inspectKeys || ownsContainer)
@@ -185,7 +185,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 if (!enableKeys && (inspectKeys || ownedKeys.Length > 0))
                 {
                     step = "search";
-                    keys = api.BackupKeyObjects();
+                    keys = inventory.Value;
                 }
                 // Revoke only journaled entries. Never target a replacement by CN.
                 if (!enableKeys && ownedKeys.Length > 0)
