@@ -41,6 +41,7 @@ public sealed class EntityReadEndpointTests
         public bool TimeoutEvents, TimeoutSupplemental, Fail, HistoryUnavailable;
         public int EvidenceReads;
         public JsonArray? Candidates, HydratedRows;
+        public JsonArray KeyRows = Rows("""[{"domain_id":1,"natural_keys":["name:account"]}]""");
         public double EvidenceConfidence = 1.0;
         public JsonArray? SearchRows { get; set; }
         public JsonArray? DirectoryRows { get; set; }
@@ -61,6 +62,7 @@ public sealed class EntityReadEndpointTests
                 result = Convert.ToInt64(args["id"]) == 99 ? new() : Computer
                     ? Rows("""[{"id":1,"entity_type":"ad_computer","domain_id":1,"server_id":2}]""")
                     : Rows("""[{"id":1,"entity_type":"account","domain_id":1,"server_id":2}]""");
+            else if (sql.StartsWith("select domain_id,natural_keys from", StringComparison.Ordinal)) result = KeyRows;
             else if (sql.Contains("with principals as", StringComparison.Ordinal)) result = new();
             else if (Computer && sql.Contains("select id,display_name,first_seen_utc,last_seen_utc", StringComparison.Ordinal))
                 result = Rows("""[{"id":1,"display_name":"DC-01","first_seen_utc":null,"last_seen_utc":null}]""");
@@ -591,6 +593,23 @@ public sealed class EntityReadEndpointTests
         Assert.Equal(10, Assert.Single(eventsBody["events"]!.AsArray())!["event_db_id"]!.GetValue<int>());
         Assert.DoesNotContain(store.Reads, read => read.Sql.Contains("from entity_state_current", StringComparison.Ordinal));
     }
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("""[{"domain_id":1,"natural_keys":[]}]""")]
+    public async Task Card_events_without_keys_are_empty(string lookup)
+    {
+        var store = new Store { KeyRows = Rows(lookup), EntityRows = Rows("""[{"id":1,"entity_type":"ad_user","domain_id":1}]""") };
+        using var host = await Host(store);
+        using var client = host.GetTestClient();
+        var ct = TestContext.Current.CancellationToken;
+        using var response = await client.GetAsync("https://localhost/api/v1/entities/1?view=events", ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = JsonNode.Parse(await response.Content.ReadAsStringAsync(ct))!;
+        Assert.Equal("available", body["events_state"]!.ToString());
+        Assert.Empty(body["events"]!.AsArray());
+        Assert.DoesNotContain(store.Reads, read => read.Args.ContainsKey("keys"));
+    }
+
     [Fact]
     public async Task EntityHistoryCursorPreservesExactBeforeParameters()
     {
@@ -598,7 +617,7 @@ public sealed class EntityReadEndpointTests
         using var response = await client.GetAsync("https://localhost/api/v1/entities/1?before_time_utc=2026-07-18T13:08:19Z&before_event_db_id=5427398&limit=5", TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var preflight = Assert.Single(store.Reads, r => r.Sql.Contains("select e.id as event_db_id,s.id as server_id", StringComparison.Ordinal));
-        Assert.Equal(1, preflight.Args["id"]); Assert.Equal(6, preflight.Args["limit"]);
+        Assert.Equal(new[] { "name:account" }, Assert.IsType<string[]>(preflight.Args["keys"])); Assert.Equal(6, preflight.Args["limit"]);
         Assert.Equal(DateTimeOffset.Parse("2026-07-18T13:08:19Z").UtcDateTime, preflight.Args["before"]); Assert.Equal(5427398L, preflight.Args["before_id"]);
         Assert.Single(store.Reads, r => r.Sql.Contains("cross join lateral public.short_event_entity_links339", StringComparison.Ordinal));
     }

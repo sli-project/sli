@@ -223,9 +223,7 @@ public sealed partial class EntityReader(IEntityReadStore store, EntityDirectory
         {
             try
             {
-                var candidates = computerEvents || directoryEvents
-                    ? await ShortEvidenceCandidates(id, options, limit + 1, ct, computerEvents, directoryEvents)
-                    : await EvidenceCandidates(id, options, limit + 1, ct);
+                var (candidates, keys, keyDomain) = await ShortEvidenceCandidates(id, options, limit + 1, ct, computerEvents, directoryEvents);
                 truncated = candidates.Count > limit;
                 var permitted = new List<(long Id, string Group, bool Technical, bool Security, DateTime? Time)>();
                 foreach (var candidate in candidates.OfType<JsonObject>())
@@ -240,7 +238,7 @@ public sealed partial class EntityReader(IEntityReadStore store, EntityDirectory
                 var byId = new Dictionary<(long,string), JsonObject>();
                 foreach (var projection in permitted.GroupBy(p => (p.Technical, p.Security)))
                 {
-                    var hydrated = await ShortEvidence(id,projection.Where(p=>p.Id>0).Select(p=>p.Id).ToArray(),projection.Where(p=>p.Group.Length>0).Select(p=>p.Group).ToArray(),projection.Key.Technical,projection.Key.Security,limit+1,objectFacade,ct,computerEvents,directoryEvents,
+                    var hydrated = await ShortEvidence(keys,keyDomain,projection.Where(p=>p.Id>0).Select(p=>p.Id).ToArray(),projection.Where(p=>p.Group.Length>0).Select(p=>p.Group).ToArray(),projection.Key.Technical,projection.Key.Security,limit+1,objectFacade,ct,computerEvents,directoryEvents,
                         projection.Where(p => p.Id > 0 && p.Time.HasValue).Select(p => p.Time!.Value).ToArray());
                     foreach (var ev in hydrated.OfType<JsonObject>()) {
                         var key = (ev["event_db_id"] is null ? 0 : Number(ev,"event_db_id"),Text(ev,"summary_key"));
@@ -285,6 +283,5 @@ public sealed partial class EntityReader(IEntityReadStore store, EntityDirectory
             ["limits"] = new JsonObject { ["events"] = limit, ["current_states"] = 64, ["full_history"] = false, ["total_count"] = "not_calculated" }
         };
     }
-    Task<JsonArray> EvidenceCandidates(int id, EntityReadOptions options, int limit, CancellationToken ct) =>
-        ShortEvidenceCandidates(id,options,limit,ct);
+
 }

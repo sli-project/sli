@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -21,10 +20,10 @@ public sealed class EntityEvidencePostgresTests
         var reader = new EntityReader(store, new EntityDirectoryReader(store, host.Services.GetRequiredService<IHostEnvironment>()), host.Services);
         // Exercise the exact query used before evidence authorization/hydration,
         // just as the Python reference captures its private id-only reader.
-        var candidates = typeof(EntityReader).GetMethod("EvidenceCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .CreateDelegate<Func<int, EntityReadOptions, int, CancellationToken, Task<JsonArray>>>(reader);
-        await candidates(1, new EntityReadOptions(), 31, ct);
-        var query = Assert.Single(store.Queries);
+        await reader.ShortEvidenceCandidates(1, new EntityReadOptions(), 31, ct);
+        // The first read resolves the entity keys, the second selects the ids.
+        Assert.Equal(2, store.Queries.Count);
+        var query = store.Queries[1];
 
         // Only our disposable, fully migrated cluster; never an inherited DSN.
         await using var db = new NpgsqlConnection(fixture.Dsn("adlog_user"));
@@ -54,7 +53,9 @@ public sealed class EntityEvidencePostgresTests
         public Task<JsonArray> ReadAsync(string sql, IReadOnlyDictionary<string, object> parameters, int timeoutSeconds, CancellationToken ct)
         {
             Queries.Add((sql, new Dictionary<string, object>(parameters)));
-            return Task.FromResult(new JsonArray());
+            return Task.FromResult(sql.StartsWith("select domain_id,natural_keys from", StringComparison.Ordinal)
+                ? new JsonArray(new JsonObject { ["domain_id"] = 1L, ["natural_keys"] = new JsonArray("name:account") })
+                : new JsonArray());
         }
     }
 }
