@@ -65,7 +65,8 @@ public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
     }
 
     private static Task<JsonObject> ReadAsync(IReportSession db, string term, CancellationToken ct, bool pageOnly = true,
-        string? cursor = null, int limit = 50, JournalPart part = JournalPart.Rows, bool collapse = true)
+        string? cursor = null, int limit = 50, JournalPart part = JournalPart.Rows, bool collapse = true,
+        Func<ReportQuery, string>? scope = null)
     {
         var sql = new ReportQuery();
         var query = new Dictionary<string, string>
@@ -75,7 +76,9 @@ public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
             ["q"] = term,
         };
         if (cursor is not null) query["cursor"] = cursor;
-        return JournalPage.ReadAsync(db, sql, " where event.domain_id=" + sql.Parameter(1L), new JsonObject(),
+        // Written as the report runner writes the grants of a reader.
+        string admitted = scope?.Invoke(sql) ?? " where event.domain_id=" + sql.Parameter(1L);
+        return JournalPage.ReadAsync(db, sql, admitted, new JsonObject(),
             ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"], query,
             new JournalOptions(collapse, null, null, "all", "", "", null)
                 { PageOnly = pageOnly, Part = part, IncludePeriodMetadata = true }, limit, End.AddDays(-14), ct);
@@ -303,5 +306,63 @@ public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
         Assert.Equal(20000, exact["journal_event_count"]!.GetValue<long>());
         Assert.Equal(20000, exact["journal_counts"]!["all"]!.GetValue<long>());
         Assert.NotNull(exact["filtered_count"]);
+    }
+
+    [Theory]
+    [InlineData("scope-account")]
+    [InlineData("4625")]
+    public async Task Events_outside_the_readers_scope_change_nothing_the_reader_gets(string term)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        static string Events(string table, int firstId, int count, int server, string channel, string computer) => $$"""
+            insert into {{table}}(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+            select {{firstId}}+n,timestamptz '{{End:O}}'-n*interval '10 seconds'-{{firstId}}*interval '1 millisecond',4625,1,
+                'scope-account','{{computer}}',
+                '{"$server_id":{{server}},"$channel":"{{channel}}","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
+            from generate_series(1,{{count}}) n;
+            """;
+        await using var fixture = await SeedAsync(
+            Events("event_hot", 0, 3, 900001, "Security", "visible.example.test")
+            + Events("event_cold_facts", 100, 2, 900001, "Security", "visible.example.test"), ct);
+        Func<ReportQuery, string>[] restricted =
+        [
+            sql => " where (event.server_id=any(" + sql.Parameter(new long[] { 900001 }) + "))",
+            sql => " where (channel.value=any(" + sql.Parameter(new[] { "Security" }) + "))",
+        ];
+        Func<ReportQuery, string> both = sql => " where (event.server_id=any(" + sql.Parameter(new long[] { 900001, 900002 }) + "))";
+        async Task<(JsonObject Summary, JsonObject Page)> Both(Func<ReportQuery, string> scope)
+        {
+            await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+            var summary = await ReadAsync(session, term, ct, pageOnly: false, limit: 1, part: JournalPart.Summary, scope: scope);
+            return (summary, await ReadAsync(session, term, ct, scope: scope));
+        }
+        var alone = new List<(string Summary, string Page)>();
+        foreach (var scope in restricted)
+        {
+            var (summary, page) = await Both(scope);
+            Assert.Equal(5, summary["journal_event_count"]!.GetValue<long>());
+            Assert.Equal(5, summary["journal_counts"]!["all"]!.GetValue<long>());
+            Assert.NotEmpty(page["items"]!.AsArray());
+            alone.Add((summary.ToJsonString(), page.ToJsonString()));
+        }
+
+        // Each store alone holds more than the bound outside the scope.
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+        await using (var hidden = new NpgsqlCommand(
+            Events("event_hot", 1000, 20001, 900002, "ForwardedEvents", "hidden.example.test")
+            + Events("event_cold_facts", 30000, 20001, 900002, "ForwardedEvents", "hidden.example.test")
+            + "analyze event_hot; analyze event_cold_facts;", seed) { CommandTimeout = 0 })
+            await hidden.ExecuteNonQueryAsync(ct);
+
+        for (int i = 0; i < restricted.Length; i++)
+        {
+            var (summary, page) = await Both(restricted[i]);
+            Assert.Equal(alone[i].Summary, summary.ToJsonString());
+            Assert.Equal(alone[i].Page, page.ToJsonString());
+            Assert.DoesNotContain("hidden.example.test", summary.ToJsonString() + page.ToJsonString());
+        }
+        var (all, _) = await Both(both);
+        foreach (string field in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_facets" })
+            Assert.False(all.ContainsKey(field), field);
     }
 }

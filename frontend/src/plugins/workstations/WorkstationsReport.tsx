@@ -233,6 +233,7 @@ export function WorkstationsReport({
   const params = requestParams(activeSearch, timeZone, definition);
   const query = useQuery({
     queryKey: [WORKSTATIONS_KEY, session, "fleet", params?.toString()],
+    meta: { refetchOnReturn: false },
     queryFn: () => api.reportV2Data(WORKSTATIONS_KEY, params!),
     enabled: allowed && !stationId && Boolean(params),
     retry: false,

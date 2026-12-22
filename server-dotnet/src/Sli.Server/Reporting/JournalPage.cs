@@ -45,6 +45,11 @@ internal static partial class JournalPage
         """;
     private const string NativeSecurity = "channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'";
     private const int SummaryMatchLimit = 20000;
+    // The reader's scope is written against these two aliases.
+    private const string RecorderJoin = """
+        join servers server on server.id=event.server_id and server.domain_id=event.domain_id
+        cross join lateral (select event.channel as value) channel
+        """;
 
     // The range parameters of both sources are set by the caller.
     private sealed record SearchMatches(int LowIndex, int HighIndex, string Hot, string Cold)
@@ -283,10 +288,19 @@ internal static partial class JournalPage
                     and h.domain_id in {{archivedWorkstationDomains}})) and
                 """;
             string period = $"h.time_created_utc>={low} and h.time_created_utc<{high} and {selected}";
+            // Counts and probes see only what the page statement may show: an
+            // event outside the scope must not change what this reader gets.
+            string admitted = scope.Length == 0 ? " where " : $"""
+
+                cross join lateral (select (h.method->>'$server_id')::bigint as server_id,h.domain_id,
+                    h.method->>'$channel' as channel) event
+                {RecorderJoin}
+                {scope} and 
+                """;
             searched = new(lowIndex, lowIndex + 1,
-                $"from event_hot h where {period} h.time_created_utc>={retained} and ({hot})",
+                $"from event_hot h{admitted}{period} h.time_created_utc>={retained} and ({hot})",
                 $"""
-                from event_cold_facts h where {period} ({cold}) and (h.time_created_utc<{retained} or not exists(
+                from event_cold_facts h{admitted}{period} ({cold}) and (h.time_created_utc<{retained} or not exists(
                     select 1 from event_hot hot where (hot.time_created_utc,hot.event_id)=(h.time_created_utc,h.event_id)
                         and hot.time_created_utc>={retained} and hot.time_created_utc>={low} and hot.time_created_utc<{high}))
                 """);
@@ -641,10 +655,6 @@ internal static partial class JournalPage
             await db.QueryAsync("set local max_parallel_workers_per_gather=4", [], ct);
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
-        const string RecorderJoin = """
-            join servers server on server.id=event.server_id and server.domain_id=event.domain_id
-            cross join lateral (select event.channel as value) channel
-            """;
         static string ScopedSource(string name = "short_events") => $"""
             from (select e.*,e.actor as subject_user_name,e.target as target_user_name,e.source as ip_address,
                          e.source as workstation_name,e.fields->>'TargetLogonId' as logon_id from {name} e) event
