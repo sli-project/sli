@@ -223,7 +223,7 @@ public sealed class EntityDirectoryReader(IEntityReadStore store, IHostEnvironme
     }
     static readonly Dictionary<string, string> Categories = new()
     {
-        ["display_name"]="identity_basic",["record_key"]="identity_basic",["kind"]="identity_basic",["object_class"]="identity_basic",
+        ["display_name"]="identity_basic",["kind"]="identity_basic",["object_class"]="identity_basic",
         ["enabled"]="security",["locked"]="security",["locked_out"]="security",["lockout_time"]="security",["last_logon_utc"]="security",
         ["is_inactive"]="security",["password_never_expires"]="security",["password_last_set_utc"]="security",["account_expiration_utc"]="security",
         ["inactive_threshold_days"]="security",["operating_system"]="security",["operating_system_version"]="security",

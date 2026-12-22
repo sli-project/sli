@@ -34,6 +34,18 @@ describe("AD relations of an entity", () => {
     expect(rows[0]).toMatchObject({ groupName: "VPN Users", source: "Контекст AD · VPN-группы", membershipType: "Прямое" });
   });
 
+  it("shows a dash when the server withholds the membership type and keeps the labels of real values", () => {
+    const relation = (name: string, attributes: Record<string, unknown>) =>
+      ({ context_kind: "relation", relation_class: "group", related_display_name: name, current: true, attributes });
+    const rows = groupMembershipRowsView([
+      relation("Hidden", {}),
+      relation("Empty", { membership_type: "" }),
+      relation("Direct", { membership_type: "direct" }),
+      relation("Primary", { membership_type: "primary" }),
+    ], format);
+    expect(rows.map((row) => row.membershipType)).toEqual(["—", "—", "Прямое", "Основная группа"]);
+  });
+
   it("classifies by relation_class when the technical section is hidden and marks historical rows", () => {
     const items = [
       { context_kind: "relation", relation_class: "privileged", related_entity_id: 9, current: false, attributes: {} },

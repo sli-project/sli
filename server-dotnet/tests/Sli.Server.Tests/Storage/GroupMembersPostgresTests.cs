@@ -39,11 +39,15 @@ public sealed class GroupMembersPostgresTests(ITestOutputHelper output)
             )
             insert into ad_context_relation_versions(relation_key,relation_kind,source_entity_id,target_entity_id,source_section,
                 domain_id,valid_from_utc,valid_to_utc,last_observed_at_utc,content_sha256,attributes_json,source_run_id)
-                select src||':'||dst||':'||kind,'member_of',src,dst,
+                select key,'member_of',src,dst,
                     case when src=20003 and dst=10001 then 'privileged_membership' else 'directory_group_graph' end,
                     1,now()-interval '1 day',case when src=25001 then now() end,now(),sha256('edge'),
-                    jsonb_build_object('attributes',jsonb_build_object('membership_type',kind)),'11111111-1111-4111-8111-111111111111'
-                from edges;
+                    jsonb_build_object('record_key',key,'attributes',jsonb_build_object('membership_type',kind)),
+                    '11111111-1111-4111-8111-111111111111'
+                from edges cross join lateral (select
+                    'member-of:ad:s-1-5-21-100000001-200000002-300000003:00000000-0000-4000-8000-'||lpad(src::text,12,'0')
+                    ||':ad:s-1-5-21-100000001-200000002-300000003:00000000-0000-4000-8000-'||lpad(dst::text,12,'0')
+                    ||':'||kind as key) agent;
             insert into ad_context_evidence(evidence_key,evidence_type,source_pack_id,source_run_id,observed_at_utc,locator_json,integrity_sha256)
                 select relation_key,'relation_observation','sli.ad',source_run_id,now()-interval '1 day',
                     jsonb_build_object('record_key',relation_key),content_sha256 from ad_context_relation_versions;
@@ -212,6 +216,15 @@ public sealed class GroupMembersPostgresTests(ITestOutputHelper output)
         });
         var card = await reader.Object(group, "entity", 30, basic, ct, true);
         Assert.Equal("2", card!["directory_context"]!["members_total"]!.ToString());
+        // A reader of names without the privilege field must not learn the membership type from any value.
+        var named = basic with { Capabilities = new HashSet<string> { "objects.view", "objects.groups", "field.identity_basic" } };
+        card = await reader.Object(group, "entity", 30, named, ct, true);
+        Assert.NotEmpty(card!["directory_context"]!["items"]!.AsArray());
+        var members = await directory.Members(group, named, null, ct);
+        Assert.NotEmpty(members["items"]!.AsArray());
+        foreach (var json in new[] { card.ToJsonString(), members.ToJsonString() })
+            foreach (var secret in new[] { ":direct", ":primary", "membership_type" })
+                Assert.DoesNotContain(secret, json);
         var denied = basic with { Capabilities = new HashSet<string> { "objects.view" } };
         card = await reader.Object(group, "entity", 30, denied, ct, true);
         Assert.Null(card!["directory_context"]!["members_total"]);
