@@ -77,14 +77,19 @@ function renderQueue(data = (params: URLSearchParams) => {
   if (params.has("id")) return page([{ ...(params.get("id") === "43" ? third : problem), queue_participant: "operator.one" }]);
   if (params.get("fold") === "false") return page([problem, second]);
   return page(params.get("queue_view") === "active" ? [third] : [problem, third]);
-}, initialSearch = "domain=7") {
+}, initialSearch = "domain=7", otherPeriod = false) {
   const report = definitions.find((report) => report.key === key)!;
   vi.spyOn(api, "reportV2Definition").mockResolvedValue({ ...definition, params: report.params as ReportDefinitionDto["params"] });
   vi.spyOn(api, "riskResponsibles").mockResolvedValue({ items: [{ id: 8, username: "reviewer" }] });
   vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
   const reads = vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => data(params));
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  render(<QueryClientProvider client={client}><OverlayProvider><ReportRenderer reportKey={key} initialSearch={initialSearch}/></OverlayProvider></QueryClientProvider>);
+  const reportView = <ReportRenderer reportKey={key} initialSearch={initialSearch}/>;
+  render(<QueryClientProvider client={client}><OverlayProvider>
+    {otherPeriod ? <WorkspacePeriodContext.Provider value={{ period: { preset: "7d" }, setPeriod: vi.fn() }}>
+      {reportView}
+    </WorkspacePeriodContext.Provider> : reportView}
+  </OverlayProvider></QueryClientProvider>);
   return reads;
 }
 
@@ -520,6 +525,19 @@ it("assigns the selected findings to the chosen user", async () => {
   await user.click(await screen.findByRole("option", { name: "reviewer" }));
   await user.click(within(assignment).getByRole("button", { name: "Save decision" }));
   expect(decide).toHaveBeenLastCalledWith({ ids: [41, 43], assignee_id: 8 });
+});
+
+it("keeps the check, domain and original instants across queue pages", async () => {
+  const user = userEvent.setup();
+  const bounds = { time_from: "2026-10-24T22:00:00Z", time_to: "2026-10-25T23:00:00Z", tz: "Europe/Berlin" };
+  const filters = { ...bounds, domain: "7", queue_view: "open", rule_code: "semantic.qw.file-ransom", file_check: "write" };
+  const reads = renderQueue(params => params.has("cursor") ? page([{ ...second, id: 51 }], 51)
+    : { ...page([{ ...second, id: 1 }], 51), has_more: true, next_cursor: "second-page" },
+    new URLSearchParams({ ...filters, period: "24h" }).toString(), true);
+  await screen.findByRole("checkbox", { name: "Select problem #1" });
+  await user.click(screen.getByRole("button", { name: "Next" }));
+  await screen.findByRole("checkbox", { name: "Select problem #51" });
+  for (const [, params] of reads.mock.calls) expect(Object.fromEntries(params)).toMatchObject(filters);
 });
 
 it("assigns only the selected row on the first page after refreshing from page two", async () => {

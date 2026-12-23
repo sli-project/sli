@@ -23,11 +23,12 @@ public sealed class HomeDecisionsParityTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     private static JsonObject Row(object value) => JsonSerializer.SerializeToNode(value)!.AsObject();
 
-    private static HomeReport Queue(bool identity = true, bool exact = false, long[]? ids = null)
+    private static HomeReport Queue(bool identity = true, bool exact = false, long[]? ids = null, bool technical = false)
     {
         var fields = new HashSet<string> { "security" };
         if (identity) fields.Add("identity_basic");
         if (exact) fields.Add("raw_evidence");
+        if (technical) fields.Add("technical");
         var grant = new AtomicReportGrant(JsonSerializer.SerializeToElement(new { kind = "domain", ids = ids ?? [7, 8] }),
             fields, new HashSet<string> { "view" }, 1, 1);
         return new(new("security.problems", "security.queue", "domain", new HashSet<string> { "security" }, new HashSet<string>(), null, false),
@@ -229,11 +230,21 @@ public sealed class HomeDecisionsParityTests
         var rows = new Rows();
         rows.Groups![0]["id"] = 7;
         rows.Groups[0]["cohort"] = new JsonArray("rule-source", "synthetic-0", "private-host");
-        var payload = await Summary(rows, Queue(), "&domain_id=7");
+        var queue = Queue(ids: [7], technical: true);
+        queue = queue with { Decision = queue.Decision with { Grants = queue.Decision.Grants.Concat(Queue(ids: [8]).Decision.Grants).ToArray() } };
+        var payload = await Summary(rows, queue, "&domain_id=7");
         Assert.DoesNotContain("private-host", payload.ToJsonString());
         var group = payload["groups"]![0]!;
         Assert.Equal(group["key"]!.ToString(), Link(group)["cohort"].ToString());
-        Assert.True(JsonNode.DeepEquals(new JsonArray("group", 7), JsonNode.Parse(Link(group)["cohort"].ToString())));
+        var cohort = Link(group)["cohort"].ToString();
+        Assert.True(JsonNode.DeepEquals(new JsonArray("group", 7), JsonNode.Parse(cohort)));
+        var access = Problems.ProblemLifecycleTests.Access("security.queue", grants: queue.Decision.Grants);
+        var context = new ReportQueryContext(new ReportDefinitionRegistry().Get("security.problems")!, access.Decision,
+            new("session", 11, "viewer"), new() { ["cohort"] = cohort }, new(null, 50, "UTC", null, "desc", null),
+            ReportScope.All, [7], "view", fields => queue.Fields([7, 8], fields.ToArray()), queue.Decision.Grants);
+        var input = SecurityProblemsReader.Input(context);
+        Assert.Equal(cohort, input.Cohort);
+        Assert.Equal(new long[] { 7 }, input.Domains);
     }
 
     [Fact]

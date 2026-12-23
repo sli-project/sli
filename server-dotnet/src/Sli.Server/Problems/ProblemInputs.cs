@@ -226,6 +226,7 @@ public sealed record FindingQuery(string? Status, string? Severity, string? Sear
     public bool SeverityFirst { get; init; }
     public bool OldestFirst { get; init; }
     public string? RuleCode { get; init; }
+    public string? FileCheck { get; init; }
     public string? CreatedFrom { get; init; }
     public string? CreatedTo { get; init; }
     public DateTimeOffset? ActivityFrom { get; init; }
