@@ -60,7 +60,7 @@ public sealed class AgentPolicyService(IAgentControlAudit audit) : IAgentPolicyS
             throw new AgentControlException("agent_audit_plan_required", 409);
         var merged = origin == PolicyOrigin.DomainControllerAudit ? AgentDcAuditConsent.Effective(agent) : JsonNode.Parse(oldControl.GetRawText())!.AsObject();
         foreach (var property in payload.GetProperty("collection_policy").EnumerateObject()) merged[property.Name] = JsonNode.Parse(property.Value.GetRawText());
-        if (origin == PolicyOrigin.DomainControllerAudit) merged[AgentDcAuditConsent.RegistrationKey] = id.ToString("D");
+        if (origin == PolicyOrigin.DomainControllerAudit && merged.ContainsKey("dc_audit_groups")) merged[AgentDcAuditConsent.RegistrationKey] = id.ToString("D");
         if (origin == PolicyOrigin.WorkstationAudit) merged[AgentWorkstationAuditConsent.RegistrationKey] = id.ToString("D");
         if (origin == PolicyOrigin.FirewallAudit)
         {
@@ -77,12 +77,23 @@ public sealed class AgentPolicyService(IAgentControlAudit audit) : IAgentPolicyS
         var visibleControl = AgentDcAuditConsent.Effective(agent);
         AgentWorkstationAuditConsent.Limit(visibleControl, agent, capable: true);
         AgentFirewallAuditConsent.RemovePrivateKeys(visibleControl);
-        var details = visibleControl.DeepClone().AsObject(); details["revision"] = revision;
-        details["changed_fields"] = JsonSerializer.SerializeToNode(payload.GetProperty("collection_policy").EnumerateObject().Select(p => p.Name).Distinct().Order(StringComparer.Ordinal).ToArray());
-        await audit.AppendAsync(db, tx, "policy_update", actor, id.ToString(), details, ct);
-        var changes = AssignmentAudit.SettingsChanges(JsonNode.Parse(oldControl.GetRawText())!.AsObject(), details,
-            payload.GetProperty("collection_policy").EnumerateObject().Select(property => property.Name).ToArray());
-        await AgentControlAudit.AppendSettingsAsync(audit, tx, actor, id, agent, changes, ct);
+        visibleControl.Remove(AgentDcAuditPlanService.JournalKey);
+        visibleControl.Remove(AgentWorkstationAuditConsent.RemovedKey);
+        var previous = JsonNode.Parse(oldControl.GetRawText())!.AsObject();
+        previous.Remove(AgentDcAuditPlanService.JournalKey);
+        previous.Remove(AgentWorkstationAuditConsent.RemovedKey);
+        var fields = changesRequested.EnumerateObject().Select(p => p.Name)
+            .Where(key => key is not (AgentDcAuditPlanService.JournalKey or AgentWorkstationAuditConsent.RemovedKey))
+            .Distinct().Order(StringComparer.Ordinal).ToArray();
+        if (fields.Length != 0)
+        {
+            var details = visibleControl.DeepClone().AsObject();
+            details["revision"] = revision;
+            details["changed_fields"] = JsonSerializer.SerializeToNode(fields);
+            await audit.AppendAsync(db, tx, "policy_update", actor, id.ToString(), details, ct);
+            var changes = AssignmentAudit.SettingsChanges(previous, visibleControl, fields);
+            await AgentControlAudit.AppendSettingsAsync(audit, tx, actor, id, agent, changes, ct);
+        }
         return JsonSerializer.SerializeToElement(new { agent_id = id, policy_revision = revision, collection_policy = visibleControl });
     }
 }

@@ -104,7 +104,7 @@ function destinationKey({ channel, recipient_user_id }: Recipient) {
 function PreviewResult({ result }: { result: Preview }) {
   const { timeZone } = useTimeZone();
   const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => ref.current?.scrollIntoView?.({ block: "nearest" }), [result]);
+  useEffect(() => { ref.current?.scrollIntoView?.({ block: "nearest" }); }, [result]);
   return <div ref={ref} role="status" style={{ ...stack, padding: "var(--sli-space-3)", background: "var(--sli-surface-2)",
     border: "1px solid var(--sli-border)", borderRadius: "var(--sli-radius-md)", overflowWrap: "anywhere" }}>
     <strong>{pluralKey("notify.messages", result.count)}{result.count > 0 ? ":" : ""}</strong>

@@ -148,6 +148,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
                     request.Headers.Add(DcFirewallAudit.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(FirewallAuditPlan.Header, "1");
                     request.Headers.Add(DcAuditPlan.PrintHeader, "1");
+                    request.Headers.Add(WindowsAuditManager.GroupOffHeader, "1");
                     request.Headers.Add(WorkstationAuditPlan.AdminHeader, "1");
                     request.Headers.Add(DcAuditPlan.NetlogonHeader, "1");
                     request.Headers.Add(DcAuditPlan.AdwsHeader, "1");
@@ -161,6 +162,7 @@ public sealed class AgentHttpClient(HttpClient http, bool clientCertificateConfi
                     if (OperatingSystem.IsWindows()) request.Headers.Add(CertificateAuthorityAudit.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(FileServerSpn.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationDefender.Header, "1");
+                    if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationDefender.FirewallHeader, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationSigma.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationSysmon.Header, "1");
                     if (OperatingSystem.IsWindows()) request.Headers.Add(WorkstationAppControl.Header, "1");

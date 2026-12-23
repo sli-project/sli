@@ -9,7 +9,7 @@ internal sealed record OperationsComponent(string Name, string Label, int Interv
 
 public sealed partial class OperationsService
 {
-    internal async Task<JsonObject> WorkersAsync(CancellationToken ct, bool includeQueues = true, bool includeStatusDetails = true)
+    internal async Task<JsonObject> WorkersAsync(CancellationToken ct, bool includeQueues = true, bool includeStatusDetails = true, bool includeWeekly = false)
     {
         var rows = new JsonArray(); string? errorType = null;
         string heartbeatSql = includeStatusDetails
@@ -79,6 +79,9 @@ public sealed partial class OperationsService
         var result = new JsonObject { ["status"] = errorType is null ? "ok" : "unavailable", ["source"] = "postgres_runtime_worker_heartbeats", ["error_type"] = errorType, ["items"] = items };
         result["status_problems"] = SystemStatusProblems.Workers(result);
         if (!includeStatusDetails) return result;
+        if (includeWeekly && weekly?.Current is { } failure)
+            result["weekly_telegram_failure"] = new JsonObject {
+                ["step"] = failure.Step, ["reason"] = failure.Reason, ["occurred_at_utc"] = Stamp(failure.OccurredAt) };
         if (files.ServerCertificateExpiry() is { } expiry)
             result["server_certificate_expires_at_utc"] = expiry;
         if (await EventImportAuthorizationExpiryAsync(ct) is { } admissionExpiry)

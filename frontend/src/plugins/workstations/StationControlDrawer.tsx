@@ -14,6 +14,7 @@ import {
   sessionLabel,
   stationDisplayName,
   stationRemediationPowerShell,
+  firewallDetails,
 } from "./controls-helpers";
 import type {
   FleetPostureRow,
@@ -269,7 +270,7 @@ export function StationControlDrawer({
                   <div className="sli-ws-kv" data-alert={postureRow.fw === "off" || postureRow.fw === "conflict" || undefined}>
                     <span className="sli-ws-kv__label">{t("workstations.flagship.drawer.fw_ac")}</span>
                     <span className="sli-ws-kv__val">
-                      FW: {localizedControlState(postureRow.fw)} · AC: {localizedControlState(postureRow.ac)}
+                      FW: {firewallDetails(postureRow) || localizedControlState(postureRow.fw)} · AC: {localizedControlState(postureRow.ac)}
                     </span>
                   </div>
                   {postureRow.bitlocker_volumes.map((vol, idx) => (
