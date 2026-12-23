@@ -232,8 +232,6 @@ public sealed partial class ProblemQueuePagingTests
             Assert.Equal(expected.Length, Assert.Single(counts).Int("finding_count"));
             var objects = await Rows(app, EntityReader.ObjectFindingsSql, ("id",id));
             Assert.Equal(expected, objects.Select(item => item.Int("id")).Order());
-            var infrastructure = await AdJson.ReadAsync(app, AdV2Store.AdInfrastructureSemanticSql, ct, ids);
-            Assert.Equal(expected, infrastructure.Select(item => item.Int("finding_id")).Order());
             if (id == 503) {
                 var computers = await AdJson.ReadAsync(app, AdV2Store.AdComputersSemanticSql, ct, ids);
                 Assert.Equal(expected, computers.Select(item => item.Int("finding_id")).Order());

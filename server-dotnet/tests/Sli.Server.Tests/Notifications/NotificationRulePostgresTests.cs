@@ -407,12 +407,25 @@ public sealed class NotificationRulePostgresTests
         Assert.Null((await Call(fixture))["items"]![0]!["smtp_failure_code"]);
         await PostCollectionPostgres.Sql(db, """
             insert into notification_attempts(job_id,attempt,state,result_code)
-            select id,1,'blocked','smtp_auth_failed' from notification_outbox where rule_stage='initial' and object_kind='semantic_finding';
+            select id,1,'cancelled','subscription_changed' from notification_outbox where rule_stage='initial' and object_kind='semantic_finding';
+            """, ct);
+        Assert.Null((await Call(fixture))["items"]![0]!["smtp_failure_code"]);
+        await PostCollectionPostgres.Sql(db, """
             insert into notification_attempts(job_id,attempt,state,result_code)
-            select id,1,'failed','smtp_unavailable' from notification_outbox where rule_stage='reminder';
+            select id,2,'retry','smtp_unavailable' from notification_outbox where rule_stage='initial' and object_kind='semantic_finding';
+            insert into notification_attempts(job_id,attempt,state,result_code)
+            select id,1,'failed','smtp_rejected' from notification_outbox where rule_stage='reminder';
             """, ct);
         list = (await Call(fixture))["items"]!.AsArray();
-        Assert.Equal("smtp_auth_failed", list[0]!["smtp_failure_code"]!.ToString());
+        Assert.Equal("smtp_unavailable", list[0]!["smtp_failure_code"]!.ToString());
+        var refusalAt = list[0]!["smtp_failure_at"]!.ToString();
+        await PostCollectionPostgres.Sql(db, """
+            insert into notification_attempts(job_id,attempt,state,result_code)
+            select id,3,'cancelled','subscription_changed' from notification_outbox where rule_stage='initial' and object_kind='semantic_finding';
+            """, ct);
+        list = (await Call(fixture))["items"]!.AsArray();
+        Assert.Equal("smtp_unavailable", list[0]!["smtp_failure_code"]?.ToString());
+        Assert.Equal(refusalAt, list[0]!["smtp_failure_at"]?.ToString());
         Assert.NotNull(list[0]!["smtp_failure_at"]);
         Assert.Null(list[1]!["smtp_failure_code"]); // deduplicated destination
         await PostCollectionPostgres.Sql(db, """
@@ -425,7 +438,7 @@ public sealed class NotificationRulePostgresTests
         Assert.DoesNotContain(hidden["items"]![0]!.AsObject(), p => p.Key is "fired_at" or "smtp_failure_code" or "smtp_failure_at");
         await PostCollectionPostgres.Sql(db, """
             insert into notification_attempts(job_id,attempt,state,result_code)
-            select id,2,'accepted','accepted' from notification_outbox where rule_stage='initial' and object_kind='semantic_finding';
+            select id,4,'accepted','accepted' from notification_outbox where rule_stage='initial' and object_kind='semantic_finding';
             """, ct);
         Assert.Null((await Call(fixture))["items"]![0]!["smtp_failure_code"]);
         await PostCollectionPostgres.Sql(db, """

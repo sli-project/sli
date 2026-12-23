@@ -10,6 +10,64 @@ namespace Sli.Server.Tests.Notifications;
 public sealed class NotificationChannelStatusPostgresTests
 {
     [Fact]
+    public async Task Channels_and_system_status_ignore_cancelled_and_simulated_attempts_on_the_same_job()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            update notification_channels set enabled=true where kind='smtp';
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'smtp',true);
+            insert into notification_outbox(id,subscription_id,subscription_revision,object_kind,object_id,recipient_user_id,channel)
+                select gen_random_uuid(),id,1,'test_problem',gen_random_uuid(),1,'smtp' from notification_subscriptions;
+            insert into notification_attempts(job_id,attempt,state,result_code,finished_at)
+                select id,1,'cancelled','subscription_changed','2026-12-22 08:00Z' from notification_outbox;
+            """, ct);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["ConnectionStrings:Sli"] = fixture.Dsn("adlog_user") }).Build();
+        var repository = new NotificationAdministrationRepository(new PostgresConnectionFactory(config), new NotificationRecipientsStub());
+        async Task Check(string? code, string? time)
+        {
+            var response = await repository.WorkspaceAsync(new Principal("session", 1, "admin", "platform-owner"),
+                new(7, null, null, null, null, null), null, true, "en", ct);
+            var smtp = Assert.Single(response["channels"]!.AsArray(), row => row!["kind"]!.ToString() == "smtp")!;
+            var delivery = Assert.Single(response["items"]!.AsArray())!;
+            Assert.Equal(code, smtp["last_result_code"]?.ToString());
+            Assert.Equal(smtp["last_attempt_at"]?.ToString(), delivery["last_attempt_at"]?.ToString());
+            if (time is null)
+            {
+                Assert.Null(smtp["last_attempt_at"]);
+                Assert.Null(smtp["smtp_failure_code"]);
+                Assert.Null(smtp["smtp_failure_at"]);
+            }
+            else
+            {
+                Assert.Equal(DateTimeOffset.Parse(time), DateTimeOffset.Parse(smtp["last_attempt_at"]!.ToString()));
+                Assert.Equal("smtp_unavailable", smtp["smtp_failure_code"]?.ToString());
+                Assert.Equal(DateTimeOffset.Parse("2026-12-22 09:00Z"), DateTimeOffset.Parse(smtp["smtp_failure_at"]!.ToString()));
+            }
+            if (code == "accepted") Assert.Equal(smtp["last_attempt_at"]!.ToString(), smtp["last_accepted_at"]!.ToString());
+            else Assert.Null(smtp["last_accepted_at"]);
+        }
+        await Check(null, null);
+        await PostCollectionPostgres.Sql(db, """
+            insert into notification_attempts(job_id,attempt,state,result_code,finished_at)
+                select id,num,status,code,at_time::timestamptz from notification_outbox cross join (values
+                    (2,'retry','smtp_unavailable','2026-12-22 09:00Z'),
+                    (3,'cancelled','subscription_changed','2026-12-22 10:00Z'),
+                    (4,'dry_run','simulated','2026-12-22 11:00Z')) a(num,status,code,at_time);
+            """, ct);
+        await Check("smtp_unavailable", "2026-12-22 09:00Z");
+        await PostCollectionPostgres.Sql(db, """
+            insert into notification_attempts(job_id,attempt,state,result_code,finished_at)
+                select id,5,'accepted','accepted','2026-12-22 12:00Z' from notification_outbox;
+            """, ct);
+        await Check("accepted", "2026-12-22 12:00Z");
+    }
+
+    [Fact]
     public async Task Workspace_keeps_refusal_through_cancellation_until_a_later_smtp_acceptance()
     {
         var ct = TestContext.Current.CancellationToken;

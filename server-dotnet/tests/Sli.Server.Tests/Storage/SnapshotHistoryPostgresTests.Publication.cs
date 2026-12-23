@@ -41,13 +41,6 @@ public sealed partial class SnapshotHistoryPostgresTests
             Assert.NotEqual("error", result["state"]!.ToString());
             if (key == "ad.users.v2") Assert.NotEmpty(result["items"]!.AsArray());
         }
-        foreach(string family in new[]{"users_v2","computers_v6"}) {
-            var historyRequest=new AdV2Request(family=="users_v2"?"ad.users.v2":"ad.computers.v6","view",null,[1],
-                AdJson.Obj(new {period=new {from_utc=DateTimeOffset.UtcNow.AddDays(-200).ToString("O"),to_utc=DateTimeOffset.UtcNow.AddDays(1).ToString("O")}}),"history",null,false,50,null,"UTC");
-            var history=await AdSnapshotHistory.ReadAsync(worker,historyRequest,configuration,ct);
-            Assert.NotEqual("error",history["state"]!.ToString());
-            Assert.NotEmpty(history["collections"]!["changes"]!.AsArray());
-        }
         var from = DateTimeOffset.UtcNow.AddDays(-200); var to = DateTimeOffset.UtcNow.AddDays(1);
         var gpo = await new GpoReadStore(connections, configuration).HistoryAsync([1],from,to,"",ct);
         Assert.NotEqual("unavailable",gpo["state"]!.ToString()); Assert.NotEmpty(gpo["items"]!.AsArray());

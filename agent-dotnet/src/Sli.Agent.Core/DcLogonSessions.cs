@@ -1,3 +1,4 @@
+using Sli.Agent.Protocol;
 using System.Globalization;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -28,9 +29,7 @@ public sealed class DcLogonSessions(
     }
 
     private static bool Stamp(XElement system, out DateTimeOffset at) =>
-        DateTimeOffset.TryParseExact(system.Element(Ns + "TimeCreated")?.Attribute("SystemTime")?.Value,
-            ["yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:ss'Z'"],
-            CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out at)
+        Iso8601.TryParseUtc(system.Element(Ns + "TimeCreated")?.Attribute("SystemTime")?.Value, out at)
         && system.Elements(Ns + "TimeCreated").Count() == 1;
 
     internal void Observe(XElement root, int? code)

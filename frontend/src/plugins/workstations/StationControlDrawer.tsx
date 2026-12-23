@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { deviceClassLabel } from "./StationActivity";
 import { Badge, Button, DetailDrawer, SeverityBadge } from "../../design-system";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
 import { getLocale, t } from "../../i18n";
@@ -623,7 +624,7 @@ export function StationControlDrawer({
                   </span>
                   <span className="sli-ws-kv__val">
                     <strong>{usb.device_description || usb.device_id || "USB"}</strong>
-                    {usb.class_name ? ` · ${usb.class_name}` : ""}
+                    {usb.class_name ? ` · ${deviceClassLabel(usb.class_name)}` : ""}
                   </span>
                 </div>
               ))}

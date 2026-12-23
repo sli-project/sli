@@ -91,7 +91,7 @@ public sealed partial class NotificationAdministrationRepository
                     join notification_outbox j on j.rule_id=l.rule_id and j.created_at=l.fired_at
                     join lateral (
                         select state,result_code,finished_at from notification_attempts
-                        where job_id=j.id order by attempt desc limit 1
+                        where job_id=j.id and state not in ('cancelled','dry_run') order by attempt desc limit 1
                     ) a on true
                     where j.channel='smtp' and (j.rule_stage in ('initial','digest')
                         or (j.rule_stage is null and j.subscription_id=l.rule_id

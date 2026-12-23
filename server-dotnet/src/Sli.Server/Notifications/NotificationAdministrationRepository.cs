@@ -92,12 +92,12 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         ) accepted on true
         left join lateral (
             select a.finished_at from notification_outbox j join notification_attempts a on a.job_id=j.id
-            where j.channel=c.kind and a.result_code=c.kind || '_not_configured' and a.finished_at >= c.updated_at
+            where j.channel=c.kind and a.state not in ('cancelled','dry_run') and a.result_code=c.kind || '_not_configured' and a.finished_at >= c.updated_at
             order by a.finished_at desc limit 1
         ) failed on true
         left join lateral (
             select a.result_code,a.finished_at from notification_outbox j join notification_attempts a on a.job_id=j.id
-            where j.channel=c.kind
+            where j.channel=c.kind and a.state not in ('cancelled','dry_run')
             order by a.finished_at desc,a.job_id desc,a.attempt desc limit 1
         ) attempted on true
         """;
@@ -496,7 +496,7 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         string fields = JobFields + $",object_kind,object_severity,available_at,to_jsonb({source})->'severity_raised' as severity_raised";
         fields += $",to_jsonb({source})->>'rule_name' as rule_name,to_jsonb({source})->>'rule_stage' as rule_stage";
         fields += $",exists(select 1 from notification_subscriptions s where s.id=(to_jsonb({source})->>'rule_id')::uuid) as migrated";
-        fields += $",(select a.finished_at from notification_attempts a where a.job_id={source}.id order by a.attempt desc limit 1) as last_attempt_at";
+        fields += $",(select a.finished_at from notification_attempts a where a.job_id={source}.id and a.state not in ('cancelled','dry_run') order by a.attempt desc limit 1) as last_attempt_at";
         if (query.ShowSystemStatus) fields += $",to_jsonb({source})->'system_status' as system_status";
         string pageSql = "select " + fields + "," + finding + " as finding_id from notification_outbox where " + where + before;
         if (query.Collapse || query.GroupId is not null)

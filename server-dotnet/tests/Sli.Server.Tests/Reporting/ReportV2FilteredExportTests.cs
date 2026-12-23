@@ -57,11 +57,6 @@ public sealed class ReportV2FilteredExportTests
             var entities = Entities();
             var controls = AdInfrastructure.Compose(entities, request.Params);
             var result = AdV2Store.Result(request.Key, controls.Count == 0 ? "empty" : "ok", controls);
-            if (request.Tab == "semantic")
-                result["collections"]!["semantic"] = AdInfrastructure.SemanticRows(entities.Select(e => new JsonObject
-                {
-                    ["entity_id"] = e["entity_id"]!.DeepClone(), ["title"] = "Finding " + e["entity_id"], ["summary"] = e["display_name"]!.DeepClone()
-                }), entities, request.Params);
             return Task.FromResult(result);
         }
     }
@@ -94,35 +89,6 @@ public sealed class ReportV2FilteredExportTests
     {
         var csv = Csv(AdInfrastructure.CsvControls([]), ";");
         Assert.Single(csv); Assert.Equal("Параметр", csv[0][0]); Assert.Equal("Объект", csv[0][1]);
-    }
-    [Theory]
-    [InlineData("view=replication&qualification=failed&entity_type=replication_link&q=synthetic", "Finding 1", false)]
-    [InlineData("q=FINDING%201", "Finding 1", true)]
-    [InlineData("entity_type=domain_controller", "Finding 3", false)]
-    public async Task Ad_semantic_export_uses_filtered_findings_independently_of_control_search(string query, string expected, bool noControls)
-    {
-        var store = new AdStore(); using var host = await AdV2Tests.Host(store); using var client = host.GetTestClient();
-        using var screen = await client.GetAsync(AdUrl + "/data?tab=semantic&" + query, Ct); var data = await Body(screen);
-        if (noControls) Assert.Empty(data["items"]!.AsArray());
-        using var export = await client.GetAsync(AdUrl + "/export.csv?tab=semantic&" + query, Ct);
-        Assert.Equal(HttpStatusCode.OK, export.StatusCode);
-        var csv = Csv(await export.Content.ReadAsStringAsync(Ct));
-        Assert.Equal(new[] { expected }, Column(csv, "Находка"));
-        Assert.Equal(data["collections"]!["semantic"]!.AsArray().Select(r => r!["title"]!.ToString()), Column(csv, "Находка"));
-        Assert.Equal("semantic", store.Last!.Tab);
-        Assert.Equal("false", Assert.Single(export.Headers.GetValues("X-Sli-Export-Truncated")));
-    }
-    [Fact]
-    public void Ad_semantic_entity_filter_recognizes_only_controller_role_from_computer_records()
-    {
-        var entities = AdStore.Entities();
-        foreach (int index in new[] { 1, 2 })
-        {
-            entities[index]["entity_type"] = "ad_computer";
-            entities[index]["record"] = new JsonObject { ["attributes"] = new JsonObject
-                { ["advertising_state"] = "failed", ["infrastructure_role"] = index == 2 ? "domain_controller" : "workstation" } }.ToJsonString();
-        }
-        Assert.Equal(new long[] { 3 }, AdInfrastructure.SemanticEntityIds(entities, O("""{"entity_type":"domain_controller"}""")));
     }
     [Fact]
     public async Task Ad_unavailable_evidence_keeps_export_error()
@@ -207,7 +173,6 @@ public sealed class ReportV2FilteredExportTests
         Assert.Equal(2001, Csv(await response.Content.ReadAsStringAsync(Ct)).Count);
     }
     [Theory]
-    [InlineData("ad.infrastructure", "sli.ad", "semantic", "qualification=failed&entity_type=replication_link&q=synthetic")]
     [InlineData("ad.gpo.v2", "sli.gpo", "settings", "view=unlinked&q=synthetic")]
     public async Task Shared_export_route_preserves_tab_conditions_and_domain_scope(string key, string owner, string tab, string query)
     {

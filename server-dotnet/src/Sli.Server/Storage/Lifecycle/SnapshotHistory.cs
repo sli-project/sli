@@ -108,8 +108,8 @@ internal sealed class SnapshotHistory()
             step = "manifest_confirmation_lookup";
             if ((await Rows(db, tx, "select 1 from ad_snapshot_history_confirmations where manifest_id=@id and family=@family", ct, ("id", id), ("family", family))).Count > 0) continue;
             var oldMember = oldMembers.SingleOrDefault(r => LifecycleJson.Text(r, "family") == family);
-            var payload = await Payload(db, tx, family, member, ct);
-            var oldPayload = oldMember is null ? null : await Payload(db, tx, family, oldMember, ct);
+            var payload = await Payload(db, tx, family, member, ct, domain);
+            var oldPayload = oldMember is null ? null : await Payload(db, tx, family, oldMember, ct, domain);
             count += await PublishPair(db, tx, id, oldMember is null ? null : Guid.Parse(LifecycleJson.Text(previous!, "manifest_id")), domain, family, slot,
                 DateTimeOffset.Parse(LifecycleJson.Text(member, "observed_at_utc"), CultureInfo.InvariantCulture), payload, oldPayload,
                 LifecycleJson.Text(member, "hash"), oldMember?["hash"]?.ToString(),
@@ -118,16 +118,16 @@ internal sealed class SnapshotHistory()
         }
         return count;
     }
-    async Task<JsonObject> Payload(NpgsqlConnection db, NpgsqlTransaction tx, string family, JsonObject member, CancellationToken ct, long? domain = null)
+    async Task<JsonObject> Payload(NpgsqlConnection db, NpgsqlTransaction tx, string family, JsonObject member, CancellationToken ct, long domain)
     {
         step = "source_payload";
         string sql = family switch {
-            "users_v2" => "select payload_json,encode(payload_sha256,'hex') as hash from users_report_v2_snapshots where snapshot_id=cast(@source as bigint)",
-            "computers_v6" => "select payload_json,encode(payload_sha256,'hex') as hash from computers_v6_source_snapshots where snapshot_uuid=cast(@source as uuid)",
-            "gpo_v2" => "select payload_json,encode(payload_sha256,'hex') as hash from gpo_report_v2_source_snapshots where source_run_id=cast(@source as uuid)" + (domain.HasValue ? " and domain_id=@domain and import_status='completed'" : ""),
+            "users_v2" => "select payload_json,encode(payload_sha256,'hex') as hash from users_report_v2_snapshots where domain_id=@domain and snapshot_id=cast(@source as bigint)",
+            "computers_v6" => "select payload_json,encode(payload_sha256,'hex') as hash from computers_v6_source_snapshots where domain_id=@domain and snapshot_uuid=cast(@source as uuid)",
+            "gpo_v2" => "select payload_json,encode(payload_sha256,'hex') as hash from gpo_report_v2_source_snapshots where source_run_id=cast(@source as uuid) and domain_id=@domain and import_status='completed'",
             _ => throw new LifecycleBlocked("snapshot_history_family_invalid")
         };
-        var rows = await Rows(db, tx, sql, ct, ("source", LifecycleJson.Text(member, "source_id")), ("domain", domain ?? 0));
+        var rows = await Rows(db, tx, sql, ct, ("source", LifecycleJson.Text(member, "source_id")), ("domain", domain));
         if (rows.Count != 1 || LifecycleJson.Text(rows[0], "hash") != LifecycleJson.Text(member, "hash") || rows[0]["payload_json"] is not JsonObject payload || LifecycleJson.Hash(payload).ToLowerInvariant() != LifecycleJson.Text(member, "hash")) throw new LifecycleBlocked("snapshot_history_source_hash_mismatch");
         return payload;
     }
