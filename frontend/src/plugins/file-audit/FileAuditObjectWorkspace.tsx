@@ -68,6 +68,7 @@ export function FileAuditObjectWorkspace({ snapshotId: initialSnapshot, objectPa
   const beforeId = options.some(row => idOf(row) === compareId) ? compareId : options[0] ? idOf(options[0]) : "";
   const comparisonQuery = useQuery({
     queryKey: ["report-v2", "file-audit", session, "comparison", observedSnapshot, paramsKey, beforeId],
+    meta: { refetchOnReturn: false },
     queryFn: async () => {
       const request = new URLSearchParams(paramsKey);
       request.set("compare_snapshot_id", beforeId);

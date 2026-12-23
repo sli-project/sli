@@ -4,6 +4,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { localeRuntime, setLocale, t } from "../../i18n";
+import { cancelQueriesWhileAway } from "../page-restore";
 import { AgentSequenceRecovery } from "./agent-sequence-recovery";
 const state = vi.hoisted(() => ({ read: vi.fn(), accept: vi.fn() }));
 vi.mock("../../api/client", () => ({ api: { agentSequenceRecovery: (...args: unknown[]) => state.read(...args), acceptAgentSequenceGap: (...args: unknown[]) => state.accept(...args) } }));
@@ -66,4 +67,20 @@ it("does not report authorization when the receipt echoes a different preview", 
   state.accept.mockResolvedValue({ status: "authorized", agent_id: id, observation_ids: ["42", "43"], preview_token: "b".repeat(64) });
   mount(); await open(); await review(); await userEvent.click(screen.getByRole("checkbox")); await userEvent.click(screen.getByRole("button", { name: t("agents.sequenceRecovery.accept") }));
   expect(await screen.findByRole("alert")).toBeTruthy(); expect((screen.getByRole("checkbox") as HTMLInputElement).disabled).toBe(true);
+});
+
+it("keeps a ticked confirmation and sends nothing when Back restores the page", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const stop = cancelQueriesWhileAway(client);
+  render(<QueryClientProvider client={client}><AgentSequenceRecovery agentId={id} hostName="Fixture host" canRecover active timeZone="UTC"/></QueryClientProvider>);
+  await open(); await review(); await userEvent.click(screen.getByRole("checkbox"));
+  await act(async () => {
+    window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  });
+  expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(true);
+  expect((screen.getByRole("button", { name: t("agents.sequenceRecovery.accept") }) as HTMLButtonElement).disabled).toBe(false);
+  expect(state.read).toHaveBeenCalledTimes(1);
+  expect(state.accept).not.toHaveBeenCalled();
+  stop(); client.clear();
 });

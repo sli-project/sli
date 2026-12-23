@@ -46,11 +46,12 @@ public sealed class EventCatalog
         && _identities.Contains((channel, (provider ?? "None").ToLowerInvariant(), (int)id));
 
     public bool AcceptsPayload(JsonObject payload, IReadOnlySet<Guid>? backupKeys = null, IReadOnlySet<Guid>? lapsAttributes = null) =>
-        AcceptsPayload(payload, backupKeys, out _, lapsAttributes, out _);
+        AcceptsPayload(payload, backupKeys, out _, lapsAttributes, out _, out _);
 
     internal bool AcceptsPayload(JsonObject payload, IReadOnlySet<Guid>? backupKeys, out Guid? matchedKey,
-        IReadOnlySet<Guid>? lapsAttributes, out Guid? matchedAttribute)
+        IReadOnlySet<Guid>? lapsAttributes, out Guid? matchedAttribute, out bool keyOnly)
     {
+        keyOnly = false;
         matchedKey = matchedAttribute = null;
         if (!JsonRead.TryString(payload["channel"], out var channel)
             || !JsonRead.TryString(payload["provider_name"], out var provider)
@@ -61,19 +62,23 @@ public sealed class EventCatalog
         var root = EventXml.ParseBounded(xml);
         var fields = root.Elements(ns + "EventData").Elements(ns + "Data");
         string? Value(string key) => fields.FirstOrDefault(data => data.Attribute("Name")?.Value == key)?.Value;
-        if (DcBackupKeyAudit.ReadObject(Value("ObjectName"), Value("ObjectType"), Value("AccessMask"),
-            root.Element(ns + "System")?.Element(ns + "Keywords")?.Value, backupKeys) is { } key)
-        {
-            if (Guid.TryParseExact(key, "D", out var idValue)) matchedKey = idValue;
-            return true;
-        }
+        var key = DcBackupKeyAudit.ReadObject(Value("ObjectName"), Value("ObjectType"), Value("AccessMask"),
+            root.Element(ns + "System")?.Element(ns + "Keywords")?.Value, backupKeys);
+        if (Guid.TryParseExact(key, "D", out var idValue)) matchedKey = idValue;
         matchedAttribute = DcLapsAudit.ReadAttribute(Value("ObjectName"), Value("ObjectType"), Value("AccessMask"),
             root.Element(ns + "System")?.Element(ns + "Keywords")?.Value, Value("Properties"), lapsAttributes);
-        if (matchedAttribute.HasValue) return true;
-        return fields
+        var replication = false;
+        var overlap = matchedAttribute.HasValue;
+        foreach (var match in fields
             .Where(data => data.Attribute("Name")?.Value == "Properties")
-            .SelectMany(data => GuidToken.Matches(data.Value).Cast<Match>())
-            .Any(match => _replicationRights.Contains(Guid.Parse(match.Value)));
+            .SelectMany(data => GuidToken.Matches(data.Value).Cast<Match>()))
+        {
+            var right = Guid.Parse(match.Value);
+            replication |= _replicationRights.Contains(right);
+            overlap |= lapsAttributes is null || lapsAttributes.Contains(right);
+        }
+        keyOnly = key is not null && !overlap && !replication;
+        return key is not null || matchedAttribute.HasValue || replication;
     }
 
     public IReadOnlyList<int> EventIds(string channel) =>

@@ -101,8 +101,10 @@ public sealed partial class WindowsAuditApi : IBackupKeyAuditDiagnostics
         return descriptor.GetSddlForm(AccessControlSections.Audit);
     }
 
+    internal Func<JsonObject, JsonObject> DirectoryRequest { get; init; } = DomainRootRequest;
+
     public Guid[] BackupKeyObjects() =>
-        DomainRootRequest(new JsonObject { ["listBackupKeys"] = true })["objects"]!.AsArray()
+        DirectoryRequest(new JsonObject { ["listBackupKeys"] = true })["objects"]!.AsArray()
             .Select(id => Guid.ParseExact(id!.ToString(), "D")).ToArray();
 
     private static string? BackupKeyId(string name) =>
@@ -110,7 +112,7 @@ public sealed partial class WindowsAuditApi : IBackupKeyAuditDiagnostics
 
     private int ReadDirectorySetting(string name)
     {
-        var data = DomainRootRequest(new JsonObject { ["templateContainer"] = name == DcAuditPlan.CertificateTemplates, ["backupKey"] = BackupKeyId(name),
+        var data = DirectoryRequest(new JsonObject { ["templateContainer"] = name == DcAuditPlan.CertificateTemplates, ["backupKey"] = BackupKeyId(name),
             ["systemContainer"] = name == DcAuditPlan.DpapiBackupKey, ["policyContainer"] = name == DcAuditPlan.GpoChildren });
         string identity = Guid.Parse(data["identity"]!.ToString()).ToString("D");
         if (BackupKeyId(name) is { } key && key != identity) throw new InvalidDataException();
@@ -129,7 +131,7 @@ public sealed partial class WindowsAuditApi : IBackupKeyAuditDiagnostics
         var snapshot = _observed[name];
         if (snapshot.Mask != expected || value is null) throw new InvalidDataException();
         var next = WithDirectoryMask(name, snapshot.Sddl, value.Value, snapshot.SecretClass);
-        DomainRootRequest(new JsonObject {
+        DirectoryRequest(new JsonObject {
             ["templateContainer"] = name == DcAuditPlan.CertificateTemplates, ["backupKey"] = BackupKeyId(name),
             ["systemContainer"] = name == DcAuditPlan.DpapiBackupKey, ["policyContainer"] = name == DcAuditPlan.GpoChildren, ["domain"] = snapshot.Domain,
             ["secretClass"] = snapshot.SecretClass.ToString("D"), ["identity"] = snapshot.Identity, ["expected"] = snapshot.Sddl, ["sddl"] = next

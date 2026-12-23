@@ -528,7 +528,7 @@ public sealed class InboxPayloadRetentionPostgresTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion:715);
+        await fixture.StartAsync(ct, throughVersion:716);
         await using var db = await fixture.Pg.OpenAsync(ct);
         await Seed(db, 0, 10, ct);
         for (int first = 1; first <= 138316; first += 5000) {

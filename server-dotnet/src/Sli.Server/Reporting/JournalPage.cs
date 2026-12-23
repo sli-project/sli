@@ -44,6 +44,29 @@ internal static partial class JournalPage
          and h.method->>'$provider'='Microsoft-Windows-Security-Auditing') is not true
         """;
     private const string NativeSecurity = "channel='Security' and provider_name='Microsoft-Windows-Security-Auditing'";
+    private const int SummaryMatchLimit = 20000;
+    // The reader's scope is written against these two aliases.
+    private const string RecorderJoin = """
+        join servers server on server.id=event.server_id and server.domain_id=event.domain_id
+        cross join lateral (select event.channel as value) channel
+        """;
+
+    // The range parameters of both sources are set by the caller.
+    private sealed record SearchMatches(int LowIndex, int HighIndex, string Hot, string Cold)
+    {
+        internal string Count(int limit) =>
+            $"select count(*) as matches from (select 1 {Hot} union all select 1 {Cold} limit {limit}) matched";
+
+        // The time of the newest match after skipping the given number of them.
+        internal string Newest(int skip) => $"""
+            select time_created_utc from (
+                (select h.time_created_utc {Hot} order by h.time_created_utc desc limit {skip + 1})
+                union all
+                (select h.time_created_utc {Cold} order by h.time_created_utc desc limit {skip + 1})
+            ) matched order by time_created_utc desc offset {skip} limit 1
+            """;
+    }
+
     // An exact code of a system event (7045, 7040) must find it. Computer and service logons
     // keep their own view, so an authentication code still counts them separately.
     private static bool ShowsService(JournalOptions options) =>
@@ -247,9 +270,52 @@ internal static partial class JournalPage
             && options.SourceInstanceId is null && options.ServerId is null && options.SourceIp is null
             && options.Computer is null && options.EventCode is null && !hasDefinitionFilters && filters.Count == 0
             && options.SourcePlugin is null && options.Finding is null && options.Result.Length == 0 && options.Pivot.Length == 0;
-        bool longSearch = plainFeed && options.HideOpenEvidenceFor is null && options.Overview is null
-            && options.PageOnly && (indexedSearch || searchKinds is not null && search.Length > 0)
+        bool searchFeed = plainFeed && options.HideOpenEvidenceFor is null && options.Overview is null
+            && (indexedSearch || searchKinds is not null && search.Length > 0)
             && (start < boundary || end - start > TimeSpan.FromDays(1));
+        bool longSearch = searchFeed && options.PageOnly;
+        SearchMatches? searched = null;
+        if (longSearch || searchFeed && options.Part == JournalPart.Summary)
+        {
+            // The matched events the page statement hydrates: every retained
+            // hot match and every archived fact without a hot copy.
+            int lowIndex = sql.Values.Count;
+            string low = sql.Parameter(start), high = sql.Parameter(end), retained = sql.Parameter(boundary);
+            string hot = indexedSearch ? storedSearch : $"h.event_kind=any({sql.Parameter(searchKinds)})";
+            string cold = indexedSearch ? coldSearch : hot;
+            string selected = overviewDomain is null ? "" : $$"""
+                (h.domain_id={{overviewDomain}} or (h.method#>>'{$origin,plugin_id}'='sli.workstations'
+                    and h.domain_id in {{archivedWorkstationDomains}})) and
+                """;
+            string period = $"h.time_created_utc>={low} and h.time_created_utc<{high} and {selected}";
+            // Counts and probes see only what the page statement may show: an
+            // event outside the scope must not change what this reader gets.
+            string admitted = scope.Length == 0 ? " where " : $"""
+
+                cross join lateral (select (h.method->>'$server_id')::bigint as server_id,h.domain_id,
+                    h.method->>'$channel' as channel) event
+                {RecorderJoin}
+                {scope} and 
+                """;
+            searched = new(lowIndex, lowIndex + 1,
+                $"from event_hot h{admitted}{period} h.time_created_utc>={retained} and ({hot})",
+                $"""
+                from event_cold_facts h{admitted}{period} ({cold}) and (h.time_created_utc<{retained} or not exists(
+                    select 1 from event_hot hot where (hot.time_created_utc,hot.event_id)=(h.time_created_utc,h.event_id)
+                        and hot.time_created_utc>={retained} and hot.time_created_utc>={low} and hot.time_created_utc<{high}))
+                """);
+        }
+        // Exact totals pair every match of the period. A very common word
+        // answers without them, and the tabs show no number.
+        if (searched is not null && !longSearch
+            && (await db.QueryAsync(searched.Count(SummaryMatchLimit + 1), sql.Values, ct)).Single().Number("matches") > SummaryMatchLimit)
+            return new JsonObject
+            {
+                ["items"] = new JsonArray(),
+                ["state"] = "empty",
+                ["has_more"] = false,
+                ["limits"] = new JsonObject { ["rows"] = limit },
+            };
         bool pageOnly = longSearch || options.Overview is null && options.PageOnly && options.Before is null
             && (stationPage || options.Finding is not null || start >= boundary ||
                 plainFeed && options.HideOpenEvidenceFor is null && (search.Length == 0 || exactIp is not null));
@@ -589,10 +655,6 @@ internal static partial class JournalPage
             await db.QueryAsync("set local max_parallel_workers_per_gather=4", [], ct);
         string where = scope + (sql.Predicates.Count == 0 ? "" :
             (scope.Length > 0 ? " and " : " where ") + string.Join(" and ", sql.Predicates.Select(p => "(" + p + ")")));
-        const string RecorderJoin = """
-            join servers server on server.id=event.server_id and server.domain_id=event.domain_id
-            cross join lateral (select event.channel as value) channel
-            """;
         static string ScopedSource(string name = "short_events") => $"""
             from (select e.*,e.actor as subject_user_name,e.target as target_user_name,e.source as ip_address,
                          e.source as workstation_name,e.fields->>'TargetLogonId' as logon_id from {name} e) event
@@ -1548,7 +1610,7 @@ internal static partial class JournalPage
                 await db.QueryAsync("set local enable_nestloop=off" + (excludeProcesses ? "; set local work_mem='16MB'" : ""), [], ct);
             rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, boundary, cursorTime, options, stationPage, pairActions,
                 pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, countedFailures,
-                indexedSearch ? search : "", exactIp, excludeProcesses, longSearch, ct);
+                indexedSearch ? search : "", exactIp, excludeProcesses, longSearch ? searched : null, ct);
         }
         else if (overview is not null)
         {
@@ -1788,7 +1850,8 @@ internal static partial class JournalPage
     private static async Task<JsonObject[]> ReadWindowsAsync(IReportSession db, string statement, List<object?> values,
         DateTimeOffset start, DateTimeOffset end, DateTimeOffset boundary, DateTimeOffset? cursor, JournalOptions options,
         bool stationPage, bool grouped, long[]? logonKinds, int scanStartIndex, int windowIndex, int limitIndex, int take,
-        long[]? searchKinds, bool countedFailures, string search, string? exactIp, bool excludeProcesses, bool longSearch, CancellationToken ct)
+        long[]? searchKinds, bool countedFailures, string search, string? exactIp, bool excludeProcesses, SearchMatches? longSearch,
+        CancellationToken ct)
     {
         // Windows align with repeat_key. A pair can span two seconds. Its
         // mutual ranking can depend on a competing event two seconds farther.
@@ -1797,21 +1860,55 @@ internal static partial class JournalPage
         var rows = new List<JsonObject>(take);
         var expand = options.Expand;
         var upper = expand is null && cursor is { } at && at < end ? at.AddTicks(10) : end;
-        if (longSearch)
+        if (longSearch is not null)
         {
-            // Grow the batch across gaps. Align every interior edge with
-            // repeat_key and keep the ranking margin outside the output range.
+            // Bound the matched events one statement hydrates. Align every
+            // interior edge with repeat_key and keep the ranking margin
+            // outside the output range.
             var first = start < boundary ? new DateTimeOffset(start.UtcDateTime.Date, TimeSpan.Zero) : start;
-            var edge = new DateTimeOffset((upper.Ticks - 1) / bucket.Ticks * bucket.Ticks, TimeSpan.Zero);
+            DateTimeOffset Bucket(DateTimeOffset time) => new(time.UtcTicks / bucket.Ticks * bucket.Ticks, TimeSpan.Zero);
+            var edge = Bucket(upper.AddTicks(-1));
             upper = edge + bucket < end ? edge + bucket : end;
-            // A busy recorder can fill the page within an hour. At the
-            // retention boundary try one daily group date before older days.
+            // At the retention boundary try one daily group date before older days.
             var firstDaily = boundary.AddDays(-1);
-            foreach (var lower in new[] { edge.AddMinutes(-50), edge.AddDays(-1), edge.AddDays(-7), firstDaily, first }
-                .Where(time => time < upper).OrderDescending())
+            DateTimeOffset Lower(DateTimeOffset time)
             {
-                var bottom = lower < first ? first : lower;
-                if (bottom >= upper) continue;
+                var lower = Bucket(time);
+                if (lower < first) lower = first;
+                return lower < firstDaily && firstDaily < upper ? firstDaily : lower;
+            }
+            // A pair population is estimated as one row, and a nested loop then
+            // rescans it for every witness. Only the window statement runs without
+            // nested loops; counts and probes keep the defaults.
+            string pairing = grouped ? "set local enable_nestloop=off;\n" : "";
+            string restoring = grouped ? "\n;set local enable_nestloop=default" : "";
+            void Range(DateTimeOffset from)
+            {
+                values[longSearch.LowIndex] = from < start ? start : from;
+                values[longSearch.HighIndex] = upper;
+            }
+            int matchLimit = 2000;
+            bool? common = null;
+            var width = TimeSpan.FromHours(1);
+            // A busy recorder can fill the page within an hour.
+            var bottom = Lower(edge.AddMinutes(-50));
+            // Raises the window so it holds about matchLimit matches. Repeats
+            // group inside a bucket, so a bucket is read whole.
+            async Task<bool> CutAsync()
+            {
+                Range(bottom);
+                var older = await db.QueryAsync(longSearch.Newest(matchLimit), values, ct);
+                if (older.Count == 0) return false;
+                var stamp = DateTimeOffset.Parse(older[0]["time_created_utc"]!.ToString(), CultureInfo.InvariantCulture);
+                var newest = Bucket(upper.AddTicks(-1));
+                var raised = Bucket(stamp) < newest ? Bucket(stamp) : newest;
+                if (raised <= bottom) return false;
+                bottom = raised;
+                return true;
+            }
+            bool cut = await CutAsync();
+            while (true)
+            {
                 var left = bottom - pairingMargin;
                 var right = upper + pairingMargin;
                 values[scanStartIndex] = left < start ? start : left;
@@ -1819,10 +1916,29 @@ internal static partial class JournalPage
                 values[windowIndex] = bottom;
                 values[windowIndex + 1] = upper;
                 values[limitIndex] = take - rows.Count;
-                var batch = (await db.QueryAsync(statement, values, ct)).Single();
+                var batch = (await db.QueryAsync(pairing + statement + restoring, values, ct)).Single();
                 rows.AddRange(batch.Array("items").OfType<JsonObject>());
-                if (rows.Count >= take || bottom == first) break;
+                if (rows.Count >= take || bottom <= first) break;
                 upper = bottom;
+                // A page still short after a cut window has rows that collapse
+                // many events: read more of them at once.
+                if (cut) matchLimit = Math.Min(matchLimit * 4, 32000);
+                if (common is null)
+                {
+                    // Few matches in the remainder are read at once.
+                    Range(first);
+                    common = (await db.QueryAsync(longSearch.Count(matchLimit + 1), values, ct))
+                        .Single().Number("matches") > matchLimit;
+                }
+                if (common == false)
+                {
+                    bottom = Lower(first);
+                    cut = false;
+                    continue;
+                }
+                bottom = Lower(upper - width);
+                if (width < end - first) width *= 2;
+                cut = await CutAsync();
             }
             return rows.ToArray();
         }
@@ -2244,18 +2360,27 @@ internal static partial class JournalPage
         ),
         -- Only a validation without an address can see conflicting primary
         -- addresses. Check those keys only, retaining even tied primaries.
+        -- One pass instead of a sliding min/max frame. Rows within two seconds
+        -- are contiguous, so they hold two addresses exactly when they hold an
+        -- adjacent pair of different ones. previous_at never decreases, so the
+        -- latest such pair up to two seconds ahead decides.
         conflicts as materialized (
             select domain_id,server_id,match_key,time_created_utc
             from (
-                select *,min(journal_address) over vicinity as first_address,
-                         max(journal_address) over vicinity as last_address
-                from pair_keys
-                where (event_id=4625 and journal_address is not null or event_id=4776 and journal_address is null)
-                  and (domain_id,server_id,match_key) in
-                      (select domain_id,server_id,match_key from pair_keys where event_id=4776 and journal_address is null)
-                window vicinity as (partition by domain_id,server_id,match_key order by time_created_utc
-                                    range between interval '2 seconds' preceding and interval '2 seconds' following)
-            ) checked where event_id=4776 and first_address<>last_address
+                select *,max(case when event_id=4625 and journal_address<>previous_address then previous_at end)
+                           over (partition by domain_id,server_id,match_key order by time_created_utc
+                                 range between unbounded preceding and interval '2 seconds' following) as change_from
+                from (
+                    select *,lag(journal_address) over addressed as previous_address,
+                             lag(time_created_utc) over addressed as previous_at
+                    from pair_keys
+                    where (event_id=4625 and journal_address is not null or event_id=4776 and journal_address is null)
+                      and (domain_id,server_id,match_key) in
+                          (select domain_id,server_id,match_key from pair_keys where event_id=4776 and journal_address is null)
+                    window addressed as (partition by domain_id,server_id,match_key,event_id
+                                         order by time_created_utc,journal_address)
+                ) ordered
+            ) checked where event_id=4776 and change_from>=time_created_utc-interval '2 seconds'
         ),
         mutual as (
             select p.id as primary_id,p.time_created_utc as primary_time,c.id as companion_id,c.time_created_utc as companion_time

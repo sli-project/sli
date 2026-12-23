@@ -26,8 +26,10 @@ public sealed class DcWindowsAuditTests : IDisposable
         public Exception? WriteFailure { get; set; }
         public string? BackupError { get; private set; }
         public void RecordBackupKeyError(string? error) => BackupError = error;
+        public int InventoryCalls { get; private set; }
         public Guid[] BackupKeyObjects()
         {
+            InventoryCalls++;
             if (SearchFailure is not null) throw SearchFailure;
             return Secrets.Keys.Where(DcAuditPlan.IsBackupKeyObject).Where(key => DcBackupKeyAudit.ReadObject(Names[key], "secret", "0x110", null) != null)
                 .Select(key => Guid.Parse(key.Split('/')[1])).ToArray();
@@ -310,7 +312,13 @@ public sealed class DcWindowsAuditTests : IDisposable
         _api.Names[key] = "CN=BCKUPKEY_P Secret,CN=System,DC=example,DC=test";
         // A cached inventory refresh between full reconciliations is read-only.
         now = now.AddMinutes(3);
+        var calls = _api.InventoryCalls;
         Assert.Equal(id, Assert.Single(DcBackupKeyAudit.ReadInventory(Row(on)[DcBackupKeyAudit.Inventory])!));
+        Assert.Equal(calls + 1, _api.InventoryCalls);
+        _api.SearchFailure = new InvalidDataException();
+        Assert.Null(Row(on)[DcBackupKeyAudit.Inventory]);
+        Assert.Equal(calls + 2, _api.InventoryCalls);
+        _api.SearchFailure = null;
         Assert.Equal([group], _api.Writes);
         const string added = "(AU;SA;WP;;;WD)";
         _api.Secrets[group] += added;
