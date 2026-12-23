@@ -2,7 +2,7 @@
 import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import ad from "../../../../config/plugin_settings_schema/sli.ad.settings.json";
@@ -603,6 +603,41 @@ it("hides the problem count and disables edits when the module is off", async ()
   expect(screen.queryByText(/Открытых проблем/)).toBeNull();
   expect(screen.queryByRole("button", { name: "Сохранить" })).toBeNull();
   expect(requests.some(request => request.path.includes("/security.problems/data?"))).toBe(false);
+});
+
+it("renews the count and its exact window once per interval and on window return", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  try {
+    const start = Date.parse("2026-12-23T10:00:00Z");
+    vi.setSystemTime(start);
+    const reads: URLSearchParams[] = [];
+    vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => {
+      if (params.get("rule_code") !== "semantic.qw.password-spray") return new Promise<never>(() => {});
+      reads.push(params);
+      const count = Date.parse(params.get("time_to")!) > start + 5 * 60_000 ? 1 : 0;
+      return { state: count ? "ok" : "empty", filtered_count: count } as Awaited<ReturnType<typeof api.reportV2Data>>;
+    });
+    mount();
+    await openSettings();
+    await screen.findByText("Открытых проблем: 0");
+    expect(reads).toHaveLength(1);
+    expect(Date.parse(reads[0].get("time_to")!)).toBe(start);
+    vi.setSystemTime(start + 5 * 60_000);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    const checkLink = async (index: number) => {
+      const link = await screen.findByRole("link", { name: "Открытых проблем: 1" });
+      const params = new URL((link as HTMLAnchorElement).href).searchParams;
+      expect(reads).toHaveLength(index + 1);
+      expect(Date.parse(params.get("time_to")!)).toBe(Date.now());
+      for (const key of ["time_from", "time_to"]) expect(params.get(key)).toBe(reads[index].get(key));
+    };
+    await checkLink(1);
+    vi.setSystemTime(start + 6 * 60_000);
+    await act(async () => { fireEvent(document, new Event("visibilitychange", { bubbles: true })); });
+    await checkLink(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each(["", "2"])("links the live spray count to the same filtered queue for domain %s", async domain => {

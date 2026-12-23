@@ -8,6 +8,8 @@ using Sli.Server.Domains;
 using Sli.Server.Problems;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Semantic.Detections;
+using Sli.Server.Tests.Agents;
+using Sli.Server.Tests.Reporting;
 using Xunit;
 
 namespace Sli.Server.Tests.Domains;
@@ -240,11 +242,43 @@ public sealed class HomeDecisionsParityTests
         Assert.True(JsonNode.DeepEquals(new JsonArray("group", 7), JsonNode.Parse(cohort)));
         var access = Problems.ProblemLifecycleTests.Access("security.queue", grants: queue.Decision.Grants);
         var context = new ReportQueryContext(new ReportDefinitionRegistry().Get("security.problems")!, access.Decision,
-            new("session", 11, "viewer"), new() { ["cohort"] = cohort }, new(null, 50, "UTC", null, "desc", null),
+            new("session", 11, "viewer"), new() { ["cohort"] = cohort, ["queue_view"] = "open" }, new(null, 1, "UTC", null, "desc", null),
             ReportScope.All, [7], "view", fields => queue.Fields([7, 8], fields.ToArray()), queue.Decision.Grants);
-        var input = SecurityProblemsReader.Input(context);
-        Assert.Equal(cohort, input.Cohort);
-        Assert.Equal(new long[] { 7 }, input.Domains);
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        await ProblemQueuePagingTests.SeedPopulation(db, Ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into domains(id,forest_id,fqdn)
+                select n,forest_id,n||'.example.test' from domains cross join generate_series(7,8) n where id=1;
+            update finding_event_copies337 set domain_id=finding_id where finding_id in (7,8);
+            update findings set target='',source='private-host',rule_code='synthetic-0' where id in (7,8);
+            """, Ct);
+        var reader = new SecurityProblemsReader(new ProblemRepository(
+            new ProblemQueuePagingTests.ReaderConnections(fixture), TimeProvider.System), new ProblemQueuePagingTests.NoEvidence());
+        var page = await reader.QueryAsync(context, Ct);
+        Assert.Equal(7L, Assert.Single(page["items"]!.AsArray())!["id"]!.GetValue<long>());
+        Assert.Equal(1L, page["filtered_count"]!.GetValue<long>());
+        Assert.Null(page["next_cursor"]);
+        Assert.DoesNotContain("private-host", page.ToJsonString());
+        Assert.DoesNotContain(new JsonArray("group", 8).ToJsonString(), page.ToJsonString());
+
+        context.Params["cohort"] = new JsonArray("group", 8).ToJsonString();
+        var other = await reader.QueryAsync(context with { DomainIds = [8] }, Ct);
+        Assert.Equal(8L, Assert.Single(other["items"]!.AsArray())!["id"]!.GetValue<long>());
+
+        // A guessed anchor must not disclose the other domain, even with no domain filter.
+        var onlyA = Queue(ids: [7]);
+        var restricted = context with {
+            Access = Problems.ProblemLifecycleTests.Access("security.queue", grants: onlyA.Decision.Grants).Decision,
+            DomainIds = null, FieldAccess = fields => onlyA.Fields([7], fields.ToArray()),
+            Grants = onlyA.Decision.Grants
+        };
+        var hidden = await reader.QueryAsync(restricted, Ct);
+        Assert.Empty(hidden["items"]!.AsArray());
+        Assert.Equal(0L, hidden["filtered_count"]!.GetValue<long>());
+        Assert.Null(hidden["next_cursor"]);
+        Assert.DoesNotContain("private-host", hidden.ToJsonString());
     }
 
     [Fact]

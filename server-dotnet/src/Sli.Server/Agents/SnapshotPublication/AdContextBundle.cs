@@ -74,7 +74,12 @@ public static class AdContextBundle
             Require(kind == "domain" && section == "domain_posture" && pki is JsonArray names && names.Count <= 256 &&
                 names.All(item => item is JsonValue value && value.TryGetValue<string>(out var name) &&
                     name.Length is > 0 and <= 254 && !name.Any(char.IsControl)));
+        bool hasInvocation = attrs.Remove("source_invocation_id", out var invocation);
+        if (hasInvocation)
+            Require(kind == "replication_link" && section == "domain_health" && string.IsNullOrWhiteSpace(attrs["source_dc"]?.ToString())
+                && Guid.TryParseExact(invocation?.ToString(), "D", out var id) && id != Guid.Empty);
         GpoGovernanceAttributes.Validate(attrs);
+        if (hasInvocation) attrs["source_invocation_id"] = invocation;
         if (hasPki) attrs["pki_broad_writes"] = pki;
         if (hasPatch) attrs["dc_patch"] = patch;
     }

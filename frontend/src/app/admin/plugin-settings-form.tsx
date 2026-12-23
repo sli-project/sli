@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { PluginSettings, ProblemSelector, SettingsSchema } from "../../api/plugin-settings-types";
@@ -37,9 +37,6 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
   const workstation = data.plugin_id === "sli.workstations";
   const rules = data.rules ?? [];
   const zone = timeZone === "browser" ? browserTimeZone() : timeZone;
-  const bounds = useMemo(() => active && enabled
-    ? workspacePeriodSearch("/report/security.problems", defaultWorkspacePeriod, zone, new Date(Math.floor(Date.now() / 1000) * 1000))
-    : undefined, [active, enabled, zone]);
   const exceptionKey = fileAudit ? fileExceptionsKey : adExceptionsKey;
   const exception = properties[exceptionKey];
   const exceptionLabel = t(fileAudit ? "pluginPage.checks.fileExclusions" : "pluginPage.checks.adExclusions");
@@ -160,8 +157,8 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
                 {rule.core_settings.includes(workingTimeKey) || scoped && !configured ? <WorkingHours active={active}/> : null}
               </div>
               <div className="sli-ds-form__resets">{resetFields(ruleFields)}</div>
-              <span>{bounds?.time_from && bounds.time_to && rule.problem && (ad || fileAudit || workstation)
-                ? <OpenProblems selector={rule.problem} timeZone={zone} from={bounds.time_from} to={bounds.time_to}/> : null}</span>
+              <span>{active && enabled && rule.problem && (ad || fileAudit || workstation)
+                ? <OpenProblems selector={rule.problem} timeZone={zone}/> : null}</span>
               {scoped ? <Switch label={name} checked={ruleEnabled} disabled={disabled}
                 onChange={next => {
                   const applyToggle = () => {
@@ -206,20 +203,26 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
   </form>;
 }
 
-function OpenProblems({ selector, timeZone, from, to }: {
-  selector: ProblemSelector; timeZone: string; from: string; to: string;
-}) {
+function OpenProblems({ selector, timeZone }: { selector: ProblemSelector; timeZone: string }) {
   const domain = selectedDomain(location.search);
-  const filters = { queue_view: "open", rule_code: selector.rule_code, tz: timeZone, time_from: from, time_to: to,
+  const filters = { queue_view: "open", rule_code: selector.rule_code, tz: timeZone,
     ...(selector.file_check ? { file_check: selector.file_check } : {}), ...(domain ? { domain } : {}) };
-  const route = new URLSearchParams({ ...filters, period: "custom", ...(domain ? {} : { scope: "all" }) });
-  const params = new URLSearchParams({ ...filters, limit: "1" });
   const query = useQuery({
-    queryKey: ["report-v2", "check-open-problems", params.toString()], retry: false, staleTime: 30_000,
-    queryFn: ({ signal }) => api.reportV2Data("security.problems", params, signal),
+    queryKey: ["report-v2", "check-open-problems", filters], retry: false, staleTime: 30_000,
+    refetchInterval: 30_000, refetchOnWindowFocus: "always",
+    queryFn: async ({ signal }) => {
+      const bounds = workspacePeriodSearch("/report/security.problems", defaultWorkspacePeriod, timeZone,
+        new Date(Math.floor(Date.now() / 1000) * 1000));
+      if (!bounds?.time_from || !bounds.time_to) return null;
+      const windowFilters = { ...filters, time_from: bounds.time_from, time_to: bounds.time_to };
+      const data = await api.reportV2Data("security.problems", new URLSearchParams({ ...windowFilters, limit: "1" }), signal);
+      const route = new URLSearchParams({ ...windowFilters, period: "custom", ...(domain ? {} : { scope: "all" }) });
+      return { data, route };
+    },
   });
-  const data = query.data;
-  if (query.isError || query.isFetching || !data || (data.state !== "ok" && data.state !== "empty") || typeof data.filtered_count !== "number") return null;
+  if (query.isError || query.isFetching || !query.data) return null;
+  const { data, route } = query.data;
+  if ((data.state !== "ok" && data.state !== "empty") || typeof data.filtered_count !== "number") return null;
   const label = t("pluginPage.checks.openProblems", { count: formatNumber(data.filtered_count) });
   return data.filtered_count === 0 ? <span className="sli-ds-muted">{label}</span>
     : <a href={`/app/report/security.problems?${route}`}>{label}</a>;

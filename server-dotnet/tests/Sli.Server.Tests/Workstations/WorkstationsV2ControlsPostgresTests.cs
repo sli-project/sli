@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Npgsql;
 using NpgsqlTypes;
 using Sli.Agent.Core;
@@ -38,6 +39,133 @@ public sealed class WorkstationsV2ControlsPostgresTests
 
     private static StringContent JsonBody(object value) =>
         new(JsonSerializer.Serialize(value), Encoding.UTF8, "application/json");
+
+    [Fact]
+    public async Task Defender_counts_only_authorized_disablement_and_limits_only_samples()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 635);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        var now = DateTime.UtcNow.AddMinutes(-2);
+        var domain = (long)(await Ws.Scalar(db, "select id from domains where fqdn='example.test'", ct))!;
+        await Ws.Exec(db, """
+            update plugin_installations_v1 set desired_activation='enabled_manual', component_runtime='running'
+                where plugin_id='sli.workstations';
+            select create_event_storage_partitions(@p0::date-1,@p0::date);
+            """, ct, now);
+
+        async Task<(long Server, Guid Agent, JsonObject Method)> Station(string name, string fingerprint)
+        {
+            var agent = Guid.NewGuid();
+            var source = Guid.NewGuid();
+            var server = (long)(await Ws.Scalar(db, """
+                insert into servers(domain_id,hostname,fqdn,role) values(@p0,@p1,@p1,'workstation') returning id
+                """, ct, domain, name))!;
+            var policy = AgentModuleAssignmentRules.NormalizeWorkstation(new JsonObject { ["policy_revision"] = "1" }, true);
+            await Ws.Exec(db, """
+                insert into sli_agents(id,host_id,key_fingerprint,registration_host_name,machine_role,status,
+                    policy_revision,applied_policy_revision,applied_collection_state,assigned_modules,last_seen,rights_probe)
+                values(@p0,@p1,repeat(@p2,64),@p3,'workstation','active',1,1,'active',
+                    jsonb_build_array(jsonb_build_object('module_id','sli.workstations','enabled',true,'config',@p4)),
+                    @p5,'{"windows_product_type":"WinNT","workstation_audit_client_v1":true}');
+                select set_workstation_journal_grant412(@p0,true);
+                """, ct, agent, source, fingerprint, name, policy, now);
+            return (server, agent, new JsonObject
+            {
+                ["$server_id"] = server.ToString(),
+                ["$channel"] = WorkstationDefender.Channel,
+                ["$provider"] = WorkstationDefender.Provider,
+                ["$origin"] = new JsonObject { ["plugin_id"] = "sli.workstations", ["source_instance_id"] = source.ToString() }
+            });
+        }
+
+        var first = await Station("first.example.test", "a");
+        var second = await Station("second.example.test", "b");
+        var facts = AdminFacts("viewer");
+        await using var host = await ReportFixture.Start(facts, workstationRoutes: true, connections: new Connections(fixture));
+        async Task<JsonObject> Read(int count, int stations)
+        {
+            using var response = await host.Client.GetAsync($"{ControlsRoute}?domain={domain}&period=24h", ct);
+            response.EnsureSuccessStatusCode();
+            var body = await ReportFixture.Body(response);
+            var signal = body["promoted_signals"]!.AsArray().OfType<JsonObject>().Single(s => s.Text("signal_key") == "defender_tampered");
+            Assert.Equal(count, body["posture_summary"]!.Number("promoted_signals_count"));
+            Assert.Equal(count, signal.Number("count"));
+            Assert.Equal(stations, signal.Number("stations_affected"));
+            Assert.Equal(Math.Min(count, 10), signal["sample_events"]!.AsArray().Count);
+            Assert.Equal("[5001,5007,5010,5012]", signal["event_ids"]!.ToJsonString());
+            foreach (var sql in new[] { WorkstationControlsReader.EventSql, WorkstationControlsReader.RecentEventSql })
+            {
+                var predicates = Regex.Matches(sql, @"Defender'\s+and h\.event_kind\s*=\s*any\(array\[([\d,\s]+)\]\)");
+                Assert.NotEmpty(predicates);
+                foreach (Match predicate in predicates)
+                    Assert.Equal(signal["event_ids"]!.Deserialize<int[]>(), predicate.Groups[1].Value.Split(',').Select(int.Parse).ToArray());
+            }
+            Assert.Equal("critical", signal.Text("severity"));
+            return signal;
+        }
+
+        // Sanitized 5007 fields from the installed build. All positive cases below are constructed.
+        await Ws.Exec(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 700000+n,@p0-n*interval '1 second',5007,@p1,'first.example.test',@p2,'{}',
+                case n%3
+                when 0 then '{"NewValue": "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\UX Configuration\\ToastOrSsoTrigger = 0x1", "OldValue": "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\UX Configuration\\ToastOrSsoTrigger = 0x0"}'::jsonb
+                when 1 then '{"NewValue": "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\CoreService\\WdConfigHash = 0x14D026AC", "OldValue": "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\CoreService\\WdConfigHash = 0x74881920"}'::jsonb
+                else '{"NewValue": "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Diagnostics\\InitializingComponentProgress = ServiceStartedSuccessfully", "OldValue": "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Diagnostics\\InitializingComponentProgress = LoadingEngine"}'::jsonb end
+            from generate_series(1,501) n
+            """, ct, now, domain, first.Method);
+        Assert.Null((await Read(0, 0))["latest_at_utc"]);
+        Assert.Equal(501L, await Ws.Scalar(db, "select count(*) from event_cold_facts where event_kind=5007", ct));
+
+        await Ws.Exec(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 710000+n,@p0-n*interval '1 second',5001,@p1,'first.example.test',m,'{}','{}'
+            from (values (1,@p2::jsonb-'$channel'),(2,@p2::jsonb-'$provider'),
+                (3,@p2::jsonb || '{"$channel":"Security"}'),(4,@p2::jsonb || '{"$provider":"other"}'),
+                (5,jsonb_set(@p2::jsonb,'{$origin,source_instance_id}',to_jsonb(gen_random_uuid())))) bad(n,m);
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 720000+n,@p0-n*interval '1 second',5001,@p1,'second.example.test',@p3,'{}','{}' from generate_series(1,500) n;
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            values(730001,@p0-interval '1 hour',5012,@p1,'first.example.test',@p2,'{}','{}');
+            """, ct, now, domain, first.Method, second.Method);
+        JsonElement Grant(object scope) => JsonSerializer.SerializeToElement(new
+        {
+            report_key = "events.explorer", effect = "allow", field_categories = new[] { "identity_basic", "technical", "security", "raw_evidence" },
+            allowed_actions = new[] { "view" }, scope_json = scope
+        });
+        host.Facts.Value = facts with
+        {
+            ReportAssignments = [facts.ReportAssignments[0], Grant(new { kind = "channel", values = new[] { "Security" } }),
+                Grant(new { kind = "server", ids = new[] { first.Server } })]
+        };
+        var access = new ReportEligibility().Compose(host.Facts.Value, new CapabilityComposer().Compose(host.Facts.Value));
+        var restricted = new JsonObject { ["server_id"] = second.Server, ["domain_id"] = domain };
+        Assert.True(WorkstationWorkspaceReader.CanReadChannel(access, restricted, "Security"));
+        Assert.False(WorkstationWorkspaceReader.CanReadChannel(access, restricted, WorkstationDefender.Channel));
+        var allowed = await Read(1, 1);
+        Assert.Equal("730001", allowed["sample_events"]![0]!.Text("event_id"));
+        Assert.Equal(now.AddHours(-1).ToString("s"), DateTimeOffset.Parse(allowed.Text("latest_at_utc")!).UtcDateTime.ToString("s"));
+        host.Facts.Value = WorkstationWorkspaceTests.AuthorizedFacts(
+            JsonSerializer.Serialize(new { kind = "agent", ids = new[] { first.Agent.ToString() } }));
+        await Read(1, 1);
+        host.Facts.Value = facts;
+        await Read(501, 2);
+
+        await Ws.Exec(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+            select 740000+n,@p0+n*interval '1 second',5007,@p1,'first.example.test',@p2,'{}',jsonb_build_object('NewValue',value)
+            from (values (1,'HKLM\DisableX = 1'),(2,'HKLM\dIsAbLeY = 0x10'),(3,'DisableZ'),
+                (4,'DisableX = '),(5,'DisableX = unknown'),(6,'DisableX = 0x000'),(7,'DisableY = 0'),
+                (8,'HKLM\DisableX\Other = 1'),(9,null)) changes(n,value)
+            """, ct, now, domain, first.Method);
+        var mixed = await Read(506, 2);
+        Assert.Equal(["740005","740004","740003","740002","740001"],
+            mixed["sample_events"]!.AsArray().Take(5).Select(s => s!.Text("event_id")));
+        Assert.Equal(mixed["sample_events"]![0]!.Text("observed_at_utc"), mixed.Text("latest_at_utc"));
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
 
     [Fact]
     public async Task Migration_625_seeds_seven_categories_and_survives_rollback_and_reapply()

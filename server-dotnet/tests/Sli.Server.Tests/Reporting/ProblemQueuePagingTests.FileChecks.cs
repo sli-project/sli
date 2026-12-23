@@ -101,4 +101,76 @@ public sealed partial class ProblemQueuePagingTests
         Assert.Equal(Ids(current), Ids(next));
         Assert.Equal(1L, next["filtered_count"]!.GetValue<long>());
     }
+
+    [Fact]
+    public async Task FileCheckFiltersTwentyThousandOpenEpisodesAtOneCheckpoint()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        var migrations = MigrationDirectory.Read();
+        await fixture.StartAsync(ct, throughVersion: migrations.Last(m => m.Version < 722).Version);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(db, ct);
+        for (int first = 215; first <= 20214; first += 1000)
+        {
+            await SeedFindings(db, ct, first, first + 999);
+            await PostCollectionPostgres.Sql(db, $$"""
+                update findings set rule_code='semantic.qw.file-ransom',target='object-'||id
+                where id between {{first}} and {{first + 999}};
+                """, ct);
+        }
+        await PostCollectionPostgres.Sql(db, """
+            create temporary table episodes as
+            select n,lpad(n::text,64,'0') as episode,repeat('b',64) as checkpoint,repeat('c',64) as entity,
+                '{"source_instance_id":"source","collection_scope_id":"root"}'::jsonb as scope
+            from generate_series(215,20214) n;
+            update semantic_security_scenarios s set scenario_kind='qw.file-ransom',
+                strict_keys_json=jsonb_build_object('episode',episode,'entity',entity)
+                from episodes where s.scenario_id=md5('scenario-'||n)::uuid;
+            insert into semantic_file_ransom_episodes
+                select episode,checkpoint,scope,entity,now(),now(),false from episodes;
+            insert into sli_plugin_file_audit.rule_results
+                (result_id,finding_id,agent_id,source_instance_id,collection_scope_id,rule_code,rule_version,conclusion_state,observed_at,result,result_sha256)
+                select episode,n,md5('agent')::uuid,'source','root',
+                    case when n%2=0 then 'file-audit.mass-write' else 'file-audit.mass-delete' end,
+                    1,'observed',now(),'{}',repeat('a',64) from episodes;
+            insert into semantic_file_ransom_members(checkpoint_key,result_id,episode_key,scope_json,evaluation_mode)
+                select checkpoint,episode,episode,scope,'enabled' from episodes;
+            analyze semantic_file_ransom_members;
+            analyze semantic_file_ransom_episodes;
+            analyze semantic_security_scenarios;
+            analyze semantic_finding_publications;
+            analyze sli_plugin_file_audit.rule_results;
+            analyze findings;
+            """, ct);
+        async Task<string> Explain(NpgsqlConnection connection, string sql)
+        {
+            await using var command = new NpgsqlCommand("explain (analyze, buffers) " + sql, connection);
+            await using var rows = await command.ExecuteReaderAsync(ct);
+            var plan = new List<string>();
+            while (await rows.ReadAsync(ct)) plan.Add(rows.GetString(0));
+            var text = string.Join(Environment.NewLine, plan);
+            TestContext.Current.TestOutputHelper!.WriteLine(text);
+            return text;
+        }
+        // The security definer function hides its inner scan from the outer plan.
+        const string member = """
+            select result_id from semantic_file_ransom_members
+            where episode_key=lpad('20214',64,'0') and checkpoint_key=repeat('b',64)
+                and evaluation_mode='enabled' and exclusion_json is null
+            """;
+        await Explain(db, member);
+        await fixture.Pg.ApplyMigrationsAsync([migrations.Single(m => m.Version == 722).Path], ct);
+        var lookup = await Explain(db, member);
+        Assert.DoesNotContain("Seq Scan", lookup);
+        await using var app = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        const string count = """
+            select count(*) from findings_active findings where findings.status='new'
+                and findings.rule_code='semantic.qw.file-ransom'
+                and public.file_ransom_check722(findings.id,array[1]::bigint[],'write')
+            """;
+        await Explain(app, count);
+        await using var read = new NpgsqlCommand(count, app);
+        Assert.Equal(10000L, await read.ExecuteScalarAsync(ct));
+    }
 }

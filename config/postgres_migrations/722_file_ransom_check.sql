@@ -9,6 +9,10 @@ do $$ begin
 end $$;
 set local role adlog_storage_owner;
 
+-- A checkpoint can contain many episodes. Probe only members eligible for this check.
+create index file_ransom_check722_episode on public.semantic_file_ransom_members(episode_key)
+    where evaluation_mode='enabled' and exclusion_json is null;
+
 create function public.file_ransom_check722(p_id bigint,p_domains bigint[],p_check text)
 returns boolean language sql stable security definer set search_path=pg_catalog,pg_temp as $$
     select exists (

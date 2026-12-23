@@ -10,6 +10,7 @@ end $$;
 set local role adlog_storage_owner;
 
 drop function public.file_ransom_check722(bigint,bigint[],text);
+drop index public.file_ransom_check722_episode;
 delete from public.schema_migrations where version=722 and name='file_ransom_check';
 reset role;
 commit;
