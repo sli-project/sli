@@ -168,7 +168,7 @@
     @container home (width <= 1200px) {
       & > thead > tr > th, & > tbody > tr[data-clickable] > td:not([data-wrap]) { padding-inline: 6px; }
     }
-    & > thead > tr > th { height: 35px; font-size: 12.5px; font-weight: 600; background: var(--sli-q-head); color: var(--sli-q-secondary); border-color: var(--sli-q-border); }
+    & > thead > tr > th[scope="col"] { white-space: normal; line-height: 1.2; height: 35px; font-size: 12.5px; font-weight: 600; background: var(--sli-q-head); color: var(--sli-q-secondary); border-color: var(--sli-q-border); }
     & .sli-ds-table__sort:hover { color: var(--sli-q-text); }
     & .sli-ds-table__sort-mark { font-size: 10px; opacity: .75; }
     & .sli-ds-table__sort-mark:not([data-active]) { display: none; }

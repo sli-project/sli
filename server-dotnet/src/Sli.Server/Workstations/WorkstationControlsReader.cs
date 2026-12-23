@@ -226,7 +226,6 @@ internal static class WorkstationControlsReader
         int onlineCount = 0, blOk = 0, blOff = 0, blUnknown = 0;
         int dfOk = 0, dfDegraded = 0, dfUnknown = 0;
         int sbOk = 0, sbOff = 0, sbUnknown = 0;
-        int fwOk = 0, fwConflict = 0, fwOff = 0, fwUnknown = 0;
         int acOk = 0, acPartial = 0, acOff = 0, acUnknown = 0;
         int adPrivCount = 0, gpoConflictCount = 0;
 
@@ -247,8 +246,7 @@ internal static class WorkstationControlsReader
             if (dfState == "ok") dfOk++; else if (dfState == "degraded") dfDegraded++; else dfUnknown++;
 
             var windowsAudit = station["windows_audit"] as JsonObject;
-            var (fwState, gpoConflict, auditStatus) = EvaluateAuditAndFirewall(windowsAudit);
-            if (fwState == "ok") fwOk++; else if (fwState == "conflict") fwConflict++; else if (fwState == "off") fwOff++; else fwUnknown++;
+            var (gpoConflict, auditStatus) = EvaluateAudit(windowsAudit);
             if (gpoConflict) gpoConflictCount++;
 
             var acRows = agentId is not null && appControlByAgent.TryGetValue(agentId, out var list) ? list : [];
@@ -281,7 +279,7 @@ internal static class WorkstationControlsReader
                 ["bl"] = blState,
                 ["df"] = dfState,
                 ["sb"] = sbState,
-                ["fw"] = fwState,
+                ["fw"] = "unknown", // The agent reports audit checks only, without firewall profile states.
                 ["ac"] = acState,
                 ["defender_flags"] = dfFlags,
                 ["defender_engine_version"] = dfEngine,
@@ -360,10 +358,10 @@ internal static class WorkstationControlsReader
             ["secure_boot_ok"] = sbOk,
             ["secure_boot_off"] = sbOff,
             ["secure_boot_unknown"] = sbUnknown,
-            ["firewall_ok"] = fwOk,
-            ["firewall_conflict"] = fwConflict,
-            ["firewall_off"] = fwOff,
-            ["firewall_unknown"] = fwUnknown,
+            ["firewall_ok"] = 0,
+            ["firewall_conflict"] = 0,
+            ["firewall_off"] = 0,
+            ["firewall_unknown"] = stations.Count,
             ["app_control_ok"] = acOk,
             ["app_control_partial"] = acPartial,
             ["app_control_off"] = acOff,
@@ -2054,28 +2052,16 @@ internal static class WorkstationControlsReader
         return (state, flags, engine, observedAt);
     }
 
-    private static (string FwState, bool GpoConflict, string AuditStatus) EvaluateAuditAndFirewall(JsonObject? windowsAudit)
+    private static (bool GpoConflict, string AuditStatus) EvaluateAudit(JsonObject? windowsAudit)
     {
         if (windowsAudit is null)
-            return ("unknown", false, "not_reported");
+            return (false, "not_reported");
 
         string auditStatus = windowsAudit.Text("management_state") ?? "unknown";
-        bool gpoConflict = auditStatus == "blocked";
-
-        string fwState = "unknown";
-        if (windowsAudit["firewall_audit"]?["checks"] is JsonArray checks && checks.Count > 0)
-        {
-            bool anyConflict = false, anyMissing = false, anyOk = false;
-            foreach (var item in checks.OfType<JsonObject>())
-            {
-                string? s = item.Text("state");
-                if (s is "conflict" or "restore_required") { anyConflict = true; gpoConflict = true; }
-                else if (s is "missing" or "restored") anyMissing = true;
-                else if (s is "applied" or "ok") anyOk = true;
-            }
-            fwState = anyConflict ? "conflict" : anyMissing ? "off" : anyOk ? "ok" : "unknown";
-        }
-        return (fwState, gpoConflict, auditStatus);
+        bool gpoConflict = auditStatus == "blocked" ||
+            (windowsAudit["firewall_audit"]?["checks"] is JsonArray checks &&
+             checks.OfType<JsonObject>().Any(check => check.Text("state") is "conflict" or "restore_required"));
+        return (gpoConflict, auditStatus);
     }
 
     private static string EvaluateAppControl(List<JsonObject> rows)

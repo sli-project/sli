@@ -230,17 +230,27 @@ revoke all on function public.spray_duplicates721(bigint[],timestamptz[],timesta
 
 create function public.repair_spray721() returns void
 language plpgsql set search_path=pg_catalog,pg_temp as $$
-declare pair record; lo timestamptz; hi timestamptz; facts jsonb; observed jsonb; proven bigint;
+declare target record; pair record; proven_names bigint; lo timestamptz; hi timestamptz; facts jsonb; observed jsonb; proven bigint;
 begin
-    for pair in
+    for target in
+        select scope_key,entity_key,episode_key
+        from public.semantic_identity_attack_episodes_v301
+        where rule_id='qw.password-spray' and password_live519 is not null and password_state418 is null
+        order by scope_key,entity_key,episode_key
+    loop
+      loop
+        -- Read the widened span and accumulated proof again after every deletion.
         select l.scope_key,l.entity_key,l.episode_key live_key,h.episode_key history_key,
             l.password_finding418 finding,l.password_live519 bounds,h.password_state418 history,
             coalesce(l.spray_live_facts721,f.password_threshold_facts418) live
+        into pair
         from public.semantic_identity_attack_episodes_v301 l
         join public.semantic_identity_attack_episodes_v301 h using(scope_key,rule_id,entity_key)
         join public.findings f on f.id=l.password_finding418
         left join public.problem_campaigns444 c on c.finding_id=f.id
-        where l.rule_id='qw.password-spray' and l.password_live519 is not null and l.password_state418 is null
+        where l.rule_id='qw.password-spray' and l.scope_key=target.scope_key
+          and l.entity_key=target.entity_key and l.episode_key=target.episode_key
+          and l.password_live519 is not null
           and h.password_state418 is not null and h.password_live519 is null
           and (h.password_finding418 is null or h.password_finding418=f.id)
           and f.status not in ('closed','false_positive')
@@ -248,7 +258,9 @@ begin
               (l.password_live519->>'last_failure')::timestamptz,(h.password_state418->>'first')::timestamptz,
               (h.password_state418->>'last_failure')::timestamptz,make_interval(secs=>c.quiet_seconds),
               h.password_state418 ? 'workstation')
-    loop
+        order by (h.password_state418->>'first')::timestamptz,h.episode_key
+        limit 1;
+        exit when not found;
         lo:=least((pair.bounds->>'first')::timestamptz,(pair.history->>'first')::timestamptz);
         hi:=greatest((pair.bounds->>'last_failure')::timestamptz,(pair.history->>'last_failure')::timestamptz);
         proven:=greatest((pair.live->>'attempts')::bigint,(pair.history->>'attempts')::bigint);
@@ -290,19 +302,47 @@ begin
             'account_members',jsonb_agg(label order by at desc,n desc,label),
             'account_attempts',jsonb_agg(n order by at desc,n desc,label),
             'account_first_seen',jsonb_agg(at order by at desc,n desc,label)) into observed from names;
-        if (observed->>'attempts')::bigint>=proven and (observed->>'account_count')::bigint>=(facts->>'account_count')::bigint then
+        proven_names:=greatest((pair.live->>'account_count')::bigint,(pair.history->>'account_count')::bigint);
+        if (observed->>'attempts')::bigint>=proven and (observed->>'account_count')::bigint>=proven_names then
             facts:=facts||observed||jsonb_build_object('accounts',(select jsonb_agg(value order by ord)
                 from jsonb_array_elements(observed->'account_members') with ordinality a(value,ord) where ord<=20));
+        else
+            -- Both proofs may describe the same attempts. Combine lower bounds by name.
+            with names as (
+                select min(label) label,max(coalesce(n::bigint,1)) n,min(first_seen::timestamptz) at
+                from (values(pair.live),(pair.history)) proofs(doc)
+                cross join lateral rows from (
+                    jsonb_array_elements_text(coalesce(doc->'account_members',doc->'accounts')),
+                    jsonb_array_elements_text(doc->'account_attempts'),
+                    jsonb_array_elements_text(doc->'account_first_seen')
+                ) a(label,n,first_seen)
+                where label is not null
+                group by casefold(label collate pg_catalog.pg_unicode_fast)
+            ), ranked as (
+                select *,row_number() over w ord,
+                    sum(octet_length(to_jsonb(label)::text)+64) over w bytes
+                from names window w as (order by at desc nulls last,n desc,label)
+            ), bounded as (
+                select *,case when facts ? 'workstation' then ord<=256 else bytes<=384*1024 end fitting
+                from ranked
+            )
+            select facts||jsonb_build_object('attempts',greatest(proven,sum(n)),
+                'account_count',greatest(proven_names,count(*)),
+                'accounts',jsonb_agg(label order by ord) filter(where ord<=20),
+                'account_members',jsonb_agg(label order by ord) filter(where fitting),
+                'account_attempts',jsonb_agg(n order by ord) filter(where fitting),
+                'account_first_seen',jsonb_agg(at order by ord) filter(where fitting))
+            into facts from bounded;
         end if;
         facts:=facts||jsonb_build_object('first',lo,'last_failure',hi,'last',
             greatest(hi,(pair.live->>'last')::timestamptz,(pair.history->>'last')::timestamptz),
-            'password_success',coalesce((pair.live->>'password_success')::boolean,false) or (pair.history->>'password_success')::boolean);
+            'password_success',coalesce((pair.live->>'password_success')::boolean,false) or coalesce((pair.history->>'password_success')::boolean,false));
         update public.semantic_identity_attack_episodes_v301 e
         set password_state418=pair.history,spray_live_facts721=facts,last_at=hi,
             password_live519=jsonb_build_object('first',lo,'last_failure',hi)
         where e.scope_key=pair.scope_key and e.rule_id='qw.password-spray' and e.entity_key=pair.entity_key
-          and e.episode_key=pair.live_key and e.password_state418 is null;
-        if not found then continue; end if;
+          and e.episode_key=pair.live_key;
+        if not found then exit; end if;
         delete from public.semantic_identity_attack_episodes_v301 e
         where e.scope_key=pair.scope_key and e.rule_id='qw.password-spray' and e.entity_key=pair.entity_key
           and e.episode_key=pair.history_key and e.password_live519 is null;
@@ -319,6 +359,7 @@ begin
         update public.findings set password_threshold_facts418=facts
         where id=pair.finding and (facts->>'attempts')::bigint>=coalesce((password_threshold_facts418->>'attempts')::bigint,0);
         if (facts->>'attempts')::bigint<proven then raise exception 'spray721_attempts'; end if;
+      end loop;
     end loop;
 end $$;
 revoke all on function public.repair_spray721(),public.spray_connected721(timestamptz,timestamptz,timestamptz,timestamptz,interval,boolean)

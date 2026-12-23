@@ -15,6 +15,20 @@ do $$ declare body text; begin
 end $$;
 drop function public.ntlm_absorbed721(jsonb,bigint[]),public.ntlm_states721(jsonb,jsonb),public.ntlm_work721(jsonb,boolean,bigint,jsonb),public.ntlm_inputs721(jsonb,boolean,jsonb);
 drop function public.ntlm_initial721(jsonb,timestamptz,bigint);
+-- Schema 720 resumes history strictly after the zero-key episode's cursor.
+-- Only unfinished history work needs replay. Live checkpoints are independent.
+with pending as (
+    select scope_key,min(coalesce((plan->>'cursor')::bigint,
+        (select min((item->>1)::bigint)-1 from jsonb_array_elements(plan->'inputs') item
+         where (item->>2)::boolean))) as resume_id
+    from public.ntlm_work721 where not live group by scope_key
+)
+update public.semantic_identity_attack_episodes_v301 e
+set password_state418=jsonb_set(e.password_state418,'{cursor}',to_jsonb(p.resume_id))
+from pending p
+where e.scope_key=p.scope_key and e.rule_id='qw.password-spray'
+  and e.entity_key=repeat('0',64) and e.episode_key=repeat('0',64)
+  and p.resume_id<(e.password_state418->>'cursor')::bigint;
 drop table public.ntlm_initial721,public.ntlm_work721;
 drop table public.password_restore721;
 drop function public.password_live_pass721(jsonb,text,timestamptz),
@@ -23,7 +37,7 @@ drop function public.password_live_pass721(jsonb,text,timestamptz),
     public.open_password_window721;
 drop function public.repair_spray721(),public.spray_duplicates721(bigint[],timestamptz[],timestamptz[]),
     public.spray_connected721(timestamptz,timestamptz,timestamptz,timestamptz,interval,boolean);
--- Do not split repaired episodes or rewind either cursor.
+-- Do not split repaired episodes or rewind the live cursor.
 alter table public.semantic_identity_attack_episodes_v301 drop column spray_live_facts721;
 delete from public.password_threshold_live_checkpoints519 where cursor_id=0;
 alter table public.password_threshold_live_checkpoints519

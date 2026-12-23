@@ -952,8 +952,8 @@
     "config/postgres_migrations/719_file_inbox_purge.sql": "287e6b6a4629c0339de1537a07887cfb245b7c2f07f17d413b23166ebbe40b59",
     "config/postgres_migrations/720_file_outside_hours.rollback.sql": "00071ecbd753804615960d9bff60d5ca8e65fce2b9270ef671eb7f31a3aea40c",
     "config/postgres_migrations/720_file_outside_hours.sql": "7e96a3953c60ab6c833a9537e61107ee73f9041e981e48587d229274d841267d",
-    "config/postgres_migrations/721_password_live.rollback.sql": "6a8fed063f150515559bc6c891f5626462bbffdd61313fd3dc93d83c69bd20a7",
-    "config/postgres_migrations/721_password_live.sql": "928ddda15dbfec1a90d38e329f1489f877bd2e572097391c923ef5d6aaf8bfbf",
+    "config/postgres_migrations/721_password_live.rollback.sql": "472421eed80587a208bbc1fffdc11a79c70a1daba43565e49eee5859eb1ee4d2",
+    "config/postgres_migrations/721_password_live.sql": "a229e29bf264bcfc287f1dfa7e237a3422f223806ecfa8d48d172dde4c1f444f",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
