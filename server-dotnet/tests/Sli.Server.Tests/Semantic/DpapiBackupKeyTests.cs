@@ -1,3 +1,12 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.Extensions.Logging.Abstractions;
+using Sli.Agent.Core;
+using Sli.Agent.Protocol;
+using Sli.Server.Agents.Consumer;
+using Sli.Server.Agents.Ingress;
+using Sli.Server.Infrastructure;
 using System.Text.Json.Nodes;
 using Npgsql;
 using Sli.Server.Problems;
@@ -11,10 +20,127 @@ using Xunit;
 
 namespace Sli.Server.Tests.Semantic;
 
+[Collection("Semantic producer environment")]
 public sealed class DpapiBackupKeyTests
 {
     private const string Rule = "semantic.qw.dc-dpapi-backup-key";
     private const string Dn = "CN=BCKUPKEY_PREFERRED,CN=System,DC=example,DC=test";
+
+    private sealed class TestReadConnection(string dsn) : IPostgresConnectionFactory
+    {
+        public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
+        {
+            var connection = new NpgsqlConnection(dsn);
+            await connection.OpenAsync(ct);
+            return connection;
+        }
+    }
+
+    private sealed class SecurityLog(string login, string read) : IEventLogSource
+    {
+        public SourceBatch Read(string channel, ChannelProgress progress, int limit) =>
+            new([new EventRow(login, "login"), new EventRow(read, "read")]);
+    }
+
+    [Theory]
+    [InlineData("Administrator", 500, "192.0.2.2", 10, "11111111-2222-3333-4444-555555555556")]
+    [InlineData("DC02$", 1002, "192.0.2.3", 20, "11111111-2222-3333-4444-555555555557")]
+    [InlineData("DC01$", 0, "fe80::1111:222:3333:4444", 0, "11111111-2222-3333-4444-555555555555")]
+    public async Task Signed_controller_pair_publishes_one_high_problem(string actor, int rid, string address,
+        int offset, string target)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        string repository = PostCollectionPostgres.Repository();
+        environment.Set("SLI_PLUGIN_LOCK_DIR", Path.Combine(repository, "config/plugin_packages/v3"));
+        environment.Set("SLI_PLUGIN_RUNTIME_DIR", null);
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "post-collection.lock"));
+        var agent = AdDcImportPerformanceTests.Agent;
+        var host = AdDcImportPerformanceTests.Host;
+        const string source = "DC01.example.test";
+        var now = Iso8601.Truncate(DateTimeOffset.UtcNow);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var peer = new CertificateRequest("CN=synthetic.example.test", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(now.AddDays(-1), now.AddDays(1));
+        string fingerprint = Convert.ToHexStringLower(SHA256.HashData(key.ExportSubjectPublicKeyInfo()));
+        var catalog = EventCatalog.Load();
+        var policy = AgentAdDcValidator.NormalizePolicy(new JsonObject {
+            ["source_name"] = source, ["connect_address"] = source,
+            ["channels"] = new JsonObject { ["Security"] = true, ["System"] = true, ["Directory Service"] = true }
+        }, false);
+        await AdDcImportPerformanceTests.SeedAsync(owner, fixture.Pg.Root, peer, ct, fingerprint, policy: policy);
+        await PostCollectionPostgres.Sql(owner, """
+            update servers set hostname='DC01.example.test', fqdn='DC01.example.test' where hostname='dc-fixture.example.test';
+            update sli_agent_module_bindings set source_name='DC01.example.test' where source_name='dc-fixture.example.test';
+            """, ct);
+        var connections = new TestReadConnection(fixture.Dsn("adlog_user"));
+        await using var app = await connections.OpenAsync(ct);
+        await using var direct = new DirectAdDcRuntime(NpgsqlDataSource.Create(fixture.Dsn("sli_storage_login")),
+            Path.Combine(repository, "config/event_catalog.json"));
+        var consumer = new AgentWorkstationInboxConsumer(connections, direct);
+        var ingress = new AgentPacketService(TimeProvider.System,
+            AgentInboxLimits.FromEnvironment(_ => null) with { FreeDiskBytes = () => long.MaxValue },
+            new AgentIngressDiagnostics(fixture.Pg.Root, NullLogger<AgentIngressDiagnostics>.Instance, TimeProvider.System));
+        var signer = new EcdsaPacketSigner(key);
+
+        const string prefix = "S-1-5-21-100000001-200000002-300000003-";
+        const string local = "fe80::1111:222:3333:4444";
+        string Pair(int id, int record) => File.ReadAllText(Path.Combine(repository,
+                "agent-dotnet/tests/Sli.Agent.Tests/Dpapi", $"sample-{id}.xml"))
+            .Replace(">DC01$<", $">{actor}<")
+            .Replace(">S-1-5-18<", rid == 0 ? ">S-1-5-18<" : $">{prefix}{rid}<")
+            .Replace($">{record}<", $">{record + offset}<")
+            .Replace("0x33f831c20", $"0x{0x33f831c20 + offset:x}");
+        var login = Pair(4624, 55720586).Replace(local, address);
+        var read = Pair(4662, 55720589).Replace("11111111-2222-3333-4444-555555555555", target);
+        // A changed interface lets the original SYSTEM pair reach the server.
+        var sessions = new DcLogonSessions(addresses: () => [IPAddress.Parse(rid == 0 ? "192.0.2.1" : local)]);
+        var module = new AdDcModule(host.ToString("D"), AdDcConfig.Parse(policy, catalog), new SecurityLog(login, read),
+            catalog, new HashSet<Guid> { Guid.Parse(target) }, localController: () => new(prefix + "1001", source, "EXAMPLE"),
+            sessions: sessions);
+        var sample = Assert.IsType<Sample>(module.Collect(null, now, "Security").Sample);
+        Assert.Equal(0, sample.FilteredCount);
+        Assert.Collection(sample.Payload["records"]!.AsArray(),
+            row => Assert.Equal(login, row!["payload"]!["xml"]!.ToString()),
+            row => Assert.Equal(read, row!["payload"]!["xml"]!.ToString()));
+        var packet = Packets.Make(signer, agent.ToString("D"), 1, sample, now);
+        await using (var tx = await app.BeginTransactionAsync(ct))
+        {
+            var receipt = await ingress.ReceiveAsync(app, tx, new(agent, host, fingerprint, "active"), peer, packet.ToJson(), ct);
+            Assert.Equal("committed", receipt.Text("status"));
+            await tx.CommitAsync(ct);
+        }
+        var imported = await consumer.RunOnceAsync(app, 1, ct);
+        Assert.Empty(imported.PendingReasons);
+        Assert.Equal(1, imported.Imported);
+
+        await using var runtime = PasswordProducerRuntime.Create(name => name == "ADLOG_SEMANTIC_WORKER_DSN"
+            ? fixture.Dsn("sli_semantic_login") : null, _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            var sql = new DetectionSql(worker, tx);
+            var dc = Assert.Single(await sql.Rows("select source from public.t109_detection_sources()", ct))["source"]!.AsObject();
+            Assert.Equal(1, await DetectionProducer.RunPrecursors(sql, dc, now, ct));
+            await tx.CommitAsync(ct);
+        }
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(_ => null), SemanticRuntimeSettings.FindingsMode, 32);
+        var results = await production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
+        Assert.Equal(0, results.Number("failed"));
+        Assert.Equal(1, results.Number("published"));
+        await using var query = new NpgsqlCommand("select severity, actor, target, source from findings where rule_code=@rule", owner);
+        query.Parameters.AddWithValue("rule", Rule);
+        await using var result = await query.ExecuteReaderAsync(ct);
+        Assert.True(await result.ReadAsync(ct));
+        Assert.Equal("high", result.GetString(0));
+        Assert.Equal(actor, result.GetString(1));
+        Assert.Equal(target, result.GetString(2));
+        Assert.Equal(source, result.GetString(3));
+        Assert.False(await result.ReadAsync(ct));
+    }
 
     [Fact]
     public void One_read_per_account_and_five_minute_window_including_machine_accounts()

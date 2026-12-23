@@ -68,27 +68,73 @@ public sealed class DcBackupKeyAuditTests : IDisposable
     private static IEnumerable<System.Net.IPAddress> Interfaces() =>
         [System.Net.IPAddress.Parse(Address + "%12"), System.Net.IPAddress.Parse("192.0.2.1")];
 
+    private static string Fixture(int id) =>
+        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Dpapi", $"sample-{id}.xml"));
+
+    [Theory]
+    [InlineData("191047400")]
+    [InlineData("191047499")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void Lookup_includes_nanoseconds_in_the_read_tick_but_excludes_two_ticks_later(string fraction)
+    {
+        static string Stamp(string xml) => EventXml.ParseBounded(xml)
+            .Descendants(System.Xml.Linq.XName.Get("TimeCreated", EventXml.Namespace)).Single()
+            .Attribute("SystemTime")!.Value;
+        var read = Iso8601.ParseUtc(Stamp(Fixture(4662).Replace("223435400", fraction)));
+        var query = EventLogBookmarkSource.LogonQuery(0x33f831c20, read.AddMinutes(-1), read, 55720589);
+        var bound = System.Text.RegularExpressions.Regex.Match(query, @"@SystemTime <= '([^']+)'");
+        Assert.True(bound.Success);
+        // Compare at Windows precision. Parsing both sides into ticks would erase the regression.
+        var end = bound.Groups[1].Value.Replace("Z", "00Z");
+        var login = Fixture(4624);
+        Assert.True(string.CompareOrdinal(Stamp(login.Replace("191047400", "191047480")), end) <= 0);
+        Assert.True(string.CompareOrdinal(Stamp(login.Replace("191047400", "191047600")), end) > 0);
+    }
+
+    [Fact]
+    public void Another_interface_preserves_the_whole_pair()
+    {
+        var login = Fixture(4624);
+        var read = Fixture(4662);
+        var sample = Module([login, read], Controller, new(addresses: () => [System.Net.IPAddress.Parse("192.0.2.1")]))
+            .Collect(null, Helpers.Now, "Security").Sample!;
+        Assert.Equal(0, sample.FilteredCount);
+        Assert.Collection(sample.Payload["records"]!.AsArray(),
+            row => Assert.Equal(login, row!["payload"]!["xml"]!.ToString()),
+            row => Assert.Equal(read, row!["payload"]!["xml"]!.ToString()));
+    }
+
+    [Fact]
+    public void Missing_logon_preserves_the_whole_read()
+    {
+        var read = Fixture(4662);
+        int calls = 0;
+        var sample = Module([read], Controller, new((_, _, _, _) => { calls++; return null; }, Interfaces))
+            .Collect(null, Helpers.Now, "Security").Sample!;
+        Assert.Equal(1, calls);
+        Assert.Equal(0, sample.FilteredCount);
+        Assert.Equal(read, Assert.Single(sample.Payload["records"]!.AsArray())!["payload"]!["xml"]!.ToString());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void Controller_pair_filters_only_the_key_read(bool restart)
     {
-        var login = Logon(55707910).Replace("0x33bb2d404", "0x33f474372")
-            .Replace("2026-10-07T10:59:59.600000000Z", "2026-12-23T00:22:42.414383800Z");
-        var read = SampleRead(55707918).Replace("0x33bb2d404", "0x33f474372")
-            .Replace("2026-10-07T11:00:00.000000000Z", "2026-12-23T00:22:42.446383800Z");
+        var login = Fixture(4624);
+        var read = Fixture(4662);
         int calls = 0;
         string Lookup(ulong id, DateTimeOffset start, DateTimeOffset end, long before)
         {
             calls++;
-            return id == 0x33f474372 && before == 55707918
-                && end == Iso8601.ParseUtc("2026-12-23T00:22:42.446383800Z")
+            return id == 0x33f831c20 && before == 55720589
+                && end == Iso8601.ParseUtc("2026-12-23T00:30:27.223435400Z")
                 && start == end.AddMinutes(-1) ? login : "";
         }
         var sample = Module(restart ? [read] : [login, read], Controller, new(Lookup, Interfaces))
             .Collect(null, Helpers.Now, "Security").Sample!;
         Assert.Equal(1, sample.FilteredCount);
-        Assert.Equal(55707918, DcCursor.Parse(sample.CursorAfter).Progress["Security"].RecordId);
+        Assert.Equal(55720589, DcCursor.Parse(sample.CursorAfter).Progress["Security"].RecordId);
         Assert.Equal(restart ? 1 : 0, calls);
         var records = sample.Payload["records"]!.AsArray();
         if (restart) Assert.Empty(records);
