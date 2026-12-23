@@ -53,6 +53,7 @@ type Change = {
   sideEvents: { record: string; id: string; event: string; time: string }[];
   problemId: string;
   severity: string;
+  skip?: boolean;
 };
 
 const text = (value: unknown) => typeof value === "string" && !["", "-", "—"].includes(value.trim())
@@ -118,11 +119,14 @@ function accountFlags(before: unknown, after: unknown, description: unknown) {
   return names.join(" · ");
 }
 
-function directoryUacFlags(before: unknown, after: unknown): { skip: boolean; text: string } {
+function directoryUacFlags(before: unknown, after: unknown, operation?: string): { skip: boolean; text: string } {
   const parse = (value: unknown) => /^\d{1,10}$/.test(text(value)) ? Number(text(value)) : undefined;
   const oldMask = parse(before), newMask = parse(after);
   if (newMask === undefined) return { skip: false, text: "" };
   if (oldMask !== undefined && oldMask === newMask) return { skip: true, text: "" };
+  if (oldMask === undefined && operation === "removed") {
+    return { skip: false, text: [directoryOperation("removed"), labels("flags_changed")].filter(Boolean).join(" · ") };
+  }
   const bits = [
     [0x0002, "disabled", "enabled"],
     [0x0010, "locked", "unlocked"],
@@ -202,15 +206,16 @@ function toChange(row: Row, timeZone: string): Change {
   const observedValue = text(change.observed_value);
   const auditCodes = Array.isArray(change.observed_values) ? change.observed_values.map(text) : auditBatch ? [] : [observedValue];
   const auditValue = event === "4719" ? [...new Set(auditCodes.map(auditChange).filter(Boolean))].join(" · ") : "";
+  let skipRow = false;
   if (attributeLabel || kind === "directory_object") {
     const permissions = change.attribute_key === "permissions" || attribute.toLowerCase() === "ntsecuritydescriptor";
     const isUac = change.attribute_key === "user_account_control" || attribute.toLowerCase() === "useraccountcontrol";
     const operation = directoryOperation(text(change.operation), permissions ? change.permissions : undefined);
     const before = permissions ? "" : displayValue(change.observed_before, timeZone);
     const after = permissions ? "" : displayValue(observedValue, timeZone);
-    const uac = isUac ? directoryUacFlags(change.observed_before, observedValue) : null;
+    const uac = isUac ? directoryUacFlags(change.observed_before, observedValue, text(change.operation)) : null;
     if (uac?.skip) {
-      // No-op userAccountControl write (e.g. 512 -> 512): omit redundant number pair.
+      skipRow = true;
     } else {
       const value = uac?.text || (before ? `${before} → ${show(after)}` : [operation, after].filter(Boolean).join(" · "));
       fields.push({ label: attributeLabel || labels("object"), value: value || labels("not_recorded") });
@@ -266,6 +271,7 @@ function toChange(row: Row, timeZone: string): Change {
     caller: displayValue(object(row.caller_computer).hostname, timeZone), ip: displayValue(row.source_ip, timeZone),
     paired, sideEvents,
     problemId: /^[1-9]\d*$/.test(text(problem.id)) ? text(problem.id) : "", severity: text(problem.severity),
+    skip: skipRow,
   };
 }
 
@@ -500,7 +506,7 @@ export function DomainChanges({ definition, initialSearch }: { definition: Repor
     }
   };
   const page = data.data?.pages[pageIndex];
-  const rows = page?.items.map((row) => toChange(row, timeZone)) ?? [];
+  const rows = (page?.items.map((row) => toChange(row, timeZone)) ?? []).filter((row) => !row.skip);
   const counts = page?.change_counts;
   const showTabs = active !== "all" || counts?.all !== 0;
   const narrowed = active !== "all" || ["event_id", "category", "q", "actor", "target", "group", "event_db_id", "entity_id"]

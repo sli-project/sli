@@ -84,18 +84,6 @@ public sealed partial class DomainChangesColdFactsTests
     }
 
     [Fact]
-    public void Directory_query_allows_member_attribute_and_declares_sam_pair_collapsing()
-    {
-        var collapsed = AdSecurityQuery.Create(Request(filters: new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed" }));
-        Assert.Contains("'member'", collapsed.SelectSql);
-        Assert.Contains("directory_sam_pairs", collapsed.SelectSql);
-        Assert.Contains("having count(distinct primary_event.event_db_id)=1", collapsed.SelectSql);
-        var exported = AdSecurityQuery.Create(new("security", false, true, 7, Period, 200,
-            new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed" }, null));
-        Assert.Contains("select null::bigint as side_id,null::bigint as main_id where false", exported.SelectSql);
-    }
-
-    [Fact]
     public async Task Compact_facts_survive_hot_and_legacy_removal_with_fields_filters_and_cursor()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -789,30 +777,147 @@ public sealed partial class DomainChangesColdFactsTests
         var start = EventReadService.ShortBoundary(null).AddDays(-2);
         const string groupSid = "S-1-5-21-100000001-200000002-300000003-2001";
         const string groupGuid = "55555555-1111-4222-9000-555555555601";
-        const string memberDn = "CN=example.member,OU=Users,DC=example,DC=test";
-        await AdJson.ReadAsync(db, "insert into entities_v2(id,domain_id,display_name) values(83,7,'Example Group')", ct);
-        await AdJson.ReadAsync(db, "insert into ad_context_entity_aliases values(7,83,'object_sid',$1),(7,83,'object_guid',$2)",
-            ct, groupSid.ToLowerInvariant(), groupGuid);
-        var paired5136 = DirectoryEvent("group", dn: "CN=Example Group,DC=example,DC=test", code: 5136,
-            attribute: "member", value: memberDn, operation: "%%14674", guid: groupGuid, domain: 7, server: 1)
-            with { EventId = 7902, Time = start.UtcDateTime.AddSeconds(11) };
-        var samMethod = """{"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$server_id":"1","$origin":{"plugin_id":"sli.windows.ad-dc"},"$principals":{"SubjectUserSid":"S-1-5-21-100000001-200000002-300000003-1001","TargetSid":"S-1-5-21-100000001-200000002-300000003-2001"}}""";
-        var paired4728 = new ShortEventRow(7901, start.UtcDateTime.AddSeconds(10), 4728, "fact", Actor, groupSid, null, "dc01.example.test", 7, samMethod, "{}",
-            new Dictionary<string, string?> { ["MemberSid"] = Member, ["MemberName"] = memberDn });
-        var lone5136 = paired5136 with { EventId = 7903, Time = start.UtcDateTime.AddSeconds(40) };
-        await SeedCompact(db, [paired4728, paired5136, lone5136], ct);
+        const string userSid = "S-1-5-21-100000001-200000002-300000003-3001";
+        const string userGuid = "55555555-1111-4222-9000-555555555602";
+        const string memberASid = "S-1-5-21-100000001-200000002-300000003-4001";
+        const string memberBSid = "S-1-5-21-100000001-200000002-300000003-4002";
+        const string memberADn = "CN=example.member.a,OU=Users,DC=example,DC=test";
+        const string memberBDn = "CN=example.member.b,OU=Users,DC=example,DC=test";
+        await AdJson.ReadAsync(db, "insert into entities_v2(id,domain_id,display_name) values(83,7,'Example Group'),(84,7,'Example User'),(85,7,'example.member.a')", ct);
+        await AdJson.ReadAsync(db, "insert into ad_context_entity_aliases values(7,83,'object_sid',$1),(7,83,'object_guid',$2),(7,84,'object_sid',$3),(7,84,'object_guid',$4),(7,85,'object_sid',$5),(7,85,'distinguished_name',$6)",
+            ct, groupSid.ToLowerInvariant(), groupGuid, userSid.ToLowerInvariant(), userGuid, memberASid.ToLowerInvariant(), memberADn.ToLowerInvariant());
+        var samGroupMethod = """{"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$server_id":"1","$origin":{"plugin_id":"sli.windows.ad-dc"},"$principals":{"SubjectUserSid":"S-1-5-21-100000001-200000002-300000003-1001","TargetSid":"S-1-5-21-100000001-200000002-300000003-2001"}}""";
+        var samUserMethod = """{"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$server_id":"1","$origin":{"plugin_id":"sli.windows.ad-dc"},"$principals":{"SubjectUserSid":"S-1-5-21-100000001-200000002-300000003-1001","TargetSid":"S-1-5-21-100000001-200000002-300000003-3001"}}""";
 
-        var request = Request(filters: new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed" })
-            with { Period = new AdPeriod(start, start.AddMinutes(1)) };
-        var result = await store.ReadAsync(request, false, ct);
-        var items = result["items"]!.AsArray().OfType<JsonObject>().ToDictionary(row => row.Int("event_db_id"));
-        Assert.True(items.ContainsKey(7901));
-        Assert.False(items.ContainsKey(7902));
-        Assert.Contains(items[7901]["side_events"]!.AsArray(), side => AdJson.Int(side, "event_db_id") == 7902);
-        Assert.True(items.ContainsKey(7903));
-        Assert.Equal("members", items[7903]["change"].Text("attribute_key"));
-        Assert.Equal(memberDn, items[7903]["change"].Text("observed_value"));
-        Assert.True(result["change_columns"]!["value"]!.GetValue<bool>());
+        ShortEventRow Dir5136(long id, DateTime at, string guid, string attr, string val, string op, string corr) =>
+            DirectoryEvent("group", dn: "CN=Example,DC=example,DC=test", code: 5136,
+                attribute: attr, value: val, operation: op, guid: guid, domain: 7, server: 1)
+            with
+            {
+                EventId = id,
+                Time = at,
+                Fields = new Dictionary<string, string?>
+                {
+                    ["AttributeLDAPDisplayName"] = attr,
+                    ["AttributeValue"] = val,
+                    ["OperationType"] = op,
+                    ["ObjectGUID"] = "{" + guid + "}",
+                    ["OpCorrelationID"] = "{" + corr + "}",
+                    ["SubjectUserSid"] = Actor,
+                    ["EventRecordID"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                }
+            };
+
+        ShortEventRow Sam(long id, DateTime at, int code, string targetSid, string method, Dictionary<string, string?> fields)
+        {
+            fields["EventRecordID"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return new ShortEventRow(id, at, code, "fact", Actor, targetSid, null, "dc01.example.test", 7, method, "{}", fields);
+        }
+
+        // Case 1: 4728(A) + 5136(A) + 5136(B) in 1s -> A collapses, B stays visible!
+        var t1 = start.UtcDateTime.AddSeconds(10);
+        // Case 2: 4728(A) + 4728(B) + 5136(A) + 5136(B) in 1s -> 2 rows (each collapses into its own 4728)!
+        var t2 = start.UtcDateTime.AddSeconds(30);
+        // Case 3: 4728(A) + 4729(A) + 5136(A) in 1s -> 1 row (4729) with BOTH 4728 and 5136 in side_events!
+        var t3 = start.UtcDateTime.AddSeconds(50);
+        // Case 4: 4725 + 5136(514 -> 66050) -> 2 rows (password never expires must NOT hide under 4725)!
+        var t4 = start.UtcDateTime.AddSeconds(70);
+        // Case 5: 4725 + 5136(512 -> 514) -> 1 row (4725) with both 5136 in side_events!
+        var t5 = start.UtcDateTime.AddSeconds(90);
+        // Case 6: 5136(512 -> 512) no-op -> 0 rows!
+        var t6 = start.UtcDateTime.AddSeconds(110);
+        // Case 7: 4728(A with SID only) + 5136(A with DN) -> 1 row with display_name preserved!
+        var t7 = start.UtcDateTime.AddSeconds(130);
+
+        await SeedCompact(db, [
+            Sam(7901, t1, 4728, groupSid, samGroupMethod, new() { ["MemberSid"] = memberASid, ["MemberName"] = memberADn }),
+            Dir5136(7902, t1, groupGuid, "member", memberADn, "%%14674", "aaaaaaaa-0000-4000-8000-000000000001"),
+            Dir5136(7903, t1, groupGuid, "member", memberBDn, "%%14674", "aaaaaaaa-0000-4000-8000-000000000002"),
+
+            Sam(7911, t2, 4728, groupSid, samGroupMethod, new() { ["MemberSid"] = memberASid, ["MemberName"] = memberADn }),
+            Sam(7912, t2, 4728, groupSid, samGroupMethod, new() { ["MemberSid"] = memberBSid, ["MemberName"] = memberBDn }),
+            Dir5136(7913, t2, groupGuid, "member", memberADn, "%%14674", "aaaaaaaa-0000-4000-8000-000000000011"),
+            Dir5136(7914, t2, groupGuid, "member", memberBDn, "%%14674", "aaaaaaaa-0000-4000-8000-000000000012"),
+
+            Sam(7921, t3, 4728, groupSid, samGroupMethod, new() { ["MemberSid"] = memberASid, ["MemberName"] = memberADn }),
+            Sam(7922, t3, 4729, groupSid, samGroupMethod, new() { ["MemberSid"] = memberASid, ["MemberName"] = memberADn }),
+            Dir5136(7923, t3, groupGuid, "member", memberADn, "%%14674", "aaaaaaaa-0000-4000-8000-000000000021"),
+
+            Sam(7931, t4, 4725, userSid, samUserMethod, new()),
+            Dir5136(7932, t4, userGuid, "userAccountControl", "514", "%%14675", "aaaaaaaa-0000-4000-8000-000000000031"),
+            Dir5136(7933, t4, userGuid, "userAccountControl", "66050", "%%14674", "aaaaaaaa-0000-4000-8000-000000000031"),
+
+            Sam(7941, t5, 4725, userSid, samUserMethod, new()),
+            Dir5136(7942, t5, userGuid, "userAccountControl", "512", "%%14675", "aaaaaaaa-0000-4000-8000-000000000041"),
+            Dir5136(7943, t5, userGuid, "userAccountControl", "514", "%%14674", "aaaaaaaa-0000-4000-8000-000000000041"),
+
+            Dir5136(7951, t6, userGuid, "userAccountControl", "512", "%%14675", "aaaaaaaa-0000-4000-8000-000000000051"),
+            Dir5136(7952, t6, userGuid, "userAccountControl", "512", "%%14674", "aaaaaaaa-0000-4000-8000-000000000051"),
+
+            Sam(7961, t7, 4728, groupSid, samGroupMethod, new() { ["MemberSid"] = memberASid, ["MemberName"] = memberASid }),
+            Dir5136(7962, t7, groupGuid, "member", memberADn, "%%14674", "aaaaaaaa-0000-4000-8000-000000000061"),
+        ], ct);
+        await AdJson.ReadAsync(db, "update event_hot set event_record_id=40000+(event_id-7920) where event_id in (7921,7922)", ct);
+        await AdJson.ReadAsync(db, "update event_cold_facts set event_record_id=40000+(event_id-7920) where event_id in (7921,7922)", ct);
+
+        async Task<Dictionary<long, JsonObject>> ReadWindow(DateTime fromUtc, int seconds = 5, bool export = false)
+        {
+            var req = Request(filters: new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed" })
+                with { Period = new AdPeriod(fromUtc, fromUtc.AddSeconds(seconds)), Export = export };
+            var res = await store.ReadAsync(req, false, ct);
+            return res["items"]!.AsArray().OfType<JsonObject>().ToDictionary(row => row.Int("event_db_id"));
+        }
+
+        // Case 1: 4728(A) + 5136(B) remain; 5136(A) collapsed into 4728(A)
+        var c1 = await ReadWindow(t1.AddSeconds(-1));
+        Assert.True(c1.ContainsKey(7901));
+        Assert.False(c1.ContainsKey(7902));
+        Assert.True(c1.ContainsKey(7903));
+        Assert.Contains(c1[7901]["side_events"]!.AsArray(), s => AdJson.Int(s, "event_db_id") == 7902);
+        Assert.Equal("members", c1[7903]["change"].Text("attribute_key"));
+        Assert.Equal(memberBDn, c1[7903]["change"].Text("observed_value"));
+
+        // Case 2: 2 rows (7911 + 7912), each with its own 5136 attached
+        var c2 = await ReadWindow(t2.AddSeconds(-1));
+        Assert.Equal(new long[] { 7911, 7912 }, c2.Keys.Order());
+        Assert.Contains(c2[7911]["side_events"]!.AsArray(), s => AdJson.Int(s, "event_db_id") == 7913);
+        Assert.Contains(c2[7912]["side_events"]!.AsArray(), s => AdJson.Int(s, "event_db_id") == 7914);
+
+        // Case 3: 4729 (7922) holds both 4728 (7921) and 5136 (7923) in side_events
+        var c3 = await ReadWindow(t3.AddSeconds(-1));
+        Assert.Equal(new long[] { 7922 }, c3.Keys.Order());
+        var c3Sides = c3[7922]["side_events"]!.AsArray().Select(s => AdJson.Int(s, "event_db_id")).Order().ToArray();
+        Assert.Equal(new long[] { 7921, 7923 }, c3Sides);
+
+        // Case 4: 4725 + 5136(514->66050) stays 2 separate rows
+        var c4 = await ReadWindow(t4.AddSeconds(-1));
+        Assert.True(c4.ContainsKey(7931));
+        Assert.True(c4.ContainsKey(7933));
+
+        // Case 5: 4725 + 5136(512->514) collapses to 1 row with both 5136 in side_events
+        var c5 = await ReadWindow(t5.AddSeconds(-1));
+        Assert.Equal(new long[] { 7941 }, c5.Keys.Order());
+        var c5Sides = c5[7941]["side_events"]!.AsArray().Select(s => AdJson.Int(s, "event_db_id")).Order().ToArray();
+        Assert.Equal(new long[] { 7942, 7943 }, c5Sides);
+
+        // Case 6: 5136(512->512) no-op yields 0 rows and 0 count
+        var c6Req = Request(filters: new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed" })
+            with { Period = new AdPeriod(t6.AddSeconds(-1), t6.AddSeconds(5)) };
+        var c6Res = await store.ReadAsync(c6Req, false, ct);
+        Assert.Empty(c6Res["items"]!.AsArray());
+        Assert.Equal(0, c6Res.Int("filtered_count"));
+        Assert.Equal(0, c6Res["change_counts"]!.Int("all"));
+
+        // Case 7: 4728(SID only) preserves display_name from paired 5136
+        var c7 = await ReadWindow(t7.AddSeconds(-1));
+        Assert.Equal(new long[] { 7961 }, c7.Keys.Order());
+        Assert.Equal("example.member.a", c7[7961]["member"].Text("display_name"));
+
+        // Case 8: Export keeps individual rows uncollapsed
+        var c8Export = await ReadWindow(t1.AddSeconds(-1), export: true);
+        Assert.Contains(7901L, c8Export.Keys);
+        Assert.Contains(7902L, c8Export.Keys);
+        Assert.Contains(7903L, c8Export.Keys);
     }
 
     private static async Task CreateEventPartitionsAsync(NpgsqlConnection db, DateOnly firstDay, DateOnly lastDay, CancellationToken ct)
