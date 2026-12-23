@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { localeRuntime, setLocale } from "../../i18n";
+import { en } from "../../i18n/en";
+import { ru } from "../../i18n/ru";
 import { buildChartOption, type ChartSpec } from "../../design-system/Chart";
 import { ProblemsTrend } from "./ProblemsTrend";
 
@@ -70,4 +72,11 @@ it("shows only controller and lag columns without empty rate or issues placehold
   fireEvent.click(screen.getByRole("button", { name: "Контроллеры" }));
   const headers = screen.getAllByRole("columnheader").map((el) => el.textContent);
   expect(headers).toHaveLength(2);
+});
+
+it("removes unused problems.trend.rate and problems.trend.issues dictionary keys", () => {
+  expect("problems.trend.rate" in ru).toBe(false);
+  expect("problems.trend.issues" in ru).toBe(false);
+  expect("problems.trend.rate" in en).toBe(false);
+  expect("problems.trend.issues" in en).toBe(false);
 });

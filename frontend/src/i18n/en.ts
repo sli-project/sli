@@ -462,8 +462,6 @@ export const en: Record<MessageKey, string> = {
   "problems.trend.dcTab": "Controllers",
   "problems.trend.controller": "Controller",
   "problems.trend.lag": "Collection",
-  "problems.trend.rate": "Events/h",
-  "problems.trend.issues": "Deviations",
   "problems.trend.one": "{count} problem",
   "problems.trend.many": "{count} problems",
   "problems.trend.events": "{count} events",
