@@ -34,11 +34,24 @@ internal static class AgentClientPolicy
         AgentFirewallAuditConsent.RemovePrivateKeys(control);
         control.Remove(FirewallAuditPlan.Selection);
         control.Remove(AgentDcAuditPlanService.AdwsThreshold);
+        var dcJournal = control[AgentDcAuditPlanService.JournalKey] as JsonObject;
+        var wsRemoved = control[AgentWorkstationAuditConsent.RemovedKey];
+        control.Remove(AgentDcAuditPlanService.JournalKey);
+        control.Remove(AgentWorkstationAuditConsent.RemovedKey);
         if(!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=agent["assigned_modules"]!.DeepClone(),
             ["policy_revision"]=agent["policy_revision"]!.DeepClone(),["rights_probe_request"]=agent["rights_probe"]?["pending"]?.DeepClone(),
             ["collection_policy"]=control,["eventlog_diagnostics_supported"]=true,["delivery_diagnostics_supported"]=true };
-        if (dcAuditClientV1 || workstationAuditClientV1 && workstationAdmitted) result["windows_audit_v2"] = true;
+        if (dcAuditClientV1 || workstationAuditClientV1 && workstationAdmitted)
+        {
+            result["windows_audit_v2"] = true;
+            result[WindowsAuditManager.GroupOffCapability] = true;
+            if (dcAuditClientV1 && control["dc_audit_groups"] is JsonArray && dcJournal?["removed"] is JsonArray { Count: > 0 } removed)
+                result["audit_group_removal"] = removed.DeepClone();
+            else if (workstationAuditClientV1 && workstationAdmitted && wsRemoved is JsonArray { Count: > 0 }
+                && AgentWorkstationAuditConsent.IsBound(agent["collection_policy"]!.AsObject(), agent))
+                result["audit_group_removal"] = wsRemoved.DeepClone();
+        }
         if (dcAuditClientV1) result["dc_audit_report_v1"] = true;
         if (dcAuditClientV1 && agent["machine_role"]?.ToString() is (null or "domain_controller")
             && AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), AdDcModule.ModuleId)?["enabled"]?.GetValue<bool>() == true)

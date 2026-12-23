@@ -5,8 +5,19 @@ namespace Sli.Agent.Core;
 
 // Separate from the legacy audit backup. Missing DWORD and explicit zero must
 // remain distinct on restoration. Channels have a boolean native value.
-internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWindowsAuditApi api, Lazy<Guid[]> inventory, DateTimeOffset? observedAt = null)
+internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWindowsAuditApi api, Lazy<Guid[]> inventory, DateTimeOffset? observedAt = null, bool reportRemoved = false)
 {
+    private static int NativeCode(Exception error)
+    {
+        while (error.InnerException is { } inner) error = inner;
+        return error switch
+        {
+            System.ComponentModel.Win32Exception native => native.NativeErrorCode,
+            BackupKeyAuditException directoryError => directoryError.Result,
+            _ => error.HResult
+        };
+    }
+
     private void Failure(JsonObject row, string reason, int? code)
     {
         if (observedAt is { } at)
@@ -85,7 +96,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             directoryErrors.Add($"{target} {step} ({type}, HRESULT 0x{result:X8}).");
             if (row is not null)
             {
-                Failure(row, step switch { "SACL read" => "read", "SACL write" => "write", "search" => "search", _ => "directory" }, result);
+                Failure(row, step switch { "SACL read" => "read", "SACL write" => "write", "search" => "search", _ => "directory" }, NativeCode(error));
                 row["step"] = step;
                 row["hresult"] = result;
             }
@@ -149,7 +160,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             {
                 status = error is UnauthorizedAccessException ? "access_denied" : error is NotSupportedException ? "unavailable" : "unknown";
                 Failure(row, step == "SACL read" ? "read" : "write",
-                    error is System.ComponentModel.Win32Exception native ? native.NativeErrorCode : error.HResult);
+                    NativeCode(error));
             }
             if (managed && status is not ("ok" or "restored")) blocked = true;
             if (inspect)
@@ -223,10 +234,10 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             {
                 status = DirectoryFailure("DPAPI backup key", step, error);
                 Failure(keyRow, step switch { "SACL read" => "read", "SACL write" => "write", "search" => "search", _ => "directory" },
-                    error is BackupKeyAuditException native ? native.Result : error.HResult);
+                    NativeCode(error));
             }
             if ((enableKeys || ownsKeys) && status is not ("ok" or "restored")) blocked = true;
-            if (inspectKeys)
+            if (inspectKeys || reportRemoved && ownsKeys && status is not ("ok" or "restored"))
             {
                 var row = keyRow;
                 row["state"] = status;
@@ -264,7 +275,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             if ((enableTemplates || ownsTemplates) && status is not ("ok" or "restored")) blocked = true;
             row["state"] = status;
             row["enabled"] = present;
-            if (inspectTemplates) rows.Add(row);
+            if (inspectTemplates || reportRemoved && ownsTemplates && status is not ("ok" or "restored")) rows.Add(row);
         }
         (api as IBackupKeyAuditDiagnostics)?.RecordBackupKeyError(directoryErrors.Count == 0 ? null
             : "Windows audit read-back failed. " + string.Join(" ", directoryErrors));

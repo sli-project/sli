@@ -231,6 +231,7 @@ revoke all on function public.spray_duplicates721(bigint[],timestamptz[],timesta
 create function public.repair_spray721() returns void
 language plpgsql set search_path=pg_catalog,pg_temp as $$
 declare target record; pair record; proven_names bigint; lo timestamptz; hi timestamptz; facts jsonb; proven bigint;
+    finding_sample jsonb;
 begin
     for target in
         select scope_key,entity_key,episode_key
@@ -275,6 +276,16 @@ begin
             from public.password_threshold_inputs573 h
             where h.time_created_utc between lo and hi
               and encode(sha256(convert_to(((h.method->'$origin')-'agent_id'-'log_source_id')::text,'UTF8')),'hex')=pair.scope_key
+              and exists (
+                  select 1 from public.finding_evidence_source_bindings b
+                  where b.installation_id::text=h.method#>>'{$origin,installation_id}'
+                    and b.plugin_id='sli.windows.ad-dc' and b.plugin_id=h.method#>>'{$origin,plugin_id}'
+                    and b.source_instance_id=h.source_instance_id
+                    and b.source_generation=h.method#>>'{$origin,source_generation}'
+                    and b.collection_scope_id='' and h.method#>>'{$origin,collection_scope_id}'=''
+                    and b.storage_kind='core_event'
+                    and b.agent_id::text=h.method#>>'{$origin,agent_id}'
+                    and b.log_source_id::text=h.method#>>'{$origin,log_source_id}')
               and case when facts ? 'workstation' then h.event_kind=4776 and h.domain_id=(facts->>'domain_id')::bigint
                   and casefold(btrim(coalesce(h.method#>>'{$principals,Workstation}',h.fields->>'Workstation',
                       h.method#>>'{$principals,WorkstationName}',h.fields->>'WorkstationName')) collate pg_catalog.pg_unicode_fast)
@@ -318,7 +329,7 @@ begin
                 sum(octet_length(to_jsonb(label)::text)+64) over w bytes
             from names window w as (order by at desc nulls last,n desc,label)
         ), bounded as (
-            select *,case when facts ? 'workstation' then ord<=256 else bytes<=384*1024 end fitting
+            select *,(facts ? 'workstation' or bytes<=384*1024) fitting
             from ranked
         )
         select facts||jsonb_build_object('attempts',greatest(proven,sum(n)),
@@ -326,8 +337,14 @@ begin
             'accounts',jsonb_agg(label order by ord) filter(where ord<=20),
             'account_members',jsonb_agg(label order by ord) filter(where fitting),
             'account_attempts',jsonb_agg(n order by ord) filter(where fitting),
-            'account_first_seen',jsonb_agg(at order by ord) filter(where fitting))
-        into facts from bounded;
+            'account_first_seen',jsonb_agg(at order by ord) filter(where fitting)),
+            -- Only the finding samples NTLM names. The next merge and live pass need every member.
+            case when facts ? 'workstation' and count(*)>256 then jsonb_build_object(
+                'account_members',jsonb_agg(label order by ord) filter(where ord<=256),
+                'account_attempts',jsonb_agg(n order by ord) filter(where ord<=256),
+                'account_first_seen',jsonb_agg(at order by ord) filter(where ord<=256))
+            else '{}'::jsonb end
+        into facts,finding_sample from bounded;
         facts:=facts||jsonb_build_object('first',lo,'last_failure',hi,'last',
             greatest(hi,(pair.live->>'last')::timestamptz,(pair.history->>'last')::timestamptz),
             'password_success',coalesce((pair.live->>'password_success')::boolean,false) or coalesce((pair.history->>'password_success')::boolean,false));
@@ -350,7 +367,7 @@ begin
           and not exists(select 1 from public.spray_finding_names other
               where other.day=n.day and other.finding_id=n.finding_id and other.scope_key=n.scope_key
                 and other.entity_key=n.entity_key and other.episode_key=pair.live_key and other.name_key=n.name_key);
-        update public.findings set password_threshold_facts418=facts
+        update public.findings set password_threshold_facts418=facts||finding_sample
         where id=pair.finding and (facts->>'attempts')::bigint>=coalesce((password_threshold_facts418->>'attempts')::bigint,0);
         if (facts->>'attempts')::bigint<proven then raise exception 'spray721_attempts'; end if;
       end loop;

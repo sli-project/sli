@@ -22,6 +22,74 @@ public sealed partial class PasswordThresholdPostgresTests
     [Fact]
     public Task Live721_repair_partial_raw_keeps_proven_names() => RepairHistory("partial");
 
+    [Fact]
+    public Task Live721_repair_excludes_other_origins() => RepairHistory("foreign");
+
+    [Fact]
+    public async Task Live721_repair_continues_large_ntlm_episode()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var start = DateTimeOffset.UtcNow.AddMinutes(-3);
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        async Task Import(int sequence, int index, int count)
+        {
+            var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                registered: sequence == 1 ? null : (agent, agent, 900001, 1), packetId: Guid.NewGuid(),
+                sequence: sequence, firstRecordId: 200 * sequence, eventKinds: Enumerable.Repeat(4776, count).ToArray(),
+                nativeAccounts: Enumerable.Range(index, count).Select(i => $"fixture-{i}").ToArray(),
+                nativeWorkstations: Enumerable.Repeat("WS-01", count).ToArray(),
+                nativeAddresses: Enumerable.Repeat("-", count).ToArray(),
+                nativeCredentialStatus: "0xc000006a", occurredAt: start.AddMinutes(sequence - 1));
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, packet, ct);
+        }
+        await Import(1, 151, 150);
+        await PostCollectionPostgres.Sql(owner, """
+            update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc';
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                select '00000000-0000-4000-8000-000000000721',id,id,'telegram',true
+                from auth_users where username='platform-owner';
+            """, ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, start.AddSeconds(-1), ct);
+        async Task Live(DateTimeOffset at)
+        {
+            int jobs = await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray, at, ct, live: true);
+            await Publish(runtime, worker, jobs, ct);
+        }
+        await Live(start.AddSeconds(10));
+        var before = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(150, before.Facts.Number("account_count"));
+        await using var prepare = new NpgsqlCommand("""
+            insert into semantic_identity_attack_episodes_v301(scope_key,rule_id,entity_key,episode_key,last_at,password_state418,password_finding418)
+            select scope_key,rule_id,entity_key,repeat('b',64),last_at,
+                f.password_threshold_facts418 || (select jsonb_build_object(
+                    'accounts',jsonb_agg('fixture-'||i order by i) filter(where i<=20),
+                    'account_members',jsonb_agg('fixture-'||i order by i))
+                    from generate_series(1,150) i),f.id
+            from semantic_identity_attack_episodes_v301 e join findings f on f.id=e.password_finding418
+            where f.id=@id and password_live519 is not null;
+            select repair_spray721();
+            """, owner);
+        prepare.Parameters.AddWithValue("id", before.Id);
+        await prepare.ExecuteNonQueryAsync(ct);
+        var repaired = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(300, repaired.Facts.Number("account_count"));
+        Assert.Equal(256, repaired.Facts["account_members"]!.AsArray().Count);
+        await Import(2, 290, 12);
+        await Live(start.AddSeconds(70));
+        var after = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(before.Id, after.Id);
+        Assert.Equal(301, after.Facts.Number("account_count"));
+        Assert.Equal(256, after.Facts["account_members"]!.AsArray().Count);
+        await using var alerts = new NpgsqlCommand("select count(*) from notification_outbox where object_kind='semantic_finding' and channel='telegram'", owner);
+        Assert.Equal(1L, await alerts.ExecuteScalarAsync(ct));
+    }
+
     private static async Task RepairHistory(string shape)
     {
         var ct = TestContext.Current.CancellationToken;
@@ -31,7 +99,7 @@ public sealed partial class PasswordThresholdPostgresTests
         await using var runtime = Runtime(fixture);
         await using var worker = await runtime.OpenAsync(ct);
         var now = DateTimeOffset.UtcNow.AddMinutes(-2);
-        bool partial = shape == "partial";
+        bool partial = shape is "partial" or "foreign";
         int size = partial ? 100 : 12;
         var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
             eventKinds: Enumerable.Repeat(4625, size).ToArray(), occurredAt: now,
@@ -41,6 +109,18 @@ public sealed partial class PasswordThresholdPostgresTests
         await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
         await Pass(runtime, worker, await Scope(worker, ct), PasswordAttacks.Spray, now, ct);
         var before = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        if (shape == "foreign")
+            await PostCollectionPostgres.Sql(owner, """
+                select create_failed_logon_partitions535(time_created_utc::date) from password_threshold_inputs573 limit 1;
+                insert into failed_logon_spray_inputs555(time_created_utc,event_id,event_record_id,domain_id,computer,origin,
+                    source_sha256,source,account,provider,status,validation_kind)
+                select time_created_utc,2000000+i,i,1,'dc.example.test',
+                    (method->'$origin') || case when i=1 then jsonb_build_object('agent_id',gen_random_uuid())
+                        else jsonb_build_object('log_source_id',(method#>>'{$origin,log_source_id}')::bigint+1) end,
+                    sha256(int8send(i)),'192.0.2.11','foreign-'||i,'synthetic','0xc0000064',4625
+                from (select time_created_utc,method from password_threshold_inputs573 limit 1) h
+                cross join generate_series(1::bigint,2) i;
+                """, ct);
         await using var seen = new NpgsqlCommand("select first_seen_utc from findings where id=@id", owner);
         seen.Parameters.AddWithValue("id", before.Id);
         var firstSeen = await seen.ExecuteScalarAsync(ct);
@@ -64,7 +144,7 @@ public sealed partial class PasswordThresholdPostgresTests
         {
             "stand" => [Proof(At(14,21,54), At(14,22,7), 20, 10), Proof(At(15,11,49), At(15,12,0), 14, 10),
                 Proof(At(17,13,47), At(18,4,14), 2713, 1050)],
-            "partial" => [Proof(now.AddMinutes(-4), now, 100, 10)],
+            "partial" or "foreign" => [Proof(now.AddMinutes(-4), now, 100, 10)],
             "expired" => [Proof(At(18,3,40), At(18,4,0), 100, 10)],
             _ => [Proof(At(18,2,0), shape == "chain" ? At(18,3,0) : At(18,4,5), 40, 30),
                 Proof(At(18,3,15), At(18,4,0), 100, 10, true)]
