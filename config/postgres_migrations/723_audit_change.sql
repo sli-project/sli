@@ -60,19 +60,38 @@ grant execute on function public.audit_removed723(bigint,timestamptz) to adlog_s
 create function public.audit_change723(fid bigint,anchor_at timestamptz)
 returns table(first_at timestamptz,last_at timestamptz,settings jsonb)
 language sql stable set search_path=pg_catalog,pg_temp as $$
-    with events as (
-        select time_created_utc as at_utc,lower(btrim(fields->>'SubcategoryGuid','{} ')) as guid,
-            fields->>'CategoryId' as category,
-            time_created_utc-lag(time_created_utc) over(order by time_created_utc)>interval '15 seconds' as starts
-        from public.finding_event_copies337
+    -- The primary key starts with (finding_id,time_created_utc). Seek one
+    -- distinct timestamp per step, then include all ties in the bounded read.
+    with recursive seed(t) as (
+        select time_created_utc from public.finding_event_copies337
         where finding_id=fid and event_kind=4719 and evidence_role='semantic_scenario'
-    ), numbered as (
-        select *,count(*) filter(where starts) over(order by at_utc) as episode from events
+          and time_created_utc<=coalesce(anchor_at,'infinity'::timestamptz)
+        order by time_created_utc desc limit 1
+    ), earlier(t) as (
+        select t from seed
+        union all
+        select n.time_created_utc from earlier e cross join lateral (
+            select time_created_utc from public.finding_event_copies337
+            where finding_id=fid and event_kind=4719 and evidence_role='semantic_scenario'
+              and time_created_utc<e.t and time_created_utc>=e.t-interval '15 seconds'
+            order by time_created_utc desc limit 1
+        ) n
+    ), later(t) as (
+        select t from seed
+        union all
+        select n.time_created_utc from later e cross join lateral (
+            select time_created_utc from public.finding_event_copies337
+            where finding_id=fid and event_kind=4719 and evidence_role='semantic_scenario'
+              and time_created_utc>e.t and time_created_utc<=e.t+interval '15 seconds'
+            order by time_created_utc limit 1
+        ) n
     )
-    select min(at_utc),max(at_utc),jsonb_agg(distinct jsonb_build_object('guid',guid,'category',category))
-    from numbered group by episode
-    having anchor_at is null or anchor_at between min(at_utc) and max(at_utc)
-    order by episode desc limit 1
+    select min(time_created_utc),max(time_created_utc),jsonb_agg(distinct jsonb_build_object(
+        'guid',lower(btrim(fields->>'SubcategoryGuid','{} ')),'category',fields->>'CategoryId'))
+    from public.finding_event_copies337
+    where finding_id=fid and event_kind=4719 and evidence_role='semantic_scenario'
+      and time_created_utc between (select min(t) from earlier) and (select max(t) from later)
+    having max(time_created_utc)>=coalesce(anchor_at,'-infinity'::timestamptz)
 $$;
 revoke all on function public.audit_change723(bigint,timestamptz) from public;
 grant execute on function public.audit_change723(bigint,timestamptz) to adlog_user;
@@ -111,11 +130,11 @@ begin
               and (j.row_json->>'severity_raised')::boolean is not true and j.object_kind='semantic_finding'
         ), ranked as (
             select id,row_number() over(partition by channel,recipient_user_id,rule_stage
-                order by state='pending',created_at,id) as position from intents
+                order by state in ('pending','retry'),created_at,id) as position from intents
         ), duplicates as (select id from ranked where position>1),
         parked as (delete from public.notification_deferred560 where id in(select id from duplicates))
         update public.notification_outbox set state='cancelled',updated_at=clock_timestamp()
-        where id in(select id from duplicates) and state='pending';
+        where id in(select id from duplicates) and state in ('pending','retry');
     end if;
     return true;
 end $$;
@@ -138,6 +157,12 @@ begin
                 select from public.findings where id=finding and rule_code='semantic.qw.audit-disabled'
             ) then
                 if public.audit_join723(finding,p_at) then return 0; end if;
+                -- Separate undelivered changes can still be joined by late evidence.
+                if at_now-prior.notified_at<interval '24 hours' and exists (
+                    select from public.notification_outbox j
+                    join public.semantic_finding_publications p on p.scenario_id=j.object_id
+                    where p.finding_id=finding and j.object_kind='semantic_finding' and j.state='accepted'
+                ) then return 0; end if;
             elsif not raised then$new$);
     if original=patched then raise exception 'audit_admission723_shape'; end if;
     execute patched;

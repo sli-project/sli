@@ -104,6 +104,20 @@ it.each(["ru", "en"] as const)("shows the DC setting and its values, shows GPO a
     t("agents.auditWhat"), t("agents.auditNow"), t("agents.auditNeeded"),
   ]);
   expect(table.getByText(/Fixture Audit Policy/)).toBeTruthy();
+  const unnamed = (enabled: boolean, fresh: boolean) => <AgentWindowsAuditStatus agent={{ ...planned, audit_plan_ready: fresh,
+    windows_audit: { ...observation, dc_audit_support: "v1", families: {
+      domain_controller: { state: "managed_by_gpo", non_security_channels: [],
+        required: [{ ...row, policy_name: null, actual_failure: enabled }] },
+    } } }}/>;
+  rerender(unnamed(false, true));
+  expect(table.getByText(t("agents.auditPlan.enableThroughGpo"))).toBeTruthy();
+  expect(screen.queryByText(t("agents.auditCommands"))).toBeNull();
+  rerender(unnamed(false, false));
+  expect(table.queryByText(t("agents.auditPlan.enableThroughGpo"))).toBeNull();
+  rerender(unnamed(true, true));
+  fireEvent.click(table.getByRole("button", { name: t("agents.auditMatches", { count: 1 }) }));
+  expect(table.getByText(t("agents.auditPlan.managed_by_gpo"))).toBeTruthy();
+  fireEvent.click(table.getByRole("button", { name: t("agents.auditMatches", { count: 1 }) }));
   expect(container.textContent).not.toContain(guid);
   const afterRestart = { ...planned, windows_audit: { ...planned.windows_audit as AgentWindowsAudit, families: {
     domain_controller: { state: "ok" as const, non_security_channels: [],

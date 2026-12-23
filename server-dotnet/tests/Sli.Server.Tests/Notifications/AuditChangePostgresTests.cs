@@ -17,11 +17,44 @@ namespace Sli.Server.Tests.Notifications;
 public sealed class AuditChangePostgresTests
 {
     [Fact]
-    public async Task Eight_settings_are_one_problem_and_one_message()
+    public async Task Isolated_change_reads_only_neighbouring_index_pages()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into findings(id,fingerprint,rule_code,title,severity,status,first_seen_utc,last_seen_utc,evidence_count)
+            values(900001,'semantic:'||repeat('1',64),'semantic.qw.audit-disabled','Fixture','high','new',
+                '2026-01-01T00:00:00Z','2026-01-04T11:19:00Z',5000);
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,
+                computer,method,outcome,fields,source_sha256,evidence_role)
+            select 900001,n,timestamptz '2026-01-01 00:00Z'+n*interval '1 minute',4719,1,
+                'dc.example.test','{}','{}',jsonb_build_object('CategoryId',n),decode(repeat('00',32),'hex'),'semantic_scenario'
+            from generate_series(0,4999) n;
+            analyze finding_event_copies337;
+            """, ct);
+        foreach (int? minute in new int?[] { 2500, null })
+        {
+            const string query = "select (settings->0->>'category')::int from audit_change723(900001,timestamptz '2026-01-01 00:00Z'+$1*interval '1 minute')";
+            await using var command = new NpgsqlCommand(query, db);
+            command.Parameters.AddWithValue(NpgsqlTypes.NpgsqlDbType.Integer, (object?)minute ?? DBNull.Value);
+            Assert.Equal(minute ?? 4999, await command.ExecuteScalarAsync(ct));
+            command.CommandText = "explain (analyze,buffers,format json) " + query;
+            var plan = JsonNode.Parse((string)(await command.ExecuteScalarAsync(ct))!)![0]!["Plan"]!;
+            int blocks = plan["Shared Hit Blocks"]!.GetValue<int>() + plan["Shared Read Blocks"]!.GetValue<int>();
+            Assert.InRange(blocks, 1, 64);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Audit_message_uses_grouped_settings_or_the_legacy_title(bool legacy)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: legacy ? 720 : null);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await PostCollectionPostgres.Sql(owner, """
             insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
@@ -44,7 +77,8 @@ public sealed class AuditChangePostgresTests
                     registered: (agent, agent, 900001, 1), nativeFields: fields, occurredAt: stamp,
                     sequence: ++sequence, firstRecordId: sequence, packetId: Guid.NewGuid()), ct);
         }
-        foreach (int i in new[] { 7, 2, 4, 5, 6, 1, 0, 3 }) await Add(i, at.AddTicks(i * 60));
+        int[] settings = legacy ? [0] : [7, 2, 4, 5, 6, 1, 0, 3];
+        foreach (int i in settings) await Add(i, at.AddTicks(i * 60));
         await using var runtime = PasswordProducerRuntime.Create(
             key => key == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
             _ => throw new InvalidOperationException());
@@ -53,19 +87,19 @@ public sealed class AuditChangePostgresTests
         {
             var sql = new DetectionSql(worker, tx);
             var source = Assert.Single(await sql.Rows("select source from public.t109_detection_sources()", ct))["source"]!.AsObject();
-            Assert.Equal(8, await DetectionProducer.RunPrecursors(sql, source, DateTimeOffset.UtcNow, ct));
+            Assert.Equal(settings.Length, await DetectionProducer.RunPrecursors(sql, source, DateTimeOffset.UtcNow, ct));
             await tx.CommitAsync(ct);
         }
         var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(_ => null), SemanticRuntimeSettings.FindingsMode, 16);
         var result = await production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
         if (result.Number("failed") > 0) await fixture.AssertNoSqlErrorsAsync(ct);
-        Assert.Equal(8, result.Number("completed"));
+        Assert.Equal(settings.Length, result.Number("completed"));
         await using var count = new NpgsqlCommand("select count(*) from findings where rule_code='semantic.qw.audit-disabled'", owner);
         Assert.Equal(1L, await count.ExecuteScalarAsync(ct));
         count.CommandText = "select count(*) from notification_outbox";
         Assert.Equal(1L, await count.ExecuteScalarAsync(ct));
         count.CommandText = "select count(distinct fields->>'SubcategoryGuid') from finding_event_copies337 where event_kind=4719";
-        Assert.Equal(8L, await count.ExecuteScalarAsync(ct));
+        Assert.Equal((long)settings.Length, await count.ExecuteScalarAsync(ct));
         count.CommandText = """
             update notification_outbox set state='sending',lease_token=gen_random_uuid(),lease_until=now()+interval '5 minutes'
             returning id,lease_token,object_id
@@ -75,8 +109,27 @@ public sealed class AuditChangePostgresTests
         var job = new NotificationJob(delivery.GetGuid(0), Guid.Empty, 1, "semantic_finding", delivery.GetGuid(2),
             1, 0, delivery.GetGuid(1), at.UtcDateTime, "high", "live", 0);
         await delivery.DisposeAsync();
-        await using var txRead = await owner.BeginTransactionAsync(ct);
         var access = ProblemLifecycleTests.Access("security.queue");
+        if (legacy)
+        {
+            async Task CheckTitle()
+            {
+                await using var read = await owner.BeginTransactionAsync(ct);
+                var (alert, zoneId, _) = await NotificationAlert.LoadAsync(owner, read, job, access, ct);
+                string title = ProblemPresentation.RuleMessage(alert, "rule", "en")["text"]!.ToString();
+                Assert.NotEmpty(title);
+                Assert.Equal(title, ProblemPresentation.RuleMessage(alert, "title", "en")["text"]!.ToString());
+                Assert.Contains(title, NotificationMessage.Format(job, "https://sli.example.test", alert, access, "en", zoneId));
+                await read.CommitAsync(ct);
+            }
+            await CheckTitle();
+            var path = MigrationDirectory.Read(723).Single(m => m.Version == 723).Path;
+            await fixture.Pg.ApplyFileAsync(path, null, ct);
+            await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), null, ct);
+            await CheckTitle();
+            return;
+        }
+        await using var txRead = await owner.BeginTransactionAsync(ct);
         var (finding, zone, _) = await NotificationAlert.LoadAsync(owner, txRead, job, access, ct);
         foreach (string language in new[] { "en", "ru" })
         {

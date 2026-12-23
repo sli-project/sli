@@ -13,6 +13,8 @@ import { directoryField, directoryOperation } from "./directory-change";
 import { useEffectiveAccess } from "./App";
 import { useAccessRequest } from "./access-request-state";
 import { firstAdAgentHref } from "./first-ad-source";
+import { adStateSearch, type AdCounts } from "./sidebar-counts";
+import { reportHref } from "./report-v2/state";
 import "./home.css";
 
 function link(href: string | null | undefined, label: ReactNode) {
@@ -224,13 +226,20 @@ export function useHomeContext(params: URLSearchParams | null, enabled: boolean)
   };
 }
 
-export function SinceLastLogin({ delta }: { delta: HomePeriod["since_previous_login"] }) {
-  if (!delta) return null;
+export function SinceLastLogin({ delta, ad }: { delta: HomePeriod["since_previous_login"]; ad?: AdCounts }) {
+  if (!delta && !ad) return null;
   return <>
     <span aria-hidden="true" className="sli-ds-header-divider"/>
     <span className="sli-ds-since-login">
-      {t("home.sincePreviousLogin")} {link(delta.new_href, t("home.sincePreviousLogin.new", { count: formatNumber(delta.new_count) }))}
-      {link(delta.closed_href, t("home.sincePreviousLogin.closed", { count: formatNumber(delta.closed_count) }))}
+      {delta && <>
+        {t("home.sincePreviousLogin")} {link(delta.new_href, t("home.sincePreviousLogin.new", { count: formatNumber(delta.new_count) }))}
+        {link(delta.closed_href, t("home.sincePreviousLogin.closed", { count: formatNumber(delta.closed_count) }))}
+      </>}
+      {ad && <>
+        <span>{t("home.adSettings")}</span>
+        {link(reportHref("ad.infrastructure", adStateSearch(String(ad.domain), ad.failed)),
+          t("home.adFailed", { failed: formatNumber(ad.failed), total: formatNumber(ad.total) }))}
+      </>}
     </span>
   </>;
 }

@@ -31,6 +31,9 @@ public sealed class PostgresConnectionFactory : IPostgresConnectionFactory
         // timer or the driver's implicit command deadline.
         builder.CommandTimeout = 0;
         if (!builder.ContainsKey("Timeout")) builder.Timeout = 8;
+        // Keep the two workstation readers warm across idle pool pruning.
+        if (builder.Pooling && !builder.ShouldSerialize("Minimum Pool Size"))
+            builder.MinPoolSize = Math.Min(2, builder.MaxPoolSize);
         builder.IncludeErrorDetail = false;
         connectionString = builder.ConnectionString;
     }
