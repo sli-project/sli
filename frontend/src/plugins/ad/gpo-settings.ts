@@ -7,7 +7,7 @@ import { auditMode, auditPath, auditSubcategory } from "./gpo-audit-setting";
 export type Setting = { id: string; side: "computer" | "user"; setting_name?: string; category?: string;
   extension?: string; path?: string; value_display?: string; audit_mode?: string; source_xml_path?: string; source_status?: string };
 
-type DisplayFormat = "flag" | "inverted" | "seconds" | "minute" | "hour" | "day" | "characters" | "attempts" | "passwords";
+type DisplayFormat = "flag" | "inverted" | "ldap_server" | "ldap_client" | "seconds" | "minute" | "hour" | "day" | "characters" | "attempts" | "passwords";
 type KnownSetting = [MessageKey, DisplayFormat, MessageKey?];
 
 const efsRecoveryPurposeOid = [1, 3, 6, 1, 4, 1, 311, 10, 3, 4, 1].join(".");
@@ -62,7 +62,25 @@ const userRights: Record<string, MessageKey> = {
   SeTcbPrivilege: "reports.gpo.right.operating_system",
   SeEnableDelegationPrivilege: "reports.gpo.right.enable_delegation",
   SeCreateGlobalPrivilege: "reports.gpo.right.global_objects",
+  SeUnsolicitedInputPrivilege: "reports.gpo.right.unsolicited_input",
   Members: "reports.gpo.right.members",
+};
+
+const userRightsByLower = new Map<string, MessageKey>(
+  Object.entries(userRights).map(([key, message]) => [key.toLowerCase(), message]),
+);
+
+export function lookupUserRight(name?: string): MessageKey | undefined {
+  return name ? userRightsByLower.get(name.trim().toLowerCase()) : undefined;
+}
+
+const firewallPaths: Record<string, MessageKey> = {
+  "domainprofile/enablefirewall/value": "reports.gpo.registry.domain_firewall",
+  "privateprofile/enablefirewall/value": "reports.gpo.registry.private_firewall",
+  "publicprofile/enablefirewall/value": "reports.gpo.registry.public_firewall",
+  "domainprofile/enablefirewall": "reports.gpo.registry.domain_firewall",
+  "privateprofile/enablefirewall": "reports.gpo.registry.private_firewall",
+  "publicprofile/enablefirewall": "reports.gpo.registry.public_firewall",
 };
 
 export const maskedValue = "значение скрыто";
@@ -95,6 +113,17 @@ function formatValue(value?: string, format?: DisplayFormat): string | undefined
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value))) {
     if (value.startsWith("9999-12-31")) return t("reports.values.never");
     return formatLongUtcDate(new Date(value));
+  }
+  if (format === "ldap_server") {
+    if (flag === "0" || flag === "1") return t("reports.gpo.ldap.none");
+    if (flag === "2") return t("reports.gpo.ldap.require_signing");
+    return value;
+  }
+  if (format === "ldap_client") {
+    if (flag === "0") return t("reports.gpo.ldap.none");
+    if (flag === "1") return t("reports.gpo.ldap.negotiate_signing");
+    if (flag === "2") return t("reports.gpo.ldap.require_signing");
+    return value;
   }
   if ((format === "flag" || format === "inverted") && /^(true|false|0|1)$/.test(flag)) {
     const enabled = (flag === "true" || flag === "1") !== (format === "inverted");
@@ -160,8 +189,14 @@ export function displaySetting(row: Setting) {
   const kerberos = /kerberos/i.test(row.category ?? "") || /^(max(clockskew|renewage|serviceage|ticketage)|ticketvalidateclient)$/.test(key);
   const securityOption = /^security\s*options$/i.test(row.category ?? "");
   const keyName = /^(?:key\s*name|key\s*path)$/i.test(name ?? "");
+  const normalizedXmlPath = path?.toLowerCase().replace(/^\/+|\/+$/g, "") ?? "";
+  const firewallKey = Object.hasOwn(firewallPaths, normalizedXmlPath) ? firewallPaths[normalizedXmlPath] : undefined;
   const registry = row.category === "Registry" || securityOption && keyName;
-  if (registry) {
+  if (firewallKey) {
+    category = t("reports.gpo.firewall_section");
+    known = [firewallKey, "flag"];
+    path = undefined;
+  } else if (registry) {
     if (securityOption && keyName && !masked) path = value;
     const key = path?.toLowerCase().replace(/^(?:hklm|hkey_local_machine|hkcu|hkey_current_user|machine|user)\\/, "");
     known = key && Object.hasOwn(registryPolicies, key) ? registryPolicies[key] : undefined;
@@ -174,10 +209,13 @@ export function displaySetting(row: Setting) {
     category = t(kerberos ? "reports.gpo.security.kerberos" : "reports.gpo.account_policy");
   } else if (row.category === "User Rights Assignment") {
     category = t("reports.gpo.user_rights");
-    settingName = name && Object.hasOwn(userRights, name) ? t(userRights[name]) : settingName;
+    const rightKey = lookupUserRight(name);
+    settingName = rightKey ? t(rightKey) : settingName;
     path = t("reports.gpo.right.path", {
       side: t(row.side === "computer" ? "reports.gpo.audit.computer_configuration" : "reports.gpo.audit.user_configuration"),
     });
+  } else if (/^root\s*certificate\s*settings$/i.test(row.category ?? "")) {
+    category = t("reports.gpo.root_certificate_settings");
   } else if (encryption) {
     category = t("reports.gpo.security.efs");
   } else if (kerberos) {

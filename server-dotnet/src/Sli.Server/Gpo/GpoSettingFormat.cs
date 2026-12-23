@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Sli.Agent.Protocol;
+using Sli.Gpo.SnapshotModel;
 using static Sli.Server.Gpo.GpoJson;
 
 namespace Sli.Server.Gpo;
@@ -23,6 +24,38 @@ internal static class GpoSettingFormat
                 {
                     removed.UnionWith(hidden);
                     removed.UnionWith((readable ? group : other).Where(GpoPasswordPolicy.IsReadable));
+                }
+            }
+            var leftHiddenRights = group.Where(GpoUserRights.IsHiddenRow).ToArray();
+            var rightHiddenRights = other.Where(GpoUserRights.IsHiddenRow).ToArray();
+            if ((leftHiddenRights.Length > 0) != (rightHiddenRights.Length > 0))
+            {
+                var hiddenRights = leftHiddenRights.Length > 0 ? leftHiddenRights : rightHiddenRights;
+                var openRights = (leftHiddenRights.Length > 0 ? other : group)
+                    .Where(row => GpoUserRights.IsKnownRightNode(row) && GpoSnapshotDocument.IsSensitiveField(row.Text("setting_name")))
+                    .ToList();
+                foreach (var hiddenRow in hiddenRights)
+                {
+                    string holders = hiddenRow.Text("value_display");
+                    if (holders == "значение скрыто") continue;
+                    var match = openRights.FirstOrDefault(open => open.Text("value_display") == holders);
+                    if (match is not null)
+                    {
+                        removed.Add(hiddenRow);
+                        removed.Add(match);
+                        openRights.Remove(match);
+                    }
+                }
+                foreach (var hiddenRow in hiddenRights)
+                {
+                    if (removed.Contains(hiddenRow) || hiddenRow.Text("value_display") != "значение скрыто") continue;
+                    var match = openRights.FirstOrDefault();
+                    if (match is not null)
+                    {
+                        removed.Add(hiddenRow);
+                        removed.Add(match);
+                        openRights.Remove(match);
+                    }
                 }
             }
             bool first = group.Any(New);
