@@ -133,8 +133,11 @@ public sealed partial class AdDcImportPerformanceTests
         }
         var before = await RelationSizesAsync(owner, ct);
         // Keep historical campaigns outside the live probe's quiet window at any ingest speed.
-        var end = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow
-            .AddSeconds(-PasswordAttacks.QuietSeconds).AddMinutes(-3).ToUnixTimeSeconds());
+        long safeEnd = DateTimeOffset.UtcNow
+            .AddSeconds(-PasswordAttacks.QuietSeconds).AddMinutes(-3).ToUnixTimeSeconds();
+        // End just after a complete UTC journal bucket, regardless of the minute the job starts.
+        const int bucketSeconds = 10 * 60;
+        var end = DateTimeOffset.FromUnixTimeSeconds(safeEnd - safeEnd % bucketSeconds);
         var random = new Random(20261202);
         var clock = Stopwatch.StartNew();
         var expected = VolumeMix.ToDictionary(row => row.Kind, _ => 0);
@@ -143,6 +146,16 @@ public sealed partial class AdDcImportPerformanceTests
         for (int day = days; day >= 1; day--)
         {
             var events = VolumeDay(end.AddDays(-day), random, day == 1 ? hours : 24);
+            if (day == 1)
+            {
+                var bucket = events.Where(item => item.At >= end.AddMinutes(-10)).ToArray();
+                Assert.Equal(VolumeDayCount * bucketSeconds / 86400, bucket.Length);
+                Assert.True(bucket[0].At < end.AddMinutes(-10).AddSeconds(1));
+                Assert.InRange(bucket[^1].At, end.AddSeconds(-1), end.AddTicks(-1));
+                int matches = bucket.Count(item => item.Address == VolumeSearchAddress);
+                Assert.True(matches > 0);
+                VolumeProgress($"Newest ten minutes ending {end:O}: {bucket.Length} inputs, {matches} address hits.");
+            }
             if (day > 1 || hours == 24) Assert.Equal(VolumeDayCount, events.Count);
             wrongPasswords += events.Count(item => item.Kind == 4625 && item.AccountId != 0);
             unknownLogonNames.UnionWith(events.Where(item => item.Kind == 4625 && item.AccountId == 0)
@@ -193,6 +206,7 @@ public sealed partial class AdDcImportPerformanceTests
         VolumeProgress(table);
         if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
             await File.AppendAllTextAsync(summary, $"## Stand volume gate\n\n{volume}\n\n{table}\n\n{sizes}\n", ct);
+        await Reporting.JournalPagePerformanceTests.MeasureVolumeIpAsync(fixture, end, VolumeSearchAddress, ct);
         Assert.All(timings, row => Assert.True(row.Passed, row.Markdown));
     }
 
@@ -408,7 +422,13 @@ public sealed partial class AdDcImportPerformanceTests
         await Measure("Journal 24 h overview", journalOverview, 50, maximum: 1);
         await Measure("Journal account hit", journal + "&q=" + VolumeSearchAccount, -1);
         await Measure("Journal account miss", journal + "&q=volume-no-such-name", 0);
-        await Measure("Journal IP", journal + "&q=" + VolumeSearchAddress, -1);
+        JsonNode? firstIpPage = null;
+        await Measure("Journal IP", journal + "&q=" + VolumeSearchAddress, -1, verify: body =>
+        {
+            var rows = body["items"]!.AsArray();
+            firstIpPage ??= rows;
+            Assert.True(JsonNode.DeepEquals(firstIpPage, rows), "The ordered IP page changed between samples.");
+        });
         return results;
 
         async Task Measure(string name, string uri, int? items, double median = 1, double maximum = 2, Action<JsonNode>? verify = null)
