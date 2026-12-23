@@ -1935,8 +1935,14 @@
         "kind": "choice",
         "hidden": true,
         "options": [
-          { "value": "on", "label": "On" },
-          { "value": "off", "label": "Off" }
+          {
+            "value": "on",
+            "label": "On"
+          },
+          {
+            "value": "off",
+            "label": "Off"
+          }
         ]
       },
       {
@@ -1945,8 +1951,14 @@
         "kind": "choice",
         "hidden": true,
         "options": [
-          { "value": "on", "label": "On" },
-          { "value": "off", "label": "Off" }
+          {
+            "value": "on",
+            "label": "On"
+          },
+          {
+            "value": "off",
+            "label": "Off"
+          }
         ]
       },
       {
@@ -1955,10 +1967,22 @@
         "kind": "choice",
         "hidden": true,
         "options": [
-          { "value": "rows", "label": "Rows" },
-          { "value": "summary", "label": "Summary" },
-          { "value": "overview", "label": "Overview" },
-          { "value": "overview_summary", "label": "Overview summary" }
+          {
+            "value": "rows",
+            "label": "Rows"
+          },
+          {
+            "value": "summary",
+            "label": "Summary"
+          },
+          {
+            "value": "overview",
+            "label": "Overview"
+          },
+          {
+            "value": "overview_summary",
+            "label": "Overview summary"
+          }
         ]
       },
       {
@@ -2004,11 +2028,26 @@
         "label": "Failure reason",
         "kind": "choice",
         "options": [
-          { "value": "wrong_password", "label": "Wrong password" },
-          { "value": "unknown_account", "label": "Account does not exist" },
-          { "value": "locked", "label": "Account locked" },
-          { "value": "expired_password", "label": "Password expired" },
-          { "value": "hours", "label": "Outside allowed logon hours" }
+          {
+            "value": "wrong_password",
+            "label": "Wrong password"
+          },
+          {
+            "value": "unknown_account",
+            "label": "Account does not exist"
+          },
+          {
+            "value": "locked",
+            "label": "Account locked"
+          },
+          {
+            "value": "expired_password",
+            "label": "Password expired"
+          },
+          {
+            "value": "hours",
+            "label": "Outside allowed logon hours"
+          }
         ]
       },
       {
@@ -8527,8 +8566,14 @@
         "label": "Show all resources",
         "kind": "choice",
         "options": [
-          { "value": "true", "label": "Yes" },
-          { "value": "false", "label": "No" }
+          {
+            "value": "true",
+            "label": "Yes"
+          },
+          {
+            "value": "false",
+            "label": "No"
+          }
         ],
         "max_length": 5,
         "hidden": true,
@@ -8743,35 +8788,35 @@
     "columns": [
       {
         "key": "latest_change_at",
-        "label": "Last change",
+        "label": "Последнее изменение",
         "kind": "datetime",
         "path": "latest_change_at",
         "field_categories": []
       },
       {
         "key": "top_fact_rule",
-        "label": "Recorded finding",
+        "label": "Выявленное правило",
         "kind": "text",
         "path": "top_fact.rule",
         "field_categories": []
       },
       {
         "key": "top_fact_severity",
-        "label": "Severity",
+        "label": "Важность",
         "kind": "text",
         "path": "top_fact.severity",
         "field_categories": []
       },
       {
         "key": "top_fact_paths",
-        "label": "Distinct paths",
+        "label": "Разных путей",
         "kind": "number",
         "path": "top_fact.paths",
         "field_categories": []
       },
       {
         "key": "top_fact_kind",
-        "label": "Recorded fact type",
+        "label": "Тип события",
         "kind": "text",
         "path": "top_fact.kind",
         "field_categories": []
@@ -9295,24 +9340,30 @@
     "columns": [
       {
         "key": "journal",
-        "label": "Journal",
+        "label": "Журнал",
         "kind": "text",
         "path": "journal",
         "field_categories": []
       },
       {
         "key": "event_code",
-        "label": "Event code",
+        "label": "Код события",
         "kind": "number",
         "path": "event_code",
         "field_categories": []
       },
       {
         "key": "outcome",
-        "label": "Result",
+        "label": "Результат",
         "kind": "text",
         "path": "outcome",
-        "field_categories": []
+        "field_categories": [],
+        "labels": {
+          "success": "Успешно",
+          "failed": "Ошибка",
+          "failure": "Ошибка",
+          "denied": "Отказ"
+        }
       },
       {
         "key": "observed_at",
@@ -9356,7 +9407,7 @@
           "permissions": "Права",
           "share_change": "Настройки шары",
           "audit_change": "Аудит",
-          "access_denied": "Access denied",
+          "access_denied": "Отказ в доступе",
           "access_check": "Проверка доступа",
           "unknown": "Неизвестно"
         },
@@ -9367,11 +9418,18 @@
         "label": "Единица записи",
         "kind": "text",
         "path": "record_unit",
-        "field_categories": []
+        "field_categories": [],
+        "labels": {
+          "action_group": "Группа действий",
+          "normalized_action": "Действие",
+          "saved_event_group": "Сохранённая группа",
+          "observed_object": "Объект",
+          "file_burst": "Массовая операция"
+        }
       },
       {
         "key": "count",
-        "label": "Observations",
+        "label": "Событий",
         "kind": "number",
         "path": "count",
         "field_categories": []
@@ -9395,7 +9453,12 @@
         "label": "Граница периода",
         "kind": "text",
         "path": "aggregate.boundary",
-        "field_categories": []
+        "field_categories": [],
+        "labels": {
+          "inside": "В периоде",
+          "crosses": "На границе периода",
+          "outside": "Вне периода"
+        }
       },
       {
         "key": "aggregate_count_min",
@@ -9769,21 +9832,21 @@
     "columns": [
       {
         "key": "observation_count",
-        "label": "Observations",
+        "label": "Событий",
         "kind": "number",
         "path": "observation_count",
         "field_categories": []
       },
       {
         "key": "threshold",
-        "label": "Minimum paths",
+        "label": "Минимум объектов",
         "kind": "number",
         "path": "details.threshold",
         "field_categories": []
       },
       {
         "key": "window_seconds",
-        "label": "Window in seconds",
+        "label": "Окно, с",
         "kind": "number",
         "path": "details.window_seconds",
         "field_categories": []
@@ -10288,7 +10351,14 @@
         "label": "Единица записи",
         "kind": "text",
         "path": "record_unit",
-        "field_categories": []
+        "field_categories": [],
+        "labels": {
+          "action_group": "Группа действий",
+          "normalized_action": "Действие",
+          "saved_event_group": "Сохранённая группа",
+          "observed_object": "Объект",
+          "file_burst": "Массовая операция"
+        }
       },
       {
         "key": "count",
@@ -10316,7 +10386,12 @@
         "label": "Граница периода",
         "kind": "text",
         "path": "aggregate.boundary",
-        "field_categories": []
+        "field_categories": [],
+        "labels": {
+          "inside": "В периоде",
+          "crosses": "На границе периода",
+          "outside": "Вне периода"
+        }
       },
       {
         "key": "aggregate_count_min",
@@ -10698,35 +10773,41 @@
     "columns": [
       {
         "key": "source_name",
-        "label": "Server",
+        "label": "Сервер",
         "kind": "text",
         "path": "source_name",
         "field_categories": []
       },
       {
         "key": "share_name",
-        "label": "Resource",
+        "label": "Ресурс",
         "kind": "text",
         "path": "share_name",
         "field_categories": []
       },
       {
         "key": "outcome",
-        "label": "Result",
+        "label": "Результат",
         "kind": "text",
         "path": "outcome",
-        "field_categories": []
+        "field_categories": [],
+        "labels": {
+          "success": "Успешно",
+          "failed": "Ошибка",
+          "failure": "Ошибка",
+          "denied": "Отказ"
+        }
       },
       {
         "key": "journal",
-        "label": "Journal",
+        "label": "Журнал",
         "kind": "text",
         "path": "journal",
         "field_categories": []
       },
       {
         "key": "event_code",
-        "label": "Event code",
+        "label": "Код события",
         "kind": "number",
         "path": "event_code",
         "field_categories": []
@@ -11144,21 +11225,21 @@
     "columns": [
       {
         "key": "source_name",
-        "label": "Server",
+        "label": "Сервер",
         "kind": "text",
         "path": "source_name",
         "field_categories": []
       },
       {
         "key": "share_name",
-        "label": "Resource",
+        "label": "Ресурс",
         "kind": "text",
         "path": "share_name",
         "field_categories": []
       },
       {
         "key": "schedule_timezone",
-        "label": "Schedule time zone",
+        "label": "Часовой пояс расписания",
         "kind": "text",
         "path": "schedule_timezone",
         "field_categories": []
@@ -11649,7 +11730,12 @@
         "label": "Тип объекта",
         "kind": "text",
         "path": "object_type",
-        "field_categories": []
+        "field_categories": [],
+        "labels": {
+          "directory": "Папка",
+          "file": "Файл",
+          "share": "Шара"
+        }
       },
       {
         "key": "owner_sid",
@@ -11677,14 +11763,26 @@
         "label": "Полнота страницы снимка",
         "kind": "text",
         "path": "completeness",
-        "field_categories": []
+        "field_categories": [],
+        "labels": {
+          "complete": "Полный",
+          "partial": "Неполный",
+          "failed": "Ошибка"
+        }
       },
       {
         "key": "record_unit",
         "label": "Единица записи",
         "kind": "text",
         "path": "record_unit",
-        "field_categories": []
+        "field_categories": [],
+        "labels": {
+          "action_group": "Группа действий",
+          "normalized_action": "Действие",
+          "saved_event_group": "Сохранённая группа",
+          "observed_object": "Объект",
+          "file_burst": "Массовая операция"
+        }
       }
     ],
     "views": [
@@ -11933,7 +12031,10 @@
         "kind": "choice",
         "hidden": true,
         "options": [
-          { "value": "true", "label": "Share inventory" }
+          {
+            "value": "true",
+            "label": "Share inventory"
+          }
         ],
         "field_categories": []
       },
@@ -13417,8 +13518,14 @@
         "field_categories": [],
         "hidden": true,
         "options": [
-          { "value": "activity", "label": "Activity" },
-          { "value": "events", "label": "Events" }
+          {
+            "value": "activity",
+            "label": "Activity"
+          },
+          {
+            "value": "events",
+            "label": "Events"
+          }
         ]
       },
       {

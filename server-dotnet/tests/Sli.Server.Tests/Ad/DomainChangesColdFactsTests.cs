@@ -765,8 +765,8 @@ public sealed partial class DomainChangesColdFactsTests
         Assert.False(revoked!["added"]!.GetValue<bool>());
         var csv = AdSecurity.Csv(await store.ReadAsync(request with { Export = true }, false, ct));
         Assert.Contains(admin, csv);
-        Assert.Contains("servicePrincipalName,added", csv);
-        Assert.Contains("nTSecurityDescriptor,removed", csv);
+        Assert.Contains("servicePrincipalName;Добавлено", csv);
+        Assert.Contains("nTSecurityDescriptor;Удалено", csv);
         Assert.DoesNotContain(original, csv);
     }
 

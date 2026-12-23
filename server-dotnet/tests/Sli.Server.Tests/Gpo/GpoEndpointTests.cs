@@ -205,7 +205,7 @@ public sealed class GpoEndpointTests
         var declaration = Metadata["declaration"];
         var view = declaration.Rows("views").Single(view => view.Text("key") == "gpos");
         var columns = (view["columns"] ?? declaration?["columns"]).Rows().ToArray();
-        Assert.Equal(expected.ToString(), csv[1].Split(',')[System.Array.FindIndex(columns, column => column.Text("path") == "setting_count")]);
+        Assert.Equal(expected.ToString(), csv[1].Split(';')[System.Array.FindIndex(columns, column => column.Text("path") == "setting_count")]);
     }
     [Fact] public async Task Unsupported_scope_never_becomes_all_domains()
     {

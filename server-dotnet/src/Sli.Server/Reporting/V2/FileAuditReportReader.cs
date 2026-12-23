@@ -424,6 +424,6 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
         var columns = context.Definition.Columns;
         if (context.Definition.Key == "file-audit.permissions" && context.Params.Text("view") == "objects")
             columns = columns.Where(c => new[] { "source_name", "share_name", "path", "object_type", "owner_sid", "snapshot_id", "observed_at", "completeness", "record_unit" }.Contains(c.Text("key"))).ToArray();
-        return new(ReportCsv.FromColumns(columns, rows.OfType<JsonObject>()), rows.Count, more);
+        return new(ReportCsv.FromColumns(columns, rows.OfType<JsonObject>(), context.Paging.Timezone), rows.Count, more);
     }
 }

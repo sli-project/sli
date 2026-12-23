@@ -190,7 +190,7 @@ public sealed partial class SecurityEventReportingTests
         using var response = await client.GetAsync(url,Ct); Assert.Equal(HttpStatusCode.OK,response.StatusCode);
         var request = Assert.Single(store.Reads); Assert.Equal(period,request.Period); Assert.Equal(export ? 500 : 200,request.Limit); Assert.Equal(export,request.Export); Assert.Equal(export ? null : cursor,request.Cursor);
         Assert.True(JsonNode.DeepEquals(filters,request.Filters));
-        if(export) { Assert.Equal("text/csv",response.Content.Headers.ContentType!.MediaType); Assert.Equal("false",response.Headers.GetValues("X-Sli-Export-Truncated").Single()); Assert.Equal("1",response.Headers.GetValues("X-Sli-Export-Rows").Single()); Assert.Equal("attachment; filename=\"sli-security-events-complete-1-rows.csv\"",response.Content.Headers.ContentDisposition!.ToString()); Assert.Contains("incomplete=true",await response.Content.ReadAsStringAsync(Ct)); }
+        if(export) { Assert.Equal("text/csv",response.Content.Headers.ContentType!.MediaType); Assert.Equal("false",response.Headers.GetValues("X-Sli-Export-Truncated").Single()); Assert.Equal("1",response.Headers.GetValues("X-Sli-Export-Rows").Single()); Assert.Equal("attachment; filename=\"sli-security-events-complete-1-rows.csv\"",response.Content.Headers.ContentDisposition!.ToString()); Assert.EndsWith(";Да\r\n",await response.Content.ReadAsStringAsync(Ct)); }
     }
 
     [Fact]
@@ -211,7 +211,7 @@ public sealed partial class SecurityEventReportingTests
         Assert.Equal(HttpStatusCode.OK,response.StatusCode); Assert.Equal(more ? "true" : "false",response.Headers.GetValues("X-Sli-Export-Truncated").Single());
         Assert.Equal("1",response.Headers.GetValues("X-Sli-Export-Rows").Single());
         Assert.Contains(more ? "INCOMPLETE-first-1-rows.csv" : "complete-1-rows.csv",response.Content.Headers.ContentDisposition!.ToString());
-        string body = await response.Content.ReadAsStringAsync(Ct); Assert.Contains("evidence_state",body); Assert.Contains("hidden",body); Assert.Contains("incomplete=true",body);
+        string body = await response.Content.ReadAsStringAsync(Ct); Assert.Contains("Полнота данных",body); Assert.Contains("hidden",body); Assert.EndsWith(";Да\r\n",body);
         Assert.Single(store.Reads);
     }
 

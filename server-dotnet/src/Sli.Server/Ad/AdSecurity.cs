@@ -190,16 +190,40 @@ public static class AdSecurity
     }
     private static JsonObject AccountChange(JsonObject row)
     { var change = (JsonObject)AdHistory.AccountObservation(row)["change"]!.DeepClone(); change["state"] = "observed"; return change; }
-    public static string Csv(JsonObject payload)
+    static readonly Dictionary<string, string> CsvOperationsRu = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["added"] = "Добавлено", ["removed"] = "Удалено", ["modified"] = "Изменено", ["changed"] = "Изменено"
+    };
+    static readonly Dictionary<string, string> CsvOutcomesRu = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["success"] = "Успешно", ["failure"] = "Отказ", ["failed"] = "Отказ"
+    };
+    public static string Csv(JsonObject payload, string? timezone = null)
     {
         var output = new StringBuilder(); var items = payload["items"]!.AsArray(); bool more = payload["has_more"]!.GetValue<bool>();
         bool incomplete = more || payload.Text("state") != "available" || items.Any(i => i!["evidence"]!.Text("state") != "complete");
-        string Cell(string? text) { text ??= ""; if (text.StartsWith('\t') || text.StartsWith('\r') || text.StartsWith('\n') || text.TrimStart().StartsWith('=') || text.TrimStart().StartsWith('+') || text.TrimStart().StartsWith('-') || text.TrimStart().StartsWith('@')) text = "'" + text; return text.IndexOfAny([',', '"', '\r', '\n']) >= 0 ? "\"" + text.Replace("\"", "\"\"") + "\"" : text; }
-        void Write(IEnumerable<string?> cells) => output.AppendJoin(',', cells.Select(Cell)).Append('\n');
-        Write([$"# has_more={more.ToString().ToLowerInvariant()}", $"incomplete={incomplete.ToString().ToLowerInvariant()}", "# category_coverage=" + Sli.Agent.Protocol.CanonicalJson.Serialize(payload["category_coverage"]??new JsonObject(),false)]);
+        string Cell(string? text)
+        {
+            text ??= "";
+            return Sli.Server.Reporting.V2.ReportCsv.QuoteCell(Sli.Server.Reporting.V2.ReportCsv.FormulaSafe(text), ';');
+        }
+        void Write(IEnumerable<string?> cells) => output.AppendJoin(';', cells.Select(Cell)).Append("\r\n");
         string[] fields = ["event_db_id", "event_id", "event_family", "time_created_utc", "actor.sid", "actor.name", "affected_account.sid", "affected_account.name", "member.sid", "member.name", "group.sid", "group.name", "source_host.hostname", "caller_computer.hostname", "change.state", "change.kind", "change.observed_value", "outcome.state", "outcome.value", "outcome.result_code", "evidence.state", "affected_account.display_name", "affected_account.distinguished_name", "change.attribute", "change.operation"];
-        Write(["event_db_id", "event_id", "event_family", "time_created_utc", "actor_sid", "actor_name", "affected_account_sid", "affected_account_name", "member_sid", "member_name", "group_sid", "group_name", "source_host", "caller_computer", "change_state", "change_kind", "change_observed_value", "outcome_state", "outcome_value", "outcome_result_code", "evidence_state", "object_display_name", "object_dn", "attribute", "operation", "has_more", "incomplete"]);
-        foreach (var row in items) Write(fields.Select(path => path.Split('.').Aggregate(row, (node, key) => node is JsonObject obj ? obj[key] : null)?.ToString()).Concat([more.ToString().ToLowerInvariant(), incomplete.ToString().ToLowerInvariant()]));
+        Write(["ID события", "Код события", "Категория", "Время", "SID исполнителя", "Исполнитель", "SID объекта", "Объект", "SID участника", "Участник", "SID группы", "Группа", "Контроллер", "Компьютер-инициатор", "Состояние изменения", "Тип изменения", "Значение", "Состояние результата", "Результат", "Код результата", "Полнота данных", "Отображаемое имя", "DN объекта", "Атрибут", "Операция", "Есть ещё", "Неполная выгрузка"]);
+        foreach (var row in items)
+        {
+            var values = fields.Select(path =>
+            {
+                string? text = path.Split('.').Aggregate(row, (node, key) => node is JsonObject obj ? obj[key] : null)?.ToString();
+                if (text is null) return "";
+                if (path == "time_created_utc" && timezone is not null)
+                    return Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(text, timezone);
+                if (path == "outcome.value" && CsvOutcomesRu.TryGetValue(text, out var outcome)) return outcome;
+                if (path == "change.operation" && CsvOperationsRu.TryGetValue(text, out var op)) return op;
+                return text;
+            });
+            Write(values.Concat([more ? "Да" : "Нет", incomplete ? "Да" : "Нет"]));
+        }
         return output.ToString();
     }
     internal static async Task<JsonObject> ReadAsync(NpgsqlConnection db, AdReportRequest request, CancellationToken ct,Sli.Server.Storage.EventReports.IEventReadService details,IConfiguration? config=null, ILogger? logger=null)

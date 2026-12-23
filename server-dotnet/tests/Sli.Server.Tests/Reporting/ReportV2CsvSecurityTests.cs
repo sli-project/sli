@@ -65,7 +65,7 @@ public sealed class ReportV2CsvSecurityTests
     private static void AssertSingleRow(string document, string[] header, string[] row)
     {
         using var parser = new TextFieldParser(new StringReader(document)) { TrimWhiteSpace = false };
-        parser.SetDelimiters(",");
+        parser.SetDelimiters(";");
         Assert.Equal(header, parser.ReadFields());
         Assert.Equal(row, parser.ReadFields());
         Assert.True(parser.EndOfData);

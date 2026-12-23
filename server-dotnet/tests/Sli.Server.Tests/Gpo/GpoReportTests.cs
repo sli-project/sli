@@ -732,9 +732,9 @@ public sealed class GpoReportTests
     }
     [Fact] public void Csv_uses_view_columns_labels_quotes_and_formula_defense()
     {
-        var columns=JsonNode.Parse("""[{"label":"Name","path":"name"},{"label":"Enabled","path":"enabled"}]""")!.AsArray();
-        string csv=GpoEndpoints.Csv(columns,[new JsonObject { ["name"]=" =formula,\"x\"",["enabled"]=true }]);
-        Assert.Equal("Name,Enabled\r\n\"' =formula,\"\"x\"\"\",True\r\n",csv);
+        var columns=JsonNode.Parse("""[{"label":"Name","path":"name"},{"label":"Enabled","path":"enabled"},{"label":"Updated","path":"updated_at_utc","kind":"datetime"}]""")!.AsArray();
+        string csv=GpoEndpoints.Csv(columns,[new JsonObject { ["name"]=" =formula,\"x\"",["enabled"]=true,["updated_at_utc"]="2026-11-01T12:00:00Z" }],timezone:"Asia/Novosibirsk");
+        Assert.Equal("Name;Enabled;Updated\r\n\"' =formula,\"\"x\"\"\";Да;01.11.2026 19:00:00\r\n",csv);
     }
     [Fact] public async Task History_unavailability_is_error_and_keeps_period_not_false_empty()
     {

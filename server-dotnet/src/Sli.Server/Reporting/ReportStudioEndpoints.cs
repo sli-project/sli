@@ -172,8 +172,8 @@ public static class ReportStudioEndpoints
         DomainHttp.ApplyHeaders(context);
         var rows = data.Array("items"); var fields = data.Array("fields").OfType<JsonObject>().ToArray();
         var csv = new StringBuilder();
-        csv.AppendJoin(',', fields.Select(f => Cell(JsonValue.Create(f.Text("label", f.Text("key")))))).Append("\r\n");
-        foreach (var row in rows) csv.AppendJoin(',', fields.Select(f => Cell(row?[f.Text("key")]))).Append("\r\n");
+        csv.AppendJoin(';', fields.Select(f => Cell(JsonValue.Create(f.Text("label", f.Text("key")))))).Append("\r\n");
+        foreach (var row in rows) csv.AppendJoin(';', fields.Select(f => Cell(row?[f.Text("key")]))).Append("\r\n");
         bool more = data.Flag("has_more"), truncated = more || (data["limits"]?.Number("total_count", -1) ?? -1) > rows.Count;
         string safe = Regex.Replace(key, "[^A-Za-z0-9._-]+", "-").Trim('-'); if (safe.Length == 0) safe = "report";
         string filename = $"sli-report-{safe}-" + (truncated ? $"INCOMPLETE-first-{rows.Count}-rows.csv" : $"complete-{rows.Count}-rows.csv");
@@ -187,8 +187,7 @@ public static class ReportStudioEndpoints
     private static string Cell(JsonNode? node)
     {
         string value = node is null ? "" : node is JsonObject or JsonArray ? node.ToJsonString(new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping })
-            : node is JsonValue v && v.TryGetValue<bool>(out bool b) ? b ? "True" : "False" : node.ToString();
-        if (value.TrimStart().StartsWith('=') || value.TrimStart().StartsWith('+') || value.TrimStart().StartsWith('-') || value.TrimStart().StartsWith('@')) value = "'" + value;
-        return value.IndexOfAny([',', '"', '\r', '\n']) >= 0 ? "\"" + value.Replace("\"", "\"\"") + "\"" : value;
+            : node is JsonValue v && v.TryGetValue<bool>(out bool b) ? b ? "Да" : "Нет" : node.ToString();
+        return Sli.Server.Reporting.V2.ReportCsv.QuoteCell(Sli.Server.Reporting.V2.ReportCsv.FormulaSafe(value), ';');
     }
 }

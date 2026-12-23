@@ -14,7 +14,7 @@ public sealed partial class BuiltinReportExports
         var data = await PersistenceData(c with { Action = "export", Paging = c.Paging with { Limit = c.Definition.MaxLimit } }, ct);
         var rows = data["collections"]!.AsObject().Objects("persistence_changes");
         var columns = c.Definition.Views.Single(v => v.Text("key") == "persistence-changes").Objects("columns");
-        return new(ReportCsv.FromColumns(columns, rows), rows.Length, data.Text("state") == "partial");
+        return new(ReportCsv.FromColumns(columns, rows, c.Paging.Timezone), rows.Length, data.Text("state") == "partial");
     }
     internal async Task<JsonObject> PersistenceData(ReportQueryContext c, CancellationToken ct)
     {

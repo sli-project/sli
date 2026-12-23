@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
 import type { ReportDefinitionDto } from "../../api/report-v2-types";
-import { createDateTimeFormatter } from "../../shared/date-time";
+import { createDateTimeFormatter, formatDateTime } from "../../shared/date-time";
 import { useEffectiveAccess, useTimeZone } from "../../app/App";
 import { ReportDenied } from "../../app/report-v2/ReportDenied";
 import { selectedDomain } from "../../app/domain-navigation";
@@ -612,29 +612,36 @@ export function WorkstationsReport({
     },
   ];
 
+  const postureCsvText = (key: PostureKey, posture?: FleetPostureRow) => {
+    if (!posture) return "";
+    const tone = postureGlyphTone(key, posture);
+    return t(`workstations.flagship.fleet.posture_state_${tone}`);
+  };
+
   const exportFleetCsv = () => {
     const header = [
       t("workstations.overview.station"),
-      "Domain",
+      t("workstations.overview.domain"),
       t("workstations.overview.os"),
-      t("workstations.flagship.fleet.col_ip_user"),
-      "Last user",
+      "IP",
+      t("workstations.flagship.threats.col_user"),
       t("reports.v2.ad.computers.v6.columns.last_logon_utc.label"),
-      "BL",
-      "DF",
-      "SB",
-      "FW",
-      "AC",
+      "BitLocker",
+      "Defender",
+      "Secure Boot",
+      "Брандмауэр",
+      "AppLocker",
       t("workstations.overview.agent"),
       t("workstations.overview.high_count"),
       t("workstations.flagship.fleet.col_folders_sw"),
     ];
-    const lines = [header.map(neutralizeCsvCell).join(",")];
+    const lines = [header.map(neutralizeCsvCell).join(";")];
     for (const row of filteredFleetRows) {
       const p = postureByStation.get(row.station_id);
       const os = stationOS(row.operating_system, row.operating_system_version);
       const foldersCnt = p ? p.folder_audit_count ?? p.audited_folders_count : "";
       const swCnt = p ? p.unwanted_sw_count ?? p.unwanted_software_count : "";
+      const lastLogon = row.last_logon_utc ? formatDateTime(row.last_logon_utc, timeZone, { withYear: true, seconds: true }) : "";
       lines.push(
         [
           row.display_name ?? row.host_name ?? row.station_id,
@@ -642,18 +649,18 @@ export function WorkstationsReport({
           [os.name, os.version].filter(Boolean).join(" "),
           p?.ip_address ?? "",
           p?.last_user ?? "",
-          row.last_logon_utc ?? "",
-          p?.bl ?? "",
-          p?.df ?? "",
-          p?.sb ?? "",
-          p?.fw ?? "",
-          p?.ac ?? "",
+          lastLogon,
+          postureCsvText("bitlocker", p),
+          postureCsvText("defender", p),
+          postureCsvText("secureboot", p),
+          postureCsvText("firewall", p),
+          postureCsvText("appcontrol", p),
           row.agent_version ?? "",
           row.high_count ?? "",
           p ? `${foldersCnt} / ${swCnt}` : "",
         ]
           .map(neutralizeCsvCell)
-          .join(","),
+          .join(";"),
       );
     }
     const csvContent = `\uFEFF${lines.join("\r\n")}`;

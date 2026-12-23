@@ -143,6 +143,7 @@ it("exports every filtered page using the same period and redaction as the table
   });
   expect(body).toContain("'=1+1");
   expect(body).toContain("second-user");
+  expect(body).toContain('";"');
   expect(body).not.toContain("synthetic-secret");
   await waitFor(() => expect(revoke).toHaveBeenCalled());
 });

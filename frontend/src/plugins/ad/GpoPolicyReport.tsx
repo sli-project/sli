@@ -5,6 +5,7 @@ import { Button, DataTable, DetailDrawer, FilterChip, FlagshipCard, ReportLayout
 import { formatNumber } from "../../shared/format";
 import { Icon } from "../../design-system/Icon";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
+import { useTimeZone } from "../../shared/time-zone";
 import "../../design-system/split-report.css";
 import { t } from "../../i18n";
 import { withReturnTo } from "../../app/report-v2/legacy";
@@ -52,6 +53,7 @@ export function GpoPolicyReport({ definition, search }: { definition: GpoDefinit
 
 function PolicyInventory({ definition, domain, initial }: { definition: GpoDefinition; domain: string; initial: URLSearchParams }) {
   const { formatDateTime } = useDateFormatters();
+  const { timeZone } = useTimeZone();
   const [tab, setTab] = useState<InventoryTab>(() => tabs.find((key) => key === initial.get("tab")) ?? "gpos");
   const [period, setPeriod] = useState<GpoPeriod>(() => periods.find((key) => key === initial.get("period")) ?? "30d");
   const [search, setSearch] = useState(initial.get("q") ?? "");
@@ -206,6 +208,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: GpoDefin
   exportParams.set("view", view);
   exportParams.set("sort", sortKeys[sort]);
   exportParams.set("direction", direction);
+  if (timeZone) exportParams.set("tz", timeZone === "browser" ? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC") : timeZone);
   if (search.trim()) exportParams.set("q", search.trim());
   const refresh = () => { void active.refetch(); if (tab === "gpos" && branches.isEnabled) void branches.refetch(); };
   const selected = rows.find((row) => row.guid === previewId && canOpen(row));

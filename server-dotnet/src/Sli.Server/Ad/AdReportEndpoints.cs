@@ -147,7 +147,7 @@ public static class AdReportEndpoints
     }
     private static async Task WriteCsvAsync(HttpContext c, JsonObject result, CancellationToken ct)
     {
-        byte[] body = [0xef, 0xbb, 0xbf, .. Encoding.UTF8.GetBytes(AdSecurity.Csv(result))];
+        byte[] body = [0xef, 0xbb, 0xbf, .. Encoding.UTF8.GetBytes(AdSecurity.Csv(result, c.Request.Query["timezone"].FirstOrDefault() ?? c.Request.Query["tz"].FirstOrDefault() ?? "UTC"))];
         int count = result["items"]!.AsArray().Count; bool more = result["has_more"]!.GetValue<bool>();
         c.Response.ContentType = "text/csv; charset=utf-8"; c.Response.ContentLength = body.Length;
         c.Response.Headers.ContentDisposition = $"attachment; filename=\"sli-security-events-{(more ? $"INCOMPLETE-first-{count}-rows" : $"complete-{count}-rows")}.csv\"";

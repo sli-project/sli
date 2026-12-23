@@ -159,8 +159,8 @@ public sealed partial class SecurityEventReportingTests
         Equal("""{"state":"partial","reason":"archive_unavailable"}""",Item(page,1)["archive_fields"]);
         Equal("""{"state":"observed","kind":"member_added"}""",Item(page,2)["change"]);
         Equal("""{"state":"observed","kind":"group_created"}""",Item(page,3)["change"]);
-        var csv = AdSecurity.Csv(page); Assert.Contains("caller_computer,change_state,change_kind",csv); Assert.Contains("'=CLIENT",csv);
-        Assert.Contains("# category_coverage=",csv); Assert.Contains("account_lock",csv);
+        var csv = AdSecurity.Csv(page, timezone: "Asia/Novosibirsk"); Assert.Contains("Компьютер-инициатор;Состояние изменения;Тип изменения",csv); Assert.Contains("'=CLIENT",csv);
+        Assert.DoesNotContain("# category_coverage=",csv);
     }
 
     [Fact]

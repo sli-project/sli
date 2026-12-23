@@ -177,7 +177,7 @@ public sealed class ReportV2DispatchTests
     [Fact]
     public async Task LegacyCsvExporterWithUnexpectedHeaderCannotExposeHiddenColumns()
     {
-        await using var h=await ReportFixture.Start(); h.Reader.Csv="Private,ID\r\nprivate-value,1\r\n";
+        await using var h=await ReportFixture.Start(); h.Reader.Csv="Private;ID\r\nprivate-value;1\r\n";
         using var r=await h.Client.GetAsync($"/api/v2/reports/{ReportFixture.Key}/export.csv",TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.Forbidden,r.StatusCode); Assert.DoesNotContain("private-value",await r.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
     }

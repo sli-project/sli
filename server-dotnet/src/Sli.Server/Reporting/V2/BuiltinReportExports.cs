@@ -43,7 +43,7 @@ public sealed partial class BuiltinReportExports(ReportRunner runner, IAccessFac
         }
         var columns = (raw["fields"] as JsonArray ?? []).OfType<JsonObject>().Select(f => new JsonObject { ["key"] = f["key"]!.DeepClone(), ["label"] = f["label"]?.DeepClone() ?? f["key"]!.DeepClone() });
         bool truncated = raw["has_more"]?.GetValue<bool>() == true || long.TryParse((raw["filtered_count"] ?? raw["limits"]?["total_count"])?.ToString(), out long total) && total > rows.Length;
-        return new(ReportCsv.FromColumns(columns, rows), rows.Length, truncated);
+        return new(ReportCsv.FromColumns(columns, rows, c.Paging.Timezone), rows.Length, truncated);
     }
     async Task<ReportExport> Security(ReportQueryContext c, CancellationToken ct)
     {
@@ -102,6 +102,6 @@ public sealed partial class BuiltinReportExports(ReportRunner runner, IAccessFac
         more |= rows.Count > 500;
         var payload = new JsonObject { ["items"] = new JsonArray(page.Select(r => (JsonNode)r).ToArray()), ["has_more"] = more,
             ["state"] = limited ? "partial" : available ? "available" : "not_collected", ["category_coverage"] = coverage };
-        return new(AdSecurity.Csv(payload), page.Length, more);
+        return new(AdSecurity.Csv(payload, c.Paging.Timezone), page.Length, more);
     }
 }
