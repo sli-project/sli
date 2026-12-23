@@ -10,6 +10,7 @@ using Sli.Server.Problems;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Tests.Agents;
 using Sli.Server.Tests.Problems;
+using Sli.Server.InstallationSetup;
 using Xunit;
 
 namespace Sli.Server.Tests.Reporting;
@@ -24,6 +25,54 @@ public sealed partial class SecurityProblemsV2Tests
     static ReportQueryContext Context(JsonObject? parameters = null, int limit = 50) => new(Definition, Access.Decision,
         new("session", 7, "admin"), parameters ?? new(), new(null, limit, "UTC", null, "desc", null), ReportScope.All,
         null, "view", _ => true, Access.Decision.Reports[0].Grants);
+    [Theory]
+    [InlineData(null, "write")]
+    [InlineData("semantic.qw.password-spray", "delete")]
+    [InlineData("semantic.qw.file-ransom", "read")]
+    public void RejectsInvalidFileChecks(string? rule, string check)
+    {
+        var context = Context(new() { ["rule_code"] = rule, ["file_check"] = check });
+        Assert.Throws<ReportRequestException>(() => SecurityProblemsReader.Input(context));
+    }
+
+    [Fact]
+    public void ModuleChecksDeclareTheirQueueSelectors()
+    {
+        foreach (var id in InstallationPackages.Bundled)
+        {
+            var descriptor = InstallationPackages.Contract($"plugin_settings_schema/{id}.settings.json");
+            var original = descriptor["rules"]!.AsArray();
+            var copy = original.DeepClone();
+            var rules = InstallationService.CheckRules(id, original);
+            foreach (var row in rules.OfType<JsonObject>())
+            {
+                var selector = InstallationService.Selector(id, row["rule_id"]!.ToString(), requireKnown: true);
+                Assert.True(row.ContainsKey("problem"));
+                Assert.Equal(selector?.RuleCode, row["problem"]?["rule_code"]?.ToString());
+            }
+            JsonNode? Problem(string key) => rules.Single(r => r!["rule_id"]!.ToString() == key)!["problem"];
+            if (id == "sli.ad")
+            {
+                Assert.Equal("semantic.qw.password-spray", Problem("live_spray")!["rule_code"]!.ToString());
+                Assert.Equal("semantic.qw.password-brute-force", Problem("live_brute")!["rule_code"]!.ToString());
+                Assert.Null(Problem("distributed_password_spray"));
+            }
+            if (id == "sli.file-audit")
+            {
+                Assert.Null(Problem("file-audit.mass-read"));
+                Assert.Equal("semantic.qw.file-acl-broad-write", Problem("file-audit.broad-write")!["rule_code"]!.ToString());
+                foreach (var check in new[] { "write", "delete" })
+                {
+                    var selector = Problem("file-audit.mass-" + check)!;
+                    Assert.Equal("semantic.qw.file-ransom", selector["rule_code"]!.ToString());
+                    Assert.Equal(check, selector["file_check"]!.ToString());
+                }
+            }
+            Assert.True(JsonNode.DeepEquals(original, copy));
+        }
+        Assert.Null(InstallationService.Selector("other", "file-audit.mass-write"));
+    }
+
     static long[] Ids(JsonObject page) => page["items"]!.AsArray().Select(r => r!["id"]!.GetValue<long>()).ToArray();
 
     [Theory]
