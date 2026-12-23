@@ -383,7 +383,8 @@ public sealed partial class ProblemRepository
                 args["search_rules"] = query.SearchRules;
                 args["sources"] = query.SearchSources;
                 matches.Add("findings.rule_code=any(@search_rules::text[])");
-                matches.Add("exists(select 1 from finding_entities e where e.finding_id=findings.id and e.display_name ilike @q and (@sources or e.entity_role not in ('source','source_host')))");
+                args["source_roles"] = ProblemPresentation.SourceRoles;
+                matches.Add("exists(select 1 from finding_entities e where e.finding_id=findings.id and e.display_name ilike @q and (@sources or e.entity_role <> all(@source_roles::text[])))");
                 matches.Add("""
                     exists(select 1 from finding_event_details337 e where e.finding_id=findings.id and (
                         concat_ws('\',nullif(e.subject_domain_name,'-'),e.subject_user_name) ilike @q

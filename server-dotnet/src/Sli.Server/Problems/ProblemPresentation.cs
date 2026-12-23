@@ -220,6 +220,24 @@ public static class ProblemPresentation
             new() { ["count"] = displayCount })["text"]);
     }
 
+    internal static readonly string[] SourceRoles = ["source", "source_host", "source_ip"];
+
+    internal static bool IsSourceComputer(JsonObject finding, string computer)
+    {
+        bool Matches(JsonNode? value)
+        {
+            string source = ProblemJson.Text(value).Trim();
+            if (source.Length == 0) return false;
+            if (computer.Equals(source, StringComparison.OrdinalIgnoreCase)) return true;
+            if (System.Net.IPAddress.TryParse(computer, out var address))
+                return System.Net.IPAddress.TryParse(source, out var other) && address.Equals(other);
+            return !System.Net.IPAddress.TryParse(source, out _) &&
+                computer.Split('.', 2)[0].Equals(source.Split('.', 2)[0], StringComparison.OrdinalIgnoreCase);
+        }
+        return Matches(finding["source"]) || ProblemJson.Array(finding["entities"]).OfType<JsonObject>()
+            .Any(e => SourceRoles.Contains(e.Text("entity_role")) && Matches(e["display_name"]));
+    }
+
     internal static JsonObject RuleParameters(JsonObject finding, ProblemAccess? access = null, string language = "")
     {
         var parameters = new JsonObject();
@@ -248,6 +266,8 @@ public static class ProblemPresentation
             if (parameters["computer"] is null && ProblemJson.Text(finding["rule_code"]).StartsWith("semantic.qw.agent-", StringComparison.Ordinal)) parameters["computer"] = Name(finding["target"]);
             if (technical && (IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])) || IsSigmaProcessFinding(ProblemJson.Text(finding["rule_code"]))))
                 parameters["computer"] ??= Name(finding["source"]);
+            if (!technical && parameters["computer"] is { } computer && IsSourceComputer(finding, computer.ToString()))
+                parameters["computer"] = null;
             parameters["host"] = parameters["computer"]?.DeepClone();
             if (CatalogDetection(ProblemJson.Text(finding["rule_code"])) || ProblemJson.Text(finding["rule_code"]) == "semantic.security.audit_controls_changed") {
                 var facts = finding["presentation_facts"];
@@ -265,7 +285,8 @@ public static class ProblemPresentation
                 if ((DomainHttp.SelectEnglish(language) ? En.Value : Ru.Value).ContainsKey(categoryCode))
                     parameters["category"] = Message(categoryCode, language)["text"]?.DeepClone();
                 parameters["account"] = null;
-                parameters["computer"] = Name(facts?["computer"]) ?? parameters["computer"]?.DeepClone();
+                if (Name(facts?["computer"]) is { } catalogComputer)
+                    parameters["computer"] = technical || !IsSourceComputer(finding, catalogComputer) ? catalogComputer : null;
             }
         }
         var source = finding["presentation_facts"]?["source"] ?? finding["source"];
@@ -592,7 +613,8 @@ public static class ProblemPresentation
                 break;
             case "semantic.qw.agent-tamper":
             case "semantic.qw.agent-silenced":
-                Add("computer", computer ?? Name(finding["target"]));
+                var agent = computer ?? Name(finding["target"]);
+                if (agent is not null && (technical || !IsSourceComputer(finding, agent))) Add("computer", agent);
                 Add("actor", actor);
                 if (source == computer) source = null;
                 break;
@@ -740,7 +762,7 @@ public static class ProblemPresentation
         var entities = ProblemJson.Array(finding["entities"]).OfType<JsonObject>();
         if (!access.Fields("identity_basic", "technical"))
         {
-            static bool Visible(JsonObject entity) => entity.Text("entity_role") is not ("source" or "source_host" or "source_ip");
+            static bool Visible(JsonObject entity) => !SourceRoles.Contains(entity.Text("entity_role"));
             entities = entities.Where(Visible);
             if (row["entities"] is JsonArray details)
                 row["entities"] = new JsonArray(details.OfType<JsonObject>().Where(Visible).Select(e => e.DeepClone()).ToArray());
