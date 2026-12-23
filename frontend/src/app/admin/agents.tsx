@@ -127,9 +127,10 @@ function agentCollectionState(
     const state = availability.since ? t("agents.silentSince", { date: formatDateTime(availability.since, timeZone, { withYear: false }) }) : t("agents.notConnected");
     return { state, action: t("systemStatus.action.agent") };
   }
+  const newerInventory = inventoryProvesNewerHeartbeat(agent, observed, setupCheckedAtUtc);
+  const staleOfflineObserved = newerInventory && Boolean(observed) && agentAvailability(observed!).state === "offline";
+  const effectiveSource = staleOfflineObserved ? undefined : source;
   if (availability.state === "silent") {
-    const newerInventory = inventoryProvesNewerHeartbeat(agent, observed, setupCheckedAtUtc);
-    const effectiveSource = newerInventory ? undefined : source;
     const state = availability.since ? t("systemStatus.source.silent", { name: agentHostName(agent),
       time: formatDateTime(availability.since, timeZone, { withYear: false }) }) : effectiveSource?.state ?? t("agents.notConnected");
     return { state, action: effectiveSource?.action ?? t("systemStatus.action.agent") };
@@ -139,13 +140,11 @@ function agentCollectionState(
     return { state: t("agents.connectedWithoutCollection"), action: t("agents.enableCollection"),
       href: role ? `/app/admin/plugins/${rolePlugins[role]}` : "/app/plugins" };
   }
-  const newerInventory = inventoryProvesNewerHeartbeat(agent, observed, setupCheckedAtUtc);
-  const effectiveSource = newerInventory ? undefined : source;
   if (effectiveSource?.href) return { state: effectiveSource.state, action: effectiveSource.action };
   if (agent.collection_policy && agent.collection_policy.state !== "active") {
     return { state: t("collectionDiagnosis.paused"), action: t("collectionDiagnosis.resume") };
   }
-  const useObserved = Boolean(observed) && !newerInventory;
+  const useObserved = Boolean(observed) && !staleOfflineObserved;
   const issue = effectiveSource ? null : collectionDiagnosis(
     useObserved ? observed! : agent,
     timeZone,

@@ -1435,3 +1435,43 @@ it("transitions an open card automatically via 15s polling without manual invali
   await waitFor(() => expect(drawer.getByText(t("agents.online"))).toBeTruthy());
 });
 
+it("keeps active import_overdue error visible on list and card even when inventory heartbeat is newer than setup", async () => {
+  const setupTime = "2026-12-23T08:19:00.000Z";
+  const overdueAgent: AgentItem = {
+    ...agent,
+    host_name: "OVERDUE-PC",
+    last_seen: "2026-12-23T08:19:10.000Z",
+    last_packet_at: "2026-12-23T08:19:10.000Z",
+    checked_at_utc: "2026-12-23T08:19:15.000Z",
+    policy_revision: 2,
+    applied_policy_revision: 2,
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],
+    collection_policy: {
+      state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864, manage_windows_audit: false,
+    },
+  };
+  const health: AgentCollectionHealth = {
+    state: "partial",
+    checked_at_utc: setupTime,
+    active_agents: 1,
+    current_agents: 0,
+    completeness: { state: "not_assessed" },
+    items: [{
+      id: overdueAgent.id, host_id: overdueAgent.host_id, name: "OVERDUE-PC", domains: ["example.test"], state: "error",
+      connection: "online", last_seen: "2026-12-23T08:18:50.000Z", last_packet_at: "2026-12-23T08:18:50.000Z", href: "/app/agents/" + overdueAgent.id,
+      policy_revision: 2, applied_policy_revision: 2, collection_interval_seconds: 60,
+      modules: [{ module_id: "sli.windows.ad-dc", channels: [{ channel: "Security", state: "error", last_packet_at: "2026-12-23T08:18:50.000Z", last_import_at: "2026-12-23T08:00:00.000Z", import_lag_seconds: 1130, budget_seconds: 300, failure_reason: "import_overdue", issue_since_utc: "2026-12-23T08:05:00.000Z" }] }],
+    }],
+  };
+  state.list.mockResolvedValue({ items: [overdueAgent] });
+  state.setupStatus.mockResolvedValue({ agent_collection: health });
+  mount();
+  const row = (await screen.findByText("OVERDUE-PC")).closest("tr")!;
+  expect(row.textContent).not.toContain(t("agents.working"));
+  expect(row.textContent).toContain(t("systemStatus.source.importError", { name: "OVERDUE-PC" }));
+  fireEvent.click(row);
+  const drawer = await screen.findByRole("dialog", { name: "OVERDUE-PC" });
+  expect(drawer.textContent).toContain(t("systemStatus.source.importError", { name: "OVERDUE-PC" }));
+  expect([...drawer.querySelectorAll("p")].some((el) => el.textContent?.includes(t("agents.working")))).toBe(false);
+});
+
