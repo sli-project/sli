@@ -283,7 +283,7 @@ public sealed class AuditChangePostgresTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 722);
+        await fixture.StartAsync(ct, throughVersion: 720);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         await PostCollectionPostgres.Sql(owner, """
             with old as (

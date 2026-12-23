@@ -3,7 +3,7 @@ set local lock_timeout='5s';
 select pg_advisory_xact_lock(hashtext('sli_audit_change723'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=722 and name='file_ransom_check')
+       or not exists(select 1 from public.schema_migrations where version=720 and name='file_outside_hours')
        or exists(select 1 from public.schema_migrations where version>=723) then
         raise exception 'audit_change723_preflight' using errcode='55000';
     end if;
