@@ -139,8 +139,8 @@ internal static class NotificationAlert
             await using var audit = new NpgsqlCommand("select public.notification_audit723(@job,@lease)", db, tx);
             audit.Parameters.AddWithValue("job", job.Id);
             audit.Parameters.AddWithValue("lease", job.Lease);
-            if (await audit.ExecuteScalarAsync(ct) is string settings)
-                finding["presentation_facts"] = new JsonObject { ["audit_settings"] = JsonNode.Parse(settings) };
+            if (await audit.ExecuteScalarAsync(ct) is string factsJson)
+                finding["presentation_facts"] = JsonNode.Parse(factsJson);
         }
         if (ProblemPresentation.IsSigmaProcessFinding(rule))
         {

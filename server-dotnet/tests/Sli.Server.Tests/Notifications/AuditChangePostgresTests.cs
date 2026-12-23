@@ -142,6 +142,48 @@ public sealed class AuditChangePostgresTests
         }
         await txRead.CommitAsync(ct);
 
+        async Task CheckActors(string first, string second, string? expected)
+        {
+            await using var tx = await owner.BeginTransactionAsync(ct);
+            await using var change = new NpgsqlCommand("""
+                update finding_event_copies337 set method=jsonb_set(method,'{$principals}',
+                    case when time_created_utc=@at then @first::jsonb else @second::jsonb end)
+                where event_kind=4719
+                """, owner, tx);
+            change.Parameters.AddWithValue("at", at);
+            change.Parameters.AddWithValue("first", first);
+            change.Parameters.AddWithValue("second", second);
+            await change.ExecuteNonQueryAsync(ct);
+            await using var query = new NpgsqlCommand("select to_jsonb(w) from (" +
+                ProblemRepository.DetectionChangePresentationSql + ") w", owner, tx);
+            query.Parameters.AddWithValue("ids", new[] { finding.Number("id") });
+            var witness = JsonNode.Parse((string)(await query.ExecuteScalarAsync(ct))!)!.AsObject();
+            var row = finding.DeepClone().AsObject();
+            row["actor"] = "old-actor";
+            ProblemRepository.AttachDetectionPresentation([row], [witness]);
+            var queue = ProblemPresentation.Finding(row, access, "en", queue: true);
+            Assert.Equal(expected, queue["actor_text"]?.ToString());
+            var (alert, _, _) = await NotificationAlert.LoadAsync(owner, tx, job, access, ct);
+            Assert.Equal("Actor=" + expected, NotificationMessage.Format(job, "https://sli.example.test", alert,
+                access, "en", zone, "Actor={initiator}"));
+            foreach (var item in new[] { row, alert })
+            {
+                var what = ProblemPresentation.RuleMessage(item, "what", "en", access)["text"]!.ToString();
+                Assert.Contains("Logon, Logoff", what);
+                Assert.DoesNotContain("old-actor", what);
+                if (expected is null) Assert.DoesNotContain("operator", what, StringComparison.OrdinalIgnoreCase);
+                else Assert.Contains(expected, what);
+            }
+            await tx.RollbackAsync(ct);
+        }
+        const string alice = """{"SubjectUserName":"operator","SubjectDomainName":"EXAMPLE","SubjectUserSid":"S-1-5-21-100000001-200000002-300000003-1001"}""";
+        await CheckActors(alice, alice.Replace("1001", "1002"), null);
+        await CheckActors(alice, alice, @"EXAMPLE\operator");
+        await CheckActors(alice, "{}", @"EXAMPLE\operator");
+        await CheckActors("""{"SubjectUserName":"OPERATOR","SubjectDomainName":"example"}""",
+            """{"SubjectUserName":"operator","SubjectDomainName":"EXAMPLE"}""", @"EXAMPLE\operator");
+        await CheckActors("""{"SubjectUserName":"operator"}""", """{"SubjectUserName":"operator2"}""", null);
+
         async Task Publish(int expected)
         {
             int jobs = 0;
@@ -219,7 +261,8 @@ public sealed class AuditChangePostgresTests
     [InlineData(true)]
     [InlineData(false)]
     [InlineData(true, true)]
-    public async Task Mixed_flags_still_disable_and_a_separate_enable_is_not_hidden(bool canonicalFirst, bool reset = false)
+    [InlineData(true, false, true)]
+    public async Task Mixed_flags_still_disable_and_a_separate_enable_is_not_hidden(bool canonicalFirst, bool reset = false, bool rollback = false)
     {
         var ct = TestContext.Current.CancellationToken;
         using var environment = new SemanticProducerPostgresTests.Admission();
@@ -256,11 +299,24 @@ public sealed class AuditChangePostgresTests
             insert.Parameters.AddWithValue("hash", Convert.FromHexString(SemanticJson.Hash(definition)));
             await insert.ExecuteNonQueryAsync(ct);
         }
+        if (rollback)
+        {
+            await fixture.RollbackAfterAsync(722, ct);
+            await using var report = new NpgsqlCommand("""
+                update sli_agents set windows_audit=jsonb_build_object('families',jsonb_build_object(
+                    'domain_controller',jsonb_build_object('required',jsonb_build_array(jsonb_build_object(
+                    'guid','0cce9215-69ae-11d9-bed3-505054503030','enabled_at',@at,'state','ok','actual_success',true)))))
+                where id=@agent
+                """, owner);
+            report.Parameters.AddWithValue("at", at);
+            report.Parameters.AddWithValue("agent", agent);
+            await report.ExecuteNonQueryAsync(ct);
+        }
         // Translate the fixed incident to the fixture's live delivery horizon.
         var enabled = new TimeOnly(15, 2, 15);
         var disabled = new TimeOnly(15, 7, 14);
         var enabledAt = at - (disabled - enabled);
-        string[] flags = reset
+        string[] flags = rollback ? ["%%8449", "%%8451"] : reset
             ? Enumerable.Range(0, 16).Select(i => i < 8
                 ? i % 2 == 0 ? "%%8449" : "%%8449, %%8451"
                 : i % 2 == 0 ? "%%8448" : "%%8448, %%8450").ToArray()
@@ -276,7 +332,7 @@ public sealed class AuditChangePostgresTests
             };
             var input = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
                 registered: (agent, agent, 900001, 1), packetId: Guid.NewGuid(), sequence: i+1, firstRecordId: i+1,
-                eventKinds: [4719], nativeFields: fields, occurredAt: reset
+                eventKinds: [4719], nativeFields: fields, occurredAt: rollback ? at.AddSeconds(i) : reset
                     ? (i < 8 ? enabledAt : at).AddTicks(i % 8 * 60)
                     : i == 0 ? enabledAt : at.AddSeconds(i));
             await ShortEventAdmissionPostgresTests.WriteAsync(fixture, input, ct);
@@ -298,6 +354,16 @@ public sealed class AuditChangePostgresTests
             Assert.Equal(0, (await production.ProcessRisk(worker, ct)).Number("failed"));
         }
         if (canonicalFirst) await Canonical();
+        if (rollback)
+        {
+            await using var check = new NpgsqlCommand("""
+                select array_agg(c.fields->>'AuditPolicyChanges') from findings f
+                join finding_event_copies337 c on c.finding_id=f.id
+                where f.rule_code='semantic.security.audit_controls_changed'
+                """, owner);
+            Assert.Equal(new[] { "%%8451" }, Assert.IsType<string[]>(await check.ExecuteScalarAsync(ct)));
+            return;
+        }
         await using (var tx = await worker.BeginTransactionAsync(ct))
         {
             var sql = new DetectionSql(worker, tx);

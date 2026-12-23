@@ -219,11 +219,15 @@ public sealed class ProblemRepeatNotificationPostgresTests
 
     private static async Task CheckLateBridge(NpgsqlConnection owner, DateTimeOffset firstAt, CancellationToken ct)
     {
-        foreach (string first in new[] { "retry", "accepted", "pending", "sending" })
+        foreach (var (first, second, keepBoth) in new[] {
+            ("retry", "retry", false), ("accepted", "retry", false), ("pending", "retry", false),
+            ("sending", "retry", false), ("failed", "retry", true), ("blocked", "pending", true),
+            ("failed", "failed", true)
+        })
         {
             await using var tx = await owner.BeginTransactionAsync(ct);
             await using var setup = new NpgsqlCommand("""
-                update notification_outbox set state=case when evidence_at=@stamp then @state else 'retry' end,
+                update notification_outbox set state=case when evidence_at=@stamp then @state else @second end,
                     result_code=case when evidence_at=@stamp and @state='accepted' then 'accepted' end,
                     lease_token=case when evidence_at=@stamp and @state='sending' then gen_random_uuid() end,
                     lease_until=case when evidence_at=@stamp and @state='sending' then now()+interval '5 minutes' end;
@@ -235,6 +239,7 @@ public sealed class ProblemRepeatNotificationPostgresTests
                 """, owner, tx);
             setup.Parameters.AddWithValue("stamp", firstAt);
             setup.Parameters.AddWithValue("state", first);
+            setup.Parameters.AddWithValue("second", second);
             Assert.Equal(5, await setup.ExecuteNonQueryAsync(ct));
             await using var join = new NpgsqlCommand("""
                 select audit_join723(id,$1) from findings where rule_code='semantic.qw.audit-disabled'
@@ -242,10 +247,13 @@ public sealed class ProblemRepeatNotificationPostgresTests
             join.Parameters.AddWithValue(firstAt.AddSeconds(15));
             Assert.Equal(true, await join.ExecuteScalarAsync(ct));
             await using var jobs = new NpgsqlCommand("""
-                select array_agg(channel||':'||state order by channel) from notification_outbox
+                select array_agg(channel||':'||state order by channel,evidence_at) from notification_outbox
                 where state<>'cancelled' and (state<>'sending' or lease_token is not null and lease_until>now())
                 """, owner, tx);
-            Assert.Equal(new[] { $"smtp:{first}", $"telegram:{first}" },
+            string[] expected = keepBoth
+                ? [$"smtp:{first}", $"smtp:{second}", $"telegram:{first}", $"telegram:{second}"]
+                : [$"smtp:{first}", $"telegram:{first}"];
+            Assert.Equal(expected,
                 Assert.IsType<string[]>(await jobs.ExecuteScalarAsync(ct)));
             await tx.RollbackAsync(ct);
         }

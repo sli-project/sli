@@ -611,7 +611,8 @@ public static class ProblemPresentation
             long count = ProblemJson.Long(value);
             if (count > 0) Add(key, count.ToString(CultureInfo.InvariantCulture));
         }
-        string? actor = Name(parameters["actor"]) ?? Name(facts?["actor"]) ?? Name(finding["actor"]);
+        string? actor = rule == "semantic.qw.audit-disabled" && facts?["audit_settings"] is JsonArray
+            ? Name(parameters["actor"]) : Name(parameters["actor"]) ?? Name(facts?["actor"]) ?? Name(finding["actor"]);
         string? computer = Name(parameters["computer"]);
         string? source = technical ? Name(parameters["source"]) ?? computer : null;
         if (technical && parameters["workstation"] is not null)
@@ -716,6 +717,11 @@ public static class ProblemPresentation
             ["rule_name"] = KnownRuleName(rule, language),
             ["actor_text"] = actor is not null ? M("security.problems.identity.name", new() { ["name"] = actor["label"]?.DeepClone() }) : Principal(actorRaw, hideSid: true) ?? RuleParameters(finding, access)["actor"]?.DeepClone(),
             ["wording_limitation"] = null };
+        if (rule == "semantic.qw.audit-disabled" && finding["presentation_facts"]?["audit_settings"] is JsonArray)
+        {
+            fields["actor_text"] = RuleParameters(finding, access, language)["actor"]?.DeepClone();
+            row["actor"] = fields["actor_text"]?.DeepClone();
+        }
         if (rule == "semantic.qw.file-ransom" && access.Fields("identity_basic") &&
             finding["file_ransom_facts"]?["actor"] is { } fileActor)
             fields["actor_text"] = fileActor.DeepClone();

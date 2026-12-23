@@ -58,7 +58,7 @@ grant execute on function public.audit_removed723(bigint,timestamptz) to adlog_s
 -- A gap greater than the policy application window starts a new change.
 -- The queue uses the latest change. A leased delivery selects its own change.
 create function public.audit_change723(fid bigint,anchor_at timestamptz)
-returns table(first_at timestamptz,last_at timestamptz,settings jsonb)
+returns table(first_at timestamptz,last_at timestamptz,settings jsonb,change_actor text)
 language sql stable set search_path=pg_catalog,pg_temp as $$
     -- The primary key starts with (finding_id,time_created_utc). Seek one
     -- distinct timestamp per step, then include all ties in the bounded read.
@@ -85,12 +85,22 @@ language sql stable set search_path=pg_catalog,pg_temp as $$
               and time_created_utc>e.t and time_created_utc<=e.t+interval '15 seconds'
             order by time_created_utc limit 1
         ) n
+    ), members as (
+        select time_created_utc,event_id,fields,
+            nullif(nullif(nullif(btrim(method#>>'{$principals,SubjectUserSid}'),''),'-'),'—') as sid,
+            nullif(nullif(nullif(btrim(method#>>'{$principals,SubjectDomainName}'),''),'-'),'—') as domain_name,
+            nullif(nullif(nullif(btrim(method#>>'{$principals,SubjectUserName}'),''),'-'),'—') as user_name
+        from public.finding_event_copies337
+        where finding_id=fid and event_kind=4719 and evidence_role='semantic_scenario'
+          and time_created_utc between (select min(t) from earlier) and (select max(t) from later)
     )
     select min(time_created_utc),max(time_created_utc),jsonb_agg(distinct jsonb_build_object(
-        'guid',lower(btrim(fields->>'SubcategoryGuid','{} ')),'category',fields->>'CategoryId'))
-    from public.finding_event_copies337
-    where finding_id=fid and event_kind=4719 and evidence_role='semantic_scenario'
-      and time_created_utc between (select min(t) from earlier) and (select max(t) from later)
+        'guid',lower(btrim(fields->>'SubcategoryGuid','{} ')),'category',fields->>'CategoryId')),
+        case when count(distinct case when sid is not null then jsonb_build_array(lower(sid))
+            when user_name is not null then jsonb_build_array(lower(domain_name),lower(user_name)) end)=1
+        then (array_agg(left(concat_ws('\',domain_name,user_name),512) order by time_created_utc desc,event_id desc)
+            filter(where user_name is not null))[1] end
+    from members
     having max(time_created_utc)>=coalesce(anchor_at,'-infinity'::timestamptz)
 $$;
 revoke all on function public.audit_change723(bigint,timestamptz) from public;
@@ -98,7 +108,8 @@ grant execute on function public.audit_change723(bigint,timestamptz) to adlog_us
 
 create function public.notification_audit723(job uuid,lease uuid)
 returns jsonb language sql stable security definer set search_path=pg_catalog,pg_temp as $$
-    select a.settings from public.notification_alert_finding(job,lease) brief
+    select jsonb_build_object('audit_settings',a.settings,'actor',a.change_actor)
+    from public.notification_alert_finding(job,lease) brief
     join public.notification_outbox j on j.id=job
     cross join lateral public.audit_change723((brief->>'id')::bigint,j.evidence_at) a
     where brief->>'rule_code'='semantic.qw.audit-disabled'
@@ -130,7 +141,9 @@ begin
               and (j.row_json->>'severity_raised')::boolean is not true and j.object_kind='semantic_finding'
         ), ranked as (
             select id,row_number() over(partition by channel,recipient_user_id,rule_stage
-                order by state in ('pending','retry'),created_at,id) as position from intents
+                order by case when state in ('accepted','sending','delivery_unknown') then 0
+                              when state in ('pending','retry') then 1
+                              else 2 end,created_at,id) as position from intents
         ), duplicates as (select id from ranked where position>1),
         parked as (delete from public.notification_deferred560 where id in(select id from duplicates))
         update public.notification_outbox set state='cancelled',updated_at=clock_timestamp()
