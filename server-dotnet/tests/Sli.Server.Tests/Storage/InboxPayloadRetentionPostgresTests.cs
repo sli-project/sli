@@ -18,11 +18,11 @@ namespace Sli.Server.Tests.Storage;
 public sealed class InboxPayloadRetentionPostgresTests
 {
     static string Packet(int n) => $"00000000-0000-4000-8000-{n:000000000000}";
-    static NpgsqlDataSource Deletion(SqlPostgresFixture fixture) => NpgsqlDataSource.Create(
+    internal static NpgsqlDataSource Deletion(SqlPostgresFixture fixture) => NpgsqlDataSource.Create(
         new NpgsqlConnectionStringBuilder(fixture.Dsn("sli_storage_lifecycle_delete_login")) {
             Options = "-c role=adlog_storage_lifecycle_delete", CommandTimeout = 0 }.ConnectionString);
 
-    static async Task Seed(NpgsqlConnection db, int count, int days, CancellationToken ct, string module = "sli.windows.ad-dc", bool singleStream = false)
+    internal static async Task Seed(NpgsqlConnection db, int count, int days, CancellationToken ct, string module = "sli.windows.ad-dc", bool singleStream = false)
     {
         await using var command = new NpgsqlCommand("""
             insert into sli_agents(id,host_id,key_fingerprint,status)
@@ -296,12 +296,12 @@ public sealed class InboxPayloadRetentionPostgresTests
         var retention = new InboxRetention(deletion, state.Files);
         var result = await retention.RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 1000, ct);
         Assert.Equal("complete", result["status"]?.ToString());
-        Assert.Equal(3, LifecycleJson.Number(result, "payloads_cleared"));
+        Assert.Equal(2, LifecycleJson.Number(result, "payloads_cleared"));
         Assert.Equal(0, LifecycleJson.Number(result, "deleted_count"));
-        Assert.Equal(5, await Count(db, "packet is not null and event_rows is not null", ct));
+        Assert.Equal(6, await Count(db, "packet is not null and event_rows is not null", ct));
         Assert.Equal(8, await Count(db, "true", ct));
         Assert.Equal(0, await Count(db, "quota_payload_bytes is null or quota_payload_bytes<1024", ct));
-        Assert.Equal(1, LifecycleJson.Number(result["held_reasons"]!.AsObject(), "file_payload_pending"));
+        Assert.Equal(2, LifecycleJson.Number(result["held_reasons"]!.AsObject(), "file_payload_pending"));
         Assert.Equal(0, LifecycleJson.Number(await retention.RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 1000, ct), "payloads_cleared"));
 
         // The inbox's generated fields change with NULL packet. Readers must use
@@ -322,12 +322,12 @@ public sealed class InboxPayloadRetentionPostgresTests
         await PostCollectionPostgres.Sql(db, "delete from sli_plugin_file_audit.retention_holds", ct);
         Assert.Equal(1, LifecycleJson.Number(await retention.RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 1000, ct), "payloads_cleared"));
         await PostCollectionPostgres.Sql(db, "update sli_agent_packet_inbox set received_at=now()-interval '10 days',imported_at=case when imported_at is not null then now()-interval '10 days' end", ct);
-        Assert.Equal(4, LifecycleJson.Number(await retention.RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 1000, ct), "deleted_count"));
+        Assert.Equal(3, LifecycleJson.Number(await retention.RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 1000, ct), "deleted_count"));
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 
     [Fact]
-    public async Task Backlog_drains_in_committed_batches_skips_busy_rows_and_expires_retired_agents()
+    public async Task Backlog_drains_in_committed_batches_skips_busy_rows_and_preserves_unimported_retired_agents()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture(); await fixture.StartAsync(ct);
@@ -336,6 +336,10 @@ public sealed class InboxPayloadRetentionPostgresTests
         await PostCollectionPostgres.Sql(db, """
             update sli_agent_packet_inbox set imported_at=null where packet_id in (
               '00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000003');
+            update sli_agent_packet_inbox set module_disabled_at=now()-interval '9 days'
+              where packet_id='00000000-0000-4000-8000-000000000001';
+            insert into sli_plugin_file_audit.payload_expirations(packet_id,events,expired_at)
+              values('00000000-0000-4000-8000-000000000001','[]',now());
             insert into sli_agent_packet_quarantine(packet_id,reason_code,event_ordinal)
               values('00000000-0000-4000-8000-000000000004','source_event_allocation_hash_mismatch',0);
             """, ct);
@@ -362,11 +366,12 @@ public sealed class InboxPayloadRetentionPostgresTests
             Assert.NotEqual(after, next); after = next;
             afterReceived = DateTime.Parse(page["last_scanned_received_at"]!.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal);
         }
-        Assert.True(checkedWriter); Assert.True(batches>1); Assert.Equal(5997, deleted);
-        Assert.Equal(3, await Count(db, "true", ct));
+        Assert.True(checkedWriter); Assert.True(batches>1); Assert.Equal(5995, deleted);
+        Assert.Equal(3, await Count(db, "imported_at is null and packet is not null and event_rows is not null", ct));
+        Assert.Equal(5, await Count(db, "true", ct));
         await tx.RollbackAsync(ct);
         Assert.Equal(1, LifecycleJson.Number(await retention.RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 127, ct), "deleted_count"));
-        Assert.Equal(2, await Count(db, "true", ct));
+        Assert.Equal(4, await Count(db, "true", ct));
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 
@@ -442,7 +447,7 @@ public sealed class InboxPayloadRetentionPostgresTests
         await using (var flush = await deletion.OpenConnectionAsync(ct))
             await PostCollectionPostgres.Sql(flush, "select pg_stat_force_next_flush()", ct);
         await PostCollectionPostgres.Sql(db, "select pg_stat_clear_snapshot()", ct);
-        await using (var used = new NpgsqlCommand("select idx_scan>0 from pg_stat_user_indexes where indexrelname='sli_agent_inbox_received351'", db))
+        await using (var used = new NpgsqlCommand("select bool_or(idx_scan>0) from pg_stat_user_indexes where indexrelname in ('sli_agent_inbox_received351','inbox_cursor719')", db))
             Assert.Equal(true, await used.ExecuteScalarAsync(ct));
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
@@ -468,13 +473,227 @@ public sealed class InboxPayloadRetentionPostgresTests
         // Check the actual index-use counter rather than pinning an EXPLAIN tree.
         await PostCollectionPostgres.Sql(db, "select pg_stat_force_next_flush()", ct);
         await PostCollectionPostgres.Sql(db, "select pg_stat_clear_snapshot()", ct);
-        await using (var used = new NpgsqlCommand("select idx_scan>0 from pg_stat_user_indexes where indexrelname='sli_agent_inbox_received351'", db))
+        await using (var used = new NpgsqlCommand("select bool_or(idx_scan>0) from pg_stat_user_indexes where indexrelname in ('sli_agent_inbox_received351','inbox_cursor719')", db))
             Assert.Equal(true, await used.ExecuteScalarAsync(ct));
         await PostCollectionPostgres.Sql(db, "update sli_agent_packet_inbox set imported_at=null where packet_id in ('00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000003')", ct);
         using var state = new StorageLifecycleTests.State(); await using var deletion = Deletion(fixture);
         // Imported old packets no longer wait for a legacy copy cursor.
-        Assert.Equal(20, LifecycleJson.Number(await new InboxRetention(deletion, state.Files)
+        Assert.Equal(18, LifecycleJson.Number(await new InboxRetention(deletion, state.Files)
             .RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 20, ct), "deleted_count"));
+        Assert.Equal(2, await Count(db, "imported_at is null and packet is not null and event_rows is not null", ct));
         await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+    [Theory]
+    [InlineData("delete")]
+    [InlineData("clear")]
+    [InlineData("metadata")]
+    public async Task MutationMismatchRollsBackBatch(string operation)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await Seed(db, 3, 10, ct);
+        await PostCollectionPostgres.Sql(db, $@"
+            update sli_agent_receipts set module_id='sli.windows-eventlog',
+              envelope=jsonb_set(envelope,'{{module_id}}',to_jsonb('sli.windows-eventlog'::text)) where sequence=2;
+            update sli_agent_packet_inbox i set envelope=r.envelope,imported_at=now()
+              from sli_agent_receipts r where i.packet_id=r.packet_id and sequence>1;
+            create function suppress_change() returns trigger language plpgsql as $$
+            begin
+              if tg_op='DELETE' then
+                if '{operation}'='delete' then return null; end if;
+                return old;
+              end if;
+              if ('{operation}'='clear' and new.packet is null)
+                or ('{operation}'='metadata' and new.packet is not null) then return null; end if;
+              return new;
+            end $$;
+            create trigger suppress before update or delete on sli_agent_packet_inbox
+              for each row execute function suppress_change();", ct);
+        using var state = new StorageLifecycleTests.State();
+        await using var deletion = Deletion(fixture);
+        var retention = new InboxRetention(deletion, state.Files);
+        Task<JsonObject> Run() => retention.RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 1000, ct);
+        await Assert.ThrowsAsync<LifecycleBlocked>(Run);
+        Assert.Equal(3, await Count(db, "packet ? 'contract' and jsonb_array_length(event_rows)=1", ct));
+        await PostCollectionPostgres.Sql(db, "drop trigger suppress on sli_agent_packet_inbox", ct);
+        var retry = await Run();
+        Assert.Equal(1, LifecycleJson.Number(retry, "deleted_count"));
+        Assert.Equal(2, LifecycleJson.Number(retry, "payloads_cleared"));
+    }
+
+    [Fact(Explicit = true)]
+    public async Task FileInboxMigrationUpgradesRollsBackAndReapplies()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion:715);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await Seed(db, 0, 10, ct);
+        for (int first = 1; first <= 138316; first += 5000) {
+            await using var seed = new NpgsqlCommand("""
+            insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at)
+            select id,'sli.windows.ad-dc',n,gen_random_uuid(),repeat('a',64),
+              jsonb_build_object('agent_id',id,'module_id','sli.windows.ad-dc','policy_revision','1'),
+              '{"status":"committed"}',now()-interval '10 days'+n*interval '1 microsecond'
+            from sli_agents cross join generate_series(@start,@end) n where status='active';
+            insert into sli_agent_packet_inbox(packet_id,envelope,packet,event_rows,received_at)
+            select packet_id,envelope,'{"contract":"sli.collection-packet.v1"}','[]',received_at from sli_agent_receipts
+            where agent_id='10000000-0000-4000-8000-000000000001' and module_id='sli.windows.ad-dc'
+              and sequence between @start and @end;
+            """, db);
+            seed.Parameters.AddWithValue("start", first);
+            seed.Parameters.AddWithValue("end", Math.Min(138316, first+4999));
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+        string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/719_file_inbox_purge.sql");
+        var watch = Stopwatch.StartNew();
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        TestContext.Current.TestOutputHelper!.WriteLine($"719 with 138316 inbox rows: {watch.ElapsedMilliseconds} ms");
+        await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(migration, ".rollback.sql"), null, ct);
+        await fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(138316, await Count(db, "packet is not null", ct));
+    }
+    [Fact(Explicit = true)]
+    public async Task BoundedMixedInboxPlans()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion:402);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await Seed(db, 3000, 10, ct, singleStream:true);
+        await PostCollectionPostgres.Sql(db, """
+            update sli_agent_receipts set module_id='sli.windows-eventlog',
+                envelope=jsonb_set(envelope,'{module_id}','"sli.windows-eventlog"') where sequence%5=0;
+            update sli_agent_packet_inbox i set envelope=r.envelope,
+              imported_at=case when sequence%7=0 then null when sequence<=1000 then i.received_at else now() end
+            from sli_agent_receipts r where i.packet_id=r.packet_id;
+            update sli_agent_packet_inbox set packet=null,event_rows=null
+              where envelope->>'module_id'='sli.windows-eventlog' and imported_at is not null;
+            """, ct);
+        var file = await FileAuditConsumerDatabaseTests.ImportHistoricalAction(fixture, db, ct);
+        await fixture.Pg.ApplyMigrationsAsync(MigrationDirectory.Read(403).Select(m => m.Path), ct);
+        await PostCollectionPostgres.Sql(db, """
+            update sli_agent_packet_inbox set received_at=now()-interval '14 days',imported_at=now()-interval '12 days'
+            where envelope->>'module_id'='sli.file-audit' and imported_at is not null;
+            insert into sli_plugin_file_audit.observations
+            select repeat('b',64),agent_id,envelope->>'source_instance_id','scope','Security',
+              'Microsoft-Windows-Security-Auditing',envelope->>'generation',10,4663,1,now(),1,'ref',repeat('a',64)
+            from sli_agent_receipts where module_id='sli.file-audit';
+            """, ct);
+        using var state = new StorageLifecycleTests.State();
+        await using var deletion = Deletion(fixture);
+        await using var role = await deletion.OpenConnectionAsync(ct);
+        var cutoff = DateTime.UtcNow.AddDays(-7);
+        var results = new Dictionary<int, string>();
+        foreach (var history in new[] { 3000, 30000 }) {
+            await using var grow = new NpgsqlCommand("""
+                insert into sli_agent_receipts(agent_id,module_id,sequence,packet_id,envelope_sha256,envelope,receipt,received_at)
+                select id,'sli.windows-eventlog',3000+n,gen_random_uuid(),repeat('a',64),
+                  jsonb_build_object('agent_id',id,'module_id','sli.windows-eventlog'), '{"status":"committed"}',now()
+                from sli_agents cross join generate_series(@first,@last) n where id='10000000-0000-4000-8000-000000000001';
+                insert into sli_agent_packet_inbox(packet_id,envelope,packet,event_rows,received_at)
+                select packet_id,envelope,'{"contract":"sli.collection-packet.v1"}','[]',received_at
+                from sli_agent_receipts where sequence between 3000+@first and 3000+@last;
+                insert into sli_plugin_file_audit.observations
+                select md5(n::text)||md5(n::text),id,'other','scope','Security','Microsoft-Windows-Security-Auditing',
+                  '1',n,4663,1,now(),1,'ref',repeat('a',64)
+                from sli_agents cross join generate_series(@first,@last) n where id='10000000-0000-4000-8000-000000000001';
+                insert into sli_plugin_file_audit.actions
+                  (action_id,contract_version,agent_id,source_instance_id,collection_scope_id,observed_at,operation,projection_version)
+                select evidence_key,1,agent_id,source_instance_id,collection_scope_id,observed_at,'write',1
+                from sli_plugin_file_audit.observations where record_id between @first and @last;
+                insert into sli_plugin_file_audit.action_evidence(action_id,core_evidence_ref,evidence_key,role)
+                select evidence_key,core_evidence_ref,evidence_key,'primary' from sli_plugin_file_audit.observations
+                where record_id between @first and @last;
+                analyze sli_plugin_file_audit.action_evidence;
+                analyze sli_agent_packet_inbox;
+                analyze sli_agent_receipts;
+                analyze sli_agent_stream_receipts;
+                analyze sli_plugin_file_audit.observations;
+                """, db) { CommandTimeout = 0 };
+            grow.Parameters.AddWithValue("first", history == 3000 ? 1 : 3001);
+            grow.Parameters.AddWithValue("last", history);
+            await grow.ExecuteNonQueryAsync(ct);
+            for (int start = 1; start <= 2001; start += 1000) {
+                await using var explain = new NpgsqlCommand("explain (analyze,buffers,format json) " + InboxRetention.ShortPacketSql, role);
+                explain.Parameters.AddWithValue("page", Enumerable.Range(start, 999).Select(n => Guid.Parse(Packet(n))).Append(file.Id).ToArray());
+                explain.Parameters.AddWithValue("verified", new[] { file.Id });
+                explain.Parameters.AddWithValue("hashes", new[] { file.Digest });
+                explain.Parameters.AddWithValue("cutoff", cutoff);
+                var plan = JsonNode.Parse((string)(await explain.ExecuteScalarAsync(ct))!)![0]!;
+                var indexes = new HashSet<string>();
+                void Visit(JsonNode node)
+                {
+                    if (node["Index Name"] is {} index) indexes.Add(index.ToString());
+                    if (node["Node Type"]?.ToString()=="Seq Scan" && node["Relation Name"]?.ToString() is
+                        "sli_agent_packet_inbox" or "sli_agent_receipts" or "sli_agent_stream_receipts" or "observations" or "action_evidence")
+                        Assert.Equal("0", node["Actual Loops"]!.ToString());
+                    if (node["Plans"] is JsonArray children) foreach (var child in children) Visit(child!);
+                }
+                Visit(plan["Plan"]!);
+                TestContext.Current.TestOutputHelper!.WriteLine($"history={history} start={start} ms={plan["Execution Time"]} hits={plan["Plan"]!["Shared Hit Blocks"]} indexes={string.Join(',', indexes)}");
+                explain.CommandText = InboxRetention.ShortPacketSql;
+                await using var rows = await explain.ExecuteReaderAsync(ct);
+                var classifications = new List<string>();
+                while (await rows.ReadAsync(ct)) classifications.Add(rows.GetString(4));
+                Assert.Equal(1000, classifications.Count);
+                // The old file branch waited for a marker here. For the remaining
+                // rows, the latest imported AD receipt is 2999. Every seventh
+                // packet is pending and every fifth belongs to event log.
+                Assert.Equal("eligible", classifications[0]);
+                for (int n = start; n < start + 999; n++) {
+                    string expected = n % 7 == 0 ? "not_imported" : n <= 1000 ? "eligible"
+                        : n % 5 == 0 ? "payload_only" : n == 2999 ? "stream_metadata" : "eligible";
+                    Assert.Equal(expected, classifications[n - start + 1]);
+                }
+                var summary = string.Join(',', classifications);
+                if (history == 3000) results.Add(start, summary);
+                else Assert.Equal(results[start], summary);
+            }
+        }
+        var retention = new InboxRetention(deletion, state.Files);
+        Guid after = Guid.Empty;
+        DateTime? time = null;
+        for (int position = 0; position < 3; position++) {
+            var watch = Stopwatch.StartNew();
+            var batch = await retention.RunAsync(cutoff, after, 1000, ct, time);
+            TestContext.Current.TestOutputHelper!.WriteLine($"position={position} committed_ms={watch.Elapsed.TotalMilliseconds:F2}");
+            Assert.Equal(1000, LifecycleJson.Number(batch, "selected_count"));
+            after = Guid.Parse(batch["last_scanned_packet_id"]!.ToString());
+            time = DateTime.Parse(batch["last_scanned_received_at"]!.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal);
+        }
+        Assert.Equal(0, await Count(db, "envelope->>'module_id'='sli.file-audit'", ct));
+    }
+    [Fact]
+    public async Task EqualReceiptTimesRespectNullChannelsRevisionsAndInvalidSuccessors()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await Seed(db, 48, 1, ct, singleStream:true);
+        await PostCollectionPostgres.Sql(db, """
+            update sli_agent_receipts set received_at=now()-interval '1 day',
+              envelope=case sequence when 4 then (envelope-'channel') else envelope-'channel'-'policy_revision' end;
+            update sli_agent_packet_inbox i set envelope=r.envelope,
+              packet=case r.sequence when 3 then jsonb_set(packet,'{header,channel}','""') else packet#-'{header,channel}' end,
+              imported_at=case when r.sequence>6 then null else i.imported_at end
+              from sli_agent_receipts r where r.packet_id=i.packet_id;
+            insert into sli_agent_packet_quarantine(packet_id,reason_code,event_ordinal)
+              select packet_id,'source_event_allocation_hash_mismatch',0 from sli_agent_receipts where sequence=5;
+            update sli_agent_receipts set envelope='{}' where sequence=6;
+            """, ct);
+        using var state = new StorageLifecycleTests.State();
+        await using var deletion = Deletion(fixture);
+        var retention = new InboxRetention(deletion, state.Files);
+        var cutoff = DateTime.UtcNow.AddDays(-7);
+        var result = await retention.RunAsync(cutoff, Guid.Empty, 1000, ct);
+        Assert.Equal(1, LifecycleJson.Number(result, "deleted_count"));
+        Assert.Equal(0, await Count(db, $"packet_id='{Packet(1)}'", ct));
+        Assert.Equal(3, await Count(db, "event_rows='[]' and collection_read_error", ct));
+        Assert.Equal(44, await Count(db, "event_rows<>'[]' and packet ? 'contract'", ct));
+        Assert.Equal(0, LifecycleJson.Number(await retention.RunAsync(cutoff, Guid.Empty, 1000, ct), "deleted_count"));
     }
 }
