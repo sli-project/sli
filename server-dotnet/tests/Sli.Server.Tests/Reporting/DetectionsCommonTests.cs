@@ -33,6 +33,44 @@ public sealed class DetectionsCommonTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Local_admin_queue_names_the_station_once()
+    {
+        var finding = new JsonObject { ["rule_code"] = WorkstationLocalAdmin.Finding, ["target"] = "member.one",
+            ["actor"] = "operator.one", ["source"] = "WS-A", ["deferred_until"] = null };
+        foreach (var (language, computer) in new[] { ("en", "Computer"), ("ru", "Компьютер") })
+        {
+            var limited = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic"]);
+            var full = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+            Assert.DoesNotContain("WS-A", ProblemPresentation.Finding(finding, limited, language, queue: true).ToJsonString());
+            var row = ProblemPresentation.Finding(finding, full, language, queue: true);
+            Assert.Equal("WS-A", row["queue_source"]!.ToString());
+            var fact = row["queue_fact"]!.ToString();
+            Assert.Contains(computer + ": WS-A", fact);
+            Assert.Single(Regex.Matches(fact, "WS-A"));
+        }
+    }
+
+    [Theory]
+    [InlineData("en", "Initiator")]
+    [InlineData("ru", "Инициатор")]
+    public void Local_admin_unknown_actor_requires_technical_access(string language, string label)
+    {
+        const string subjectUserSid = "S-1-5-21-100000001-200000002-300000003-1003";
+        var finding = new JsonObject { ["rule_code"] = WorkstationLocalAdmin.Finding, ["target"] = "member.one",
+            ["actor"] = subjectUserSid, ["source"] = "WS-A", ["deferred_until"] = null };
+        foreach (bool technical in new[] { true, false })
+        {
+            var access = ProblemLifecycleTests.Access("security.queue", fields: technical
+                ? ["security", "identity_basic", "technical"] : ["security", "identity_basic"]);
+            var row = ProblemPresentation.Finding(finding, access, language, queue: true, includeDescription: true);
+            string expected = technical ? subjectUserSid : "—";
+            Assert.Contains(expected, row["what_happened"]!.ToString());
+            Assert.Contains(label + ": " + expected, row["queue_fact"]!.ToString());
+            if (!technical) Assert.DoesNotContain(subjectUserSid, row.ToJsonString());
+        }
+    }
+
+    [Fact]
     public void FindingRuleCatalogHasRussianAndEnglishWording()
     {
         var scope = new PasswordScope("00000000-0000-0000-0000-000000000001", "sli.windows.ad-dc", "synthetic", "generation", "");

@@ -104,11 +104,47 @@ public sealed class WorkstationDetectionPostgresTests
     }
 
     [Fact]
+    public async Task Detached_head_cleanup_reads_only_a_bounded_page_of_the_station()
+    {
+        await WithStations(async (owner, send, _, ct) =>
+        {
+            await send("WS-A", [new(1, 1001, "operator")], null);
+            await Ws.Exec(owner, """
+                insert into workstation_pending724(scope,rule,event_id,at_utc,partition_oid,origin)
+                select scope,rule,9000000000+g,at_utc,partition_oid,origin
+                from workstation_pending724 cross join generate_series(1,20000) g;
+                -- Only the oldest ticket references a partition absent from pg_inherits.
+                update workstation_pending724 set partition_oid=0 where event_id<9000000000;
+                analyze workstation_pending724
+                """, ct);
+            await using var tx = await owner.BeginTransactionAsync(ct);
+            await Ws.Exec(owner, "set local session authorization sli_semantic_login; set local role adlog_semantic_worker", ct);
+            await using var explain = new NpgsqlCommand("""
+                explain (analyze, buffers, format json)
+                select * from default_detection_sources() where source#>>'{scope,plugin_id}'='sli.workstations'
+                """, owner);
+            var plan = System.Text.Json.Nodes.JsonNode.Parse((string)(await explain.ExecuteScalarAsync(ct))!)![0]!["Plan"]!;
+            Assert.Equal(0d, plan["Actual Rows"]!.GetValue<double>());
+            await Ws.Exec(owner, "reset role; reset session authorization", ct);
+            // EXPLAIN hides nested PL/pgSQL scans. Count sequential and index reads in this transaction.
+            var reads = Assert.IsType<long>(await Ws.Scalar(owner, """
+                select pg_stat_get_xact_tuples_returned('workstation_pending724'::regclass)
+                    + sum(pg_stat_get_xact_tuples_returned(indexrelid))::bigint
+                from pg_index where indrelid='workstation_pending724'::regclass
+                """, ct));
+            Assert.InRange(reads, 1L, 1L + 2 * 128);
+            Assert.Equal(true, await Ws.Scalar(owner, """
+                select count(*)=20000 and bool_and(partition_oid<>0) from workstation_pending724
+                """, ct));
+        });
+    }
+
+    [Fact]
     public async Task Real_backlog_serves_second_station_and_publishes_each_record_once()
     {
         await WithStations(async (owner, send, sweep, ct) =>
         {
-            await send("WS-A", Enumerable.Range(1,129).Select(i => new Addition(i, 1000+i, "first")).ToArray(), null);
+            await send("WS-A", Enumerable.Range(1,129).Select(i => new Addition(i, 1000+i, i == 129 ? null : "first")).ToArray(), null);
             Assert.Equal(129L, await Ws.Scalar(owner, "select count(*) from workstation_pending724", ct));
             await sweep(128);
             var last = await Ws.Scalar(owner, "select event_id from workstation_pending724", ct);
@@ -120,7 +156,8 @@ public sealed class WorkstationDetectionPostgresTests
                 select count(*)=130 and count(distinct c.event_id)=130 and count(distinct f.id)=130
                     and bool_and(f.evidence_count=1 and f.repeat_count=0)
                     and bool_or(c.event_id=@p0 and c.computer='WS-A')
-                    and bool_or(c.event_record_id=129 and c.computer='WS-A')
+                    and bool_or(c.event_record_id=129 and c.computer='WS-A'
+                        and f.actor='S-1-5-21-100000001-200000002-300000003-1003')
                     and bool_or(c.computer='WS-C' and f.actor='other')
                 from findings f join finding_event_copies337 c on c.finding_id=f.id
                 join semantic_finding_publications p on p.finding_id=f.id
@@ -129,7 +166,7 @@ public sealed class WorkstationDetectionPostgresTests
         });
     }
 
-    private sealed record Addition(int Record, int Member, string Actor, int Hour = 0);
+    private sealed record Addition(int Record, int Member, string? Actor, int Hour = 0);
     private delegate Task<(Guid Agent, Guid Host)> Send(string name, Addition[] rows, Guid? replacementSource, int firstPage = 0);
 
     private static async Task WithStations(Func<NpgsqlConnection, Send, Func<int, Task>, CancellationToken, Task> test)
@@ -205,7 +242,7 @@ public sealed class WorkstationDetectionPostgresTests
                 <EventID>4732</EventID><EventRecordID>{row.Record}</EventRecordID>
                 <TimeCreated SystemTime="{Iso8601.Format(now.AddHours(row.Hour-1))}"/>
                 <Channel>Security</Channel><Computer>{name}</Computer></System><EventData>
-                <Data Name="SubjectUserName">{row.Actor}</Data>
+                {(row.Actor is null ? "<Data Name=\"SubjectUserSid\">S-1-5-21-100000001-200000002-300000003-1003</Data>" : $"<Data Name=\"SubjectUserName\">{row.Actor}</Data>")}
                 <Data Name="MemberSid">S-1-5-21-100000001-200000002-300000003-{row.Member}</Data>
                 <Data Name="MemberName">member-{row.Record}</Data>
                 <Data Name="TargetSid">S-1-5-32-544</Data></EventData></Event>

@@ -258,6 +258,9 @@ public static class ProblemPresentation
             parameters["target"] = Name(finding["target"]);
             if (finding.Text("rule_code") == Semantic.Detections.WorkstationLocalAdmin.Finding)
             {
+                string actor = ProblemJson.Text(finding["actor"]);
+                if (parameters["actor"] is null && ProblemRepository.Sid(actor) is { } actorSid)
+                    parameters["actor"] = Name(finding["_queue_names"]?[actor]) ?? (technical ? actorSid : "—");
                 parameters["member"] = Name(finding["_queue_names"]?[finding["target"]?.ToString() ?? ""]) ??
                     Name(finding["target"]) ?? (technical ? ProblemRepository.Sid(finding["target"]?.ToString() ?? "") : null);
             }
@@ -606,8 +609,11 @@ public static class ProblemPresentation
         {
             case Semantic.Detections.WorkstationLocalAdmin.Finding:
                 Add("member", parameters["member"]?.ToString());
+                if (actor is null && identity && ProblemRepository.Sid(ProblemJson.Text(finding["actor"])) is { } actorSid)
+                    actor = technical ? actorSid : "—";
                 Add("actor", actor);
                 if (technical) Add("computer", computer);
+                source = null;
                 row["queue_participant"] = parameters["member"]?.DeepClone();
                 break;
             case "semantic.qw.dc-adws-client":
@@ -694,6 +700,9 @@ public static class ProblemPresentation
         }
         var row = ProblemJson.Pick(finding, FindingFields); var messages = new JsonObject();
         if (MultiAddressSpray(finding)) row["source"] = null;
+        if (finding.Text("rule_code") == Semantic.Detections.WorkstationLocalAdmin.Finding &&
+            !access.Fields("technical") && ProblemRepository.Sid(ProblemJson.Text(finding["actor"])) is not null)
+            row.Remove("actor");
         var identity = ProblemJson.Object(finding["identity_context"]); string actorRaw = ProblemJson.Text(finding["actor"]).Trim();
         var actor = identity["actor"] as JsonObject ?? identity["principals"]?[actorRaw] as JsonObject;
         string rule = ProblemJson.Text(finding["rule_code"]);

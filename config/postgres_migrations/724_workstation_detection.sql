@@ -23,6 +23,7 @@ create table public.workstation_pending724(
     partition_oid oid not null,origin jsonb not null, ticket bigint generated always as identity,
     primary key(scope,rule,event_id));
 create index workstation_page724 on public.workstation_pending724(scope,rule,ticket);
+create index workstation_cleanup724 on public.workstation_pending724(partition_oid,scope,origin);
 -- One scheduling row per scope, rotated independently of the size of its backlog.
 create table public.workstation_scopes724(scope jsonb primary key,turn bigint generated always as identity);
 create index workstation_turn724 on public.workstation_scopes724(turn);

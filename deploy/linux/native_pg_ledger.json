@@ -953,7 +953,7 @@
     "config/postgres_migrations/720_file_outside_hours.rollback.sql": "00071ecbd753804615960d9bff60d5ca8e65fce2b9270ef671eb7f31a3aea40c",
     "config/postgres_migrations/720_file_outside_hours.sql": "7e96a3953c60ab6c833a9537e61107ee73f9041e981e48587d229274d841267d",
     "config/postgres_migrations/724_workstation_detection.rollback.sql": "7dbca14cd03428e750dd30be6e8e7c7b5da694d912d2860d4c8e79f137d25f6b",
-    "config/postgres_migrations/724_workstation_detection.sql": "3c2b7c89da985a13f57196b8ad6726487f1a394ab75e59b82e5cbd7c26144537",
+    "config/postgres_migrations/724_workstation_detection.sql": "2231dd4d053341a084f9d561e603e155d7523152d94c221152fca3707ce6624b",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
