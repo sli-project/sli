@@ -1,3 +1,4 @@
+using Sli.Server.Storage.Lifecycle;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
@@ -72,6 +73,21 @@ public class FileAuditConsumerDatabaseTests
         seed.Parameters.AddWithValue("body",NpgsqlDbType.Jsonb,body.ToJsonString());seed.Parameters.AddWithValue("rows",NpgsqlDbType.Jsonb,rows.ToJsonString());
         await seed.ExecuteNonQueryAsync(ct);return(id,envelope,body,rows);
     }
+    internal static async Task<(Guid Id, string Digest)> ImportHistoricalAction(
+        SqlPostgresFixture fixture, NpgsqlConnection db, CancellationToken ct)
+    {
+        await Register(db, ct);
+        await Enable(db, ct);
+        var sample = await Seed(db, ct, "write", 4663);
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        await using var tx = await app.BeginTransactionAsync(ct);
+        var step = await FileAuditInboxConsumer.ProcessNextAsync(app, tx, null, ct);
+        Assert.True(step.Imported, step.PendingReason);
+        await tx.CommitAsync(ct);
+        return (sample.Id, Packets.Digest(sample.Envelope));
+    }
+
     private static async Task<long> Number(NpgsqlConnection db,string sql,CancellationToken ct)
     { await using var cmd=new NpgsqlCommand(sql,db);return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct)); }
     // The problem belongs to the domain of its server: the queue shows it there and nowhere else.
@@ -192,11 +208,13 @@ public class FileAuditConsumerDatabaseTests
     public Task Gap_marked_file_audit_packet_recovers_the_stream_and_imports_native_actions() =>
         VerifyFileStreamAsync(superseded: false);
 
-    [Fact]
-    public Task Superseded_empty_packet_and_queued_events_resume_under_the_verified_revision() =>
-        VerifyFileStreamAsync(superseded: true);
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Superseded_empty_packet_and_queued_events_resume_under_the_verified_revision(bool dedicated) =>
+        VerifyFileStreamAsync(superseded: true, dedicated);
 
-    private static async Task VerifyFileStreamAsync(bool superseded)
+    private static async Task VerifyFileStreamAsync(bool superseded, bool dedicated = false)
     {
         const string source = "files.example.test";
         var ct = TestContext.Current.CancellationToken;
@@ -332,12 +350,19 @@ public class FileAuditConsumerDatabaseTests
                 Assert.True(Receipt.IsDeliveryProof(packet.Envelope, receipt), receipt.ToJsonString());
                 Assert.True(queue.Acknowledge(packet, receipt));
                 await using var tx = await app.BeginTransactionAsync(ct);
-                var step = await AgentWorkstationInboxConsumer.ProcessNextAsync(app, tx, null, ct);
-                Assert.Equal(Guid.Parse(packet.Envelope.PacketId), step.PacketId);
-                Assert.True(step.Imported, step.PendingReason);
+                if (dedicated) {
+                    var step = await FileAuditInboxConsumer.ProcessNextAsync(app, tx, null, ct);
+                    Assert.Equal(Guid.Parse(packet.Envelope.PacketId), step.PacketId);
+                    Assert.True(step.Imported, step.PendingReason);
+                } else {
+                    var step = await AgentWorkstationInboxConsumer.ProcessNextAsync(app, tx, null, ct);
+                    Assert.Equal(Guid.Parse(packet.Envelope.PacketId), step.PacketId);
+                    Assert.True(step.Imported, step.PendingReason);
+                }
                 await tx.CommitAsync(ct);
             }
             Assert.Empty(queue.Pending());
+            await ExpiredFilePacketsDrainAutomatically(fixture, owner, ct, linked: 2);
             Assert.Equal(8, await Number(owner, "select count(*) from sli_plugin_file_audit.observations where event_id=4663", ct));
             Assert.Equal(8, await Number(owner, "select count(*) from sli_plugin_file_audit.actions where operation='write'", ct));
             return;
@@ -1938,8 +1963,10 @@ public class FileAuditConsumerDatabaseTests
                     ["required_masks"]=masks,["actual_masks"]=masks.DeepClone() }) };
         }
 
-    [Fact]
-    public async Task Signed_folded_packet_keeps_signature_identity_scope_and_duplicate_checks()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Signed_folded_packet_keeps_signature_identity_scope_and_duplicate_checks(bool dedicated)
     {
         var ct=TestContext.Current.CancellationToken;
         await using var fixture=new SqlPostgresFixture();await fixture.StartAsync(ct,throughVersion:402);
@@ -1976,6 +2003,15 @@ public class FileAuditConsumerDatabaseTests
             new AgentIngressDiagnostics(fixture.Pg.Root,NullLogger<AgentIngressDiagnostics>.Instance,clock));
         var identity=new AgentIdentity(Agent,AgentFileAuditValidatorTests.ActionHost,new string('a',64),"active");
         await using var app=new NpgsqlConnection(fixture.Dsn("adlog_user"));await app.OpenAsync(ct);
+        async Task<(bool Imported, string? PendingReason)> Import(NpgsqlTransaction tx)
+        {
+            if (dedicated) {
+                var file = await FileAuditInboxConsumer.ProcessNextAsync(app,tx,null,ct);
+                return (file.Imported, file.PendingReason);
+            }
+            var step = await AgentWorkstationInboxConsumer.ProcessNextAsync(app,tx,null,ct);
+            return (step.Imported, step.PendingReason);
+        }
         await using(var tx=await app.BeginTransactionAsync(ct)) {
             var changed=(JsonObject)signed.DeepClone();changed["payload"]!["records"]![0]!["payload"]!["count"]=8;
             await Assert.ThrowsAsync<ProtocolException>(()=>service.ReceiveAsync(app,tx,identity,cert,changed,ct));
@@ -1992,7 +2028,7 @@ public class FileAuditConsumerDatabaseTests
             await tx.CommitAsync(ct);
         }
         await using(var tx=await app.BeginTransactionAsync(ct)) {
-            var step=await AgentWorkstationInboxConsumer.ProcessNextAsync(app,tx,null,ct);
+            var step=await Import(tx);
             Assert.True(step.Imported,step.PendingReason+"\n"+(step.Imported?"":await fixture.Pg.DiagnosticsAsync(ct)));
             await tx.CommitAsync(ct);
         }
@@ -2017,7 +2053,7 @@ public class FileAuditConsumerDatabaseTests
         var signedGap=Packets.Make(new EcdsaPacketSigner(key),Agent.ToString(),2,gap,now).ToJson();
         await using(var tx=await app.BeginTransactionAsync(ct)) {
             Assert.Equal("committed",(await service.ReceiveAsync(app,tx,identity,cert,signedGap,ct))["status"]!.GetValue<string>());
-            var step=await AgentWorkstationInboxConsumer.ProcessNextAsync(app,tx,null,ct);
+            var step=await Import(tx);
             Assert.True(step.Imported,step.PendingReason);
             await tx.CommitAsync(ct);
         }
@@ -2027,6 +2063,7 @@ public class FileAuditConsumerDatabaseTests
         Assert.Equal(1,await Number(owner,"select count(*) from event_cold_facts where fields->>'operation'='delete'",ct));
         Assert.Equal(1,await Number(owner,"select count(*) from event_cold_facts where fields->>'operation'='permissions'",ct));
         Assert.Equal(7,await Number(owner,"select event_count from event_cold_daily",ct));
+        await ExpiredFilePacketsDrainAutomatically(fixture, owner, ct);
         Assert.Equal(0,await Number(owner,"select count(*) from file_action_projection389",ct));
         Assert.Equal(0,await Number(owner,"""
             select count(*) from unnest(array['adlog_user','adlog_storage_worker']) names(role_name)
@@ -2091,7 +2128,7 @@ public class FileAuditConsumerDatabaseTests
         await using var app=new NpgsqlConnection(fixture.Dsn("adlog_user"));await app.OpenAsync(ct);
         await using(var tx=await app.BeginTransactionAsync(ct)) {
             var step=await FileAuditInboxConsumer.ProcessNextAsync(app,tx,null,ct);
-            Assert.False(step.Imported);Assert.Equal("module_disabled",step.PendingReason);await tx.RollbackAsync(ct);
+            Assert.False(step.Imported);Assert.Equal("module_disabled",step.PendingReason);await tx.CommitAsync(ct);
         }
         Assert.Equal(0,await Number(owner,"select count(*) from event_hot",ct));
         await Enable(owner,ct);
@@ -2101,6 +2138,28 @@ public class FileAuditConsumerDatabaseTests
             var second=p["records"]![0]!.DeepClone();second["record_id"]=11;second["payload"]!["record_id"]=11;
             second["payload"]!["event_id"]=99999;p["records"]!.AsArray().Add(second);
         });
+        await PostCollectionPostgres.Sql(owner, """
+            update sli_agent_packet_inbox set received_at=now()-interval '12 days';
+            insert into sli_plugin_file_audit.payload_expirations(packet_id,events,expired_at)
+              select packet_id,'[]',now() from sli_agent_packet_inbox where module_disabled_at is not null;
+            create temp table originals as select packet_id,packet,event_rows from sli_agent_packet_inbox;
+            """, ct);
+        await using (var failed = await app.BeginTransactionAsync(ct)) {
+            var step = await FileAuditInboxConsumer.ProcessNextAsync(app, failed, null, ct);
+            Assert.Equal(invalid.Id, step.PacketId);
+            Assert.False(step.Imported);
+            await failed.CommitAsync(ct);
+        }
+        using var state = new StorageLifecycleTests.State();
+        await using var deletion = InboxPayloadRetentionPostgresTests.Deletion(fixture);
+        var result = await new InboxRetention(deletion, state.Files).RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 1000, ct);
+        Assert.Equal(0, LifecycleJson.Number(result, "deleted_count"));
+        Assert.Equal(0, LifecycleJson.Number(result, "payloads_cleared"));
+        Assert.Equal(2, await Number(owner, """
+            select count(*) from originals o join sli_agent_packet_inbox i using(packet_id)
+            where i.packet=o.packet and i.event_rows=o.event_rows and i.imported_at is null
+            """, ct));
+        Assert.Equal(1, await Number(owner, "select count(*) from sli_plugin_file_audit.payload_expirations", ct));
         var invalidError=await Assert.ThrowsAsync<PostgresException>(()=>Write(app,invalid.Id,invalid.Rows,ct));
         Assert.Equal("file_action_kind_invalid",invalidError.MessageText);
         JsonArray reordered=new(invalid.Rows.Reverse().Select(row=>row!.DeepClone()).ToArray());
@@ -2190,5 +2249,143 @@ public class FileAuditConsumerDatabaseTests
         await fixture.Pg.ApplyFileAsync(migration,null,ct);
         Assert.Equal(combined,await ReadShortEventAttestation());
         Assert.Equal(1,await Number(db,"select count(*) from event_cold_facts",ct));
+    }
+    static async Task ExpiredFilePacketsDrainAutomatically(SqlPostgresFixture fixture, NpgsqlConnection owner, CancellationToken ct, int linked = 0)
+    {
+        using var state = new StorageLifecycleTests.State();
+        await using var deletion = InboxPayloadRetentionPostgresTests.Deletion(fixture);
+        var retention = new InboxRetention(deletion, state.Files);
+        // The historical consumer fixtures stop at 402/462. Install the narrow
+        // 719 read grant here; the current-schema tests use the migration.
+        await PostCollectionPostgres.Sql(owner, "grant select on public.sli_agent_stream_receipts to adlog_storage_lifecycle_delete", ct);
+        var count = await Number(owner, "select count(*) from sli_agent_packet_inbox", ct);
+        Assert.True(count > 0);
+        var cutoff = DateTime.UtcNow.AddDays(-7).Date;
+        Task<JsonObject> Run() => retention.RunAsync(cutoff, Guid.Empty, 1000, ct);
+        async Task Age(int received, int imported)
+        {
+            await using var cmd = new NpgsqlCommand("update sli_agent_packet_inbox set received_at=@received,imported_at=@imported where imported_at is not null", owner);
+            cmd.Parameters.AddWithValue("received", cutoff.AddDays(received));
+            cmd.Parameters.AddWithValue("imported", cutoff.AddDays(imported));
+            Assert.Equal(count, (long)await cmd.ExecuteNonQueryAsync(ct));
+        }
+        foreach (var (received, imported) in new[] { (-2, 1), (-2, 0), (0, -1) }) {
+            await Age(received, imported);
+            var result = await Run();
+            Assert.Equal(0, LifecycleJson.Number(result, "deleted_count"));
+            Assert.Equal(0, LifecycleJson.Number(result, "payloads_cleared"));
+            Assert.Equal(count, await Number(owner, "select count(*) from sli_agent_packet_inbox where packet is not null and event_rows is not null", ct));
+        }
+        await Age(-2, -1);
+        // Simulate a partial restore without manufacturing a success timestamp.
+        await PostCollectionPostgres.Sql(owner, """
+            create temp table saved_inbox as select packet_id,packet,event_rows from sli_agent_packet_inbox;
+            update sli_agent_packet_inbox set event_rows=event_rows || '[{"record_id":999}]'::jsonb;
+            """, ct);
+        var restored = await Run();
+        Assert.Equal(0, LifecycleJson.Number(restored, "deleted_count"));
+        Assert.Equal(0, LifecycleJson.Number(restored, "payloads_cleared"));
+        Assert.Equal(count, await Number(owner, """
+            select count(*) from sli_agent_packet_inbox i join saved_inbox s using(packet_id)
+            where i.packet=s.packet and i.event_rows=s.event_rows || '[{"record_id":999}]'::jsonb
+            """, ct));
+        await PostCollectionPostgres.Sql(owner, """
+            update sli_agent_packet_inbox i set event_rows=s.event_rows from saved_inbox s where s.packet_id=i.packet_id
+            """, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            create temp table saved_stream as select * from sli_agent_stream_receipts;
+            delete from sli_agent_stream_receipts;
+            """, ct);
+        var missing = await Run();
+        Assert.Equal(0, LifecycleJson.Number(missing, "deleted_count"));
+        Assert.Equal(0, LifecycleJson.Number(missing, "payloads_cleared"));
+        await PostCollectionPostgres.Sql(owner, "insert into sli_agent_stream_receipts select * from saved_stream", ct);
+        var expired = await Run();
+        Assert.True(count - linked == LifecycleJson.Number(expired, "deleted_count"), expired.ToJsonString());
+        if (linked > 0) {
+            Assert.Equal(linked, LifecycleJson.Number(expired["held_reasons"]!.AsObject(), "evidence_reference"));
+            Assert.Equal(linked, await Number(owner, """
+                select count(*) from sli_agent_packet_inbox where packet is not null and jsonb_array_length(event_rows)>0
+                """, ct));
+            Assert.True(await Number(owner, "select count(*) from sli_plugin_file_audit.rule_actions", ct) > 0);
+            await PostCollectionPostgres.Sql(owner, "delete from sli_plugin_file_audit.rule_actions", ct);
+            Assert.Equal(linked, LifecycleJson.Number(await Run(), "deleted_count"));
+        }
+        Assert.Equal(0, LifecycleJson.Number(await Run(), "deleted_count"));
+        Assert.Equal(0, await Number(owner, "select count(*) from sli_plugin_file_audit.payload_expirations", ct));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImportRollbackConcurrentConsumerAndFailedRetryPreservePacket(bool workstation)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion:402);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await Register(owner, ct);
+        await Enable(owner, ct);
+        var sample = await Seed(owner, ct, "write", 4663);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_packet_inbox set received_at=now()-interval '12 days'", ct);
+        using var state = new StorageLifecycleTests.State();
+        await using var deletion = InboxPayloadRetentionPostgresTests.Deletion(fixture);
+        var retention = new InboxRetention(deletion, state.Files);
+        async Task Check(bool busy = false)
+        {
+            var result = await retention.RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 1000, ct);
+            Assert.Equal(busy ? 0L : 1L, LifecycleJson.Number(result, "selected_count"));
+            Assert.Equal(0, LifecycleJson.Number(result, "deleted_count"));
+            Assert.Equal(0, LifecycleJson.Number(result, "payloads_cleared"));
+            await using var cmd = new NpgsqlCommand("select count(*) from sli_agent_packet_inbox where imported_at is null and packet=@body and event_rows=@rows", owner);
+            cmd.Parameters.AddWithValue("body", NpgsqlDbType.Jsonb, sample.Body.ToJsonString());
+            cmd.Parameters.AddWithValue("rows", NpgsqlDbType.Jsonb, sample.Rows.ToJsonString());
+            Assert.Equal(1L, await cmd.ExecuteScalarAsync(ct));
+            Assert.Equal(0, await Number(owner, "select count(*) from sli_plugin_file_audit.payload_expirations", ct));
+        }
+        await using var app = new NpgsqlConnection(fixture.Dsn("adlog_user"));
+        await app.OpenAsync(ct);
+        async Task<bool> Import(NpgsqlTransaction tx) => workstation
+            ? (await AgentWorkstationInboxConsumer.ProcessNextAsync(app, tx, null, ct)).Imported
+            : (await FileAuditInboxConsumer.ProcessNextAsync(app, tx, null, ct)).Imported;
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_receipts set envelope_sha256=repeat('b',64)", ct);
+        for (int retry = 0; retry < 2; retry++) {
+            await using var failed = await app.BeginTransactionAsync(ct);
+            Assert.False(await Import(failed));
+            await failed.CommitAsync(ct);
+            await Check();
+        }
+        await using (var restore = new NpgsqlCommand("update sli_agent_receipts set envelope_sha256=@digest", owner)) {
+            restore.Parameters.AddWithValue("digest", Packets.Digest(sample.Envelope));
+            await restore.ExecuteNonQueryAsync(ct);
+        }
+        // Drop the isolated session with a projected but uncommitted import.
+        await using (var crashed = new NpgsqlConnection(fixture.Dsn("adlog_user"))) {
+            await crashed.OpenAsync(ct);
+            await using var pending = await crashed.BeginTransactionAsync(ct);
+            Assert.True((await FileAuditInboxConsumer.ProcessNextAsync(crashed, pending, null, ct)).Imported);
+            await Check(true);
+            await using var terminate = new NpgsqlCommand("select pg_terminate_backend(@pid, 10000)", owner);
+            terminate.Parameters.AddWithValue("pid", crashed.ProcessID);
+            Assert.Equal(true, await terminate.ExecuteScalarAsync(ct));
+            await Assert.ThrowsAnyAsync<NpgsqlException>(async () => await new NpgsqlCommand("select 1", crashed, pending).ExecuteScalarAsync(ct));
+        }
+        await Check();
+        foreach (bool savepoint in new[] { true, false }) {
+            await using var tx = await app.BeginTransactionAsync(ct);
+            await tx.SaveAsync("before_import", ct);
+            Assert.True(await Import(tx));
+            await Check(true);
+            if (savepoint) {
+                await tx.RollbackAsync("before_import", ct);
+                await tx.CommitAsync(ct);
+            } else await tx.RollbackAsync(ct);
+            await Check();
+        }
+        await using (var tx = await app.BeginTransactionAsync(ct)) {
+            Assert.True(await Import(tx));
+            await tx.CommitAsync(ct);
+        }
+        await ExpiredFilePacketsDrainAutomatically(fixture, owner, ct);
     }
 }
