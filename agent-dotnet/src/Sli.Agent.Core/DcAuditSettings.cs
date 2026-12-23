@@ -133,7 +133,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 else if (Writable(name) && managed)
                 {
                     step = "SACL write";
-                    status = Apply(state!, name, selected, value, out enabled, row);
+                    status = Apply(state!, name, selected, value, out enabled, ref step, row);
                 }
             }
             catch (Exception error) when (error is not OperationCanceledException && name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
@@ -184,13 +184,13 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                     if (!Valid(container, current)) throw new InvalidDataException();
                     enabled = current == Target(container);
                     step = "SACL write";
-                    status = enableKeys || ownsContainer ? Apply(state, container, enableKeys, current, out enabled)
+                    status = enableKeys || ownsContainer ? Apply(state, container, enableKeys, current, out enabled, ref step)
                         : enabled == true ? "ok" : "missing";
                 }
                 if (enableKeys && status == "ok")
                 {
                     status = DcBackupKeyAudit.ApplyExisting(api, keys!,
-                        (name, current) => Apply(state, name, true, current, out _), ref step, out enabled);
+                        (name, current) => Apply(state, name, true, current, out _, ref step), ref step, out enabled);
                 }
                 // Inventory failures must never prevent removal of our container ACE.
                 if (!enableKeys && (inspectKeys || ownedKeys.Length > 0))
@@ -209,7 +209,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                         int? current = api.ReadDcSetting(name);
                         if (!Valid(name, current)) throw new InvalidDataException();
                         step = "SACL write";
-                        var result = Apply(state, name, false, current, out _);
+                        var result = Apply(state, name, false, current, out _, ref step);
                         if (result != "restored") status = result;
                         else if (status == "missing") status = "restored";
                     }
@@ -249,7 +249,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 if (!Valid(templates, current)) throw new InvalidDataException();
                 present = current == Target(templates);
                 step = "SACL write";
-                status = enableTemplates || ownsTemplates ? Apply(state, templates, enableTemplates, current, out present)
+                status = enableTemplates || ownsTemplates ? Apply(state, templates, enableTemplates, current, out present, ref step)
                     : present == true ? "ok" : "missing";
             }
             catch (Exception error) when (error is not OperationCanceledException)
@@ -267,7 +267,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         return (rows, blocked);
     }
 
-    private string Apply(JsonObject state, string name, bool selected, int? current, out bool? enabled, JsonObject? row = null)
+    private string Apply(JsonObject state, string name, bool selected, int? current, out bool? enabled, ref string step, JsonObject? row = null)
     {
         enabled = current == Target(name);
         var saved = state[name] as JsonObject;
@@ -308,7 +308,9 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 Save(state);
                 return "conflict";
             }
+            step = "SACL read";
             int? verified = api.ReadDcSetting(name);
+            step = "SACL write";
             enabled = verified == Target(name);
             bool sameScope = api.DcSettingIdentity(name) == scope;
             if (verified != target || !sameScope)

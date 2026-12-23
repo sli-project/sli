@@ -223,6 +223,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                        to_regclass('public.failed_logon_cleanup535') is not null as failed_logon_counts,
                        to_regprocedure('public.ntlm_history620(jsonb,text[],timestamptz,timestamptz,bigint,boolean,text[],bigint)') is not null as ntlm,
                        to_regprocedure('public.ntlm_resume702(jsonb,boolean)') is not null as ntlm_pages,
+                       to_regprocedure('public.read_ntlm_openings716(jsonb,timestamptz)') is not null as ntlm_openings,
                        to_regprocedure('public.verify_password_success574(bigint,jsonb)') is not null as standalone_success
                 """, ct)).Single();
             bool batched = schema.Flag("batched"), lanes = schema.Flag("lanes");
@@ -332,8 +333,16 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     ("scope", scope.Document), ("rule", rule), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds))))
                     .ToDictionary(row => D.Text(row["entity_key"]), row => PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject()) with
                     { ClosedAt = row["closed_at"] is { } closed ? D.Time(closed) : null });
+                IReadOnlyDictionary<string, PasswordAttacks.SprayContinuity>? openings = null;
+                if (live && ntlm && schema.Flag("ntlm_openings"))
+                {
+                    var retained = await sql.Rows("select * from public.read_ntlm_openings716(@scope,@now)", ct,
+                        ("scope", scope.Document), ("now", now));
+                    openings = retained.ToDictionary(row => D.Text(row["entity_key"]), row => new PasswordAttacks.SprayContinuity(
+                        D.Text(row["episode_key"]), D.Time(row["first_at"]), D.Time(row["last_failure"])));
+                }
                 if (ntlm && freshIds is not null && !await PasswordAttacks.WarmNtlm(sql, scope, policy, rows,
-                    freshIds, active, Math.Max(end, cursor), live, ct, progress, now))
+                    freshIds, active, Math.Max(end, cursor), live, ct, progress, now, openings))
                 {
                     await tx.CommitAsync(ct);
                     return 0;
@@ -343,7 +352,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                 var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now,
                     prioritizeLive: batched, excludeUnknown: schema.Flag("failed_logon_counts"), continuity: continuity, freshIds: freshIds,
                     publishSuccess: schema.Flag("standalone_success") ? successes.Add : null,
-                    saveState: live ? null : fullStates.Add);
+                    saveState: live ? null : fullStates.Add, openings: openings);
                 if (live) signals = signals.Where(signal => D.Time(signal["occurred_at_utc"]) >= now - PasswordAttacks.LiveWindow);
                 // The episode locks are shared with the live lane only for its short commit.
                 // Losing a whole history pass to a one-second wait would cost far more.

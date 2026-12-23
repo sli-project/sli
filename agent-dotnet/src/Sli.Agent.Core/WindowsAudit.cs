@@ -504,6 +504,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             report["dc_audit_support"] = "v1";
             if (profile is not null)
                 report["dc_audit_groups"] = new JsonArray(profile.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray());
+            if (!policy.WindowsAuditV2) PrepareDirectorySettingsForV1(settings.Rows);
             report["dc_settings"] = settings.Rows;
             if (policy.DcPatchReportV1 && api.ReadDcPatch() is { } patch)
                 report["dc_patch"] = new JsonObject { ["build"] = patch.Build, ["ubr"] = patch.Ubr };

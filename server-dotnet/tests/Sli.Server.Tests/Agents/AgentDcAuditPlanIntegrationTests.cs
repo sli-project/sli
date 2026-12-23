@@ -47,7 +47,6 @@ public sealed class AgentDcAuditPlanIntegrationTests
             var signer = new EcdsaPacketSigner(key);
             var api = new ObservedWindows { Patch = (20348, 587) };
             var report = new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api).Reconcile(policy, now);
-            WindowsAuditManager.PrepareDirectorySettingsForV1(report["windows_audit"]!["dc_settings"]!.AsArray());
             Assert.Throws<AgentControlException>(() => AgentWindowsAuditReport.Prepare(agent, report, now, key));
             WindowsAuditManager.SignDcPatchReport(report, signer);
             var saved = AgentWindowsAuditReport.Prepare(agent, report, now, key).State;
@@ -129,11 +128,99 @@ public sealed class AgentDcAuditPlanIntegrationTests
         Assert.False(policy["manage_windows_audit"]!.GetValue<bool>());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void One_unreadable_setting_preserves_the_complete_report(bool denied)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var id = Guid.NewGuid().ToString();
+        var policy = new JsonObject { ["manage_windows_audit"] = true,
+            ["dc_audit_groups"] = new JsonArray(DcAuditPlan.CertificateTemplates, DcAuditPlan.DpapiBackupKey),
+            [DcAuditPlan.TemplateConsent] = true, [DcAuditPlan.BackupKeyConsent] = true };
+        var assignment = new AgentPolicy(3, CollectionControl.Parse(policy), [], new JsonObject(), null, null)
+        {
+            WindowsAuditV2 = true, OptionalDcLogs = true, NtlmDcLog = true, AuthSmbDcLogs = true,
+            AuthSmbManagement = true, FirewallAudit = true
+        };
+        policy[AgentDcAuditConsent.RegistrationKey] = id;
+        var agent = new JsonObject {
+            ["id"] = id, ["machine_role"] = "domain_controller", ["policy_revision"] = 3L,
+            ["collection_policy"] = policy, ["rights_probe"] = new JsonObject {
+                ["dc_audit_client_v1"] = true, ["dc_optional_logs"] = true, ["dc_ntlm_v1"] = true,
+                [DcAuditPlan.TemplateCapability] = true, [DcAuditPlan.BackupKeyCapability] = true,
+                [DcAuditPlan.AuthSmbCapability] = true, [DcAuthSmbSettings.Capability] = true, [DcFirewallAudit.Capability] = true },
+            ["assigned_modules"] = new JsonArray(new JsonObject {
+                ["module_id"] = AdDcModule.ModuleId, ["enabled"] = true, ["config"] = new JsonObject() }),
+        };
+        string[] names = [.. DcAuditPlan.NtlmSettingNames, .. DcAuditPlan.AuthSmbSettingNames,
+            .. DcAuthSmbSettings.ReportNames, .. DcAuthSmbSettings.NtlmNames, DcFirewallAudit.Channel,
+            DcAuditPlan.DpapiBackupKey, DcAuditPlan.CertificateTemplates];
+        Assert.All(names, name =>
+        {
+            var directory = Directory.CreateTempSubdirectory();
+            try
+            {
+                var api = denied ? new ObservedWindows { Denied = name } : new ObservedWindows { Absent = name };
+                var manager = new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api);
+                var report = JsonNode.Parse(manager.Reconcile(assignment, now).ToJsonString())!.AsObject();
+                var saved = AgentWindowsAuditReport.Prepare(agent, report, now).State["dc_settings"]!.AsArray();
+                Assert.Equal(names, saved.Select(row => row!["name"]!.ToString()));
+                var failed = Assert.Single(saved, row => row!["failure"] is not null)!;
+                Assert.Equal(name, failed["name"]!.ToString());
+                Assert.Equal(denied ? unchecked((int)0x80070005) : new NotSupportedException().HResult,
+                    failed["failure"]!["native_code"]!.GetValue<int>());
+                if (name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights or DcAuditPlan.CertificateTemplates)
+                {
+                    var audit = report["windows_audit"]!.AsObject();
+                    audit.Remove("windows_audit_v2");
+                    var row = audit["dc_settings"]!.AsArray().Single(item => item!["name"]!.ToString() == name)!.AsObject();
+                    row.Remove("failure");
+                    Assert.Equal("SACL read", row["step"]!.ToString());
+                    AgentWindowsAuditReport.Prepare(agent, report, now);
+                    var legacy = manager.Reconcile(assignment with { WindowsAuditV2 = false }, now);
+                    var setting = legacy["windows_audit"]!["dc_settings"]!.AsArray().Single(item => item!["name"]!.ToString() == name)!.AsObject();
+                    bool template = name == DcAuditPlan.CertificateTemplates;
+                    Assert.Equal(template, setting.ContainsKey("step"));
+                    Assert.Equal(template, setting.ContainsKey("hresult"));
+                    Assert.Equal(denied ? "access_denied" : template ? "unknown" : "unavailable", setting["state"]!.ToString());
+                    Assert.False(setting.ContainsKey("failure"));
+                }
+            }
+            finally { directory.Delete(true); }
+        });
+    }
+
+    [Theory]
+    [InlineData(DcAuditPlan.ModuleLogging)]
+    [InlineData(DcAuditPlan.GpoChildren)]
+    [InlineData(DcAuditPlan.ReplicationRights)]
+    [InlineData(DcAuditPlan.CertificateTemplates)]
+    [InlineData(DcAuditPlan.DpapiBackupKey)]
+    public void Failed_verification_after_a_successful_write_reports_read(string name)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var api = new ObservedWindows { FailAfterWrite = name };
+            var control = CollectionControl.Parse(new JsonObject { ["manage_windows_audit"] = true,
+                ["dc_audit_groups"] = new JsonArray("powershell", "directory_changes", DcAuditPlan.CertificateTemplates, DcAuditPlan.DpapiBackupKey),
+                ["audit_powershell_modules"] = true, ["audit_gpo_children_sacl"] = true, ["audit_replication_rights_sacl"] = true,
+                [DcAuditPlan.TemplateConsent] = true, [DcAuditPlan.BackupKeyConsent] = true });
+            var report = new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api)
+                .Reconcile(new AgentPolicy(3, control, [], new JsonObject(), null, null) { WindowsAuditV2 = true }, DateTimeOffset.UtcNow);
+            Assert.Contains(name, api.Writes);
+            var row = report["windows_audit"]!["dc_settings"]!.AsArray().Single(item => item!["name"]!.ToString() == name)!;
+            Assert.Equal("read", row["failure"]!["reason"]!.ToString());
+        }
+        finally { directory.Delete(true); }
+    }
+
     [Fact]
     public void Module_ownership_failure_is_negotiated_bounded_and_replaced_by_fresh_readback()
     {
         var id = Guid.NewGuid().ToString();
-        var now = DateTimeOffset.UtcNow;
+        var now = DateTimeOffset.Parse("2026-12-15T00:00:00.123456+00:00");
         var policy = new JsonObject { ["manage_windows_audit"] = true, ["dc_audit_groups"] = new JsonArray("powershell"),
             ["audit_powershell_modules"] = true };
         var control = CollectionControl.Parse(policy);
@@ -150,9 +237,28 @@ public sealed class AgentDcAuditPlanIntegrationTests
             // LAB-DC01 sample-lab-gpo-audit-1223.md, invalid WMI query.
             var api = new ObservedWindows { SettingOwnershipError = unchecked((int)0x80041017) };
             JsonObject Report(bool v2) => JsonNode.Parse(new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api)
-                .Reconcile(new AgentPolicy(3, control, [], new JsonObject(), null, null) { WindowsAuditV2 = v2 }, now).ToJsonString())!.AsObject();
+                .Reconcile(new AgentPolicy(3, control, [], new JsonObject { ["source_name"] = "dc01.example.test" }, null, null) { WindowsAuditV2 = v2 }, now).ToJsonString())!.AsObject();
             JsonNode Module(JsonNode report) => report["dc_settings"]!.AsArray().Single(row => row!["name"]!.ToString() == DcAuditPlan.ModuleLogging)!;
-            var legacy = AgentWindowsAuditReport.Prepare(agent, Report(false), now).State;
+            const string frozen = """
+                {"windows_audit":{"policy_revision":3,"management_state":"blocked","command_line_enabled":false,
+                 "families":{"domain_controller":{"state":"ok","required":[],"non_security_channels":[]}},
+                 "checked_at":"2026-12-15T00:00:00.123456+00:00","dc_audit_support":"v1","dc_audit_groups":["powershell"],
+                 "dc_settings":[
+                    {"name":"Security","state":"missing","enabled":false},
+                    {"name":"System","state":"missing","enabled":false},
+                    {"name":"Directory Service","state":"missing","enabled":false},
+                    {"name":"Microsoft-Windows-PowerShell/Operational","state":"missing","enabled":false},
+                    {"name":"Microsoft-Windows-TaskScheduler/Operational","state":"missing","enabled":false},
+                    {"name":"DNS Server","state":"missing","enabled":false},
+                    {"name":"DFS Replication","state":"missing","enabled":false},
+                    {"name":"powershell_script_block","state":"missing","enabled":false},
+                    {"name":"powershell_module_logging","state":"unknown","enabled":false},
+                    {"name":"gpo_children_sacl","state":"missing","enabled":false},
+                    {"name":"replication_rights_sacl","state":"missing","enabled":false}]}}
+                """;
+            var original = JsonNode.Parse(frozen)!.AsObject();
+            Assert.True(JsonNode.DeepEquals(original, Report(false)));
+            var legacy = AgentWindowsAuditReport.Prepare(agent, original, now).State;
             Assert.Null(legacy["windows_audit_v2"]);
             Assert.Null(Module(legacy)["failure"]);
             var failed = Report(true);
@@ -202,7 +308,6 @@ public sealed class AgentDcAuditPlanIntegrationTests
             {
                 var report = new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api)
                     .Reconcile(new AgentPolicy(3, control, [], new JsonObject(), null, null), now);
-                WindowsAuditManager.PrepareDirectorySettingsForV1(report["windows_audit"]!["dc_settings"]!.AsArray());
                 return report;
             }
             JsonNode Setting(JsonObject report) => report["dc_settings"]!.AsArray().Single(row => row!["name"]!.ToString() == group)!;
@@ -321,7 +426,16 @@ public sealed class AgentDcAuditPlanIntegrationTests
     }
 
     [Fact]
-    public async Task Dc_plan_requires_authorized_preview_and_keeps_collection_channels_separate_from_windows_and_sacl()
+    public Task Dc_plan_requires_authorized_preview_and_keeps_collection_channels_separate_from_windows_and_sacl() =>
+        ExercisePlan(null);
+
+    [Theory]
+    [InlineData("processes")]
+    [InlineData("powershell")]
+    public Task Removing_a_group_keeps_the_other_collection_after_a_collection_only_request(string removeGroup) =>
+        ExercisePlan(removeGroup);
+
+    private static async Task ExercisePlan(string? removeGroup)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -454,6 +568,17 @@ public sealed class AgentDcAuditPlanIntegrationTests
             Assert.Equal(1, await ageReadback.ExecuteNonQueryAsync(ct));
         }
 
+        static void AssertCollectionOnly(JsonNode? before, JsonNode? after, IEnumerable<string> requested)
+        {
+            var previous = before!.DeepClone().AsObject();
+            var saved = after!.DeepClone().AsObject();
+            var groups = saved[AgentDcAuditPlanService.JournalKey]!["groups"]!.Deserialize<string[]>()!;
+            Assert.Empty(requested.Except(groups));
+            previous.Remove(AgentDcAuditPlanService.JournalKey);
+            saved.Remove(AgentDcAuditPlanService.JournalKey);
+            Assert.True(JsonNode.DeepEquals(previous, saved));
+        }
+
         var before = await State();
         var assignment = await Send("/modules", new
         {
@@ -467,6 +592,29 @@ public sealed class AgentDcAuditPlanIntegrationTests
         var legacy = await Send("/policy", new { agent_id = agent, expected_revision = assignment["policy_revision"]!.GetValue<long>(),
             collection_policy = new { interval_seconds = 13 } }, HttpStatusCode.OK);
         long revision = legacy["policy_revision"]!.GetValue<long>();
+        if (removeGroup is not null)
+        {
+            var current = await CheckInAndReport();
+            async Task Apply(string[] groups, object? windows, string? remove = null)
+            {
+                var body = new JsonObject { ["agent_id"] = agent.ToString(), ["expected_revision"] = current.Revision,
+                    ["groups"] = JsonSerializer.SerializeToNode(groups), ["windows"] = JsonSerializer.SerializeToNode(windows) };
+                if (remove is not null) body["remove_groups"] = new JsonArray(remove);
+                var plan = await Send("/audit-plan", body, HttpStatusCode.OK);
+                Assert.True(plan["can_apply"]!.GetValue<bool>());
+                body["plan_sha256"] = plan["plan_sha256"]!.ToString();
+                await Send("/audit-plan/apply", body, HttpStatusCode.OK);
+                current = await CheckInAndReport();
+            }
+            await Apply(["processes"], new { audit_process_command_line = true });
+            await Apply(["powershell"], null);
+            await Apply([], null, removeGroup);
+            var kept = DcAuditPlan.Groups[removeGroup == "processes" ? "powershell" : "processes"];
+            var remainingConfig = AdDcConfig.Parse(current.AdDc!, EventCatalog.Load());
+            Assert.All(kept.Channels, channel => Assert.True(remainingConfig.Channels[channel]));
+            Assert.Empty(kept.EventIds.Except(remainingConfig.AllowEventIds!));
+            return;
+        }
         var request = new { agent_id = agent, expected_revision = revision, groups = new[] { "powershell" }, windows = (object?)null };
         before = await State();
         await Send("/nps-audit-plan", new { agent_id = agent, expected_revision = revision, action = "inspect" },
@@ -564,14 +712,14 @@ public sealed class AgentDcAuditPlanIntegrationTests
         Assert.Contains(Assert.Single(ldapPreview["tasks"]!.AsArray())!["checks"]!.AsArray(),
             check => check!["name"]!.ToString() == "ldap_interface_events" && check["audit_level"]!.GetValue<int>() == 2);
         int writes = simulatedWindows.Writes.Count;
-        await Send("/audit-plan/apply", new { ldapRequest.agent_id, ldapRequest.expected_revision, ldapRequest.groups,
+        var ldapSaved = await Send("/audit-plan/apply", new { ldapRequest.agent_id, ldapRequest.expected_revision, ldapRequest.groups,
             ldapRequest.windows, plan_sha256 = ldapPreview["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
         var ldapApplied = await CheckInAndReport(ldap: true);
-        Assert.Equal(revision + 5, ldapApplied.Revision);
+        Assert.Equal(ldapSaved["policy_revision"]!.GetValue<long>(), ldapApplied.Revision);
         Assert.All(DcLdapAudit.EventIds, code => Assert.Contains(code, AdDcConfig.Parse(ldapApplied.AdDc!, EventCatalog.Load()).AllowEventIds!));
         var savedLdap = await State();
         Assert.Equal(2, savedLdap["report"]![DcLdapAudit.ReportKey]!["interface_events"]!.GetValue<int>());
-        Assert.True(JsonNode.DeepEquals(beforeLdap["control"], savedLdap["control"]));
+        AssertCollectionOnly(beforeLdap["control"], savedLdap["control"], ldapRequest.groups);
         Assert.Equal(writes, simulatedWindows.Writes.Count);
         var withoutLdap = await CheckInAndReport();
         Assert.DoesNotContain(AdDcConfig.Parse(withoutLdap.AdDc!, EventCatalog.Load()).AllowEventIds!, DcLdapAudit.EventIds.Contains);
@@ -661,7 +809,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
         var selectedIds = AdDcConfig.Parse(certificatesApplied.AdDc!, EventCatalog.Load()).AllowEventIds!;
         Assert.All(DcKerberosCertificateAudit.EventIds, id => Assert.Contains(id, selectedIds));
         Assert.True(JsonNode.DeepEquals(revoked.AdDc!["channels"], certificatesApplied.AdDc!["channels"]));
-        Assert.True(JsonNode.DeepEquals(existing["control"], (await State())["control"]));
+        AssertCollectionOnly(existing["control"], (await State())["control"], certificatePlan.groups);
         Assert.Equal(existingWrites, simulatedWindows.Writes.Count);
         var older = await CheckInAndReport(optionalLogs: true, ldap: true);
         Assert.True(JsonNode.DeepEquals(certificatesApplied.AdDc["channels"], older.AdDc!["channels"]));
@@ -815,7 +963,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
             Assert.All(channels, channel => Assert.Contains(channel, registered));
         }
         var savedProtocols = await State();
-        Assert.True(JsonNode.DeepEquals(explicitlyDenied["control"], savedProtocols["control"]));
+        AssertCollectionOnly(explicitlyDenied["control"], savedProtocols["control"], protocols.groups);
         var currentProtocols = await CheckInAndReport(true, true, true, ntlm: true, authSmb: true);
         Assert.True(currentProtocols.AdDc!["channels"]![DcCursor.SmbAudit]!.GetValue<bool>());
         Assert.True(currentProtocols.AdDc["channels"]![DcCursor.AuthenticationPolicy]!.GetValue<bool>());
@@ -943,7 +1091,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
         await Send("/audit-plan/apply", new { observe.agent_id, observe.expected_revision, observe.groups, observe.windows,
             plan_sha256 = select["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
         var integrity = await IntegrityCheckIn();
-        Assert.True(JsonNode.DeepEquals(previousControl, (await State())["control"]));
+        AssertCollectionOnly(previousControl, (await State())["control"], observe.groups);
         Assert.All(HostIntegrityAudit.EventIds, code => Assert.Contains(code, AdDcConfig.Parse(integrity.AdDc!, EventCatalog.Load()).AllowEventIds!));
         Assert.Equal(0, simulatedWindows.Query([HostIntegrityAudit.DeviceRequirement.Guid])[HostIntegrityAudit.DeviceRequirement.Guid]);
 
@@ -1004,7 +1152,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
         await SaveFirewall(blockedFlow, DcFirewallAudit.Operational);
         var operationalFirewall = await FirewallCheckIn();
         Assert.True(AdDcConfig.Parse(operationalFirewall.AdDc!, EventCatalog.Load()).Channels[DcFirewallAudit.Channel]);
-        Assert.True(JsonNode.DeepEquals(oldControl, (await State())["control"]));
+        AssertCollectionOnly(oldControl, (await State())["control"], [DcFirewallAudit.Blocks, DcFirewallAudit.Operational]);
         Assert.DoesNotContain(DcFirewallAudit.Channel, simulatedWindows.Writes);
         Assert.Null((await FirewallCheckIn(false)).AdDc);
         Assert.True(JsonNode.DeepEquals(operationalFirewall.AdDc, (await FirewallCheckIn()).AdDc));
@@ -1089,7 +1237,11 @@ public sealed class AgentDcAuditPlanIntegrationTests
         }
         public string? Absent { get; set; }
         public void SetExisting(string name, int value) => settings[name] = value;
-        public int? ReadDcSetting(string name) => name == Absent ? throw new NotSupportedException() : settings.GetValueOrDefault(name, 0);
+        public string? Denied { get; init; }
+        public string? FailAfterWrite { get; init; }
+        public int? ReadDcSetting(string name) => name == Denied ? throw new UnauthorizedAccessException()
+            : name == Absent || name == FailAfterWrite && Writes.Contains(name) ? throw new NotSupportedException()
+            : settings.GetValueOrDefault(name, 0);
         public DcLdapAudit.RegistryObservation ReadLdapAudit() => new(2, 1, 0);
         public void SetDcSetting(string name, int? expected, int? value)
         {

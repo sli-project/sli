@@ -370,7 +370,8 @@ public static class AgentWindowsAuditReport
                 && !(names[index] == DcAuditPlan.DpapiBackupKey
                     && AgentDiagnosticRules.Keys(item, "name", "state", "enabled", DcBackupKeyAudit.Inventory)
                     && DcBackupKeyAudit.ReadInventory(item[DcBackupKeyAudit.Inventory]) is not null)
-                && (names[index] != DcAuditPlan.CertificateTemplates || enabled is not null || state is not ("unknown" or "access_denied")
+                && (names[index] is not (DcAuditPlan.CertificateTemplates or DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
+                    || enabled is not null || state is not ("unknown" or "access_denied" or "unavailable")
                     || !AgentDiagnosticRules.Keys(item, "name", "state", "enabled", "step", "hresult")
                     || !DcAuditPlan.TemplateStep(AgentDiagnosticRules.Text(item["step"]))
                     || item["hresult"] is not JsonValue result || !result.TryGetValue<int>(out _))) throw Invalid();

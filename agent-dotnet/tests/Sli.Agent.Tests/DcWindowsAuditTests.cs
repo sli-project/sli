@@ -341,7 +341,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         _api.ReadFailures[DcAuditPlan.GpoChildren] = new BackupKeyAuditException("SACL read", result, "RuntimeException");
         _api.ReadFailures[DcAuditPlan.ReplicationRights] = new BackupKeyAuditException("bind", result, "MethodException");
         _api.ReadFailures[DcAuditPlan.CertificateTemplates] = new BackupKeyAuditException("CN=private", result, "CN=private");
-        var report = Run(control);
+        var report = Run(control, v2: true);
         Assert.Equal("blocked", report["management_state"]!.ToString());
         Assert.Empty(_api.Writes);
         foreach (string name in _api.ReadFailures.Keys)
@@ -358,7 +358,7 @@ public sealed class DcWindowsAuditTests : IDisposable
         Assert.DoesNotContain("private", _api.BackupError);
         Assert.DoesNotContain("private", report.ToJsonString());
 
-        WindowsAuditManager.PrepareDirectorySettingsForV1(report["dc_settings"]!.AsArray());
+        report = Run(control);
         foreach (string name in new[] { DcAuditPlan.GpoChildren, DcAuditPlan.ReplicationRights })
         {
             var row = Row(report, name).AsObject();
@@ -539,10 +539,10 @@ public sealed class DcWindowsAuditTests : IDisposable
         Assert.Equal($"Windows audit read-back failed. DPAPI backup key {step} (Exception, HRESULT 0x{code}).", _api.BackupError);
     }
 
-    private JsonObject Run(CollectionControl control, bool extra = false)
+    private JsonObject Run(CollectionControl control, bool extra = false, bool v2 = false)
     {
         var manager = new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api);
-        var policy = new AgentPolicy(3, control, [], new JsonObject(), null, null) { OptionalDcLogs = extra };
+        var policy = new AgentPolicy(3, control, [], new JsonObject(), null, null) { OptionalDcLogs = extra, WindowsAuditV2 = v2 };
         return manager.Reconcile(policy, Helpers.Now)["windows_audit"]!.AsObject();
     }
 

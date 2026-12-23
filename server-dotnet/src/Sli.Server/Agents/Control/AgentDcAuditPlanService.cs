@@ -497,14 +497,15 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             }).ToArray(),
         })!.AsObject();
         if (adws) preview[AdwsThreshold] = threshold ?? (revokeAdws ? 0 : control[AdwsThreshold]?.GetValue<int>() ?? 0);
-        if (track && (assignment is not null || policy.Count != 0 || remove))
+        if (journal is not null || track && (assignment is not null || policy.Count != 0 || remove))
         {
             var released = (journal?["removed"]?.Deserialize<string[]>() ?? []).Union(removed).Except(remaining);
-            policy[JournalKey] = JsonSerializer.SerializeToNode(new
+            var updated = JsonSerializer.SerializeToNode(new
             {
                 groups = remaining.Order(), removed = released.Order(), unrestricted,
                 channels = ownedChannels.Intersect(newChannels).Order(), ids = ownedIds.Intersect(newIds ?? []).Order(),
             });
+            if (!JsonNode.DeepEquals(journal, updated)) policy[JournalKey] = updated;
         }
         return new(remove ? removed : groups, assignment, policy, collection, preview);
 
