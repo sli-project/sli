@@ -87,6 +87,9 @@ export interface FleetPostureRow {
   df: "ok" | "degraded" | "unknown";
   sb: "ok" | "off" | "unknown";
   fw: "ok" | "conflict" | "off" | "unknown";
+  firewall_profiles?: Record<"domain" | "private" | "public", boolean | null> | null;
+  firewall_service_running?: boolean | null;
+  firewall_active_profiles?: number | null;
   ac: "ok" | "partial" | "off" | "unknown";
   defender_flags: DefenderFlags;
   defender_engine_version: string | null;

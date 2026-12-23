@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { shouldRetryQuery } from "./api/retry-policy";
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, RouterProvider, useLocation } from "@tanstack/react-router";
 import { AppShell } from "./app/App";
+import { ScreenError } from "./app/ScreenError";
 import { domainSearchMiddleware } from "./app/domain-navigation";
 import { navigationBeforeLoad, objectSearchPath, parseShellSearch, stringifyShellSearch } from "./app/navigation";
 import { ReportWorkspacePage } from "./app/report-workspace";
@@ -42,7 +43,7 @@ import "./design-system/tokens.css";
 import "./design-system/ds.css";
 import "./design-system/flagship.css";
 
-const rootRoute = createRootRoute({ component: AppShell, beforeLoad: ({ location }) => navigationBeforeLoad(location), search: { middlewares: [domainSearchMiddleware] } });
+const rootRoute = createRootRoute({ component: AppShell, errorComponent: ScreenError, beforeLoad: ({ location }) => navigationBeforeLoad(location), search: { middlewares: [domainSearchMiddleware] } });
 // Retired report generations keep their URLs as redirects to the successor report.
 const retiredRedirect = (path: string, to: string) => createRoute({ getParentRoute: () => rootRoute, path, beforeLoad: () => { throw redirect({ to }); } });
 function ReportV2RoutePage() {
@@ -117,7 +118,7 @@ const agents = createRoute({ getParentRoute: () => rootRoute, path: "/agents", c
 const agentCard = createRoute({ getParentRoute: () => agents, path: "$agentId" });
 const admin = createRoute({ getParentRoute: () => rootRoute, path: "/admin", component: AdminPage });
 const uiKit = createRoute({ getParentRoute: () => rootRoute, path: "/ui-kit", component: lazyRouteComponent(() => import("./app/UiKitPage"), "UiKitPage") });
-const router = createRouter({ routeTree: rootRoute.addChildren([overview, legacyOverview, reports, workstations, adReportLegacy, reportData, problems, adReport, usersReport, usersV2Report, computersReport, computersV5Report, computersV6Report, whatWhereWhenReport, gpoReport, gpoV2Report, privilegedReport, vpnReport, vpnConnections, securityEventsReport, reportV2, pluginUi, search, objects, objectDetail, actionJournal, access, accessCenter, accessUser, accessRequests, reportStudio, reportManagement, reportEditor, reportBuilder, events, eventDetail, investigations, cases, investigationCase, scenarios, entities, entityDetail, operations, sourceDetail, projectReadiness, settings, platformSettings, accountRegistries, adAccounts, notifications, plugins, setup, agents.addChildren([agentCard]), admin, ...createAdminPlaceholderRoutes(rootRoute), uiKit]), basepath: "/app", parseSearch: parseShellSearch, stringifySearch: stringifyShellSearch });
+const router = createRouter({ defaultErrorComponent: ScreenError, routeTree: rootRoute.addChildren([overview, legacyOverview, reports, workstations, adReportLegacy, reportData, problems, adReport, usersReport, usersV2Report, computersReport, computersV5Report, computersV6Report, whatWhereWhenReport, gpoReport, gpoV2Report, privilegedReport, vpnReport, vpnConnections, securityEventsReport, reportV2, pluginUi, search, objects, objectDetail, actionJournal, access, accessCenter, accessUser, accessRequests, reportStudio, reportManagement, reportEditor, reportBuilder, events, eventDetail, investigations, cases, investigationCase, scenarios, entities, entityDetail, operations, sourceDetail, projectReadiness, settings, platformSettings, accountRegistries, adAccounts, notifications, plugins, setup, agents.addChildren([agentCard]), admin, ...createAdminPlaceholderRoutes(rootRoute), uiKit]), basepath: "/app", parseSearch: parseShellSearch, stringifySearch: stringifyShellSearch });
 declare module "@tanstack/react-router" { interface Register { router: typeof router } }
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: shouldRetryQuery } } });
 cancelQueriesWhileAway(queryClient);

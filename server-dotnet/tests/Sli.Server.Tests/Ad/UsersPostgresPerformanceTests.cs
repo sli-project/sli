@@ -23,10 +23,9 @@ public sealed class UsersPostgresPerformanceTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 435);
+        await fixture.StartAsync(ct);
         var day = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
         await using var db = await fixture.Pg.OpenAsync(ct);
-        await PostCollectionPostgres.AddSnapshotFamilyCoverageAsync(db, ct);
         await using (var seed = new NpgsqlCommand("""
             insert into servers(id,domain_id,hostname,fqdn,role)
             values(900001,1,'dc01','dc01.example.test','domain_controller');
@@ -44,6 +43,18 @@ public sealed class UsersPostgresPerformanceTests
             do $$ declare day timestamptz := current_setting('sli.fixture_day')::timestamptz; begin
                 execute format('alter table event_hot attach partition fixture_hot_failures for values from (%L) to (%L)',
                     day-interval '1 day',day);
+                if exists (
+                    select from pg_index parent
+                    where parent.indrelid='event_hot'::regclass and not exists (
+                        select from pg_inherits link
+                        join pg_index child on child.indexrelid=link.inhrelid
+                        where link.inhparent=parent.indexrelid
+                          and child.indrelid='fixture_hot_failures'::regclass
+                          and child.indisvalid and child.indisready
+                    )
+                ) then
+                    raise exception 'Missing or invalid event_hot index on fixture_hot_failures';
+                end if;
             end $$;
             insert into event_cold_daily(day,grouping_key,event_kind,domain_id,actor,source,computer,method,outcome,event_count,first_seen_utc,last_seen_utc)
             select (@day at time zone 'UTC')::date-1,sha256(n::text::bytea),4625,1,
@@ -95,7 +106,12 @@ public sealed class UsersPostgresPerformanceTests
             TestContext.Current.TestOutputHelper!.WriteLine(FormattableString.Invariant(
                 $"{days} days | {timer.Elapsed.TotalMilliseconds:F1} ms report | {planning:F1} ms planning | {execution:F1} ms execution"));
             if (planning > 150 || timer.Elapsed.TotalSeconds >= 3)
+            {
+                var root = timings["Plan"]!;
+                TestContext.Current.TestOutputHelper!.WriteLine(
+                    $"Root plan node: {root["Node Type"]}, total cost {root["Total Cost"]}");
                 violations.Add(FormattableString.Invariant($"{days} days | {timer.Elapsed.TotalMilliseconds:F1} ms report | {planning:F1} ms planning"));
+            }
         }
         Assert.Empty(violations);
     }
