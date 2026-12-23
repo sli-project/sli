@@ -166,20 +166,28 @@ it("switches the table at 780 px and the drawer independently at 1000 px without
     unobserve() {}
     disconnect() {}
   });
-  mount();
+  const failure = { smtp_failure_code: "smtp_auth_failed", smtp_failure_at: "2026-12-19T03:42:00Z" };
+  const reason = t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_auth_failed");
+  mount([{ ...rule, ...failure }, ...[{ fired_at: undefined }, { problem_title: undefined },
+    { smtp_failure_code: undefined }, { smtp_failure_at: undefined }, { smtp_failure_code: undefined, smtp_failure_at: undefined }]
+    .map((fields, i) => ({ ...rule, ...failure, ...fields, id: String(i), options: { ...rule.options, name: "Other " + i } }))]);
   fireEvent.click(await screen.findByText("On call"));
   const dialog = screen.getByRole("dialog");
   const page = dialog.parentElement!.parentElement!;
   const table = page.firstElementChild!;
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Edited" } });
   act(() => { resize.get(page)!(1000); resize.get(table)!(779); });
+  expect(table.textContent!.split(reason)).toHaveLength(2);
+  expect(screen.getByText("On call", { selector: "strong" }).closest("td")!.textContent!.includes(reason)).toBe(true);
   expect(dialog.hasAttribute("aria-modal")).toBe(false);
   expect(screen.queryByRole("columnheader", { name: t("notify.lastFired") })).toBeNull();
-  expect(screen.getByText(/remind after 4 h/).closest("td")?.textContent).toContain("Working hours");
+  expect(screen.getAllByText(/remind after 4 h/)[0].closest("td")?.textContent).toContain("Working hours");
   act(() => { resize.get(page)!(999); resize.get(table)!(780); });
+  expect(table.textContent!.split(reason)).toHaveLength(2);
+  expect(screen.getByText("On call", { selector: "strong" }).closest("td")!.textContent!.includes(reason)).toBe(false);
   expect(screen.getByRole("dialog").getAttribute("aria-modal")).toBe("true");
   expect(screen.getByRole("columnheader", { name: t("notify.lastFired") })).toBeTruthy();
-  expect(screen.getByText(/remind after 4 h/).closest("td")?.textContent).not.toContain("Working hours");
+  expect(screen.getAllByText(/remind after 4 h/)[0].closest("td")?.textContent).not.toContain("Working hours");
   expect(screen.getByLabelText("Name")).toHaveProperty("value", "Edited");
 });
 

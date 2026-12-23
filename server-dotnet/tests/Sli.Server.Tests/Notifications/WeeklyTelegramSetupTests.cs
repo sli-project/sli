@@ -88,6 +88,7 @@ public sealed class WeeklyTelegramSetupTests
             () => { trace.Add("newly queued"); return true; },
             () => false,
         });
+        var cycle = new WeeklyTelegramHealth.Cycle();
         await WeeklyTelegramProducer.RunCycleAsync(
             (after, _) => after == 0 ? Task.FromResult(new[] { first, sameBatch })
                 : Task.FromException<WeeklyTelegramSchedule[]>(new IOException("Synthetic batch read failure")),
@@ -98,9 +99,12 @@ public sealed class WeeklyTelegramSetupTests
                 return Task.FromResult(true);
             },
             _ => Task.FromResult(pending.Dequeue()()),
-            warning => trace.Add("failed " + warning),
+            cycle,
             TestContext.Current.CancellationToken);
-        Assert.Equal(new[] { "failed delivery", "already queued", "failed schedule", "following schedule", "failed scan", "newly queued" }, trace);
+        Assert.Equal(new[] { "already queued", "following schedule", "newly queued" }, trace);
+        Assert.Contains(("delivery", "unexpected_failure"), cycle.Failures);
+        Assert.Contains(("schedule", "invalid_configuration"), cycle.Failures);
+        Assert.Contains(("scan", "unexpected_failure"), cycle.Failures);
     }
 
     private sealed class PrivateFiles : INotificationSetupFiles

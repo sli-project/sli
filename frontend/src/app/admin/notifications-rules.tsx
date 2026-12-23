@@ -16,6 +16,12 @@ function repeats(options: Options, directory: Directory) {
     .filter(Boolean).join(" · ");
 }
 
+function ruleSmtpFailure(item: Rule) {
+  return item.fired_at && item.problem_title && item.smtp_failure_code && item.smtp_failure_at
+    ? <div><strong>{t("reports.v2.notifications.deliveries.columns.channel.labels.smtp")} · {smtpFailure(item.smtp_failure_code)}</strong></div>
+    : null;
+}
+
 function conditions(o: Options) {
   const kinds = [...o.categories.map(key => catalogLabel(key, true)), ...o.kinds.map(key => catalogLabel(key)),
     ...o.subtypes.map(key => catalogLabel(key))];
@@ -76,7 +82,7 @@ export function NotificationRules({ onRefresh, onTemplates, ...directory }: Dire
         disabled={!canEdit || toggle.isPending || selected?.id === item.id} onChange={() => change(item)}/>
     </span> },
     { key: "rule", label: t("notify.rule"), minWidth: "130px", render: item =>
-      <strong>{ruleName(item)}</strong> },
+      <><strong>{ruleName(item)}</strong>{compact && ruleSmtpFailure(item)}</> },
     { key: "conditions", label: t("notify.conditions"), render: ({ options }) => conditions(options) },
     { key: "who", label: t("notify.who"), minWidth: "120px", render: ({ options }) =>
       options.recipients.map((recipient, index) => <div key={index} className={index ? "sli-ds-muted" : undefined}>
@@ -90,7 +96,7 @@ export function NotificationRules({ onRefresh, onTemplates, ...directory }: Dire
   if (!compact) columns.push(
     { key: "repeats", label: t("notify.repeats"), render: ({ options }) => repeats(options, directory) },
     { key: "last", label: t("notify.lastFired"), minWidth: "150px", render: item => item.fired_at && item.problem_title
-      ? <>{item.smtp_failure_code && item.smtp_failure_at && <strong>{t("reports.v2.notifications.deliveries.columns.channel.labels.smtp")} · {smtpFailure(item.smtp_failure_code)} · </strong>}
+      ? <>{ruleSmtpFailure(item)}
         {`${formatDateTime(item.fired_at, timeZone, { withYear: false })} · ${item.problem_title}`}</> : "—" },
   );
   for (const column of columns) {

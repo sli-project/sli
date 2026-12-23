@@ -1,3 +1,5 @@
+using Microsoft.Extensions.DependencyInjection;
+using Sli.Server.Tests.Notifications;
 using Npgsql;
 using Sli.Server.Auth;
 using Sli.Server.Domains;
@@ -40,6 +42,23 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.Equal(new[] { input.Subscription }, await store.DestinationsAsync(1, ct));
         await Assert.ThrowsAsync<ReportScheduleException>(() => service.ConfigureAsync(1, input with { Domain = 9999 }, ct));
         var schedule = await service.ConfigureAsync(1, input, ct);
+        Assert.True(await store.HasWorkAsync(ct));
+        using (var host = WeeklyTelegramProducerTests.Graph(connections, reports, bindings, clock))
+        {
+            var scope = host.Services.CreateScope();
+            scope.ServiceProvider.GetRequiredService<WeeklyTelegramService>();
+            scope.ServiceProvider.GetRequiredService<WeeklyTelegramDelivery>();
+            var error = Assert.Throws<InvalidOperationException>(scope.Dispose);
+            var cycle = new WeeklyTelegramHealth.Cycle();
+            cycle.Fail("scope_dispose", error);
+            Assert.Contains(("scope_dispose", "async_disposal_required"), cycle.Failures);
+            var log = new WeeklyTelegramProducerTests.Log();
+            var worker = new WeeklyTelegramProducer(host.Services.GetRequiredService<IServiceScopeFactory>(),
+                host.Services.GetRequiredService<WeeklyTelegramHealth>(), log);
+            await worker.TickAsync(ct);
+            Assert.Empty(log.Lines);
+            Assert.Empty(bindings.Delivered);
+        }
         Assert.False(await service.ProduceAsync(schedule, ct));
         clock.Now = clock.Now.AddDays(1);
         var outcomes = await Task.WhenAll(service.ProduceAsync(schedule, ct), service.ProduceAsync(schedule, ct));
@@ -103,6 +122,7 @@ public sealed partial class HomeSummaryEndpointTests
         await store.DisableAsync(1, schedule.Input.Revision, ct);
         var disabled = Assert.IsType<WeeklyTelegramSchedule>(await store.GetAsync(1, ct));
         Assert.False(disabled.Input.Enabled);
+        Assert.False(await store.HasWorkAsync(ct));
         Assert.True(await store.AlreadyEnqueuedAsync(1, publishedSlot, ct));
         schedule = await service.ConfigureAsync(1, input with { Revision = disabled.Input.Revision }, ct);
         Assert.True(await store.AlreadyEnqueuedAsync(1, publishedSlot, ct));
@@ -123,6 +143,7 @@ public sealed partial class HomeSummaryEndpointTests
         clock.Now = clock.Now.AddDays(7);
         Assert.True(await service.ProduceAsync(schedule, ct));
         await store.DisableAsync(1, schedule.Input.Revision, ct);
+        Assert.True(await store.HasWorkAsync(ct)); // Pending job without an enabled schedule.
         disabled = Assert.IsType<WeeklyTelegramSchedule>(await store.GetAsync(1, ct));
         schedule = await service.ConfigureAsync(1, input with { Revision = disabled.Input.Revision }, ct);
         clock.Now = clock.Now.AddDays(7);
@@ -132,6 +153,22 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.True(await delivery.ProcessAsync(ct));
         Assert.Equal(3, bindings.Delivered.Count);
         Assert.False(await delivery.ProcessAsync(ct));
+
+        clock.Now = clock.Now.AddDays(7);
+        Assert.True(await service.ProduceAsync(schedule, ct));
+        Assert.NotNull((await store.ClaimAsync(ct)).Job);
+        await store.DisableAsync(1, schedule.Input.Revision, ct);
+        Assert.True(await store.HasWorkAsync(ct)); // Only the interrupted send remains.
+        await ScoreSeed(admin, ct, """
+            update public.weekly_telegram_jobs set started_at=clock_timestamp()-interval '6 minutes' where state='sending';
+            """);
+        Assert.False(await delivery.ProcessAsync(ct));
+        Assert.False(await store.HasWorkAsync(ct));
+        Assert.Equal(3, bindings.Delivered.Count);
+        await using (var recovered = new NpgsqlCommand("select state from public.weekly_telegram_jobs where started_at is not null order by slot desc limit 1", admin))
+            Assert.Equal("delivery_unknown", await recovered.ExecuteScalarAsync(ct));
+        disabled = Assert.IsType<WeeklyTelegramSchedule>(await store.GetAsync(1, ct));
+        schedule = await service.ConfigureAsync(1, input with { Revision = disabled.Input.Revision }, ct);
 
         // Existing subscriptions can be disabled, reconfigured and removed in place.
         await ScoreSeed(admin, ct, "update notification_subscriptions set enabled=false,revision=revision+1 where owner_user_id=1");
@@ -170,6 +207,15 @@ public sealed partial class HomeSummaryEndpointTests
         var rollback = Path.ChangeExtension(forward, ".rollback.sql");
         var store = new WeeklyTelegramStore(new ScoreConnections(fixture));
         Assert.False(await store.IsReadyAsync(ct));
+        var services = new ServiceCollection();
+        services.AddSingleton<Sli.Server.Infrastructure.IPostgresConnectionFactory>(new ScoreConnections(fixture));
+        services.AddWeeklyTelegram();
+        await using var root = services.BuildServiceProvider();
+        var log = new WeeklyTelegramProducerTests.Log();
+        var worker = new WeeklyTelegramProducer(root.GetRequiredService<IServiceScopeFactory>(),
+            root.GetRequiredService<WeeklyTelegramHealth>(), log);
+        await worker.TickAsync(ct);
+        Assert.Empty(log.Lines);
         await ApplyAsNativePeer(forward);
         await using var db = await fixture.Pg.OpenAsync(ct);
         await using var command = new NpgsqlCommand("""

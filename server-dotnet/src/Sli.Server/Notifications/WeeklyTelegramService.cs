@@ -111,7 +111,7 @@ internal sealed class WeeklyTelegramService(WeeklyTelegramStore store, WeeklyTel
     }
 }
 
-internal sealed class WeeklyTelegramProducer(IServiceScopeFactory scopes, ILogger<WeeklyTelegramProducer> logger) : BackgroundService
+internal sealed class WeeklyTelegramProducer(IServiceScopeFactory scopes, WeeklyTelegramHealth health, ILogger<WeeklyTelegramProducer> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -119,33 +119,53 @@ internal sealed class WeeklyTelegramProducer(IServiceScopeFactory scopes, ILogge
         try
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
-            {
-                if (Environment.GetEnvironmentVariable("SLI_NATIVE_UPGRADE_TESTING") == "1") continue;
-                try
-                {
-                    using var scope = scopes.CreateScope();
-                    var store = scope.ServiceProvider.GetRequiredService<WeeklyTelegramStore>();
-                    if (!await store.IsReadyAsync(stoppingToken)) continue;
-                    var producer = scope.ServiceProvider.GetRequiredService<WeeklyTelegramService>();
-                    var delivery = scope.ServiceProvider.GetRequiredService<WeeklyTelegramDelivery>();
-                    await RunCycleAsync(store.ScanAsync, producer.ProduceAsync, delivery.ProcessAsync,
-                        stage => logger.LogWarning("weekly_telegram_stage_unavailable {Stage}", stage), stoppingToken);
-                }
-                catch (Npgsql.PostgresException error) when (error.SqlState == "42P01") { /* Schema 595 is unavailable during upgrade. */ }
-                catch (Exception) when (!stoppingToken.IsCancellationRequested) { logger.LogWarning("weekly_telegram_producer_unavailable"); }
-            }
+                await TickAsync(stoppingToken, Environment.GetEnvironmentVariable("SLI_NATIVE_UPGRADE_TESTING") == "1");
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
+    internal async Task TickAsync(CancellationToken ct, bool upgrading = false)
+    {
+        if (upgrading || ct.IsCancellationRequested) return;
+        var cycle = new WeeklyTelegramHealth.Cycle();
+        string step = "scope_create";
+        try
+        {
+            cycle.Attempted.Add(step);
+            await using var scope = scopes.CreateAsyncScope();
+            try
+            {
+                cycle.Attempted.Add(step = "store_resolve");
+                var store = scope.ServiceProvider.GetRequiredService<WeeklyTelegramStore>();
+                cycle.Attempted.Add(step = "readiness");
+                if (!await store.IsReadyAsync(ct)) return;
+                cycle.Attempted.Add(step = "work_check");
+                if (!await store.HasWorkAsync(ct)) return;
+                cycle.Attempted.Add(step = "producer_resolve");
+                var producer = scope.ServiceProvider.GetRequiredService<WeeklyTelegramService>();
+                cycle.Attempted.Add(step = "delivery_resolve");
+                var delivery = scope.ServiceProvider.GetRequiredService<WeeklyTelegramDelivery>();
+                await RunCycleAsync(store.ScanAsync, producer.ProduceAsync, delivery.ProcessAsync, cycle, ct);
+            }
+            catch (Exception error) when (!ct.IsCancellationRequested) { cycle.Fail(step, error); }
+            finally { cycle.Attempted.Add(step = "scope_dispose"); }
+        }
+        catch (Exception error) when (!ct.IsCancellationRequested) { cycle.Fail(step, error); }
+        finally
+        {
+            if (!ct.IsCancellationRequested) health.Publish(cycle, logger);
+        }
+    }
+
     internal static async Task RunCycleAsync(Func<long, CancellationToken, Task<WeeklyTelegramSchedule[]>> scan,
         Func<WeeklyTelegramSchedule, CancellationToken, Task<bool>> produce, Func<CancellationToken, Task<bool>> deliver,
-        Action<string> warning, CancellationToken ct)
+        WeeklyTelegramHealth.Cycle cycle, CancellationToken ct)
     {
         int attempts = 16;
         await DrainAsync();
         try
         {
+            cycle.Attempted.Add("scan");
             long after = 0;
             while (await scan(after, ct) is { Length: > 0 } schedules)
             {
@@ -154,13 +174,14 @@ internal sealed class WeeklyTelegramProducer(IServiceScopeFactory scopes, ILogge
                     ct.ThrowIfCancellationRequested();
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                    cycle.Attempted.Add("schedule");
                     try { await produce(schedule, deadline.Token); }
-                    catch (Exception) when (!ct.IsCancellationRequested) { warning("schedule"); }
+                    catch (Exception error) when (!ct.IsCancellationRequested) { cycle.Fail("schedule", error); }
                 }
                 after = schedules[^1].Owner;
             }
         }
-        catch (Exception) when (!ct.IsCancellationRequested) { warning("scan"); }
+        catch (Exception error) when (!ct.IsCancellationRequested) { cycle.Fail("scan", error); }
         await DrainAsync();
 
         async Task DrainAsync()
@@ -168,8 +189,9 @@ internal sealed class WeeklyTelegramProducer(IServiceScopeFactory scopes, ILogge
             while (attempts-- > 0)
             {
                 ct.ThrowIfCancellationRequested();
+                cycle.Attempted.Add("delivery");
                 try { if (!await deliver(ct)) break; }
-                catch (Exception) when (!ct.IsCancellationRequested) { warning("delivery"); }
+                catch (Exception error) when (!ct.IsCancellationRequested) { cycle.Fail("delivery", error); }
             }
         }
     }

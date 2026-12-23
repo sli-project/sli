@@ -1444,6 +1444,31 @@ it.each(["en", "ru"] as const)("shows current SMTP refusal in service and summar
   expect(screen.getByText(t("systemStatus.service.notifications")).closest("tr")!.textContent).toContain(t("systemStatus.service.running"));
 });
 
+it.each(["en", "ru"] as const)("shows a weekly failure once alongside SMTP until weekly recovery (%s)", async locale => {
+  setLocale(locale);
+  const data = notifications(true);
+  data.channels[0] = { ...data.channels[0], kind: "smtp", state: "configured",
+    smtp_failure_code: "smtp_auth_failed", smtp_failure_at: "2026-11-14T01:00:00Z" };
+  vi.mocked(api.notificationWorkspace).mockResolvedValue(data);
+  const occurred = "2026-11-14T01:15:42Z";
+  vi.mocked(api.operationsWorkers).mockResolvedValueOnce({ workers: { ...operations.workers,
+    weekly_telegram_failure: { step: "work_check", reason: "access_denied", occurred_at_utc: occurred } } });
+  const view = renderPage();
+  const name = t("systemStatus.weekly");
+  const row = (await screen.findByText(name)).closest("tr")!;
+  expect(row.textContent).toContain(t("systemStatus.weekly.work_check"));
+  expect(row.textContent).toContain(t("systemStatus.weekly.access_denied"));
+  expect(row.textContent).toContain(formatDateTime(occurred, "UTC", { seconds: true }));
+  expect(screen.getAllByText(name)).toHaveLength(1);
+  const smtp = t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_auth_failed");
+  await waitFor(() => expect(screen.getByText(t("systemStatus.service.notifications")).closest("tr")!.textContent).toContain(smtp));
+  expect(screen.getByText("0 / 2")).toBeTruthy();
+  view.unmount();
+  renderPage();
+  expect(await screen.findByText("0 / 1")).toBeTruthy();
+  expect(screen.queryByText(name)).toBeNull();
+});
+
 it("keeps the delivery service unconfirmed when the workspace is inaccessible", async () => {
   vi.mocked(api.notificationWorkspace).mockRejectedValue(new Error("denied"));
   renderPage();
