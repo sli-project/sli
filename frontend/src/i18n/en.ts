@@ -327,6 +327,7 @@ export const en: Record<MessageKey, string> = {
   "reports.gpo.account.minimum_password_age": "Minimum password age",
   "reports.gpo.account.maximum_password_age": "Maximum password age",
   "reports.gpo.account.password_history": "Enforce password history",
+  "reports.gpo.account.clear_text_password": "Store passwords using reversible encryption",
   "reports.gpo.account.password_complexity": "Password must meet complexity requirements",
   "reports.gpo.account.account_lockout_threshold": "Account lockout threshold",
   "reports.gpo.account.account_lockout_duration": "Account lockout duration",

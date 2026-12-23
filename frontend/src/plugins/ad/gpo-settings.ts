@@ -168,7 +168,9 @@ export function displaySetting(row: Setting) {
     category = t("reports.gpo.registry");
     settingName = name && !keyName && !name.includes("\\") ? name : path?.split("\\").at(-1) || t("reports.gpo.registry_setting");
   } else if (row.category === "Account Policy") {
-    known = name && Object.hasOwn(accountPolicies, name) ? accountPolicies[name] : known;
+    const accountName = name && (Object.hasOwn(accountPolicies, name) ? name
+      : ["MinimumPasswordLength", "PasswordComplexity", "PasswordHistorySize", "MinimumPasswordAge", "MaximumPasswordAge", "ClearTextPassword"].find(candidate => candidate.toLowerCase() === name.toLowerCase()));
+    known = accountName ? accountPolicies[accountName] : known;
     category = t(kerberos ? "reports.gpo.security.kerberos" : "reports.gpo.account_policy");
   } else if (row.category === "User Rights Assignment") {
     category = t("reports.gpo.user_rights");

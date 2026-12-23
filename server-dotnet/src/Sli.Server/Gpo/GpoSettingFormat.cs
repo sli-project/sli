@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Sli.Agent.Protocol;
 using static Sli.Server.Gpo.GpoJson;
 
 namespace Sli.Server.Gpo;
@@ -13,6 +14,17 @@ internal static class GpoSettingFormat
         foreach (var group in left)
         {
             var other = right[group.Key];
+            bool readable = group.Any(GpoPasswordPolicy.IsReadable);
+            if (readable != other.Any(GpoPasswordPolicy.IsReadable))
+            {
+                var hidden = (readable ? other : group).Where(row => row.Text("category") == "Account Policy"
+                    && row.Text("setting_name") == "значение скрыто").ToArray();
+                if (hidden.Length > 0)
+                {
+                    removed.UnionWith(hidden);
+                    removed.UnionWith((readable ? group : other).Where(GpoPasswordPolicy.IsReadable));
+                }
+            }
             bool first = group.Any(New);
             if (first == other.Any(New)) continue;
             AlignGroup(first ? group : other, first ? other : group);

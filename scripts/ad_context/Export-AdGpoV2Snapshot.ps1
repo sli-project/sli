@@ -353,7 +353,12 @@ function Convert-GpoReportSettings {
     }
 
     $sideNode = $sideNode.CloneNode($true)
-    Protect-SLIGpoXmlValues -Node $sideNode
+    Protect-SLIGpoXmlValues -Node $sideNode -V2Settings
+    if ($sideNode.SelectSingleNode(".//*[local-name()='Account']")) {
+        $accounts = ConvertTo-SLIGpoV2Settings @PSBoundParameters -ObservedAt $script:ObservedAt -PasswordAccountsOnly
+        if ($accounts.truncated) { return $accounts }
+        foreach ($row in $accounts.rows) { [void]$rows.Add($row) }
+    }
 
     $auditCounts = @{}
     foreach ($subcategory in $sideNode.SelectNodes(".//*[local-name()='SubcategoryGuid']")) {
@@ -374,6 +379,7 @@ function Convert-GpoReportSettings {
 
         $leafNodes = $extensionNode.SelectNodes(".//*[not(*)]")
         foreach ($leaf in $leafNodes) {
+            if (Test-SLIPasswordAccount $leaf.ParentNode) { continue }
             if ($rows.Count -ge $Maximum) {
                 return [pscustomobject][ordered]@{ rows = @($rows); truncated = $true; source_status = "partial" }
             }
