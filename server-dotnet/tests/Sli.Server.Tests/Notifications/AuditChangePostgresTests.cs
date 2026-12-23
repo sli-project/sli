@@ -278,30 +278,84 @@ public sealed class AuditChangePostgresTests
         }
     }
 
-    [Fact]
-    public async Task Upgrade_and_rollback_preserve_individual_legacy_campaigns()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(8)]
+    public async Task Upgrade_and_rollback_preserve_individual_legacy_campaigns(int open)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct, throughVersion: 720);
         await using var owner = await fixture.Pg.OpenAsync(ct);
-        await PostCollectionPostgres.Sql(owner, """
+        await using var seed = new NpgsqlCommand("""
             with old as (
-                insert into findings(fingerprint,rule_code,title,severity,status,first_seen_utc,last_seen_utc,evidence_count)
-                select 'old:'||n,'semantic.qw.audit-disabled','Fixture','high','new',now()::text,now()::text,1
-                from generate_series(1,2) n returning id,fingerprint
+                insert into findings(fingerprint,rule_code,title,severity,status,first_seen_utc,last_seen_utc,evidence_count,
+                    closed_at,status_reason)
+                select 'semantic:'||lpad(n::text,64,'0'),'semantic.qw.audit-disabled','Fixture','high',case when n<=@open then 'new' else 'closed' end,
+                    '2026-01-01T00:00:00Z',(timestamptz '2026-01-01 00:00Z'+n*interval '1 hour')::text,1,
+                    case when n>@open then '2026-01-03T00:00:00Z' end,
+                    case when n>@open then 'problem_autoclose:1' end
+                from generate_series(1,@open+2) n returning id,fingerprint,last_seen_utc,closed_at,status_reason
+            ), history as (
+                insert into finding_status_history(finding_id,old_status,new_status,changed_at,changed_by,note)
+                select id,'new','closed',closed_at::timestamptz,'SLI',status_reason from old where closed_at is not null
             )
-            insert into problem_campaigns444 select id,'audit:900001:0cce921'||right(fingerprint,1)||'-69ae-11d9-bed3-505054503030',
-                now(),now(),null from old
-            """, ct);
+            insert into problem_campaigns444
+            select id,'audit:900001:0cce92'||(14+split_part(fingerprint,':',2)::int)||'-69ae-11d9-bed3-505054503030',
+                last_seen_utc::timestamptz,last_seen_utc::timestamptz,null from old
+            """, owner);
+        seed.Parameters.AddWithValue("open", open);
+        await seed.ExecuteNonQueryAsync(ct);
         await using var keys = new NpgsqlCommand("""
-            select array_agg(group_key order by finding_id) from problem_campaigns444 c
-            join findings f on f.id=c.finding_id where status='new'
+            select array_agg(group_key order by split_part(fingerprint,':',2)::int) from problem_campaigns444 c
+            join findings f on f.id=c.finding_id
             """, owner);
         var before = Assert.IsType<string[]>(await keys.ExecuteScalarAsync(ct));
         var path = MigrationDirectory.Read(723).Single(m => m.Version == 723).Path;
         await fixture.Pg.ApplyFileAsync(path, null, ct);
-        Assert.Equal(new[] { "audit:900001", "audit:900001" }, Assert.IsType<string[]>(await keys.ExecuteScalarAsync(ct)));
+        int selected = open == 0 ? 2 : open;
+        Assert.Equal(before.Select((key, i) => i < open || i + 1 == selected ? "audit:900001" : key),
+            Assert.IsType<string[]>(await keys.ExecuteScalarAsync(ct)));
+
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture,
+            await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [4719],
+                nativeFields: new Dictionary<string, string> {
+                    ["SubjectUserSid"] = "S-1-5-18", ["CategoryId"] = "%%8273",
+                    ["SubcategoryGuid"] = "{0cce9225-69ae-11d9-bed3-505054503030}", ["AuditPolicyChanges"] = "%%8448"
+                }), ct);
+        await using var runtime = PasswordProducerRuntime.Create(
+            key => key == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        await using (var tx = await worker.BeginTransactionAsync(ct))
+        {
+            var sql = new DetectionSql(worker, tx);
+            var source = Assert.Single(await sql.Rows("select source from public.t109_detection_sources()", ct))["source"]!.AsObject();
+            Assert.Equal(1, await DetectionProducer.RunPrecursors(sql, source, DateTimeOffset.UtcNow, ct));
+            await tx.CommitAsync(ct);
+        }
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(_ => null), SemanticRuntimeSettings.FindingsMode, 16);
+        var result = await production.ProcessRisk(worker, ct, freshDetectionsOnly: true);
+        if (result.Number("failed") > 0) await fixture.AssertNoSqlErrorsAsync(ct);
+        Assert.Equal(1, result.Number("completed"));
+        await using var check = new NpgsqlCommand("""
+            select fingerprint,status,last_seen_utc::timestamptz > timestamptz '2026-01-03 00:00Z',
+                exists(select from finding_event_copies337 where finding_id=f.id and event_kind=4719)
+            from findings f order by id
+            """, owner);
+        await using (var read = await check.ExecuteReaderAsync(ct))
+        {
+            for (int n = 1; n <= open + 2; n++)
+            {
+                Assert.True(await read.ReadAsync(ct));
+                Assert.Equal($"semantic:{n:D64}", read.GetString(0));
+                Assert.Equal(n <= open || n == selected, read.GetString(1) != "closed");
+                Assert.Equal(n == selected, read.GetBoolean(2));
+                Assert.Equal(n == selected, read.GetBoolean(3));
+            }
+            Assert.False(await read.ReadAsync(ct));
+        }
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), null, ct);
         Assert.Equal(before, Assert.IsType<string[]>(await keys.ExecuteScalarAsync(ct)));
     }

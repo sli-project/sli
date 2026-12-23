@@ -851,8 +851,15 @@ public sealed partial class ProblemRepository
         if (!query.Compact) {
             await AttachDetails(tx, rows, ct, query.QueueList && query.FindingId is null, useStoredRows && query.FindingId is null);
             var detectionIds = rows.OfType<JsonObject>().Where(r => HasDetectionFacts(ProblemJson.Text(r["rule_code"]))).Select(r => ProblemJson.Long(r["id"])).ToArray();
-            if (detectionIds.Length > 0) AttachDetectionPresentation(rows.OfType<JsonObject>(), (await Rows(tx,
-                DetectionChangePresentationSql, new() { ["ids"] = detectionIds }, ct)).OfType<JsonObject>());
+            if (detectionIds.Length > 0) {
+                bool auditChanges = rows.OfType<JsonObject>().Any(r => ProblemJson.Text(r["rule_code"]) == "semantic.qw.audit-disabled")
+                    && ProblemJson.Bool((await One(tx,
+                        "select to_regprocedure('public.audit_change723(bigint,timestamptz)') is not null as available",
+                        null, ct))?["available"]);
+                AttachDetectionPresentation(rows.OfType<JsonObject>(), (await Rows(tx,
+                    auditChanges ? DetectionChangePresentationSql : DetectionPresentationSql,
+                    new() { ["ids"] = detectionIds }, ct)).OfType<JsonObject>());
+            }
             if (query.PageQueue) await AttachQueueNames(rows, async (family, domains, token) => {
                 // A missing optional snapshot table must not abort the remaining finding reads.
                 await tx.SaveAsync("queue_names", token);

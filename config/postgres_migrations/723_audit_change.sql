@@ -25,10 +25,16 @@ select signature,pg_get_functiondef(signature) from (values
 create table public.audit_keys723(finding_id bigint primary key references public.findings(id) on delete cascade,old_key text not null);
 revoke all on public.audit_keys723 from public;
 insert into public.audit_keys723
-select c.finding_id,c.group_key from public.problem_campaigns444 c join public.findings f on f.id=c.finding_id
-where f.rule_code='semantic.qw.audit-disabled' and (f.status in ('new','confirmed','repeated','active','review')
-    or f.status='closed' and public.was_auto_closed571(f.id,f.closed_at,f.status_reason))
-    and c.group_key ~ '^audit:[0-9]+:';
+-- A newer auto-closed campaign must never compete with an open one.
+select finding_id,group_key from (
+    select c.finding_id,c.group_key,f.status,
+        row_number() over (partition by split_part(c.group_key,':',2)
+            order by (f.status='closed'),c.last_failure desc,c.finding_id) as priority
+    from public.problem_campaigns444 c join public.findings f on f.id=c.finding_id
+    where f.rule_code='semantic.qw.audit-disabled' and (f.status in ('new','confirmed','repeated','active','review')
+        or f.status='closed' and public.was_auto_closed571(f.id,f.closed_at,f.status_reason))
+        and c.group_key ~ '^audit:[0-9]+:'
+) eligible where status<>'closed' or priority=1;
 update public.problem_campaigns444 c set group_key=split_part(k.old_key,':',1)||':'||split_part(k.old_key,':',2)
 from public.audit_keys723 k where k.finding_id=c.finding_id;
 
