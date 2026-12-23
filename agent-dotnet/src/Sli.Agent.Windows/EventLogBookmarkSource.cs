@@ -23,7 +23,7 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
     public static string? FindLogon(ulong luid, DateTimeOffset start, DateTimeOffset end, long before)
     {
         // A startup between the logon and read invalidates even a recently reused LUID.
-        string range = FormattableString.Invariant($"EventRecordID < {before} and TimeCreated[@SystemTime >= '{start.UtcDateTime:O}' and @SystemTime <= '{end.UtcDateTime:O}']");
+        string range = FormattableString.Invariant($"EventRecordID < {before} and TimeCreated[@SystemTime >= '{start.UtcDateTime:O}' and @SystemTime <= '{end.AddTicks(1).UtcDateTime:O}']");
         string query = $"*[System[{range}] and (System[EventID=4608] or (System[EventID=4624] and EventData[Data[@Name='TargetLogonId']='0x{luid:x}']))]";
         using var reader = new EventLogReader(new EventLogQuery("Security", PathType.LogName, query)
             { ReverseDirection = true, TolerateQueryErrors = false }) { BatchSize = 1 };
