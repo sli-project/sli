@@ -165,11 +165,16 @@ begin
                     and q.partition_oid=r.partition_oid limit 128 for update skip locked);
             continue;
         end if;
-        insert into public.finding_evidence_source_bindings(principal_oid,principal_name,installation_id,plugin_id,
+        insert into public.finding_evidence_source_bindings as b(principal_oid,principal_name,installation_id,plugin_id,
             source_instance_id,source_generation,collection_scope_id,storage_kind,log_source_id,agent_id)
         values(login,session_user,(r.scope->>'installation_id')::uuid,'sli.workstations',
             r.scope->>'source_instance_id',r.scope->>'source_generation','','core_event',
-            (r.origin->>'log_source_id')::bigint,(r.origin->>'agent_id')::uuid) on conflict do nothing;
+            (r.origin->>'log_source_id')::bigint,(r.origin->>'agent_id')::uuid)
+        on conflict(principal_oid,installation_id,plugin_id,source_instance_id,source_generation,collection_scope_id,storage_kind)
+        do update set agent_id=excluded.agent_id,log_source_id=excluded.log_source_id,principal_name=excluded.principal_name
+        where b.plugin_id='sli.workstations' and b.storage_kind='core_event'
+          and (b.agent_id,b.log_source_id,b.principal_name) is distinct from
+              (excluded.agent_id,excluded.log_source_id,excluded.principal_name);
         return next jsonb_build_object('scope',r.scope);
     end loop;
 end $$;

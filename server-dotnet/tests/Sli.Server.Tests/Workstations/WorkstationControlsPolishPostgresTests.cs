@@ -23,7 +23,7 @@ namespace Sli.Server.Tests.Workstations;
 [Collection("Semantic producer environment")]
 public sealed class WorkstationControlsPolishPostgresTests
 {
-    private sealed class Connections(string dsn) : IPostgresConnectionFactory
+    internal sealed class Connections(string dsn) : IPostgresConnectionFactory
     {
         public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
         {
@@ -33,7 +33,7 @@ public sealed class WorkstationControlsPolishPostgresTests
         }
     }
 
-    private sealed class StaticEventLog(EventRow[] rows) : IEventLogSource
+    internal sealed class StaticEventLog(EventRow[] rows) : IEventLogSource
     {
         public SourceBatch Read(string channel, ChannelProgress progress, int limit) =>
             channel == "Security" ? new(rows) : new([]);

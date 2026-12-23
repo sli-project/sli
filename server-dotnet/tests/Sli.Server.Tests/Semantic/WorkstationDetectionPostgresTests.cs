@@ -1,3 +1,13 @@
+using System.Security.Cryptography;
+using Microsoft.Extensions.Logging.Abstractions;
+using Sli.Agent.Core;
+using Sli.Agent.Protocol;
+using Sli.Server.Agents.Consumer;
+using Sli.Server.Agents.Ingress;
+using Sli.Server.Agents.Registry;
+using Sli.Server.Tests.Agents;
+using Controls = Sli.Server.Tests.Workstations.WorkstationControlsPolishPostgresTests;
+using Ws = Sli.Server.Workstations.Ws;
 using Npgsql;
 using Sli.Server.Semantic;
 using Sli.Server.Semantic.Password;
@@ -8,6 +18,7 @@ using Xunit;
 
 namespace Sli.Server.Tests.Semantic;
 
+[Collection("Semantic producer environment")]
 public sealed class WorkstationDetectionPostgresTests
 {
     [Fact]
@@ -24,6 +35,203 @@ public sealed class WorkstationDetectionPostgresTests
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(file, ".rollback.sql"), null, ct);
         await fixture.Pg.ApplyFileAsync(file, null, ct);
         Assert.Equal(activation, await query.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
+    public async Task Replacement_only_rebinds_the_active_station_and_preserves_published_evidence()
+    {
+        await WithStations(async (owner, send, sweep, ct) =>
+        {
+            var a = await send("WS-A", [new(1, 1001, "first")], null);
+            var other = await send("WS-C", [new(1, 1001, "other")], null);
+            await sweep(2);
+            async Task<object?> Binding(Guid host) => await Ws.Scalar(owner, """
+                select agent_id from finding_evidence_source_bindings
+                where plugin_id='sli.workstations' and storage_kind='core_event' and source_instance_id=@p0
+                """, ct, host.ToString());
+            Assert.Equal(a.Agent, await Binding(a.Host));
+            await Ws.Exec(owner, "update sli_agents set status='disabled' where id=@p0", ct, a.Agent);
+            var b = await send("WS-A", [new(2, 1002, "second")], a.Host);
+            foreach (var invalid in new[] { other.Agent, b.Agent })
+            {
+                await using var tx = await owner.BeginTransactionAsync(ct);
+                if (invalid == b.Agent)
+                    await Ws.Exec(owner, "update sli_agents set status='disabled' where id=@p0", ct, invalid);
+                await Ws.Exec(owner, "update workstation_pending724 set origin=jsonb_set(origin,'{agent_id}',to_jsonb(@p0::uuid))", ct, invalid);
+                await Ws.Exec(owner, "set local session authorization sli_semantic_login; set local role adlog_semantic_worker", ct);
+                Assert.Equal(0L, await Ws.Scalar(owner, """
+                    select count(*) from default_detection_sources() where source#>>'{scope,plugin_id}'='sli.workstations'
+                    """, ct));
+                await Ws.Exec(owner, "reset role; reset session authorization", ct);
+                Assert.Equal(a.Agent, await Binding(a.Host));
+                await tx.RollbackAsync(ct);
+            }
+            await sweep(1);
+            Assert.Equal(b.Agent, await Binding(a.Host));
+            Assert.Equal(other.Agent, await Binding(other.Host));
+            await Ws.Exec(owner, "delete from event_hot where event_kind=4732", ct);
+            Assert.Equal(2L, await Ws.Scalar(owner, """
+                select count(distinct f.id) from findings f join finding_event_copies337 c on c.finding_id=f.id
+                join finding_evidence_refs r on r.finding_id=f.id and r.native_id=c.event_id::text
+                join finding_event_details337 d on d.finding_id=f.id and d.event_db_id=c.event_id
+                where d.event_id=4732 and d.subject_user_name=f.actor and r.source_instance_id=@p0 and r.sha256=encode(c.source_sha256,'hex')
+                  and semantic_finding_in_domains_v265(f.id,array[c.domain_id])
+                  and not semantic_finding_in_domains_v265(f.id,array[c.domain_id+1])
+                  and ((f.actor='first' and c.method#>>'{$origin,agent_id}'=@p1)
+                    or (f.actor='second' and c.method#>>'{$origin,agent_id}'=@p2))
+                """, ct, a.Host.ToString(), a.Agent.ToString(), b.Agent.ToString()));
+        });
+    }
+
+    [Fact]
+    public async Task Late_addition_keeps_newest_facts_and_equal_time_uses_larger_id()
+    {
+        await WithStations(async (owner, send, sweep, ct) =>
+        {
+            await send("WS-A", [new(1, 1001, "newer", 1), new(2, 1002, "another", 1),
+                new(3, 1001, "older", 0), new(4, 1002, "tie", 1)], null, 2);
+            await sweep(2);
+            Assert.Equal(2L, await Ws.Scalar(owner, """
+                select count(*) from findings f join finding_event_copies337 c
+                  on c.finding_id=f.id and c.event_id=f.last_evidence_event_id
+                where f.evidence_count=2 and f.repeat_count=1 and f.source='WS-A'
+                  and f.last_seen_utc::timestamptz=c.time_created_utc
+                  and ((c.event_record_id=1 and f.actor='newer' and f.target='member-1'
+                    and f.first_seen_utc::timestamptz=c.time_created_utc-interval '1 hour')
+                    or (c.event_record_id=4 and f.actor='tie' and f.target='member-4'))
+                """, ct));
+        });
+    }
+
+    [Fact]
+    public async Task Real_backlog_serves_second_station_and_publishes_each_record_once()
+    {
+        await WithStations(async (owner, send, sweep, ct) =>
+        {
+            await send("WS-A", Enumerable.Range(1,129).Select(i => new Addition(i, 1000+i, "first")).ToArray(), null);
+            Assert.Equal(129L, await Ws.Scalar(owner, "select count(*) from workstation_pending724", ct));
+            await sweep(128);
+            var last = await Ws.Scalar(owner, "select event_id from workstation_pending724", ct);
+            await send("WS-C", [new(1, 1001, "other")], null);
+            await sweep(2);
+            await sweep(0);
+            Assert.Equal(0L, await Ws.Scalar(owner, "select count(*) from workstation_pending724", ct));
+            Assert.Equal(true, await Ws.Scalar(owner, """
+                select count(*)=130 and count(distinct c.event_id)=130 and count(distinct f.id)=130
+                    and bool_and(f.evidence_count=1 and f.repeat_count=0)
+                    and bool_or(c.event_id=@p0 and c.computer='WS-A')
+                    and bool_or(c.event_record_id=129 and c.computer='WS-A')
+                    and bool_or(c.computer='WS-C' and f.actor='other')
+                from findings f join finding_event_copies337 c on c.finding_id=f.id
+                join semantic_finding_publications p on p.finding_id=f.id
+                where f.rule_code='semantic.qw.workstation-local-admin'
+                """, ct, last));
+        });
+    }
+
+    private sealed record Addition(int Record, int Member, string Actor, int Hour = 0);
+    private delegate Task<(Guid Agent, Guid Host)> Send(string name, Addition[] rows, Guid? replacementSource, int firstPage = 0);
+
+    private static async Task WithStations(Func<NpgsqlConnection, Send, Func<int, Task>, CancellationToken, Task> test)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        using var guard = new SemanticProducerPostgresTests.Admission(mode: null);
+        guard.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "post-collection.lock"));
+        guard.Set("SLI_PLUGIN_RUNTIME_DIR", null);
+        guard.Set("SLI_PLUGIN_LOCK_DIR", null);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await WorkerSqlPostgresTests.AuthorizeStorageAsync(owner, fixture.Pg.Root, ct);
+        await Ws.Exec(owner, """
+            update plugin_installations_v1 set desired_activation='enabled_manual',component_runtime='running'
+                where plugin_id='sli.workstations';
+            update workstation_activation724 set activated_at=clock_timestamp()-interval '2 hours'
+            """, ct);
+        var connections = new Controls.Connections(fixture.Dsn("adlog_user"));
+        await using var app = await connections.OpenAsync(ct);
+        using var keys = new WriteSqlPostgresTests.Certificates();
+        var auth = new AgentIdentityService(keys.Ca);
+        var diagnostics = new AgentIngressDiagnostics(fixture.Pg.Root, NullLogger<AgentIngressDiagnostics>.Instance, TimeProvider.System);
+        var limits = AgentInboxLimits.FromEnvironment(_ => null) with { FreeDiskBytes = () => 20L * 1024 * 1024 * 1024 };
+        var ingress = new AgentPacketService(TimeProvider.System, limits, diagnostics);
+        await using var storage = new DirectAdDcRuntime(NpgsqlDataSource.Create(fixture.Dsn("sli_storage_login")),
+            Path.Combine(PostCollectionPostgres.Repository(), "config", "event_catalog.json"));
+        var consumer = new AgentWorkstationInboxConsumer(connections, storage);
+        await using var runtime = PasswordProducerRuntime.Create(
+            name => name == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
+            _ => throw new InvalidOperationException());
+        await using var worker = await runtime.OpenAsync(ct);
+        var production = new SemanticProduction(runtime, SemanticRuntimeSettings.Read(_ => null),
+            SemanticRuntimeSettings.FindingsMode, 16);
+        async Task Sweep(int expected)
+        {
+            var (cycle, _) = await production.ProcessDefaultDetections(worker, ct);
+            Assert.True(cycle.Number("failed") == 0 && cycle.Number("jobs") == expected, cycle.ToJsonString());
+            for (long remaining = expected; remaining > 0;)
+            {
+                var risk = await production.ProcessRisk(worker, ct);
+                Assert.True(risk.Number("failed") == 0 && risk.Number("completed") > 0, risk.ToJsonString());
+                remaining -= risk.Number("completed");
+            }
+        }
+        async Task<(Guid, Guid)> Import(string name, Addition[] rows, Guid? replacementSource, int firstPage)
+        {
+            // The enrollment helper issues a fresh installer for each registration.
+            await Ws.Exec(owner, "update sli_agent_console_tokens set revoked_at=clock_timestamp() where installer is not null and revoked_at is null", ct);
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var (agent, host, certificate, policy) = await AgentPacketReportPostgresTests.EnrollPackagedWorkstationAsync(
+                fixture, owner, keys.Ca, key, name, ct);
+            using var peer = certificate;
+            if (replacementSource is Guid source)
+            {
+                host = source;
+                // Stage the transfer in one transaction as required by agent_runtime_source_guard_v296.
+                await Ws.Exec(owner, """
+                    insert into sli_agent_runtime_switches(old_agent_id,new_agent_id,state,old_revision,new_revision,
+                        old_control,actor,staged_xact_id)
+                    select a.id,b.id,'draining',a.policy_revision,b.policy_revision,a.collection_policy,'operator',pg_current_xact_id()
+                    from sli_agents a,sli_agents b where a.host_id=@p0 and b.id=@p1;
+                    update sli_agents set source_host_id=@p0,source_agent_id=(select id from sli_agents where host_id=@p0)
+                    where id=@p1;
+                    update sli_agent_runtime_switches set state='completed',completed_at=clock_timestamp(),staged_xact_id=null
+                    where new_agent_id=@p1
+                    """, ct, host, agent);
+                Assert.Equal(true, await Ws.Scalar(owner, "select set_workstation_journal_grant412(@p0,true)", ct, agent));
+            }
+            var now = Iso8601.Truncate(DateTimeOffset.UtcNow);
+            EventRow Event(Addition row) => new($"""
+                <Event xmlns="{EventXml.Namespace}"><System><Provider Name="Microsoft-Windows-Security-Auditing"/>
+                <EventID>4732</EventID><EventRecordID>{row.Record}</EventRecordID>
+                <TimeCreated SystemTime="{Iso8601.Format(now.AddHours(row.Hour-1))}"/>
+                <Channel>Security</Channel><Computer>{name}</Computer></System><EventData>
+                <Data Name="SubjectUserName">{row.Actor}</Data>
+                <Data Name="MemberSid">S-1-5-21-100000001-200000002-300000003-{row.Member}</Data>
+                <Data Name="MemberName">member-{row.Record}</Data>
+                <Data Name="TargetSid">S-1-5-32-544</Data></EventData></Event>
+                """, $"bookmark-{row.Record}");
+            Sample? previous = null;
+            int sequence = 0;
+            foreach (var page in rows.Chunk(firstPage > 0 ? firstPage : policy.BatchSize))
+            {
+                var module = new WorkstationsModule(host.ToString(), policy, new Controls.StaticEventLog(page.Select(Event).ToArray()));
+                var sample = Assert.IsType<Sample>(module.Collect(previous is null ? null :
+                    new CapturedPosition(previous.Generation, previous.CursorAfter), now, "Security").Sample);
+                var packet = Packets.Make(new EcdsaPacketSigner(key), agent.ToString(), ++sequence, sample, now);
+                await using var tx = await app.BeginTransactionAsync(ct);
+                var sender = await auth.AuthenticateAsync(app, tx, peer, false, ct);
+                var receipt = await ingress.ReceiveAsync(app, tx, sender, peer, packet.ToJson(), ct);
+                Assert.Equal("committed", receipt.Text("status"));
+                await tx.CommitAsync(ct);
+                var result = await consumer.RunOnceAsync(10, ct);
+                Assert.True(result.Imported == 1, string.Join(", ", result.PendingReasons));
+                if (sequence == 1 && firstPage > 0) await Sweep(firstPage);
+                previous = sample;
+            }
+            return (agent, host);
+        }
+        await test(owner, Import, Sweep, ct);
+        await fixture.AssertNoSqlErrorsAsync(ct);
     }
 
     internal static async Task Publish(SqlPostgresFixture fixture, NpgsqlConnection owner, CancellationToken ct)
@@ -112,9 +320,6 @@ public sealed class WorkstationDetectionPostgresTests
             "update workstation_journal_grants412 set enabled=false",
             "delete from workstation_activation724",
             "update workstation_activation724 set activated_at=activated_at+interval '1 microsecond'",
-            "update workstation_journal_grants412 set config=config||jsonb_build_object('families',jsonb_build_object('local_admins',false))",
-            "update workstation_journal_grants412 set config=config||jsonb_build_object('deny_event_ids',jsonb_build_array(4732))",
-            "update workstation_journal_grants412 set config=config||jsonb_build_object('family_filters',jsonb_build_object('local_admins',jsonb_build_object('deny_event_ids',jsonb_build_array(4732))))",
             "update event_hot set fields=jsonb_set(fields,'{MemberSid}',to_jsonb('S-1-5-18'::text)) where event_kind=4732",
             "update event_hot set method=jsonb_set(method,'{$principals,TargetSid}',to_jsonb('S-1-5-32-545'::text)) where event_kind=4732",
             "update event_hot set method=jsonb_set(method,'{$principals,SubjectUserSid}',to_jsonb('S-1-5-18'::text)) where event_kind=4732"
@@ -124,6 +329,33 @@ public sealed class WorkstationDetectionPostgresTests
             // Resolve under the same transaction with the actual worker login.
             await Scalar("set local session authorization sli_semantic_login; set local role adlog_semantic_worker");
             Assert.Equal(false, await Scalar(verify.CommandText));
+            await Scalar("rollback");
+        }
+        foreach (var (patch, allowed) in new[]
+        {
+            ("""{"families":{"local_admins":false}}""", false),
+            ("""{"deny_event_ids":[4732]}""", false),
+            ("""{"allow_event_ids":[4733]}""", false),
+            ("""{"family_filters":{"local_admins":{"deny_event_ids":[4732]}}}""", false),
+            ("""{"family_filters":{"local_admins":{"allow_event_ids":[4733]}}}""", false),
+            ("""{"families":{"local_admins":true},"allow_event_ids":[4732],"family_filters":{"local_admins":{"allow_event_ids":[4732]}}}""", true)
+        })
+        {
+            await Scalar("begin");
+            await Ws.Exec(owner, """
+                update sli_agents a set assigned_modules=(
+                    select jsonb_agg(case when m->>'module_id'='sli.workstations'
+                        then jsonb_set(m,'{config}',(m->'config')||@p0::jsonb) else m end order by ord)
+                    from jsonb_array_elements(a.assigned_modules) with ordinality as modules(m,ord))
+                where a.id in (select agent_id from workstation_journal_grants412)
+                """, ct, patch);
+            Assert.Equal(true, await Scalar("select set_workstation_journal_grant412(agent_id,true) from workstation_journal_grants412"));
+            Assert.Equal(1L, await Scalar("""
+                select count(*) from workstation_journal_grants412 g
+                cross join lateral workstation_journal_scope412(g.agent_id,g.source_id::text,null)
+                """));
+            await Scalar("set local session authorization sli_semantic_login; set local role adlog_semantic_worker");
+            Assert.Equal(allowed, await Scalar(verify.CommandText));
             await Scalar("rollback");
         }
         foreach (string field in new[] { "sha256", "scope,source_instance_id", "scope,source_generation" })
@@ -177,6 +409,7 @@ public sealed class WorkstationDetectionPostgresTests
                 and last_seen_utc::timestamptz=first_seen_utc::timestamptz+interval '1 microsecond'
             """, owner);
         var id = Assert.IsType<long>(await query.ExecuteScalarAsync(ct));
+        Assert.Equal(DBNull.Value, await Ws.Scalar(owner, "select actor from findings where id=@p0", ct, id));
         await Notifications.ProblemRepeatNotificationPostgresTests.AssertLocalAdminRepeat(owner, ct);
         var repository = new ProblemRepository(connections, TimeProvider.System);
         await repository.StatusAsync(id, FindingStatusInput.Parse(new() { ["status"] = "active",

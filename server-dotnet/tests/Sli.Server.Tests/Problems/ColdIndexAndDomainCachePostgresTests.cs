@@ -473,7 +473,7 @@ public sealed class ColdIndexAndDomainCachePostgresTests(ITestOutputHelper outpu
 
             // Warm up session plan caches, then reset stats and time cleanly.
             await RunOnceAsync();
-            await PostCollectionPostgres.Sql(owner, "select pg_stat_reset()", ct);
+            await ResetScanStatsAsync(owner, readerConn, ct);
 
             var swVis = Stopwatch.StartNew();
             long visCount;
@@ -769,7 +769,7 @@ public sealed class ColdIndexAndDomainCachePostgresTests(ITestOutputHelper outpu
         Assert.Equal("YYnY", named);
 
         await fixture.Pg.ApplyMigrationsAsync(Enumerable.Reverse(later), ct);
-        await ExecAsync(owner, "select pg_stat_reset()", ct);
+        await ResetScanStatsAsync(owner, reader, ct);
 
         foreach (var (finding, expected) in new (long, string)[]
         {
@@ -797,6 +797,28 @@ public sealed class ColdIndexAndDomainCachePostgresTests(ITestOutputHelper outpu
         await ExecAsync(owner, "update servers set role='workstation' where id=928", ct);
         Assert.Equal("nnnn", await Visible(2010));
         await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    private static async Task ResetScanStatsAsync(NpgsqlConnection owner, NpgsqlConnection reader, CancellationToken ct)
+    {
+        // Each flush needs its own command boundary before the shared counters are reset.
+        await ExecAsync(owner, "select pg_stat_force_next_flush()", ct);
+        await ExecAsync(reader, "select pg_stat_force_next_flush()", ct);
+
+        // A migration client can return before its backend flushes on exit.
+        await using var pending = new NpgsqlCommand("""
+            select exists (
+                select 1 from pg_stat_activity
+                where datname = current_database() and backend_type = 'client backend'
+                  and pid not in (pg_backend_pid(), @reader)
+            )
+            """, owner);
+        pending.Parameters.AddWithValue("reader", reader.ProcessID);
+        while (await pending.ExecuteScalarAsync(ct) is true)
+            await Task.Yield();
+
+        await ExecAsync(owner, "select pg_stat_reset()", ct);
+        await ExecAsync(owner, "select pg_stat_clear_snapshot()", ct);
     }
 
     private static async Task ExecAsync(NpgsqlConnection conn, string sql, CancellationToken ct, params (string Key, object? Value)[] args)

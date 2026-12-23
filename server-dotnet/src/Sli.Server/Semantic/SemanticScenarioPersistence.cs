@@ -327,6 +327,17 @@ internal sealed partial class SemanticProduction
             ? Math.Max(0, (int)evidence.Number("count") - 1) : (int?)null);
         string? severity = passwordSeverity ??
             (campaign is not null && finding.Text("severity") == "critical" ? "critical" : scenario.Text("risk_class"));
+        long? lastEventId = evidence["max_event_id"] is null ? null : evidence.Number("max_event_id");
+        bool replaceFacts = false;
+        if (p.WorkstationFacts is not null)
+        {
+            // The row is locked. A late import can have a larger ID than the newest occurrence.
+            long incoming = long.Parse(p.Native.Single().Text("native_id")!, System.Globalization.CultureInfo.InvariantCulture);
+            long previous = finding.Number("last_evidence_event_id");
+            replaceFacts = created.Count > 0 || (p.At, incoming).CompareTo((SigmaProjection.At(finding, "last_seen_utc"), previous)) > 0;
+            lastEventId = replaceFacts ? incoming : previous;
+            if (!replaceFacts) actor = target = source = null;
+        }
         var updated = campaign is not null && rule == "semantic.qw.audit-disabled" && created.Count == 0
             ? await session.QueryAsync("""
                 -- The findings columns store text. Compare instants first, then write ISO UTC.
@@ -335,7 +346,7 @@ internal sealed partial class SemanticProduction
                     updated_at=now() where id=$2
                 returning status
                 """, ct, SigmaProjection.At(scenario, "last_seen_utc"), id)
-            : await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", findingEvidenceCount, evidence["max_event_id"] is null ? null : evidence.Number("max_event_id"), id, repeats);
+            : await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", findingEvidenceCount, lastEventId, id, repeats, replaceFacts);
         bool reopened = previousStatus == "closed" && updated.SingleOrDefault().Text("status") == "repeated";
         await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding13, ct, sid, id, job, fingerprint, findingEvidenceCount);
         var publication = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding14, ct, sid)).Single()!;

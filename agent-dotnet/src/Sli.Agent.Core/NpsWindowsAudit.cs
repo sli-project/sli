@@ -34,8 +34,7 @@ public sealed class NpsWindowsAudit(string stateDirectory, IDurableFiles files, 
                     throw new AgentException("agent_audit_state_invalid");
                 journal = saved;
             }
-            service = serviceState();
-            if (service is not ("running" or "stopped" or "missing" or "unknown")) service = "unknown";
+            service = ReadService();
             if (observe || journal?["phase"]?.ToString() is not (null or "restored")) ReconcileMask();
         }
         catch (UnauthorizedAccessException) { state = "access_denied"; }
@@ -48,20 +47,31 @@ public sealed class NpsWindowsAudit(string stateDirectory, IDurableFiles files, 
             ["enabled_at"] = state == "ok" && journal?["phase"]?.ToString() == "confirmed" ? journal["enabled_at"]?.DeepClone() : null,
         };
 
+        string ReadService()
+        {
+            var value = serviceState();
+            return value is "running" or "stopped" or "missing" ? value : "unknown";
+        }
         void Save() => files.WriteAtomic(path, CanonicalJson.ToBytes(journal!));
         int Read() => api.Query(Scope).TryGetValue(Subcategory, out int value) && value is >= 0 and <= RequiredMask
             ? value : throw new AgentException("agent_audit_readback_failed");
+
+        bool CanChangeMask()
+        {
+            string ownership = api.Ownership(Scope);
+            policyName = api.PolicyNames(Scope).GetValueOrDefault(Subcategory);
+            var domain = api.DomainAuditPolicy();
+            if (domain == false && ownership == "ok") return true;
+            if (ownership == "managed_by_gpo") state = ownership;
+            else if (domain == true && ownership == "ok") state = mask == RequiredMask ? "ok" : "managed_by_gpo";
+            return false;
+        }
 
         void ReconcileMask()
         {
             if (!api.IsSystem) { state = "access_denied"; return; }
             mask = Read();
-            string ownership = api.Ownership(Scope);
-            policyName = api.PolicyNames(Scope).GetValueOrDefault(Subcategory);
-            var domain = api.DomainAuditPolicy();
-            if (domain != false) { state = domain == true ? "managed_by_gpo" : "unknown"; return; }
-            if (ownership == "managed_by_gpo") { state = ownership; return; }
-            if (ownership != "ok") return;
+            if (!CanChangeMask()) return;
             string? phase = journal?["phase"]?.ToString();
             int? previous = journal?["previous"]?.GetValue<int>();
             if (phase == "restored" && !manage) { state = mask == previous ? "restored" : "conflict"; return; }
@@ -78,30 +88,47 @@ public sealed class NpsWindowsAudit(string stateDirectory, IDurableFiles files, 
                 state = mask == RequiredMask ? "ok" : "missing";
                 return;
             }
-            if (manage && phase is (null or "restored"))
-            {
-                if (mask == RequiredMask) { state = "ok"; return; } // already supplied by somebody else
-                previous = mask;
-                journal = new JsonObject { ["previous"] = mask, ["phase"] = "pending", ["enabled_at"] = null };
-            }
+            bool starting = manage && phase is (null or "restored");
+            if (starting && mask == RequiredMask) { state = "ok"; return; }
             int target = manage ? RequiredMask : previous!.Value;
             if (mask != target)
             {
+                if (manage && serviceState() != "running") return;
+                var expected = mask;
+                mask = Read();
+                if (!CanChangeMask() || mask != expected) return;
+                var before = journal?.DeepClone().AsObject();
+                if (starting) journal = new JsonObject { ["previous"] = mask, ["enabled_at"] = null };
                 journal!["phase"] = manage ? "pending" : "restoring";
                 Save();
-                if (Read() != mask || api.DomainAuditPolicy() != false || api.Ownership(Scope) != "ok")
+                bool ready = false;
+                try
                 {
-                    journal["phase"] = "conflict";
-                    Save();
-                    state = "conflict";
-                    return;
+                    bool wasRunning = service == "running";
+                    service = ReadService();
+                    mask = Read();
+                    if (!CanChangeMask()) return;
+                    if (mask != expected || (manage || wasRunning) && service != "running")
+                    {
+                        state = mask == RequiredMask ? "ok" : "missing";
+                        return;
+                    }
+                    ready = true;
                 }
-                if (manage && serviceState() != "running") return;
+                finally
+                {
+                    if (!ready)
+                    {
+                        journal = before;
+                        if (journal is null) files.Delete(path);
+                        else Save();
+                    }
+                }
                 api.Set(new Dictionary<string, int> { [Subcategory] = target });
                 mask = Read();
                 if (mask != target || api.DomainAuditPolicy() != false || api.Ownership(Scope) != "ok")
                 {
-                    journal["phase"] = "conflict";
+                    journal!["phase"] = "conflict";
                     Save();
                     state = "conflict";
                     return;

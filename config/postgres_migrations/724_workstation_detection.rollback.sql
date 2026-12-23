@@ -25,6 +25,8 @@ begin
         end if;
         execute r.prior;
     end loop;
+    -- Bindings may have rotated since installation. Remove all workstation core-event
+    -- bindings only after the evidence and pending-work guards above have passed.
     delete from public.finding_evidence_source_bindings where plugin_id='sli.workstations' and storage_kind='core_event';
     for r in select * from public.workstation_constraints724 loop
         if not exists(select from pg_constraint where conrelid=r.rel and conname=r.con and pg_get_constraintdef(oid)=r.installed)

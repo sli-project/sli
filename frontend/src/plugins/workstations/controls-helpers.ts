@@ -70,7 +70,7 @@ export function isPostureGap(key: PostureKey, row: FleetPostureRow): boolean {
     case "secureboot":
       return row.sb !== "ok";
     case "firewall":
-      return row.fw !== "ok";
+      return row.fw === "off" || row.fw === "conflict";
     case "appcontrol":
       return row.ac !== "ok";
   }
