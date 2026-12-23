@@ -26,6 +26,7 @@ public sealed class UsersPostgresPerformanceTests
         await fixture.StartAsync(ct, throughVersion: 435);
         var day = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1), TimeSpan.Zero);
         await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.AddSnapshotFamilyCoverageAsync(db, ct);
         await using (var seed = new NpgsqlCommand("""
             insert into servers(id,domain_id,hostname,fqdn,role)
             values(900001,1,'dc01','dc01.example.test','domain_controller');
@@ -110,6 +111,7 @@ public sealed class UsersPostgresPerformanceTests
         await using var setup = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(fixture.Pg.ConnectionString)
             { CommandTimeout = 0 }.ConnectionString);
         await setup.OpenAsync(ct);
+        await PostCollectionPostgres.AddSnapshotFamilyCoverageAsync(setup, ct);
         await using (var seed = new NpgsqlCommand(Seed, setup) { CommandTimeout = 0 })
         {
             seed.Parameters.AddWithValue("day", day);

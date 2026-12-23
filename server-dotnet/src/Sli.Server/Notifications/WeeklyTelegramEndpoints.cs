@@ -15,6 +15,7 @@ internal static class WeeklyTelegramEndpoints
     internal static void AddWeeklyTelegram(this IServiceCollection services)
     {
         services.TryAddSingleton(TimeProvider.System);
+        services.TryAddSingleton<WeeklyTelegramHealth>();
         services.TryAddScoped<IWeeklyTelegramBinding, WeeklyTelegramBindingReader>();
         services.TryAddScoped<WeeklyTelegramAuthorization>();
         services.TryAddScoped<WeeklyTelegramStore>();

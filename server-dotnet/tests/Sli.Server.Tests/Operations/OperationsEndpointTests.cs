@@ -16,12 +16,47 @@ using Sli.Server.Auth;
 using Sli.Server.Auth.Lifecycle;
 using Sli.Server.Hosting;
 using Sli.Server.Operations;
+using Sli.Server.Notifications;
 using Xunit;
 
 namespace Sli.Server.Tests.Operations;
 
 public sealed class OperationsEndpointTests
 {
+    [Fact]
+    public async Task Weekly_failure_is_private_to_authorized_workers_view()
+    {
+        var health = new WeeklyTelegramHealth(new Clock());
+        var cycle = health.BeginCycle();
+        cycle.Fail("work_check", new UnauthorizedAccessException("synthetic-private-value"));
+        health.Publish(cycle, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        const string route = "/api/v1/operations/overview?view=workers";
+        using var denied = await Start(allow: false, weekly: health);
+        using var forbidden = await Request(denied, "GET", route);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        using var app = await Start(weekly: health);
+        using var response = await Request(app, "GET", route);
+        var body = await Body(response);
+        var failure = body["workers"]!["weekly_telegram_failure"]!;
+        Assert.Equal("work_check", failure["step"]!.ToString());
+        Assert.Equal("access_denied", failure["reason"]!.ToString());
+        Assert.Equal(Now, DateTimeOffset.Parse(failure["occurred_at_utc"]!.ToString()));
+        Assert.DoesNotContain("synthetic-private-value", body.ToString());
+        foreach (var path in new[] { "/api/v1/operations/overview", "/api/v1/operations/overview?view=readiness", "/api/diagnostics/overview?run_checks=0" })
+        {
+            using var other = await Request(app, "GET", path);
+            Assert.Equal(HttpStatusCode.OK, other.StatusCode);
+            Assert.DoesNotContain("weekly_telegram_failure", (await Body(other)).ToString());
+        }
+        var reduced = await app.Service.WorkersAsync(TestContext.Current.CancellationToken, includeQueues: false, includeStatusDetails: false);
+        Assert.False(reduced.ContainsKey("weekly_telegram_failure"));
+        var recovered = health.BeginCycle();
+        recovered.Attempted.Add("work_check");
+        health.Publish(recovered, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        using var restored = await Request(app, "GET", route);
+        Assert.DoesNotContain("weekly_telegram_failure", (await Body(restored)).ToString());
+    }
+
     internal static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-11-05T12:00:00Z");
     sealed class Clock : TimeProvider { public override DateTimeOffset GetUtcNow() => Now; }
     sealed class Auth(string role, bool authenticated) : IPrincipalAuthenticator
@@ -111,7 +146,7 @@ public sealed class OperationsEndpointTests
         public void Dispose() { Client.Dispose(); host.Dispose(); }
         public OperationsService Service => host.Services.GetRequiredService<OperationsService>();
     }
-    internal static async Task<App> Start(bool allow = true, string role = "admin", bool authenticated = true, bool owner = false, string? effect = null, bool scoped = false, Dictionary<string, string?>? settings = null, OperationsCatalog? catalog = null, Sli.Server.Legacy.LegacyJobStore? legacy = null, TimeProvider? clock = null, IOperationsQueries? postgresQueries = null)
+    internal static async Task<App> Start(bool allow = true, string role = "admin", bool authenticated = true, bool owner = false, string? effect = null, bool scoped = false, Dictionary<string, string?>? settings = null, OperationsCatalog? catalog = null, Sli.Server.Legacy.LegacyJobStore? legacy = null, TimeProvider? clock = null, IOperationsQueries? postgresQueries = null, WeeklyTelegramHealth? weekly = null)
     {
         var values = new Dictionary<string, string?> { ["Sli:AuthRequired"] = "true", ["Sli:Operations:SLI_LEGACY_COLLECTION_DISABLED"] = "1" };
         foreach (var entry in settings ?? []) values[entry.Key] = entry.Value;
@@ -122,6 +157,7 @@ public sealed class OperationsEndpointTests
             services.AddRouting(); services.AddLogging(); services.AddSingleton<IConfiguration>(config); services.AddSingleton(new AuthRequestPolicy(config)); services.AddSingleton(new TransportGate(config));
             services.AddSingleton<IPrincipalAuthenticator>(new Auth(role, authenticated)); services.AddSingleton<IAccessFactsRepository>(new Facts(allow, owner, effect, scoped));
             services.AddSingleton<IOperationsQueries>(postgresQueries ?? queries); services.AddSingleton<OperationsFiles>(files); services.AddSingleton(jobs); services.AddSingleton<TimeProvider>(clock ?? new Clock()); services.AddOperations();
+            if (weekly is not null) services.AddSingleton(weekly);
             if (catalog is not null) services.AddSingleton(catalog);
         }).Configure(app => { app.UseRouting(); app.UseReadRoleRequestGate(); app.UseEndpoints(endpoints => { endpoints.MapOperations(); endpoints.MapSliHealth(); }); })).StartAsync(TestContext.Current.CancellationToken);
         return new(host, host.GetTestClient(), queries, files, jobs);

@@ -20,11 +20,16 @@ public sealed class EventLogBookmarkSource(EventCatalog catalog, bool filterSecu
     /// <summary>The Python agent waits 1 s at the tail and 5 s while scanning a time-bounded first read.</summary>
     private static readonly TimeSpan TailWait = TimeSpan.FromSeconds(1);
 
-    public static string? FindLogon(ulong luid, DateTimeOffset start, DateTimeOffset end, long before)
+    internal static string LogonQuery(ulong luid, DateTimeOffset start, DateTimeOffset end, long before)
     {
         // A startup between the logon and read invalidates even a recently reused LUID.
         string range = FormattableString.Invariant($"EventRecordID < {before} and TimeCreated[@SystemTime >= '{start.UtcDateTime:O}' and @SystemTime <= '{end.AddTicks(1).UtcDateTime:O}']");
-        string query = $"*[System[{range}] and (System[EventID=4608] or (System[EventID=4624] and EventData[Data[@Name='TargetLogonId']='0x{luid:x}']))]";
+        return $"*[System[{range}] and (System[EventID=4608] or (System[EventID=4624] and EventData[Data[@Name='TargetLogonId']='0x{luid:x}']))]";
+    }
+
+    public static string? FindLogon(ulong luid, DateTimeOffset start, DateTimeOffset end, long before)
+    {
+        string query = LogonQuery(luid, start, end, before);
         using var reader = new EventLogReader(new EventLogQuery("Security", PathType.LogName, query)
             { ReverseDirection = true, TolerateQueryErrors = false }) { BatchSize = 1 };
         using var row = reader.ReadEvent();
