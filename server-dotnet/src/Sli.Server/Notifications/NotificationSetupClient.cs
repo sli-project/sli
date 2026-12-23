@@ -1,33 +1,43 @@
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace Sli.Server.Notifications;
 
 public interface INotificationSetupClient
 {
     Task<JsonObject> RequestAsync(string action, long user, JsonObject values, CancellationToken ct);
-    Task<WeeklyTelegramBindingLease?> HoldWeeklyAsync(long user, CancellationToken ct) => Task.FromResult<WeeklyTelegramBindingLease?>(null);
+    Task<WeeklyTelegramBindingLease?> HoldWeeklyAsync(long user, CancellationToken ct, Action<string>? fail = null) => Task.FromResult<WeeklyTelegramBindingLease?>(null);
 }
+
+internal sealed record WeeklyDeliveryResult(
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("cause"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Cause = null);
 
 public sealed class WeeklyTelegramBindingLease(Guid revision, Stream? stream = null,
     Func<string, CancellationToken, Task<string>>? send = null) : IAsyncDisposable
 {
     public Guid Revision { get; } = revision;
-    internal Task<string> SendAsync(string payload, CancellationToken ct) =>
-        send?.Invoke(payload, ct) ?? (stream is null ? Task.FromResult("unavailable") : SendOnStream(stream, payload, ct));
+    internal async Task<WeeklyDeliveryResult> SendAsync(string payload, CancellationToken ct)
+    {
+        if (send is not null) return new(await send(payload, ct));
+        return stream is null ? new("unavailable") : await SendOnStream(stream, payload, ct);
+    }
 
-    private static async Task<string> SendOnStream(Stream connection, string payload, CancellationToken ct)
+    private static async Task<WeeklyDeliveryResult> SendOnStream(Stream connection, string payload, CancellationToken ct)
     {
         try
         {
             await connection.WriteAsync(System.Text.Encoding.UTF8.GetBytes(payload + "\n"), ct);
             var reply = NotificationSetupClient.ParseResponse("weekly_delivery", await NotificationSetupClient.ReadLineAsync(connection, ct));
             var status = reply["status"]?.ToString();
-            return reply.Count == 1 && status is ("accepted" or "denied" or "unavailable" or "delivery_unknown") ? status : "delivery_unknown";
+            if (reply.All(p => p.Key is "status" or "cause") && status is "accepted" or "denied" or "unavailable" or "delivery_unknown")
+                return new(status, NotificationSetupClient.WeeklyCause(reply));
+            return new("delivery_unknown", "helper_unavailable");
         }
-        catch (Exception error) when (error is IOException or SocketException or NotificationException or OperationCanceledException)
-        { return "delivery_unknown"; }
+        catch (Exception error) when (error is IOException or SocketException or NotificationException or OperationCanceledException or FormatException)
+        { return new("delivery_unknown", "helper_unavailable"); }
     }
 
     public ValueTask DisposeAsync() => stream?.DisposeAsync() ?? ValueTask.CompletedTask;
@@ -35,7 +45,33 @@ public sealed class WeeklyTelegramBindingLease(Guid revision, Stream? stream = n
 
 public sealed class NotificationSetupClient : INotificationSetupClient
 {
-    public async Task<WeeklyTelegramBindingLease?> HoldWeeklyAsync(long user, CancellationToken ct)
+    internal static string? WeeklyCause(JsonObject reply)
+    {
+        if (!reply.TryGetPropertyValue("cause", out var node)) return null;
+        return node is JsonValue value && value.TryGetValue<string>(out var cause)
+            && cause is "telegram_unavailable" or "binding_file_unavailable" or "helper_unavailable"
+            ? cause : "helper_unavailable";
+    }
+
+    internal static Guid? WeeklyRevision(JsonObject response, Action<string>? fail)
+    {
+        if (WeeklyCause(response) is { } cause)
+        {
+            fail?.Invoke(cause);
+            return null;
+        }
+        if (response.Count == 1 && response.TryGetPropertyValue("binding_revision", out var node))
+        {
+            if (node is null) return null;
+            if (Guid.TryParseExact(node.ToString(), "D", out var revision) && revision != Guid.Empty) return revision;
+        }
+        fail?.Invoke("helper_unavailable");
+        return null;
+    }
+
+    internal string? SocketPath { get; init; }
+
+    public async Task<WeeklyTelegramBindingLease?> HoldWeeklyAsync(long user, CancellationToken ct, Action<string>? fail = null)
     {
         if (user <= 0) return null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -45,21 +81,20 @@ public sealed class NotificationSetupClient : INotificationSetupClient
         try
         {
             socket = new(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            await socket.ConnectAsync(new UnixDomainSocketEndPoint(Environment.GetEnvironmentVariable("SLI_TELEGRAM_SETUP_SOCKET")
+            await socket.ConnectAsync(new UnixDomainSocketEndPoint(SocketPath ?? Environment.GetEnvironmentVariable("SLI_TELEGRAM_SETUP_SOCKET")
                 ?? "/run/notification-setup/control.sock"), deadline.Token);
             stream = new NetworkStream(socket, ownsSocket: true);
             var raw = JsonSerializer.SerializeToUtf8Bytes(new { action = "weekly_binding_hold", user_id = user });
             await stream.WriteAsync(raw, deadline.Token);
             await stream.WriteAsync(new byte[] { 10 }, deadline.Token);
             var response = ParseResponse("weekly_binding", await ReadLineAsync(stream, deadline.Token));
-            if (response.Count != 1 || !Guid.TryParseExact(response["binding_revision"]?.ToString(), "D", out var revision) || revision == Guid.Empty)
-                return null;
+            if (WeeklyRevision(response, fail) is not { } revision) return null;
             var lease = new WeeklyTelegramBindingLease(revision, stream);
             stream = null;
             socket = null;
             return lease;
         }
-        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+        catch (Exception) when (!ct.IsCancellationRequested) { fail?.Invoke("helper_unavailable"); return null; }
         finally { stream?.Dispose(); socket?.Dispose(); }
     }
 
@@ -122,7 +157,7 @@ public sealed class NotificationSetupClient : INotificationSetupClient
             if (smtp && raw.Length + 1 > 65536) throw NotificationException.Setup("smtp_setup_invalid");
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(30));
             using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            await socket.ConnectAsync(new UnixDomainSocketEndPoint(Environment.GetEnvironmentVariable("SLI_TELEGRAM_SETUP_SOCKET") ?? "/run/notification-setup/control.sock"), deadline.Token);
+            await socket.ConnectAsync(new UnixDomainSocketEndPoint(SocketPath ?? Environment.GetEnvironmentVariable("SLI_TELEGRAM_SETUP_SOCKET") ?? "/run/notification-setup/control.sock"), deadline.Token);
             using var stream = new NetworkStream(socket, false);
             await stream.WriteAsync(raw, deadline.Token); await stream.WriteAsync(new byte[] { 10 }, deadline.Token);
             return ParseResponse(action, await ReadLineAsync(stream, deadline.Token));

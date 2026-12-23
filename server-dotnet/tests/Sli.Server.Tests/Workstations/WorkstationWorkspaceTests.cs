@@ -36,7 +36,7 @@ public sealed class WorkstationWorkspaceTests(ITestOutputHelper output)
         bool journal = true, bool exact = true, string? deniedAgent = null)
     {
         JsonElement J(object value) => JsonSerializer.SerializeToElement(value);
-        string[] eventFields = ["identity_basic", "technical", "security", "raw_evidence"];
+        string[] eventFields = ["technical", "security", "raw_evidence"];
         var capabilities = WorkstationReportContract.Fields.Select(field => "field." + field)
             .Concat(exact ? ["workstations.read", "field.raw_evidence", "evidence.exact"] : ["workstations.read"])
             .Select(capability => J(new { capability_key = capability, effect = "allow", scope_json = new { kind = "all" } })).ToList();
@@ -374,4 +374,49 @@ public sealed class WorkstationWorkspaceTests(ITestOutputHelper output)
     [InlineData("event_limit=201")]
     public void Invalid_native_selection_is_rejected_before_querying(string query)
         => Assert.Throws<ReportRequestException>(() => WorkstationWorkspaceReader.Validate(Context(query), null));
+
+    [Fact]
+    public void CanReadChannel_resolves_identity_basic_from_workstations_report_not_events_explorer()
+    {
+        JsonElement J(object value) => JsonSerializer.SerializeToElement(value);
+        // Real baseline.sql:9176 events.explorer definition does not declare identity_basic.
+        string[] realExplorerFields = ["security", "technical", "raw_evidence"];
+        JsonElement Definition(string key, string[] fields) => J(new
+        {
+            report_key = key, version = 1, dataset_version = 1,
+            fields_json = fields.Select(category => new { category }), actions_json = new[] { "view" },
+            definition_json = new { field_categories = fields, actions = new[] { "view" } }
+        });
+        JsonElement Grant(string key, string[] fields) => J(new
+        {
+            report_key = key, effect = "allow", field_categories = fields,
+            allowed_actions = new[] { "view" }, scope_json = new { kind = "all" }
+        });
+        AccessDecision Compose(bool owner, bool hasIdentityCap, bool wsHasIdentityField, bool hasExplorer)
+        {
+            var caps = new List<string> { "field.security", "field.technical" };
+            if (hasIdentityCap) caps.Add("field.identity_basic");
+            var grants = new List<JsonElement>
+            {
+                Grant(Key, wsHasIdentityField ? WorkstationReportContract.Fields : ["technical", "security", "privilege"])
+            };
+            if (hasExplorer) grants.Add(Grant("events.explorer", realExplorerFields));
+            var facts = new AccessFacts(owner, owner ? "admin" : "viewer", [], [],
+                caps.Select(c => J(new { capability_key = c, effect = "allow", scope_json = new { kind = "all" } })).ToArray(),
+                [], [], grants,
+                [Definition(Key, WorkstationReportContract.Fields), Definition("events.explorer", realExplorerFields)]);
+            return Access(facts);
+        }
+
+        var station = Station();
+        // Authorized owner and non-owner with real baseline definitions must see identities.
+        Assert.True(WorkstationWorkspaceReader.CanReadChannel(Compose(owner: true, true, true, true), station, "Security", identities: true));
+        Assert.True(WorkstationWorkspaceReader.CanReadChannel(Compose(owner: false, true, true, true), station, "Security", identities: true));
+        // Users missing field.identity_basic, missing identity_basic on workstations.overview, or missing events.explorer must NOT see identities.
+        Assert.False(WorkstationWorkspaceReader.CanReadChannel(Compose(owner: false, hasIdentityCap: false, true, true), station, "Security", identities: true));
+        Assert.True(WorkstationWorkspaceReader.CanReadChannel(Compose(owner: false, hasIdentityCap: false, true, true), station, "Security", identities: false));
+        Assert.False(WorkstationWorkspaceReader.CanReadChannel(Compose(owner: false, true, wsHasIdentityField: false, true), station, "Security", identities: true));
+        Assert.True(WorkstationWorkspaceReader.CanReadChannel(Compose(owner: false, true, wsHasIdentityField: false, true), station, "Security", identities: false));
+        Assert.False(WorkstationWorkspaceReader.CanReadChannel(Compose(owner: false, true, true, hasExplorer: false), station, "Security", identities: true));
+    }
 }

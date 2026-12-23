@@ -58,8 +58,8 @@ public static class NotificationSetupCommand
                 {
                     var payload = await NotificationSetupClient.ReadLineAsync(stream, deadline.Token);
                     if (payload.Length == 0) continue;
-                    var status = await service.DeliverWeeklyAsync(weeklyUser, binding, payload, deadline.Token);
-                    await stream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(new { status }), deadline.Token);
+                    var delivery = await service.DeliverWeeklyAsync(weeklyUser, binding, payload, deadline.Token);
+                    await stream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(delivery), deadline.Token);
                     await stream.WriteAsync(new byte[] { 10 }, deadline.Token);
                 }
             }

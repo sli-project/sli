@@ -21,8 +21,9 @@ internal static class WorkstationDefenderFixture
 {
     // Shares the already enrolled synthetic workstation and HTTP access checks. Does not assign a module.
     internal static async Task VerifyAsync(NpgsqlConnection db,SqlPostgresFixture fixture,Guid id,Guid host,ECDsa key,long revision,
-        Func<bool,Task<JsonObject>> poll,Func<JsonObject,bool,HttpStatusCode,Task<JsonObject>> send,CancellationToken ct)
+        Func<bool,bool,Task<JsonObject>> checkIn,Func<JsonObject,bool,HttpStatusCode,Task<JsonObject>> send,CancellationToken ct)
     {
+        Task<JsonObject> poll(bool capable) => checkIn(capable, true);
         JsonObject Request(bool? value) => new()
         {
             ["agent_id"] = id.ToString("D"), ["expected_revision"] = revision, ["defender_observation"] = value,
@@ -54,7 +55,7 @@ internal static class WorkstationDefenderFixture
             components["engine_version"] = "1.1.12345.1";
             return WorkstationDefender.Collect(request,id.ToString(),host.ToString(),revision,now,new EcdsaPacketSigner(key),
                 ()=>WorkstationDefender.FromOutput(0,components.ToJsonString()),(_,_)=>new(true,[
-                    new(WorkstationDefender.Channel,WorkstationDefender.Provider,1116,now)]))!;
+                    new(WorkstationDefender.Channel,WorkstationDefender.Provider,1116,now)]), () => new(true,true,true,true,false,5))!;
         }
 
         Assert.Equal("upgrade",(await Status())["state"]!.ToString());
@@ -67,7 +68,19 @@ internal static class WorkstationDefenderFixture
         Assert.Null((await Status())["observation"]);
         await Assert.ThrowsAsync<AgentControlException>(()=>Receive(Observe(request)));
         request = Assert.IsType<JsonObject>((await poll(true))[WorkstationDefender.Request]);
+        Assert.True(request[WorkstationDefender.FirewallOffer]!.GetValue<bool>());
         var batch = Observe(request);
+        var altered = batch.DeepClone().AsObject();
+        altered[WorkstationDefender.Report]!["firewall"]!["public"] = false;
+        await Assert.ThrowsAsync<AgentControlException>(()=>Receive(altered));
+        foreach (var field in new[] { "extra", "active_profiles", "domain" })
+        {
+            var invalid = batch.DeepClone().AsObject();
+            var report = invalid[WorkstationDefender.Report]!.AsObject();
+            report["firewall"]![field] = 8;
+            invalid["signature"] = Convert.ToBase64String(new EcdsaPacketSigner(key).Sign(CanonicalJson.ToBytes(report)));
+            await Assert.ThrowsAsync<AgentControlException>(()=>Receive(invalid));
+        }
         foreach (var field in new[] { "extra","engine_version","source_id","agent_id" })
         {
             var changed = batch.DeepClone().AsObject();
@@ -90,7 +103,37 @@ internal static class WorkstationDefenderFixture
         Assert.DoesNotContain(id.ToString(),status.ToJsonString());
         Assert.DoesNotContain(host.ToString(),status.ToJsonString());
 
+        Assert.False(status["observation"]!.AsObject().ContainsKey("firewall"));
         await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var stored = new NpgsqlCommand("select observation ? 'firewall' from public.sli_workstation_defender597 where agent_id=@id",owner);
+        stored.Parameters.AddWithValue("id",id);
+        Assert.Equal(true,await stored.ExecuteScalarAsync(ct));
+        var maximum = batch[WorkstationDefender.Report]!.DeepClone().AsObject();
+        foreach (var name in new[] { "agent_id","source_id","challenge" }) maximum.Remove(name);
+        maximum["revision"] = long.MaxValue;
+        maximum["engine_version"] = "99999.99999.99999.99999";
+        maximum["firewall"] = new WorkstationDefender.Firewall(false,false,false,false,false,null).ToJson();
+        foreach (var name in maximum["snapshot"]!["components"]!.AsObject().Select(p => p.Key).ToArray())
+            maximum["snapshot"]!["components"]![name] = false;
+        maximum["counts"] = new JsonObject();
+        maximum["journal"] = "partial";
+        maximum["observed_at"] = "2026-12-23T12:00:00.123456+00:00";
+        maximum["from_utc"] = "2026-12-22T12:00:00.123456+00:00";
+        int remaining = WorkstationDefender.Limit;
+        foreach (var eventId in WorkstationDefender.Events)
+        {
+            int count = Math.Min(10, remaining - (WorkstationDefender.Events.Length - 1 - maximum["counts"]!.AsObject().Count));
+            maximum["counts"]![eventId.ToString(System.Globalization.CultureInfo.InvariantCulture)] = count;
+            remaining -= count;
+        }
+        await using var size = new NpgsqlCommand("select octet_length(@value::jsonb::text)",owner);
+        size.Parameters.AddWithValue("value",maximum.ToJsonString());
+        Assert.InRange(Assert.IsType<int>(await size.ExecuteScalarAsync(ct)),1,4096);
+        await PostCollectionPostgres.Sql(owner,"update public.sli_workstation_defender597 set received_at=now()-interval '6 minutes'",ct);
+        var legacy = Assert.IsType<JsonObject>((await checkIn(true,false))[WorkstationDefender.Request]);
+        Assert.False(legacy.ContainsKey(WorkstationDefender.FirewallOffer));
+        await Receive(Observe(legacy));
+        Assert.Equal(false,await stored.ExecuteScalarAsync(ct));
         await PostCollectionPostgres.Sql(owner,"""
             update public.sli_workstation_defender597 set received_at=now()-interval '25 hours';
             """,ct);

@@ -259,13 +259,13 @@ public sealed class WindowsAuditTests : IDisposable
     }
 
     [Fact]
-    public void DcReportsPolicyThatRejectsWriteAndDoesNotRetryOrRestoreOverIt()
+    public void DcIgnoredWritesReportMissingAndDisableLeavesOriginalsAlone()
     {
         _api.IgnoreWrites = true;
         var report = Manager().Reconcile(DcPolicy(), Helpers.Now)["windows_audit"]!;
         Assert.Equal("blocked", report["management_state"]!.ToString());
         Assert.All(report["families"]!["domain_controller"]!["required"]!.AsArray().Where(r => r!["subcategory"]!.ToString() != "domain_root_sacl"), row => {
-            Assert.Equal("managed_by_gpo", row!["state"]!.ToString());
+            Assert.Equal("missing", row!["state"]!.ToString());
             Assert.Null(row["enabled_at"]);
         });
         var writes = _api.Writes;
@@ -274,14 +274,14 @@ public sealed class WindowsAuditTests : IDisposable
     }
 
     [Fact]
-    public void DcDetectsSettingsRevertedByPolicyAfterRestart()
+    public void DcDetectsExternalDriftAfterRestartWithoutAttributingItToPolicy()
     {
         Manager().Reconcile(DcPolicy(), Helpers.Now);
         var guid = _api.Values.First(p => p.Value != 0).Key;
         _api.Values[guid] = 0;
         var writes = _api.Writes;
         var report = Manager().Reconcile(DcPolicy(), Helpers.Now.AddDays(1))["windows_audit"]!;
-        Assert.Equal("managed_by_gpo", report["families"]!["domain_controller"]!["required"]!.AsArray().Single(r => r!["guid"]!.ToString() == guid)!["state"]!.ToString());
+        Assert.Equal("missing", report["families"]!["domain_controller"]!["required"]!.AsArray().Single(r => r!["guid"]!.ToString() == guid)!["state"]!.ToString());
         Assert.Equal(writes, _api.Writes);
     }
 
@@ -330,11 +330,15 @@ public sealed class WindowsAuditTests : IDisposable
         var report = Manager().Reconcile(DcPolicy(), Helpers.Now)["windows_audit"]!;
         var rows = report["families"]!["domain_controller"]!["required"]!.AsArray();
         Assert.Equal("blocked", report["management_state"]!.ToString());
-        Assert.Equal("managed_by_gpo", Assert.Single(rows, r => r!["guid"]!.ToString() == _api.IgnoreGuid)!["state"]!.ToString());
+        Assert.Equal("missing", Assert.Single(rows, r => r!["guid"]!.ToString() == _api.IgnoreGuid)!["state"]!.ToString());
         Assert.All(rows.Where(r => r!["guid"]!.ToString() != _api.IgnoreGuid && r["subcategory"]!.ToString() != "domain_root_sacl"), r => {
             Assert.Equal("ok", r!["state"]!.ToString());
             Assert.NotNull(r["enabled_at"]);
         });
+        var ignored = _api.IgnoreGuid;
+        _api.IgnoreGuid = null;
+        Manager().Reconcile(DcPolicy(), Helpers.Now.AddSeconds(30));
+        Assert.NotEqual(0, _api.Values[ignored]);
         Manager().Reconcile(DcPolicy(false), Helpers.Now.AddMinutes(1));
         Assert.All(_api.Values, p => Assert.Equal(0, p.Value));
     }
