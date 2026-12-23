@@ -26,9 +26,10 @@ public sealed class WorkstationDetectionPostgresTests
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 720);
+        var migrations = MigrationDirectory.Read();
+        await fixture.StartAsync(ct, throughVersion: migrations.Last(m => m.Version < 724).Version);
         await using var db = await fixture.Pg.OpenAsync(ct);
-        var file = MigrationDirectory.Read(724).Single(m => m.Version == 724).Path;
+        var file = migrations.Single(m => m.Version == 724).Path;
         await fixture.Pg.ApplyFileAsync(file, null, ct);
         await using var query = new NpgsqlCommand("select activated_at from workstation_activation724 where rule='qw.workstation-local-admin'", db);
         var activation = Assert.IsType<DateTime>(await query.ExecuteScalarAsync(ct));
@@ -117,7 +118,14 @@ public sealed class WorkstationDetectionPostgresTests
                 update workstation_pending724 set partition_oid=0 where event_id<9000000000;
                 analyze workstation_pending724
                 """, ct);
+            // EXPLAIN hides nested scans. The backend may still count unreported setup reads.
+            async Task<long> Reads() => Assert.IsType<long>(await Ws.Scalar(owner, """
+                select pg_stat_get_xact_tuples_returned('workstation_pending724'::regclass)
+                    + sum(pg_stat_get_xact_tuples_returned(indexrelid))::bigint
+                from pg_index where indrelid='workstation_pending724'::regclass
+                """, ct));
             await using var tx = await owner.BeginTransactionAsync(ct);
+            long before = await Reads();
             await Ws.Exec(owner, "set local session authorization sli_semantic_login; set local role adlog_semantic_worker", ct);
             await using var explain = new NpgsqlCommand("""
                 explain (analyze, buffers, format json)
@@ -126,13 +134,7 @@ public sealed class WorkstationDetectionPostgresTests
             var plan = System.Text.Json.Nodes.JsonNode.Parse((string)(await explain.ExecuteScalarAsync(ct))!)![0]!["Plan"]!;
             Assert.Equal(0d, plan["Actual Rows"]!.GetValue<double>());
             await Ws.Exec(owner, "reset role; reset session authorization", ct);
-            // EXPLAIN hides nested PL/pgSQL scans. Count sequential and index reads in this transaction.
-            var reads = Assert.IsType<long>(await Ws.Scalar(owner, """
-                select pg_stat_get_xact_tuples_returned('workstation_pending724'::regclass)
-                    + sum(pg_stat_get_xact_tuples_returned(indexrelid))::bigint
-                from pg_index where indrelid='workstation_pending724'::regclass
-                """, ct));
-            Assert.InRange(reads, 1L, 1L + 2 * 128);
+            Assert.InRange(await Reads() - before, 1L, 1L + 2 * 128);
             Assert.Equal(true, await Ws.Scalar(owner, """
                 select count(*)=20000 and bool_and(partition_oid<>0) from workstation_pending724
                 """, ct));

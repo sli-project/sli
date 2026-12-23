@@ -174,20 +174,28 @@ it("switches the table at 780 px and the drawer independently at 1000 px without
     unobserve() {}
     disconnect() {}
   });
-  mount();
+  const failure = { smtp_failure_code: "smtp_auth_failed", smtp_failure_at: "2026-12-19T03:42:00Z" };
+  const reason = t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_auth_failed");
+  mount([{ ...rule, ...failure }, ...[{ fired_at: undefined }, { problem_title: undefined },
+    { smtp_failure_code: undefined }, { smtp_failure_at: undefined }, { smtp_failure_code: undefined, smtp_failure_at: undefined }]
+    .map((fields, i) => ({ ...rule, ...failure, ...fields, id: String(i), options: { ...rule.options, name: "Other " + i } }))]);
   fireEvent.click(await screen.findByText("On call"));
   const dialog = screen.getByRole("dialog");
   const page = dialog.parentElement!.parentElement!;
   const table = page.firstElementChild!;
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Edited" } });
   act(() => { resize.get(page)!(1000); resize.get(table)!(779); });
+  expect(table.textContent!.split(reason)).toHaveLength(2);
+  expect(screen.getByText("On call", { selector: "strong" }).closest("td")!.textContent!.includes(reason)).toBe(true);
   expect(dialog.hasAttribute("aria-modal")).toBe(false);
   expect(screen.queryByRole("columnheader", { name: t("notify.lastFired") })).toBeNull();
-  expect(screen.getByText(/remind after 4 h/).closest("td")?.textContent).toContain("Working hours");
+  expect(screen.getAllByText(/remind after 4 h/)[0].closest("td")?.textContent).toContain("Working hours");
   act(() => { resize.get(page)!(999); resize.get(table)!(780); });
+  expect(table.textContent!.split(reason)).toHaveLength(2);
+  expect(screen.getByText("On call", { selector: "strong" }).closest("td")!.textContent!.includes(reason)).toBe(false);
   expect(screen.getByRole("dialog").getAttribute("aria-modal")).toBe("true");
   expect(screen.getByRole("columnheader", { name: t("notify.lastFired") })).toBeTruthy();
-  expect(screen.getByText(/remind after 4 h/).closest("td")?.textContent).not.toContain("Working hours");
+  expect(screen.getAllByText(/remind after 4 h/)[0].closest("td")?.textContent).not.toContain("Working hours");
   expect(screen.getByLabelText("Name")).toHaveProperty("value", "Edited");
 });
 
@@ -197,4 +205,34 @@ it.each(["en", "ru"] as const)("keeps the firing and title with its SMTP refusal
   const cell = (await screen.findByText(/Sign-in/)).closest("td")!;
   expect(cell.textContent).toContain(t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_auth_failed"));
   expect(cell.textContent).toContain("10:41");
+});
+
+it("handles scrollIntoView returning a Promise when editing a field and when closing with the cross", async () => {
+  const original = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+  Object.defineProperty(Element.prototype, "scrollIntoView", {
+    configurable: true,
+    writable: true,
+    value: vi.fn(() => Promise.resolve()),
+  });
+  try {
+    mount();
+    fireEvent.click(await screen.findByText("On call"));
+    const panel = within(screen.getByRole("dialog"));
+    fireEvent.click(panel.getByText(t("notify.preview")));
+    expect(await panel.findByRole("status")).toBeTruthy();
+
+    fireEvent.change(panel.getByLabelText(t("notify.name")), { target: { value: "Edited name" } });
+    expect(panel.queryByRole("status")).toBeNull();
+    expect(panel.getByLabelText(t("notify.name"))).toHaveProperty("value", "Edited name");
+
+    fireEvent.click(panel.getByText(t("notify.preview")));
+    expect(await panel.findByRole("status")).toBeTruthy();
+
+    fireEvent.click(panel.getByRole("button", { name: t("drawer.close") }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("On call")).toBeTruthy();
+  } finally {
+    if (original) Object.defineProperty(Element.prototype, "scrollIntoView", original);
+    else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  }
 });

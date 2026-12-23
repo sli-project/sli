@@ -447,7 +447,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 try
                 {
                     var observation = WorkstationDefender.Collect(defender, _identity.AgentId, sourceHostId, policy.Revision,
-                        clock.GetUtcNow(), _identity.Signer, DefenderProtectionReader.Observe, WorkstationDefenderJournal.Read);
+                        clock.GetUtcNow(), _identity.Signer, DefenderProtectionReader.Observe, WorkstationDefenderJournal.Read, WindowsFirewallReader.Read);
                     if (observation is not null)
                     {
                         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

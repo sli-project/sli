@@ -1444,6 +1444,53 @@ it.each(["en", "ru"] as const)("shows current SMTP refusal in service and summar
   expect(screen.getByText(t("systemStatus.service.notifications")).closest("tr")!.textContent).toContain(t("systemStatus.service.running"));
 });
 
+it.each([
+  ["scope_dispose", "async_disposal_required", "systemStatus.weekly.failed"],
+  ["schedule", "binding_file_unavailable", "systemStatus.weekly.botFile"],
+  ["schedule", "invalid_configuration", "systemStatus.weekly.settings"],
+  ["delivery", "telegram_unavailable", "systemStatus.weekly.telegram"],
+] as const)("shows an administrator-facing cause for %s/%s", async (step, reason, key) => {
+  vi.mocked(api.operationsWorkers).mockResolvedValueOnce({ workers: { ...operations.workers,
+    weekly_telegram_failure: { step, reason, occurred_at_utc: "2026-11-14T12:00:00Z" } } });
+  renderPage();
+  const row = (await screen.findByText(t("systemStatus.weekly"))).closest("tr")!;
+  expect(within(row).getByText(t(key))).toBeTruthy();
+});
+
+it.each(["en", "ru"] as const)("shows a weekly helper failure as an SLI error (%s)", async locale => {
+  setLocale(locale);
+  vi.mocked(api.operationsWorkers).mockResolvedValueOnce({ workers: { ...operations.workers,
+    weekly_telegram_failure: { step: "delivery", reason: "helper_unavailable", occurred_at_utc: "2026-11-14T12:00:00Z" } } });
+  renderPage();
+  const row = (await screen.findByText(t("systemStatus.weekly"))).closest("tr")!;
+  expect(within(row).getByText(t("systemStatus.weekly.failed"))).toBeTruthy();
+  expect(row.textContent).not.toContain(t("systemStatus.weekly.database"));
+});
+
+it.each(["en", "ru"] as const)("shows a weekly failure once alongside SMTP until weekly recovery (%s)", async locale => {
+  setLocale(locale);
+  const data = notifications(true);
+  data.channels[0] = { ...data.channels[0], kind: "smtp", state: "configured",
+    smtp_failure_code: "smtp_auth_failed", smtp_failure_at: "2026-11-14T01:00:00Z" };
+  vi.mocked(api.notificationWorkspace).mockResolvedValue(data);
+  const occurred = "2026-11-14T01:15:42Z";
+  vi.mocked(api.operationsWorkers).mockResolvedValueOnce({ workers: { ...operations.workers,
+    weekly_telegram_failure: { step: "work_check", reason: "connection_failed", occurred_at_utc: occurred } } });
+  const view = renderPage();
+  const name = t("systemStatus.weekly");
+  const row = (await screen.findByText(name)).closest("tr")!;
+  expect(row.textContent).toContain(t("systemStatus.weekly.database"));
+  expect(row.textContent).toContain(formatDateTime(occurred, "UTC", { seconds: true }));
+  expect(screen.getAllByText(name)).toHaveLength(1);
+  const smtp = t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_auth_failed");
+  await waitFor(() => expect(screen.getByText(t("systemStatus.service.notifications")).closest("tr")!.textContent).toContain(smtp));
+  expect(screen.getByText("0 / 2")).toBeTruthy();
+  view.unmount();
+  renderPage();
+  expect(await screen.findByText("0 / 1")).toBeTruthy();
+  expect(screen.queryByText(name)).toBeNull();
+});
+
 it("keeps the delivery service unconfirmed when the workspace is inaccessible", async () => {
   vi.mocked(api.notificationWorkspace).mockRejectedValue(new Error("denied"));
   renderPage();

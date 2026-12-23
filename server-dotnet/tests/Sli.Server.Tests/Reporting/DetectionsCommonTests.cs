@@ -70,6 +70,41 @@ public sealed class DetectionsCommonTests(ITestOutputHelper output)
         }
     }
 
+    [Theory]
+    [InlineData("en")]
+    [InlineData("ru")]
+    public void Local_admin_unnamed_member_requires_technical_access(string language)
+    {
+        const string sid = "S-1-5-21-100000001-200000002-300000003-1001";
+        var finding = new JsonObject {
+            ["id"] = 42, ["rule_code"] = WorkstationLocalAdmin.Finding, ["target"] = sid,
+            ["actor"] = "operator.one", ["source"] = "WS-A", ["deferred_until"] = null,
+            ["identity_context"] = new JsonObject { ["principal_states"] = new JsonObject { [sid] = "unverified" } },
+            ["queue_links"] = new JsonArray(new JsonObject { ["label"] = sid, ["entity_id"] = 11 }),
+            ["entities"] = new JsonArray(new JsonObject {
+                ["entity_type"] = "user", ["entity_role"] = "target", ["display_name"] = sid }),
+            ["problem_cohort"] = new JsonArray("queue", WorkstationLocalAdmin.Finding,
+                "operator.one", sid, new JsonArray(sid), "2026-12-23")
+        };
+        foreach (var (technical, raw) in new[] { (false, false), (false, true), (true, true) })
+        {
+            var access = ProblemLifecycleTests.Access("security.queue", fields: technical
+                ? ["security", "identity_basic", "technical"] : raw ? ["security", "identity_basic", "raw_evidence"] : ["security", "identity_basic"]);
+            var list = ProblemPresentation.Finding(finding, access, language, queue: true);
+            var card = ProblemPresentation.Finding(finding, access, language);
+            var detail = ProblemPresentation.Finding(finding, access, language, queue: true, includeDescription: true);
+            var home = HomePresentation.Finding(finding, language, technical: technical);
+            foreach (var response in new[] { card, list, detail, home })
+                if (technical) Assert.Contains(sid, response.ToJsonString());
+                else Assert.DoesNotContain("S-1-", response.ToJsonString());
+            string expected = technical ? sid : "—";
+            Assert.Equal(expected, list["queue_participant"]?.ToString());
+            Assert.Contains(expected, list["queue_fact"]!.ToString());
+            Assert.Contains(expected, card["what_happened"]!.ToString());
+            Assert.Contains(expected, home["what"]!.ToString());
+        }
+    }
+
     [Fact]
     public void FindingRuleCatalogHasRussianAndEnglishWording()
     {

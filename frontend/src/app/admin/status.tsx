@@ -183,6 +183,15 @@ const adSections = {
   dns: "systemStatus.adSection.dns", site: "systemStatus.adSection.site",
 } as const;
 
+function weeklyFailureCause(step: string, reason: string) {
+  if (reason === "binding_file_unavailable") return t("systemStatus.weekly.botFile");
+  if (reason === "telegram_unavailable") return t("systemStatus.weekly.telegram");
+  if (reason === "connection_failed") return t("systemStatus.weekly.database");
+  if (reason === "invalid_configuration" && (step === "schedule" || step === "delivery"))
+    return t("systemStatus.weekly.settings");
+  return t("systemStatus.weekly.failed");
+}
+
 type StatusRow = {
   id: string;
   name: string;
@@ -481,6 +490,12 @@ export function SystemStatusPage() {
     return mailFailure ? { ...service, healthy: false,
       state: `${t("reports.v2.notifications.deliveries.columns.channel.labels.smtp")} · ${mailFailure}` } : service;
   });
+  const weekly = workers?.weekly_telegram_failure;
+  if (weekly) {
+    workerItems.push({ id: "weekly_telegram", name: t("systemStatus.weekly"), healthy: false,
+      state: weeklyFailureCause(weekly.step, weekly.reason),
+      checked: formatDateTime(weekly.occurred_at_utc, timeZone, { seconds: true }), started: EMPTY_VALUE });
+  }
   const services: StatusRow[] = workerItems.map((service) => {
     const row: StatusRow = { ...service, checked: service.checked === EMPTY_VALUE ? undefined : service.checked,
       facts: service.started === EMPTY_VALUE ? [] : [{ label: t("systemStatus.started"), value: service.started }] };

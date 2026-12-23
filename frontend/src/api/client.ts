@@ -1422,6 +1422,7 @@ export type OperationsOverview = {
     items?: RuntimeWorker[];
     status_problems?: SystemStatusProblem[] | null;
     password_detection?: PasswordDetectionStatus;
+    weekly_telegram_failure?: { step: string; reason: string; occurred_at_utc: string };
     server_certificate_expires_at_utc?: string;
     event_import_authorization_expiry?: { expires_at_utc: string; expired: boolean };
     server_trust_rollover?: { pending: boolean; ready_agents: number; total_agents: number; waiting_agents: string[] };
