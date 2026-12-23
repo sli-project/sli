@@ -85,9 +85,29 @@ public sealed partial class NotificationAdministrationRepository
         if (input is null)
         {
             var rules = await Rows(db, null, """
+                with failures as (
+                    select distinct on (l.rule_id) l.rule_id,a.result_code,a.finished_at
+                    from notification_last681 l
+                    join notification_outbox j on j.rule_id=l.rule_id and j.created_at=l.fired_at
+                    join lateral (
+                        select state,result_code,finished_at from notification_attempts
+                        where job_id=j.id order by attempt desc limit 1
+                    ) a on true
+                    where j.channel='smtp' and (j.rule_stage in ('initial','digest')
+                        or (j.rule_stage is null and j.subscription_id=l.rule_id
+                            and j.delivery_reason is distinct from 'repeat'
+                            and j.system_status->>'transition' is distinct from 'reminder'))
+                      and ((j.object_kind='semantic_finding' and l.system_status is null
+                            and public.notification_finding_object(j.object_id)=l.finding_id)
+                        or (j.object_kind='system_status' and l.finding_id is null and j.system_status=l.system_status))
+                      and a.state in ('retry','failed','blocked','delivery_unknown')
+                    order by l.rule_id,a.finished_at desc,j.id desc
+                )
                 select r.id,r.revision,r.position,r.options,r.legacy,
+                    f.result_code as smtp_failure_code,f.finished_at as smtp_failure_at,
                     exists(select 1 from notification_subscriptions s where s.id=r.id) as migrated,l.fired_at,l.finding_id,l.system_status
                 from notification_rule_list681 r left join notification_last681 l on l.rule_id=r.id
+                left join failures f on f.rule_id=r.id
                 order by r.position,r.id
                 """, ct);
             if (problems is not null) await AttachProblemTitles(db, rules, problems, language, ct);
@@ -98,6 +118,11 @@ public sealed partial class NotificationAdministrationRepository
                 item.Remove("system_status");
                 item.Remove("finding_id");
                 if (item["problem_title"] is null) item.Remove("fired_at");
+                if (item["fired_at"] is null || item["smtp_failure_at"] is null)
+                {
+                    item.Remove("smtp_failure_code");
+                    item.Remove("smtp_failure_at");
+                }
             }
             return new JsonObject { ["items"] = rules, ["catalog"] = catalog,
                 ["subtypes"] = new JsonArray(FailureKinds.Select(x => (JsonNode?)x).ToArray()) };

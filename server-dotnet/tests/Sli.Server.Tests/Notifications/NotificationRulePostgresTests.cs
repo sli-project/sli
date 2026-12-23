@@ -393,6 +393,41 @@ public sealed class NotificationRulePostgresTests
         Assert.Equal(second, list[0]!["id"]!.ToString());
         Assert.NotNull(list[0]!["fired_at"]);
         Assert.NotNull(list[1]!["problem_title"]);
+        Assert.Null(list[0]!["smtp_failure_code"]);
+        await PostCollectionPostgres.Sql(db, """
+            reset role;
+            insert into notification_outbox(id,subscription_id,subscription_revision,object_kind,object_id,recipient_user_id,
+                channel,rule_id,rule_stage,created_at)
+            select gen_random_uuid(),subscription_id,1,'test_problem',gen_random_uuid(),1,'smtp',rule_id,'initial',created_at
+            from notification_outbox where rule_stage='initial';
+            insert into notification_attempts(job_id,attempt,state,result_code)
+                select id,1,'failed','smtp_rejected' from notification_outbox where object_kind='test_problem' and rule_id is not null;
+            update notification_outbox set state='failed' where object_kind='test_problem' and rule_id is not null;
+            """, ct);
+        Assert.Null((await Call(fixture))["items"]![0]!["smtp_failure_code"]);
+        await PostCollectionPostgres.Sql(db, """
+            insert into notification_attempts(job_id,attempt,state,result_code)
+            select id,1,'blocked','smtp_auth_failed' from notification_outbox where rule_stage='initial' and object_kind='semantic_finding';
+            insert into notification_attempts(job_id,attempt,state,result_code)
+            select id,1,'failed','smtp_unavailable' from notification_outbox where rule_stage='reminder';
+            """, ct);
+        list = (await Call(fixture))["items"]!.AsArray();
+        Assert.Equal("smtp_auth_failed", list[0]!["smtp_failure_code"]!.ToString());
+        Assert.NotNull(list[0]!["smtp_failure_at"]);
+        Assert.Null(list[1]!["smtp_failure_code"]); // deduplicated destination
+        await PostCollectionPostgres.Sql(db, """
+            update notification_last681 set fired_at=fired_at+interval '1 second';
+            """, ct);
+        Assert.Null((await Call(fixture))["items"]![0]!["smtp_failure_code"]);
+        await PostCollectionPostgres.Sql(db, "update notification_last681 set fired_at=fired_at-interval '1 second'", ct);
+        var hidden = await new NotificationAdministrationRepository(new Factory(fixture), new NotificationRecipientsStub())
+            .RulesAsync(new Principal("session", 1, "admin", "platform-owner"), "", null, null, true, "en", ct);
+        Assert.DoesNotContain(hidden["items"]![0]!.AsObject(), p => p.Key is "fired_at" or "smtp_failure_code" or "smtp_failure_at");
+        await PostCollectionPostgres.Sql(db, """
+            insert into notification_attempts(job_id,attempt,state,result_code)
+            select id,2,'accepted','accepted' from notification_outbox where rule_stage='initial' and object_kind='semantic_finding';
+            """, ct);
+        Assert.Null((await Call(fixture))["items"]![0]!["smtp_failure_code"]);
         await PostCollectionPostgres.Sql(db, """
             reset role;
             update findings set status='active' where id=42;
@@ -412,6 +447,50 @@ public sealed class NotificationRulePostgresTests
         await Call(fixture, second, rule);
         await Call(fixture, second + "/delete", new JsonObject { ["revision"] = 2 });
         Assert.DoesNotContain((await Call(fixture))["items"]!.AsArray(), r => r!["id"]!.ToString() == second);
+    }
+
+    [Fact]
+    public async Task Mixed_destinations_and_legacy_initial_keep_their_own_mail_failures()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var job = await TelegramUpdatePostgresTests.SeedAlertAsync(fixture, new(
+            Guid.NewGuid(), Guid.NewGuid(), 1, "test_problem", Guid.NewGuid(), 1, 1, Guid.NewGuid(), DateTime.UtcNow, null, "live", 0), ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            update notification_subscriptions set enabled=false;
+            update findings set first_seen_utc=(now()-interval '5 minutes')::text,last_seen_utc=now()::text where id=42;
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled,object_kind)
+                values(gen_random_uuid(),1,2,'smtp',true,'semantic_finding');
+            """, ct);
+        var rule = Rule();
+        rule["recipients"]!.AsArray().Add(new JsonObject { ["channel"] = "telegram", ["recipient_user_id"] = 1 });
+        var id = (await Call(fixture, "", rule))["id"]!.ToString();
+        await using var enqueue = new NpgsqlCommand("""
+            select public.insert_problem_notification423(@scenario,'problem:'||gen_random_uuid(),'high','live',now())
+            """, db);
+        enqueue.Parameters.AddWithValue("scenario", job.ObjectId);
+        await PostCollectionPostgres.Sql(db, "set role adlog_storage_owner", ct);
+        Assert.Equal(3, await enqueue.ExecuteScalarAsync(ct));
+        await PostCollectionPostgres.Sql(db, """
+            reset role;
+            insert into notification_attempts(job_id,attempt,state,result_code)
+            select id,1,'failed',case when rule_stage is null then 'smtp_unavailable' else 'smtp_rejected' end
+            from notification_outbox where channel='smtp';
+            insert into notification_attempts(job_id,attempt,state,result_code)
+            select id,1,'accepted','accepted' from notification_outbox where channel='telegram' and rule_stage='initial';
+            """, ct);
+        var rows = (await Call(fixture))["items"]!.AsArray();
+        Assert.Equal("smtp_unavailable", Assert.Single(rows, r => r!["legacy"]!.GetValue<bool>() && r["fired_at"] is not null)!["smtp_failure_code"]!.ToString());
+        Assert.Equal("smtp_rejected", Assert.Single(rows, r => r!["id"]!.ToString() == id)!["smtp_failure_code"]!.ToString());
+        await PostCollectionPostgres.Sql(db, """
+            insert into notification_attempts(job_id,attempt,state,result_code)
+            select id,2,'accepted','accepted' from notification_outbox where channel='smtp' and rule_stage is null;
+            """, ct);
+        rows = (await Call(fixture))["items"]!.AsArray();
+        Assert.Equal("smtp_rejected", Assert.Single(rows, r => r!["id"]!.ToString() == id)!["smtp_failure_code"]!.ToString());
+        Assert.All(rows.Where(r => r!["legacy"]!.GetValue<bool>()), r => Assert.Null(r!["smtp_failure_code"]));
     }
 
     [Fact]
@@ -454,6 +533,22 @@ public sealed class NotificationRulePostgresTests
             update notification_outbox set available_at=now()-interval '1 minute' where rule_stage='digest';
             update notification_outbox set available_at=now()+interval '1 day' where rule_stage='initial';
             """, ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into notification_attempts(job_id,attempt,state,result_code)
+            select j.id,1,'failed','smtp_rejected' from notification_outbox j join notification_last681 l
+              on l.rule_id=j.rule_id and l.system_status<>j.system_status where rule_stage='digest';
+            """, ct);
+        Assert.Null((await Call(fixture))["items"]![0]!["smtp_failure_code"]);
+        await PostCollectionPostgres.Sql(db, """
+            insert into notification_attempts(job_id,attempt,state,result_code)
+            select j.id,1,'retry','smtp_unavailable' from notification_outbox j join notification_last681 l
+              on l.rule_id=j.rule_id and l.system_status=j.system_status where rule_stage='digest';
+            """, ct);
+        Assert.Equal("smtp_unavailable", (await Call(fixture))["items"]![0]!["smtp_failure_code"]!.ToString());
+        var restricted = await new NotificationAdministrationRepository(new Factory(fixture), new NotificationRecipientsStub())
+            .RulesAsync(new Principal("session", 1, "admin", "platform-owner"), "", null, null, false, "en", ct);
+        Assert.DoesNotContain(restricted["items"]![0]!.AsObject(), p => p.Key is "fired_at" or "smtp_failure_code" or "smtp_failure_at");
+        await PostCollectionPostgres.Sql(db, "update notification_outbox set attempts=1 where rule_stage='digest'", ct);
         await using var delivery = new NotificationDatabase(fixture.Dsn("sli_notification_login"));
         await using var worker = await delivery.OpenAsync(ct);
         await using var tx = await worker.BeginTransactionAsync(ct);

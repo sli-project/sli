@@ -112,10 +112,13 @@ public sealed record NotificationWorkspaceQuery(int Days, string? Channel, strin
     internal bool ShowSystemStatus { get; init; }
     public Guid? GroupId { get; init; }
 
-    public static readonly IReadOnlyDictionary<string, string[]> States = new Dictionary<string, string[]>
+    private const string SmtpRetry = "state='retry' and channel='smtp' and coalesce(result_code in ('smtp_unavailable','transport_unavailable','access_unavailable'),false)";
+    internal static readonly IReadOnlyDictionary<string, string> States = new Dictionary<string, string>
     {
-        ["accepted"] = ["accepted"], ["errors"] = ["failed", "blocked", "delivery_unknown"],
-        ["waiting"] = ["pending", "sending", "retry"], ["other"] = ["dry_run", "cancelled"]
+        ["accepted"] = "state='accepted'",
+        ["errors"] = $"(state in ('failed','blocked','delivery_unknown') or ({SmtpRetry}))",
+        ["waiting"] = $"(state in ('pending','sending','retry') and not ({SmtpRetry}))",
+        ["other"] = "state in ('dry_run','cancelled')"
     };
     public static NotificationWorkspaceQuery Parse(IQueryCollection query)
     {
