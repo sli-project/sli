@@ -5,7 +5,7 @@ using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Ad;
 
-internal static class AdInfrastructure
+internal static partial class AdInfrastructure
 {
     internal static JsonArray Limitations(JsonObject coverage)
     {
@@ -14,10 +14,11 @@ internal static class AdInfrastructure
         if (count > 0) limitations.Add(Obj(new { code = "coverage", @params = new { count }, text = $"Ограничений покрытия источников: {count}. Пустой список не доказывает безопасное состояние." }));
         return limitations;
     }
-    internal static string CsvControls(JsonArray rows)
+    internal static string CsvControls(JsonArray rows, bool english = false)
     {
         var output=new System.Text.StringBuilder();void Write(IEnumerable<string> cells)=>output.AppendJoin(';',cells.Select(v=>AdV2Endpoints.CsvCell(v,';'))).Append("\r\n");
-        Write(["Параметр","Объект","Тип объекта","Контекст","Фактическое значение","Ожидаемое условие","Результат","Источник правила","Секция","Наблюдалось"]);
+        if (english) Write(["Check","Object","Object type","Context","Fact","Requirement","Result","Rule source","Section","Observed"]);
+        else Write(["Параметр","Объект","Тип объекта","Контекст","Фактическое значение","Ожидаемое условие","Результат","Источник правила","Секция","Наблюдалось"]);
         foreach(var row in rows)Write(new[]{"label","entity_name","entity_type","object_context","actual_value","expected_condition","qualification","authority","source_section","observed_at_utc"}.Select(key=>row?[key] is JsonObject or JsonArray?AdCursors.PythonSpaced(row[key]!,false):AdV2Endpoints.PythonText(row?[key])));return output.ToString();
     }
     static readonly JsonObject Templates = AdV2Store.Resource("control-templates");
@@ -130,18 +131,19 @@ internal static class AdInfrastructure
         _ => ""
     };
 
+    static string ObjectText(string? value) => string.IsNullOrWhiteSpace(value)
+            ? "—" : new string(value.Trim().Where(c => !char.IsControl(c)).Take(253).ToArray());
+    static string ControllerName(string? value)
+    {
+        string name = ObjectText(value);
+        const string ntds = "CN=NTDS Settings,";
+        if (name.StartsWith(ntds, StringComparison.OrdinalIgnoreCase)) name = name[ntds.Length..];
+        return name.StartsWith("CN=", StringComparison.OrdinalIgnoreCase) ? name[3..].Split(',', 2)[0] : name;
+    }
+
     static void AddFinding(JsonObject row, JsonObject attrs, JsonObject messages, int maxAgeDays, int? functionalLevel, string? kb)
     {
         string control = row.Text("control_id")!;
-        string ObjectText(string? value) => string.IsNullOrWhiteSpace(value)
-            ? "—" : new string(value.Trim().Where(c => !char.IsControl(c)).Take(253).ToArray());
-        string ControllerName(string? value)
-        {
-            string name = ObjectText(value);
-            const string ntds = "CN=NTDS Settings,";
-            if (name.StartsWith(ntds, StringComparison.OrdinalIgnoreCase)) name = name[ntds.Length..];
-            return name.StartsWith("CN=", StringComparison.OrdinalIgnoreCase) ? name[3..].Split(',', 2)[0] : name;
-        }
         string domain = ObjectText(row.Text("domain_name"));
         string? ldapController = attrs.Text("ldap_policy_dc");
         string controller = ControllerName(attrs.Text("dns_host_name") ?? ldapController ?? row.Text("entity_name"));
@@ -220,9 +222,14 @@ internal static class AdInfrastructure
         if (usages.Any(oid => oid?.ToString() == "1.3.6.1.4.1.311.20.2.1")) attrs["esc3"] = trustees;
     }
 
+    internal static bool VisibleInOverview(JsonObject row) =>
+        row.Text("control_id") != "domain.ldap_channel_binding" ||
+        row["actual_value"]?.ToString().ToLowerInvariant() is not
+            (null or "" or "—" or "unknown" or "unavailable" or "timeout" or "not_collected" or "not_evaluated" or "partial");
+
     public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters, int? passwordMaxAgeDays = null,
         IReadOnlyDictionary<int, DcPatchLevel>? patchLevels = null,
-        IReadOnlyDictionary<(long, string, string), JsonObject>? history = null)
+        IReadOnlyDictionary<(long, string, string), JsonObject>? history = null, IEnumerable<JsonObject>? spn = null)
     {
         int days = Math.Min(passwordMaxAgeDays ?? 365, 365);
         var rows = new List<JsonObject>();
@@ -241,8 +248,19 @@ internal static class AdInfrastructure
         var domainLevels = controllers.ToDictionary(group => group.Key, group => HighestCommonLevel(group.Select(dc => dc.Attributes)));
         var forestLevels = forests.ToDictionary(group => group.Key, group => group.Any(domain => !controllers.Contains(domain))
             ? null : HighestCommonLevel(group.SelectMany(domain => controllers[domain]).Select(dc => dc.Attributes)), StringComparer.OrdinalIgnoreCase);
+        if (spn is not null) rows.AddRange(spn);
+        var links = entities.Where(e => e.Text("entity_type") == "replication_link")
+            .ToLookup(e => e.Int("domain_id"));
+        var pairedDomains = new HashSet<long>();
+        foreach (var group in controllers)
+        {
+            var before = rows.Count;
+            rows.AddRange(Replication(group.Select(dc => (dc.Entity, dc.Attributes!.AsObject())), links[group.Key], history));
+            if (rows.Count > before) pairedDomains.Add(group.Key);
+        }
         foreach (var entity in entities)
         {
+            if (entity.Text("entity_type") == "replication_link") continue;
             var record = JsonNode.Parse(entity.Text("record")!)!; var attrs = record["attributes"]!.AsObject(); string kind = entity.Text("entity_type")!;
             if (kind == "certificate_template") CertificateTemplateChecks(attrs);
             if (kind == "ad_computer") {if(entity.Text("source_section")!="domain_health"||attrs.Text("infrastructure_role")!="domain_controller")continue;kind="domain_controller";}
@@ -257,6 +275,12 @@ internal static class AdInfrastructure
             {
                 if (templateKind != kind) continue;
                 var previous = history?.GetValueOrDefault((entity.Int("entity_id"), entity.Text("source_section")!, field));
+                if (field == "replication_state" && (pairedDomains.Contains(entity.Int("domain_id")) ||
+                    controllers[entity.Int("domain_id")].Count() > 1 || entity.Int("expected_dc_count") > 1))
+                {
+                    if (previous is null || !ReplicationError(attrs) && !Older(entity)) continue;
+                    attrs[field] = null;
+                }
                 if (!attrs.ContainsKey(field) && (previous is null ||
                     kind == "certificate_template" && TemplateMeasured(attrs, field))) continue;
                 if (canonical?.ContainsKey(field) == true) continue;
@@ -279,12 +303,8 @@ internal static class AdInfrastructure
                     "dc_patch" => patch.Result,
                     "ldap_signing_requirement" => value == "require_signing" ? "passed" : value == "not_required" ? "failed" : "not_evaluated",
                     "ldap_channel_binding_requirement" => value == "always" ? "passed" : value is "when_supported" or "never" ? "failed" : "not_evaluated",
-                    "last_replication_result" or "consecutive_failure_count" =>
-                        long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var code)
-                            ? code == 0 ? "passed" : "failed" : "not_evaluated",
                     "replication_state" when kind == "domain_controller" =>
                         value == "single_controller" ? "passed" : "not_evaluated",
-                    "last_replication_success_utc" => AdInventoryRows.Date(actual) is {} stamp ? entity.Time("observed_at_utc") - stamp > TimeSpan.FromHours(24) ? "failed" : "passed" : "not_evaluated",
                     "password_min_length" or "password_history_length" or "password_min_age" or "password_max_age" or "password_properties"
                     or "lockout_threshold" or "lockout_duration" or "lockout_observation_window"
                     or "domain_mode" or "forest_mode" or "operating_system" => MatchesCondition(field, actual, attrs, AdInventoryRows.Date(entity["observed_at_utc"]) ?? default, days, functionalLevel)
@@ -327,6 +347,12 @@ internal static class AdInfrastructure
                     value = actual?.ToString();
                     row["previous_at_utc"] = previous["previous_at_utc"]?.DeepClone();
                     row["observed_at_utc"] = previous["previous_at_utc"]?.DeepClone();
+                }
+                if (kind == "domain_controller" && Older(entity) && qualification is "passed" or "failed")
+                {
+                    row["observed_at_utc"] ??= entity["observed_at_utc"]?.DeepClone();
+                    row["previous_at_utc"] = row["observed_at_utc"]?.DeepClone();
+                    if (qualification == "passed") qualification = "not_evaluated";
                 }
                 SetObservedValue(row, actual);
                 row["qualification"] = qualification; row["authority_text"] = template.Text("authority") switch { "collector_diagnostic" => "Проверка контроллера", "report_rule_v1" => "Правило отчёта", "cis" or "microsoft" => row["basis"].Text("title"), _ => "Политика организации не задана" };
@@ -381,21 +407,26 @@ internal static class AdInfrastructure
                     messages["fact_source"] = sourceMessage;
                 }
                 if(messages.Count>0 && messages.Parent is null)row["presentation_messages"]=messages;
-                string view = parameters.Text("view") ?? "overview";
-                if (view == "risks" && qualification != "failed" || view is not ("risks" or "overview") && template.Text("category") != view) continue;
-                if (parameters.Text("qualification") is {} selected && selected != qualification || parameters.Text("entity_type") is {} entityType && entityType != kind) continue;
-                if(parameters.Text("row_id") is {} rowId&&rowId!=row.Text("row_id"))continue;
-                if (parameters.Text("q") is {} query)
-                {
-                    string? objectName = kind == "password_policy" ? entity.Text("domain_name") : row.Text("entity_name");
-                    var labelKey = "reports.v2.ad.infrastructure.controls." + row.Text("control_id") + ".label";
-                    var englishLabel = Reporting.V2.ReportPresentation.English.GetValueOrDefault(labelKey);
-                    var russianLabel = Reporting.V2.ReportPresentation.Russian.GetValueOrDefault(labelKey);
-                    if (!new[] { row.Text("label"), englishLabel, russianLabel, objectName, row.Text("actual_text"), row.Text("control_id") }
-                        .Any(text => text?.Contains(query, StringComparison.OrdinalIgnoreCase) == true)) continue;
-                }
                 rows.Add(row);
             }
+        }
+        return Filter(rows, parameters);
+    }
+
+    internal static List<JsonObject> Filter(IEnumerable<JsonObject> input, JsonObject parameters, bool english = false, string zone = "UTC")
+    {
+        var rows = new List<JsonObject>();
+        foreach (var row in input)
+        {
+            string view = parameters.Text("view") ?? "overview";
+            var qualification = row.Text("qualification");
+            if (view == "risks" && qualification != "failed" || view is not ("risks" or "overview") && row.Text("category") != view) continue;
+            if (parameters.Text("qualification") is {} selected && selected != qualification ||
+                parameters.Text("entity_type") is {} entityType && entityType != row.Text("entity_type")) continue;
+            if (parameters.Text("row_id") is {} rowId && rowId != row.Text("row_id")) continue;
+            if (parameters.Text("q") is {} query && !Visible(row, english, zone)
+                .Any(value => value.Contains(query.Trim(), StringComparison.OrdinalIgnoreCase))) continue;
+            rows.Add(row);
         }
         return rows.OrderBy(r=>r.Text("qualification") switch{"failed"=>0,"not_evaluated"=>1,"policy_not_defined"=>2,"passed"=>3,_=>9}).ThenBy(r=>r.Text("entity_name"),StringComparer.Ordinal).ThenBy(r=>r.Text("label"),StringComparer.Ordinal).ToList();
     }

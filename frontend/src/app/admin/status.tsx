@@ -183,26 +183,14 @@ const adSections = {
   dns: "systemStatus.adSection.dns", site: "systemStatus.adSection.site",
 } as const;
 
-const weeklyLabels = new Map<string, Parameters<typeof t>[0]>([
-  ["scope_create", "systemStatus.weekly.scope_create"],
-  ["store_resolve", "systemStatus.weekly.store_resolve"],
-  ["readiness", "systemStatus.weekly.readiness"],
-  ["work_check", "systemStatus.weekly.work_check"],
-  ["producer_resolve", "systemStatus.weekly.producer_resolve"],
-  ["delivery_resolve", "systemStatus.weekly.delivery_resolve"],
-  ["scan", "systemStatus.weekly.scan"],
-  ["schedule", "systemStatus.weekly.schedule"],
-  ["delivery", "systemStatus.weekly.delivery"],
-  ["scope_dispose", "systemStatus.weekly.scope_dispose"],
-  ["access_denied", "systemStatus.weekly.access_denied"],
-  ["schema_unavailable", "systemStatus.weekly.schema_unavailable"],
-  ["operation_cancelled", "systemStatus.weekly.operation_cancelled"],
-  ["connection_failed", "systemStatus.weekly.connection_failed"],
-  ["database_error", "systemStatus.weekly.database_error"],
-  ["invalid_configuration", "systemStatus.weekly.invalid_configuration"],
-  ["async_disposal_required", "systemStatus.weekly.async_disposal_required"],
-  ["unexpected_failure", "systemStatus.weekly.unexpected_failure"],
-]);
+function weeklyFailureCause(step: string, reason: string) {
+  if (reason === "binding_file_unavailable") return t("systemStatus.weekly.botFile");
+  if (reason === "telegram_unavailable") return t("systemStatus.weekly.telegram");
+  if (reason === "connection_failed") return t("systemStatus.weekly.database");
+  if (reason === "invalid_configuration" && (step === "schedule" || step === "delivery"))
+    return t("systemStatus.weekly.settings");
+  return t("systemStatus.weekly.internal");
+}
 
 type StatusRow = {
   id: string;
@@ -504,10 +492,8 @@ export function SystemStatusPage() {
   });
   const weekly = workers?.weekly_telegram_failure;
   if (weekly) {
-    const step = weeklyLabels.get(weekly.step);
-    const reason = weeklyLabels.get(weekly.reason) ?? "systemStatus.weekly.unexpected_failure";
     workerItems.push({ id: "weekly_telegram", name: t("systemStatus.weekly"), healthy: false,
-      state: step ? `${t(step)} · ${t(reason)}` : t(reason),
+      state: weeklyFailureCause(weekly.step, weekly.reason),
       checked: formatDateTime(weekly.occurred_at_utc, timeZone, { seconds: true }), started: EMPTY_VALUE });
   }
   const services: StatusRow[] = workerItems.map((service) => {

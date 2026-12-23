@@ -67,7 +67,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         {
             "controls" when request.Action == "detail" => await AdParameterHistory.DetailAsync(db, request, ct),
             "parameter_changes"=>await AdParameterHistory.ChangesAsync(db,request,ct),
-            _=>await Infrastructure(db,request,ct)
+            _=>await Infrastructure(db,request,fields,ct)
         };
         else if (request.Key == "ad.new-logon-pairs") result = await AdLogonPairs.ReadAsync(db, request, configuration, ct);
         else if (request.Key == "ad.computer-logons")
@@ -539,20 +539,48 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         select entity_id,count(distinct id) as finding_count from ({Problems.ProblemRepository.OpenObjectFindings}) finding
         where entity_id=any($1) group by entity_id
         """;
-    async Task<JsonObject> Infrastructure(NpgsqlConnection db, AdV2Request request, CancellationToken ct)
+    async Task<JsonObject> Infrastructure(NpgsqlConnection db, AdV2Request request, Func<IEnumerable<string>, bool> fields, CancellationToken ct)
     {
+        var required = AdV2Endpoints.Strings(AdV2Endpoints.Definitions[request.Key]!["required_fields"]).ToHashSet();
+        var allowed = request.Domains.Where(id => request.Access is null ? fields(required) :
+            ResourceAccessDecisions.ReportAction(request.Access, "ad.state", request.Action == "export" ? "export" : "view",
+                [[new AccessResource("domain", id) { DomainId = id }]], required).Allowed).ToArray();
+        if (allowed.Length == 0) return Result(request.Key, "denied");
+        request = request with { Domains = allowed };
         var rows = await AdJson.ReadAsync(db, """
-            select e.id as entity_id,e.domain_id,d.fqdn as domain_name,e.display_name,t.value as entity_type,
+            with latest as (
+                select distinct on (r.domain_id) r.domain_id,r.observed_at_utc,r.scope_json
+                from ad_context_runs r join ad_context_sections s using(run_id)
+                where r.domain_id=any($1) and r.status='completed' and s.section_name='domain_health'
+                order by r.domain_id,r.observed_at_utc desc,r.created_at desc,r.run_id desc)
+            select latest.observed_at_utc as latest_utc,
+            case when t.value='ad_computer' and v.source_section='domain_health'
+                and latest.scope_json->>'dc_enumeration_complete'='true'
+                then jsonb_array_length(latest.scope_json->'expected_dc_ids') end as expected_dc_count,
+            case when t.value='ad_computer' and v.source_section='domain_health' then (
+                select max(prior.last_observed_at_utc)
+                from ad_context_entity_versions prior join ad_context_runs valid on valid.run_id=prior.source_run_id
+                where prior.entity_id=e.id and prior.source_section='domain_health' and valid.status='completed'
+                  and prior.valid_to_utc is not null
+                  and prior.attributes_json#>>'{attributes,connectivity_state}' is distinct from 'failed'
+                  and not ((prior.attributes_json#>'{attributes,health_error_codes}') ?|
+                    array['replication_unavailable','replication_budget_exhausted','replication_limit','replication_no_neighbors'])
+            ) end as last_complete_utc,e.id as entity_id,e.domain_id,d.fqdn as domain_name,e.display_name,t.value as entity_type,
             v.source_section,v.last_observed_at_utc as observed_at_utc,v.attributes_json::text as record
             from ad_context_entity_versions v join entities_v2 e on e.id=v.entity_id
             join storage_v2_entity_type t on t.id=e.entity_type_id join domains d on d.id=e.domain_id
             join ad_context_runs r on r.run_id=v.source_run_id
-            where e.domain_id=any($1) and v.valid_to_utc is null and v.source_section in ('domain_posture','domain_health')
+            left join latest on latest.domain_id=e.domain_id
+            where (t.value <> 'ad_computer' or v.source_section <> 'domain_health'
+                or latest.scope_json->>'dc_enumeration_complete' is distinct from 'true'
+                or latest.scope_json->'expected_dc_ids' is null
+                or latest.scope_json->'expected_dc_ids' ? lower(v.attributes_json#>>'{identity,object_guid}'))
+            and e.domain_id=any($1) and v.valid_to_utc is null and v.source_section in ('domain_posture','domain_health')
             and (t.value <> 'certificate_template' or not exists (
                 select 1 from ad_context_runs newer join ad_context_sections s using(run_id)
                 where newer.domain_id=e.domain_id and newer.status='completed' and s.section_name='domain_posture'
                   and newer.observed_at_utc > v.last_observed_at_utc))
-            and r.status='completed' and entity_v2_is_active(e.id) order by e.id limit 5001
+            and r.status='completed' and entity_v2_is_active(e.id) order by e.id
             """, ct, request.Domains);
         await DcPatchLevel.AddReportsAsync(db, rows, request.Domains, ct);
         await AdDcHygiene.AddAsync(db, rows, request, configuration, ct);
@@ -561,10 +589,21 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             InstallationSettings.AdPasswordMaxAgeKey)).SingleOrDefault();
         int? days = setting is null ? null : int.Parse(
             InstallationSettings.Normalize(InstallationSettings.AdPasswordMaxAgeKey, setting.Text("value")!), CultureInfo.InvariantCulture);
-        var observations = rows.Take(5000).ToArray();
+        var observations = rows.ToArray();
         var history = await PreviousFacts(db, observations, request.Domains, ct);
-        var controls = AdInfrastructure.Compose(observations, request.Params, days, history: history);
-        var allControls=AdInfrastructure.Compose(observations,Obj(new{view=request.Params.Text("view")??"overview"}),days,history: history);
+        var named = allowed.Where(id => request.Access is null ? fields(["identity_basic"]) :
+            request.Access.Capabilities.DecideForResourceGroups("field.identity_basic",
+                [[new AccessResource("domain", id) { DomainId = id }]]).Allowed).ToArray();
+        var spn = named.Length == 0 ? [] : await AdInfrastructureExtras.SpnAsync(db, named, ct);
+        var allControls = AdInfrastructure.Compose(observations,
+            Obj(new { view = request.Params.Text("view") ?? "overview" }), days, history: history, spn: spn);
+        var controls = AdInfrastructure.Filter(allControls, request.Params, request.English, request.Timezone);
+        bool overview = request.Tab == "controls" && request.Action == "view" && request.Params.Text("view") is null or "overview";
+        if (overview)
+        {
+            controls.RemoveAll(row => !AdInfrastructure.VisibleInOverview(row));
+            allControls.RemoveAll(row => !AdInfrastructure.VisibleInOverview(row));
+        }
         if (request.Tab == "controls" && request.Action == "view" && request.Params.Text("include_previous") == "true")
             await AdParameterHistory.AddPreviousAsync(db, request, controls, ct);
         var coverageRows=await AdJson.ReadAsync(db,"""
@@ -577,10 +616,11 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
             """,ct,request.Domains);
         string Id(JsonObject r)=>r.Int("domain_id")+":"+r.Text("section_name");
         var missing=coverageRows.Where(r=>r["observed_at_utc"] is null).Select(Id).Order(StringComparer.Ordinal).ToArray();var stale=coverageRows.Where(r=>AdInventoryRows.Date(r["observed_at_utc"]) is not {} at||at<DateTimeOffset.UtcNow.AddDays(-1)).Select(Id).Order(StringComparer.Ordinal).ToArray();var failed=coverageRows.Where(r=>r.Text("run_status") is "failed" or "cancelled"||r.Text("section_status")=="failed").Select(Id).Order(StringComparer.Ordinal).ToArray();var partial=coverageRows.Where(r=>r.Text("run_status")=="partial"||r.Text("section_status")=="partial").Select(Id).Order(StringComparer.Ordinal).ToArray();
-        string state=coverageRows.Count==0?"not_collected":failed.Length+partial.Length+missing.Length>0||rows.Count>5000?"partial":stale.Length>0?"stale":controls.Count==0?"empty":"ok";
+        string state=coverageRows.Count==0?"not_collected":failed.Length+partial.Length+missing.Length>0?"partial":stale.Length>0?"stale":controls.Count==0?"empty":"ok";
         var coverage=Obj(new{expected_sections=new[]{"domain_posture","domain_health"},missing,stale,failed,partial,domains=coverageRows,state=state=="ok"?"available":state,freshness_threshold_seconds=86400,observed_at_utc=coverageRows.Select(r=>r.Text("observed_at_utc")).Where(t=>t is not null).Order().FirstOrDefault(),missing_sources=missing.Concat(failed).Concat(partial)});
         var result = Result(request.Key,state,controls,coverage);
         result["filtered_count"]=controls.Count;
+        if (overview) result["overview_total"] = allControls.Count;
         result["metrics"]=Array(new[]{("failed","Не пройдено","danger"),("not_evaluated","Не оценено","warning"),("policy_not_defined","Требование не задано","neutral"),("passed","Пройдено","success")}.Select(p=>Obj(new{key=p.Item1,label=p.Item2,value=allControls.Count(r=>r.Text("qualification")==p.Item1),tone=allControls.Any(r=>r.Text("qualification")==p.Item1)?p.Item3:"neutral",filter=new{qualification=p.Item1}})));
         result["limitations"]=AdInfrastructure.Limitations(coverage);
         return result;

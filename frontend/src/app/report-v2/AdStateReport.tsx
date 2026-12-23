@@ -1,4 +1,4 @@
-import { formatTableTime } from "../../shared/date-time";
+import { replicationFact, stamp } from "./replicationFact";
 import { Select } from "../../design-system/Select";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -100,12 +100,19 @@ function valueText(item: Row): string {
   return String(item.actual_text ?? EMPTY_VALUE).slice(0, 512);
 }
 
+const detailCopy = (key: string, params?: Record<string, string>) =>
+  t(`reports.v2.ad.infrastructure.controls.${key}` as MessageKey, params);
+
+function factText(row: Row, zone: string) {
+  if (row.control_id !== "replication.pair") return valueText(row);
+  return replicationFact(row.actual_value, row.last_success_utc, text(row.actual_text), zone);
+}
+
 function Fact({ row }: { row: Row }) {
   const { timeZone } = useTimeZone();
   const at = text(row.previous_at_utc);
-  if (!at || !Number.isFinite(Date.parse(at))) return <span>{valueText(row)}</span>;
-  const stamp = formatTableTime(at, timeZone);
-  return <span className="sli-ds-muted">{valueText(row)} · <time dateTime={at}>{stamp}</time></span>;
+  return <span className={group(row) === "not_evaluated" ? "sli-ds-muted" : undefined}>{factText(row, timeZone)}
+    {at && Number.isFinite(Date.parse(at)) ? <> · <time dateTime={at}>{stamp(at, timeZone)}</time></> : null}</span>;
 }
 
 function ResultSign({ row }: { row: Row }) {
@@ -127,7 +134,33 @@ function RequirementSource({ source, alternative = false }: { source: unknown; a
   </div>;
 }
 
-function CheckPanel({ row, close, inline }: { row: Row; inline: boolean; close: () => void }) {
+function DetailTable({ row, exportHref }: { row: Row; exportHref?: string }) {
+  const { timeZone } = useTimeZone();
+  const owners = row.control_id === "domain.spn";
+  const data = owners ? row.owners : row.partitions;
+  if (!Array.isArray(data) || !data.length) return null;
+  const rows: Row[] = data.map((item, index) => ({ ...item, id: index }));
+  const columns: TableColumn<Row>[] = owners ? [
+    { key: "spn", label: detailCopy("domain.spn.name"), render: (item) => text(item.spn) ?? EMPTY_VALUE },
+    { key: "owner", label: detailCopy("domain.spn.owner"), render: (item) => entityLink(text(item.entity_name) ?? copy("not_collected"), item.entity_id) },
+  ] : [
+    { key: "partition", label: detailCopy("replication.pair.partition"), render: (item) => {
+      const name = text(item.naming_context);
+      if (!name) return EMPTY_VALUE;
+      return <span title={name}>{name.match(/^CN=([^,]+)/i)?.[1] ?? name.replace(/^DC=/i, "").replace(/,DC=/gi, ".")}</span>;
+    } },
+    { key: "success", label: detailCopy("replication.pair.success"), render: (item) => stamp(item.last_replication_success_utc, timeZone) },
+    { key: "failures", label: detailCopy("replication.pair.failures"), render: (item) => typeof item.consecutive_failure_count === "number" ? item.consecutive_failure_count : EMPTY_VALUE },
+  ];
+  const params = new URLSearchParams({ tab: "controls", lang: getLocale(), domain: String(row.domain_id), row_id: id(row) });
+  return <section>
+    <DataTable caption={label(row)} columns={columns} rows={rows} rowKey={id} wrapCells="all"/>
+    {owners && exportHref ? <a className="sli-ds-button" href={`${exportHref}?${params}`} download
+      aria-label={t("reports.renderer.export_csv")}><Icon name="download"/>CSV</a> : null}
+  </section>;
+}
+
+function CheckPanel({ row, close, inline, exportHref }: { exportHref?: string; row: Row; inline: boolean; close: () => void }) {
   const status = group(row);
   const requirement = expected(row);
   const name = objectName(row);
@@ -142,10 +175,12 @@ function CheckPanel({ row, close, inline }: { row: Row; inline: boolean; close: 
       const value = text(row[field]);
       if (!value) return null;
       return field === "action"
-        ? <section key={field} className="sli-ds-action-box"><h3 className="sli-ds-action-box__label">{copy(heading)}</h3>{value}</section>
+        ? <section key={field} className="sli-ds-action-box" style={{ overflowWrap: "anywhere" }}><h3 className="sli-ds-action-box__label">{copy(heading)}</h3>{value}</section>
         : <section key={field} style={{ overflowWrap: "anywhere" }}><h3 style={sectionHeading}>{copy(heading)}</h3>{value}</section>;
     }) : status !== "passed" ? <Fact row={row}/> : null}
-    {requirement && status !== "policy_not_defined" ? <section style={{ overflowWrap: "anywhere" }}>
+    {row.control_id === "domain.spn" || row.control_id === "replication.pair"
+      ? <DetailTable row={row} exportHref={exportHref}/> : null}
+    {requirement && !(status === "failed" && (row.control_id === "domain.spn" || row.control_id === "replication.pair")) && status !== "policy_not_defined" ? <section style={{ overflowWrap: "anywhere" }}>
       <h3 style={sectionHeading}>{copy("expected")}</h3>
       <div>{requirement}</div>
       <RequirementSource source={row.basis}/>
@@ -154,10 +189,11 @@ function CheckPanel({ row, close, inline }: { row: Row; inline: boolean; close: 
   </DetailDrawer>;
 }
 
-function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
-  rows: Row[]; selectedId?: string; setSelectedId: (id?: string) => void;
+function Parameters({ exportHref, rows, selectedId, setSelectedId, filters, setFilters }: {
+  exportHref?: string; rows: Row[]; selectedId?: string; setSelectedId: (id?: string) => void;
   filters: ParameterFilters; setFilters: (filters: ParameterFilters) => void;
 }) {
+  const { timeZone } = useTimeZone();
   const access = useEffectiveAccess();
   const canEditThreshold = !access?.preview && (access?.platform_owner === true || (access?.subject.coarse_role === "admin"
     && access.capabilities.includes("operations.view") && access.capabilities.includes("access.manage")));
@@ -168,7 +204,7 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
   const search = query.trim().toLocaleLowerCase();
   const matching = rows.filter((row) => (!filterCategory || category(row) === filterCategory)
     && (!objectType || row.entity_type === objectType)
-    && (!search || [label(row), objectName(row)].some((value) => value.toLocaleLowerCase().includes(search))));
+    && (!search || [label(row), objectName(row), factText(row, timeZone) + (row.previous_at_utc ? " · " + stamp(row.previous_at_utc, timeZone) : "")].some((value) => value.toLocaleLowerCase().includes(search))));
   const count = (status: string) => status === "all" ? matching.length : matching.filter((row) => group(row) === status).length;
   const visible = results.slice(1).filter((status) => result === "all" || status === result)
     .flatMap((status) => matching.filter((row) => group(row) === status)
@@ -221,7 +257,7 @@ function Parameters({ rows, selectedId, setSelectedId, filters, setFilters }: {
         pageLabel: t("table.range", { from: formatNumber(pageRows.length ? start + 1 : 0), to: formatNumber(start + pageRows.length), total: formatNumber(visible.length) }) }}
       emptyContent={copy("no_checks")} pageScroll wrapCells="all" selectedKey={selectedId} onRowClick={open}/>
       </div>
-      {selectedRow ? <CheckPanel inline={wide} row={selectedRow} close={close}/> : null}
+      {selectedRow ? <CheckPanel exportHref={exportHref} inline={wide} row={selectedRow} close={close}/> : null}
     </div>
   </>;
 }
@@ -253,13 +289,13 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const current = useQuery({
     queryKey: ["report-v2", "data", definition.key, params.toString()],
     queryFn: () => api.reportV2Data(definition.key, params),
-    enabled: ready && active.access?.allowed !== false, retry: false, staleTime: 60_000, refetchOnWindowFocus: false,
+    enabled: ready && active.access?.allowed !== false, retry: false, refetchOnMount: "always", refetchOnWindowFocus: false,
   });
   const controls = (current.data?.items ?? []).filter((row) =>
     row.control_id !== "domain.ldap_channel_binding" || observed(row));
   useEffect(() => {
     if (filters.result === "not_evaluated" && current.data && ["ok", "empty", "partial", "stale"].includes(current.data.state)
-      && !current.data.items.some((row) => group(row) === "not_evaluated")) {
+      && !controls.some((row) => group(row) === "not_evaluated")) {
       setFilters((previous) => ({ ...previous, result: "all" }));
     }
   }, [filters.result, current.data]);
@@ -271,6 +307,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const domainField = domains.length ? <Select label={copy("domain")} value={domain ?? ""} options={[{ value: "", label: copy("filter.all") }, ...domains]}
     onChange={(value) => setValues((current) => ({ ...current, domain: value || undefined, domain_id: undefined,
       scope: value ? undefined : "all", row_id: undefined }))}/> : null;
+  exportParams.set("lang", getLocale());
   exportParams.delete("limit");
   exportParams.delete("include_previous");
   if (filters.result !== "all") exportParams.set("qualification", filters.result);
@@ -304,6 +341,6 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
       }}
       actions={definition.export && ready && !denied && !failed && filters.category !== "other" ? <a className="sli-ds-button" href={`/api/v2/reports/${definition.key}/export.csv?${exportParams}`}
         aria-label={exportLabel} title={exportLabel} download><Icon name="download"/>CSV</a> : null}>
-      <Parameters key={domain} rows={controls} filters={filters} setFilters={setFilters} selectedId={selectedCheck} setSelectedId={selectCheck}/>
+      <Parameters exportHref={definition.export && ready && !denied && !failed ? `/api/v2/reports/${definition.key}/export.csv` : undefined} key={domain} rows={controls} filters={filters} setFilters={setFilters} selectedId={selectedCheck} setSelectedId={selectCheck}/>
     </ReportLayout>;
 }

@@ -1,3 +1,4 @@
+import { replicationFact } from "./report-v2/replicationFact";
 import { templateValue } from "../plugins/ad/gpo-settings";
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -12,6 +13,8 @@ import { directoryField, directoryOperation } from "./directory-change";
 import { useEffectiveAccess } from "./App";
 import { useAccessRequest } from "./access-request-state";
 import { firstAdAgentHref } from "./first-ad-source";
+import { adStateSearch, type AdCounts } from "./sidebar-counts";
+import { reportHref } from "./report-v2/state";
 import "./home.css";
 
 function link(href: string | null | undefined, label: ReactNode) {
@@ -69,7 +72,7 @@ function formatPolicyValue(raw: string | null | undefined, field?: string): stri
   return trimmed;
 }
 
-function diagnosticResult(item: Pick<HomeWeakSpot, "id" | "actual" | "report">) {
+function diagnosticResult(item: Pick<HomeWeakSpot, "id" | "actual" | "report">, zone: string) {
   const actual = item.actual?.trim();
   if (!actual) return item.actual;
   switch (actual.toLowerCase()) {
@@ -77,6 +80,10 @@ function diagnosticResult(item: Pick<HomeWeakSpot, "id" | "actual" | "report">) 
     case "passed": return t("reports.values.passed");
   }
   const control = item.id.split(":").at(-1);
+  if (item.report === "ad.infrastructure" && control === "replication.pair") {
+    // Only failed pairs reach Home. A timestamp here is their last success.
+    return replicationFact(/^\d{4}-\d{2}-\d{2}T/.test(actual) ? "since" : actual, actual, actual, zone);
+  }
   const formatted = formatPolicyValue(actual, control);
   if (formatted !== actual) return formatted;
   if (actual === "0" && item.report === "ad.infrastructure") return t("reports.ad.state.disabled");
@@ -104,7 +111,7 @@ function WeakSpots({ data, zone, fetching, retry }: {
     { key: "name", width: "27%", label: t("home.object"), wrap: true, render: ({ name, href }) => name ? link(href, name) : EMPTY_VALUE },
     { key: "label", width: "34%", label: t("home.fact"), wrap: true, render: (item) => {
       const name = item.label_key ? t(item.label_key) : item.label;
-      return <><span data-check-fail aria-hidden="true">✕</span>{[name, diagnosticResult(item)].filter(Boolean).join(": ") || EMPTY_VALUE}</>;
+      return <><span data-check-fail aria-hidden="true">✕</span>{[name, diagnosticResult(item, zone)].filter(Boolean).join(": ") || EMPTY_VALUE}</>;
     } },
     { key: "expected", width: "24%", label: t("home.expected"), wrap: true },
     { key: "actual", width: "15%", label: t("home.observed"), render: (item) => formatDateTime(item.at, zone, { withYear: false }) },
@@ -219,13 +226,20 @@ export function useHomeContext(params: URLSearchParams | null, enabled: boolean)
   };
 }
 
-export function SinceLastLogin({ delta }: { delta: HomePeriod["since_previous_login"] }) {
-  if (!delta) return null;
+export function SinceLastLogin({ delta, ad }: { delta: HomePeriod["since_previous_login"]; ad?: AdCounts }) {
+  if (!delta && !ad) return null;
   return <>
     <span aria-hidden="true" className="sli-ds-header-divider"/>
     <span className="sli-ds-since-login">
-      {t("home.sincePreviousLogin")} {link(delta.new_href, t("home.sincePreviousLogin.new", { count: formatNumber(delta.new_count) }))}
-      {link(delta.closed_href, t("home.sincePreviousLogin.closed", { count: formatNumber(delta.closed_count) }))}
+      {delta && <>
+        {t("home.sincePreviousLogin")} {link(delta.new_href, t("home.sincePreviousLogin.new", { count: formatNumber(delta.new_count) }))}
+        {link(delta.closed_href, t("home.sincePreviousLogin.closed", { count: formatNumber(delta.closed_count) }))}
+      </>}
+      {ad && <>
+        <span>{t("home.adSettings")}</span>
+        {link(reportHref("ad.infrastructure", adStateSearch(String(ad.domain), ad.failed)),
+          t("home.adFailed", { failed: formatNumber(ad.failed), total: formatNumber(ad.total) }))}
+      </>}
     </span>
   </>;
 }

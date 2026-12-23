@@ -98,6 +98,7 @@ public sealed partial class HomeSummaryEndpointTests
         var result = await Read(Report("ad.infrastructure"), Report("ad.users.v2"), Report("ad.gpo.v2"), target);
         var counts = result["sidebar_counts"]!.AsObject();
         Assert.Equal(expectedAd, (int?)counts["ad_failures"]);
+        Assert.Equal(expectedAd.HasValue ? 24 : (int?)null, (int?)counts["ad_total"]);
         Assert.Equal(expectedAd > 0 && (controlsState is "partial" or "stale") ? controlsState : null,
             counts.Text("ad_failures_state"));
         Assert.Equal(expectedChanges, (int?)counts["domain_changes"]);
@@ -187,7 +188,7 @@ public sealed partial class HomeSummaryEndpointTests
             if (request.Tab == "controls")
             {
                 var result = HomeJson.Object(new {
-                    state = controlsState, filtered_count = controlsState == "empty" ? 0 : 2,
+                    state = controlsState, overview_total = 24, filtered_count = controlsState == "empty" ? 0 : 2,
                     items = controlsState == "empty" ? System.Array.Empty<object>() : items,
                 });
                 if (controlsCountJson is not null) result["filtered_count"] = JsonNode.Parse(controlsCountJson);
@@ -408,8 +409,21 @@ public sealed partial class HomeSummaryEndpointTests
         { Capabilities = new(false, new HashSet<string> { "vpn.sessions.view" }, new HashSet<string>(), [], new Dictionary<string, JsonElement>()) };
     }
 
-    private sealed class Rows(bool populated = true) : IHomeSummaryRepository
+    private sealed class Rows(bool populated = true) : IHomeSummaryRepository, IAdV2Store
     {
+        public Task<IReadOnlyList<JsonObject>> DomainsAsync(DomainGrant grant, CancellationToken ct) => throw new NotSupportedException();
+        public Task<JsonObject> ReadAsync(AdV2Request request, Func<IEnumerable<string>, bool> fields, CancellationToken ct)
+        {
+            if (Fail) throw new InvalidOperationException("synthetic failure");
+            if (!populated) return Task.FromResult(HomeSummaryReaders.Result("not_collected"));
+            var entity = HomeJson.Object(new { entity_id = 12, domain_id = 7, domain_name = "example.test",
+                entity_type = "domain", display_name = "example.test", source_section = "domain_posture", observed_at_utc = Stamp(Now),
+                record = """{"attributes":{"ldap_signing_requirement":"not_required","ldap_channel_binding_requirement":"always","machine_account_quota":10}}""" });
+            var controls = Sli.Server.Ad.AdInfrastructure.Compose([entity], request.Params);
+            return Task.FromResult(HomeSummaryReaders.Result("ok", controls,
+                [HomeJson.Object(new { key = "failed", value = controls.Count(c => c.Text("qualification") == "failed") })]));
+        }
+
         public List<(string Sql, IReadOnlyDictionary<string, object?> Parameters)> Calls { get; } = [];
         public bool Fail { get; set; }
         public Func<string, bool>? FailPeriodRead { get; set; }
@@ -475,8 +489,6 @@ public sealed partial class HomeSummaryEndpointTests
                 if ((string)parameters["sections"]! == "directory_accounts") result = [Row(new { entity_id = 11, domain_id = 7, entity_type = "ad_computer", display_name = "synthetic-pc",
                     source_section = "directory_accounts", observed_at_utc = Stamp(Now), attributes = new { identity = new { object_guid = "00000000-0000-4000-8000-000000000001" }, attributes = new { enabled = true, operating_system = "Windows 10 Pro", operating_system_version = "10.0 (19045)",
                         last_logon_utc = Stamp(Now.AddDays(-120)) } } })];
-                else result = [Row(new { entity_id = 12, domain_id = 7, domain_name = "synthetic.example", entity_type = "domain", display_name = "synthetic.example",
-                    source_section = "domain_posture", observed_at_utc = Stamp(Now), attributes = new { attributes = new { ldap_signing_requirement = "not_required", ldap_channel_binding_requirement = "always", machine_account_quota = 10 } } })];
             }
             else if (sql.Contains("from computers_v6_source_snapshots")) result = ComputerSnapshot is null ? [] : [ComputerSnapshot.DeepClone().AsObject()];
             else if (sql.Contains("from ad_context_relation_versions")) result = [Row(new { current_count = 3, previous_count = 2 })];
@@ -554,7 +566,7 @@ public sealed partial class HomeSummaryEndpointTests
             .AddSingleton<IHomeSummaryAccess>(new Reports(reports.Length > 0 ? reports : [Report("security.problems"), Report("ad.infrastructure"), Report("ad.computers.v6"), Report("vpn.connections")]))
             .AddSingleton<IDomainRepository>(new Domains(populated, archived)).AddSingleton<IHomeSummaryRepository>(rows)
             .AddSingleton<TimeProvider>(new Clock())
-            .AddSingleton(rows.Links).AddSingleton<HomeSummaryReaders>().AddSingleton<HomeSummaryService>().BuildServiceProvider();
+            .AddSingleton<IAdV2Store>(rows).AddSingleton(rows.Links).AddSingleton<HomeSummaryReaders>().AddSingleton<HomeSummaryService>().BuildServiceProvider();
         var context = new DefaultHttpContext { RequestServices = services };
         context.Request.Path = "/api/v1/home/summary"; context.Request.QueryString = new QueryString(query); context.Response.Body = new MemoryStream();
         await HomeSummaryEndpoints.HandleAsync(context);

@@ -166,7 +166,10 @@ public sealed class AdSnapshotModule(IDirectorySnapshotReader reader, TimeProvid
             if (string.IsNullOrWhiteSpace(attrs["source_dc"]?.ToString()))
             {
                 if (Guid.TryParse(Text(item["source_invocation_id"]), out var invocation) && invocation != Guid.Empty)
+                {
+                    attrs["source_invocation_id"] = invocation.ToString("D");
                     stable += $"|{invocation:D}";
+                }
                 else
                 {
                     var ordinal = anonymousLinks[stable] = anonymousLinks.GetValueOrDefault(stable) + 1;

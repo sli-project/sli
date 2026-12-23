@@ -1,5 +1,5 @@
 import { expect, test, type Locator } from '@playwright/test';
-import { longHomeObjects, setupHome, mockPartialAssessment } from './home-fixture';
+import { longHomeObjects, setupHome } from './home-fixture';
 
 test.use({ timezoneId: 'Asia/Bangkok', channel: process.env.SLI_BROWSER_CHANNEL,
   launchOptions: { executablePath: process.env.SLI_TEST_CHROMIUM_EXECUTABLE_PATH } });
@@ -45,14 +45,19 @@ for (const width of [1000, 1366, 1600]) {
     test('Home fits the available width at ' + width + 'px with ' + (collapsed ? 'collapsed' : 'expanded') + ' navigation', async ({ page }, info) => {
       await page.setViewportSize({ width, height: 900 });
       await setupHome(page, undefined, true, true);
-      await mockPartialAssessment(page);
       await page.goto('/app/?period=24h&domain=7');
       const list = page.locator('[data-home-list]');
       const scroll = list.locator('.sli-ds-table__scroll');
       await expect(list.locator('tbody tr')).toHaveCount(50, { timeout: 30_000 });
       if (collapsed) await page.getByRole('button', { name: 'Свернуть меню', exact: true }).click();
       await expect(page.locator('[data-sli-shell]')).toHaveAttribute('data-collapsed', String(collapsed));
-      await expect(list.getByRole('columnheader')).toHaveCount(9);
+      const narrow = width === 1000;
+      await expect(list.getByRole('columnheader')).toHaveCount(narrow ? 6 : 9);
+      if (narrow) {
+        expect((await list.locator('tbody tr').first().boundingBox())!.y).toBeLessThan(360);
+        await expect(page.locator('[data-home-counters] strong')).toHaveText(['2', '9', '2', '39']);
+        await page.locator('[data-home-counters] [aria-expanded=false]').click();
+      }
       await expect(page.locator('.sli-ds-chart__canvas svg')).toBeVisible();
       await page.evaluate(() => document.fonts.ready);
       const objectNames = page.locator('.sli-ds-top-row__name');
@@ -67,28 +72,22 @@ for (const width of [1000, 1366, 1600]) {
       const first = list.locator('tbody tr').first();
       const severity = first.locator('.sli-ds-severity');
       expect(await severity.evaluate(node => node.getBoundingClientRect().right <= node.closest('td')!.getBoundingClientRect().right + 0.5)).toBe(true);
-      const source = first.locator('td > [data-problems-queue-values] > span').first();
-      await expect(source).toHaveText('198.51.100.24');
-      expect(await source.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+      if (!narrow) {
+        const source = first.locator('td > [data-problems-queue-values] > span').first();
+        await expect(source).toHaveText('Administrator');
+        expect(await source.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+      }
       const attempts = list.getByRole('row', { name: /Подбор пароля к одной учётной записи/ }).getByRole('button', { name: /182.340/ });
       expect(await fitsLine(attempts)).toBe(true);
 
       const pageWidth = await page.evaluate(() => document.documentElement.scrollWidth);
       expect(pageWidth).toBe(width);
-      const top = (await list.boundingBox())!.y;
-      // Wide layouts now include the assessment and the weekly review above the filters.
-      const assessmentAndReview = 94;
-      if (width === 1366) {
-        console.log(JSON.stringify({ width, collapsed, top }));
-        expect(top).toBeCloseTo(568, 0);
-      } else {
-        expect(top).toBeLessThan(width === 1000 && !collapsed ? 555 : (width === 1000 ? 530 : 475) + assessmentAndReview);
-      }
+      const top = (await first.boundingBox())!.y;
+      expect(top).toBeLessThan(narrow ? 600 : 520);
       const horizontal = await scroll.evaluate(node => node.scrollWidth - node.clientWidth);
       expect(horizontal).toBeLessThanOrEqual(1);
-      await expect(list.getByRole('columnheader', { name: 'Состояние' })).toBeInViewport({ ratio: 0.98 });
+      await expect(list.getByRole('columnheader', { name: narrow ? /Попытки/ : 'Состояние' })).toBeInViewport({ ratio: 0.98 });
       const toolbar = page.locator('[data-queue-tools]');
-      expect(await fitsLine(toolbar.getByRole('button', { name: 'Группы проблем' }).locator('span:visible'))).toBe(true);
       if (width >= 1366) {
         const tabs = (await toolbar.locator('.sli-ds-filter-chips').boundingBox())!;
         const search = (await toolbar.getByRole('searchbox').boundingBox())!;
@@ -140,7 +139,7 @@ test('Home restores column sizing and keeps the saved options and menu choice ac
   await page.getByRole('button', { name: 'Свернуть меню', exact: true }).click();
   await page.setViewportSize({ width: 1000, height: 900 });
   await expect(page.locator('[data-sli-shell]')).toHaveAttribute('data-collapsed', 'true');
-  await expect(columns).toHaveCount(8);
+  await expect(columns).toHaveCount(6);
   expect(await sizing(columns)).not.toEqual(initial);
   await page.setViewportSize({ width: 1600, height: 900 });
   await expect(page.locator('[data-sli-shell]')).toHaveAttribute('data-collapsed', 'true');

@@ -34,7 +34,9 @@ public sealed class WeeklyTelegramHealth(TimeProvider clock)
                 active.Remove(key);
             foreach (var key in cycle.Failures)
             {
-                if (!active.TryAdd(key, new(key.Step, key.Reason, clock.GetUtcNow()))) continue;
+                bool repeated = active.ContainsKey(key);
+                active[key] = new(key.Step, key.Reason, clock.GetUtcNow());
+                if (repeated) continue;
                 if (key.Step is "scan" or "schedule" or "delivery")
                     logger.LogWarning("weekly_telegram_stage_unavailable {Stage} step={Step} reason={Reason}", key.Step, key.Step, key.Reason);
                 else
@@ -55,6 +57,9 @@ public sealed class WeeklyTelegramHealth(TimeProvider clock)
             _ => "database_error"
         },
         OperationCanceledException => "operation_cancelled",
+        FileNotFoundException missing when Path.GetFileName(missing.FileName) == TelegramWeeklyBinding.FileName => "binding_file_unavailable",
+        UnauthorizedAccessException denied when denied.Message.Contains(TelegramWeeklyBinding.FileName, StringComparison.Ordinal) => "binding_file_unavailable",
+        HttpRequestException or TimeoutException or SocketException { SocketErrorCode: SocketError.TimedOut } when step == "delivery" => "telegram_unavailable",
         UnauthorizedAccessException or SocketException { SocketErrorCode: SocketError.AccessDenied } => "access_denied",
         NpgsqlException or SocketException or TimeoutException or HttpRequestException => "connection_failed",
         FormatException or ArgumentException or TimeZoneNotFoundException or InvalidTimeZoneException

@@ -55,7 +55,9 @@ internal sealed class HomeDecisionSummary(HomeSummaryReaders reads)
         foreach (var row in rows)
         {
             var view = HomePresentation.Finding(row, query.Language, identity, report.Fields(populationIds, "technical"));
-            var cohort = identity && cohortsAllowed && row["cohort"] is JsonArray ? Sli.Agent.Protocol.CanonicalJson.Serialize(row["cohort"], ensureAscii: false) : null;
+            var cohort = identity && cohortsAllowed && row["cohort"] is JsonArray groupKey
+                ? Sli.Agent.Protocol.CanonicalJson.Serialize(ProblemCohorts.PublicKey(groupKey, row.Number("id"),
+                    report.Fields(populationIds, "identity_basic", "technical")), ensureAscii: false) : null;
             var objects = new JsonArray();
             if (identity)
             {

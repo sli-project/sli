@@ -177,6 +177,7 @@ public sealed class AgentDcAuditReplacementPostgresTests
         public int SubcategoryWrites { get; private set; }
         public bool IsSystem => true;
         public int? CommandLine { get; set; }
+        public bool? DomainAuditPolicy() => false;
         public string Ownership() => "ok";
         public string CommandLineOwnership() => "ok";
         public string DcSettingOwnership(string name) => "ok";

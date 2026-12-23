@@ -368,6 +368,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         if (!IsSystem) throw new AgentException("agent_audit_system_required");
         var rows = changes.Select(pair => new PolicyInformation { Subcategory = Guid.Parse(pair.Key), Mask = pair.Value == 0 ? 4u : (uint)pair.Value }).ToArray();
         using var privilege = new SecurityPrivilege();
+        if (DomainAuditPolicy() != false) throw new AgentException("agent_audit_policy_changed");
         if (!AuditSetSystemPolicy(rows, (uint)rows.Length)) throw new AgentException("agent_audit_set_failed");
     }
 
@@ -436,22 +437,37 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         }
     }
 
+    private static Dictionary<string, (string Path, string? Display)> ReadAuditHistory()
+    {
+        using var root = Machine();
+        using var history = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\" + AuditCse);
+        Dictionary<string, (string, string?)> policies = [];
+        if (history is null) return policies;
+        if (history.SubKeyCount > 1024) throw new InvalidDataException();
+        foreach (var key in history.GetSubKeyNames())
+        {
+            using var item = history.OpenSubKey(key);
+            if (item?.GetValue("FileSysPath") is not string path || string.IsNullOrWhiteSpace(path))
+                throw new InvalidDataException();
+            if (path.StartsWith(@"\\", StringComparison.Ordinal))
+                policies[key] = (path, item.GetValue("DisplayName") as string);
+        }
+        return policies;
+    }
+
+    public bool? DomainAuditPolicy()
+    {
+        try { return ReadAuditHistory().Count != 0; }
+        catch (Exception error) when (error is not OperationCanceledException) { return null; }
+    }
+
     public string Ownership()
     {
         ReadbackError = null;
         try
         {
-            using var root = Machine();
-            using var history = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\" + AuditCse);
-            if (history is not null)
-            {
-                if (history.SubKeyCount > 1024) return "unknown";
-                foreach (var name in history.GetSubKeyNames())
-                {
-                    using var item = history.OpenSubKey(name);
-                    if (item?.GetValue("FileSysPath") is string path && path.StartsWith(@"\\", StringComparison.Ordinal)) return "managed_by_gpo";
-                }
-            }
+            var domain = DomainAuditPolicy();
+            if (domain != false) return domain == true ? "managed_by_gpo" : "unknown";
             var force = ReadDword(@"SYSTEM\CurrentControlSet\Control\Lsa", "SCENoApplyLegacyAuditPolicy");
             return ReadRsop(force, commandOnly: false);
         }
@@ -466,40 +482,63 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         if (ReadDword(@"SYSTEM\CurrentControlSet\Control\Lsa", "SCENoApplyLegacyAuditPolicy") != 1) return Ownership();
         try
         {
-            using var root = Machine();
-            using var history = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\" + AuditCse);
-            if (history is null || history.SubKeyCount is 0 or > 1024) return Ownership();
-            var owners = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var key in history.GetSubKeyNames())
+            var policies = ReadAuditHistory();
+            if (policies.Count == 0) return Ownership();
+            return ResolvePolicies(policies.Keys, key =>
             {
-                using var item = history.OpenSubKey(key);
-                if (item?.GetValue("FileSysPath") is not string directory || !directory.StartsWith(@"\\", StringComparison.Ordinal)) return Ownership();
-                if (item.GetValue("DisplayName") is not string display || string.IsNullOrWhiteSpace(display) || display.Length > 200 || display.Any(char.IsControl)) return Ownership();
+                var (directory, display) = policies[key];
+                if (display is null) throw new InvalidDataException();
                 var path = Path.Combine(directory, @"Microsoft\Windows NT\Audit\audit.csv");
-                // Unreadable policy is not proof that a setting is locally owned.
-                if (new FileInfo(path).Length > 1024 * 1024) return Ownership();
-                using var parser = new TextFieldParser(path) { TextFieldType = FieldType.Delimited, HasFieldsEnclosedInQuotes = true };
-                parser.SetDelimiters(",");
-                var header = parser.ReadFields() ?? [];
-                int guidColumn = Array.FindIndex(header, h => h.Equals("Subcategory GUID", StringComparison.OrdinalIgnoreCase));
-                int valueColumn = Array.FindIndex(header, h => h.Equals("Setting Value", StringComparison.OrdinalIgnoreCase));
-                if (guidColumn < 0 || valueColumn < 0) return Ownership();
-                while (!parser.EndOfData)
-                {
-                    var fields = parser.ReadFields() ?? [];
-                    if (fields.Length != header.Length || !Guid.TryParse(fields[guidColumn], out var id)
-                        || !int.TryParse(fields[valueColumn], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var mask)
-                        || mask is < 0 or > 3) return Ownership();
-                    string guid = id.ToString("D");
-                    if (!guids.Contains(guid)) continue;
-                    // Multiple contributing policies are named without guessing precedence.
-                    owners[guid] = owners.TryGetValue(guid, out var previous) && previous != display ? (previous + "; " + display)[..Math.Min(200, previous.Length + display.Length + 2)] : display;
-                }
-            }
-            _scopedPolicies = owners;
-            return owners.Count > 0 ? "managed_by_gpo" : "ok";
+                if (new FileInfo(path).Length > 1024 * 1024) throw new InvalidDataException();
+                return (display, new TextFieldParser(path));
+            }, guids);
         }
-        catch (Exception exception) when (exception is not OperationCanceledException) { return Ownership(); }
+        catch (Exception exception) when (exception is not OperationCanceledException) { return "unknown"; }
+    }
+
+    internal string ResolvePolicies(IEnumerable<string> keys, Func<string, (string, TextFieldParser)> open,
+        IReadOnlyCollection<string> guids)
+    {
+        var owners = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        bool complete = true;
+        foreach (var key in keys)
+        {
+            try
+            {
+                var (display, reader) = open(key);
+                using var parser = reader;
+                if (string.IsNullOrWhiteSpace(display) || display.Length > 200 || display.Any(char.IsControl))
+                    throw new InvalidDataException();
+                ReadPolicy(parser, display, owners, guids);
+            }
+            catch (Exception error) when (error is not OperationCanceledException) { complete = false; }
+        }
+        _scopedPolicies = owners;
+        // Partial attribution can explain a block, never authorize an unlisted GUID.
+        return !complete ? "unknown" : owners.Count > 0 ? "managed_by_gpo" : "ok";
+    }
+
+    private static void ReadPolicy(TextFieldParser parser, string display, Dictionary<string, string> owners,
+        IReadOnlyCollection<string> guids)
+    {
+        parser.TextFieldType = FieldType.Delimited;
+        parser.HasFieldsEnclosedInQuotes = true;
+        parser.SetDelimiters(",");
+        var header = parser.ReadFields() ?? [];
+        int guidColumn = Array.FindIndex(header, h => h.Equals("Subcategory GUID", StringComparison.OrdinalIgnoreCase));
+        int valueColumn = Array.FindIndex(header, h => h.Equals("Setting Value", StringComparison.OrdinalIgnoreCase));
+        if (guidColumn < 0 || valueColumn < 0) throw new InvalidDataException();
+        while (!parser.EndOfData)
+        {
+            var fields = parser.ReadFields() ?? [];
+            if (fields.Length != header.Length || !Guid.TryParse(fields[guidColumn], out var id)
+                || !int.TryParse(fields[valueColumn], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var mask)
+                || mask is < 0 or > 3) throw new InvalidDataException();
+            string guid = id.ToString("D");
+            if (!guids.Contains(guid)) continue;
+            // Multiple contributing policies are named without guessing precedence.
+            owners[guid] = owners.TryGetValue(guid, out var previous) && previous != display ? (previous + "; " + display)[..Math.Min(200, previous.Length + display.Length + 2)] : display;
+        }
     }
 
     public IReadOnlyDictionary<string, string> PolicyNames(IReadOnlyCollection<string> guids) =>
@@ -564,9 +603,9 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         {
             properties = ((dynamic)record).Properties_;
             if (commandOnly)
-                return MatchesRsopText(Read("keyName"), key => key.EndsWith(CommandKey, StringComparison.OrdinalIgnoreCase)) switch
+                return MatchesRsopText(Read("registryKey"), key => key.EndsWith(CommandKey, StringComparison.OrdinalIgnoreCase)) switch
                 {
-                    true => "managed_by_gpo", false => "ok", null => Invalid("keyName")
+                    true => "managed_by_gpo", false => "ok", null => Invalid("registryKey")
                 };
             if (Read("enabled") is not bool enabled) return Invalid("enabled");
             if (!enabled) return "ok";

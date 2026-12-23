@@ -58,6 +58,8 @@ public sealed class NpsWindowsAudit(string stateDirectory, IDurableFiles files, 
             mask = Read();
             string ownership = api.Ownership(Scope);
             policyName = api.PolicyNames(Scope).GetValueOrDefault(Subcategory);
+            var domain = api.DomainAuditPolicy();
+            if (domain != false) { state = domain == true ? "managed_by_gpo" : "unknown"; return; }
             if (ownership == "managed_by_gpo") { state = ownership; return; }
             if (ownership != "ok") return;
             string? phase = journal?["phase"]?.ToString();
@@ -87,7 +89,7 @@ public sealed class NpsWindowsAudit(string stateDirectory, IDurableFiles files, 
             {
                 journal!["phase"] = manage ? "pending" : "restoring";
                 Save();
-                if (Read() != mask || api.Ownership(Scope) != "ok")
+                if (Read() != mask || api.DomainAuditPolicy() != false || api.Ownership(Scope) != "ok")
                 {
                     journal["phase"] = "conflict";
                     Save();
@@ -97,7 +99,7 @@ public sealed class NpsWindowsAudit(string stateDirectory, IDurableFiles files, 
                 if (manage && serviceState() != "running") return;
                 api.Set(new Dictionary<string, int> { [Subcategory] = target });
                 mask = Read();
-                if (mask != target || api.Ownership(Scope) != "ok")
+                if (mask != target || api.DomainAuditPolicy() != false || api.Ownership(Scope) != "ok")
                 {
                     journal["phase"] = "conflict";
                     Save();
