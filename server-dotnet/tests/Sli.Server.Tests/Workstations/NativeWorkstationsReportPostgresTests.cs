@@ -386,10 +386,6 @@ public sealed class NativeWorkstationsReportPostgresTests
         Assert.Null(signInRows[1]!["high_count"]);
 
         var body = await Get(detailPath + "&event_limit=200");
-        if (body["detail"] is null)
-            TestContext.Current.TestOutputHelper!.WriteLine(string.Join('\n', (await fixture.Pg.DiagnosticsAsync(ct)).Split('\n')
-                .Where(line => line.Contains("ERROR:", StringComparison.Ordinal)).TakeLast(3)));
-        Assert.True(body["detail"] is JsonObject, body.ToJsonString());
         var station = body["detail"]!["station"]!;
         Assert.Equal(sample["station_id"]!.ToString(), station["station_id"]!.ToString());
         Assert.Equal(sample["source_instance_id"]!.ToString(), station["source_instance_id"]!.ToString());
