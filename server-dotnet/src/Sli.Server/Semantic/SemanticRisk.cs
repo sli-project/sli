@@ -200,11 +200,12 @@ internal sealed partial class SemanticProduction
                 }
                 if (policy.Source == "canonical_action" && policy.Selector == "audit.policy.changed"
                     && (await session.QueryAsync("""
-                        select to_regprocedure('public.sli_audit_apply421(bigint,timestamptz)') is not null as available
+                        select to_regprocedure('public.audit_removed723(bigint,timestamptz)') is not null as available
                         """, ct)).Single().Flag("available")
                     && (await session.QueryAsync("""
                         select count(*)>0 and bool_and(event.semantic_type='audit.policy.changed'
-                            and public.sli_audit_apply421(event.source_event_id,event.occurred_at_utc) is not null) as maintenance
+                            and (public.sli_audit_apply421(event.source_event_id,event.occurred_at_utc) is not null
+                                or public.audit_removed723(event.source_event_id,event.occurred_at_utc))) as maintenance
                         from public.canonical_action_evidence link join public.normalized_events event using(normalized_event_id)
                         where link.canonical_action_id=$1
                         """, ct, Guid.Parse(sourceId))).Single().Flag("maintenance"))

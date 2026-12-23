@@ -952,6 +952,8 @@
     "config/postgres_migrations/719_file_inbox_purge.sql": "287e6b6a4629c0339de1537a07887cfb245b7c2f07f17d413b23166ebbe40b59",
     "config/postgres_migrations/720_file_outside_hours.rollback.sql": "00071ecbd753804615960d9bff60d5ca8e65fce2b9270ef671eb7f31a3aea40c",
     "config/postgres_migrations/720_file_outside_hours.sql": "7e96a3953c60ab6c833a9537e61107ee73f9041e981e48587d229274d841267d",
+    "config/postgres_migrations/723_audit_change.rollback.sql": "6f9e598515a3bc31f5d34179df694c705ff1158c996943de9eee80247305b05e",
+    "config/postgres_migrations/723_audit_change.sql": "1c38bfae21991eb149833f72930350a681e537c5df0b449bc50462502e398c61",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

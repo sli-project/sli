@@ -175,6 +175,13 @@ public sealed partial class ProblemRepository
                 and lower(c.fields->>'Channel')='security')
         order by e.finding_id,e.time_created_utc desc,e.event_db_id desc
         """;
+    internal const string DetectionChangePresentationSql = """
+        select witness.*,case when witness.event_id=4719 then (
+            select settings from public.audit_change723(witness.finding_id,null)
+        ) end as audit_settings
+        from (
+        """ + DetectionPresentationSql + ") witness";
+
     internal static void AttachDetectionPresentation(IEnumerable<JsonObject> rows, IEnumerable<JsonObject> observations)
     {
         foreach (var row in rows.Where(r => HasDetectionFacts(ProblemJson.Text(r["rule_code"])))) {
@@ -213,8 +220,11 @@ public sealed partial class ProblemRepository
             if (rule == "semantic.security.dc_scheduled_task_created") facts["command"] = Clean(witness["task_command"]);
             if (rule is "semantic.qw.audit-disabled" or "semantic.security.audit_controls_changed") {
                 var native = witness["facts_json"];
-                facts["category_id"] = ProblemJson.Text(native?["audit_subcategory_guid"]).Trim('{', '}').Equals("0cce9215-69ae-11d9-bed3-505054503030", StringComparison.OrdinalIgnoreCase)
-                    ? "logon" : ProblemJson.Text(native?["audit_category_id"]).TrimStart('%');
+                facts["audit_settings"] = rule == "semantic.qw.audit-disabled" && witness["audit_settings"] is JsonArray settings
+                    ? settings.DeepClone() : new JsonArray(new JsonObject {
+                        ["guid"] = native?["audit_subcategory_guid"]?.DeepClone(),
+                        ["category"] = native?["audit_category_id"]?.DeepClone()
+                    });
                 facts["category"] = Clean(native?["audit_category_name"]);
             }
             row["presentation_facts"] = facts;

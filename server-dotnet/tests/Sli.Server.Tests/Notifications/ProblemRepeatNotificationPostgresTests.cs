@@ -87,12 +87,13 @@ public sealed class ProblemRepeatNotificationPostgresTests
     }
 
     [Theory]
-    [InlineData(4719, false, false)]
+    [InlineData(4719, false, false, 1)]
+    [InlineData(4719, false, false, 25)]
     [InlineData(4719, true, false)]
     [InlineData(4719, false, true)]
     [InlineData(7036, false, false)]
-    public async Task New_evidence_updates_the_open_problem_without_another_delivery(
-        int eventKind, bool threshold, bool historical)
+    public async Task Only_a_new_live_audit_change_repeats_the_open_problem(
+        int eventKind, bool threshold, bool historical, int hours = 1)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -115,7 +116,7 @@ public sealed class ProblemRepeatNotificationPostgresTests
             : new Dictionary<string, string> { ["param1"] = "SLIAgentNet", ["param2"] = "stopped" };
         var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         var repeatAt = historical ? now.AddHours(-25) : now.AddMinutes(-1);
-        var firstAt = repeatAt.AddMinutes(-1);
+        var firstAt = repeatAt.AddHours(-hours);
         var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [eventKind, eventKind],
             nativeTimestamps: [SemanticJson.Stamp(firstAt), SemanticJson.Stamp(repeatAt)], eventChannel: channel,
             nativeFields: fields);
@@ -187,6 +188,17 @@ public sealed class ProblemRepeatNotificationPostgresTests
         deliveries.Parameters.AddWithValue(rule);
         deliveries.Parameters.AddWithValue(repeatAt);
         await using var read = await deliveries.ExecuteReaderAsync(ct);
+        if (audit && !historical)
+        {
+            foreach (string destination in threshold ? new[] { "telegram" } : new[] { "smtp", "telegram" })
+            {
+                Assert.True(await read.ReadAsync(ct));
+                Assert.Equal(destination, read.GetString(0));
+                Assert.Equal("pending", read.GetString(1));
+                // The 25-hour-old input is outside the live delivery horizon.
+                Assert.Equal(hours == 25 ? "live" : "repeat", read.GetString(2));
+            }
+        }
         Assert.False(await read.ReadAsync(ct));
     }
 
