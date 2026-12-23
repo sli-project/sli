@@ -334,9 +334,12 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   const linkedFrom = route.get("time_from");
   const linkedTo = route.get("time_to");
   const linkedZone = route.get("tz");
+  const fixedOpen = route.get("queue_view") === "open" && linkedFrom && linkedTo && !activityBucket
+    && (!route.has("period") || route.get("period") === "custom")
+    ? { preset: "custom" as const, from: linkedFrom, to: linkedTo } : null;
   const exactReport = !activityBucket && !route.has("queue_view") && !route.has("entity_id")
     && (population !== null || (linkedFrom !== null && linkedTo !== null && (status !== null || linkedZone !== null)));
-  const timeZone = (exactReport || linkedGroup || route.get("period") === "custom") && linkedZone && isValidTimeZone(linkedZone) ? linkedZone
+  const timeZone = (fixedOpen || exactReport || linkedGroup || route.get("period") === "custom") && linkedZone && isValidTimeZone(linkedZone) ? linkedZone
     : preference === "browser" ? browserTimeZone() : preference;
   const openEntity = population === "open" ? route.get("entity_id") : null;
   const tabs = startScreen ? homeViews : views;
@@ -356,7 +359,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   useEffect(() => setDraft(search), [search]);
   const [localPeriod, setLocalPeriod] = useState<PeriodValue>(() =>
     readWorkspacePeriod(queuePath, initial.toString(), timeZone) ?? defaultWorkspacePeriod);
-  const period = workspace?.period ?? localPeriod;
+  const period = fixedOpen ?? workspace?.period ?? localPeriod;
   const [refreshAt, setRefreshAt] = useState(() => new Date(Math.floor(Date.now() / 1000) * 1000));
   const [priorPeriod, setPriorPeriod] = useState<PeriodValue | null>(null);
   const historicalLink = activityBucket || ["created_from", "created_to", "closed_from", "closed_to"].some((key) => route.has(key));
@@ -365,7 +368,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   const chosenPeriodFields = useMemo(() => workspacePeriodSearch(queuePath, { preset, from, to }, timeZone,
     Number.isFinite(savedAnchor) && savedAnchor <= Date.now() ? new Date(savedAnchor) : refreshAt),
     [preset, from, to, savedAnchor, refreshAt, timeZone]);
-  const periodFields = ((exactReport && !route.has("period")) || (historicalLink && route.get("period") === "custom")) && linkedFrom && linkedTo
+  const periodFields = (fixedOpen || (exactReport && !route.has("period")) || (historicalLink && route.get("period") === "custom")) && linkedFrom && linkedTo
     ? { time_from: linkedFrom, time_to: linkedTo } : chosenPeriodFields;
   const fold = route.get("collapse") !== "off" && route.get("fold") !== "false";
   const [tableSettingsTarget, setTableSettingsTarget] = useState<HTMLDivElement | null>(null);
@@ -443,7 +446,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   if (owner && ownerAllowed) params.set("queue_assignee", owner);
   if (search && definition.params.some(({ key }) => key === "q")) params.set("q", search);
   if (!fold) params.set("fold", "false");
-  for (const key of ["entity_id", "cohort", "rule_code", "created_from", "created_to", "closed_from", "closed_to", "show_suppressed", "risk"]) {
+  for (const key of ["entity_id", "cohort", "rule_code", "file_check", "created_from", "created_to", "closed_from", "closed_to", "show_suppressed", "risk"]) {
     if (activityBucket) break;
     const value = route.get(key);
     if (value && value !== "accepted" && definition.params.some((param) => param.key === key)) params.set(key, value);
@@ -635,7 +638,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     } else if (trend.data) {
       const bucket = trendBucket(trend.data, index, timeZone);
       clearBucket();
-      for (const key of ["created_from", "created_to", "closed_from", "closed_to", "entity_id", "population", "status", "cohort", "rule_code",
+      for (const key of ["created_from", "created_to", "closed_from", "closed_to", "entity_id", "population", "status", "cohort", "rule_code", "file_check",
         "show_suppressed", "risk", "q", "queue_assignee", "queue", "severity"]) route.delete(key);
       route.set("activity_from", bucket.from);
       route.set("activity_to", bucket.to);

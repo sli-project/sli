@@ -6946,6 +6946,7 @@ export const ru = {
   "reports.v2.security.rule-quality.limitations.truncated": "Достигнут предел чтения 10 000 находок. Метрики и порядок частичные; сузьте период.",
   "reports.v2.security.rule-quality.limitations.history_missing": "Для части находок нет сохранённой истории за выбранное окно. Решения и время до решения неполны.",
   "reports.v2.security.rule-quality.limitations.unavailable": "Сохранённые данные качества правил недоступны. Оценка качества не выполнена.",
+  "reports.v2.security.problems.params.file_check.label": "Проверка файлов",
   "reports.v2.security.problems.params.rule_code.label": "Правило",
   "reports.v2.security.problems.params.page.label": "Страница",
   "reports.v2.security.problems.params.created_from.label": "Создано с (UTC)",

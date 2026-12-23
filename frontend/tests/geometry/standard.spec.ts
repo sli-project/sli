@@ -1296,6 +1296,23 @@ for (const locale of ['ru', 'en'] as const) {
     page.on('dialog', dialog => void dialog.accept());
     for (const { id, screen, edit } of modules) {
       const declaration = readJson(`../../../config/plugin_settings_schema/${id}.settings.json`);
+      const rules = declaration.rules.flatMap((rule: { rule_id: string }) => {
+        if (id === 'sli.ad' && rule.rule_id === 'distributed_password_spray') return [
+          { rule_id: 'live_spray', name: 'pluginPage.checks.liveSprayLabel', settings: [], core_settings: [],
+            problem: { rule_code: 'semantic.qw.password-spray', file_check: null } },
+          { rule_id: 'live_brute', name: 'pluginPage.checks.liveBruteLabel', settings: [], core_settings: [],
+            problem: { rule_code: 'semantic.qw.password-brute-force', file_check: null } },
+          { ...rule, problem: null },
+        ];
+        if (id === 'sli.file-audit') {
+          if (rule.rule_id === 'file-audit.broad-write')
+            return [{ ...rule, problem: { rule_code: 'semantic.qw.file-acl-broad-write', file_check: null } }];
+          if (rule.rule_id === 'file-audit.mass-write' || rule.rule_id === 'file-audit.mass-delete')
+            return [{ ...rule, problem: { rule_code: 'semantic.qw.file-ransom',
+              file_check: rule.rule_id === 'file-audit.mass-write' ? 'write' : 'delete' } }];
+        }
+        return [{ ...rule, problem: null }];
+      });
       const values = Object.fromEntries(Object.entries(declaration.settings.properties)
         .map(([key, node]) => [key, (node as { default: unknown }).default]));
       if (id === 'sli.ad') values['ad.service_account_exceptions'] = [sid];
@@ -1304,7 +1321,7 @@ for (const locale of ['ru', 'en'] as const) {
         start: '09:00', end: '18:00', timezone: 'UTC', include_cached_interactive: false,
       }] };
       await page.route(url => url.pathname === `/api/plugins/${id}/settings`, route => route.fulfill({ json: {
-        plugin_id: id, schema: declaration.settings, rules: declaration.rules, values, sources: {},
+        plugin_id: id, schema: declaration.settings, rules, values, sources: {},
       } }));
       await page.route(/\/api\/v2\/reports\/ad\.users\.v2\/data\?/, route => route.fulfill({ json: {
         ...resultFor(definitions.get('ad.users.v2')!, 0), state: 'ok',
