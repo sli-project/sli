@@ -894,6 +894,7 @@
   "reports.v2.security.problems.params.risk.options.all": "Все решения",
   "reports.v2.security.problems.columns.risk_acceptance.label": "Отложить",
   "reports.v2.security.problems.presets.{\"risk\":\"accepted\"}": "Отложенные",
+  "reports.v2.security.problems.params.file_check.label": "Проверка файлов",
   "reports.v2.security.problems.params.rule_code.label": "Правило",
   "reports.v2.security.problems.params.page.label": "Страница",
   "reports.v2.security.problems.params.created_from.label": "Создано с (UTC)",
