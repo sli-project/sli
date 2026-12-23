@@ -47,6 +47,83 @@ public sealed class WorkstationProjectionTests
         Assert.True(WorkstationEvaluators.EvaluateLogon(row, station, disabled)!["outside"]!.GetValue<bool>());
     }
 
+    internal static JsonObject Logon(string station, int hour, int sequence = 1, string? agentKey = null)
+    {
+        string agent = agentKey ?? "agent-" + station;
+        string id = Ws.Hash(new JsonArray(agent, hour, sequence));
+        return new()
+        {
+            ["kind"] = "observations",
+            ["payload"] = new JsonObject
+            {
+                ["id"] = id, ["agent_key"] = agent, ["family"] = "logons", ["event_id"] = 4624,
+                ["observed_at"] = $"2026-12-21T{hour:00}:00:00Z",
+                ["observation"] = new JsonObject
+                {
+                    ["agent_key"] = agent, ["source_sha256"] = Ws.Sha(id), ["channel"] = "Security",
+                    ["provider_name"] = "Microsoft-Windows-Security-Auditing",
+                    ["facts"] = new JsonObject { ["logon_type"] = 2 }
+                }
+            }
+        };
+    }
+
+    static JsonObject Evaluate(JsonObject config, int hour, int type = 2, string station = "ws:B", string? sid = null)
+    {
+        var row = Logon(station, hour, type)["payload"]!.AsObject();
+        var facts = row["observation"]!["facts"]!;
+        facts["logon_type"] = type;
+        facts["logon_user_sid"] = sid;
+        return WorkstationEvaluators.EvaluateLogon(row, new() { ["station_id"] = station }, config)!;
+    }
+
+    static JsonObject MixedHours(string calendar)
+    {
+        var config = WorkstationEvaluators.ValidatePolicy("""
+            {"version":7,"enabled":true,"policies":[
+              {"scope":{"kind":"station","station_id":"ws:A"},"timezone":"Asia/Bangkok","weekdays":[0],
+               "start":"20:00","end":"23:00","include_cached_interactive":true}]}
+            """);
+        config["working_time"] = JsonNode.Parse(InstallationSettings.ResolveWorkingTime(calendar, "UTC"));
+        return config;
+    }
+
+    [Theory]
+    [InlineData(18, "2026-12-22T01:00:00+07:00", false)]
+    [InlineData(23, "2026-12-22T06:00:00+07:00", true)]
+    public void General_overnight_window_belongs_to_Monday(int hour, string local, bool outside)
+    {
+        var config = MixedHours("""
+            {"timezone":"Asia/Bangkok","weekdays":[0],"start":"22:00","end":"06:00","excluded_dates":[],"exceptions":[]}
+            """);
+        var result = Evaluate(config, hour);
+        Assert.Equal(outside, result["outside"]!.GetValue<bool>());
+        Assert.Equal("Asia/Bangkok", result["params"].Text("timezone"));
+        Assert.Equal(local, result["params"].Text("local_time"));
+        Assert.Equal("0", result["params"].Text("weekdays"));
+    }
+
+    [Fact]
+    public void General_exclusions_and_sid_exceptions_preserve_scoped_zone_and_logon_types()
+    {
+        const string sid = "S-1-5-21-100000001-200000002-300000003-1001";
+        var config = MixedHours($$"""
+            {"timezone":"UTC","weekdays":[0],"start":"09:00","end":"18:00","excluded_dates":["2026-12-21"],
+             "exceptions":[{"subject_sid":"{{sid}}","start_utc":"2026-12-21T21:00:00Z","end_utc":"2026-12-21T23:00:00Z","reason":"Maintenance"}]}
+            """);
+        Assert.True(Evaluate(config, 10)["outside"]!.GetValue<bool>());
+        Assert.False(Evaluate(config, 22, sid: sid)["outside"]!.GetValue<bool>());
+        Assert.True(Evaluate(config, 22, sid: "S-1-5-21-100000001-200000002-300000003-1002")["outside"]!.GetValue<bool>());
+        Assert.True(Evaluate(config, 22, 10)["outside"]!.GetValue<bool>());
+        Assert.False(Evaluate(config, 22, 11)["outside"]!.GetValue<bool>());
+        var scoped = Evaluate(config, 14, station: "ws:A");
+        Assert.Equal("Asia/Bangkok", scoped["params"].Text("timezone"));
+        Assert.False(scoped["outside"]!.GetValue<bool>());
+        Assert.True(Evaluate(config, 22, 11, "ws:A")["outside"]!.GetValue<bool>());
+        config["policies"]![0]!["include_cached_interactive"] = false;
+        Assert.False(Evaluate(config, 22, 11, "ws:A")["outside"]!.GetValue<bool>());
+    }
+
     static JsonObject Reference()=>JsonNode.Parse(new StreamReader(typeof(WorkstationProjectionTests).Assembly.GetManifestResourceStream("Sli.Server.Tests.Workstations.reference.json")!).ReadToEnd())!.AsObject();
     static void Equal(JsonNode? expected,JsonNode? actual)=>Assert.True(JsonNode.DeepEquals(expected,actual),"Expected: "+expected+"\nActual: "+actual);
     [Fact]public void Request_parameters_and_errors_match_the_reference_parser()
