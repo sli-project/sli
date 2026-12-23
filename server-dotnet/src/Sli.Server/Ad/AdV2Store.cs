@@ -554,6 +554,9 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
                 where r.domain_id=any($1) and r.status='completed' and s.section_name='domain_health'
                 order by r.domain_id,r.observed_at_utc desc,r.created_at desc,r.run_id desc)
             select latest.observed_at_utc as latest_utc,
+            case when t.value='ad_computer' and v.source_section='domain_health'
+                and latest.scope_json->>'dc_enumeration_complete'='true'
+                then jsonb_array_length(latest.scope_json->'expected_dc_ids') end as expected_dc_count,
             case when t.value='ad_computer' and v.source_section='domain_health' then (
                 select max(prior.last_observed_at_utc)
                 from ad_context_entity_versions prior join ad_context_runs valid on valid.run_id=prior.source_run_id

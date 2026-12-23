@@ -88,3 +88,22 @@ it.each(["ru", "en"] as const)("keeps configured channels separate from an old f
   expect(cells[2].textContent).toContain(t("reports.v2.notifications.deliveries.columns.result_code.labels.telegram_chat_denied"));
   expect(cells[3].textContent).toBe("—");
 });
+
+it.each(["en", "ru"] as const)("keeps SMTP test available through refusal and cancellation until acceptance (%s)", async locale => {
+  setLocale(locale);
+  const data = workspace();
+  const failed = "2026-11-14T02:00:00.000001Z";
+  const mail = { ...data.channels[0], kind: "smtp" as const, state: "configured", last_result_code: "subscription_changed",
+    smtp_failure_code: "smtp_auth_failed", smtp_failure_at: failed, last_accepted_at: failed };
+  data.channels = [mail, { ...data.channels[0], last_accepted_at: "2026-11-14T04:00:00Z" }];
+  mock.workspace.mockResolvedValue(data);
+  const view = mount();
+  const reason = t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_auth_failed");
+  const row = (await screen.findByText(t("notify.channelError", { error: reason, time: "" }))).closest("tr")!;
+  expect(within(row).getByRole("button", { name: t("notify.test") })).toHaveProperty("disabled", false);
+  expect(row.textContent).toContain(t("reports.v2.notifications.deliveries.columns.result_code.labels.subscription_changed"));
+  view.unmount();
+  mail.last_accepted_at = "2026-11-14T02:00:00.000002Z";
+  mount();
+  expect(await screen.findByText(t("notify.configured"))).toBeTruthy();
+});

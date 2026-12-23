@@ -65,33 +65,66 @@ public sealed class AdStatePairTests
         }
     }
 
-    [Theory]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public void Unnamed_sources_keep_separate_errors_and_stable_ids(bool invocation, bool sameContext)
+    internal static JsonObject[] Neighbors(int sources, bool legacy)
     {
-        JsonObject Source(int id, string source, int context, int result) => Entity(id, "replication_link", "link", new
-        {
-            source_dc = "", source_invocation_id = invocation ? source : null, destination_dc = "DC01",
-            naming_context = $"DC=zone{context},DC=example,DC=test", last_replication_result = result,
-            consecutive_failure_count = 0, last_replication_success_utc = Iso(At.AddHours(-1))
-        });
-        var links = new List<JsonObject> { Source(3, "a", 1, 8524), Source(4, "b", sameContext ? 1 : 2, 0) };
-        if (invocation) links.Add(Source(5, "a", 3, 0));
-        var rows = Pairs([Dc(1), Dc(2), .. links]);
-        var failed = Assert.Single(rows, r => r.Text("qualification") == "failed");
-        var other = Assert.Single(rows, r => r.Text("qualification") == "not_evaluated");
-        Assert.Null(other["error_code"]);
-        Assert.Equal(invocation ? 2 : 1, failed["partitions"]!.AsArray().Count);
-        Assert.NotEqual(failed.Text("row_id"), other.Text("row_id"));
-        links.Reverse();
-        var again = Pairs([Dc(1), Dc(2), .. links]);
+        using var stream = typeof(AdStatePairTests).Assembly.GetManifestResourceStream("replication-neighbors.json")!;
+        var packet = JsonNode.Parse(stream)!.AsObject();
+        if (legacy)
+            foreach (var record in packet["records"]!.AsArray())
+                record!["attributes"]!.AsObject().Remove("source_invocation_id");
+        var normalized = Sli.Server.Agents.SnapshotPublication.AdContextBundle.Normalize(packet);
+        return normalized["records"]!.AsArray().OfType<JsonObject>()
+            .Where(r => r["identity"].Text("kind") == "replication_link")
+            .OrderBy(r => r.Text("record_key"), StringComparer.Ordinal)
+            .Where(r => sources == 2 || r.Text("record_key")!.EndsWith("002a", StringComparison.Ordinal))
+            .Select((r, index) => Obj(new
+            {
+                entity_id = 10 + index, domain_id = 1, entity_type = "replication_link",
+                source_section = "domain_health", observed_at_utc = r["observed_at_utc"], record = r.ToJsonString()
+            })).ToArray();
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    public void Unnamed_sources_keep_separate_errors_and_stable_ids(int sources, bool legacy)
+    {
+        var links = Neighbors(sources, legacy);
+        var dc = Dc(1);
+        dc["latest_utc"] = links[0]["observed_at_utc"]!.DeepClone();
+        dc["observed_at_utc"] = links[0]["observed_at_utc"]!.DeepClone();
+        var rows = Pairs([dc, .. links]);
+        Assert.Equal(sources, rows.Count);
+        Assert.Equal(8524, Assert.Single(rows, r => r.Text("qualification") == "failed").Int("error_code"));
+        if (sources == 2)
+            Assert.Null(Assert.Single(rows, r => r.Text("qualification") == "not_evaluated")["error_code"]);
+        var again = Pairs([dc, .. links.Reverse()]);
+        Assert.Equal(sources, rows.Select(r => r.Text("row_id")).Distinct().Count());
         Assert.All(rows, row =>
         {
             Assert.Equal("— → DC01", row.Text("entity_name"));
+            Assert.Equal(5, row["partitions"]!.AsArray().Count);
+            Assert.DoesNotContain("source_invocation_id", row.ToJsonString());
+            Assert.DoesNotContain("00000000-0000-", row.ToJsonString());
             Assert.Equal(row.Text("row_id"), Assert.Single(again, r => r.Text("qualification") == row.Text("qualification")).Text("row_id"));
         });
+    }
+
+    [Fact]
+    public void Only_a_resolved_census_excludes_a_missing_source()
+    {
+        var dc = Entity(1, "ad_computer", "DC01", new { infrastructure_role = "domain_controller", replication_state = "single_controller" });
+        var link = Link(1, 1, 1722);
+        Assert.Equal(1722, Assert.Single(Pairs(dc, link)).Int("error_code"));
+        dc["expected_dc_count"] = 2;
+        Assert.Equal(1722, Assert.Single(Pairs(dc, link)).Int("error_code"));
+        dc["expected_dc_count"] = 1;
+        var single = Assert.Single(Pairs(dc, link));
+        Assert.Equal("dc.replication", single.Text("control_id"));
+        Assert.Equal("single_controller", single.Text("actual_value"));
+        Assert.Equal("passed", Assert.Single(Pairs(dc)).Text("qualification"));
     }
 
     [Theory]
@@ -135,7 +168,7 @@ public sealed class AdStatePairTests
         var afterRemoval = Dc(2, "replication_limit");
         afterRemoval["last_complete_utc"] = Iso(At.AddHours(-1));
         Assert.Empty(Pairs(Dc(1), afterRemoval, Link(2, 1, age: 2)));
-        Assert.Empty(Pairs(Dc(1), Link(1, 1), Link(2, 1)));
+        Assert.Equal("DC02 → DC01", Assert.Single(Pairs(Dc(1), Link(1, 1), Link(2, 1))).Text("entity_name"));
         Assert.Equal("failed", Assert.Single(Pairs(Dc(1), Dc(2), Link(2, 1, successAge: 25))).Text("qualification"));
         Assert.Equal("failed", Assert.Single(Pairs(Dc(1), Dc(2), Link(2, 1, failures: 1))).Text("qualification"));
         Assert.Equal("not_evaluated", Assert.Single(Pairs(Dc(1), Dc(2), Link(2, 1, null))).Text("qualification"));

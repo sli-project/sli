@@ -39,9 +39,12 @@ internal static partial class AdInfrastructure
         var active = controllers
             .GroupBy(dc => Host(dc.Attrs.Text("dns_host_name") ?? dc.Entity.Text("display_name")?.Split('\\').Last()))
             .ToDictionary(g => g.Key, g => g.OrderBy(dc => Older(dc.Entity)).First());
-        if (active.Count < 2) yield break;
+        // The store restricts health records to the enumerated GUIDs when the census is complete.
+        var expected = active.Values.Max(dc => dc.Entity.Int("expected_dc_count"));
+        bool resolved = expected == active.Count && !active.ContainsKey("—");
         var inbound = links.Select(e => (Entity: e, Attrs: Attributes(e)))
-            .Where(l => l.Attrs.ContainsKey("naming_context") && l.Attrs.Text("destination_dc") != null)
+            // Directory connection objects share the entity type but carry no neighbor measurement.
+            .Where(l => l.Attrs.ContainsKey("naming_context") && !string.IsNullOrWhiteSpace(l.Attrs.Text("destination_dc")))
             .ToLookup(l => Host(l.Attrs.Text("destination_dc")));
         foreach (var (host, dc) in active)
         {
@@ -55,19 +58,32 @@ internal static partial class AdInfrastructure
             var lastComplete = Date(dc.Entity["last_complete_utc"]);
             if (missing && !ReplicationError(dc.Attrs) && dc.Attrs.Text("connectivity_state") != "failed")
                 lastComplete = Date(dc.Entity["observed_at_utc"]);
+            var occurrences = new Dictionary<(DateTimeOffset?, string), int>();
             var pairs = inbound[host].Where(l => Date(l.Entity["observed_at_utc"]) == latest ||
                     incomplete && (lastComplete is null || Date(l.Entity["observed_at_utc"]) >= lastComplete))
+                .OrderBy(l => l.Entity.Int("entity_id"))
                 .GroupBy(l =>
                 {
                     var name = Host(l.Attrs.Text("source_dc"));
-                    var invocation = l.Attrs.Text("source_invocation_id")?.Trim();
-                    string? identity = name != "—" ? null : !string.IsNullOrEmpty(invocation)
-                        ? "invocation:" + invocation.ToLowerInvariant() : "entity:" + l.Entity.Int("entity_id");
+                    string? identity = null;
+                    if (name == "—")
+                    {
+                        var invocation = l.Attrs.Text("source_invocation_id")?.Trim();
+                        if (!string.IsNullOrEmpty(invocation)) identity = "invocation:" + invocation.ToLowerInvariant();
+                        else
+                        {
+                            // Match the nth occurrence of each context within the same snapshot.
+                            var key = (Date(l.Entity["observed_at_utc"]), l.Attrs.Text("naming_context")?.Trim().ToLowerInvariant() ?? "");
+                            var ordinal = occurrences[key] = occurrences.GetValueOrDefault(key) + 1;
+                            identity = "anonymous:" + ordinal;
+                        }
+                    }
                     return (name, identity);
                 })
-                .Where(g => g.Key.identity != null || active.ContainsKey(g.Key.name)).ToArray();
+                .Where(g => g.Key.identity != null || active.ContainsKey(g.Key.name) ||
+                    !resolved && g.Any(l => Date(l.Entity["observed_at_utc"]) == latest)).ToArray();
             string destination = ControllerName(dc.Attrs.Text("dns_host_name") ?? dc.Entity.Text("display_name")?.Split('\\').Last());
-            if (pairs.Length == 0 && incomplete && (!inbound[host].Any() || off || empty))
+            if (Math.Max(active.Count, expected) > 1 && pairs.Length == 0 && incomplete && (!inbound[host].Any() || off || empty))
                 yield return Pair(dc.Entity, latest, "", destination, [], off, empty, true);
             foreach (var pair in pairs)
             {

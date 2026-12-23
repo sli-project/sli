@@ -23,6 +23,31 @@ public sealed class SnapshotModuleTests : IDisposable
         ? AdSnapshotModule.Normalize(v["raw"]!.AsObject(), p, Iso8601.ParseUtc(v["now"]!.GetValue<string>()), () => FamilyId)
         : GpoSnapshotModule.Normalize(v["raw"]!.AsObject(), p, () => FamilyId);
 
+    [Fact]
+    public void UnnamedReplicationNeighborsKeepInvocationAcrossContexts()
+    {
+        var scenario = Scenario("ad-full");
+        var raw = scenario["raw"]!;
+        raw["health"] = new JsonArray(new JsonObject
+        {
+            ["properties"] = new JsonObject { ["objectguid"] = FamilyId.ToString(), ["dnshostname"] = "DC01" },
+            ["checks"] = new JsonObject { ["connectivity_state"] = "passed" }
+        });
+        var links = new JsonArray();
+        foreach (var source in new[] { FamilyId, CycleId })
+        foreach (var zone in Enumerable.Range(1, 5))
+            links.Add(new JsonObject
+            {
+                ["source_invocation_id"] = source.ToString(), ["destination_dc"] = "DC01",
+                ["naming_context"] = $"DC=zone{zone},DC=example,DC=test",
+                ["last_replication_result"] = source == FamilyId && zone == 3 ? 8524 : 0,
+                ["consecutive_failure_count"] = 0, ["last_replication_success_utc"] = scenario["now"]!.DeepClone()
+            });
+        raw["replication"] = links;
+        var packet = Normalize(scenario, Policy())["ad_domain_health"].Data;
+        Assert.Equal(CanonicalJson.Serialize(Vectors.Load("replication-neighbors.json")), CanonicalJson.Serialize(packet));
+    }
+
     [Theory]
     [InlineData("System/Credentials Delegation")]
     [InlineData("System/Scripts")]

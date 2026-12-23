@@ -509,10 +509,6 @@ public sealed class AdInventoryTests
                  "connectivity_state":"passed","services_state":"failed","sysvol_state":"passed","netlogon_state":"failed",
                  "dns_state":null,"replication_state":"single_controller"}
                 """),
-            Entity(3, "replication_link", "domain_health", """
-                {"source_dc":"dc2.example.test","destination_dc":"dc.example.test","naming_context":"DC=example,DC=test",
-                 "replication_state":"failed","last_replication_result":1722,"consecutive_failure_count":1}
-                """),
         };
         var report = new JsonObject { ["report_key"] = "ad.infrastructure", ["items"] = new JsonArray(AdInfrastructure.Compose(entities, new()).ToArray()) };
         var rows = Sli.Server.Reporting.V2.ReportPresentation.Apply(report, false)["items"]!.AsArray();

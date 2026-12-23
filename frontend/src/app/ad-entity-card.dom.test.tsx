@@ -8,6 +8,7 @@ import { buildChartOption } from "../design-system/Chart";
 import { localeRuntime, setLocale, t } from "../i18n";
 import { TimeZoneContext } from "../shared/time-zone";
 import { AdEntityCard } from "./ad-entity-card";
+import * as reports from "../plugins/ad/EntityCardReports";
 
 const from = "2026-11-20T00:00:00Z";
 const to = "2026-11-28T00:00:00Z";
@@ -180,6 +181,54 @@ it("shows one latest activity with its source and formats repetitions in the app
   expect(collapse.closest(".sli-ds-check")).toBeTruthy();
   expect(screen.getByRole("link", { name: /03:26/ })).toBeTruthy();
   expect(screen.queryByText(/обычно в день|typical per day/i)).toBeNull();
+});
+
+it.each(["rejected", "error"] as const)("retries %s Activity with the same account and time window", async (failure) => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([]));
+  const detail = vi.spyOn(api, "reportV2Detail");
+  if (failure === "rejected") detail.mockRejectedValueOnce(new Error("unavailable"));
+  else detail.mockResolvedValueOnce(report([], { state: "error" }));
+  detail.mockResolvedValueOnce(report([{ timeline: [{ id: 12, event_id: 4624, at_utc: eventTime, event_count: 1 }] }]));
+  mount("ad_user", "activity");
+  expect(screen.getByRole("status", { busy: true })).toBeTruthy();
+  await screen.findByText(t("entities.card.activityError"));
+  fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+  await screen.findByRole("link", { name: /03:26/ });
+  expect(screen.queryByText(t("entities.card.activityError"))).toBeNull();
+  expect(detail).toHaveBeenCalledTimes(2);
+  for (const [key, id, params] of detail.mock.calls) {
+    expect([key, id]).toEqual(["ad.users.v2", "7"]);
+    expect(Object.fromEntries(params)).toMatchObject({ domain: "1", period: "custom", from, to, tz: zone, include_activity: "recent" });
+  }
+});
+
+it.each([
+  [{ timeline: null }, "entities.card.periodEmpty"],
+  [{}, "reports.ad.users.card.logons_not_collected"],
+] as const)("distinguishes an empty Activity period from missing observations (%s)", async (row, message) => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([]));
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(report([row]));
+  mount("ad_user", "activity");
+  await screen.findByText(t(message));
+});
+
+it("shows uncollected Activity when the account disappears before Retry", async () => {
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([]));
+  vi.spyOn(api, "reportV2Detail").mockRejectedValueOnce(new Error("unavailable"))
+    .mockResolvedValueOnce(report([], { state: "not_collected" }));
+  mount("ad_user", "activity");
+  fireEvent.click(await screen.findByRole("button", { name: "Повторить" }));
+  await screen.findByText(t("reports.ad.users.card.logons_not_collected"));
+  expect(screen.queryByText(t("entities.card.periodEmpty"))).toBeNull();
+});
+
+it("hides Activity and skips the detail request without Users access", () => {
+  vi.spyOn(reports, "useEntityReportAccess").mockImplementation(key => key !== "ad.users.v2");
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(report([]));
+  const detail = vi.spyOn(api, "reportV2Detail");
+  mount("ad_user", "activity");
+  expect(screen.queryByRole("tab", { name: t("reports.ad.users.card.activity") })).toBeNull();
+  expect(detail).not.toHaveBeenCalled();
 });
 
 it("shows an integer per-day axis and a line legend for successful logons", () => {

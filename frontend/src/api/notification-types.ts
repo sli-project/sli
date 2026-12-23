@@ -19,6 +19,7 @@ export type NotificationChannel = {
   kind: NotificationKind; enabled: boolean; tls_mode: "starttls" | "tls" | "udp";
   minimum_severity?: NotificationSeverity;
   secret_ref: string; state: string; revision: number; updated_at: string;
+  smtp_failure_code?: string | null; smtp_failure_at?: string | null;
   last_accepted_at: string | null; last_attempt_at: string | null; last_result_code: string | null; secret_status: string | null;
 };
 export type NotificationSubscriptionSave = {
@@ -33,6 +34,7 @@ export type NotificationDelivery = {
   id: string; subscription_id: string; object_id: string; object_kind: string;
   object_severity: string | null; channel: NotificationKind; state: string; attempts: number | null;
   result_code: string | null; created_at: string; updated_at: string; available_at: string | null;
+  last_attempt_at?: string | null;
   finding_id: number | null;
   problem_title?: string | null;
   occurrence_count?: number;

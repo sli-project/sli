@@ -251,7 +251,8 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
                 cmd.Parameters.AddWithValue(1L);
                 cmd.Parameters.AddWithValue(Sid);
                 cmd.Parameters.AddWithValue(new[] { "example.test\\fixture" });
-                if (!check) cmd.Parameters.AddWithValue("UTC");
+                if (check) cmd.Parameters.AddWithValue(EventReadService.ShortBoundary(null));
+                else cmd.Parameters.AddWithValue("UTC");
             }
             else
             {
@@ -284,7 +285,7 @@ public sealed class EntityShortReadsPostgresTests(ITestOutputHelper output)
         await Measure("Activity before", AdAccountEvents.Source(null, scope: " and h.domain_id=$4",
             filter: " and h.event_kind in (4624,4625) and (upper(h.actor)=$5 or (h.event_kind=4625 and lower(h.actor)=any($6)))")
             + AdUserCard.ActivitySql, true, false);
-        await Measure("Activity after", AdUserCard.RecentSql(null), true, true);
+        await Measure("Activity after", AdUserCard.RecentSql(), true, true);
         using var host = new HostBuilder().ConfigureAppConfiguration(c => c.AddConfiguration(Config(fixture.Dsn("adlog_user")))).Build();
         await using var store = new EntityReadStore(new PostgresConnectionFactory(Config(fixture.Dsn("adlog_user"))));
         var reader = new EntityReader(store, new EntityDirectoryReader(store, host.Services.GetRequiredService<IHostEnvironment>()), host.Services);

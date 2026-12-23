@@ -191,6 +191,69 @@ public sealed partial class HomeSummaryEndpointTests
         Assert.DoesNotContain("domain.spn", unnamed.ToJsonString());
         Assert.Equal(1, (int?)(await HomeAsync(restricted))["ad_failures"]);
         await AssertParityAsync("ok", 2, 2, null);
+        // Keep the SPN failure as a baseline. Only DC02 reports health in the following snapshots.
+        await PostCollectionPostgres.Sql(owner, """
+            update ad_context_entity_versions v set source_run_id=r.run_id,last_observed_at_utc=r.observed_at_utc
+            from entities_v2 e cross join ad_context_runs r where e.id=v.entity_id and e.natural_key like 'pair-%'
+                and r.run_id='10000000-0000-4000-8000-000000000713';
+            update ad_context_entity_versions v set attributes_json=
+              '{"identity":{"object_guid":"10000000-0000-4000-8000-000000000714"},
+                "attributes":{"infrastructure_role":"domain_controller","replication_state":"single_controller"}}'
+            from entities_v2 e where e.id=v.entity_id and e.natural_key='pair-ad_computer';
+            update ad_context_entity_versions v set attributes_json=
+              '{"attributes":{"source_dc":"DC03","destination_dc":"DC02","naming_context":"DC=example,DC=test",
+                "last_replication_result":1722,"consecutive_failure_count":1}}'
+            from entities_v2 e where e.id=v.entity_id and e.natural_key='pair-replication_link';
+            update ad_context_runs set scope_json='{"dc_enumeration_complete":true,
+                "expected_dc_ids":["10000000-0000-4000-8000-000000000714","10000000-0000-4000-8000-000000000715"]}'
+            where run_id='10000000-0000-4000-8000-000000000713';
+            """, ct);
+        await AssertParityAsync("ok", 2, 2, null);
+        await PostCollectionPostgres.Sql(owner, """
+            update ad_context_runs set scope_json='{"dc_enumeration_complete":true,
+                "expected_dc_ids":["10000000-0000-4000-8000-000000000714"]}'
+            where run_id='10000000-0000-4000-8000-000000000713';
+            """, ct);
+        await AssertParityAsync("ok", 1, 1, null);
+        await PostCollectionPostgres.Sql(owner, """
+            update ad_context_entity_versions v set valid_to_utc=now()
+            from entities_v2 e where e.id=v.entity_id and e.natural_key='pair-replication_link';
+            """, ct);
+        await AssertParityAsync("ok", 1, 1, null);
+        foreach (var legacy in new[] { false, true })
+        foreach (var sources in new[] { 1, 2 })
+        {
+            var records = new JsonArray();
+            foreach (var link in Sli.Server.Tests.Ad.AdStatePairTests.Neighbors(sources, legacy))
+            {
+                var record = JsonNode.Parse(link["record"]!.ToString())!;
+                record["attributes"]!["destination_dc"] = "DC02";
+                record["record_key"] = $"{record["record_key"]}-{legacy}-{sources}";
+                records.Add(record);
+            }
+            await using var command = new Npgsql.NpgsqlCommand("""
+                with links as (select value as record from jsonb_array_elements($1::jsonb)),
+                inserted as (
+                    insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                    select id,record->>'record_key','DC02',1,sha256(convert_to(record->>'record_key','UTF8'))
+                    from storage_v2_entity_type cross join links where value='replication_link'
+                    returning id,natural_key,source_core_sha256)
+                insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,last_observed_at_utc,
+                    content_sha256,attributes_json,source_run_id)
+                select id,'domain_health',r.observed_at_utc,r.observed_at_utc,source_core_sha256,
+                    jsonb_set(record,'{attributes,last_replication_success_utc}',to_jsonb(r.observed_at_utc)),r.run_id
+                from inserted join links on natural_key=record->>'record_key' cross join ad_context_runs r
+                where r.run_id='10000000-0000-4000-8000-000000000713'
+                """, owner);
+            command.Parameters.AddWithValue(records.ToJsonString());
+            await command.ExecuteNonQueryAsync(ct);
+            await AssertParityAsync("ok", 2, 2, null);
+            await PostCollectionPostgres.Sql(owner, """
+                update ad_context_entity_versions v set valid_to_utc=now()
+                from entities_v2 e where e.id=v.entity_id and v.valid_to_utc is null
+                    and e.natural_key like 'ad-infrastructure:replication_link:%';
+                """, ct);
+        }
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 }

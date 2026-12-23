@@ -246,8 +246,13 @@ internal static partial class AdInfrastructure
         if (spn is not null) rows.AddRange(spn);
         var links = entities.Where(e => e.Text("entity_type") == "replication_link")
             .ToLookup(e => e.Int("domain_id"));
+        var pairedDomains = new HashSet<long>();
         foreach (var group in controllers)
+        {
+            var before = rows.Count;
             rows.AddRange(Replication(group.Select(dc => (dc.Entity, dc.Attributes!.AsObject())), links[group.Key], history));
+            if (rows.Count > before) pairedDomains.Add(group.Key);
+        }
         foreach (var entity in entities)
         {
             if (entity.Text("entity_type") == "replication_link") continue;
@@ -265,7 +270,8 @@ internal static partial class AdInfrastructure
             {
                 if (templateKind != kind) continue;
                 var previous = history?.GetValueOrDefault((entity.Int("entity_id"), entity.Text("source_section")!, field));
-                if (field == "replication_state" && controllers[entity.Int("domain_id")].Count() > 1)
+                if (field == "replication_state" && (pairedDomains.Contains(entity.Int("domain_id")) ||
+                    controllers[entity.Int("domain_id")].Count() > 1 || entity.Int("expected_dc_count") > 1))
                 {
                     if (previous is null || !ReplicationError(attrs) && !Older(entity)) continue;
                     attrs[field] = null;
