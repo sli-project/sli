@@ -611,30 +611,36 @@ it("renews the count and its exact window once per interval and on window return
     const start = Date.parse("2026-12-23T10:00:00Z");
     vi.setSystemTime(start);
     const reads: URLSearchParams[] = [];
+    let answer!: () => void;
+    const pending = new Promise<void>(resolve => { answer = resolve; });
     vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => {
       if (params.get("rule_code") !== "semantic.qw.password-spray") return new Promise<never>(() => {});
       reads.push(params);
-      const count = Date.parse(params.get("time_to")!) > start + 5 * 60_000 ? 1 : 0;
-      return { state: count ? "ok" : "empty", filtered_count: count } as Awaited<ReturnType<typeof api.reportV2Data>>;
+      if (reads.length === 2) await pending;
+      if (reads.length === 3) throw new Error("Refresh failed");
+      return { state: "ok", filtered_count: reads.length } as Awaited<ReturnType<typeof api.reportV2Data>>;
     });
     mount();
     await openSettings();
-    await screen.findByText("Открытых проблем: 0");
+    const originalLink = await screen.findByRole("link", { name: "Открытых проблем: 1" });
+    const originalHref = originalLink.getAttribute("href");
     expect(reads).toHaveLength(1);
     expect(Date.parse(reads[0].get("time_to")!)).toBe(start);
     vi.setSystemTime(start + 5 * 60_000);
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
-    const checkLink = async (index: number) => {
-      const link = await screen.findByRole("link", { name: "Открытых проблем: 1" });
-      const params = new URL((link as HTMLAnchorElement).href).searchParams;
-      expect(reads).toHaveLength(index + 1);
-      expect(Date.parse(params.get("time_to")!)).toBe(Date.now());
-      for (const key of ["time_from", "time_to"]) expect(params.get(key)).toBe(reads[index].get(key));
-    };
-    await checkLink(1);
+    expect(reads).toHaveLength(2);
+    expect(screen.getByRole("link", { name: "Открытых проблем: 1" })).toBe(originalLink);
+    expect(originalLink.getAttribute("href")).toBe(originalHref);
+    answer();
+    const link = await screen.findByRole("link", { name: "Открытых проблем: 2" });
+    const params = new URL((link as HTMLAnchorElement).href).searchParams;
+    expect(Date.parse(params.get("time_to")!)).toBe(Date.now());
+    for (const key of ["time_from", "time_to"]) expect(params.get(key)).toBe(reads[1].get(key));
     vi.setSystemTime(start + 6 * 60_000);
     await act(async () => { fireEvent(document, new Event("visibilitychange", { bubbles: true })); });
-    await checkLink(2);
+    await waitFor(() => expect(screen.queryByText(/Открытых проблем:/)).toBeNull());
+    expect(reads).toHaveLength(3);
+    expect(link.isConnected).toBe(false);
   } finally {
     vi.useRealTimers();
   }

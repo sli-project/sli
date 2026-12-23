@@ -220,7 +220,7 @@ function OpenProblems({ selector, timeZone }: { selector: ProblemSelector; timeZ
       return { data, route };
     },
   });
-  if (query.isError || query.isFetching || !query.data) return null;
+  if (query.isError || !query.data) return null;
   const { data, route } = query.data;
   if ((data.state !== "ok" && data.state !== "empty") || typeof data.filtered_count !== "number") return null;
   const label = t("pluginPage.checks.openProblems", { count: formatNumber(data.filtered_count) });

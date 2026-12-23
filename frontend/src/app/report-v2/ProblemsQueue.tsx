@@ -14,8 +14,6 @@ import { EMPTY_VALUE, formatNumber } from "../../shared/format";
 import { confirmedSidebarCount, SidebarCountsContext, type SidebarCounts } from "../sidebar-counts";
 import { useEffectiveAccess, useTimeZone } from "../App";
 import { HomeContextTables, SinceLastLogin, useHomeContext } from "../home";
-import { HomeDomainScore } from "./HomeDomainScore";
-import { HomeWeeklyReview } from "./HomeWeeklyReview";
 import { ProblemsTrend, trendBucket, trendSeverities } from "./ProblemsTrend";
 import { ReportDenied } from "./ReportDenied";
 import { FirstAdSource, isEmptyFirstAdReportResult, useFirstAdSource } from "../first-ad-source";
@@ -337,6 +335,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   const linkedTo = route.get("time_to");
   const linkedZone = route.get("tz");
   const fixedOpen = route.get("queue_view") === "open" && linkedFrom && linkedTo && !activityBucket
+    && (!route.has("period") || route.get("period") === "custom")
     ? { preset: "custom" as const, from: linkedFrom, to: linkedTo } : null;
   const exactReport = !activityBucket && !route.has("queue_view") && !route.has("entity_id")
     && (population !== null || (linkedFrom !== null && linkedTo !== null && (status !== null || linkedZone !== null)));
@@ -607,6 +606,16 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   });
   const bucketIndex = trend.data?.items.findIndex((item, index, items) => Date.parse(item.at) === Date.parse(activityFrom ?? "")
     && Date.parse(items[index + 1]?.at ?? trend.data!.to) === Date.parse(activityTo ?? "")) ?? -1;
+  const contextResult = startEnabled && !home.context.isError && !home.context.isFetching ? home.context.data : undefined;
+  const reportDomain = route.get("scope") !== "all" && Number.isSafeInteger(Number(domain)) && Number(domain) > 0
+    && Number(domain) === contextResult?.domain_id ? Number(domain) : undefined;
+  const contextCounts = reportDomain ? contextResult?.sidebar_counts : undefined;
+  const failed = confirmedSidebarCount(contextCounts?.ad_failures);
+  const total = confirmedSidebarCount(contextCounts?.ad_total);
+  const adState = contextCounts?.ad_failures_state;
+  const adFailuresState = adState === "partial" || adState === "stale" ? adState : undefined;
+  const adCounts = reportDomain && failed && total && failed <= total && (adState == null || adFailuresState)
+    ? { domain: reportDomain, failed, total } : undefined;
   useEffect(() => {
     if (!startScreen) return;
     const problemSearch: SidebarCounts["problemSearch"] = { queue_view: "current", ...(domain ? { domain: Number(domain) } : { scope: "all" }),
@@ -615,18 +624,10 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     const queueParams = new URLSearchParams(base);
     const filtered = [...queueParams.keys()].some(key => !["tz", "limit", "direction", "queue_view", "sort", "domain", "fold", "time_from", "time_to", "page"].includes(key));
     const ready = startEnabled && !list.isError && !list.isFetching && (result?.state === "ok" || result?.state === "empty") && !filtered;
-    const contextResult = startEnabled && !home.context.isError && !home.context.isFetching ? home.context.data : undefined;
-    const reportDomain = contextResult?.domain_id ?? undefined;
-    // All-domain home context can still contain a preview for a single domain.
-    const contextCounts = reportDomain && new URLSearchParams(sidebarSearch).get("scope") !== "all" && (!domain || Number(domain) === reportDomain)
-      ? contextResult?.sidebar_counts : undefined;
-    const adFailures = confirmedSidebarCount(contextCounts?.ad_failures);
-    const adState = contextCounts?.ad_failures_state;
-    const adFailuresState = adState === "partial" || adState === "stale" ? adState : undefined;
     setBadges({ search: sidebarSearch, access, problemSearch, reportDomain, adFailuresState, counts: {
       problems: ready ? confirmedSidebarCount(record(result?.series?.queue_counts).current) : undefined,
       "security-events": confirmedSidebarCount(contextCounts?.domain_changes),
-      "ad-report": adFailuresState && adFailures === 0 ? undefined : adFailures,
+      "ad-report": adCounts?.failed,
     } });
     return () => setBadges({});
   }, [setBadges, startScreen, startEnabled, domain, fold, base, list.isError, list.isFetching, result,
@@ -661,10 +662,6 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   };
   const refresh = () => {
     setChecked([]);
-    if (startEnabled) {
-      void client.invalidateQueries({ queryKey: ["home", "score"] });
-      void client.invalidateQueries({ queryKey: ["home", "score-history"] });
-    }
     if (period.preset !== "custom" && !route.has("trend_anchor")) {
       setRefreshAt(new Date(Math.floor(Date.now() / 1000) * 1000));
       setPage({ key: "", cursors: [] });
@@ -1013,7 +1010,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
           setPriorPeriod(period);
           changePeriod({ preset: "custom", from: new Date(from - (to - from)).toISOString(), to: new Date(from).toISOString() });
         }}>‹ {t("problems.trend.previous")}</Button>
-        <SinceLastLogin delta={since.isError || home.context.isError ? null : since.data ?? null}/>
+        <SinceLastLogin ad={adCounts} delta={since.isError || home.context.isError ? null : since.data ?? null}/>
         <div className="sli-ds-header-right">
           <span className="sli-ds-updated-stamp">{updated ? t("home.updated", { time: updated.time }) + " · " + updated.zone : EMPTY_VALUE}</span>
           <Button icon="refresh" disabled={list.isFetching} onClick={refresh}>{t("shell.header.refresh")}</Button>
@@ -1047,10 +1044,6 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
           search={search} onObject={value => changeFilter("q", search === value ? "" : value)}
           onBucket={changeBucket} selected={bucketIndex} severity={severity} onSeverity={counter}
           failed={trend.isError} retry={() => void trend.refetch()}/>
-        {startEnabled && list.isSuccess && <div className="sli-home-assessment">
-          <HomeDomainScore key={domain} domain={domain} zone={timeZone}/>
-          <HomeWeeklyReview key={`${domain}/${timeZone}`} domain={domain} zone={timeZone}/>
-        </div>}
         {activityBucket && activityFrom &&
           <div><FilterChip onClick={() => changeBucket(-1)}>{formatDateTime(activityFrom, timeZone,
             { withYear: false, withTime: trend.data?.bucket === "hour" })} ×</FilterChip></div>}

@@ -10,7 +10,7 @@ import { AdminRelatedLinks, adminNavigationPath } from "./admin/navigation-pages
 import { THEME_PREFERENCES, setTheme, storedTheme, type ThemePreference } from "./theme";
 import { DomainSwitcher } from "./DomainSwitcher";
 import { selectedDomain } from "./domain-navigation";
-import { SidebarCountsContext, type SidebarCounts } from "./sidebar-counts";
+import { adStateSearch, SidebarCountsContext, type SidebarCounts } from "./sidebar-counts";
 import { shellIcons } from "./ShellIcons";
 import { agentAvailability, agentObservations, newestAgentTime, agentCounts, useAgentSetup } from "./admin/agent-state";
 import { PageHeaderContext } from "../design-system/PageHeader";
@@ -231,7 +231,8 @@ function ShellContent() {
                 const active = isActivePath(item.path, navigationPath);
                 const destinationPeriod = eventContext && item.path === journalSearchPath ? defaultWorkspacePeriod : period;
                 const sidebarMetric = item.id === "problems" || item.id === "security-events" || item.id === "ad-report" ? item.id : null;
-                const count = sidebarMetric ? homeSidebar?.counts?.[sidebarMetric] : undefined;
+                const metric = sidebarMetric ? homeSidebar?.counts?.[sidebarMetric] : undefined;
+                const count = sidebarMetric === "ad-report" && metric === 0 ? undefined : metric;
                 const metricLabel = sidebarMetric === "problems" && homeSidebar?.problemSearch?.collapse === "off" ? "problemsExpanded" : sidebarMetric;
                 const adState = sidebarMetric === "ad-report" ? homeSidebar?.adFailuresState : undefined;
                 const countHint = metricLabel && count !== undefined ? t(adState ? `shell.sidebar.count.ad-report.${adState}`
@@ -239,7 +240,9 @@ function ShellContent() {
                 const query = workspacePeriodSearch(item.path, destinationPeriod, periodZone);
                 const scope = item.id === "problems" ? homeSidebar?.problemSearch
                   : sidebarMetric && count !== undefined && homeSidebar?.reportDomain ? { domain: homeSidebar.reportDomain } : undefined;
-                const destination = scope ? { ...query, ...(query?.period === "custom" ? { tz: periodZone } : {}), ...scope } : query;
+                const destination = sidebarMetric === "ad-report" && homeSidebar?.reportDomain
+                  ? adStateSearch(homeSidebar.reportDomain, count)
+                  : scope ? { ...query, ...(query?.period === "custom" ? { tz: periodZone } : {}), ...scope } : query;
                 const descriptionId = `sidebar-count-${item.id}`;
                 return <Link key={item.id} to={item.path} search={destination} data-route={item.path.replace(/^\//, "") || "workspace"}
                   title={collapsed ? item.label : undefined} aria-label={item.label} aria-describedby={countHint ? descriptionId : undefined}

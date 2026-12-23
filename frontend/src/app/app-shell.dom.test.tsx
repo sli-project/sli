@@ -226,6 +226,15 @@ describe("AppShell", () => {
     expect(await screen.findByRole("heading", { name: "Журнал событий" })).toBeTruthy();
   });
 
+  it("keeps the selected AD domain without a badge or filter at zero", async () => {
+    state.access = { ...userAccess, reports: [...userAccess.reports, { report_key: "ad.state", allowed: true }] };
+    await renderShell("/?period=24h&domain=7", false, true, false, { counts: { "ad-report": 0 }, reportDomain: 7 });
+    const nav = within(await screen.findByRole("navigation", { name: "Разделы" }));
+    const link = await nav.findByRole("link", { name: "Состояние AD" });
+    await waitFor(() => expect(link.getAttribute("href")).toBe("/report/ad.infrastructure?domain=7"));
+    expect(link.querySelector(".sli-ds-nav-item__badge")).toBeNull();
+  });
+
   it.each([
     ["24h", undefined, "Проверки AD с отклонениями — 4"],
     ["custom", undefined, "Проверки AD с отклонениями — 4"],
@@ -255,7 +264,7 @@ describe("AppShell", () => {
       expect(href.pathname).toBe(path);
       expect(href.searchParams.get("domain")).toBe("7");
       if (path === "/report/ad.infrastructure") {
-        expect([...href.searchParams.keys()]).toEqual(["domain"]);
+        expect(Object.fromEntries(href.searchParams)).toEqual({ domain: "7", qualification: "failed" });
       } else {
         expect(href.searchParams.get("period")).toBe(preset);
         for (const [key, value] of Object.entries(custom)) expect(href.searchParams.get(key)).toBe(preset === "custom" ? value : null);

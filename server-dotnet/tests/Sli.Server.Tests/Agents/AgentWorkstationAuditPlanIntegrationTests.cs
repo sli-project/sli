@@ -604,6 +604,7 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         public List<KeyValuePair<string, int>> Writes { get; } = [];
         public bool IsSystem => true;
         public int? CommandLine { get; set; }
+        public bool? DomainAuditPolicy() => false;
         public string Ownership() => "ok";
         private int channel;
         public bool UnknownFirewallOwner { get; set; }

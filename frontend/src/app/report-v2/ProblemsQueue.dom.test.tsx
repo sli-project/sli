@@ -527,16 +527,39 @@ it("assigns the selected findings to the chosen user", async () => {
   expect(decide).toHaveBeenLastCalledWith({ ids: [41, 43], assignee_id: 8 });
 });
 
-it("keeps the check, domain and original instants across queue pages", async () => {
+it.each([["7 days", 7], ["24 hours", 1]] as const)("moves the open queue window on refresh after choosing %s", async (label, days) => {
+  const user = userEvent.setup();
+  const incoming = { ...third, last_seen_utc: new Date(Date.now() + 30_000).toISOString() };
+  const reads = renderQueue(params => page(Date.parse(params.get("time_to")!) >= Date.parse(incoming.last_seen_utc)
+    ? [second, incoming] : [second]), "queue_view=open&period=30d");
+  await user.click(await screen.findByLabelText(/^Period ·/));
+  await user.click(screen.getByRole("radio", { name: label }));
+  await waitFor(() => {
+    const params = reads.mock.lastCall![1];
+    expect(Date.parse(params.get("time_to")!) - Date.parse(params.get("time_from")!)).toBe(days * 86_400_000);
+  });
+  const before = Date.parse(reads.mock.lastCall![1].get("time_to")!);
+  expect(screen.queryByRole("checkbox", { name: "Select problem #43" })).toBeNull();
+  vi.spyOn(Date, "now").mockReturnValue(before + 60_000);
+  await user.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(Date.parse(reads.mock.lastCall![1].get("time_to")!)).toBeGreaterThan(before));
+  await screen.findByRole("checkbox", { name: "Select problem #43" });
+  expect(screen.getByLabelText(`Period · ${label}`)).toBeTruthy();
+});
+
+it("keeps the check, domain and original instants across queue pages and refresh", async () => {
   const user = userEvent.setup();
   const bounds = { time_from: "2026-10-24T22:00:00Z", time_to: "2026-10-25T23:00:00Z", tz: "Europe/Berlin" };
   const filters = { ...bounds, domain: "7", queue_view: "open", rule_code: "semantic.qw.file-ransom", file_check: "write" };
   const reads = renderQueue(params => params.has("cursor") ? page([{ ...second, id: 51 }], 51)
     : { ...page([{ ...second, id: 1 }], 51), has_more: true, next_cursor: "second-page" },
-    new URLSearchParams({ ...filters, period: "24h" }).toString(), true);
+    new URLSearchParams({ ...filters, period: "custom" }).toString(), true);
   await screen.findByRole("checkbox", { name: "Select problem #1" });
   await user.click(screen.getByRole("button", { name: "Next" }));
   await screen.findByRole("checkbox", { name: "Select problem #51" });
+  const before = reads.mock.calls.length;
+  await user.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(reads.mock.calls.length).toBeGreaterThan(before));
   for (const [, params] of reads.mock.calls) expect(Object.fromEntries(params)).toMatchObject(filters);
 });
 

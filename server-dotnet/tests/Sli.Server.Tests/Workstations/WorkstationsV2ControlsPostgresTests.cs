@@ -552,7 +552,7 @@ public sealed class WorkstationsV2ControlsPostgresTests
         Assert.Equal("ok", posture.Text("bl"));
         Assert.Equal("degraded", posture.Text("df")); // tamper_protected = false
         Assert.Equal("ok", posture.Text("sb"));
-        Assert.Equal("ok", posture.Text("fw"));
+        Assert.Equal("unknown", posture.Text("fw"));
         Assert.Equal("ok", posture.Text("ac"));
         Assert.False(posture["defender_flags"]!["tamper_protected"]!.GetValue<bool>());
         Assert.True(posture["defender_flags"]!["real_time_protection_enabled"]!.GetValue<bool>());
@@ -564,6 +564,36 @@ public sealed class WorkstationsV2ControlsPostgresTests
         Assert.Equal("2.4.0", posture.Text("agent_version"));
         Assert.Equal("applied", posture.Text("audit_status"));
         Assert.False(posture["gpo_conflict"]!.GetValue<bool>());
+
+        // Audit configuration can affect GPO conflicts but never firewall protection.
+        (string? Check, string? Management, bool Conflict)[] auditCases =
+        [
+            ("missing", "applied", false), ("conflict", "applied", true), ("restore_required", "applied", true),
+            ("restored", "applied", false), ("ok", "applied", false), ("ok", "blocked", true),
+            (null, null, false), ("applied", "applied", false)
+        ];
+        foreach (var (check, management, conflict) in auditCases)
+        {
+            var audit = check is null ? new JsonObject() : JsonSerializer.SerializeToNode(new
+            {
+                management_state = management,
+                firewall_audit = new { checks = new[] { new { state = check } } }
+            })!.AsObject();
+            await Ws.Exec(owner, "update public.sli_agents set windows_audit=@p0 where id=@p1", ct, audit, agentId);
+            using var response = await host.Client.GetAsync($"{ControlsRoute}?domain={domainId}&period=24h", ct);
+            response.EnsureSuccessStatusCode();
+            var body = await ReportFixture.Body(response);
+            var row = Assert.Single(body["fleet_posture"]!.AsArray())!.AsObject();
+            Assert.Equal("unknown", row.Text("fw"));
+            Assert.Equal(management ?? "unknown", row.Text("audit_status"));
+            Assert.Equal(conflict, row["gpo_conflict"]!.GetValue<bool>());
+            var counts = body["posture_summary"]!;
+            Assert.Equal(1, counts.Number("firewall_unknown"));
+            Assert.Equal(0, counts.Number("firewall_ok"));
+            Assert.Equal(0, counts.Number("firewall_conflict"));
+            Assert.Equal(0, counts.Number("firewall_off"));
+            Assert.Equal(conflict ? 1 : 0, counts.Number("gpo_conflict_stations"));
+        }
         Assert.True(posture["remote_sessions_active"]!.GetValue<int>() >= 2, controls.ToJsonString()); // 4624 T10 + wsmprovhost
 
         var sessions = controls["remote_sessions"]!.AsArray().OfType<JsonObject>().ToArray();

@@ -289,13 +289,13 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
   const current = useQuery({
     queryKey: ["report-v2", "data", definition.key, params.toString()],
     queryFn: () => api.reportV2Data(definition.key, params),
-    enabled: ready && active.access?.allowed !== false, retry: false, staleTime: 60_000, refetchOnWindowFocus: false,
+    enabled: ready && active.access?.allowed !== false, retry: false, refetchOnMount: "always", refetchOnWindowFocus: false,
   });
   const controls = (current.data?.items ?? []).filter((row) =>
     row.control_id !== "domain.ldap_channel_binding" || observed(row));
   useEffect(() => {
     if (filters.result === "not_evaluated" && current.data && ["ok", "empty", "partial", "stale"].includes(current.data.state)
-      && !current.data.items.some((row) => group(row) === "not_evaluated")) {
+      && !controls.some((row) => group(row) === "not_evaluated")) {
       setFilters((previous) => ({ ...previous, result: "all" }));
     }
   }, [filters.result, current.data]);

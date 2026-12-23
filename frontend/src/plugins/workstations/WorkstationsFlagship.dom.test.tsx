@@ -14,7 +14,7 @@ import { chooseOption } from "../../../tests/select-option";
 import { WorkstationHwUsbTab } from "./WorkstationHwUsbTab";
 import { WorkstationsPage } from "./route";
 import { WORKSTATIONS_KEY } from "./model";
-import { neutralizeCsvCell } from "./controls-helpers";
+import { computeStationSeverity, neutralizeCsvCell } from "./controls-helpers";
 import type { WorkstationControlsDto } from "./controls-types";
 
 const definition = { ...definitions.find((item) => item.key === WORKSTATIONS_KEY), filter_options: {} } as unknown as ReportDefinitionDto;
@@ -778,6 +778,37 @@ describe("Workstations Flagship 5-tab workspace", () => {
     expect(await screen.findByText(t("workstations.flagship.noc.posture_title"))).toBeTruthy();
     expect(screen.getByRole("tab", { name: /Controls & Collection/, selected: true })).toBeTruthy();
     expect(screen.queryByText(message)).toBeNull();
+  });
+
+  it.each(["en", "ru"] as const)("keeps unknown firewall badges neutral and out of gaps in %s", async locale => {
+    setLocale(locale);
+    const [blocked, healthy] = controlsState.fleet_posture;
+    Object.assign(blocked, { fw: "unknown", df: "ok", ac: "ok" });
+    Object.assign(healthy, { fw: "unknown", bl: "ok" });
+    controlsState.promoted_signals = [];
+    controlsState.fleet_software = [];
+    controlsState.posture_summary.firewall_ok = 0;
+    controlsState.posture_summary.firewall_unknown = 2;
+    expect(computeStationSeverity(healthy, [], [])).toBe("ok");
+    expect(computeStationSeverity(blocked, [], [])).toBe("medium");
+
+    mount();
+    const fleet = await screen.findByRole("table", { name: t("workstations.overview.stations") });
+    const title = locale === "ru" ? "Брандмауэр Windows: Не получено" : "Windows Firewall: Not reported";
+    for (const badge of await within(fleet).findAllByText("FW")) {
+      expect(badge.dataset.tone).toBe("off");
+      expect(badge.title).toBe(title);
+    }
+    const firewall = screen.getByRole("button", { name: /Windows Firewall|Брандмауэр Windows/ });
+    expect(within(firewall).getByText("—")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: t("workstations.flagship.fleet.sev_medium") }));
+    expect(within(fleet).queryByText("FIN-WS-004")).toBeNull();
+    expect(within(fleet).getByText("IT-WS-014")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: t("workstations.flagship.reset_filters") }));
+    expect(within(fleet).getByText("FIN-WS-004")).toBeTruthy();
+    fireEvent.click(firewall);
+    expect(screen.queryByText("FIN-WS-004")).toBeNull();
+    expect(screen.queryByText("IT-WS-014")).toBeNull();
   });
 
   it("renders NOC strip, 5 main tabs, posture glyphs, inline expand, and cross-filtering in EN", async () => {
