@@ -1,7 +1,7 @@
 import { Checkbox } from "../../design-system/Checkbox";
 import { Select } from "../../design-system/Select";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
 import type { NotificationChannel, NotificationDelivery, NotificationKind, NotificationRuleKind, NotificationStatus, NotificationWorkspace } from "../../api/notification-types";
 import { Button, DataTable, DetailDrawer, FactList, PageHeader, StateView, TabList, TabPanel, Tabs, useDateFormatters, type TableColumn } from "../../design-system";
@@ -12,8 +12,8 @@ import { useTimeZone } from "../../shared/time-zone";
 import { useEffectiveAccess } from "../App";
 import { OutboundPanel } from "./outbound-setup";
 import { SmtpSetupPanel, smtpStatusValid } from "./smtp-setup";
-import { TelegramSetupPanel, telegramStatusOptions, telegramStatusView, telegramDestination, useChannelSeverity } from "./telegram-setup";
-import { currentSmtpFailure, resultLabel, useNotificationTime } from "./channel-test";
+import { TelegramSetupPanel, telegramStatusOptions, telegramStatusView, telegramDestination } from "./telegram-setup";
+import { currentSmtpFailure, resultLabel } from "./channel-test";
 import { NotificationTemplates } from "./notifications-templates";
 import { migratedName } from "./notifications-rule-model";
 import { NotificationRules } from "./notifications-rules";
@@ -33,7 +33,7 @@ function deliveryResult(row: NotificationDelivery, stamp: (value: string) => str
   return row.channel === "smtp" && row.last_attempt_at && ["retry", "blocked", "failed", "delivery_unknown"].includes(row.state)
     ? `${label} · ${stamp(row.last_attempt_at)}` : label;
 }
-const ruleSaveError = (error: Error | null) => error instanceof ApiResponseError && error.status === 409 ? t("notify.conflict") : error instanceof ApiResponseError && error.status === 403 ? t("notify.denied") : t("notify.ruleSaveFailed");
+
 
 /** The API, rather than menu visibility, enforces both report grants. */
 export function NotificationsPage() {
@@ -46,7 +46,7 @@ export function NotificationsPage() {
   const [channel, setChannel] = useState("");
   const [status, setStatus] = useState<NotificationStatus | "">("");
   const [collapse, setCollapse] = useState(true);
-  const [editing, setEditing] = useState<{ kind: NotificationKind; focusTest?: boolean; connection?: boolean } | null>(null);
+  const [editing, setEditing] = useState<{ kind: NotificationKind; focusTest?: boolean } | null>(null);
   const [delivery, setDelivery] = useState<NotificationDelivery | null>(null);
   const [weekly, setWeekly] = useState(false);
   const effectiveAccess = useEffectiveAccess();
@@ -85,17 +85,6 @@ export function NotificationsPage() {
   const telegramView = telegramStatusView(telegram, !!data?.can_configure);
   const items = [...new Map(query.data?.pages.flatMap((page) => page.items).map((item) => [item.id, item])).values()];
   const refresh = async () => { await query.refetch(); };
-  useEffect(() => {
-    if (!editing?.focusTest) return;
-    const frame = requestAnimationFrame(() => {
-      const dialog = document.querySelector('[role="dialog"]');
-      const buttons = dialog ? [...dialog.querySelectorAll<HTMLButtonElement>("button")] : [];
-      const testButton = buttons.find((button) => button.textContent === t("notify.sendTest"));
-      testButton?.scrollIntoView?.({ block: "nearest" });
-      testButton?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [editing]);
   const columns: TableColumn<NotificationChannel>[] = [
     { key: "channel", label: t("notify.channel"), render: (item) => <Button variant="ghost"
       icon={item.kind === "smtp" ? "mail" : "send"} onClick={() => setEditing({ kind: item.kind })}>{kindLabel(item.kind)}</Button> },
@@ -132,37 +121,16 @@ export function NotificationsPage() {
       </Tabs>
       {weekly && data.can_configure && <WeeklyTelegramPanel subscriptions={data.subscriptions} onClose={() => setWeekly(false)}/>}
       {outbound && (outbound.kind === "syslog" || outbound.kind === "webhook") && data.can_configure &&
-        <OutboundPanel item={outbound} kind={outbound.kind} subscriptions={data.subscriptions}
+        <OutboundPanel item={outbound} kind={outbound.kind} focusTest={editing?.focusTest}
           onClose={() => setEditing(null)} onRefresh={refresh}/>}
-      {editing?.kind === "telegram" && data.channels.find((item) => item.kind === "telegram") ? <TelegramSetupPanel item={data.channels.find((item) => item.kind === "telegram")!}
+      {editing?.kind === "telegram" && data.channels.find((item) => item.kind === "telegram") ? <TelegramSetupPanel focusTest={editing.focusTest} item={data.channels.find((item) => item.kind === "telegram")!}
         canConfigure={data.can_configure} onClose={() => setEditing(null)} onRefresh={refresh}/>
-        : editing?.kind === "smtp" && smtpItem?.minimum_severity && !editing.focusTest && !editing.connection
-          ? <EmailChannel item={smtpItem} canConfigure={data.can_configure} onClose={() => setEditing(null)}
-              onConnection={() => setEditing({ kind: "smtp", connection: true })} onRefresh={refresh}/>
-        : editing?.kind === "smtp" && smtpItem ? <SmtpSetupPanel item={smtpItem} subscriptions={data.subscriptions} canConfigure={data.can_configure}
+        : editing?.kind === "smtp" && smtpItem ? <SmtpSetupPanel item={smtpItem} canConfigure={data.can_configure}
           focusTest={editing.focusTest} onClose={() => setEditing(null)} onSave={refresh} onRefresh={refresh}/> : null}
       {delivery ? <DeliveryDrawer key={delivery.id} delivery={delivery} filters={filters.toString()} onClose={() => setDelivery(null)}
         onEdit={(kind) => { setEditing({ kind }); setDelivery(null); }}/> : null}
     </> : null}
   </section>;
-}
-
-function EmailChannel({ item, canConfigure, onClose, onConnection, onRefresh }: {
-  item: NotificationChannel; canConfigure: boolean; onClose: () => void; onConnection: () => void; onRefresh: () => Promise<void>;
-}) {
-  const severity = useChannelSeverity(item);
-  const time = useNotificationTime();
-  const save = useMutation({ mutationFn: severity.save, onSuccess: onRefresh });
-  return <DetailDrawer open title={t("notify.smtp.title")} onClose={() => { if (!save.isPending) onClose(); }} footer={<>
-    <Button disabled={save.isPending} onClick={onClose}>{t("notify.cancel")}</Button>
-    <Button variant="primary" disabled={!canConfigure || !severity.changed || save.isPending}
-      onClick={() => save.mutate()}>{t("notify.save")}</Button>
-  </>}>
-    {severity.field(!canConfigure || save.isPending)}
-    {save.isError && <span role="alert" className="sli-ds-field__error">{ruleSaveError(save.error)}</span>}
-    {save.isSuccess && !severity.changed && <p role="status">{t("notify.savedAt", { time: time(new Date(save.submittedAt).toISOString()) })}</p>}
-    <Button disabled={!canConfigure || save.isPending || severity.changed} onClick={onConnection}>{t("notify.smtp.connection")}</Button>
-  </DetailDrawer>;
 }
 
 function ProblemAutoCloseSetting() {

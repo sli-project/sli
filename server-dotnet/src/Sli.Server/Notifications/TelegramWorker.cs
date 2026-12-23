@@ -4,6 +4,11 @@ using Sli.Server.Problems;
 namespace Sli.Server.Notifications;
 public sealed class TelegramWorker(NotificationDatabase database,TelegramSender sender)
 {
+    internal Func<long, TelegramSettings> ReadSettings { get; init; } =
+        user => TelegramSettingsReader.Read(user, Environment.GetEnvironmentVariable, ReadBounded);
+    internal Func<string, long, System.Text.Json.Nodes.JsonObject>? ReadOutbound { get; init; }
+    internal Func<OutboundProblem, string, string, System.Text.Json.Nodes.JsonObject, CancellationToken, Task<string>>? SendOutbound { get; init; }
+
     public const string ClaimSql="""
         with candidate as (
           select id,state from notification_outbox where
@@ -48,7 +53,14 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
             long owner=0;bool valid=false;
             await using(var cmd=new NpgsqlCommand("select owner_user_id,recipient_user_id,revision,enabled,channel from notification_subscriptions where id=@id for share",db,tx)) {
                 cmd.Parameters.AddWithValue("id",job.Subscription);await using var r=await cmd.ExecuteReaderAsync(ct);
-                if(await r.ReadAsync(ct)){owner=r.GetInt64(0);valid=r.GetInt64(1)==job.Recipient && r.GetInt64(2)==job.Revision && r.GetBoolean(3) && r.GetString(4)==job.Channel && (!outbound || job.Kind is "test_problem" or "semantic_finding" or "system_status");}
+                if (await r.ReadAsync(ct))
+                {
+                    // A test borrows the binding only for the outbox foreign key.
+                    bool test = job.Kind == "test_problem";
+                    owner = test ? job.Recipient : r.GetInt64(0);
+                    valid = r.GetInt64(1) == job.Recipient && r.GetString(4) == job.Channel
+                        && (test || r.GetInt64(2) == job.Revision && r.GetBoolean(3)) && (!outbound || job.Kind is "test_problem" or "semantic_finding" or "system_status");
+                }
             }
             await using(var cmd=new NpgsqlCommand("select id from notification_outbox where id=@id and state='sending' and lease_token=@token and lease_until>clock_timestamp() for update",db,tx)) {
                 cmd.Parameters.AddWithValue("id",job.Id);cmd.Parameters.AddWithValue("token",job.Lease);
@@ -78,7 +90,7 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
                 catch {valid=false;state="retry";code="access_unavailable";}
                 if (valid && outbound)
                 {
-                    (state, code) = await OutboundDelivery.DispatchAsync(db, tx, job, recipientAccess!, ct);
+                    (state, code) = await OutboundDelivery.DispatchAsync(db, tx, job, recipientAccess!, ct, ReadOutbound, send: SendOutbound);
                 }
                 else if(valid) {
                     try {
@@ -96,7 +108,7 @@ public sealed class TelegramWorker(NotificationDatabase database,TelegramSender 
                         if(!enabled || tls!="tls" || secret!="SLI_NOTIFY_TELEGRAM_TOKEN") outcome=new("telegram_not_configured");
                         else {
                             TelegramSettings? settings=null;
-                            try {settings=TelegramSettingsReader.Read(job.Recipient,Environment.GetEnvironmentVariable,ReadBounded);}
+                            try {settings=ReadSettings(job.Recipient);}
                             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or FormatException or JsonException or InvalidOperationException or System.Text.DecoderFallbackException){}
                             if (settings is null) outcome = new("telegram_not_configured");
                             else
