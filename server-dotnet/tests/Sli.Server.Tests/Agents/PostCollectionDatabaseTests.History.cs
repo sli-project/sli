@@ -4,6 +4,7 @@ using Npgsql;
 using Sli.Agent.Core;
 using Sli.Server.Ad;
 using Sli.Server.Agents.SnapshotPublication;
+using Sli.Server.Storage.Lifecycle;
 using Xunit;
 
 namespace Sli.Server.Tests.Agents;
@@ -305,6 +306,72 @@ public sealed partial class PostCollectionDatabaseTests
         check.CommandText += " and family='users_v2' and record_kind='changes'";
         Assert.True((long)(await check.ExecuteScalarAsync(ct))! > 0);
         Assert.Equal(good, await rows.ExecuteScalarAsync(ct));
+    }
+
+    [Theory]
+    [InlineData("users_v2")]
+    [InlineData("computers_v6")]
+    public async Task CrossDomainCurrentAndPreviousSourcesRemainPending(string family)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ids = await SeedHistoryAsync(db, 2, ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into domains(id,domain_sid,fqdn) values(8,'S-1-5-21-100000001-200000002-300000003-8','other.example.test');
+            """, ct);
+        await PostCollectionPostgres.Sql(db, family == "users_v2"
+            ? "update users_report_v2_snapshots set domain_id=8 where source_observed_at_utc='2026-09-01'"
+            : "update computers_v6_source_snapshots set domain_id=8 where source_completed_at_utc='2026-09-01'", ct);
+        var previous = Console.Error;
+        using var log = new StringWriter();
+        try
+        {
+            Console.SetError(log);
+            await new SnapshotCycleConsumer().RunOnceAsync(pg.ConnectionString, ct);
+        }
+        finally { Console.SetError(previous); }
+        var lines = log.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(ids, lines.Select(line => JsonNode.Parse(line)!["manifest_id"]!.GetValue<Guid>()));
+        await using var check = new NpgsqlCommand("""
+            select (select count(*) from ad_snapshot_history_confirmations) + (select count(*) from ad_snapshot_change_history)
+            """, db);
+        Assert.Equal(0L, await check.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
+    public async Task ManifestHistoryRejectsForeignGpoOnEitherSideOfPair()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var pg = new PostCollectionPostgres(); await pg.StartAsync(ct);
+        await using var db = await pg.OpenAsync(ct);
+        var ids = await SeedHistoryAsync(db, 2, ct);
+        var payload = JsonNode.Parse("""
+            {"schema_version":"sli.ad-gpo.snapshot/1.0","gpos":[],"scopes":[],"links":[],"settings":[],"permissions":[],"wmi_filters":[]}
+            """)!.AsObject();
+        await using var seed = new NpgsqlCommand("""
+            insert into domains(id,domain_sid,fqdn) values(8,'S-1-5-21-100000001-200000002-300000003-8','other.example.test');
+            insert into gpo_report_v2_source_snapshots(domain_id,source_run_id,schema_version,collector_version,collection_status,
+                source_started_at_utc,source_completed_at_utc,source_observed_at_utc,gpo_count,scope_count,link_count,
+                setting_count,permission_count,wmi_filter_count,payload_json,payload_sha256)
+            select case when manifest_id=@first then 8 else 7 end,manifest_id,'sli.ad-gpo.snapshot/1.0','synthetic','complete',
+                slot_start_utc,slot_start_utc,slot_start_utc,0,0,0,0,0,0,@payload::jsonb,@hash from ad_snapshot_manifests;
+            insert into ad_snapshot_manifest_sources(manifest_id,family,contract_id,source_id,observed_at_utc,source_state,payload_sha256)
+            select manifest_id,'gpo_v2','sli.ad-gpo.snapshot/1.0',manifest_id::text,slot_start_utc,'complete',@hash
+            from ad_snapshot_manifests
+            """, db);
+        seed.Parameters.AddWithValue("first", ids[0]);
+        seed.Parameters.AddWithValue("payload", LifecycleJson.Canonical(payload));
+        seed.Parameters.AddWithValue("hash", Convert.FromHexString(LifecycleJson.Hash(payload)));
+        await seed.ExecuteNonQueryAsync(ct);
+        foreach (var id in ids)
+        {
+            await using var tx = await db.BeginTransactionAsync(ct);
+            var error = await Assert.ThrowsAsync<LifecycleBlocked>(() =>
+                new SnapshotHistory().PublishManifest(db, tx, id, ct, ["gpo_v2"]));
+            Assert.Equal("snapshot_history_source_hash_mismatch", error.Message);
+            await tx.RollbackAsync(ct);
+        }
     }
 
     [Fact]
