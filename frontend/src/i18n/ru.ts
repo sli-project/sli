@@ -10046,7 +10046,7 @@ export const ru = {
   "systemStatus.snapshotAge": "{module} · Последние данные {age} назад",
   "systemStatus.directory": "Каталог AD",
   "agents.console.activeTotal": "Активные агенты · {count}",
-  "shell.pageNotFound": "404 · Страница не найдена",
+  "shell.pageNotFound": "Страница не найдена",
   "systemStatus.auditUnavailable": "Вне каталога агента",
   "agents.auditPlan.previousConsent": "Прежние разрешения сохраняются. Выберите параметр, чтобы разрешить его для выбранных задач.",
   "agents.auditPlan.audit_powershell_modules": "Разрешить журналирование модулей PowerShell ActiveDirectory и GroupPolicy",
