@@ -664,7 +664,12 @@ it.each(["telegram", "smtp"] as const)("saves the minimum in the %s dialog witho
   await waitFor(() => expect(mock.update).toHaveBeenCalledWith(kind, expect.objectContaining({
     minimum_severity: "critical", previous_minimum_severity: "medium", revision: 3
   })));
-  await waitFor(() => expect(threshold.textContent).toContain(t("shell.severity.critical")));
+  await waitFor(() => {
+    // SMTP remounts the form after refreshing its saved settings.
+    const savedThreshold = screen.getByLabelText(t("notify.severityFrom"), { selector: "button" });
+    expect(savedThreshold).toHaveProperty("disabled", false);
+    expect(savedThreshold.textContent).toContain(t("shell.severity.critical"));
+  });
   expect(mock.save).not.toHaveBeenCalled();
   expect(mock.smtpSave).not.toHaveBeenCalled();
 });
