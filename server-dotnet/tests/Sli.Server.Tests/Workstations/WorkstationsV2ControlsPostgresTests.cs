@@ -6,6 +6,8 @@ using System.Text.RegularExpressions;
 using Npgsql;
 using NpgsqlTypes;
 using Sli.Agent.Core;
+using Sli.Agent.Protocol;
+using Sli.Server.Agents.Ingress;
 using Sli.Server.Access;
 using Sli.Server.Agents;
 using Sli.Server.Agents.ClientControl;
@@ -35,6 +37,121 @@ public sealed class WorkstationsV2ControlsPostgresTests
     {
         var baseFacts = WorkstationWorkspaceTests.AuthorizedFacts();
         return baseFacts with { Role = role };
+    }
+
+    [Fact]
+    public async Task Firewall_folder_targets_match_delivery_ownership_and_order()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        var id = Guid.NewGuid();
+        string key = Guid.NewGuid().ToString("D");
+        const string host = "desk.example.test";
+        await using var cmd = new NpgsqlCommand($"""
+            insert into public.workstation_folder_audit_targets625(agent_id,station_key,local_path,created_by,created_at)
+            select owner_id,station_key,'C:\' || label,'test',now() + pos * interval '1 second'
+            from (values
+                (@agent_id,'other','bound',1),
+                (null,@agent_id_text,'id',2),
+                (null,@agent_key,'key',3),
+                (null,' DESK.example.test ','full',4),
+                (null,'DESK','short',5),
+                (null,'desk.other.example.test','foreign',0),
+                (gen_random_uuid(),'desk','foreign-bound',0)
+            ) v(owner_id,station_key,label,pos);
+            insert into public.workstation_folder_audit_targets625(agent_id,station_key,local_path,created_by,created_at)
+            select @agent_id,@agent_key,'C:\later' || n,'test',now() + interval '1 minute'
+            from generate_series(1,16) n;
+
+            with agents as (
+                select @agent_id_text as transport_agent_id,@agent_key as agent_key,
+                       @host as registration_host_name,@host as computer,@host as host_name
+            )
+            {WorkstationControlsReader.FolderTargetScope}
+            select {WorkstationControlsReader.FolderTargets}::text,
+                   array(select t.target_id from public.workstation_folder_audit_targets625 t
+                         where t.revoked_at is null and {WorkstationFolderAuditControl.AgentOwnershipPredicate}
+                         order by t.created_at,t.target_id limit 16)
+            from agents a
+            cross join (select @agent_id as id,@host as registration_host_name) sa
+            cross join agents fa
+            {WorkstationControlsReader.FolderTargetJoin}
+            """, db, tx);
+        cmd.Parameters.AddWithValue("host", host);
+        await WorkstationFolderAuditControl.BindAgentOwnershipAsync(db, tx, cmd, id,
+            new JsonObject { ["registration_host_name"] = host, ["source_agent_id"] = key }, ct);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        Assert.True(await reader.ReadAsync(ct));
+        var targets = JsonNode.Parse(reader.GetString(0))!.AsArray().OfType<JsonObject>().ToArray();
+        Assert.Equal(reader.GetFieldValue<Guid[]>(1), targets.Select(t => Guid.Parse(t.Text("target_id")!)));
+        Assert.Equal(new[] { @"C:\bound", @"C:\id", @"C:\key", @"C:\full", @"C:\short" },
+            targets.Take(5).Select(t => t.Text("path")));
+    }
+
+
+    [Theory]
+    [InlineData(60, 900)]
+    [InlineData(400, 1200)]
+    [InlineData(1800, 3600)]
+    public void Firewall_uses_signed_time_and_current_admission(int interval, int age)
+    {
+        var now = DateTimeOffset.Parse("2026-12-23T12:00:00Z");
+        var id = Guid.NewGuid();
+        var source = Guid.NewGuid().ToString();
+        var facts = AdminFacts() with { IsOwner = true };
+        var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+        var agent = new JsonObject
+        {
+            ["policy_revision"] = 1L, ["applied_policy_revision"] = 1L, ["last_seen"] = Iso8601.Format(now),
+            ["rights_probe"] = new JsonObject { ["windows_product_type"] = "WinNT", [WorkstationDefender.Capability] = true },
+            ["collection_policy"] = new JsonObject { ["interval_seconds"] = interval, ["state"] = "active" },
+            ["config"] = new JsonObject(),
+        };
+        var scope = new WorkstationJournalScope(1, 2, "", "", new(), false);
+        agent["binding"] = WorkstationDefenderControl.EvaluateTarget(agent, id, source, scope, now).Binding;
+        var observation = new JsonObject { ["revision"] = 1L, ["firewall"] = new WorkstationDefender.Firewall(true,true,true,true,false,3).ToJson() };
+        var station = new JsonObject
+        {
+            ["fw_context"] = agent, ["server_id"] = 1L, ["domain_id"] = 2L, ["transport_agent_id"] = id.ToString(),
+            ["source_instance_id"] = source, ["df_observation"] = observation, ["df_received_at"] = Iso8601.Format(now),
+        };
+        void Check(string state, int millis = 0)
+        {
+            observation["observed_at"] = Iso8601.Format(now.AddMilliseconds(millis));
+            var result = WorkstationControlsReader.EvaluateFirewall(station, now, access, new("session",7,"admin"));
+            Assert.Equal(state, result.State);
+            if (state == "unknown")
+            {
+                Assert.Null(result.Profiles);
+                Assert.Null(result.Mask);
+                Assert.Null(result.Running);
+            }
+            else Assert.Equal(3, result.Mask);
+        }
+        Check("ok");
+        Check("unknown", 1);
+        Check("ok", -1);
+        Check("ok", 1 - age * 1000);
+        Check("unknown", -age * 1000);
+        Check("unknown", -1 - age * 1000);
+        observation["revision"] = 2L;
+        Check("unknown");
+        observation["revision"] = 1L;
+        agent["collection_policy"]!["state"] = "paused";
+        Check("unknown");
+        agent["collection_policy"]!["state"] = "active";
+        agent["rights_probe"]![WorkstationDefender.Capability] = false;
+        Check("unknown");
+        agent["rights_probe"]![WorkstationDefender.Capability] = true;
+        agent["config"]!["families"] = new JsonObject { ["protection"] = false };
+        Check("unknown");
+        agent["config"] = new JsonObject();
+        Check("ok");
+        station["fw_context"] = null;
+        Check("unknown");
     }
 
     private static StringContent JsonBody(object value) =>
@@ -594,6 +711,94 @@ public sealed class WorkstationsV2ControlsPostgresTests
             Assert.Equal(0, counts.Number("firewall_off"));
             Assert.Equal(conflict ? 1 : 0, counts.Number("gpo_conflict_stations"));
         }
+        await Ws.Exec(owner, """
+            update public.sli_agents set rights_probe=rights_probe || '{"workstation_defender_v1":true}'::jsonb,
+                applied_policy_revision=policy_revision, applied_collection_state='active',last_seen=now()
+            where id=@p0
+            """, ct, agentId);
+        await using (var tx = await owner.BeginTransactionAsync(ct))
+        {
+            var scope = Assert.IsType<WorkstationJournalScope>(await WorkstationJournalAdmission.ReadAsync(owner,tx,agentId,sourceId.ToString(),null,ct));
+            var raw = JsonNode.Parse((string)(await Ws.Scalar(owner,"select to_jsonb(a)::text from sli_agents a where id=@p0",ct,agentId))!)!.AsObject();
+            var target = WorkstationDefenderControl.EvaluateTarget(raw,agentId,sourceId.ToString(),scope,DateTimeOffset.UtcNow);
+            Assert.Null(target.Blocker);
+            await Ws.Exec(owner, """
+                update public.sli_workstation_defender597 set binding_sha256=@p0,
+                    observation=observation || jsonb_build_object('revision',@p1) where agent_id=@p2
+                """,ct,target.Binding,target.Revision,agentId);
+            await tx.CommitAsync(ct);
+        }
+        async Task<JsonObject> ReadControls()
+        {
+            using var response = await host.Client.GetAsync($"{ControlsRoute}?domain={domainId}&period=24h", ct);
+            response.EnsureSuccessStatusCode();
+            return await ReportFixture.Body(response);
+        }
+
+        // A report reader without Defender access must see the same posture as before collection.
+        var absent = await ReadControls();
+        var disabledProfile = new WorkstationDefender.Firewall(true, false, true, true, false, 3);
+        await Ws.Exec(owner, """
+            update public.sli_workstation_defender597 set observation=observation || jsonb_build_object('firewall',@p0)
+            where agent_id=@p1
+            """, ct, disabledProfile.ToJson(), agentId);
+        var hidden = await ReadControls();
+        var hiddenRow = Assert.Single(hidden["fleet_posture"]!.AsArray())!.AsObject();
+        Assert.Equal("unknown", hiddenRow.Text("fw"));
+        Assert.Null(hiddenRow["firewall_profiles"]);
+        Assert.Null(hiddenRow["firewall_service_running"]);
+        Assert.Null(hiddenRow["firewall_active_profiles"]);
+        Assert.True(JsonNode.DeepEquals(absent["fleet_posture"], hidden["fleet_posture"]));
+        // The rolling 24-hour window advances between requests.
+        foreach (var body in new[] { absent, hidden })
+        {
+            body["posture_summary"]!.AsObject().Remove("from_utc");
+            body["posture_summary"]!.AsObject().Remove("to_utc");
+        }
+        Assert.True(JsonNode.DeepEquals(absent["posture_summary"], hidden["posture_summary"]));
+
+        host.Facts.Value = AdminFacts() with { IsOwner = true };
+        var visible = await ReadControls();
+        var visibleRow = Assert.Single(visible["fleet_posture"]!.AsArray())!.AsObject();
+        Assert.Equal(hiddenRow.Text("station_id"), visibleRow.Text("station_id"));
+        Assert.Equal("off", visibleRow.Text("fw"));
+        Assert.False(visibleRow["firewall_profiles"]!["private"]!.GetValue<bool>());
+        Assert.True(visibleRow["firewall_service_running"]!.GetValue<bool>());
+        Assert.Equal(3, visibleRow.Number("firewall_active_profiles"));
+        Assert.Equal(1, visible["posture_summary"]!.Number("firewall_off"));
+
+        (WorkstationDefender.Firewall Value,string Expected)[] measurements =
+        [
+            (new(false,null,null,true,false,1),"off"), (new(true,null,null,true,false,1),"unknown"),
+            (new(true,true,true,true,false,3),"ok"), (new(false,true,true,null,false,3),"off"),
+            (new(true,false,true,true,false,3),"off"), (new(true,true,false,true,false,3),"off"),
+            (new(false,false,false,false,false,7),"off"), (new(true,true,true,false,false,0),"off"),
+            (new(true,null,true,true,false,1),"unknown"), (new(true,true,true,null,false,1),"unknown"),
+            (new(false,true,true,false,true,1),"unknown"), (new(false,true,true,false,null,1),"unknown")
+        ];
+        foreach (var (value, expected) in measurements)
+        {
+            await Ws.Exec(owner, """
+                update public.sli_workstation_defender597 set observation=observation || jsonb_build_object('firewall',@p0)
+                where agent_id=@p1
+                """,ct,value.ToJson(),agentId);
+            foreach (var (check,management,conflict) in auditCases)
+            {
+                var audit = check is null ? new JsonObject() : JsonSerializer.SerializeToNode(new
+                {
+                    management_state = management, firewall_audit = new { checks = new[] { new { state = check } } }
+                })!.AsObject();
+                await Ws.Exec(owner,"update public.sli_agents set windows_audit=@p0 where id=@p1",ct,audit,agentId);
+                var body = await ReadControls();
+                var row = Assert.Single(body["fleet_posture"]!.AsArray())!.AsObject();
+                Assert.Equal(expected,row.Text("fw"));
+                Assert.Equal(1,body["posture_summary"]!.Number("firewall_"+expected));
+                Assert.Equal(conflict,row["gpo_conflict"]!.GetValue<bool>());
+                Assert.Equal(management ?? "unknown",row.Text("audit_status"));
+                Assert.Equal(value.ThirdParty == false ? value.ActiveProfiles : null,row["firewall_active_profiles"]?.GetValue<int>());
+            }
+        }
+        host.Facts.Value = AdminFacts();
         Assert.True(posture["remote_sessions_active"]!.GetValue<int>() >= 2, controls.ToJsonString()); // 4624 T10 + wsmprovhost
 
         var sessions = controls["remote_sessions"]!.AsArray().OfType<JsonObject>().ToArray();

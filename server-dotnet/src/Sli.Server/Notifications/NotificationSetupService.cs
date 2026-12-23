@@ -127,25 +127,50 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
     private JsonObject WeeklyBindings() => files.Exists(TelegramWeeklyBinding.FileName)
         ? JsonNode.Parse(files.Read(TelegramWeeklyBinding.FileName))!.AsObject() : new();
 
-    internal async Task<string> DeliverWeeklyAsync(long user, Guid revision, byte[] payload, CancellationToken ct)
+    private (Guid? Revision, string? Cause) WeeklyRevision(long user, string chat, string generation)
+    {
+        try
+        {
+            var bindings = JsonNode.Parse(files.Read(TelegramWeeklyBinding.FileName))!.AsObject();
+            return (TelegramWeeklyBinding.Match(bindings, user, chat, generation), null);
+        }
+        catch (Exception) { return (null, "binding_file_unavailable"); }
+    }
+
+    internal async Task<WeeklyDeliveryResult> DeliverWeeklyAsync(long user, Guid revision, byte[] payload, CancellationToken ct)
     {
         bool attempted = false;
         try
         {
-            if (!native || Environment.GetEnvironmentVariable("SLI_NATIVE_UPGRADE_TESTING") == "1") return "unavailable";
+            if (!native || Environment.GetEnvironmentVariable("SLI_NATIVE_UPGRADE_TESTING") == "1") return new("unavailable");
             var config = TelegramConfig();
             var token = SavedToken();
             var chat = PersonalChat(config, user);
-            if (chat is null || TelegramWeeklyBinding.Match(WeeklyBindings(), user, chat, TelegramSettingsReader.BotGeneration(token)) != revision)
-                return "denied";
+            if (chat is null) return new("denied");
+            var binding = WeeklyRevision(user, chat, TelegramSettingsReader.BotGeneration(token));
+            if (binding.Revision != revision) return new("denied", binding.Cause);
             string text = WeeklyTelegramWire.Render(payload, time.GetUtcNow());
+            // Leave time for the reply and commit inside the worker's 26-second delivery budget.
+            using var send = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            send.CancelAfter(TimeSpan.FromSeconds(20));
             attempted = true;
             var result = await bot.RequestAsync(token, "sendMessage",
-                new() { ["chat_id"] = long.Parse(chat, System.Globalization.CultureInfo.InvariantCulture), ["text"] = text }, EffectiveProxy(config), ct);
+                new() { ["chat_id"] = long.Parse(chat, System.Globalization.CultureInfo.InvariantCulture), ["text"] = text }, EffectiveProxy(config), send.Token);
             return result is JsonObject message && NotificationInput.Positive(message, "message_id", long.MaxValue) > 0
-                ? "accepted" : "delivery_unknown";
+                ? new("accepted") : new("delivery_unknown");
         }
-        catch (Exception) { return attempted ? "delivery_unknown" : "denied"; }
+        catch (Exception error)
+        {
+            if (!attempted) return new("denied");
+            var unavailable = error switch
+            {
+                NotificationException ex => ex.Code is "telegram_setup_network" or "telegram_setup_timeout"
+                    or "telegram_setup_tls" or "telegram_setup_provider_unavailable" or "telegram_setup_unavailable",
+                HttpRequestException { StatusCode: >= System.Net.HttpStatusCode.BadRequest and < System.Net.HttpStatusCode.InternalServerError } => false,
+                _ => true
+            };
+            return new("delivery_unknown", unavailable ? "telegram_unavailable" : null);
+        }
     }
 
     public static string Token(JsonObject body)
@@ -212,9 +237,11 @@ public sealed class NotificationSetupService(INotificationSetupFiles files, INot
             if (action == "weekly_binding")
             {
                 NotificationInput.Keys(body, "action", "user_id");
-                var binding = weeklyFence is not null && PersonalChat(config, user) is { } chat
-                    ? TelegramWeeklyBinding.Match(WeeklyBindings(), user, chat, generation) : null;
-                return new JsonObject { ["binding_revision"] = binding?.ToString("D") };
+                var (revision, cause) = weeklyFence is not null && PersonalChat(config, user) is { } chat
+                    ? WeeklyRevision(user, chat, generation) : (null, null);
+                var response = new JsonObject { ["binding_revision"] = revision?.ToString("D") };
+                if (cause is not null) response["cause"] = cause;
+                return response;
             }
             if (action is "weekly_begin" or "weekly_confirm" or "weekly_revoke")
             {

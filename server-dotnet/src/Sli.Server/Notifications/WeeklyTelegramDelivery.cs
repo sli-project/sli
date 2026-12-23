@@ -6,7 +6,7 @@ namespace Sli.Server.Notifications;
 internal sealed class WeeklyTelegramDelivery(WeeklyTelegramStore store, WeeklyTelegramAuthorization authority,
     IWeeklyTelegramBinding bindings, TimeProvider clock)
 {
-    internal async Task<bool> ProcessAsync(CancellationToken ct)
+    internal async Task<bool> ProcessAsync(CancellationToken ct, Action<string>? fail = null)
     {
         var claim = await store.ClaimAsync(ct);
         if (claim.Job is not { } job) return claim.Consumed;
@@ -17,7 +17,7 @@ internal sealed class WeeklyTelegramDelivery(WeeklyTelegramStore store, WeeklyTe
             await store.DeliverAsync(job, _ => Task.FromResult("unavailable"), deadline.Token);
             return true;
         }
-        await using var lease = await bindings.HoldAsync(job.Schedule.Owner, deadline.Token);
+        await using var lease = await bindings.HoldAsync(job.Schedule.Owner, deadline.Token, fail);
         await store.DeliverAsync(job, async token =>
         {
             if (lease?.Revision != job.Schedule.BindingRevision) return "denied";
@@ -25,8 +25,10 @@ internal sealed class WeeklyTelegramDelivery(WeeklyTelegramStore store, WeeklyTe
             try { summary = WeeklyTelegramSummary.Load(job.Payload); }
             catch (Exception error) when (error is FormatException or JsonException) { return "denied"; }
             var access = await authority.ReadAsync(job.Schedule.Owner, job.Schedule.Input.Domain, deadline.Token);
-            return (access.Sections & summary.Sections) != summary.Sections ? "denied"
-                : await lease!.SendAsync(WeeklyTelegramWire.Encode(job), deadline.Token);
+            if ((access.Sections & summary.Sections) != summary.Sections) return "denied";
+            var result = await lease!.SendAsync(WeeklyTelegramWire.Encode(job), deadline.Token);
+            if (result.Cause is { } cause) fail?.Invoke(cause);
+            return result.Status;
         }, deadline.Token);
         return true;
     }
