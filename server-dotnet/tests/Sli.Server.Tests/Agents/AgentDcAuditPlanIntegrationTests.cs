@@ -24,6 +24,85 @@ namespace Sli.Server.Tests.Agents;
 
 public sealed class AgentDcAuditPlanIntegrationTests
 {
+    public static TheoryData<string, bool, string, bool> DcPolicyCases()
+    {
+        var cases = new TheoryData<string, bool, string, bool>();
+        foreach (var owner in new[] { "none", "sufficient", "insufficient" })
+        foreach (bool files in new[] { false, true })
+        foreach (var local in new[] { "enabled", "disabled", "ignored" })
+        foreach (bool v2 in new[] { false, true })
+            cases.Add(owner, files, local, v2);
+        return cases;
+    }
+
+    [Theory]
+    [MemberData(nameof(DcPolicyCases))]
+    public void Dc_policy_masks_round_trip(string owner, bool files, string local, bool v2)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var id = Guid.NewGuid().ToString();
+        var policy = new JsonObject { ["manage_windows_audit"] = true, ["audit_powershell_modules"] = true,
+            ["dc_audit_groups"] = new JsonArray("policy_changes", "processes", DcAuditPlan.Shares, "powershell") };
+        var control = CollectionControl.Parse(policy);
+        policy[AgentDcAuditConsent.RegistrationKey] = id;
+        var agent = JsonSerializer.SerializeToNode(new {
+            id, machine_role = "domain_controller", policy_revision = 3L, collection_policy = policy,
+            rights_probe = new JsonObject { ["dc_audit_client_v1"] = true, [WorkstationAuditPlan.AdminCapability] = true },
+            assigned_modules = new[] { new { module_id = AdDcModule.ModuleId, enabled = true, config = new { } } }
+        })!.AsObject();
+        string GuidFor(string suffix) => $"0cce{suffix}-69ae-11d9-bed3-505054503030";
+        var assignment = new AgentPolicy(3, control, [], new JsonObject(), null, null) {
+            WindowsAuditV2 = v2,
+            FileAuditMasks = files ? new[] { "9215", "921d", "9224", "922f", "9244" }
+                .ToDictionary(GuidFor, suffix => suffix == "922f" ? 1 : 3) : new Dictionary<string, int>()
+        };
+        var api = new ObservedWindows { IgnoreWrite = local == "ignored" };
+        // Matching audit.csv GUIDs from the two LAB policies, including both shared rows.
+        if (owner != "none")
+        {
+            foreach (var suffix in new[] { "921d", "9224", "9244", "922f", "9215", "9211", "9230", "9231" })
+                api.Policies[GuidFor(suffix)] = suffix is "922f" or "9215"
+                    ? "LAB-Audit; SLI LAB-DC01 Audit" : "SLI LAB-DC01 Audit";
+            api.Set(api.Policies.Keys.ToDictionary(guid => guid, _ => 3));
+            if (owner == "insufficient") api.Set(new Dictionary<string, int> { [GuidFor("922f")] = 2 });
+        }
+        if (local == "enabled")
+        {
+            api.Set(DcAuditPlan.Requirements(control.DcAuditGroups!).Where(r => !api.Policies.ContainsKey(r.Guid))
+                .ToDictionary(r => r.Guid, r => 3));
+            api.SetExisting(DcAuditPlan.ModuleLogging, 7);
+        }
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var manager = new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api);
+            var report = JsonNode.Parse(manager.Reconcile(assignment, now).ToJsonString())!.AsObject();
+            var audit = report["windows_audit"]!;
+            var saved = AgentWindowsAuditReport.Prepare(agent, report, now).State;
+            bool blocked = local == "ignored" || owner == "insufficient" || !v2 && owner != "none";
+            Assert.Equal(blocked ? "blocked" : "applied", saved["management_state"]!.ToString());
+            Assert.Equal(v2, audit["windows_audit_v2"] is not null);
+            var family = saved["families"]!["domain_controller"]!;
+            Assert.True(JsonNode.DeepEquals(audit["families"]!["domain_controller"], family));
+            Assert.Equal(owner == "none" ? "ok" : "managed_by_gpo", family["state"]!.ToString());
+            foreach (var row in family["required"]!.AsArray())
+            {
+                var name = api.Policies.GetValueOrDefault(row!["guid"]!.ToString());
+                Assert.Equal(name, row["policy_name"]?.ToString());
+                Assert.Equal(name is null ? "ok" : "managed_by_gpo", row["state"]!.ToString());
+            }
+            var module = saved["dc_settings"]!.AsArray().Single(r => r!["name"]!.ToString() == DcAuditPlan.ModuleLogging)!;
+            Assert.Equal(local == "ignored" ? "conflict" : "ok", module["state"]!.ToString());
+            Assert.Equal(v2 && local == "ignored" ? "write" : null, module["failure"]?["reason"]?.ToString());
+            if (owner == "insufficient" && local != "ignored")
+            {
+                audit["management_state"] = "applied";
+                Assert.Throws<AgentControlException>(() => AgentWindowsAuditReport.Prepare(agent, report, now));
+            }
+        }
+        finally { directory.Delete(true); }
+    }
+
     [Theory]
     [InlineData("domain_controller")]
     [InlineData(null)]
@@ -1275,9 +1354,14 @@ public sealed class AgentDcAuditPlanIntegrationTests
         public int? CommandLine { get; set; }
         public string Ownership() => "ok";
         public string? InheritedAuditGuid { get; set; }
-        public string Ownership(IReadOnlyCollection<string> guids) => InheritedAuditGuid is string guid && guids.Contains(guid) ? "managed_by_gpo" : "ok";
-        public IReadOnlyDictionary<string, string> PolicyNames(IReadOnlyCollection<string> guids) =>
-            InheritedAuditGuid is string guid && guids.Contains(guid) ? new Dictionary<string, string> { [guid] = "Synthetic inherited policy" } : new Dictionary<string, string>();
+        public Dictionary<string, string> Policies { get; } = [];
+        public string Ownership(IReadOnlyCollection<string> guids) => PolicyNames(guids).Count > 0 ? "managed_by_gpo" : "ok";
+        public IReadOnlyDictionary<string, string> PolicyNames(IReadOnlyCollection<string> guids)
+        {
+            var names = Policies.Where(pair => guids.Contains(pair.Key)).ToDictionary();
+            if (InheritedAuditGuid is string guid && guids.Contains(guid)) names[guid] = "Synthetic inherited policy";
+            return names;
+        }
         public string CommandLineOwnership() => "ok";
         public string? Gpo { get; set; }
         public int? SettingOwnershipError { get; set; }

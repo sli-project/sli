@@ -201,6 +201,8 @@ public static class AgentWindowsAuditReport
                     bool satisfied=((spec.Mask&1)==0||row["actual_success"]?.GetValue<bool>()==true)&&((spec.Mask&2)==0||row["actual_failure"]?.GetValue<bool>()==true);
                     bool root=spec.Name==WindowsAuditManager.DomainRootRequirement.Name;
                     if(rowState is not("ok" or "missing" or "managed_by_gpo" or "unknown" or "restored")
+                        || management == "applied" && !extraDcGuids.Contains(spec.Guid)
+                            && (rowState is not ("ok" or "managed_by_gpo") || !satisfied)
                         ||rowState=="restored"&&(!root||satisfied||row["actual_success"] is null)
                         ||root&&(rowState=="managed_by_gpo"||row["policy_name"] is not null||row["actual_failure"]?.GetValue<bool>()==true)
                         ||rowState=="ok"&&!satisfied||rowState=="missing"&&(satisfied||row["actual_success"] is null)
@@ -232,10 +234,8 @@ public static class AgentWindowsAuditReport
                     || Truthy(policy[WorkstationAuditPlan.CommandLineKey]) && active.Contains("processes") && value["command_line_enabled"]?.GetValue<bool>() != true)
                     throw Invalid();
             }
-            else if (normalized.Any(p => AgentDiagnosticRules.Text(p.Value!["state"]) != "ok"
-                    && !(p.Key == "domain_controller" && extraDcGuids.Length > 0
-                        && p.Value["required"]!.AsArray().Where(row => !extraDcGuids.Contains(row?["guid"]?.ToString()))
-                            .All(row => AgentDiagnosticRules.Text(row?["state"]) == "ok"))
+            // DC requirements were checked individually because ownership is independent of coverage.
+            else if (normalized.Any(p => p.Key != "domain_controller" && AgentDiagnosticRules.Text(p.Value!["state"]) != "ok"
                     && !((p.Key == "protection" && wsIntegrity.Length > 0
                             && AgentDiagnosticRules.Text(p.Value!["state"]) == "missing"
                           || p.Key == WorkstationSessions.Family && sessionObservation)

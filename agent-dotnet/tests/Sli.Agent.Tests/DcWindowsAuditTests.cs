@@ -1201,22 +1201,40 @@ public sealed class DcWindowsAuditTests : IDisposable
         Assert.Empty(_api.Writes);
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Ignored_writes_and_external_drift_do_not_trigger_forced_reapplication(bool ignored)
+    [Fact]
+    public void Ignored_setting_write_retries_after_restart_until_verified()
     {
-        _api.IgnoreWrites = ignored;
         var control = Profile("powershell") with { AuditPowershellScriptBlock = true };
-        var first = Row(Run(control, v2: true), DcAuditPlan.ScriptBlock);
-        if (ignored)
+        var policy = new AgentPolicy(3, control, [], new JsonObject(), null, null) { WindowsAuditV2 = true };
+        for (int pass = 1; pass <= 4; pass++)
         {
-            Assert.Equal("conflict", first["state"]!.ToString());
-            var failure = Assert.IsType<JsonObject>(first["failure"]);
+            _api.IgnoreWrites = pass < 4;
+            var now = Helpers.Now.AddMinutes(pass);
+            var report = new WindowsAuditManager(_directory, new PhysicalDurableFiles(), _api)
+                .Reconcile(policy, now)["windows_audit"]!.AsObject();
+            var row = Row(report, DcAuditPlan.ScriptBlock);
+            Assert.Equal(pass, _api.Writes.Count);
+            Assert.Equal(pass < 4 ? "blocked" : "applied", report["management_state"]!.ToString());
+            if (pass == 4)
+            {
+                Assert.Equal("ok", row["state"]!.ToString());
+                Assert.Null(row["failure"]);
+                continue;
+            }
+            Assert.Equal("conflict", row["state"]!.ToString());
+            var failure = Assert.IsType<JsonObject>(row["failure"]);
             Assert.Equal("write", failure["reason"]!.ToString());
+            Assert.Equal(now, DateTimeOffset.Parse(failure["observed_at"]!.ToString()));
             Assert.False(failure.ContainsKey("native_code"));
         }
-        else _api.Settings[DcAuditPlan.ScriptBlock] = 0;
+    }
+
+    [Fact]
+    public void External_drift_does_not_trigger_forced_reapplication()
+    {
+        var control = Profile("powershell") with { AuditPowershellScriptBlock = true };
+        Run(control, v2: true);
+        _api.Settings[DcAuditPlan.ScriptBlock] = 0;
         var report = Run(control);
         Assert.Equal("conflict", Row(report,DcAuditPlan.ScriptBlock)["state"]!.ToString());
         Assert.Equal("blocked", report["management_state"]!.ToString());

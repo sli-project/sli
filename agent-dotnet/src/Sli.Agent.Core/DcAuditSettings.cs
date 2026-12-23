@@ -319,12 +319,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             bool sameScope = api.DcSettingIdentity(name) == scope;
             if (verified != target || !sameScope)
             {
-                // An ignored restore leaves our exact value in place. Retry from the
-                // durable restoring phase, but never retry across drift or identity changes.
+                // Keep the durable pending/restoring phase only for an unchanged value and identity.
                 if (sameScope && verified == current)
                 {
                     Failure(row, "write", null);
-                    if (!selected) return "conflict";
+                    return "conflict";
                 }
                 saved["phase"] = "conflict";
                 Save(state);

@@ -444,10 +444,12 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                             state["command_line"] = null;
                             Save(state);
                         }
-                        bool blocked = conflict || (workstationProfile is null
-                            ? auditTargets.Any(item => policyGuids.Contains(item.Guid)
-                                && (actual[item.Guid] & item.Mask) != item.Mask)
-                            : policyGuids.Any(needed.ContainsKey));
+                        bool blocked = conflict || (workstationProfile is not null
+                            ? policyGuids.Any(needed.ContainsKey)
+                            : !policy.WindowsAuditV2
+                                ? policyGuids.Any(guid => firewallObservations.All(item => item.Guid != guid))
+                                : auditTargets.Any(item => policyGuids.Contains(item.Guid)
+                                    && (actual[item.Guid] & item.Mask) != item.Mask));
                         management = blocked ? "blocked" : controlled ? "applied" : hadPrevious ? "restored" : "disabled";
                     }
                 }
