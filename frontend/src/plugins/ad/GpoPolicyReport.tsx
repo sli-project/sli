@@ -5,6 +5,7 @@ import { Button, DataTable, DetailDrawer, FilterChip, FlagshipCard, ReportLayout
 import { formatNumber } from "../../shared/format";
 import { Icon } from "../../design-system/Icon";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
+import { browserTimeZone } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
 import "../../design-system/split-report.css";
 import { t } from "../../i18n";
@@ -208,7 +209,7 @@ function PolicyInventory({ definition, domain, initial }: { definition: GpoDefin
   exportParams.set("view", view);
   exportParams.set("sort", sortKeys[sort]);
   exportParams.set("direction", direction);
-  if (timeZone) exportParams.set("tz", timeZone === "browser" ? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC") : timeZone);
+  if (timeZone) exportParams.set("tz", timeZone === "browser" ? (browserTimeZone() || "UTC") : timeZone);
   if (search.trim()) exportParams.set("q", search.trim());
   const refresh = () => { void active.refetch(); if (tab === "gpos" && branches.isEnabled) void branches.refetch(); };
   const selected = rows.find((row) => row.guid === previewId && canOpen(row));

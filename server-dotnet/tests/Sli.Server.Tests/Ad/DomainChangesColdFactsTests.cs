@@ -379,7 +379,8 @@ public sealed partial class DomainChangesColdFactsTests
                 ReportScope.All, [7L], "export", _ => true, [exportGrant]), ct);
         Assert.Equal(500L, export.Rows);
         Assert.True(export.Truncated);
-        Assert.StartsWith("# has_more=true", export.Body);
+        Assert.StartsWith("ID события;Код события;Категория;Время;", export.Body);
+        Assert.DoesNotContain("# has_more=", export.Body);
         Assert.Equal(500, export.Body.Split('\n').Count(row => row.StartsWith('8')));
 
         await PostCollectionPostgres.Sql(db, """
