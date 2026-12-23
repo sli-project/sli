@@ -19,7 +19,7 @@ public sealed class OperationsJobs(Sli.Server.Legacy.LegacyJobStore? legacy = nu
 
 public sealed partial class OperationsService(IOperationsQueries queries, OperationsFiles files, OperationsCatalog catalog, OperationsJobs jobs, TimeProvider clock,
     ILogger<OperationsService>? logger = null, Sli.Server.Agents.Ingress.AgentInboxLimits? inboxLimits = null,
-    Sli.Server.InstallationSetup.InstallationService? settings = null)
+    Sli.Server.InstallationSetup.InstallationService? settings = null, Notifications.WeeklyTelegramHealth? weekly = null)
 {
     DateTimeOffset Now => clock.GetUtcNow();
     string Generated => Stamp(Now);
@@ -39,7 +39,7 @@ public sealed partial class OperationsService(IOperationsQueries queries, Operat
                 }
                 if (view is not null && view.SequenceEqual(["workers"])) return new JsonObject {
                     ["api_version"] = "v1", ["generated_at_utc"] = Generated,
-                    ["workers"] = await WorkersAsync(ct, includeQueues: false), ["read_only"] = true };
+                    ["workers"] = await WorkersAsync(ct, includeQueues: false, includeWeekly: true), ["read_only"] = true };
                 if (view is not null && view.SequenceEqual(["storage-growth"])) return await LifecycleAsync(48, ct, storageView: true);
                 return await OverviewAsync(view is not null && view.SequenceEqual(["readiness"]), ct);
             case "/api/v1/operations/administrative-activity": return await JournalAsync(query, ct);

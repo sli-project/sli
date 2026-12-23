@@ -35,6 +35,16 @@ internal sealed class WeeklyTelegramStore(IPostgresConnectionFactory database)
         return await command.ExecuteScalarAsync(ct) is true;
     }
 
+    internal async Task<bool> HasWorkAsync(CancellationToken ct)
+    {
+        await using var db = await database.OpenAsync(ct);
+        await using var command = Command(db, null, """
+            select exists(select 1 from public.weekly_telegram_schedules where enabled)
+                or exists(select 1 from public.weekly_telegram_jobs where state in ('pending','sending'))
+            """);
+        return await command.ExecuteScalarAsync(ct) is true;
+    }
+
     internal async Task<WeeklyTelegramSchedule?> GetAsync(long owner, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);

@@ -18,7 +18,7 @@ internal static partial class PasswordAttacks
         return status is 0xc0000064 or 0xc000006a;
     }
 
-    private static string StationKey(long domain, string station) =>
+    internal static string StationKey(long domain, string station) =>
         D.Hash(new JsonArray("ntlm", domain, UnicodeCaseFold.Fold(station)));
 
     private static bool Ongoing(Episode? prior, DateTimeOffset latest) =>
@@ -30,10 +30,9 @@ internal static partial class PasswordAttacks
     private static bool Continues(SprayContinuity? opening, DateTimeOffset earliest) =>
         opening is not null && earliest - opening.LastFailure <= SlowWindow;
 
-    internal static async Task<bool> WarmNtlm(IDetectionSql sql, PasswordScope scope, PasswordThresholdPolicy policy,
-        List<DetectionRow> rows, IReadOnlySet<long> fresh, IReadOnlyDictionary<string, Episode> active,
-        long end, bool live, CancellationToken ct, JsonObject? progress = null, DateTimeOffset passAt = default,
-        IReadOnlyDictionary<string, SprayContinuity>? openings = null)
+    internal static JsonArray NtlmWindows(PasswordThresholdPolicy policy, List<DetectionRow> rows,
+        IReadOnlySet<long> fresh, IReadOnlyDictionary<string, Episode> active,
+        IReadOnlyDictionary<string, SprayContinuity>? openings = null, bool fastOnly = false)
     {
         var windows = new JsonArray();
         foreach (var group in rows.Where(r => r.EventId == 4776 && Station(r) is not null)
@@ -49,7 +48,7 @@ internal static partial class PasswordAttacks
             var failures = group.Where(IsNtlmSprayFailure).ToArray();
             string entity = StationKey(group.Key.Domain, group.Key.Host);
             active.TryGetValue(entity, out var current);
-            if (Ongoing(current, added.Max(r => r.At)))
+            if (Ongoing(current, EarliestFailure(added) ?? added.Max(r => r.At)))
             {
                 // A later success needs one native failure, not a replay of a busy workstation's day.
                 if (current!.Successful) continue;
@@ -68,12 +67,25 @@ internal static partial class PasswordAttacks
                     var lo = earliest - SlowWindow;
                     window["lo"] = D.Stamp(opening!.First < lo ? opening.First : lo);
                 }
-                else if (failures[^1].At - failures[0].At <= TimeSpan.FromSeconds(policy.WindowSeconds) &&
-                    failures.Select(r => TargetName(r.Get("TargetUserName"))).OfType<string>()
-                        .Select(UnicodeCaseFold.Fold).Distinct().Take(policy.SprayAccounts).Count() >= policy.SprayAccounts) continue;
+                else if (QualifyingFailures(failures.Select(r => Normalize(r, 0, fresh)).OfType<Event>()
+                    .OrderBy(e => e.Row.At).ThenBy(e => e.Id).ToArray(), policy, fastOnly).Length > 0)
+                {
+                    if (!fastOnly) continue;
+                    // The fast pass publishes now. Only history can rule out an earlier start.
+                    window["prefix"] = true;
+                }
             }
             windows.Add(window);
         }
+        return windows;
+    }
+
+    internal static async Task<bool> WarmNtlm(IDetectionSql sql, PasswordScope scope, PasswordThresholdPolicy policy,
+        List<DetectionRow> rows, IReadOnlySet<long> fresh, IReadOnlyDictionary<string, Episode> active,
+        long end, bool live, CancellationToken ct, JsonObject? progress = null, DateTimeOffset passAt = default,
+        IReadOnlyDictionary<string, SprayContinuity>? openings = null, Action<string>? journal = null)
+    {
+        var windows = progress?["plan"]?["windows"]?.AsArray() ?? NtlmWindows(policy, rows, fresh, active, openings);
         if (windows.Count == 0) return true;
         var known = rows.Select(r => r.Ref.NativeId).ToHashSet();
         void Append(List<JsonObject> history)
@@ -110,7 +122,9 @@ internal static partial class PasswordAttacks
         }
 
         // Resume only an identical set of windows, witnesses, fresh IDs and binding.
-        var hash = D.Hash(new JsonArray(progress["binding"].Copy(), end, windows, D.Array(fresh.Order(), id => JsonValue.Create(id))));
+        bool independent = progress["plan"] is not null;
+        var hash = independent ? D.Hash(progress["plan"]!) :
+            D.Hash(new JsonArray(progress["binding"].Copy(), end, windows, D.Array(fresh.Order(), id => JsonValue.Create(id))));
         int saved = progress.Text("plan_hash") == hash ? progress["page"]!.GetValue<int>() : 0;
         JsonNode resume = saved == 0 ? new JsonArray() : progress["resume"]!;
         var pages = new List<JsonObject>();
@@ -127,7 +141,7 @@ internal static partial class PasswordAttacks
 
             // Undo deferred changes as well as any tentative pass state. Only
             // the narrow page keys survive this commit. The lane lock predates it.
-            await sql.Execute("rollback to savepoint ntlm_pass", ct);
+            if (!independent) await sql.Execute("rollback to savepoint ntlm_pass", ct);
             foreach (var full in pages)
                 await sql.Execute("select public.ntlm_stage702(@scope,@live,@page,@hash,@at,@data)", ct,
                     ("scope", scope.Document), ("live", live), ("page", ++saved), ("hash", hash), ("at", passAt), ("data", full));
@@ -145,7 +159,8 @@ internal static partial class PasswordAttacks
             {
                 // Retention or a changed binding invalidated the saved keys.
                 // Retry from the unchanged checkpoint instead of publishing a partial set.
-                await sql.Execute("rollback to savepoint ntlm_pass", ct);
+                if (!independent) await sql.Execute("rollback to savepoint ntlm_pass", ct);
+                if (independent) (journal ?? Console.Error.WriteLine)("ntlm_history_restart:retention");
                 await ClearNtlmPages(sql, scope, live, ct);
                 return false;
             }
@@ -160,12 +175,13 @@ internal static partial class PasswordAttacks
 
     // The slow rule uses the same distinct-account threshold. An account at
     // the brute-force threshold no longer contributes to the slow quorum.
-    private static Event[] QualifyingFailures(Event[] failures, PasswordThresholdPolicy policy)
+    private static Event[] QualifyingFailures(Event[] failures, PasswordThresholdPolicy policy, bool fastOnly = false)
     {
         var fast = new Dictionary<string, int>();
         var slow = new Dictionary<string, int>();
         var span = TimeSpan.FromSeconds(policy.WindowSeconds);
         int recent = 0, start = 0, eligible = 0;
+        bool earlierQuorum = false;
         for (int i = 0; i < failures.Length; i++)
         {
             var e = failures[i];
@@ -185,8 +201,13 @@ internal static partial class PasswordAttacks
             int attempts = slow[e.Account] = slow.GetValueOrDefault(e.Account) + 1;
             if (attempts == 1) eligible++;
             if (attempts == policy.BruteAttempts) eligible--;
-            if (fast.Count >= policy.SprayAccounts) return failures[recent..];
-            if (eligible >= policy.SprayAccounts)
+            if (fast.Count >= policy.SprayAccounts)
+            {
+                // Replay only a proven earlier quorum, with the account cap at that instant.
+                return earlierQuorum ? QualifyingFailures(failures, policy) : failures[recent..];
+            }
+            earlierQuorum |= eligible >= policy.SprayAccounts;
+            if (!fastOnly && eligible >= policy.SprayAccounts)
                 return failures[start..].Where((f, index) => start + index > i || slow[f.Account] < policy.BruteAttempts).ToArray();
         }
         return [];
@@ -194,7 +215,7 @@ internal static partial class PasswordAttacks
 
     private static IEnumerable<JsonObject> EvaluateNtlm(PasswordScope scope, PasswordThresholdPolicy policy, Event[] events,
         IReadOnlyDictionary<string, Episode> active, DateTimeOffset now, List<JsonObject> ipSignals,
-        Action<JsonObject, JsonObject>? saveState, IReadOnlyDictionary<string, SprayContinuity>? openings)
+        Action<JsonObject, JsonObject>? saveState, IReadOnlyDictionary<string, SprayContinuity>? openings, bool fastOnly, IReadOnlySet<string>? prefixStations)
     {
         var span = TimeSpan.FromSeconds(policy.WindowSeconds);
         var byHost = events.Where(e => e.DomainId > 0 && e.Row.EventId is 4776 or 4625 && Station(e.Row) is not null)
@@ -233,10 +254,17 @@ internal static partial class PasswordAttacks
                     failures = failures.Where(e => e.Row.At > lastKnown).ToArray();
                 }
             }
-            var counted = episode is null ? QualifyingFailures(failures, policy)
+            // This ticket's fresh rows were already published by the fast lane.
+            // Extend the same episode strictly before its current first failure.
+            bool prefix = prefixStations?.Contains(entity) == true;
+            // A paired IP finding owns the proof when no station episode was opened.
+            if (prefix && episode is null) continue;
+            var counted = prefix ? QualifyingFailures(failures, policy).TakeWhile(e => e.Row.At < episode!.First).ToArray()
+                : episode is null ? QualifyingFailures(failures, policy, fastOnly)
                 : failures.Where(e => e.New && e.Row.At >= episode.First).ToArray();
             if (episode is null && counted.Length == 0) continue;
-            var first = episode?.First ?? counted[0].Row.At;
+            if (prefix && counted.Length == 0) continue;
+            var first = prefix ? counted[0].Row.At : episode?.First ?? counted[0].Row.At;
             var lastFailure = Max(episode?.LastFailure ?? first, counted.LastOrDefault()?.Row.At ?? first);
             // A 4625 between sparse failures is unrelated unless close to an actual validation.
             var times = failures.Select(e => e.Row.At).ToArray();
@@ -264,14 +292,14 @@ internal static partial class PasswordAttacks
             {
                 string account = UnicodeCaseFold.Fold(e.Name);
                 members[account] = members.TryGetValue(account, out var previous)
-                    ? (previous.Name, previous.Count + 1, previous.First) : (e.Name, 1, e.Row.At);
+                    ? (previous.Name, previous.Count + 1, e.Row.At < previous.First ? e.Row.At : previous.First) : (e.Name, 1, e.Row.At);
             }
             var witnessByName = failures.Where(e => e.Row.At >= first).DistinctBy(e => e.Account).ToDictionary(e => e.Account);
             var success = checks.FirstOrDefault(e => D.Number(e.Row.Fields?["Status"]) == 0 &&
                 members.ContainsKey(UnicodeCaseFold.Fold(e.Name)) && witnessByName.TryGetValue(e.Account, out var failed) &&
                 e.Row.At > failed.Row.At && e.Row.At - failed.Row.At <= SlowWindow && (e.New || failed.New));
             var link = links.FirstOrDefault(e => e.Address == source);
-            if (!counted.Any(e => e.New) && success is null && link?.New != true) continue;
+            if (!prefix && !counted.Any(e => e.New) && success is null && link?.New != true) continue;
             var proof = new List<DetectionRef>();
             if (success is not null)
             {
@@ -303,7 +331,22 @@ internal static partial class PasswordAttacks
                     covered["evidence_refs"] = D.Array(combined.OrderBy(r => r.SortKey, StringComparer.Ordinal), r => r.Document);
                     continue;
                 }
-                if (episode is null && active.TryGetValue(D.Hash(JsonValue.Create(source)), out var ip) && ip.ClosedAt is null && Overlaps(ip.Facts)) continue;
+                if (episode is null && active.TryGetValue(D.Hash(JsonValue.Create(source)), out var ip) &&
+                    ip.ClosedAt is null && Overlaps(ip.Facts))
+                {
+                    // The address was already published. Keep its identity and counters,
+                    // but submit the new validation proof for the same finding.
+                    var ipFacts = ip.Facts.DeepClone().AsObject();
+                    foreach (string field in new[] { "account_members", "account_attempts", "account_first_seen" })
+                        if (ipFacts[field] is JsonArray values && values.Count > 256)
+                            ipFacts[field] = D.Array(values.Take(256), value => value.Copy());
+                    var enriched = DetectionSignal.Create(Spray, "threshold", D.Text(Execution(scope, Spray, policy)["rule_sha256"]),
+                        D.Hash(JsonValue.Create(source)), ip.Key, proof.Distinct().Take(50), ip.Last, now, "high",
+                        "password_threshold_context", new() { ["policy"] = policy.Document, ["facts"] = ipFacts });
+                    saveState?.Invoke(enriched, ip.Facts);
+                    yield return enriched;
+                    continue;
+                }
             }
 
             bool succeeded = success is not null || episode?.Successful == true;
