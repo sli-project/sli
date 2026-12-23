@@ -138,7 +138,7 @@ internal static partial class PasswordAttacks
         bool prioritizeLive = false, bool excludeUnknown = true,
         IReadOnlyDictionary<string, SprayContinuity>? continuity = null, IReadOnlySet<long>? freshIds = null,
         Action<JsonObject>? publishSuccess = null, Action<JsonObject, JsonObject>? saveState = null,
-        IReadOnlyDictionary<string, SprayContinuity>? openings = null)
+        IReadOnlyDictionary<string, SprayContinuity>? openings = null, bool fastNtlm = false, IReadOnlySet<string>? prefixStations = null)
     {
         bool spray = rule == Spray;
         var events = rows.Where(row => !spray || row.EventId != 4776 || Station(row) is not null)
@@ -147,7 +147,7 @@ internal static partial class PasswordAttacks
         var signals = EvaluateAddresses(scope, rule, policy, events, active, now, prioritizeLive, excludeUnknown, continuity, publishSuccess, saveState);
         if (!spray || !events.Any(e => e.Row.EventId == 4776))
             return signals;
-        return EvaluateNtlm(scope, policy, events, active, now, signals.ToList(), saveState, openings);
+        return EvaluateNtlm(scope, policy, events, active, now, signals.ToList(), saveState, openings, fastNtlm, prefixStations);
     }
 
     // A signal is limited to 512 KiB, and an address can try tens of thousands of names.

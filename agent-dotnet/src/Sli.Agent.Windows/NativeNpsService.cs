@@ -13,14 +13,14 @@ public static class NativeNpsService
 [SupportedOSPlatform("windows")]
 internal static class NativeServiceState
 {
-    internal static string Query(string name)
+    internal static string Query(string name, bool distinguishPending = false)
     {
         using var manager = OpenSCManagerW(null, null, 1); // SC_MANAGER_CONNECT
         if (manager.IsInvalid) return "unknown";
         using var service = OpenServiceW(manager, name, 4); // SERVICE_QUERY_STATUS
         if (service.IsInvalid) return Marshal.GetLastWin32Error() == 1060 ? "missing" : "unknown";
         if (!QueryServiceStatus(service, out var status)) return "unknown";
-        return status.CurrentState == 4 ? "running" : "stopped";
+        return status.CurrentState == 4 ? "running" : status.CurrentState == 1 || !distinguishPending ? "stopped" : "unknown";
     }
 
     private sealed class ServiceHandle : SafeHandleZeroOrMinusOneIsInvalid

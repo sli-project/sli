@@ -12,6 +12,27 @@ import type {
   WorkstationControlsDto,
 } from "./controls-types";
 
+export function firewallDetails(row: FleetPostureRow): string {
+  const state = (value: boolean | null | undefined) => value === true
+    ? t("workstations.flagship.drawer.state_on")
+    : value === false ? t("workstations.flagship.drawer.state_off") : t("workstations.flagship.drawer.state_unknown");
+  const parts: string[] = [];
+  if (row.firewall_profiles) {
+    for (const [name, bit, label] of [
+      ["domain", 1, t("workstations.flagship.firewall.domain")],
+      ["private", 2, t("workstations.flagship.firewall.private")],
+      ["public", 4, t("workstations.flagship.firewall.public")],
+    ] as const) {
+      const active = (row.firewall_active_profiles ?? 0) & bit;
+      const marker = active ? " (" + t("workstations.flagship.threats.status_active") + ")" : "";
+      parts.push(label + marker + " " + state(row.firewall_profiles[name]));
+    }
+  }
+  if (row.firewall_profiles || row.firewall_service_running != null)
+    parts.push(t("workstations.flagship.firewall.service") + " " + state(row.firewall_service_running));
+  return parts.join(" · ");
+}
+
 const SEVERITY_RANK: Record<PostureSeverity, number> = {
   critical: 4,
   high: 3,
@@ -259,7 +280,7 @@ export function stationRemediationPowerShell(row: FleetPostureRow): string {
     return `Invoke-Command -ComputerName ${host} { Get-BitLockerVolume | Select-Object MountPoint, VolumeStatus, ProtectionStatus }`;
   }
   if (row.fw === "off" || row.fw === "conflict") {
-    return `Invoke-Command -ComputerName ${host} { Get-NetFirewallProfile | Select-Object Name, Enabled }`;
+    return `Invoke-Command -ComputerName ${host} { Get-NetFirewallProfile -PolicyStore ActiveStore | Select-Object Name, Enabled }`;
   }
   return `Invoke-Command -ComputerName ${host} { Get-ComputerInfo | Select-Object CsName, OsName, OsVersion }`;
 }

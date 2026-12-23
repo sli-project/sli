@@ -676,6 +676,12 @@ export const ru = {
   "systemStatus.lastData": "Последние данные",
   "systemStatus.state": "Состояние",
   "systemStatus.action": "Что сделать",
+  "systemStatus.weekly": "Недельная сводка в Telegram не отправляется",
+  "systemStatus.weekly.database": "Нет подключения к базе данных",
+  "systemStatus.weekly.botFile": "Нет доступа к файлу бота telegram-weekly-bindings.json",
+  "systemStatus.weekly.settings": "Неверные настройки недельной сводки",
+  "systemStatus.weekly.telegram": "Telegram не отвечает",
+  "systemStatus.weekly.failed": "Ошибка в SLI",
   "systemStatus.started": "Работает с",
   "systemStatus.serverCertificate": "Сертификат сервера",
   "systemStatus.serverCertificateExpiry": "до {date} ({days} дн.)",
@@ -2189,6 +2195,10 @@ export const ru = {
   "workstations.flagship.drawer.flag_on": "Вкл",
   "workstations.flagship.drawer.flag_off": "ВЫКЛ",
   "workstations.flagship.drawer.flag_unknown": "Не получено",
+  "workstations.flagship.firewall.domain": "Доменный",
+  "workstations.flagship.firewall.private": "Частный",
+  "workstations.flagship.firewall.public": "Общедоступный",
+  "workstations.flagship.firewall.service": "Служба",
   "workstations.flagship.drawer.state_on": "Вкл",
   "workstations.flagship.drawer.state_off": "Выкл",
   "workstations.flagship.drawer.state_conflict": "Конфликт",
@@ -12256,6 +12266,8 @@ export const ru = {
   "flagship.agents.availability": "Доступность и аудит",
   "flagship.agents.fleet": "Агенты и каналы событий",
   "flagship.agents.versions": "Версии агентов",
+  "screenError.title": "Экран не открылся",
+  "screenError.reload": "Обновить страницу",
 } as const;
 
 export const adRequirementExcerptTranslations: ReadonlyMap<string, string> = new Map([
