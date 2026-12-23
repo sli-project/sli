@@ -16,10 +16,14 @@ public sealed partial class FileAuditReportReader
         "select public.file_action_group_page466($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
     internal const string ActionSeriesSql =
         "select public.file_action_series488($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
+    internal const string FastActionPageSql =
+        "select public.file_action_fast_page750($1::jsonb,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data";
+    internal const string MassCandidatesSql =
+        "select public.file_mass_candidates750($1::jsonb,$2,$3,$4,$5::jsonb,$6) as data";
 
     private static async Task<JsonObject> ReadBurstScreenAsync(ISemanticSession session, ReportQueryContext context,
         string tab, JsonArray roots, DateTime from, DateTime to, JsonObject options, bool accessChecks, bool actionBatches,
-        bool scopedMassRows, CancellationToken ct)
+        bool scopedMassRows, bool fastActionPages, CancellationToken ct)
     {
         var scan = options.Copy();
         scan.Remove("at");
@@ -64,6 +68,11 @@ public sealed partial class FileAuditReportReader
                 cursor["id"] = next["id"]?.DeepClone();
             }
         }
+
+        if (fastActionPages && search is null && pathSearch is null
+            && (tab == "mass-operations" || pagedActions))
+            return await ReadFastBurstScreenAsync(session, context, tab, roots, rootPaths, from, to, options,
+                accessChecks, scopedMassRows, exactPath, nested, employee, operation, changes, ct);
 
         var actions = await Read(tab == "actions" && !pagedActions ? FileActionGroupsSql : LegacyActionGroupsSql, "actions",
             bulk: true, candidates: pagedActions || actionBatches && tab == "mass-operations");
@@ -130,6 +139,133 @@ public sealed partial class FileAuditReportReader
             }
         }
         if (search is null) await ResolveSubjectsAsync(session, context, Array(page["items"]), ct);
+        return page;
+    }
+
+    private static async Task<JsonObject> ReadFastBurstScreenAsync(ISemanticSession session, ReportQueryContext context,
+        string tab, JsonArray roots, IReadOnlyDictionary<string, string?> rootPaths, DateTime from, DateTime to,
+        JsonObject options, bool accessChecks, bool scopedMassRows, string? exactPath, bool nested, string? employee,
+        string? operation, bool changes, CancellationToken ct)
+    {
+        async Task<JsonObject> Query(string sql, string sourceTab, DateTime winFrom, DateTime winTo, string? path,
+            string? selectedOperation, JsonObject paging, int size)
+        {
+            var data = (await session.QueryAsync(sql, ct, roots, sourceTab, winFrom, winTo, path, nested,
+                employee, selectedOperation, paging, size))[0]!["data"]!.AsObject();
+            if (data["service_filter_version"]?.GetValue<int>() != 1)
+                throw new InvalidDataException("file_audit_report_version_invalid");
+            return data;
+        }
+
+        async Task<List<JsonObject>> ReadAll(string sql, string sourceTab, DateTime winFrom, DateTime winTo,
+            string? path, string? selectedOperation, JsonObject baseOptions, int batchSize)
+        {
+            var list = new List<JsonObject>();
+            var cursor = baseOptions.Copy();
+            cursor.Remove("at");
+            cursor.Remove("id");
+            while (true)
+            {
+                var response = await Query(sql, sourceTab, winFrom, winTo, path, selectedOperation, cursor, batchSize);
+                list.AddRange(Array(response["items"]).OfType<JsonObject>().Select(row => row.Copy()));
+                if (!response.Flag("has_more") || response["after"] is not JsonObject next) return list;
+                cursor["at"] = next["at"]?.DeepClone();
+                cursor["id"] = next["id"]?.DeepClone();
+            }
+        }
+
+        async Task<List<JsonObject>> ReadMassCandidates(DateTime winFrom, DateTime winTo, JsonObject baseOptions, int batchSize)
+        {
+            var list = new List<JsonObject>();
+            var cursor = baseOptions.Copy();
+            cursor.Remove("at");
+            cursor.Remove("id");
+            while (true)
+            {
+                var response = (await session.QueryAsync(MassCandidatesSql, ct, roots, winFrom, winTo,
+                    employee, cursor, batchSize))[0]!["data"]!.AsObject();
+                if (response["service_filter_version"]?.GetValue<int>() != 1)
+                    throw new InvalidDataException("file_audit_report_version_invalid");
+                list.AddRange(Array(response["items"]).OfType<JsonObject>().Select(row => row.Copy()));
+                if (!response.Flag("has_more") || response["after"] is not JsonObject next) return list;
+                cursor["at"] = next["at"]?.DeepClone();
+                cursor["id"] = next["id"]?.DeepClone();
+            }
+        }
+
+        var limit = context.Paging.Limit;
+        if (tab == "mass-operations")
+        {
+            var denseActions = await ReadMassCandidates(from, to, options, 4096);
+            var candidateRows = BuildBurstRows(denseActions, rootPaths);
+            var published = await ReadAll(scopedMassRows ? ScopedMassRowsSql : MassRowsSql, tab, from, to, null, null, options, 200);
+            var massFiltered = MassRows(candidateRows, published, denseActions)
+                .Where(row => MatchesActivity(row, operation, changes, exactPath, nested)).ToArray();
+            var massPage = BurstPage(massFiltered, options, limit);
+            await ResolveSubjectsAsync(session, context, Array(massPage["items"]), ct);
+            return massPage;
+        }
+
+        var regularOptions = options.Copy();
+        regularOptions["mode"] = "regular";
+        regularOptions["include_mutations"] = true;
+        var regularData = await Query(FastActionPageSql, "actions", from, to, exactPath, operation, regularOptions, limit);
+        var regularItems = Array(regularData["items"]).OfType<JsonObject>().Select(r => r.Copy()).ToList();
+
+        var burstRows = new List<JsonObject>();
+        var burstActionIds = new HashSet<string>(StringComparer.Ordinal);
+        if (!changes && operation is null or "write" or "rename" or "delete" or "delete_right"
+            && Text(regularData, "min_time_utc") is { } minStr && Text(regularData, "max_time_utc") is { } maxStr)
+        {
+            var winFrom = ParseTime(minStr).UtcDateTime.AddMinutes(-5);
+            var winTo = ParseTime(maxStr).UtcDateTime.AddMinutes(5);
+            if (winFrom < from) winFrom = from;
+            if (winTo > to) winTo = to;
+            if (winTo > winFrom)
+            {
+                var burstCandidates = await ReadMassCandidates(winFrom, winTo, options, 4096);
+                foreach (var row in BuildBurstRows(burstCandidates, rootPaths)
+                    .Where(row => Text(row, "record_unit") == FileBurstUnit)
+                    .Where(row => MatchesActivity(row, operation, changes, exactPath, nested)))
+                {
+                    burstRows.Add(row);
+                    foreach (var member in Array(row["member_actions"]))
+                        if (member?.GetValue<string>() is { } mid) burstActionIds.Add(mid);
+                }
+            }
+        }
+
+        if (burstActionIds.Count > 0)
+            regularItems.RemoveAll(row => Array(row["member_actions"]).Any(m => m?.GetValue<string>() is { } mid && burstActionIds.Contains(mid)));
+
+        JsonObject? checksData = null;
+        if (accessChecks && !changes && operation is null or "access_check")
+        {
+            var checkOptions = options.Copy();
+            checkOptions["mode"] = "checks";
+            checksData = await Query(FastActionPageSql, "actions", from, to, exactPath, operation, checkOptions, limit);
+        }
+
+        var nativeOptions = options.Copy();
+        nativeOptions["record_unit"] = "saved_event_group";
+        nativeOptions["burst_partition"] = "regular";
+        var nativeData = await Query(FileActionGroupsSql, "actions", from, to, exactPath, operation, nativeOptions, limit);
+
+        var combined = regularItems
+            .Concat(burstRows)
+            .Concat(Array(checksData?["items"]).OfType<JsonObject>().Select(r => r.Copy()))
+            .Concat(Array(nativeData["items"]).OfType<JsonObject>().Select(r => r.Copy())).ToArray();
+        var page = BurstPage(combined, options, limit);
+        bool fullScan = regularData.Flag("scanned_full_window")
+            && (checksData is null || checksData.Flag("scanned_full_window"))
+            && !regularData.Flag("has_more") && checksData?.Flag("has_more") != true
+            && !nativeData.Flag("has_more") && Text(options, "at") is null;
+        page["filtered_count"] = fullScan ? JsonValue.Create(combined.Length) : null;
+        page["has_more"] = page.Flag("has_more") || regularData.Flag("has_more")
+            || checksData?.Flag("has_more") == true || nativeData.Flag("has_more");
+        page["native_group_count"] = nativeData["native_group_count"]?.DeepClone();
+        page["native_event_count"] = nativeData["native_event_count"]?.DeepClone();
+        await ResolveSubjectsAsync(session, context, Array(page["items"]), ct);
         return page;
     }
 

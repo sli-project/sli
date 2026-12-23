@@ -71,6 +71,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     exists (select 1 from public.schema_migrations where version=507 and name='file_audit_report_reads') as action_batches,
                     to_regclass('public.file_audit_root_receipts638') is not null as root_receipts,
                     to_regprocedure('public.file_mass_rows508(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as scoped_mass_rows,
+                    to_regprocedure('public.file_action_fast_page750(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as fast_action_pages,
                     exists (select 1 from pg_attribute where attrelid='public.sli_agents'::regclass
                         and attname='machine_role' and not attisdropped) as agent_machine_role
                 """, ct))[0]!.AsObject();
@@ -177,7 +178,8 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     Text(context.Params, "employee"), operation, paging, size);
                 data = objectView ? await ObjectRows(session, context, readRoots, after, discovery.Flag("action_series"), ct)
                     : burstScreen ? await ReadBurstScreenAsync(session, context, tab, readRoots, from, to, options,
-                        discovery.Flag("action_series"), discovery.Flag("action_batches"), discovery.Flag("scoped_mass_rows"), ct)
+                        discovery.Flag("action_series"), discovery.Flag("action_batches"), discovery.Flag("scoped_mass_rows"),
+                        discovery.Flag("fast_action_pages"), ct)
                     : screenRows ? await ReadScreenActions(session, context, tab, options, (paging, size) => ReadRows(readRoots, paging, size), calendar, ct)
                     : tab == "overview" && overviewFacts.Count > 0
                     ? await PrioritizedOverviewAsync(readRoots, overviewFacts, options, context.Paging.Limit,
