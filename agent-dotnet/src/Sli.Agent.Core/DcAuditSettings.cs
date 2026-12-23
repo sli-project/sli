@@ -5,8 +5,14 @@ namespace Sli.Agent.Core;
 
 // Separate from the legacy audit backup. Missing DWORD and explicit zero must
 // remain distinct on restoration. Channels have a boolean native value.
-internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWindowsAuditApi api, Lazy<Guid[]> inventory)
+internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWindowsAuditApi api, Lazy<Guid[]> inventory, DateTimeOffset? observedAt = null)
 {
+    private void Failure(JsonObject row, string reason, int? code)
+    {
+        if (observedAt is { } at)
+            row["failure"] = new JsonObject { ["reason"] = reason, ["native_code"] = code, ["observed_at"] = Iso8601.Format(at) };
+    }
+
     private readonly string _path = Path.Combine(directory, "dc-settings.json");
 
     private static bool Writable(string name) =>
@@ -75,6 +81,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             directoryErrors.Add($"{target} {step} ({type}, HRESULT 0x{result:X8}).");
             if (row is not null)
             {
+                Failure(row, step switch { "SACL read" => "read", "SACL write" => "write", "search" => "search", _ => "directory" }, result);
                 row["step"] = step;
                 row["hresult"] = result;
             }
@@ -126,7 +133,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 else if (Writable(name) && managed)
                 {
                     step = "SACL write";
-                    status = Apply(state!, name, selected, value, out enabled);
+                    status = Apply(state!, name, selected, value, out enabled, row);
                 }
             }
             catch (Exception error) when (error is not OperationCanceledException && name is DcAuditPlan.GpoChildren or DcAuditPlan.ReplicationRights)
@@ -134,9 +141,12 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 enabled = null;
                 status = DirectoryFailure(name == DcAuditPlan.GpoChildren ? "GPO children" : "Replication rights", step, error, row);
             }
-            catch (UnauthorizedAccessException) { status = "access_denied"; }
-            catch (NotSupportedException) { status = "unavailable"; }
-            catch (Exception error) when (error is not OperationCanceledException) { status = "unknown"; }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                status = error is UnauthorizedAccessException ? "access_denied" : error is NotSupportedException ? "unavailable" : "unknown";
+                Failure(row, step == "SACL read" ? "read" : "write",
+                    error is System.ComponentModel.Win32Exception native ? native.NativeErrorCode : error.HResult);
+            }
             if (managed && status is not ("ok" or "restored")) blocked = true;
             if (inspect)
             {
@@ -156,6 +166,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         {
             string status;
             bool? enabled = null;
+            var keyRow = new JsonObject { ["name"] = container };
             string step = "journal";
             try
             {
@@ -207,11 +218,15 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             catch (Exception error) when (error is not OperationCanceledException)
             {
                 status = DirectoryFailure("DPAPI backup key", step, error);
+                Failure(keyRow, step switch { "SACL read" => "read", "SACL write" => "write", "search" => "search", _ => "directory" },
+                    error is BackupKeyAuditException native ? native.Result : error.HResult);
             }
             if ((enableKeys || ownsKeys) && status is not ("ok" or "restored")) blocked = true;
             if (inspectKeys)
             {
-                var row = new JsonObject { ["name"] = container, ["state"] = status, ["enabled"] = enabled };
+                var row = keyRow;
+                row["state"] = status;
+                row["enabled"] = enabled;
                 if (keys is not null) row[DcBackupKeyAudit.Inventory] = DcBackupKeyAudit.Report(keys);
                 rows.Add(row);
             }
@@ -252,7 +267,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         return (rows, blocked);
     }
 
-    private string Apply(JsonObject state, string name, bool selected, int? current, out bool? enabled)
+    private string Apply(JsonObject state, string name, bool selected, int? current, out bool? enabled, JsonObject? row = null)
     {
         enabled = current == Target(name);
         var saved = state[name] as JsonObject;
@@ -260,6 +275,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         if (saved is null && current == Target(name) && !DcAuthSmbSettings.NtlmNames.Contains(name)) return "ok"; // already enabled by another owner
         if (!api.IsSystem) return "access_denied";
         string ownership = api.DcSettingOwnership(name);
+        if (ownership == "unknown" && row is not null) Failure(row, "ownership", api.SettingOwnershipError);
         if (ownership != "ok") return ownership is "managed_by_gpo" or "unavailable" or "access_denied" ? ownership : "unknown";
         if (saved is null && current == Target(name)) return "ok";
         string scope = api.DcSettingIdentity(name);
@@ -294,8 +310,12 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             }
             int? verified = api.ReadDcSetting(name);
             enabled = verified == Target(name);
-            if (verified != target || api.DcSettingIdentity(name) != scope)
+            bool sameScope = api.DcSettingIdentity(name) == scope;
+            if (verified != target || !sameScope)
             {
+                // An ignored restore leaves our exact value in place. Retry from the
+                // durable restoring phase, but never retry across drift or identity changes.
+                if (!selected && sameScope && verified == current) return "conflict";
                 saved["phase"] = "conflict";
                 Save(state);
                 return "conflict";

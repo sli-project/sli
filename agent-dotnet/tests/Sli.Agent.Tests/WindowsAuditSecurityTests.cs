@@ -29,12 +29,48 @@ public sealed class WindowsAuditSecurityTests
             ["fileSystemPath"] = fileSystemPath, ["extensionIds"] = extensionIds
         });
     }
-    public sealed record RegistryPolicy(object keyName)
+    // LAB-DC01 sample-lab-gpo-audit-1223.md, RSOP_RegistryPolicySetting schema and zero matches.
+    public sealed class RegistryProvider
     {
-        public Properties Properties_ => new(new() { ["keyName"] = keyName });
+        public object[] ExecQuery(string query)
+        {
+            var field = query.Split(" WHERE ")[1].Split(' ')[0].Split('=')[0];
+            if (field is not ("registryKey" or "valueName"))
+                throw new COMException("Invalid query", unchecked((int)0x80041017));
+            return [];
+        }
+    }
+
+    [Fact]
+    public void Module_policy_query_accepts_the_real_provider_schema()
+    {
+        var provider = new RegistryProvider();
+        Assert.Empty(Assert.IsType<object[]>(WindowsAuditApi.RegistryPolicyRows(provider, Sli.Agent.Core.DcAuditPlan.ModuleLogging)));
+        Assert.Equal(unchecked((int)0x80041017), Assert.Throws<COMException>(() =>
+            provider.ExecQuery("SELECT * FROM RSOP_RegistryPolicySetting WHERE keyName LIKE '%ModuleLogging%'")).HResult);
+    }
+
+    public sealed record RegistryPolicy(object registryKey)
+    {
+        public Properties Properties_ => new(new() { ["registryKey"] = registryKey });
     }
     public sealed record Row(Properties Properties_);
     public sealed record AuditRows(object Count);
+
+    [Fact]
+    public void Unreadable_history_keeps_valid_names_without_granting_local_ownership()
+    {
+        // LAB-DC01 sample-lab-gpo-audit-1223.md, second audit.csv.
+        const string csv = """
+            Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value
+            ,System,SLI LAB,{0cce9224-69ae-11d9-bed3-505054503030},Success and Failure,,3
+            """;
+        const string guid = "0cce9224-69ae-11d9-bed3-505054503030";
+        var api = new WindowsAuditApi();
+        Assert.Equal("unknown", api.ResolvePolicies(["0", "1"], key => key == "0" ? throw new IOException()
+            : ("SLI LAB-DC01 Audit", new Microsoft.VisualBasic.FileIO.TextFieldParser(new StringReader(csv))), [guid]));
+        Assert.Equal("SLI LAB-DC01 Audit", api.PolicyNames([guid])[guid]);
+    }
 
     [Fact]
     public void Only_missing_optional_lookup_is_ignored()
@@ -58,7 +94,7 @@ public sealed class WindowsAuditSecurityTests
         Assert.Contains("RSOP_GPO.enabled: COMException", api.ReadbackError);
         Assert.Equal("unknown", api.RsopRowOwnership(new RegistryPolicy(
             new COMException("private-value", unchecked((int)0x80070005))), true));
-        Assert.Contains("RSOP_RegistryPolicySetting.keyName: COMException (HRESULT 0x80070005)", api.ReadbackError);
+        Assert.Contains("RSOP_RegistryPolicySetting.registryKey: COMException (HRESULT 0x80070005)", api.ReadbackError);
         Assert.DoesNotContain("private-value", api.ReadbackError);
     }
 

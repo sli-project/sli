@@ -48,13 +48,16 @@ public static class AgentWindowsAuditReport
         else if (!AgentDiagnosticRules.Keys(o, "windows_audit")) throw Invalid();
         if(!JsonRead.TryInteger(value["policy_revision"],out var revision)||revision<1||revision>agent["policy_revision"]!.GetValue<long>())throw Invalid();
         var requiredKeys=value.Select(p=>p.Key).Where(k=>k is not ("powershell_logging" or "checked_at"
-            or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or "dc_patch" or "dc_health" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
+            or "windows_audit_v2" or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or "dc_patch" or "dc_health" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
             or "workstation_audit_gpos" or FirewallAuditPlan.Observation or WorkstationFolderAudit.ReportKey)).ToHashSet(StringComparer.Ordinal);
         string? management=AgentDiagnosticRules.Text(value["management_state"]);
         if(!requiredKeys.SetEquals(["policy_revision","management_state","command_line_enabled","families"])
             ||management is not("disabled" or "applied" or "restored" or "blocked" or "unknown")||!BooleanOrNull(value["command_line_enabled"])
             ||value["families"] is not JsonObject families||families.Any(p=>!WindowsAuditManager.Families.ContainsKey(p.Key)))throw Invalid();
         bool workstationReport = AgentDiagnosticRules.Text(value[WorkstationAuditPlan.ReportKey]) == "v1";
+        if (value.ContainsKey("windows_audit_v2") && (!Truthy(value["windows_audit_v2"])
+            || value["windows_audit_v2"]?.GetValueKind() != JsonValueKind.True
+            || !workstationReport && !AgentDcAuditPlanService.HasSupport(value))) throw Invalid();
         bool firewallReport = value.ContainsKey(FirewallAuditPlan.Observation);
         bool needsTimestamp = families.ContainsKey("domain_controller") || workstationReport || firewallReport;
         if(needsTimestamp&&(!Iso8601.TryParseUtc(AgentDiagnosticRules.Text(value["checked_at"]),out var checkedAt)||checkedAt>now)
@@ -154,7 +157,8 @@ public static class AgentWindowsAuditReport
             ? DcFirewallAudit.Observe(AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), AdDcModule.ModuleId)?["config"] as JsonObject)
             : new[] { DcFirewallAudit.Rules, DcFirewallAudit.PolicyErrors, DcFirewallAudit.RejectedConnections }
                 .Where(spec => (families["domain_controller"]?["required"] as JsonArray)?.OfType<JsonObject>()
-                    .Any(row => row["subcategory"]?.ToString() == spec.Name) == true).ToArray();
+                    .Any(row => row["subcategory"]?.ToString() == spec.Name
+                        && (spec != DcFirewallAudit.RejectedConnections || Truthy(row["failure"]))) == true).ToArray();
         foreach(var family in families)
         {
             // Keep accepting reports from the previous agent while packages are updated.
@@ -168,7 +172,9 @@ public static class AgentWindowsAuditReport
             {
                 var additions = dcIntegrity.Concat(dcFirewall).Where(row => specs.All(item => item.Guid != row.Guid)).ToArray();
                 extraDcGuids = additions.Select(row => row.Guid).ToArray();
-                specs = [.. specs, .. additions];
+                specs = Truthy(value["windows_audit_v2"])
+                    ? DcAuditPlan.MergeRequirements(specs.Concat(dcIntegrity).Concat(dcFirewall))
+                    : [.. specs, .. additions];
             }
             if(rootReported) specs=specs.Append(WindowsAuditManager.DomainRootRequirement).ToArray();
             if(family.Key=="local_admins" && accountObservation) specs = [.. specs, WorkstationAuditPlan.AccountRequirement];
@@ -348,6 +354,18 @@ public static class AgentWindowsAuditReport
                 || AgentDiagnosticRules.Text(item["name"]) != names[index] || !BooleanOrNull(item["enabled"])) throw Invalid();
             string? state = AgentDiagnosticRules.Text(item["state"]);
             bool? enabled = item["enabled"]?.GetValue<bool>();
+            if (item.ContainsKey("failure"))
+            {
+                if (!Truthy(value["windows_audit_v2"]) || state is not ("unknown" or "unavailable" or "access_denied" or "conflict")
+                    || item["failure"] is not JsonObject failure
+                    || !AgentDiagnosticRules.Keys(failure, "reason", "native_code", "observed_at")
+                    || AgentDiagnosticRules.Text(failure["reason"]) is not ("ownership" or "read" or "write" or "directory" or "search")
+                    || failure["native_code"] is null && AgentDiagnosticRules.Text(failure["reason"]) != "ownership"
+                    || failure["native_code"] is not null && (failure["native_code"] is not JsonValue code || !code.TryGetValue<int>(out var number) || number == 0)
+                    || !JsonNode.DeepEquals(failure["observed_at"], value["checked_at"])) throw Invalid();
+                item = item.DeepClone().AsObject();
+                item.Remove("failure");
+            }
             if (!AgentDiagnosticRules.Keys(item, "name", "state", "enabled")
                 && !(names[index] == DcAuditPlan.DpapiBackupKey
                     && AgentDiagnosticRules.Keys(item, "name", "state", "enabled", DcBackupKeyAudit.Inventory)
