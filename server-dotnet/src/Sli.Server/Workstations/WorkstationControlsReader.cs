@@ -1065,7 +1065,7 @@ internal static class WorkstationControlsReader
             where s.defender_allowed and {{range}}
               and h.method->>'$channel' = '{{WorkstationDefender.Channel}}'
               and h.method->>'$provider' = '{{WorkstationDefender.Provider}}'
-              and h.event_kind in ({{string.Join(",", DefenderSignalIds)}})
+              and h.event_kind = any(array[5001,5007,5010,5012])
               and (h.event_kind <> 5007 or (
                   split_part(split_part(h.fields->>'NewValue', '=', 1), '\', -1) ~* '^\s*Disable'
                   and h.fields->>'NewValue' !~* '^[^=]*=\s*[+-]?(0x0+|0+(\.0*)?|\.0+)\s*$'

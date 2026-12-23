@@ -195,7 +195,9 @@ internal static class WorkingTime
     }
     public static bool Outside(string instant,string subject,JsonObject c,TimeZoneInfo zone,out string localText)
     {
-        var utc=Utc(JsonValue.Create(instant)); var local=TimeZoneInfo.ConvertTime(utc,zone);
+        if (!PythonIsoDateTime.TryParse(instant?.Replace("Z", "+00:00", StringComparison.Ordinal), out var parsed)
+            || !parsed.IsAware || !parsed.TryToUtc(out var utc)) throw new FormatException();
+        var local = TimeZoneInfo.ConvertTime(utc, zone);
         localText=local.ToString(local.Ticks%TimeSpan.TicksPerSecond==0?"yyyy-MM-dd'T'HH:mm:sszzz":"yyyy-MM-dd'T'HH:mm:ss.ffffffzzz",CultureInfo.InvariantCulture);
         foreach(var e in c["exceptions"]!.AsArray().OfType<JsonObject>()) if(e["subject_sid"]!.GetValue<string>()==subject && Utc(e["start_utc"])<=utc && utc<Utc(e["end_utc"])) return false;
         string clock=local.ToString("HH:mm",CultureInfo.InvariantCulture),start=c["start"]!.GetValue<string>(),end=c["end"]!.GetValue<string>();var day=DateOnly.FromDateTime(local.DateTime);

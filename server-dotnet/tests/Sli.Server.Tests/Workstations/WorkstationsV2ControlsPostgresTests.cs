@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Npgsql;
 using NpgsqlTypes;
 using Sli.Agent.Core;
@@ -94,6 +95,13 @@ public sealed class WorkstationsV2ControlsPostgresTests
             Assert.Equal(stations, signal.Number("stations_affected"));
             Assert.Equal(Math.Min(count, 10), signal["sample_events"]!.AsArray().Count);
             Assert.Equal("[5001,5007,5010,5012]", signal["event_ids"]!.ToJsonString());
+            foreach (var sql in new[] { WorkstationControlsReader.EventSql, WorkstationControlsReader.RecentEventSql })
+            {
+                var predicates = Regex.Matches(sql, @"Defender'\s+and h\.event_kind\s*=\s*any\(array\[([\d,\s]+)\]\)");
+                Assert.NotEmpty(predicates);
+                foreach (Match predicate in predicates)
+                    Assert.Equal(signal["event_ids"]!.Deserialize<int[]>(), predicate.Groups[1].Value.Split(',').Select(int.Parse).ToArray());
+            }
             Assert.Equal("critical", signal.Text("severity"));
             return signal;
         }
