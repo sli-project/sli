@@ -9985,7 +9985,7 @@ export const en: Record<MessageKey, string> = {
   "systemStatus.snapshotAge": "{module} · Last data {age} ago",
   "systemStatus.directory": "AD directory",
   "agents.console.activeTotal": "Active agents · {count}",
-  "shell.pageNotFound": "404 · Page not found",
+  "shell.pageNotFound": "Page not found",
   "systemStatus.auditUnavailable": "Outside the agent catalog",
   "agents.auditPlan.previousConsent": "Existing consent remains in effect; check an option to authorize it for the selected tasks.",
   "agents.auditPlan.audit_powershell_modules": "Allow PowerShell module logging for ActiveDirectory and GroupPolicy",
