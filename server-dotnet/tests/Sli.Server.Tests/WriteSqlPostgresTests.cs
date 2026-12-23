@@ -962,7 +962,7 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             _ => new JsonObject { ["status"] = "ok" }
         });
 
-        public Task<WeeklyTelegramBindingLease?> HoldWeeklyAsync(long user, CancellationToken ct) =>
+        public Task<WeeklyTelegramBindingLease?> HoldWeeklyAsync(long user, CancellationToken ct, Action<string>? fail = null) =>
             Task.FromResult(user == 1 && weeklyBinding is { } revision ? new WeeklyTelegramBindingLease(revision) : null);
 
         private JsonObject BeginWeekly()
