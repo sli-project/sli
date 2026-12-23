@@ -61,6 +61,18 @@ public sealed partial class WindowsAuditApi : IBackupKeyAuditDiagnostics
             ObjectAceFlags.ObjectAceTypePresent, id, Guid.Empty, false, null)).ToArray();
     }
 
+    // Only the exact explicit rule participates in the rollback journal.
+    public bool InheritedBackupKeyAudit(string name) =>
+        DcAuditPlan.IsBackupKeyObject(name) && CoversBackupKey(_observed[name].Sddl);
+
+    internal static bool CoversBackupKey(string sddl) =>
+        new RawSecurityDescriptor(sddl).SystemAcl?.OfType<QualifiedAce>().Any(ace =>
+            ace.IsInherited && !ace.IsCallback && ace.AceQualifier == AceQualifier.SystemAudit
+            && (ace.AceFlags & (AceFlags.SuccessfulAccess | AceFlags.InheritOnly)) == AceFlags.SuccessfulAccess
+            && (ace.AccessMask & 0x110) == 0x110 && ace.SecurityIdentifier.IsWellKnown(WellKnownSidType.WorldSid)
+            // InheritedObjectType filters propagation. ObjectType restricts rights on this key.
+            && (ace is not ObjectAce obj || !obj.ObjectAceFlags.HasFlag(ObjectAceFlags.ObjectAceTypePresent))) == true;
+
     internal static int DirectoryAuditMask(string name, string sddl, Guid secretClass = default)
     {
         var acl = new RawSecurityDescriptor(sddl).SystemAcl;

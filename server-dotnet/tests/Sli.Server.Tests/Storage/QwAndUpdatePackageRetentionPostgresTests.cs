@@ -310,7 +310,22 @@ public sealed class QwAndUpdatePackageRetentionPostgresTests
         await using var lifecycle = CreateLifecycle(fixture);
         Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
 
-        var cycle = await lifecycle.ExpirePartitionsAsync(CycleNow, 1000, ct);
+        await using var last = new NpgsqlCommand("""
+            select signal_id from public.semantic_qw_signals where created_at=@old order by signal_id desc limit 1
+            """, owner);
+        last.Parameters.AddWithValue("old", OldTime);
+        var expectedId = (string)(await last.ExecuteScalarAsync(ct))!;
+        JsonObject? page = null;
+        var cycle = await lifecycle.ExpirePartitionsAsync(CycleNow, 1000, ct,
+            progress: p => { if (p["qw_signal_retention"]?["cursor"] != null) page = (JsonObject)p.DeepClone(); });
+        Assert.NotNull(page);
+        var persisted = await InboxPayloadRetentionPostgresTests.PersistPartitions(lifecycle, owner, page, ct);
+        var cursor = persisted["qw_signal_retention"]!["cursor"]!;
+        Assert.Equal(LifecycleJson.Iso(OldTime), cursor[0]!.GetValue<string>());
+        Assert.Equal(expectedId, cursor[1]!.GetValue<string>());
+        Assert.Equal(6L, persisted["qw_signal_retention"]!["deleted"]!.GetValue<long>());
+        var finished = await InboxPayloadRetentionPostgresTests.PersistPartitions(lifecycle, owner, cycle, ct);
+        Assert.False(finished["qw_signal_retention"]!.AsObject().ContainsKey("cursor"));
         var qw = cycle["qw_signal_retention"]!.AsObject();
         Assert.Equal("complete", qw["status"]!.GetValue<string>());
         // Eligible: sigClosedFirstJob (anchor detached), sigClosedExtra, sigUnpublished, sigFpFirst (anchor detached), sigFalsePositive, sigPwFrozen = 6 deleted!

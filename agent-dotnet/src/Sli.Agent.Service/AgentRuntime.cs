@@ -319,8 +319,6 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 audit.Remove("dc_audit_groups");
                 audit.Remove("dc_settings");
             }
-            else if (auditReport?["windows_audit"]?["dc_settings"] is JsonArray settings)
-                WindowsAuditManager.PrepareDirectorySettingsForV1(settings);
             var rights = ProbeRights(policy, source, store.ReadHostId());
             var npsReport = ReconcileNpsAudit(policy);
             if (state != "drain")

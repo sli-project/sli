@@ -79,15 +79,15 @@ internal sealed partial class LifecycleRuntime
             result["max_transaction_ms"] = Math.Max(elapsed, result["max_transaction_ms"]?.GetValue<double>() ?? 0);
             result["scanned"] = ++scanned;
             result["elapsed_ms"] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            // Only report a position that a restarted worker can resume from.
+            var slot = LifecycleJson.Text(candidate, "slot_start_utc");
+            await Execute(db, null, "update public.ad_snapshot_cursor721 set slot=@slot,id=@id", ct,
+                ("slot", DateTimeOffset.Parse(slot, CultureInfo.InvariantCulture).UtcDateTime), ("id", id));
+            result["cursor"] = new JsonArray(slot, id.ToString("D"));
             progress(result);
         }
-        // A cancelled page is replayable. A hold or a rolled back failure must not starve later domains.
         ct.ThrowIfCancellationRequested();
-        if (page.Count == limit)
-            await Execute(db, null, "update public.ad_snapshot_cursor721 set slot=@slot,id=@id", ct,
-                ("slot", DateTimeOffset.Parse(LifecycleJson.Text(page[^1], "slot_start_utc"), CultureInfo.InvariantCulture).UtcDateTime),
-                ("id", Guid.Parse(LifecycleJson.Text(page[^1], "manifest_id"))));
-        else
+        if (page.Count < limit)
             await Execute(db, null, "update public.ad_snapshot_cursor721 set slot=default,id=default", ct);
         result["elapsed_ms"] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         return result;

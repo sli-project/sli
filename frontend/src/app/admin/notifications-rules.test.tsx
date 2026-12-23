@@ -182,3 +182,11 @@ it("switches the table at 780 px and the drawer independently at 1000 px without
   expect(screen.getByText(/remind after 4 h/).closest("td")?.textContent).not.toContain("Working hours");
   expect(screen.getByLabelText("Name")).toHaveProperty("value", "Edited");
 });
+
+it.each(["en", "ru"] as const)("keeps the firing and title with its SMTP refusal (%s)", async locale => {
+  setLocale(locale);
+  mount([{ ...rule, smtp_failure_code: "smtp_auth_failed", smtp_failure_at: "2026-12-19T03:42:00Z" }]);
+  const cell = (await screen.findByText(/Sign-in/)).closest("td")!;
+  expect(cell.textContent).toContain(t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_auth_failed"));
+  expect(cell.textContent).toContain("10:41");
+});

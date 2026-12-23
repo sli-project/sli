@@ -203,9 +203,11 @@ begin
         return empty_result||jsonb_build_object('reason','ambiguous_history');
     end if;
 
+    -- AdPublicationPreparation accepts policy skips and partial data. SnapshotHistory.PublishManifest
+    -- still writes both inventory batches for every adjacent pair, even with no display changes.
     for unit in select * from public.ad_snapshot_manifests x where x.manifest_id in (p_manifest,successor)
                 order by x.slot_start_utc loop
-        if unit.domain_sid<>sid or unit.domain_dns<>m.domain_dns or unit.coverage_state<>'complete'
+        if unit.domain_sid<>sid or unit.domain_dns<>m.domain_dns
            or unit.contract_version not in ('sli.ad-snapshot-manifest/2.0','sli.ad-snapshot-manifest/3.0')
            or exists(select from public.ad_snapshot_manifests x where x.domain_id=m.domain_id
                and x.slot_start_utc=unit.slot_start_utc and x.manifest_id<>unit.manifest_id) then
@@ -221,11 +223,12 @@ begin
             and c.slot_start_utc::timestamptz=unit.slot_start_utc;
         if unit.manifest_id=p_manifest then
             cycle:=unit_cycle;
-            select count(*),coalesce(sum(octet_length(q.payload::text)),0),bool_or(q.family='gpo_v2'
+            -- SnapshotChunkValidator limits decoded bytes per family. Neither base64 chunks,
+            -- generated projections nor history rows have the same size as the input.
+            select count(*),coalesce(sum(pg_column_size(q.payload)),0),bool_or(q.family='gpo_v2'
                 or q.payload->>'contract' is distinct from 'sli.ad-snapshot.chunk.v1')
               into chunks,size_bytes,failed from (select family,payload from public.sli_agent_snapshot_chunks
-                where cycle_id=cycle order by family,chunk_index limit 2049 for update nowait) q;
-            if chunks>2048 or size_bytes>67108864 then return empty_result||jsonb_build_object('reason','oversized'); end if;
+                where cycle_id=cycle order by family,chunk_index for update nowait) q;
             if chunks=0 or failed or exists(select from public.sli_agent_snapshot_chunks k
                 where k.cycle_id=cycle and not exists(select from public.ad_snapshot_manifest_sources s
                   where s.manifest_id=p_manifest and s.family=k.family)) then
@@ -241,7 +244,7 @@ begin
             and s.family in ('users_v2','computers_v6','ad_context_base'))<>3
            or exists(select from public.ad_snapshot_manifest_sources s where s.manifest_id=unit.manifest_id
               and (s.family not in ('users_v2','computers_v6','ad_context_base','ad_privileged_membership','ad_vpn_membership',
-                  'ad_domain_posture','ad_domain_health','ad_gpo_governance') or s.source_state<>'complete'
+                  'ad_domain_posture','ad_domain_health','ad_gpo_governance')
                 or s.observed_at_utc<>unit.assembled_at_utc
                 or exists(select from public.ad_snapshot_manifest_sources other where other.family=s.family
                     and other.source_id=s.source_id and other.manifest_id<>unit.manifest_id))) then
@@ -263,11 +266,7 @@ begin
                     when 'ad_context_base' then 'ad.state' end as projection
                    from public.ad_snapshot_manifest_sources s where s.manifest_id=unit.manifest_id order by s.family loop
             if src.projection is not null then
-                if exists(select from public.ad_snapshot_projection_outputs o where o.manifest_id=unit.manifest_id
-                    and o.projection_key=src.projection and pg_column_size(o.payload_json)>8388608) then
-                    return empty_result||jsonb_build_object('reason','oversized');
-                end if;
-                select o.payload_json into output_payload from public.ad_snapshot_projection_receipts r
+                select pg_column_size(o.payload_json),o.payload_json into size_bytes,output_payload from public.ad_snapshot_projection_receipts r
                     join public.ad_snapshot_projection_outputs o using(manifest_id,projection_key,projection_version)
                     where r.manifest_id=unit.manifest_id and r.projection_key=src.projection and r.projection_version=1
                     and r.status='completed' and r.lease_owner is null and r.lease_expires_at is null
@@ -280,8 +279,6 @@ begin
                         encode(o.output_sha256,'hex')=public.ad_snapshot_digest721(public.ad_snapshot_json721(o.payload_json))
                         else o.output_sha256=src.payload_sha256 end);
                 if not found then return empty_result||jsonb_build_object('reason','projection'); end if;
-                size_bytes:=octet_length(output_payload::text);
-                if size_bytes>8388608 then return empty_result||jsonb_build_object('reason','oversized'); end if;
                 if unit.manifest_id=p_manifest then bytes:=bytes+size_bytes; end if;
             end if;
             if src.family not in ('users_v2','computers_v6') then
@@ -336,20 +333,16 @@ begin
                   where a.manifest_id=h.previous_manifest_id and a.family=h.family and a.domain_id=m.domain_id
                     and a.record_kind='changes_header' and a.record_id=public.ad_snapshot_digest721(
                         '["'||a.batch_id||'","changes_header",'||a.payload_json||']') for share of a nowait;
-                if prior_at is null or prior_at>=src.observed_at_utc then
+                if prior_at is null then
                     return empty_result||jsonb_build_object('reason','observation_order');
                 end if;
             elsif h.previous_sha256 is not null or h.record_count<>0 then
                 return empty_result||jsonb_build_object('reason','baseline');
             end if;
-            if exists(select from (select 1 from public.ad_snapshot_change_history a
-                 where a.manifest_id=h.manifest_id and a.family=h.family limit 10001) bounded
-                 having count(*)>10000) then return empty_result||jsonb_build_object('reason','oversized'); end if;
-            select count(*),sum(octet_length(a.payload_json)) into n,size_bytes
-              from (select payload_json from public.ad_snapshot_change_history
-                where manifest_id=h.manifest_id and family=h.family order by record_kind,record_id limit 10001 for share nowait) a;
+            perform 1 from public.ad_snapshot_change_history a
+                where a.manifest_id=h.manifest_id and a.family=h.family order by record_kind,record_id for share nowait;
+            get diagnostics n=row_count;
             proof_rows:=proof_rows+n;
-            if n>10000 or size_bytes>8388608 then return empty_result||jsonb_build_object('reason','oversized'); end if;
             select count(*) filter(where record_kind='history'),count(*) filter(where record_kind='changes'),
                 public.ad_snapshot_digest721('['||coalesce(string_agg('["'||record_id||'",'||to_json(payload_json)::text||']',','
                     order by record_id collate "C") filter(where record_kind='history'),'')||']'),
@@ -368,6 +361,7 @@ begin
             if not found or header->>'count' is distinct from display_count::text
                 or header->>'records_sha256' is distinct from display_hash
                 or jsonb_typeof(header->'comparable') is distinct from 'boolean'
+                or (prior_at>=src.observed_at_utc and header->>'comparable'='true')
                 or (header->>'to_utc')::timestamptz is distinct from src.observed_at_utc
                 or (header->>'from_utc')::timestamptz is distinct from prior_at then
                 return empty_result||jsonb_build_object('reason','header');

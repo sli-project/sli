@@ -18,6 +18,108 @@ public sealed partial class SnapshotHistoryPostgresTests
 {
     const string Sid721 = "S-1-5-21-100000001-200000002-300000003";
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Published_inventories_expire_with_skips_partial_sources_and_large_payloads(bool mixed)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await db.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db,$"update domains set domain_sid='{Sid721}' where id=1",ct);
+        await using var publisher = new NpgsqlConnection(fixture.Dsn("sli_context_login"));
+        await publisher.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(publisher,"set role adlog_context_worker",ct);
+        var template = File.ReadAllText(Path.Combine(PostCollectionPostgres.Repository(),
+            "server-dotnet/tests/Sli.Server.Tests/Agents/ad-publication-source-vector.json"))
+            .Replace("directory.invalid","example.test").Replace("DC=directory,DC=invalid","DC=example,DC=test")
+            .Replace("host.invalid","host.example.test");
+        var start = new DateTime(2024,10,1,11,0,0,DateTimeKind.Utc);
+        for (int i=0;i<7;i++) {
+            var slot = start.AddDays(i);
+            var root = JsonNode.Parse(template.Replace("2026-10-08",slot.ToString("yyyy-MM-dd")))!;
+            bool exact = mixed && i!=1;
+            var vector = exact ? root["scenarios"]![0]! : root;
+            var config = vector["config"]!.AsObject();
+            var families = vector["families"]!.AsObject().ToDictionary(p=>p.Key,p=>p.Value!.AsObject());
+            foreach (var bundle in families.Values.Where(b=>b.ContainsKey("run_id")))
+                bundle["run_id"] = Guid.NewGuid().ToString();
+            var computers = families["computers_v6"];
+            computers["metadata"]!["snapshot_id"] = Guid.NewGuid().ToString();
+            computers["objects"]![0]!["osVersion"] = "10.0." + i;
+            if (exact) {
+                // Remove the vector's cyclic memberships and supply the missing password observations.
+                var basis = families["ad_context_base"];
+                var records = basis["records"]!.AsArray();
+                foreach (var r in records.ToArray()) {
+                    if (r!["record_type"]!.ToString()=="relation") records.Remove(r);
+                    else if (r["identity"]?["kind"]?.ToString()=="ad_user") {
+                        r["attributes"]!["password_expiry_status"]="observed";
+                        r["attributes"]!["password_expiry_utc"]="2025-01-01T00:00:00Z";
+                    }
+                }
+                basis["sections"]![1]!["record_count"]=records.Count(r=>r!["section"]!.ToString()=="directory_group_graph");
+                // Keep the vector's genuinely missing timestamp on the middle inventory.
+                if (i!=3) computers["metadata"]!["collection_status"]="complete";
+            }
+            if (!mixed && i==2) computers["objects"]![0]!["description"]=new string('x',9*1024*1024);
+            var cycle = Guid.NewGuid();
+            await PostCollectionDatabaseTests.SeedAsync(db,Guid.NewGuid(),cycle,"sli.ad-snapshot",config,families,
+                slot.ToString("yyyy-MM-dd'T'HH:mm:sszzz"),ct,canonicalSchema:true);
+            var published = await Sli.Server.Agents.SnapshotPublication.AdSnapshotPublisher.ProcessAsync(publisher,cycle,ct);
+            Assert.True(published.PublicationState=="published",published.PendingReason+" "+published.Failure);
+        }
+        async Task<List<JsonObject>> Publications() => await LifecyclePostgres.Rows(db,null,"""
+            select manifest_id,coverage_state from ad_snapshot_manifests order by slot_start_utc
+            """,ct);
+        var original = await Publications();
+        Assert.Equal(mixed ? "complete,partial,complete,partial,complete,complete,complete"
+            : "partial,partial,partial,partial,partial,partial,partial",
+            string.Join(",",original.Select(r=>r["coverage_state"]!.ToString())));
+        using var state = new StorageLifecycleTests.State();
+        var settings = new Dictionary<string,string?> {
+            ["ADLOG_PG_DSN"]=fixture.Dsn("sli_storage_lifecycle_login"),
+            ["ADLOG_STORAGE_LIFECYCLE_DELETE_DSN"]=fixture.Dsn("sli_storage_lifecycle_delete_login")
+        };
+        await using var runtime = new LifecycleRuntime(settings.GetValueOrDefault,state.Files);
+        var now = DateTime.UtcNow;
+        Task<JsonObject> Page() => runtime.ExpireAdSnapshotsAsync(now,4,ct,_=>{});
+        await using var worker = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(settings["ADLOG_PG_DSN"]) {
+            Options="-c role=adlog_storage_lifecycle_worker" }.ConnectionString);
+        var history = new SnapshotHistory(worker,settings.GetValueOrDefault,()=>throw new InvalidOperationException());
+        await history.RunAsync(false,now,1,ct);
+        Assert.Equal("1",(await Page())["holds"]!["confirmation"]!.ToString());
+        Assert.Equal(original.Count,(await Publications()).Count);
+        await history.RunAsync(false,now,10,ct);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?> {
+            ["ConnectionStrings:Sli"]=fixture.Dsn("adlog_user"), ["Sli:Storage:ShortEventReads"]="true"
+        }).Build();
+        var store = new AdV2Store(new PostgresConnectionFactory(configuration),configuration);
+        async Task<JsonArray> Read() {
+            var rows = new JsonArray();
+            foreach (string key in new[]{"ad.users.v2","ad.computers.v6"}) {
+                var period = new JsonObject { ["from_utc"]=AdJson.Iso(start), ["to_utc"]=AdJson.Iso(start.AddDays(7)) };
+                var request = new AdV2Request(key,"view",null,[1],new() { ["period"]=period },"changes",null,false,50,null,"UTC");
+                var view = await store.ReadAsync(request,_=>true,ct);
+                Assert.NotEqual("error",view["state"]!.ToString());
+                rows.Add(view);
+            }
+            rows.Add(Assert.Single(await LifecyclePostgres.Rows(db,null,"""
+                select count(*) as n, md5(string_agg(record_id,',' order by record_id)) as digest from ad_snapshot_change_history
+                """,ct)));
+            return rows;
+        }
+        var before = await Read();
+        for (int pass=0;pass<3;pass++) {
+            var page = await Page();
+            Assert.True(page["failures"]!.GetValue<int>()==0,page.ToJsonString());
+        }
+        Assert.Equal(original.TakeLast(2).Select(r=>r.ToJsonString()),(await Publications()).Select(r=>r.ToJsonString()));
+        Assert.True(JsonNode.DeepEquals(before,await Read()));
+    }
+
     static async Task<Guid> SeedAd721(NpgsqlConnection db, int n, DateTime slot, string zone, CancellationToken ct)
     {
         var id = Guid.NewGuid(); var run = Guid.NewGuid(); var computer = Guid.NewGuid();
@@ -381,16 +483,29 @@ public sealed partial class SnapshotHistoryPostgresTests
             begin if old.snapshot_id=3 then raise exception 'fixture'; end if; return old; end $$;
             create trigger expiry_test_failure before delete on users_report_v2_snapshots for each row execute function public.expiry_test_failure();
             """,ct);
+        JsonObject? interrupted = null;
         using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct)) {
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
                 runtime.ExpireAdSnapshotsAsync(now, 4, cancel.Token, result => {
                     TestContext.Current.TestOutputHelper!.WriteLine(result.ToJsonString());
+                    interrupted = result.DeepClone().AsObject();
                     cancel.Cancel();
                 }));
         }
         Assert.Equal(64,await Count("select count(*) from ad_snapshot_manifests"));
-        Assert.Equal(1,await Count("select count(*) from ad_snapshot_cursor721 where slot='-infinity'"));
-        var page=await Page(now);
+        await runtime.HeartbeatAsync("running","processing",30,new() {
+            ["active_phase"]="ad_snapshot_retention", ["ad_snapshot_retention"]=interrupted },ct);
+        var saved = Assert.Single(await LifecyclePostgres.Rows(db,null,"""
+            select details_json#>'{ad_snapshot_retention,cursor}' as cursor, slot, id
+            from runtime_worker_heartbeats cross join ad_snapshot_cursor721 where worker_name='storage_lifecycle'
+            """,ct));
+        Assert.Equal(slots[0],DateTimeOffset.Parse(saved["cursor"]![0]!.GetValue<string>()).UtcDateTime);
+        Assert.Equal(ids[0],Guid.Parse(saved["cursor"]![1]!.GetValue<string>()));
+        Assert.Equal(saved["slot"]!.ToString(),saved["cursor"]![0]!.ToString());
+        Assert.Equal(saved["id"]!.ToString(),saved["cursor"]![1]!.ToString());
+        await using var restarted = new LifecycleRuntime(settings.GetValueOrDefault,state.Files);
+        var page=await restarted.ExpireAdSnapshotsAsync(now,4,ct,_ => { });
+        Assert.Equal(ids[4].ToString(),page["cursor"]![1]!.ToString());
         Assert.True(page["deleted"]!["ad_snapshot_manifests"]?.ToString()=="1",page.ToJsonString());
         Assert.Equal(1,page["failures"]!.GetValue<int>());
         Assert.Equal(123,await Count("select count(*) from sli_agent_snapshot_chunks"));

@@ -13,7 +13,7 @@ import { useEffectiveAccess } from "../App";
 import { OutboundPanel } from "./outbound-setup";
 import { SmtpSetupPanel, smtpStatusValid } from "./smtp-setup";
 import { TelegramSetupPanel, telegramStatusOptions, telegramStatusView, telegramDestination, useChannelSeverity } from "./telegram-setup";
-import { resultLabel, useNotificationTime } from "./channel-test";
+import { currentSmtpFailure, resultLabel, useNotificationTime } from "./channel-test";
 import { NotificationTemplates } from "./notifications-templates";
 import { migratedName } from "./notifications-rule-model";
 import { NotificationRules } from "./notifications-rules";
@@ -27,7 +27,12 @@ export const deliveryState = (value: string) => stateCodes.has(value) ? t(`repor
 const problemLabel = (row: NotificationDelivery) => row.object_kind === "test_problem" ? t("notify.testProblem")
   : row.problem_title || ruleLabel(row.object_kind === "system_status" ? "system_status" : undefined);
 const errorCode = (code: string | null) => !!code && !["accepted", "simulated", "historical_replay", "history_import"].includes(code);
-const deliveryResult = (row: NotificationDelivery) => errorCode(row.result_code) || ["historical_replay", "history_import"].includes(row.result_code ?? "") ? resultLabel(row.result_code) : deliveryState(row.state);
+const deliveryLabel = (row: NotificationDelivery) => errorCode(row.result_code) || ["historical_replay", "history_import"].includes(row.result_code ?? "") ? resultLabel(row.result_code) : deliveryState(row.state);
+function deliveryResult(row: NotificationDelivery, stamp: (value: string) => string) {
+  const label = deliveryLabel(row);
+  return row.channel === "smtp" && row.last_attempt_at && ["retry", "blocked", "failed", "delivery_unknown"].includes(row.state)
+    ? `${label} · ${stamp(row.last_attempt_at)}` : label;
+}
 const ruleSaveError = (error: Error | null) => error instanceof ApiResponseError && error.status === 409 ? t("notify.conflict") : error instanceof ApiResponseError && error.status === 403 ? t("notify.denied") : t("notify.ruleSaveFailed");
 
 /** The API, rather than menu visibility, enforces both report grants. */
@@ -94,7 +99,7 @@ export function NotificationsPage() {
   const columns: TableColumn<NotificationChannel>[] = [
     { key: "channel", label: t("notify.channel"), render: (item) => <Button variant="ghost"
       icon={item.kind === "smtp" ? "mail" : "send"} onClick={() => setEditing({ kind: item.kind })}>{kindLabel(item.kind)}</Button> },
-    { key: "state", label: t("notify.state"), render: (item) => t(item.state === "configured" ? "notify.configured" : "notify.disconnected") },
+    { key: "state", label: t("notify.state"), render: (item) => currentSmtpFailure(item) ?? t(item.state === "configured" ? "notify.configured" : "notify.disconnected") },
     { key: "attempt", label: t("notify.lastAttempt"), mobile: false, render: (item) => item.last_attempt_at ? `${stamp(item.last_attempt_at)}, ${resultLabel(item.last_result_code)}` : "—" },
     { key: "last", label: t("notify.lastDelivery"), mobile: false, render: (item) => item.last_accepted_at ? stamp(item.last_accepted_at) : EMPTY_VALUE },
     { key: "actions", label: t("notify.actions"), mobile: false, render: (item) => <div className="sli-ds-header__actions">
@@ -239,7 +244,7 @@ function NotificationJournal({ data, items, days, channel, status, setDays, setC
     { key: "problem", label: t("notify.problemColumn"), render: problemLabel },
     { key: "rule", label: t("notify.rule"), render: row => row.migrated && row.rule_name ? migratedName(row.rule_name) : row.rule_name || EMPTY_VALUE },
     { key: "channel", label: t("notify.channel"), render: (row) => kindLabel(row.channel) },
-    { key: "result", label: t("notify.result"), render: deliveryResult },
+    { key: "result", label: t("notify.result"), render: row => deliveryResult(row, stamp) },
   ];
   if (hasRepeats) columns.push(
     { key: "count", label: t("journal.count"), kind: "number", render: (row) => <span>×{row.occurrence_count ?? 1}</span> },
@@ -297,7 +302,7 @@ function DeliveryDrawer({ delivery, filters, onClose, onEdit }: {
         : rows.length ? <DataTable rows={rows} rowKey={(row) => row.id} caption={t("journal.records")} columns={[
           { key: "time", label: t("notify.time"), render: (row) => <Button variant="ghost" aria-pressed={selected.id === row.id} onClick={() => setOriginal(row)}>{stamp(row.created_at)}</Button> },
           { key: "problem", label: t("notify.problemColumn"), render: problemLabel },
-          { key: "result", label: t("notify.result"), render: deliveryResult },
+          { key: "result", label: t("notify.result"), render: row => deliveryResult(row, stamp) },
         ]}/> : <p role="status">{t("notify.emptyJournal")}</p> : null}
     {occurrences.hasNextPage ? <Button disabled={occurrences.isFetchingNextPage} onClick={() => void occurrences.fetchNextPage()}>
       {t(occurrences.isFetchingNextPage ? "table.loadingMore" : "table.loadMore")}

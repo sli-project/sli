@@ -2,7 +2,7 @@ import { Select } from "../../design-system/Select";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
-import type { NotificationDelivery, NotificationKind, NotificationSubscription } from "../../api/notification-types";
+import type { NotificationChannel, NotificationDelivery, NotificationKind, NotificationSubscription } from "../../api/notification-types";
 import { Button } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { utcToLocalDateTimeInput } from "../../shared/date-time";
@@ -15,6 +15,26 @@ const resultCodes = new Set(["simulated", "subscription_changed", "recipient_den
 export const resultLabel = (value: string | null) => value === "webhook_outcome_unknown" || value === "syslog_outcome_unknown"
   ? t("notify.outbound.unknown") : value && resultCodes.has(value)
   ? t(`reports.v2.notifications.deliveries.columns.result_code.labels.${value}` as MessageKey) : "—";
+export function smtpFailure(code: string) {
+  const reason = resultLabel(code);
+  return code === "smtp_outcome_unknown" ? reason
+    : t("notify.channelError", { error: reason === "—" ? t("notify.deliveryFailed") : reason, time: "" });
+}
+
+// PostgreSQL timestamps retain microseconds, including acceptances within the same millisecond.
+function micros(value: string) {
+  const fraction = value.match(/\.(\d+)/)?.[1] ?? "";
+  return Date.parse(value.replace(" ", "T")) * 1000 + Number(fraction.padEnd(6, "0").slice(3, 6));
+}
+
+export function currentSmtpFailure(channel?: NotificationChannel) {
+  if (channel?.kind !== "smtp" || !channel.enabled || channel.state !== "configured"
+    || !channel.smtp_failure_at || !channel.smtp_failure_code) return null;
+  const failed = micros(channel.smtp_failure_at);
+  if (!Number.isFinite(failed) || (channel.last_accepted_at && micros(channel.last_accepted_at) > failed)) return null;
+  return smtpFailure(channel.smtp_failure_code);
+}
+
 export const deliveryFinished = (state: string) => ["accepted", "failed", "blocked", "cancelled", "delivery_unknown", "dry_run"].includes(state);
 export function useNotificationTime() {
   const { timeZone } = useTimeZone();

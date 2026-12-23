@@ -38,6 +38,7 @@ internal static class AgentClientPolicy
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=agent["assigned_modules"]!.DeepClone(),
             ["policy_revision"]=agent["policy_revision"]!.DeepClone(),["rights_probe_request"]=agent["rights_probe"]?["pending"]?.DeepClone(),
             ["collection_policy"]=control,["eventlog_diagnostics_supported"]=true,["delivery_diagnostics_supported"]=true };
+        if (dcAuditClientV1 || workstationAuditClientV1 && workstationAdmitted) result["windows_audit_v2"] = true;
         if (dcAuditClientV1) result["dc_audit_report_v1"] = true;
         if (dcAuditClientV1 && agent["machine_role"]?.ToString() is (null or "domain_controller")
             && AgentPolicyAssignments.FindCurrent(agent["assigned_modules"]!.AsArray(), AdDcModule.ModuleId)?["enabled"]?.GetValue<bool>() == true)

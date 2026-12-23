@@ -17,6 +17,241 @@ namespace Sli.Server.Tests.Storage;
 
 public sealed class InboxPayloadRetentionPostgresTests
 {
+    internal static async Task<JsonObject> ReadHeartbeat(NpgsqlConnection db, string status, string phase, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            select status, phase, details_json::text from public.runtime_worker_heartbeats
+            where worker_name='storage_lifecycle'
+            """, db);
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        Assert.True(await row.ReadAsync(ct));
+        Assert.Equal(status, row.GetString(0));
+        Assert.Equal(phase, row.GetString(1));
+        var details = JsonNode.Parse(row.GetString(2))!.AsObject();
+        Assert.Equal("postgres_partitions", details["policy"]!.GetValue<string>());
+        Assert.Equal("running", details["process_status"]!.GetValue<string>());
+        Assert.NotNull(details["capacity_evidence"]!["status"]);
+        return details;
+    }
+
+    internal static async Task<JsonObject> PersistPartitions(LifecycleRuntime runtime, NpgsqlConnection db,
+        JsonObject partitions, CancellationToken ct)
+    {
+        var state = new JsonObject { ["partitions"] = partitions.DeepClone(), ["status"] = "partial",
+            ["active_phase"] = "partition_retention" };
+        await runtime.HeartbeatAsync("running", "processing", 900, state, ct);
+        var details = await ReadHeartbeat(db, "running", "processing", ct);
+        Assert.Equal("partition_retention", details["active_phase"]!.GetValue<string>());
+        Assert.Equal("partial", details["last_cycle_status"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(partitions, details["partitions"]));
+        return details["partitions"]!.AsObject();
+    }
+
+    // Advance the real pulse once at each boundary and wait for it to park again.
+    sealed class PulsedSession(LifecycleRuntime runtime, NpgsqlConnection db) : ILifecycleSession
+    {
+        TaskCompletionSource tick = NewSignal(), parked = NewSignal();
+        static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task Delay(TimeSpan _, CancellationToken ct)
+        {
+            var wait = tick.Task.WaitAsync(ct);
+            parked.TrySetResult();
+            return wait;
+        }
+
+        internal async Task Pulse(CancellationToken ct)
+        {
+            var release = tick;
+            tick = NewSignal();
+            parked = NewSignal();
+            release.SetResult();
+            await parked.Task.WaitAsync(ct);
+        }
+
+        internal readonly Dictionary<string, JsonObject> Rows = new();
+        public async Task HeartbeatAsync(string status, string phase, int interval, JsonObject result, CancellationToken ct)
+        {
+            await runtime.HeartbeatAsync(status, phase, interval, result, ct);
+            var details = await ReadHeartbeat(db, status, phase, ct);
+            string key = phase == "processing" ? details["active_phase"]!.GetValue<string>() : phase;
+            Rows[key] = details;
+            Assert.Equal(phase switch { "startup" => "starting", "sleep" => "idle", _ => "running" }, status);
+            foreach (string field in new[] { "last_blocked_phase", "last_blocked_step", "last_error_type",
+                "last_cycle_reason", "retention_retained_reasons", "file_audit_retention",
+                "file_audit_observations_selected_count", "file_audit_observations_copied_count",
+                "file_audit_observations_deleted_count", "file_audit_observations_held_count" })
+            {
+                Assert.True(details.ContainsKey(field), field);
+                Assert.Null(details[field]);
+            }
+            Assert.Equal(phase == "processing" ? phase : phase == "sleep" ? "not_due" : LifecycleJson.Text(result, "phase"),
+                details["lifecycle_phase"]!.GetValue<string>());
+            Assert.Equal(result["status"]?.ToString() == "ok" ? "success" : result["status"]?.ToString(),
+                details["last_cycle_status"]?.ToString());
+            foreach (var field in result)
+            {
+                if (field.Key is "active_phase" or "journal_hours_refreshed" or "account_check_cleanup" or "partitions"
+                    or "agent_inbox_retention" or "agent_receipt_retention" or "semantic_outbox_retention"
+                    or "file_audit_check_receipts_deleted_count" or "retention_retained_reasons"
+                    or "inbox_retention_batches" or "inbox_rows_scanned" or "inbox_rows_deleted" or "inbox_rows_held"
+                    or "inbox_payloads_cleared" or "receipt_retention_batches" or "receipt_rows_scanned"
+                    or "receipt_rows_deleted" or "receipt_rows_held" or "outbox_retention_batches"
+                    or "outbox_rows_scanned" or "outbox_rows_deleted" or "outbox_rows_held")
+                    Assert.True(JsonNode.DeepEquals(field.Value, details[field.Key]), key + "." + field.Key);
+            }
+        }
+
+        public async Task EnsureLocksAsync(CancellationToken ct)
+        {
+            await runtime.EnsureLocksAsync(ct);
+            await Pulse(ct);
+        }
+
+        public async Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct,
+            TimeSpan? processingBudget, Action<JsonObject>? progress)
+        {
+            var budget = TimeSpan.FromSeconds(5);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var result = await runtime.ExpirePartitionsAsync(now, batch, ct, budget, page =>
+            {
+                progress!(page);
+                // Hold the first committed page through the actual processing budget.
+                deadline.CancelAfter(budget);
+                deadline.Token.WaitHandle.WaitOne();
+                ct.ThrowIfCancellationRequested();
+            });
+            await Pulse(ct);
+            return result;
+        }
+
+        public Task<JsonObject> ExpireAdSnapshotsAsync(DateTime now, int batch, CancellationToken ct, Action<JsonObject> progress) =>
+            runtime.ExpireAdSnapshotsAsync(now, batch, ct, progress);
+        public Task<bool> TryLockAsync(string name, CancellationToken ct) => runtime.TryLockAsync(name, ct);
+        public Task ReleaseLockAsync(string name, CancellationToken ct) => runtime.ReleaseLockAsync(name, ct);
+        public Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct) => runtime.ReadDatabaseSizeAsync(ct);
+        public Task CloseInactiveProblemsAsync(DateTime now, Action<long> progress, CancellationToken ct) =>
+            runtime.CloseInactiveProblemsAsync(now, progress, ct);
+        public Task PruneJournalHoursAsync(DateTime now, CancellationToken ct) => runtime.PruneJournalHoursAsync(now, ct);
+        public async Task PruneAccountCheckRowsAsync(Action<JsonObject, bool> progress, CancellationToken ct)
+        {
+            // File-audit cleanup hands off directly, with no intervening lock check.
+            await Pulse(ct);
+            await runtime.PruneAccountCheckRowsAsync(progress, ct);
+        }
+        public Task<JsonObject> RetainInboxAsync(DateTime cutoff, DateTime received, Guid after, int limit, CancellationToken ct) =>
+            runtime.RetainInboxAsync(cutoff, received, after, limit, ct);
+        public Task<JsonObject> RetainReceiptsAsync(DateTime cutoff, Guid after, int limit, CancellationToken ct) =>
+            runtime.RetainReceiptsAsync(cutoff, after, limit, ct);
+        public Task<long?> PruneFileAuditCheckReceiptsAsync(int limit, CancellationToken ct) =>
+            runtime.PruneFileAuditCheckReceiptsAsync(limit, ct);
+        public Task<JsonObject> RetainOutboxAsync(DateTime cutoff, Guid after, int limit, CancellationToken ct) =>
+            runtime.RetainOutboxAsync(cutoff, after, limit, ct);
+        public ValueTask DisposeAsync() => runtime.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Worker_persists_each_phase_and_finishes_with_a_budget_limited_cursor()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await Seed(db, 2, 10, ct);
+        await AdDcImportPerformanceTests.SeedProcessingRows(db, 1, 1, 0, 0, 0, ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into findings(id,fingerprint,rule_code,title,status,severity,last_seen_utc)
+            values(1001,'sweep-1001','synthetic-rule','Synthetic problem','new','high',(now()-interval '15 days')::text)
+            """, ct);
+        using var state = new StorageLifecycleTests.State();
+        await using var session = new PulsedSession(new LifecycleRuntime(key => key switch {
+            "ADLOG_PG_DSN" => fixture.Dsn("sli_storage_lifecycle_login"),
+            "ADLOG_STORAGE_LIFECYCLE_DELETE_DSN" => fixture.Dsn("sli_storage_lifecycle_delete_login"),
+            _ => null
+        }, state.Files), db);
+        var errors = new List<string>();
+        var worker = new StorageLifecycleWorker(session, state.Files, heartbeatDelay: session.Delay,
+            refreshJournalHours: async (report, token) => { report!(3); await session.Pulse(token); })
+            { HeartbeatDiagnostic = errors.Add };
+        var lines = new List<JsonObject>();
+        int exit = await worker.RunAsync(new(Once: true), line => {
+            _ = LifecycleJson.Canonical(line);
+            lines.Add(line);
+        }, ct);
+        Assert.Empty(errors);
+        var final = lines.Last();
+        Assert.True(exit == 0, final["reason"]?.ToString());
+        var rows = session.Rows;
+        Assert.NotNull(rows["startup"]);
+        Assert.Equal(3, rows["journal_hourly_refresh"]["journal_hours_refreshed"]!.GetValue<int>());
+        Assert.NotNull(rows["problem_autoclose"]);
+        await using var finding = new NpgsqlCommand("select status from findings where id=1001", db);
+        Assert.Equal("closed", await finding.ExecuteScalarAsync(ct));
+        Assert.Equal(2, rows["agent_inbox_retention"]["inbox_rows_scanned"]!.GetValue<int>());
+        Assert.NotNull(rows["agent_receipt_retention"]["receipt_rows_scanned"]);
+        Assert.NotNull(rows["semantic_outbox_retention"]["outbox_rows_scanned"]);
+        Assert.NotNull(rows["file_audit_check_receipt_retention"]["file_audit_check_receipts_deleted_count"]);
+        Assert.Equal("complete", rows["account_check_cleanup"]["account_check_cleanup"]!["status"]!.GetValue<string>());
+        const string hot = "hot_processing_retention";
+        var page = rows["partition_retention"]["partitions"]![hot]!;
+        Assert.Equal("running", page["status"]!.GetValue<string>());
+        Assert.Equal(1L, page["cursor"]![2]!.GetValue<long>());
+        var sleep = rows["sleep"];
+        Assert.Equal("budget_used", sleep["partitions"]![hot]!["status"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(page["cursor"], sleep["partitions"]![hot]!["cursor"]));
+        Assert.Equal("completed", sleep["last_result_phase"]!.GetValue<string>());
+        Assert.Equal(final["started_at_utc"]!.ToString(), sleep["last_cycle_started_at"]!.ToString());
+        Assert.Equal(final["ended_at_utc"]!.ToString(), sleep["last_cycle_completed_at"]!.ToString());
+        Assert.Equal(final["ended_at_utc"]!.ToString(), sleep["last_success_at"]!.ToString());
+        Assert.NotNull(sleep["result_age_seconds"]);
+        Assert.Equal(final["cycle_id"]!.ToString(), sleep["last_successful_watermark"]!.ToString());
+        Assert.Equal(final["watermark_updated_at"]!.ToString(), sleep["watermark_updated_at"]!.ToString());
+        Assert.True(JsonNode.DeepEquals(final, state.Files.Read("storage-lifecycle-last.json")));
+        var digest = final["result_digest"]!.GetValue<string>();
+        Assert.Equal(digest, sleep["last_result_digest"]!.GetValue<string>());
+        final.Remove("result_digest");
+        Assert.Equal(digest, LifecycleJson.Hash(final).ToLowerInvariant());
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
+    public async Task Worker_persists_schema_warning_lock_override_and_maintenance_failure()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        using var state = new StorageLifecycleTests.State();
+        bool maintenance = true;
+        LifecycleRuntime Runtime() => new(key => key switch {
+            "ADLOG_PG_DSN" => fixture.Dsn("sli_storage_lifecycle_login"),
+            "ADLOG_STORAGE_LIFECYCLE_DELETE_DSN" when maintenance => fixture.Dsn("sli_storage_lifecycle_delete_login"),
+            _ => null
+        }, state.Files);
+        await PostCollectionPostgres.Sql(db,
+            "revoke select on public.sli_agent_packet_quarantine from adlog_storage_lifecycle_delete", ct);
+        await using (var runtime = Runtime())
+        {
+            var worker = new StorageLifecycleWorker(runtime, state.Files);
+            Assert.Equal(0, await worker.RunAsync(new(Once: true), _ => { }, ct));
+            var warning = await ReadHeartbeat(db, "warning", "sleep", ct);
+            Assert.Equal("skipped", warning["agent_inbox_retention"]!["status"]!.GetValue<string>());
+            Assert.Equal("inbox_retention_schema_not_ready", warning["last_cycle_reason"]!.GetValue<string>());
+            runtime.WaitingForLock(true);
+            await runtime.HeartbeatAsync("warning", "processing", 900, state.Files.Read("storage-lifecycle-last.json")!, ct);
+            var waiting = await ReadHeartbeat(db, "warning", "waiting_for_lock", ct);
+            Assert.Equal("waiting_for_lock", waiting["lifecycle_phase"]!.GetValue<string>());
+            Assert.True(JsonNode.DeepEquals(warning["partitions"], waiting["partitions"]));
+        }
+        maintenance = false;
+        await using var blocked = Runtime();
+        Assert.Equal(2, await new StorageLifecycleWorker(blocked, state.Files).RunAsync(new(Once: true), _ => { }, ct));
+        var failed = await ReadHeartbeat(db, "failed", "error", ct);
+        Assert.Equal("failed", failed["last_result_phase"]!.GetValue<string>());
+        Assert.Equal(nameof(LifecycleBlocked), failed["last_error_type"]!.GetValue<string>());
+        Assert.Equal("storage_lifecycle_delete_credentials_required", failed["last_cycle_reason"]!.GetValue<string>());
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
     static string Packet(int n) => $"00000000-0000-4000-8000-{n:000000000000}";
     internal static NpgsqlDataSource Deletion(SqlPostgresFixture fixture) => NpgsqlDataSource.Create(
         new NpgsqlConnectionStringBuilder(fixture.Dsn("sli_storage_lifecycle_delete_login")) {

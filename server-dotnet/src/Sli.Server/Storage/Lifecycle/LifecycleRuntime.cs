@@ -415,8 +415,8 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
                     time.Value = reader.GetDateTime(4);
                     uuid.Value = reader.GetGuid(5);
                     id.Value = reader.GetInt64(6);
-                    details["cursor"] = new JsonArray(JsonValue.Create((DateTime)time.Value),
-                        JsonValue.Create((Guid)uuid.Value), JsonValue.Create((long)id.Value));
+                    details["cursor"] = new JsonArray(LifecycleJson.Iso((DateTime)time.Value),
+                        ((Guid)uuid.Value).ToString("D"), JsonValue.Create((long)id.Value));
                     if (table == "storage_v2_event_identity_allocations")
                     {
                         StorageLifecycleWorker.Add(details, "representations_deleted", reader.GetInt64(7));
@@ -483,7 +483,7 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
                 StorageLifecycleWorker.Add(details, "results_deleted", reader.GetInt64(7));
                 StorageLifecycleWorker.Add(details, "steps_deleted", reader.GetInt64(8));
                 StorageLifecycleWorker.Add(details, "contributions_deleted", reader.GetInt64(9));
-                details["cursor"] = new JsonArray(JsonValue.Create((DateTime)time.Value),
+                details["cursor"] = new JsonArray(LifecycleJson.Iso((DateTime)time.Value),
                     JsonValue.Create((string)id.Value));
             }
             double elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(batchStart).TotalMilliseconds;
