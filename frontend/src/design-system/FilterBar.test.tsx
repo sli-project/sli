@@ -100,6 +100,19 @@ it("renders quickFilters above the additional block and does not open it by itse
   expect(more.open).toBe(false);
 });
 
+it("shows opted-in inline labels while keeping ordinary search compact", () => {
+  render(<FilterBar layout="inline" fields={[
+    { key: "q", kind: "text", label: "Search" },
+    { key: "computer", kind: "text", label: "Computer", showLabel: true, placeholder: "" },
+  ]} values={{}} onApply={vi.fn()}/>);
+  const search = screen.getByRole<HTMLInputElement>("searchbox", { name: "Search" });
+  const computer = screen.getByRole<HTMLInputElement>("searchbox", { name: "Computer" });
+  expect(search.labels![0].classList.contains("sli-ds-sr-only")).toBe(true);
+  expect(search.placeholder).toBe("Поиск");
+  expect(computer.labels![0].classList.contains("sli-ds-sr-only")).toBe(false);
+  expect(computer.placeholder).toBe("");
+});
+
 it("keeps inline search outside additional filters and applies their draft together", async () => {
   const apply = vi.fn();
   render(<FilterBar fields={fields} layout="inline" primaryKeys={["q"]} values={{}} onApply={apply}/>);

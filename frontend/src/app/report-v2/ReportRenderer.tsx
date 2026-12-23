@@ -281,10 +281,6 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     setSelected(row);
     setUserDetailTab(tab);
   };
-  const infrastructureChanges = infrastructure ? views.filter((item) => ["changes", "privileged_changes"].includes(item.key)) : [];
-  const infrastructureChange = infrastructureChanges.some((item) => item.key === view.key);
-  const displayedViews = infrastructureChanges.some((item) => item.key === "changes")
-    ? views.filter((item) => item.key !== "privileged_changes") : views;
   const tabFilters = useRef<Record<string, { values: FilterValues; sort: SortState | null }>>({});
   useEffect(() => { tabFilters.current[activeView] = { values, sort }; }, [activeView, values, sort]);
   const selectView = (key: string) => {
@@ -755,7 +751,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
     onClear: changeQueuePeriod,
   } : undefined;
 
-  const namedViews = displayedViews.map((item) => {
+  const namedViews = views.map((item) => {
     const itemBranch = viewBranches?.[item.key];
     const label = computersScreen ? t(computerLogons ? "reports.computers.logons" : item.key === "checks" ? "reports.computers.review"
       : item.key === "changes" ? "reports.v2.ad.computers.v6.views.changes.title" : "reports.computers.all") : item.title || item.key;
@@ -829,7 +825,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
   const renderEmptyTable = ready && state === "empty" && (independentUsers || computersScreen
     || view.kind === "custom" || (view.source ?? "items") !== "items");
   const title = computerReport ? t("shell.nav.computers-report") : definition.title;
-  return <ResultWindowContext.Provider value={first?.window}><Tabs items={computerLogons ? [...linkedViews, ...namedViews] : [...namedViews, ...linkedViews]} active={infrastructureChange && displayedViews.some((item) => item.key === "changes") ? "changes" : view.key} onChange={(key) => {
+  return <ResultWindowContext.Provider value={first?.window}><Tabs items={computerLogons ? [...linkedViews, ...namedViews] : [...namedViews, ...linkedViews]} active={view.key} onChange={(key) => {
     if (additionalTabs.some((item) => item.key === key)) onAdditionalTab?.(key,
       computersScreen ? new URLSearchParams(computerSearchText) : searchFromValues(definition, values));
     else selectView(key);
@@ -895,11 +891,7 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
             setValues({ ...current, scope: current.domain || current.domain_id ? undefined : "all" });
           } else setValues(next);
         }}
-        quickFilters={infrastructureChange && infrastructureChanges.length > 1 ? <div className="sli-ds-field">
-          <label htmlFor="infrastructure-view">{t("reports.v2.ad.infrastructure.views.changes.title")}</label>
-          <Select id="infrastructure-view" label={t("reports.v2.ad.infrastructure.views.changes.title")} value={view.key}
-            options={infrastructureChanges.map((item) => ({ value: item.key, label: item.title ?? item.key }))} onChange={selectView}/>
-        </div> : domainEvents && presets.length ? <div className="sli-ds-header__meta" role="group" aria-label={t("reports.renderer.quick_scenarios")}>
+        quickFilters={domainEvents && presets.length ? <div className="sli-ds-header__meta" role="group" aria-label={t("reports.renderer.quick_scenarios")}>
           {presets.map((preset) => <button key={preset.label} type="button" className="sli-ds-chip" aria-pressed={isPresetActive(definition, values, preset.params)} onClick={() => selectPreset(preset.params)}>{preset.label}</button>)}
         </div> : gpoReport && view === mainView ? <div role="group" aria-label={t("reports.renderer.quick_scenarios")} className="sli-ds-header__actions">
         {presets.map((preset) => {
@@ -934,13 +926,13 @@ function ReportBody({ definition: sourceDefinition, initialSearch, additionalTab
           onClick={() => setSelected(null)}>{t("reports.computers.toggle_details")}</button> : null}
       </div>
     </div> : independentUsers ? <><div className="sli-ds-report__toolbar">
-      <ViewTabs views={displayedViews}/>
+      <ViewTabs views={views}/>
       <div className="sli-ds-header__actions">
         <div className="sli-ds-header__actions" ref={setUserColumnsTarget}/>
         {!userHistory ? <button type="button" className="sli-ds-button" aria-pressed={!!selected} disabled={!selected && !rows.length}
           onClick={() => selected ? setSelected(null) : selectUser(rows[0])}>{t("reports.ad.users.list.details")}</button> : null}
       </div>
-    </div>{disabledActivity && rows.length > 0 && state !== "denied" ? <p>{t("reports.v2.ad.users.v2.views.disabled_active.description")}</p> : null}</> : <ViewTabs views={displayedViews}/>}
+    </div>{disabledActivity && rows.length > 0 && state !== "denied" ? <p>{t("reports.v2.ad.users.v2.views.disabled_active.description")}</p> : null}</> : <ViewTabs views={views}/>}
     tabbed={views.length + (computersScreen ? linkedViews.length : 0) > 1}
     state={state === "denied" || renderEmptyTable ? "ok" : state === "not_collected" ? "partial" : state}
     stateMessage={first?.state === state ? first.state_message : undefined}

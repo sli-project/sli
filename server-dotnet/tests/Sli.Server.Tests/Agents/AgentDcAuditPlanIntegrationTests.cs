@@ -206,6 +206,77 @@ public sealed class AgentDcAuditPlanIntegrationTests
     }
 
     [Fact]
+    public void Adding_accounts_then_removing_pre_journal_powershell_stops_powershell_collection()
+    {
+        var (config, policy) = BeforeJournal(["powershell"]);
+        config = SwitchGroup(config, policy, "accounts", true);
+        config = SwitchGroup(config, policy, "powershell", false);
+
+        var effective = AdDcConfig.Parse(config, EventCatalog.Load());
+        Assert.False(effective.Channels[DcAuditPlan.PowerShell]);
+        Assert.Equal(DcAuditPlan.Groups["accounts"].EventIds.Append(4624).Order(), effective.AllowEventIds!.Order());
+    }
+
+    [Theory]
+    [InlineData()]
+    [InlineData("powershell")]
+    [InlineData("powershell", "processes")]
+    public void Collection_follows_every_switch_sequence(params string[] initial)
+    {
+        var (config, policy) = BeforeJournal(initial);
+        var catalog = EventCatalog.Load();
+        Walk(config, policy, initial.ToHashSet(), 3);
+
+        void Walk(JsonObject current, JsonObject control, HashSet<string> active, int depth)
+        {
+            foreach (var group in new[] { "accounts", "powershell", "processes" })
+            foreach (bool add in new[] { true, false })
+            {
+                var nextPolicy = control.DeepClone().AsObject();
+                var expected = new HashSet<string>(active);
+                JsonObject next;
+                if (!add && !expected.Remove(group))
+                {
+                    Assert.Throws<AgentControlException>(() => SwitchGroup(current, nextPolicy, group, false));
+                    next = current;
+                }
+                else
+                {
+                    if (add) expected.Add(group);
+                    next = SwitchGroup(current, nextPolicy, group, add);
+                }
+                var effective = AdDcConfig.Parse(next, catalog);
+                Assert.Equal(DcAuditPlan.EventIds(expected).Append(4624).Order(), effective.AllowEventIds!.Order());
+                Assert.Equal(DcAuditPlan.CollectionChannels(expected).Union(["Security", "Directory Service"]).Order(),
+                    effective.Channels.Where(pair => pair.Value).Select(pair => pair.Key).Order());
+                Assert.Equal(expected.Order(), nextPolicy["dc_audit_groups"]?.Deserialize<string[]>()?.Order() ?? Array.Empty<string>().Order());
+                if (depth > 1) Walk(next, nextPolicy, expected, depth - 1);
+            }
+        }
+    }
+
+    private static (JsonObject Config, JsonObject Policy) BeforeJournal(string[] groups)
+    {
+        var config = JsonNode.Parse("""
+            {"source_name":"dc.example.test","connect_address":"localhost","batch_size":128,
+             "channels":{"Security":true,"System":false,"Directory Service":true},"allow_event_ids":[4624]}
+            """)!.AsObject();
+        if (groups.Length == 0) return (config, []);
+        var initial = AgentDcAuditPlanService.Plan(config, [], JsonSerializer.SerializeToElement(groups),
+            JsonSerializer.SerializeToElement(new { }));
+        return (initial.Config!, initial.Policy);
+    }
+
+    private static JsonObject SwitchGroup(JsonObject config, JsonObject policy, string group, bool add)
+    {
+        var change = AgentDcAuditPlanService.Plan(config, policy,
+            JsonSerializer.SerializeToElement<string[]>(add ? [group] : []),
+            JsonSerializer.SerializeToElement(add ? new { } : null), removed: add ? [] : [group], track: true);
+        foreach (var (key, value) in change.Policy) policy[key] = value?.DeepClone();
+        return change.Config ?? config;
+    }
+
+    [Fact]
     public void Remove_one_then_last_preserves_manual_subscription_and_shared_ids()
     {
         var config = JsonNode.Parse("""

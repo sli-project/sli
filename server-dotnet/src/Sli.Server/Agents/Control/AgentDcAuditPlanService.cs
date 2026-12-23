@@ -369,6 +369,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         var journal = control[JournalKey] as JsonObject;
         string[] managed = control["dc_audit_groups"] is JsonArray selected ? ReadGroups(AgentControlJson.Element(selected)) : [];
         var recorded = journal?["groups"]?.Deserialize<string[]>() ?? [];
+        var inherited = (journal?["inherited"]?.Deserialize<string[]>() ?? []).Union(managed.Except(recorded)).ToHashSet();
         var previousGroups = recorded.Union(managed).ToArray();
         bool adws = groups.Contains(DcAuditPlan.Adws);
         bool hasConsent = windows.ValueKind == JsonValueKind.Object && windows.TryGetProperty(DcAuditPlan.AdwsConsent, out _);
@@ -421,7 +422,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         bool unrestricted = oldIds is null || journal?["unrestricted"]?.GetValue<bool>() == true;
         if (remove)
         {
-            var legacy = removed.Except(recorded).ToArray();
+            var legacy = removed.Where(group => !recorded.Contains(group) || inherited.Contains(group)).ToArray();
             var keepChannels = DcAuditPlan.CollectionChannels(remaining).ToHashSet();
             var keepIds = remaining.Select(group => DcAuditPlan.Groups[group])
                 .Where(group => !group.Channels.Any(DcCursor.AuthSmbLog)).SelectMany(group => group.EventIds).ToHashSet();
@@ -439,11 +440,16 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                         || DcAuditPlan.Groups[group].EventIds.All(originalIds.Contains));
                 if (legacy.Except(previousGroups).Any(group => !track || !Present(group))) throw Invalid();
                 legacy = legacy.Where(Present).ToArray();
+                // Shared subscriptions must be released when the last remaining group goes away.
+                var legacyIds = DcAuditPlan.EventIds(legacy);
+                ownedIds.UnionWith(legacyIds.Intersect(keepIds));
+                ownedChannels.UnionWith(DcAuditPlan.CollectionChannels(legacy).Intersect(keepChannels)
+                    .Where(channel => !catalog.EventIds(channel).Except(legacyIds).Except(keepIds).Any(originalIds.Contains)));
                 var others = DcAuditPlan.Groups.Keys.Except(removed).Where(Present).ToArray();
                 keepIds.UnionWith(DcAuditPlan.EventIds(others));
                 keepChannels.UnionWith(DcAuditPlan.CollectionChannels(others));
                 newIds ??= originalIds.ToHashSet();
-                newIds.ExceptWith(DcAuditPlan.EventIds(legacy).Except(keepIds));
+                newIds.ExceptWith(legacyIds.Except(keepIds));
                 foreach (var channel in DcAuditPlan.CollectionChannels(legacy).Except(keepChannels))
                     if (DcCursor.AuthSmbLog(channel) || !catalog.EventIds(channel).Any(newIds.Contains))
                         newChannels.Remove(channel);
@@ -522,6 +528,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             var updated = JsonSerializer.SerializeToNode(new
             {
                 groups = remaining.Order(), removed = released.Order(), unrestricted,
+                inherited = inherited.Intersect(remaining).Order(),
                 channels = ownedChannels.Intersect(newChannels).Order(), ids = ownedIds.Intersect(newIds ?? []).Order(),
             });
             if (!JsonNode.DeepEquals(journal, updated)) policy[JournalKey] = updated;

@@ -104,7 +104,10 @@ public sealed class AdDcHygieneTests
             var request = new AdV2Request("ad.infrastructure", "view", null, [1], new(), "controls", null, false, 100, null, "UTC")
                 { Access = AdLdapAuditTests.Access(dc.Item3, true, true, "System", events) };
             await AdDcHygiene.AddAsync(db, rows, request, new ConfigurationBuilder().Build(), ct);
-            return AdInfrastructure.Compose(rows, new()).ToDictionary(r => r.Text("control_id")!);
+            var history = new Dictionary<(long, string, string), JsonObject>();
+            if (rows[1]["previous_spooler"] is JsonObject previous)
+                history[(2, "domain_health", "spooler_state")] = previous;
+            return AdInfrastructure.Compose(rows, new(), history: history).ToDictionary(r => r.Text("control_id")!);
         }
         await Transition(1, "Print Spooler", "running");
         await Transition(2, "Other", "stopped");
@@ -114,6 +117,12 @@ public sealed class AdDcHygieneTests
         Assert.DoesNotContain("dc.spooler", (await Read(false)).Keys);
         await Transition(3, "Spooler", "stopped");
         Assert.Equal("passed", (await Read(true))["dc.spooler"].Text("qualification"));
+        await Transition(4, "Spooler", "unknown");
+        var missing = (await Read(true))["dc.spooler"];
+        Assert.Equal("not_evaluated", missing.Text("qualification"));
+        Assert.Equal("stopped", missing.Text("actual_value"));
+        Assert.Equal(at.AddSeconds(3).ToUnixTimeMilliseconds(), missing.Time("previous_at_utc").ToUnixTimeMilliseconds());
+        Assert.DoesNotContain("dc.spooler", (await Read(false)).Keys);
     }
 
     private static void AssertTitles(JsonObject row, string en, string ru)

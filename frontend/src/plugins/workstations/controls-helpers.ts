@@ -328,7 +328,7 @@ export function collectionPlan(controls: WorkstationControlsDto | null, locale: 
         locale === "en"
           ? "Hardware, BitLocker & SW Inventory"
           : "Инвентаризация железа, BitLocker и ПО",
-      channel: "Agent inventory",
+      channel: t("workstations.flagship.controls.agent_inventory"),
       load: "low" as const,
       covered: hwCovered,
       total,

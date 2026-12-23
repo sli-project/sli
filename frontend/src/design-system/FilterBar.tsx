@@ -12,7 +12,7 @@ import { SearchMultiSelect, type SearchOption } from "./SearchMultiSelect";
 export type FilterOption = { value: string; label: string; count?: number };
 
 export type FilterField =
-  | { key: string; label: string; kind: "text"; placeholder?: string; wide?: boolean; nested?: { key: string; label: string }; immediate?: boolean }
+  | { key: string; label: string; kind: "text"; placeholder?: string; showLabel?: boolean; wide?: boolean; nested?: { key: string; label: string }; immediate?: boolean }
   | { key: string; label: string; kind: "select"; options: FilterOption[]; immediate?: boolean; hideLabel?: boolean }
   | { key: string; label: string; kind: "checkbox"; onValue: string; offValue: string }
   | { key: string; label: string; kind: "multiselect"; options: FilterOption[] }
@@ -127,7 +127,7 @@ export function FilterBar({ fields, values, onApply, defaults = {}, primaryKeys,
         }}/>
     </div>;
     return <div key={field.key} className="sli-ds-field" data-kind={field.kind} data-wide={field.wide || undefined}>
-      <label htmlFor={id} className={layout === "inline" ? "sli-ds-sr-only" : undefined}>{field.label}</label>
+      <label htmlFor={id} className={layout === "inline" && !field.showLabel ? "sli-ds-sr-only" : undefined}>{field.label}</label>
       <input id={id} type="search" value={(draft[field.key] as string | undefined) ?? ""} placeholder={field.placeholder ?? t("filters.search")}
         onBlur={() => { if (applyInline && draft[field.key] !== values[field.key]) apply(draft); }} onChange={(event) => {
           set(field.key, event.target.value);

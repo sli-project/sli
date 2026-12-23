@@ -582,7 +582,8 @@ for (const screen of screens) {
       await expect(page).toHaveURL(/q=/);
     }
     if (isAdState) {
-      await expect(page.getByRole('tab', { name: 'Изменения AD', exact: true })).toBeVisible();
+      await expect(page.locator('main').getByRole('tab')).toHaveCount(0);
+      await expect(page.locator('main .sli-ds-table__toolbar input[type=search]')).toBeVisible();
       await expect(page.locator('main header').getByLabel(/^Период ·/)).toHaveCount(0);
       const passed = page.getByRole('button', { name: 'Пройдено 10', exact: true });
       await expect(passed).toHaveAttribute('aria-pressed', 'false');
@@ -985,13 +986,6 @@ for (const locale of ['ru', 'en']) {
       const condition = russian ? 'Контроллер зарегистрирован в DNS' : 'Controller is registered in DNS';
       const definition = definitions.get('ad.infrastructure')!;
       const reportPath = '/api/v2/reports/ad.infrastructure';
-      const spn = 'HTTP/service.example.test';
-      const owners = ['svc_demo_reports', 'svc_demo_archive'].map((name, index) => ({
-        entity_id: 40 + index, entity_name: name, owner_count: 2, domain_id: 1, run_id: 'demo-run',
-        spn, normalized_spn: spn.toLowerCase(), observed_at_utc: observed,
-      }));
-      await page.route(url => url.pathname === reportPath + '/data' && url.searchParams.get('tab') === 'spn_collisions',
-        route => route.fulfill({ json: { ...resultFor(definition, 0), state: 'ok', collections: { spn_collisions: owners } } }));
       const current = {
         row_id: '7:dc.dns', control_id: 'dc.dns', entity_id: 7, entity_name: host,
         entity_type: 'domain_controller', label: title, domain_id: 1, domain_name: 'example.test',
@@ -1027,7 +1021,11 @@ for (const locale of ['ru', 'en']) {
           items: [current, ldap, ...passed], filtered_count: passed.length + 2 } }));
 
       await page.goto('/app/report/ad.infrastructure?domain=1');
-      const parameter = page.getByRole('button', { name: title, exact: true });
+      const main = page.locator('main');
+      await expect(main.getByRole('heading', { level: 1 })).toBeVisible();
+      await expect(main.getByRole('tab')).toHaveCount(0);
+      await expect(main.locator('.sli-ds-table__toolbar input[type=search]')).toBeVisible();
+      const parameter = main.getByRole('table').getByRole('button', { name: title, exact: true });
       const scroll = page.locator('main .sli-ds-table__scroll').first();
       await expect(parameter).toBeVisible();
       const fullWidth = (await scroll.boundingBox())!.width;
@@ -1067,18 +1065,7 @@ for (const locale of ['ru', 'en']) {
       await expect(ldapPanel.getByText(ldapCondition, { exact: true })).toBeVisible();
       await expect(ldapPanel.getByRole('heading', { name: russian ? 'Что сделать' : 'What to do' })).toHaveCount(0);
 
-      if (russian && width === 1920) {
-        await page.getByRole('tab', { name: 'Коллизии SPN 2', exact: true }).click();
-        const collisions = page.getByRole('table', { name: 'Коллизии SPN', exact: true }).getByRole('row').filter({
-          has: page.getByRole('cell', { name: spn, exact: true }),
-        });
-        const links = collisions.getByRole('link');
-        await expect(collisions).toHaveCount(2);
-        await expect(links).toHaveText(['svc_demo_reports', 'svc_demo_archive']);
-        const objects = testInfo.outputPath('ad-state-affected-objects.png');
-        await page.screenshot({ path: objects });
-        await testInfo.attach('ad-state-affected-objects.png', { path: objects, contentType: 'image/png' });
-      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
       expect(unexpected).toEqual([]);
     });
   }
@@ -1122,6 +1109,67 @@ test('Journal overview fits at 1456 px with its histogram and collapsed problem'
   await testInfo.attach('journal-geometry.json', { body: JSON.stringify(geometry), contentType: 'application/json' });
   await page.screenshot({ path: testInfo.outputPath('journal-overview-1456.png') });
 });
+
+for (const locale of ['ru', 'en'] as const) {
+  for (const width of [1000, 1366, 1600]) {
+    test(`Journal additional filters keep visible labels and restore values ${locale} ${width}`, async ({ page }, info) => {
+      await page.setViewportSize({ width, height: 900 });
+      await installStandardFixtures(page, 60, 1, { locale, theme: 'light' });
+      const ru = locale === 'ru';
+      const fields = [
+        ['source_ip', ru ? 'IP источника' : 'Source IP', '192.0.2.10'],
+        ['computer', ru ? 'Компьютер' : 'Computer', 'dc01.example.test'],
+        ['event_code', ru ? 'Код события' : 'Event ID', '4625'],
+      ] as const;
+      const requests: URL[] = [];
+      page.on('request', request => {
+        const url = new URL(request.url());
+        if (url.pathname === '/api/v2/reports/events.journal/data') requests.push(url);
+      });
+      const checkFilters = async (active: boolean) => {
+        const read = (url: URL) => fields.map(([key]) => url.searchParams.get(key));
+        const expected = fields.map(([, , value]) => active ? value : null);
+        await expect.poll(() => read(new URL(page.url()))).toEqual(expected);
+        await expect.poll(() => requests.length && read(requests.at(-1)!)).toEqual(expected);
+      };
+      await page.goto('/app/report/events.journal?domain=1');
+      await expect(page.getByRole('heading', { name: ru ? 'Журнал событий' : 'Event journal' })).toBeVisible({ timeout: 30_000 });
+      const primary = page.getByPlaceholder(ru ? 'Учётная запись, компьютер, адрес, событие' : 'Account, computer, address, event');
+      await expect(primary).toBeVisible();
+      expect(await primary.evaluate((input: HTMLInputElement) => input.labels![0].offsetHeight)).toBe(1);
+      await page.getByText(ru ? 'Ещё фильтры' : 'More filters', { exact: true }).click();
+      const popover = page.locator('.sli-ds-filters__popover');
+      const checkLabels = async () => {
+        for (const [, name] of fields) {
+          const input = popover.getByRole('searchbox', { name, exact: true });
+          const label = popover.getByText(name, { exact: true });
+          await expect(input).toHaveAttribute('placeholder', '');
+          await expect(label).toHaveAttribute('for', await input.getAttribute('id') as string);
+          await expect(label).toBeInViewport({ ratio: 1 });
+          const box = await label.evaluate(el => ({
+            height: el.getBoundingClientRect().height, clip: getComputedStyle(el).clip,
+            fits: el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight,
+          }));
+          expect(box.height).toBeGreaterThan(1);
+          expect(box.clip).toBe('auto');
+          expect(box.fits).toBe(true);
+        }
+      };
+      await checkLabels();
+      for (const [, name, value] of fields) await popover.getByRole('searchbox', { name, exact: true }).fill(value);
+      await popover.getByRole('button', { name: ru ? 'Применить' : 'Apply' }).click();
+      await checkFilters(true);
+      await checkLabels();
+      await info.attach('journal-filters', { body: await page.screenshot(), contentType: 'image/png' });
+      requests.length = 0;
+      await page.reload();
+      await checkFilters(true);
+      for (const [, name, value] of fields) await expect(popover.getByRole('searchbox', { name, exact: true })).toHaveValue(value);
+      await popover.getByRole('button', { name: ru ? 'Сбросить' : 'Reset' }).click();
+      await checkFilters(false);
+    });
+  }
+}
 
 test('Grouped journal attempts fit in the Event cell with their event code', async ({ page }, info) => {
   await page.setViewportSize({ width: 1920, height: 844 });
