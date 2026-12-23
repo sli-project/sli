@@ -6,7 +6,7 @@ namespace Sli.Server.Operations;
 
 internal static class SystemStatusProblems
 {
-    private static readonly HashSet<string> SourceModules = ["sli.windows.ad-dc", "sli.ad-snapshot", "sli.gpo-snapshot"];
+    internal static readonly IReadOnlySet<string> SourceModules = new HashSet<string> { "sli.windows.ad-dc", "sli.ad-snapshot", "sli.gpo-snapshot" };
 
     internal static JsonArray? Agents(JsonArray? domains, JsonObject health)
     {

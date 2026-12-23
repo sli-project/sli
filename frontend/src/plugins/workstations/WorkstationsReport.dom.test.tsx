@@ -666,7 +666,7 @@ it("shows the workgroup station with an empty domain subtitle under a selected A
   expect(requests.find(url => url.pathname.endsWith("/data"))?.searchParams.get("domain")).toBe("11");
 });
 
-it.each(["ru", "en"] as const)("uses the real registry for fleet → full station → grouped fact → permitted evidence → collection → exact return (%s)", async locale => {
+it.each(["ru", "en"] as const)("pages the fleet and narrows 200 rows to a single source (%s)", async locale => {
   setLocale(locale); mount();
   const tableName = t("workstations.overview.stations");
   const fleetRows = () => (screen.getByRole("table", { name: tableName }) as HTMLTableElement).tBodies[0].rows;
@@ -682,7 +682,19 @@ it.each(["ru", "en"] as const)("uses the real registry for fleet → full statio
   const fleet = new URLSearchParams(window.location.search); fleet.set("source_instance_id", source);
   window.history.pushState(null, "", `${window.location.pathname}?${fleet}`); window.dispatchEvent(new PopStateEvent("popstate"));
   await waitFor(() => expect(fleetRows().length).toBe(1));
-  fireEvent.click(screen.getByRole("link", { name: "WS-WORKSPACE-001" }));
+  expect(screen.getByRole("link", { name: "WS-WORKSPACE-001" })).toBeTruthy();
+  expect(new URLSearchParams(window.location.search).get("limit")).toBe("200");
+  expect(invalidRequests).toEqual([]);
+});
+
+it.each(["ru", "en"] as const)("uses the real registry for fleet → full station → grouped fact → permitted evidence → collection → exact return (%s)", async locale => {
+  setLocale(locale);
+  const fleet = new URLSearchParams(window.location.search);
+  fleet.set("limit", "200");
+  fleet.set("source_instance_id", source);
+  window.history.replaceState(null, "", `${window.location.pathname}?${fleet}`);
+  mount();
+  fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
   await openAllEvents();
   expect(screen.queryByRole("dialog")).toBeNull();
   fireEvent.click(screen.getByRole("link", { name: t("workstations.workspace.event_4624") }));

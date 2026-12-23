@@ -16,7 +16,7 @@ internal static class WorkstationDefenderControl
 {
     private static AgentControlException Invalid() => new("agent_workstation_defender_invalid");
     private static AgentControlException Conflict() => new("agent_audit_plan_changed", 409);
-    private sealed record Target(Guid Id, string Source, long Revision, string Binding, int MaxAge, string? Blocker);
+    internal sealed record Target(Guid Id, string Source, long Revision, string Binding, int MaxAge, string? Blocker);
 
     private static async Task<JsonObject> LoadAgent(NpgsqlConnection db, NpgsqlTransaction tx, Guid id, bool change, CancellationToken ct)
     {
@@ -54,10 +54,18 @@ internal static class WorkstationDefenderControl
         string source = (agent["source_host_id"] ?? agent["host_id"])!.ToString();
         var scope = await WorkstationJournalAdmission.ReadAsync(db, tx, id, source, null, ct);
         if (scope is null || allowed is not null && !allowed(scope)) return null;
+        return EvaluateTarget(agent, id, source, scope, AgentControlJson.Now(), supported);
+    }
+
+    internal static int MaxAge(JsonNode controls) =>
+        (int)Math.Clamp(3L * (controls["interval_seconds"]?.GetValue<int>() ?? 60), 900, 3600);
+
+    internal static Target EvaluateTarget(JsonObject agent, Guid id, string source, WorkstationJournalScope scope,
+        DateTimeOffset now, bool? supported = null)
+    {
         var profile = WorkstationPolicy.Parse(scope.Config);
         var controls = agent["collection_policy"]!;
-        int age = (int)Math.Clamp(3L * (controls["interval_seconds"]?.GetValue<int>() ?? 60), 900, 3600);
-        var now = AgentControlJson.Now();
+        int age = MaxAge(controls);
         long revision = agent["policy_revision"]!.GetValue<long>();
         var binding = AgentWorkstationAuditConsent.ProfileSha256(new JsonObject
         {
@@ -75,7 +83,7 @@ internal static class WorkstationDefenderControl
     }
 
     internal static async Task OfferAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonObject agent, JsonObject result,
-        CancellationToken ct)
+        CancellationToken ct, bool firewallState = false)
     {
         if (await Resolve(db, tx, agent, ct, supported:true) is not { Blocker:null } target) return;
         await using var cmd = new NpgsqlCommand("""
@@ -93,6 +101,8 @@ internal static class WorkstationDefenderControl
             ["challenge"] = r.GetGuid(0).ToString("D"), ["from_utc"] = Iso8601.Format(r.GetDateTime(1)),
             ["source_id"] = target.Source, ["revision"] = target.Revision,
         };
+        if (firewallState && result[WorkstationDefender.Request] is JsonObject request)
+            request[WorkstationDefender.FirewallOffer] = true;
     }
 
     // Independent preview/apply on the existing workstation admin routes. No OS audit plan or command is written.
@@ -139,6 +149,7 @@ internal static class WorkstationDefenderControl
                 changed = enabled && r.GetString(2)!=target.Binding;
                 if (!r.IsDBNull(3)) observed = JsonNode.Parse(r.GetString(3))!.AsObject();
             }
+        observed?.Remove("firewall");
         int remaining = Iso8601.TryParseUtc(observed?["observed_at"]?.ToString(),out var at)
             ? (int)Math.Floor((at.AddSeconds(target.MaxAge)-AgentControlJson.Now()).TotalSeconds) : 0;
         if (remaining<=0 || remaining>target.MaxAge) observed = null;
@@ -174,8 +185,9 @@ internal static class WorkstationDefenderControl
         JsonObject body, ECDsa? key, CancellationToken ct)
     {
         var now = AgentControlJson.Now();
+        string[] keys = ["agent_id","source_id","revision","challenge","observed_at","from_utc","snapshot","engine_version","journal","counts"];
         if (!JsonRead.HasExactly(body,WorkstationDefender.Report,"signature") || body[WorkstationDefender.Report] is not JsonObject s
-            || !JsonRead.HasExactly(s,"agent_id","source_id","revision","challenge","observed_at","from_utc","snapshot","engine_version","journal","counts")
+            || !(JsonRead.HasExactly(s, keys) || JsonRead.HasExactly(s, [..keys, "firewall"]) && WorkstationDefender.ValidFirewall(s["firewall"]))
             || s["agent_id"]?.ToString()!=id.ToString("D") || !Guid.TryParseExact(s["challenge"]?.ToString(),"D",out var challenge)
             || !JsonRead.TryInteger(s["revision"],out var revision) || revision<1 || revision>long.MaxValue
             || !Iso8601.TryParseUtc(s["observed_at"]?.ToString(),out var observed)
@@ -214,6 +226,7 @@ internal static class WorkstationDefenderControl
             ["snapshot"]=snapshot.DeepClone(), ["engine_version"]=s["engine_version"]?.DeepClone(),
             ["journal"]=journal, ["counts"]=counts.DeepClone(),
         };
+        if (s["firewall"] is JsonObject firewall) safe["firewall"] = firewall.DeepClone();
         await using var save = new NpgsqlCommand("""
             update public.sli_workstation_defender597 set observation=@value::jsonb,
                 received_at=clock_timestamp(),challenge=@next

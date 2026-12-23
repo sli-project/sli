@@ -37,6 +37,7 @@ import {
   severityRank,
   signalCategoryOf,
   stationRemediationPowerShell,
+  firewallDetails,
 } from "./controls-helpers";
 import type {
   ControlsSubTab,
@@ -961,6 +962,7 @@ export function WorkstationsReport({
                   expandedContent={(row) => {
                     const p = postureByStation.get(row.station_id);
                     if (!p || expandedFleetId !== row.station_id) return null;
+                    const firewall = firewallDetails(p);
                     const ps = stationRemediationPowerShell(p);
                     const folderTargets = (controls?.folder_audits.targets ?? []).filter(
                       (f) => f.station_key === row.station_id,
@@ -976,6 +978,12 @@ export function WorkstationsReport({
                               {p.defender_engine_version ? `· ${p.defender_engine_version}` : ""}
                             </span>
                           </div>
+                          {firewall && (
+                            <div className="sli-ws-kv" data-alert={p.fw === "off" || undefined}>
+                              <span className="sli-ws-kv__label">{t("workstations.flagship.noc.firewall")}</span>
+                              <span className="sli-ws-kv__val">{firewall}</span>
+                            </div>
+                          )}
                           <div className="sli-ws-kv">
                             <span className="sli-ws-kv__label">{t("workstations.flagship.fleet.bitlocker_kv")}</span>
                             <span className="sli-ws-kv__val sli-ws-mono">

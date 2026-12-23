@@ -9,6 +9,25 @@ namespace Sli.Agent.Core;
 // A fresh bounded observation, independent of the full workstation journal and its cursor.
 public static class WorkstationDefender
 {
+    public const string FirewallHeader = "X-SLI-Workstation-Firewall-State";
+    public const string FirewallOffer = "firewall_state_v1";
+    public sealed record Firewall(bool? Domain = null, bool? Private = null, bool? Public = null,
+        bool? ServiceRunning = null, bool? ThirdParty = null, int? ActiveProfiles = null)
+    {
+        public JsonObject ToJson() => new()
+        {
+            ["domain"] = Domain, ["private"] = Private, ["public"] = Public,
+            ["service_running"] = ServiceRunning, ["third_party"] = ThirdParty,
+            ["active_profiles"] = ActiveProfiles is >= 0 and <= 7 ? ActiveProfiles : null,
+        };
+    }
+
+    public static bool ValidFirewall(JsonNode? node) => node is JsonObject value
+        && JsonRead.HasExactly(value, "domain", "private", "public", "service_running", "third_party", "active_profiles")
+        && value.All(pair => pair.Value is null || (pair.Key == "active_profiles"
+            ? JsonRead.TryInteger(pair.Value, out var mask) && mask >= 0 && mask <= 7
+            : pair.Value.GetValueKind() is JsonValueKind.True or JsonValueKind.False));
+
     public const string Header = "X-SLI-Workstation-Defender";
     public const string Capability = "workstation_defender_v1";
     public const string Request = "workstation_defender_request";
@@ -45,9 +64,12 @@ public static class WorkstationDefender
     }
 
     public static JsonObject? Collect(JsonObject request, string agent, string source, long revision, DateTimeOffset now,
-        IPacketSigner signer, Func<Snapshot> status, Func<DateTimeOffset,DateTimeOffset,Journal> journal)
+        IPacketSigner signer, Func<Snapshot> status, Func<DateTimeOffset,DateTimeOffset,Journal> journal,
+        Func<Firewall>? firewall = null)
     {
-        if (!JsonRead.HasExactly(request, "source_id","from_utc","challenge","revision")
+        string[] keys = ["source_id","from_utc","challenge","revision"];
+        bool extended = request[FirewallOffer]?.GetValueKind() == JsonValueKind.True;
+        if (!JsonRead.HasExactly(request, extended ? [..keys, FirewallOffer] : keys)
             || !Guid.TryParseExact(request["challenge"]?.ToString(),"D",out _)
             || request["source_id"]?.ToString() != source
             || !JsonRead.TryInteger(request["revision"],out var policy) || policy != revision
@@ -89,6 +111,13 @@ public static class WorkstationDefender
             ["engine_version"] = IsVersion(snapshot.Engine) ? snapshot.Engine : null,
             ["journal"] = state, ["counts"] = counts,
         };
+        if (extended)
+        {
+            Firewall result;
+            try { result = firewall?.Invoke() ?? new(); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { result = new(); }
+            summary["firewall"] = result.ToJson();
+        }
         return new JsonObject { [Report] = summary, ["signature"] = Convert.ToBase64String(signer.Sign(CanonicalJson.ToBytes(summary))) };
     }
 }

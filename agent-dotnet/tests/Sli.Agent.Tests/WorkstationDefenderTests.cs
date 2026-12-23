@@ -10,6 +10,89 @@ public sealed class WorkstationDefenderTests
 {
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-01T10:00:00Z");
 
+    [Fact]
+    public void Firewall_requires_explicit_offer_and_survives_unavailable_antivirus()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new JsonObject
+        {
+            ["challenge"] = Guid.NewGuid().ToString(), ["source_id"] = "fixture", ["revision"] = 1,
+            ["from_utc"] = Iso8601.Format(Now),
+        };
+        int reads = 0;
+        JsonObject? Collect() => WorkstationDefender.Collect(request, "agent", "fixture", 1, Now,
+            new EcdsaPacketSigner(key), () => throw new UnauthorizedAccessException(), (_,_) => new(false, []),
+            () => { reads++; return new(true, false, true, true, false, 5); });
+        Assert.False(Collect()![WorkstationDefender.Report]!.AsObject().ContainsKey("firewall"));
+        request[WorkstationDefender.FirewallOffer] = false;
+        Assert.Null(Collect());
+        Assert.Equal(0, reads);
+        request[WorkstationDefender.FirewallOffer] = true;
+        var body = Collect()!;
+        var report = body[WorkstationDefender.Report]!.AsObject();
+        Assert.True(key.VerifyData(CanonicalJson.ToBytes(report), Convert.FromBase64String(body["signature"]!.ToString()),
+            HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+        var fw = report["firewall"]!.AsObject();
+        Assert.True(WorkstationDefender.ValidFirewall(fw));
+        Assert.Equal(5, fw["active_profiles"]!.GetValue<int>());
+        foreach (var invalid in new JsonNode[] { -1, 8, 2.5, "1", false })
+        {
+            fw["active_profiles"] = invalid;
+            Assert.False(WorkstationDefender.ValidFirewall(fw));
+        }
+        fw["active_profiles"] = null;
+        fw["public"] = 1;
+        Assert.False(WorkstationDefender.ValidFirewall(fw));
+        fw["public"] = null;
+        fw["extra"] = null;
+        Assert.False(WorkstationDefender.ValidFirewall(fw));
+    }
+
+    [Fact]
+    public void Only_active_non_default_firewall_replaces_windows_protection()
+    {
+        Assert.False(Windows.WindowsFirewallReader.ActiveReplacement(0, true));
+        Assert.True(Windows.WindowsFirewallReader.ActiveReplacement(0, false));
+        foreach (var inactive in new[] { 1, 2, 3 })
+            Assert.False(Windows.WindowsFirewallReader.ActiveReplacement(inactive, false));
+        Assert.Throws<InvalidOperationException>(() => Windows.WindowsFirewallReader.ActiveReplacement(4, false));
+    }
+
+    [Fact]
+    public void Missing_ambiguous_and_unreadable_values_stay_unknown()
+    {
+        var state = Windows.WindowsFirewallReader.Measure(
+            () => [("Domain", 1), ("Domain", 0), ("Public", 2), ("Private", 0)],
+            () => 8, () => "running", () => false);
+        Assert.Null(state.Domain);
+        Assert.Null(state.Public);
+        Assert.Null(state.ActiveProfiles);
+        Assert.False(state.Private);
+        var denied = Windows.WindowsFirewallReader.Measure(() => throw new UnauthorizedAccessException(),
+            () => 3, () => "unknown", () => throw new UnauthorizedAccessException());
+        Assert.Null(denied.Domain);
+        Assert.Null(denied.ServiceRunning);
+        Assert.Null(denied.ThirdParty);
+        Assert.Equal(3, denied.ActiveProfiles);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public void Interrupted_profile_enumeration_preserves_domain(int enabled, bool expected)
+    {
+        IEnumerable<(string, int)> Profiles()
+        {
+            yield return ("Domain", enabled);
+            throw new UnauthorizedAccessException();
+        }
+
+        var state = Windows.WindowsFirewallReader.Measure(Profiles, () => 1, () => "running", () => false);
+        Assert.Equal(expected, state.Domain);
+        Assert.Null(state.Private);
+        Assert.Null(state.Public);
+    }
+
     private static JsonObject Components()
     {
         var values = ProtectionSnapshot.Unavailable()["components"]!.DeepClone().AsObject();
