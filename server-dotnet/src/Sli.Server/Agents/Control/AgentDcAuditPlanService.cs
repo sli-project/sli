@@ -132,7 +132,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             && !AgentDcRoleConfirmation.Waiting(agent) && SupportsOptionalLogs(agent)
             && agent["rights_probe"]?[DcAuditPlan.PrintCapability]?.GetValue<bool>() == true;
         var change = Plan(config, control, body.GetProperty("groups"), windows, printService, removed,
-            explicitPlan || canRemove && windows.ValueKind != JsonValueKind.Null);
+            canRemove);
         if (windows.ValueKind == JsonValueKind.Object && windows.TryGetProperty(DcAuditPlan.TemplateConsent, out var templates)
             && templates.ValueKind == JsonValueKind.True && !await CertificateAuthorityControl.SubscribedAsync(db, tx, ct))
             throw new AgentControlException("agent_audit_plan_ca_required", 409);
@@ -368,8 +368,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         if (remove ? groups.Length != 0 || windows.ValueKind != JsonValueKind.Null : groups.Length == 0) throw Invalid();
         var journal = control[JournalKey] as JsonObject;
         string[] managed = control["dc_audit_groups"] is JsonArray selected ? ReadGroups(AgentControlJson.Element(selected)) : [];
-        var previousGroups = (journal?["groups"]?.Deserialize<string[]>() ?? []).Union(managed).ToArray();
-        if (removed.Except(previousGroups).Any()) throw Invalid();
+        var recorded = journal?["groups"]?.Deserialize<string[]>() ?? [];
+        var previousGroups = recorded.Union(managed).ToArray();
         bool adws = groups.Contains(DcAuditPlan.Adws);
         bool hasConsent = windows.ValueKind == JsonValueKind.Object && windows.TryGetProperty(DcAuditPlan.AdwsConsent, out _);
         if (adws != hasConsent) throw Invalid();
@@ -421,6 +421,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         bool unrestricted = oldIds is null || journal?["unrestricted"]?.GetValue<bool>() == true;
         if (remove)
         {
+            var legacy = removed.Except(recorded).ToArray();
             var keepChannels = DcAuditPlan.CollectionChannels(remaining).ToHashSet();
             var keepIds = remaining.Select(group => DcAuditPlan.Groups[group])
                 .Where(group => !group.Channels.Any(DcCursor.AuthSmbLog)).SelectMany(group => group.EventIds).ToHashSet();
@@ -428,6 +429,24 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             {
                 keepChannels.Add(DcCursor.PrintAdmin);
                 keepIds.UnionWith(DcAuditPlan.PrintIds);
+            }
+            if (legacy.Length != 0)
+            {
+                // A pre-journal collection has no ownership history. Require the complete
+                // subscription and preserve other subscriptions and unrelated filters.
+                bool Present(string group) => DcAuditPlan.Groups[group].Channels.All(oldChannels.Contains)
+                    && (DcAuditPlan.Groups[group].Channels.Any(DcCursor.AuthSmbLog)
+                        || DcAuditPlan.Groups[group].EventIds.All(originalIds.Contains));
+                if (legacy.Except(previousGroups).Any(group => !track || !Present(group))) throw Invalid();
+                legacy = legacy.Where(Present).ToArray();
+                var others = DcAuditPlan.Groups.Keys.Except(removed).Where(Present).ToArray();
+                keepIds.UnionWith(DcAuditPlan.EventIds(others));
+                keepChannels.UnionWith(DcAuditPlan.CollectionChannels(others));
+                newIds ??= originalIds.ToHashSet();
+                newIds.ExceptWith(DcAuditPlan.EventIds(legacy).Except(keepIds));
+                foreach (var channel in DcAuditPlan.CollectionChannels(legacy).Except(keepChannels))
+                    if (DcCursor.AuthSmbLog(channel) || !catalog.EventIds(channel).Any(newIds.Contains))
+                        newChannels.Remove(channel);
             }
             newChannels.ExceptWith(ownedChannels.Except(keepChannels));
             newIds?.ExceptWith(ownedIds.Except(keepIds));
@@ -497,7 +516,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             }).ToArray(),
         })!.AsObject();
         if (adws) preview[AdwsThreshold] = threshold ?? (revokeAdws ? 0 : control[AdwsThreshold]?.GetValue<int>() ?? 0);
-        if (journal is not null || track && (assignment is not null || policy.Count != 0 || remove))
+        if ((journal is not null || track) && (assignment is not null || policy.Count != 0 || remove))
         {
             var released = (journal?["removed"]?.Deserialize<string[]>() ?? []).Union(removed).Except(remaining);
             var updated = JsonSerializer.SerializeToNode(new

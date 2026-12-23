@@ -323,6 +323,7 @@ export const ru = {
   "reports.gpo.account.minimum_password_age": "Минимальный срок действия пароля",
   "reports.gpo.account.maximum_password_age": "Максимальный срок действия пароля",
   "reports.gpo.account.password_history": "Хранить историю паролей",
+  "reports.gpo.account.clear_text_password": "Хранить пароли с обратимым шифрованием",
   "reports.gpo.account.password_complexity": "Пароль должен отвечать требованиям сложности",
   "reports.gpo.account.account_lockout_threshold": "Порог блокировки учётной записи",
   "reports.gpo.account.account_lockout_duration": "Длительность блокировки учётной записи",

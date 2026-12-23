@@ -100,6 +100,32 @@ public sealed class AgentDcAuditPlanIntegrationTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Existing_collection_without_journal_is_unchanged_on_preview_and_can_be_removed(bool managed)
+    {
+        var config = JsonNode.Parse("""
+            {"source_name":"dc.example.test","connect_address":"localhost","batch_size":128,
+             "channels":{"Security":true,"System":true,"Directory Service":true},"allow_event_ids":[4624]}
+            """)!.AsObject();
+        var groups = JsonSerializer.SerializeToElement(new[] { "powershell" });
+        var none = JsonSerializer.SerializeToElement<object?>(null);
+        var legacy = AgentDcAuditPlanService.Plan(config, [], groups, none);
+        Assert.Empty(legacy.Policy);
+        Assert.False(AgentDcAuditPlanService.Plan(legacy.Config!, [], groups, none, track: true).HasChanges);
+        var empty = JsonSerializer.SerializeToElement(Array.Empty<string>());
+        var control = managed ? new JsonObject { ["dc_audit_groups"] = new JsonArray("powershell"),
+            ["manage_windows_audit"] = true, ["audit_powershell_modules"] = true } : new JsonObject();
+        var change = AgentDcAuditPlanService.Plan(legacy.Config!, control, empty, none, removed: ["powershell"], track: true);
+        if (managed) Assert.False(change.Policy["audit_powershell_modules"]!.GetValue<bool>());
+        var restored = AdDcConfig.Parse(change.Config!, EventCatalog.Load());
+        Assert.False(restored.Channels[DcAuditPlan.PowerShell]);
+        Assert.Equal(new[] { 4624 }, restored.AllowEventIds);
+        Assert.Throws<AgentControlException>(() =>
+            AgentDcAuditPlanService.Plan(config, [], empty, none, removed: ["powershell"], track: true));
+    }
+
     [Fact]
     public void Remove_one_then_last_preserves_manual_subscription_and_shared_ids()
     {
@@ -216,8 +242,10 @@ public sealed class AgentDcAuditPlanIntegrationTests
         finally { directory.Delete(true); }
     }
 
-    [Fact]
-    public void Module_ownership_failure_is_negotiated_bounded_and_replaced_by_fresh_readback()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Module_failure_is_negotiated_and_validated(bool ignoredWrite)
     {
         var id = Guid.NewGuid().ToString();
         var now = DateTimeOffset.Parse("2026-12-15T00:00:00.123456+00:00");
@@ -239,6 +267,23 @@ public sealed class AgentDcAuditPlanIntegrationTests
             JsonObject Report(bool v2) => JsonNode.Parse(new WindowsAuditManager(directory.FullName, new PhysicalDurableFiles(), api)
                 .Reconcile(new AgentPolicy(3, control, [], new JsonObject { ["source_name"] = "dc01.example.test" }, null, null) { WindowsAuditV2 = v2 }, now).ToJsonString())!.AsObject();
             JsonNode Module(JsonNode report) => report["dc_settings"]!.AsArray().Single(row => row!["name"]!.ToString() == DcAuditPlan.ModuleLogging)!;
+            if (ignoredWrite)
+            {
+                api.SettingOwnershipError = null;
+                api.IgnoreWrite = true;
+                var report = Report(true);
+                var row = Module(report["windows_audit"]!);
+                Assert.Equal("conflict", row["state"]!.ToString());
+                var failure = Assert.IsType<JsonObject>(row["failure"]);
+                Assert.Equal("write", failure["reason"]!.ToString());
+                Assert.False(failure.ContainsKey("native_code"));
+                Assert.Equal(now, failure["observed_at"]!.GetValue<DateTimeOffset>());
+                var accepted = AgentWindowsAuditReport.Prepare(agent, report, now).State;
+                Assert.True(JsonNode.DeepEquals(failure, Module(accepted)["failure"]));
+                failure["native_code"] = 0;
+                Assert.Throws<AgentControlException>(() => AgentWindowsAuditReport.Prepare(agent, report, now));
+                return;
+            }
             const string frozen = """
                 {"windows_audit":{"policy_revision":3,"management_state":"blocked","command_line_enabled":false,
                  "families":{"domain_controller":{"state":"ok","required":[],"non_security_channels":[]}},
@@ -430,12 +475,14 @@ public sealed class AgentDcAuditPlanIntegrationTests
         ExercisePlan(null);
 
     [Theory]
-    [InlineData("processes")]
-    [InlineData("powershell")]
-    public Task Removing_a_group_keeps_the_other_collection_after_a_collection_only_request(string removeGroup) =>
-        ExercisePlan(removeGroup);
+    [InlineData("processes", false)]
+    [InlineData("powershell", false)]
+    [InlineData("processes", true)]
+    [InlineData("powershell", true)]
+    public Task Removing_a_group_keeps_the_other_collection_after_a_collection_only_request(string removeGroup, bool shellFirst) =>
+        ExercisePlan(removeGroup, shellFirst);
 
-    private static async Task ExercisePlan(string? removeGroup)
+    private static async Task ExercisePlan(string? removeGroup, bool shellFirst = false)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -606,13 +653,20 @@ public sealed class AgentDcAuditPlanIntegrationTests
                 await Send("/audit-plan/apply", body, HttpStatusCode.OK);
                 current = await CheckInAndReport();
             }
+            if (shellFirst) await Apply(["powershell"], null);
             await Apply(["processes"], new { audit_process_command_line = true });
-            await Apply(["powershell"], null);
+            if (!shellFirst) await Apply(["powershell"], null);
             await Apply([], null, removeGroup);
             var kept = DcAuditPlan.Groups[removeGroup == "processes" ? "powershell" : "processes"];
             var remainingConfig = AdDcConfig.Parse(current.AdDc!, EventCatalog.Load());
             Assert.All(kept.Channels, channel => Assert.True(remainingConfig.Channels[channel]));
             Assert.Empty(kept.EventIds.Except(remainingConfig.AllowEventIds!));
+            await Apply([], null, removeGroup == "processes" ? "powershell" : "processes");
+            var final = AdDcConfig.Parse(current.AdDc!, EventCatalog.Load());
+            Assert.Equal(new[] { 1102, 4624 }, final.AllowEventIds!.Order());
+            Assert.Equal(new[] { "Directory Service", "Security", "System" },
+                final.Channels.Where(pair => pair.Value).Select(pair => pair.Key).Order(StringComparer.Ordinal));
+            Assert.False(current.Control.AuditProcessCommandLine);
             return;
         }
         var request = new { agent_id = agent, expected_revision = revision, groups = new[] { "powershell" }, windows = (object?)null };
@@ -646,17 +700,17 @@ public sealed class AgentDcAuditPlanIntegrationTests
         await Send("/audit-plan/apply", new { request.agent_id, request.expected_revision, request.groups, request.windows,
             plan_sha256 = planHash }, HttpStatusCode.OK);
         var collected = await State();
-        Assert.Equal(revision + 1, collected["revision"]!.GetValue<long>());
-        Assert.True(JsonNode.DeepEquals(before["control"], collected["control"]));
+        AssertCollectionOnly(before["control"], collected["control"], request.groups);
+        revision = collected["revision"]!.GetValue<long>();
         await CheckInAndReport();
 
-        var combined = new { agent_id = agent, expected_revision = revision + 1, groups = new[] { "powershell", "scheduled_tasks" },
+        var combined = new { agent_id = agent, expected_revision = revision, groups = new[] { "powershell", "scheduled_tasks" },
             windows = new { audit_event_channels = true, audit_powershell_script_block = true } };
         preview = await Send("/audit-plan", combined, HttpStatusCode.OK);
         await Send("/audit-plan/apply", new { combined.agent_id, combined.expected_revision, combined.groups, combined.windows,
             plan_sha256 = preview["plan_sha256"]!.ToString() }, HttpStatusCode.OK);
         var enabled = await State();
-        Assert.Equal(revision + 3, enabled["revision"]!.GetValue<long>());
+        Assert.Equal(revision + 2, enabled["revision"]!.GetValue<long>());
         Assert.Equal(13, enabled["control"]!["interval_seconds"]!.GetValue<int>());
         var config = enabled["modules"]!.AsArray().Single(module => module?["module_id"]?.ToString() == "sli.windows.ad-dc")!["config"]!;
         Assert.Equal(17, config["initial_read_hours"]!.GetValue<int>());
@@ -664,13 +718,13 @@ public sealed class AgentDcAuditPlanIntegrationTests
         foreach (string channel in new[] { "Security", "System", "Directory Service", DcAuditPlan.PowerShell, DcAuditPlan.Scheduler })
             Assert.True(config["channels"]![channel]!.GetValue<bool>());
         Assert.Equal(2, enabled["plan_audits"]!.AsArray().Count);
-        Assert.Equal(revision + 3, enabled["plan_audits"]![1]!["revision"]!.GetValue<long>());
+        Assert.Equal(revision + 2, enabled["plan_audits"]![1]!["revision"]!.GetValue<long>());
 
         var applied = await CheckInAndReport();
         Assert.False(applied.Control.ManageDomainRootSacl);
         Assert.Equal(new[] { DcAuditPlan.PowerShell, DcAuditPlan.Scheduler }, applied.Control.DcAuditManagedEventChannels.Order(StringComparer.Ordinal));
         Assert.Equal(new[] { DcAuditPlan.PowerShell, DcAuditPlan.Scheduler, DcAuditPlan.ScriptBlock }.Order(StringComparer.Ordinal), simulatedWindows.Writes.Order(StringComparer.Ordinal));
-        Assert.Equal(revision + 3, (await State())["report"]!["policy_revision"]!.GetValue<long>());
+        Assert.Equal(revision + 2, (await State())["report"]!["policy_revision"]!.GetValue<long>());
 
         await using (var tx = await app.BeginTransactionAsync(ct))
         {
@@ -683,11 +737,11 @@ public sealed class AgentDcAuditPlanIntegrationTests
             Assert.True(JsonNode.DeepEquals(enabled["modules"], oldWire["assigned_modules"]));
             await tx.CommitAsync(ct);
         }
-        var afterDowngrade = await Send("/audit-plan", new { agent_id = agent, expected_revision = revision + 3,
+        var afterDowngrade = await Send("/audit-plan", new { agent_id = agent, expected_revision = revision + 2,
             groups = new[] { "dns" }, windows = (object?)null }, HttpStatusCode.OK);
         Assert.True(afterDowngrade["requires_agent_update"]!.GetValue<bool>());
 
-        await Send("/policy", new { agent_id = agent, expected_revision = revision + 3,
+        await Send("/policy", new { agent_id = agent, expected_revision = revision + 2,
             collection_policy = new { manage_windows_audit = false, manage_domain_root_sacl = false, audit_process_command_line = false } }, HttpStatusCode.OK);
         var restored = await CheckInAndReport();
         Assert.False(restored.Control.ManageWindowsAudit);
@@ -697,10 +751,10 @@ public sealed class AgentDcAuditPlanIntegrationTests
         var restoredState = await State();
         Assert.Equal("restored", restoredState["report"]!["management_state"]!.GetValue<string>());
         Assert.True(JsonNode.DeepEquals(enabled["modules"], restoredState["modules"]));
-        await Send("/policy", new { agent_id = agent, expected_revision = revision + 4,
+        await Send("/policy", new { agent_id = agent, expected_revision = revision + 3,
             collection_policy = new { manage_windows_audit = true } }, HttpStatusCode.Conflict, "agent_audit_plan_required");
 
-        var ldapRequest = new { agent_id = agent, expected_revision = revision + 4,
+        var ldapRequest = new { agent_id = agent, expected_revision = revision + 3,
             groups = new[] { DcLdapAudit.Group }, windows = (object?)null };
         var ldapPreview = await Send("/audit-plan", ldapRequest, HttpStatusCode.OK);
         Assert.True(ldapPreview["requires_agent_update"]!.GetValue<bool>());
@@ -1238,6 +1292,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
         public string? Absent { get; set; }
         public void SetExisting(string name, int value) => settings[name] = value;
         public string? Denied { get; init; }
+        public bool IgnoreWrite { get; set; }
         public string? FailAfterWrite { get; init; }
         public int? ReadDcSetting(string name) => name == Denied ? throw new UnauthorizedAccessException()
             : name == Absent || name == FailAfterWrite && Writes.Contains(name) ? throw new NotSupportedException()
@@ -1247,7 +1302,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
         {
             Assert.Equal(expected, ReadDcSetting(name));
             Writes.Add(name);
-            settings[name] = value;
+            if (!IgnoreWrite) settings[name] = value;
         }
     }
 }

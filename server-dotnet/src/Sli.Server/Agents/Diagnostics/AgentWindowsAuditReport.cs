@@ -358,9 +358,10 @@ public static class AgentWindowsAuditReport
             {
                 if (!Truthy(value["windows_audit_v2"]) || state is not ("unknown" or "unavailable" or "access_denied" or "conflict")
                     || item["failure"] is not JsonObject failure
-                    || !AgentDiagnosticRules.Keys(failure, "reason", "native_code", "observed_at")
+                    || !(AgentDiagnosticRules.Keys(failure, "reason", "native_code", "observed_at")
+                        || AgentDiagnosticRules.Keys(failure, "reason", "observed_at"))
                     || AgentDiagnosticRules.Text(failure["reason"]) is not ("ownership" or "read" or "write" or "directory" or "search")
-                    || failure["native_code"] is null && AgentDiagnosticRules.Text(failure["reason"]) != "ownership"
+                    || failure["native_code"] is null && AgentDiagnosticRules.Text(failure["reason"]) is not ("ownership" or "write")
                     || failure["native_code"] is not null && (failure["native_code"] is not JsonValue code || !code.TryGetValue<int>(out var number) || number == 0)
                     || !JsonNode.DeepEquals(failure["observed_at"], value["checked_at"])) throw Invalid();
                 item = item.DeepClone().AsObject();

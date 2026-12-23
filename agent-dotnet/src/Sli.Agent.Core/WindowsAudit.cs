@@ -338,6 +338,12 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                         spec["phase"] = "restoring";
                         if (current != target) changes[pair.Key] = target;
                         if (target == previous) restoring.Add(pair.Key);
+                        else if (phase == "restoring" && current == target)
+                        {
+                            // Set completed before the restart. Confirm the observed partial restore atomically.
+                            spec["applied"] = target;
+                            spec["phase"] = "confirmed";
+                        }
                     }
                 }
                 if (conflict && !scopedAudit) { Save(state); ownership = "managed_by_gpo"; management = "blocked"; }
@@ -439,7 +445,8 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                             Save(state);
                         }
                         bool blocked = conflict || (workstationProfile is null
-                            ? policyGuids.Any(guid => firewallObservations.All(item => item.Guid != guid))
+                            ? auditTargets.Any(item => policyGuids.Contains(item.Guid)
+                                && (actual[item.Guid] & item.Mask) != item.Mask)
                             : policyGuids.Any(needed.ContainsKey));
                         management = blocked ? "blocked" : controlled ? "applied" : hadPrevious ? "restored" : "disabled";
                     }

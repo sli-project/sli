@@ -258,16 +258,41 @@ function Test-SLIGpoSensitiveValue {
     return $sensitive
 }
 
+function Test-SLIPasswordAccount {
+    param($Node)
+    if ($Node.LocalName -cne 'Account' -or $Node.ParentNode.LocalName -cne 'Extension') { return $false }
+    $children = $Node.SelectNodes('./*')
+    $name = $Node.SelectNodes("./*[local-name()='Name']")
+    $value = $Node.SelectNodes("./*[local-name()='SettingNumber' or local-name()='SettingBoolean']")
+    $type = $Node.SelectNodes("./*[local-name()='Type']")
+    if ($name.Count -ne 1 -or $value.Count -ne 1 -or $type.Count -gt 1 -or
+        $children.Count -ne (2 + $type.Count) -or $Node.SelectSingleNode('./*/* | ./text()[normalize-space()]')) { return $false }
+    foreach ($attribute in $Node.SelectNodes('.//@*')) {
+        if ($attribute.Value.Length -gt 0) { return $false }
+    }
+    $names = [string[]]@('MinimumPasswordLength', 'PasswordComplexity', 'PasswordHistorySize',
+        'MinimumPasswordAge', 'MaximumPasswordAge', 'ClearTextPassword')
+    $allowed = [Collections.Generic.HashSet[string]]::new($names, [StringComparer]::OrdinalIgnoreCase)
+    return $allowed.Contains([string]$name[0].InnerText) -and
+        $value[0].InnerText -match '\A(?:-?[0-9]{1,10}|true|false)\z'
+}
+
 function Protect-SLIGpoXmlValues {
     param(
         [Parameter(Mandatory = $true)]$Node,
         $RedactedFields = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase),
         [bool]$SensitiveContext = $false,
+        [switch]$V2Settings,
         $ContextNode = $null
     )
     # Mask the tree before either normalizer reads text, attributes or hashes.
     $hidden = 'значение скрыто'
     $sensitive = $SensitiveContext
+    $passwordAccount = $V2Settings -and -not $SensitiveContext -and (Test-SLIPasswordAccount $Node)
+    if ($V2Settings -and $Node.LocalName -ceq 'Account') {
+        $accountName = $Node.SelectSingleNode("./*[local-name()='Name']")
+        if ($accountName -and [string]::IsNullOrWhiteSpace($accountName.InnerText)) { $sensitive = $true }
+    }
     $contextNodes = @($Node)
     if ($null -ne $ContextNode) { $contextNodes += @($ContextNode.SelectNodes('ancestor::*')) }
     foreach ($context in $contextNodes) {
@@ -283,6 +308,7 @@ function Protect-SLIGpoXmlValues {
             }
         }
         foreach ($child in @($context.SelectNodes('./*'))) {
+            if ($passwordAccount -and $child.LocalName -ceq 'Name') { continue }
             if ($child.LocalName -in @('Name', 'PolicyName', 'SystemAccessPolicyName', 'DisplayName', 'Key', 'KeyPath', 'KeyName', 'ValueName', 'Property') -and
                 (Test-SLIGpoSensitiveFieldName $child.InnerText)) {
                 $sensitive = $true
@@ -308,7 +334,7 @@ function Protect-SLIGpoXmlValues {
         if ($sensitive -and -not [string]::IsNullOrWhiteSpace($text)) { $Node.InnerText = $hidden }
     } else {
         foreach ($child in @($Node.SelectNodes('./*'))) {
-            Protect-SLIGpoXmlValues -Node $child -RedactedFields $RedactedFields -SensitiveContext $sensitive
+            Protect-SLIGpoXmlValues -Node $child -RedactedFields $RedactedFields -SensitiveContext $sensitive -V2Settings:$V2Settings
         }
     }
 }
@@ -829,7 +855,8 @@ function ConvertTo-SLIGpoV2Settings {
         [Parameter(Mandatory = $true)][string]$GpoName,
         [Parameter(Mandatory = $true)][ValidateSet("computer", "user")][string]$Side,
         [Parameter(Mandatory = $true)][int]$Maximum,
-        [Parameter(Mandatory = $true)][string]$ObservedAt
+        [Parameter(Mandatory = $true)][string]$ObservedAt,
+        [switch]$PasswordAccountsOnly
     )
 
     $script:ObservedAt = $ObservedAt
@@ -844,7 +871,7 @@ function ConvertTo-SLIGpoV2Settings {
     }
 
     $sideNode = $sideNode.CloneNode($true)
-    Protect-SLIGpoXmlValues -Node $sideNode
+    Protect-SLIGpoXmlValues -Node $sideNode -V2Settings
 
     # Retain the parent association before generic leaf paths and values are deduplicated.
     $auditCounts = @{}
@@ -872,6 +899,7 @@ function ConvertTo-SLIGpoV2Settings {
         $settingGroups = "($registryGroup) or ($accountGroup) or ($systemAccessGroup) or ($rightsGroup) or ($templateGroup)"
         $groups = $extensionNode.SelectNodes(".//*[$settingGroups]")
         foreach ($group in $groups) {
+            if ($PasswordAccountsOnly -and -not (Test-SLIPasswordAccount $group)) { continue }
             $xmlPath = SLIV2-Get-XmlNodePath -Node $group -StopNode $extensionNode
             $systemAccessName = $group.SelectSingleNode("./*[local-name()='SystemAccessPolicyName' and not(../*[local-name()='KeyName'])]")
             $category = switch ($group.LocalName) {
@@ -916,7 +944,7 @@ function ConvertTo-SLIGpoV2Settings {
                     return [pscustomobject][ordered]@{ rows = @($rows); truncated = $true; source_status = "partial" }
                 }
                 $id = SLIV2-New-StableId -Prefix 'setting' -Seed $seed
-                if (-not $template -or $templateIds.ContainsKey($id)) {
+                if (-not (Test-SLIPasswordAccount $group) -and (-not $template -or $templateIds.ContainsKey($id))) {
                     $id = SLIV2-New-StableId -Prefix 'setting' -Seed "$seed|$($entry.value)"
                 }
                 $setting = [ordered]@{
@@ -934,6 +962,7 @@ function ConvertTo-SLIGpoV2Settings {
                 [void]$rows.Add([pscustomobject]$setting)
             }
         }
+        if ($PasswordAccountsOnly) { continue }
         $leafNodes = $extensionNode.SelectNodes(".//*[not(*)]")
         foreach ($leaf in $leafNodes) {
             if ($null -ne $leaf.SelectSingleNode("ancestor::*[$settingGroups]")) { continue }
@@ -971,4 +1000,4 @@ function ConvertTo-SLIGpoV2Settings {
 }
 
 
-Export-ModuleMember -Function ConvertTo-SLIGpoV2Settings, Get-SLIGpoAuditMode
+Export-ModuleMember -Function Test-SLIPasswordAccount, ConvertTo-SLIGpoV2Settings, Get-SLIGpoAuditMode

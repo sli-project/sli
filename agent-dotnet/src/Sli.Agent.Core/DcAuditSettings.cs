@@ -10,7 +10,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
     private void Failure(JsonObject row, string reason, int? code)
     {
         if (observedAt is { } at)
-            row["failure"] = new JsonObject { ["reason"] = reason, ["native_code"] = code, ["observed_at"] = Iso8601.Format(at) };
+        {
+            var failure = new JsonObject { ["reason"] = reason, ["observed_at"] = Iso8601.Format(at) };
+            if (code.HasValue) failure["native_code"] = code.Value;
+            row["failure"] = failure;
+        }
     }
 
     private readonly string _path = Path.Combine(directory, "dc-settings.json");
@@ -184,13 +188,13 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                     if (!Valid(container, current)) throw new InvalidDataException();
                     enabled = current == Target(container);
                     step = "SACL write";
-                    status = enableKeys || ownsContainer ? Apply(state, container, enableKeys, current, out enabled, ref step)
+                    status = enableKeys || ownsContainer ? Apply(state, container, enableKeys, current, out enabled, ref step, keyRow)
                         : enabled == true ? "ok" : "missing";
                 }
                 if (enableKeys && status == "ok")
                 {
                     status = DcBackupKeyAudit.ApplyExisting(api, keys!,
-                        (name, current) => Apply(state, name, true, current, out _, ref step), ref step, out enabled);
+                        (name, current) => Apply(state, name, true, current, out _, ref step, keyRow), ref step, out enabled);
                 }
                 // Inventory failures must never prevent removal of our container ACE.
                 if (!enableKeys && (inspectKeys || ownedKeys.Length > 0))
@@ -209,7 +213,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                         int? current = api.ReadDcSetting(name);
                         if (!Valid(name, current)) throw new InvalidDataException();
                         step = "SACL write";
-                        var result = Apply(state, name, false, current, out _, ref step);
+                        var result = Apply(state, name, false, current, out _, ref step, keyRow);
                         if (result != "restored") status = result;
                         else if (status == "missing") status = "restored";
                     }
@@ -249,7 +253,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                 if (!Valid(templates, current)) throw new InvalidDataException();
                 present = current == Target(templates);
                 step = "SACL write";
-                status = enableTemplates || ownsTemplates ? Apply(state, templates, enableTemplates, current, out present, ref step)
+                status = enableTemplates || ownsTemplates ? Apply(state, templates, enableTemplates, current, out present, ref step, row)
                     : present == true ? "ok" : "missing";
             }
             catch (Exception error) when (error is not OperationCanceledException)
@@ -267,7 +271,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         return (rows, blocked);
     }
 
-    private string Apply(JsonObject state, string name, bool selected, int? current, out bool? enabled, ref string step, JsonObject? row = null)
+    private string Apply(JsonObject state, string name, bool selected, int? current, out bool? enabled, ref string step, JsonObject row)
     {
         enabled = current == Target(name);
         var saved = state[name] as JsonObject;
@@ -275,7 +279,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
         if (saved is null && current == Target(name) && !DcAuthSmbSettings.NtlmNames.Contains(name)) return "ok"; // already enabled by another owner
         if (!api.IsSystem) return "access_denied";
         string ownership = api.DcSettingOwnership(name);
-        if (ownership == "unknown" && row is not null) Failure(row, "ownership", api.SettingOwnershipError);
+        if (ownership == "unknown") Failure(row, "ownership", api.SettingOwnershipError);
         if (ownership != "ok") return ownership is "managed_by_gpo" or "unavailable" or "access_denied" ? ownership : "unknown";
         if (saved is null && current == Target(name)) return "ok";
         string scope = api.DcSettingIdentity(name);
@@ -317,7 +321,11 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             {
                 // An ignored restore leaves our exact value in place. Retry from the
                 // durable restoring phase, but never retry across drift or identity changes.
-                if (!selected && sameScope && verified == current) return "conflict";
+                if (sameScope && verified == current)
+                {
+                    Failure(row, "write", null);
+                    if (!selected) return "conflict";
+                }
                 saved["phase"] = "conflict";
                 Save(state);
                 return "conflict";
