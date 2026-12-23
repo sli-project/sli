@@ -87,6 +87,7 @@ public static class AgentClientControlEndpoints
                     appControl: context.Request.Headers[WorkstationAppControl.Header].ToString() == "1",
                     outlookNtlm: context.Request.Headers[WorkstationOutlookNtlm.Header].ToString() == "1",
                     smbClient: context.Request.Headers[WorkstationSmbClient.Header].ToString() == "1",
+                    firewallState: context.Request.Headers[WorkstationDefender.FirewallHeader].ToString() == "1",
                     defender: context.Request.Headers[WorkstationDefender.Header].ToString() == "1",
                     workstationSigma: context.Request.Headers[WorkstationSigma.Header].ToString() == "1",
                     workstationSysmon: context.Request.Headers[WorkstationSysmon.Header].ToString() == "1",

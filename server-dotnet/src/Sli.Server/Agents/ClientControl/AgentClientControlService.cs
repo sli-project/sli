@@ -25,7 +25,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
         bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool appControl = false, bool outlookNtlm = false, bool smbClient = false, bool workstationSigma = false,
         bool certificateAuthority = false, bool workstationSysmon = false, bool backupKey = false, bool adws = false, bool templates = false,
-        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false, bool adminEvents = false)
+        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false, bool adminEvents = false, bool firewallState = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -196,7 +196,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
             await WorkstationAppControlService.OfferAsync(db, tx, agent, result, appControlCapable, outlookCapable, smbCapable, agentClock, ct);
         TrackAuditSupport(WorkstationDefender.Capability, defenderCapable);
         if (defenderCapable)
-            await WorkstationDefenderControl.OfferAsync(db,tx,agent,result,ct);
+            await WorkstationDefenderControl.OfferAsync(db,tx,agent,result,ct,firewallState);
         await AgentNpsAuditPlanService.PrepareCheckInAsync(db, tx, configuration, agent, result, npsAuditClientV1, added, removed, ct);
         if (added.Count != 0 || removed.Count != 0)
         {

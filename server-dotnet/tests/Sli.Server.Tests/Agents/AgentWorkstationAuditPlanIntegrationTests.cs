@@ -82,12 +82,12 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         var native = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "ws-audit"), new PhysicalDurableFiles(), native);
 
-        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false, bool sessions = false, bool firewallPlan = false, bool appControl = false, int clockOffset = 0, bool outlook = false, bool smb = false, bool adminEvents = false)
+        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false, bool sessions = false, bool firewallPlan = false, bool appControl = false, int clockOffset = 0, bool outlook = false, bool smb = false, bool adminEvents = false, bool firewallState = false)
         {
             await using var tx = await db.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(db, tx, ct);
             var identity = await identities.AuthenticateAsync(db, tx, certificate, false, ct);
-            var wire = await control.CheckInAsync(db, tx, identity, ct, agentClock: appControl ? DateTimeOffset.UtcNow.AddSeconds(clockOffset) : null, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender, sessions: sessions, firewallPlan: firewallPlan, appControl: appControl, outlookNtlm: outlook, smbClient: smb, adminEvents: adminEvents);
+            var wire = await control.CheckInAsync(db, tx, identity, ct, agentClock: appControl ? DateTimeOffset.UtcNow.AddSeconds(clockOffset) : null, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender, firewallState: firewallState, sessions: sessions, firewallPlan: firewallPlan, appControl: appControl, outlookNtlm: outlook, smbClient: smb, adminEvents: adminEvents);
             var policy = AgentPolicy.Parse(wire, id.ToString("D"), catalog);
             if (report)
             {
@@ -198,9 +198,9 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
             async (capable, offset) => (await CheckIn(false, appControl: true, clockOffset: offset, outlook: true, smb: capable)).Wire,
             (body, apply, status) => Send(body, apply, status), ct, smb: true);
         await WorkstationDefenderFixture.VerifyAsync(db, fixture, id, host, key, first.Policy.Revision,
-            async capable =>
+            async (capable, firewallState) =>
             {
-                var combined = await CheckIn(false, integrity:true, defender:capable);
+                var combined = await CheckIn(false, integrity:true, defender:capable, firewallState:firewallState);
                 Assert.True(combined.Policy.HostIntegrityReport);
                 return combined.Wire;
             },
