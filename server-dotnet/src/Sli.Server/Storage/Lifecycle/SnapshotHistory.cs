@@ -52,9 +52,7 @@ internal sealed class SnapshotHistory()
             foreach (var row in gpo) records += await PublishAgentGpo(db, tx, Guid.Parse(LifecycleJson.Text(row, "cycle_id")), ct);
         }
         step = "history_days";
-        var setting = await Rows(db, tx, "select value from public.storage_lifecycle_setting_v319", ct);
-        string configured = setting.Count > 0 ? LifecycleJson.Text(setting[0], "value") : get("SLI_AD_SNAPSHOT_HISTORY_DAYS") ?? "365";
-        if (!int.TryParse(configured, NumberStyles.None, CultureInfo.InvariantCulture, out int days) || days is < 7 or > 3650) throw new LifecycleBlocked("ad_snapshot_history_days_must_be_7_to_3650");
+        int days = await LifecycleRuntime.HistoryDaysAsync(db, tx, get, ct);
         step = "coverage";
         var coverage = await Rows(db, tx, """
             select exists(select 1 from ad_snapshot_manifests m where m.coverage_state='partial'
@@ -65,6 +63,10 @@ internal sealed class SnapshotHistory()
         var result = new JsonObject { ["status"] = pending.Count == limit || gpo.Count == limit ? "partial" : "ok", ["manifests_published"] = pending.Count,
             ["records_published"] = records, ["gpo_cycles_published"] = gpo.Count, ["coverage_state"] = coverage[0]["partial"]!.GetValue<bool>() ? "partial" : "complete",
             ["deleted_records"] = 0L, ["history_days"] = days };
+        if (apply && !await LifecycleRuntime.ExpiryInstalledAsync(db, ct)) {
+            result["snapshot_expiry"] = "migration_721_required";
+            return result;
+        }
         if (apply) {
             step = "retention_connect";
             await using var purge = await deletion().OpenConnectionAsync(ct);
@@ -153,6 +155,13 @@ internal sealed class SnapshotHistory()
         return await PublishPair(db, tx, id, previous is null ? null : Guid.Parse(LifecycleJson.Text(previous, "cycle_id")), domain, "gpo_v2", slot,
             DateTimeOffset.Parse(LifecycleJson.Text(current, "source_observed_at_utc"), CultureInfo.InvariantCulture), payload, oldPayload, LifecycleJson.Text(current, "hash"), previous?["hash"]?.ToString(), true, ct);
     }
+    internal static string BatchId(Guid id, Guid? previousId, long domain, string family, string hash, string? oldHash)
+    {
+        var identity = new JsonObject { ["manifest_id"] = id.ToString("D"), ["previous_manifest_id"] = previousId?.ToString("D"), ["domain_id"] = domain, ["family"] = family,
+            ["source_sha256"] = hash, ["previous_sha256"] = oldHash, ["version"] = 1 };
+        return LifecycleJson.Hash(identity).ToLowerInvariant();
+    }
+
     async Task<long> PublishPair(NpgsqlConnection db, NpgsqlTransaction tx, Guid id, Guid? previousId, long domain, string family, DateTime slot, DateTimeOffset sourceObserved,
         JsonObject payload, JsonObject? oldPayload, string hash, string? oldHash, bool coverageComplete, CancellationToken ct, DateTimeOffset? previousObserved = null)
     {
@@ -160,9 +169,7 @@ internal sealed class SnapshotHistory()
         var values = new List<(string? Before, string? After)>();
         var changes = oldPayload is null ? [] : SnapshotChanges.Extract(family, oldPayload, payload,
             (before, after) => values.Add((SnapshotChangeStore.Value(before), SnapshotChangeStore.Value(after))));
-        var identity = new JsonObject { ["manifest_id"] = id.ToString("D"), ["previous_manifest_id"] = previousId?.ToString("D"), ["domain_id"] = domain, ["family"] = family,
-            ["source_sha256"] = hash, ["previous_sha256"] = oldHash, ["version"] = 1 };
-        string batch = LifecycleJson.Hash(identity).ToLowerInvariant();
+        string batch = BatchId(id, previousId, domain, family, hash, oldHash);
         var records = changes.Select(change => new JsonObject { ["batch_id"] = batch,
             ["record_id"] = LifecycleJson.Hash(new JsonArray(JsonValue.Create(batch), change.DeepClone())).ToLowerInvariant(), ["domain_id"] = domain, ["family"] = family,
             ["observed_at"] = LifecycleJson.Stamp(slot), ["payload_json"] = LifecycleJson.Canonical(change) }).ToArray();

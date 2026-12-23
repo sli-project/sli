@@ -219,6 +219,7 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
             ["file_audit_observations_copied_count"] = result["file_audit_observations_copied_count"]?.DeepClone(),
             ["file_audit_observations_deleted_count"] = result["file_audit_observations_deleted_count"]?.DeepClone(),
             ["file_audit_observations_held_count"] = result["file_audit_observations_held_count"]?.DeepClone(),
+            ["ad_snapshot_retention"] = result["ad_snapshot_retention"]?.DeepClone(),
             ["agent_inbox_retention"] = result["agent_inbox_retention"]?.DeepClone(),
             ["inbox_retention_batches"] = result["inbox_retention_batches"]?.DeepClone(),
             ["inbox_rows_scanned"] = result["inbox_rows_scanned"]?.DeepClone(),
@@ -263,10 +264,8 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
         await using var reader = await source.OpenConnectionAsync(ct);
         int hot = await HotRetentionDaysAsync(reader, ct), cold = Days("ColdRetentionDays", 365);
         if (cold < hot) throw new LifecycleBlocked("storage_retention_days_invalid");
-        var setting = await LifecyclePostgres.Rows(reader, null, "select value from public.storage_lifecycle_setting_v319", ct);
-        string configured = setting.Count > 0 ? LifecycleJson.Text(setting[0], "value") : get("SLI_AD_SNAPSHOT_HISTORY_DAYS") ?? "365";
-        if (!int.TryParse(configured, NumberStyles.None, CultureInfo.InvariantCulture, out int snapshots) || snapshots is < 7 or > 3650)
-            throw new LifecycleBlocked("ad_snapshot_history_days_must_be_7_to_3650");
+        int snapshots = await HistoryDaysAsync(reader, null, get, ct);
+        bool protectedHistory = await ExpiryInstalledAsync(reader, ct);
         await using var db = await Maintenance().OpenConnectionAsync(ct);
         var hotCutoff = day.AddDays(-hot);
         await using var processingReady = new NpgsqlCommand(
@@ -276,8 +275,9 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
             await LifecyclePostgres.Execute(db, null, "select public.advance_hot_processing_retention548(@hot)", ct, ("hot", hotCutoff));
         var rows = await LifecyclePostgres.Rows(db, null,
             "select * from public.expire_short_storage_partitions342(@hot,@cold,@snapshots)", ct,
-            ("hot", hotCutoff), ("cold", day.AddDays(-cold)), ("snapshots", day.AddDays(-snapshots)));
+            ("hot", hotCutoff), ("cold", day.AddDays(-cold)), ("snapshots", protectedHistory ? day.AddDays(-snapshots) : new DateTime(2, 1, 1, 0, 0, 0, DateTimeKind.Utc)));
         var result = rows.Single();
+        if (!protectedHistory) result["snapshot_expiry"] = "migration_721_required";
         await using var ready = new NpgsqlCommand(
             "select to_regprocedure('public.prune_account_detection_pending455(timestamptz,integer)') is not null", db);
         if (await ready.ExecuteScalarAsync(ct) is true)
