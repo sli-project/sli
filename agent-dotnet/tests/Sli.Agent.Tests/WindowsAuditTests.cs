@@ -23,6 +23,8 @@ public sealed class WindowsAuditTests : IDisposable
         public Dictionary<string, string> Names { get; } = new();
         public Dictionary<string, int> Query(IReadOnlyCollection<string> guids) { Reads++; return guids.ToDictionary(g => g, g => Values[g]); }
         public void Set(IReadOnlyDictionary<string, int> changes) { Writes++; if (!IgnoreWrites) foreach (var item in changes) if (item.Key != IgnoreGuid) Values[item.Key] = item.Value; }
+        public bool? DomainPolicy { get; set; } = false;
+        public bool? DomainAuditPolicy() => DomainPolicy;
         public string Ownership() => Owner;
         public string CommandLineOwnership() => Owner;
         public IReadOnlyDictionary<string, string> PolicyNames(IReadOnlyCollection<string> guids) => Names;
@@ -46,6 +48,62 @@ public sealed class WindowsAuditTests : IDisposable
         return AgentPolicy.Parse(body, Helpers.AgentId, EventCatalog.Load());
     }
     private WindowsAuditManager Manager(IDurableFiles? files = null) => new(_directory, files ?? new PhysicalDurableFiles(), _api);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(null)]
+    public void DomainPolicyOrUnknownHistoryFreezesMasksButCommandLineUsesItsOwnOwner(bool? domain)
+    {
+        _api.DomainPolicy = domain;
+        var policy = Policy();
+        policy.Workstations!["families"]!["processes"] = true;
+        policy = policy with { Control = policy.Control with { AuditProcessCommandLine = true } };
+        var report = Manager().Reconcile(policy, Helpers.Now)["windows_audit"]!;
+        Assert.Equal("blocked", report["management_state"]!.ToString());
+        Assert.Equal(1, _api.CommandLine);
+        Manager().Reconcile(Policy(false), Helpers.Now.AddMinutes(1));
+        Assert.Null(_api.CommandLine);
+        Assert.Equal(0, _api.Writes);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("Subcategory GUID,Setting Value\r\n{00000000-0000-0000-0000-000000000001},3")]
+    public void EmptyOrUnrelatedPolicyFileNeverGrantsLocalWriteAccess(string csv)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var native = new Sli.Agent.Windows.WindowsAuditApi();
+        var guids = _api.Values.Keys.ToArray();
+        _api.DomainPolicy = true;
+        _api.Owner = native.ResolvePolicies(["0"], _ => ("Example policy",
+            new Microsoft.VisualBasic.FileIO.TextFieldParser(new StringReader(csv))), guids);
+        Assert.Empty(native.PolicyNames(guids));
+        var report = Manager().Reconcile(DcPolicy(), Helpers.Now)["windows_audit"]!;
+        Assert.Equal("blocked", report["management_state"]!.ToString());
+        var rows = report["families"]!["domain_controller"]!["required"]!.AsArray();
+        Assert.All(rows.Where(row => row!["subcategory"]!.ToString() != "domain_root_sacl"), row =>
+        {
+            Assert.Equal("managed_by_gpo", row!["state"]!.ToString());
+            Assert.Null(row["policy_name"]);
+        });
+        Assert.Equal(0, _api.Writes);
+    }
+
+    [Fact]
+    public void DomainPolicyPreventsSessionMaskWrites()
+    {
+        var policy = Policy();
+        policy = policy with { SessionReport = true, WorkstationAuditReportV1 = true,
+            Workstations = new JsonObject { ["allow_event_ids"] = new JsonArray(4624, 4778, 4779) },
+            Control = policy.Control with { WorkstationAuditGroups = [WorkstationSessions.Group] } };
+        _api.Values[WorkstationSessions.Requirement.Guid] = 0;
+        _api.DomainPolicy = true;
+        Manager().Reconcile(policy, Helpers.Now);
+        Assert.Equal(0, _api.Writes);
+        _api.DomainPolicy = false;
+        Manager().Reconcile(policy, Helpers.Now.AddMinutes(1));
+        Assert.Equal(WorkstationSessions.Requirement.Mask, _api.Values[WorkstationSessions.Requirement.Guid]);
+    }
 
     [Theory]
     [InlineData(false)]
@@ -201,13 +259,13 @@ public sealed class WindowsAuditTests : IDisposable
     }
 
     [Fact]
-    public void DcReportsPolicyThatRejectsWriteAndDoesNotRetryOrRestoreOverIt()
+    public void DcIgnoredWritesReportMissingAndDisableLeavesOriginalsAlone()
     {
         _api.IgnoreWrites = true;
         var report = Manager().Reconcile(DcPolicy(), Helpers.Now)["windows_audit"]!;
         Assert.Equal("blocked", report["management_state"]!.ToString());
         Assert.All(report["families"]!["domain_controller"]!["required"]!.AsArray().Where(r => r!["subcategory"]!.ToString() != "domain_root_sacl"), row => {
-            Assert.Equal("managed_by_gpo", row!["state"]!.ToString());
+            Assert.Equal("missing", row!["state"]!.ToString());
             Assert.Null(row["enabled_at"]);
         });
         var writes = _api.Writes;
@@ -216,21 +274,22 @@ public sealed class WindowsAuditTests : IDisposable
     }
 
     [Fact]
-    public void DcDetectsSettingsRevertedByPolicyAfterRestart()
+    public void DcDetectsExternalDriftAfterRestartWithoutAttributingItToPolicy()
     {
         Manager().Reconcile(DcPolicy(), Helpers.Now);
         var guid = _api.Values.First(p => p.Value != 0).Key;
         _api.Values[guid] = 0;
         var writes = _api.Writes;
         var report = Manager().Reconcile(DcPolicy(), Helpers.Now.AddDays(1))["windows_audit"]!;
-        Assert.Equal("managed_by_gpo", report["families"]!["domain_controller"]!["required"]!.AsArray().Single(r => r!["guid"]!.ToString() == guid)!["state"]!.ToString());
+        Assert.Equal("missing", report["families"]!["domain_controller"]!["required"]!.AsArray().Single(r => r!["guid"]!.ToString() == guid)!["state"]!.ToString());
         Assert.Equal(writes, _api.Writes);
     }
 
     [Fact]
-    public void DcConfiguresUnmanagedSettingsAndNamesThePolicyWithoutWritingItsSetting()
+    public void DcNamesThePolicyAndLeavesAllMasksUntouched()
     {
         var kerberos = WindowsAuditManager.Families["domain_controller"].Single(r => r.Name == "kerberos_authentication_service");
+        _api.DomainPolicy = true;
         _api.Names[kerberos.Guid] = "LAB Audit"; _api.Owner = "managed_by_gpo";
         var report = Manager().Reconcile(DcPolicy(), Helpers.Now)["windows_audit"]!;
         var rows = report["families"]!["domain_controller"]!["required"]!.AsArray();
@@ -238,7 +297,9 @@ public sealed class WindowsAuditTests : IDisposable
         Assert.Equal("LAB Audit", row["policy_name"]!.ToString());
         Assert.Equal("managed_by_gpo", row["state"]!.ToString());
         Assert.Equal(0, _api.Values[kerberos.Guid]);
-        Assert.All(rows.Where(r => r!["guid"]!.ToString() != kerberos.Guid && r["subcategory"]!.ToString() != "domain_root_sacl"), r => Assert.Equal("ok", r!["state"]!.ToString()));
+        Assert.Equal(0, _api.Writes);
+        Assert.All(rows.Where(r => r!["subcategory"]!.ToString() != "domain_root_sacl"),
+            r => Assert.Equal("managed_by_gpo", r!["state"]!.ToString()));
         Assert.Equal("blocked", report["management_state"]!.ToString());
     }
 
@@ -269,11 +330,15 @@ public sealed class WindowsAuditTests : IDisposable
         var report = Manager().Reconcile(DcPolicy(), Helpers.Now)["windows_audit"]!;
         var rows = report["families"]!["domain_controller"]!["required"]!.AsArray();
         Assert.Equal("blocked", report["management_state"]!.ToString());
-        Assert.Equal("managed_by_gpo", Assert.Single(rows, r => r!["guid"]!.ToString() == _api.IgnoreGuid)!["state"]!.ToString());
+        Assert.Equal("missing", Assert.Single(rows, r => r!["guid"]!.ToString() == _api.IgnoreGuid)!["state"]!.ToString());
         Assert.All(rows.Where(r => r!["guid"]!.ToString() != _api.IgnoreGuid && r["subcategory"]!.ToString() != "domain_root_sacl"), r => {
             Assert.Equal("ok", r!["state"]!.ToString());
             Assert.NotNull(r["enabled_at"]);
         });
+        var ignored = _api.IgnoreGuid;
+        _api.IgnoreGuid = null;
+        Manager().Reconcile(DcPolicy(), Helpers.Now.AddSeconds(30));
+        Assert.NotEqual(0, _api.Values[ignored]);
         Manager().Reconcile(DcPolicy(false), Helpers.Now.AddMinutes(1));
         Assert.All(_api.Values, p => Assert.Equal(0, p.Value));
     }

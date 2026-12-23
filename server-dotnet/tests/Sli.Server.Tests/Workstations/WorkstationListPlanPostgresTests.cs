@@ -15,16 +15,29 @@ namespace Sli.Server.Tests.Workstations;
 
 public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
 {
-    private sealed class Connections(NpgsqlDataSource dataSource, Guid ownerId, List<JsonNode> plans, ITestOutputHelper output) : IPostgresConnectionFactory
+    private sealed class Connections(Func<CancellationToken, ValueTask<NpgsqlConnection>> open, Guid ownerId,
+        List<JsonNode> plans, ITestOutputHelper output) : IPostgresConnectionFactory
     {
+        internal Connections(NpgsqlDataSource dataSource, Guid ownerId, List<JsonNode> plans, ITestOutputHelper output)
+            : this(dataSource.OpenConnectionAsync, ownerId, plans, output) { }
+
+        internal bool Measure { get; init; }
+        internal int Pid { get; private set; }
+        internal string? Exclusion { get; private set; }
         internal bool CapturePlans { get; set; } = true;
 
         public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
         {
-            var db = await dataSource.OpenConnectionAsync(ct);
+            var db = await open(ct);
             try
             {
                 Assert.Equal(ownerId, await Ws.Scalar(db, "select id from sli_p04_test_owner", ct));
+                if (Measure)
+                {
+                    Assert.Equal("on", await Ws.Scalar(db, "show enable_partition_pruning", ct));
+                    Pid = db.ProcessID;
+                    Exclusion = (string?)await Ws.Scalar(db, "show constraint_exclusion", ct);
+                }
                 if (CapturePlans)
                 {
                     db.Notice += (_, args) =>
@@ -55,6 +68,230 @@ public sealed class WorkstationListPlanPostgresTests(ITestOutputHelper output)
             catch { await db.DisposeAsync(); throw; }
         }
     }
+
+    [Fact]
+    public async Task Fleet_and_controls_on_fresh_and_reused_backends_with_retained_partitions()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var to = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-2), TimeSpan.Zero);
+        var from = to.AddDays(-7);
+        JsonObject sample;
+        await using (var seed = await fixture.Pg.OpenAsync(ct))
+        {
+            sample = await NativeWorkstationsReportFixture.SeedAsync(seed, ct, count: 53);
+            await SeedHistory(seed, sample, from, ct);
+            // Keep six launch days hot and the oldest day only in cold facts.
+            await Ws.Exec(seed, """
+                select create_event_storage_partitions((@p0-interval '9 days')::date,(@p0-interval '2 days')::date);
+                do $$
+                declare child regclass;
+                begin
+                    for child in select relid from pg_partition_tree('event_hot')
+                        where isleaf and relid::text like 'event_hot_d%' order by relid::text offset 9
+                    loop
+                        execute format('alter table event_hot detach partition %s',child);
+                    end loop;
+                end $$;
+                insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                    select event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields from ws29_hot_6
+                    where event_id=20060001;
+                insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                    select 30000001,@p0-interval '1 day',event_kind,domain_id,computer,method,outcome,fields
+                    from ws29_hot_0 where event_id=20000001;
+                alter table event_hot detach partition ws29_hot_0;
+                insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                    select event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields from ws29_hot_0;
+                insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields)
+                    select 30000002,@p0+interval '1 hour',4625,s.domain_id,s.fqdn,
+                        jsonb_set(jsonb_set(h.method,'{$server_id}',to_jsonb(s.id)),
+                            '{$origin,source_instance_id}',to_jsonb(a.host_id::text)),'{}','{"LogonType":"3"}'
+                    from ws29_hot_0 h join servers s on s.hostname='WS-WORKSPACE-002.example.test'
+                    join sli_agents a on a.registration_host_name=s.hostname where h.event_id=20000001;
+                analyze event_cold_facts;
+                insert into workstation_hardware_latest465(server_id,domain_id,source_id,observed_at,digest,inventory)
+                    values(@p1,@p2,@p3,@p0,repeat('b',64),'{"computer":[{"id":"computer","model":"Fixture"}]}');
+                insert into workstation_hardware_changes465(server_id,domain_id,source_id,observed_at,packet_id,ordinal,change)
+                    values(@p1,@p2,@p3,@p0,gen_random_uuid(),0,
+                        '{"section":"disk","component_id":"disk-1","component":"SSD","kind":"added","severity":"medium"}');
+                insert into sli_plugin_workstations.station_inventory(station_id,ad_computer_id,domain_id,ad_snapshot_metadata)
+                    values('ws:ad:701',701,@p2,'{"display_name":"Directory","dns_host_name":"directory.example.test"}');
+                insert into domains(forest_id,fqdn) select forest_id,'other.example.test' from domains where id=@p2;
+                insert into sli_plugin_workstations.station_inventory(station_id,ad_computer_id,domain_id,ad_snapshot_metadata)
+                    select 'ws:ad:702',702,id,'{"display_name":"Outside","dns_host_name":"outside.other.example.test"}'
+                    from domains where fqdn='other.example.test';
+                """, ct, from, sample.Number("server_id"), sample.Number("domain_id"), NativeWorkstationsReportFixture.Source);
+            Assert.Equal(60000L, await Ws.Scalar(seed, """
+                select count(distinct event_id) from (
+                    select event_id from event_hot union all select event_id from event_cold_facts
+                ) launches where event_id between 20000001 and 20069999
+                """, ct));
+            Assert.Equal(15L, await Ws.Scalar(seed, "select count(*) from pg_partition_tree('event_hot') where isleaf", ct));
+            await Ws.Exec(seed, "alter system set shared_preload_libraries='pg_stat_statements'", ct);
+            await Ws.Exec(seed, "alter system set pg_stat_statements.track_planning=on", ct);
+        }
+        await fixture.Pg.RestartExistingAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await Ws.Exec(owner, "create extension pg_stat_statements", ct);
+        var ownerId = Assert.IsType<Guid>(await Ws.Scalar(owner, "select id from sli_p04_test_owner", ct));
+        const string denied = "ws:ad:702";
+        var facts = new ReportFixture.FactsRepo(WorkstationWorkspaceTests.AuthorizedFacts(
+            stationScope: $$"""{"kind":"domain","ids":[{{sample.Number("domain_id")}}]}"""));
+        string query = "?period=custom&from=" + Uri.EscapeDataString(from.ToString("O"))
+            + "&to=" + Uri.EscapeDataString(to.ToString("O")) + "&limit=50";
+        var context = WorkstationWorkspaceTests.Context(query, facts.Value);
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["Sli:Storage:HotRetentionDays"] = "14" }).Build();
+        var pids = new HashSet<int>();
+        JsonNode? expected = null, expectedControls = null, firstPage = null;
+        foreach (bool controls in new[] { false, true })
+        foreach (string mode in new[] { "warm", "partition", "off", "idle" })
+        {
+            string exclusion = mode == "off" ? "off" : "partition";
+            // One physical slot per reader keeps the plan pair on one backend.
+            // Only the idle case accelerates the pool's normal pruning cycle.
+            var options = new NpgsqlConnectionStringBuilder(fixture.Pg.ConnectionString)
+            {
+                Pooling = true, MaxPoolSize = 1, Options = "-c constraint_exclusion=" + exclusion,
+                ApplicationName = $"fleet-{ownerId:N}-{controls}-{mode}"
+            };
+            if (mode == "idle") options.ConnectionIdleLifetime = options.ConnectionPruningInterval = 1;
+            var factory = new PostgresConnectionFactory(new ConfigurationBuilder().AddInMemoryCollection(
+                new Dictionary<string, string?> { ["ConnectionStrings:Sli"] = options.ConnectionString }).Build());
+            var connections = new Connections(token => new ValueTask<NpgsqlConnection>(factory.OpenAsync(token)), ownerId, [], output)
+                { CapturePlans = false, Measure = true };
+            var runner = new ReportRunner(new ReportDatabase(connections), settings);
+            var database = new SemanticDatabase(connections);
+            var journal = new EventsJournalReader(runner, facts, database, new BuiltinReportExports(runner, facts, null!, database));
+            var reader = new WorkstationWorkspaceReader(connections, facts, journal, new ReportDefinitionRegistry());
+            int pid = 0;
+            if (mode is "warm" or "idle")
+            {
+                var watch = Stopwatch.StartNew();
+                await JournalWarmupService.WarmFleetAsync(connections, to, journal.ShortRetentionBoundary, ct);
+                pid = connections.Pid;
+                Assert.True(pids.Add(pid));
+                output.WriteLine($"Startup {watch.Elapsed.TotalMilliseconds:F1} ms");
+                if (mode == "idle") await Task.Delay(TimeSpan.FromSeconds(3), ct);
+            }
+            foreach (string run in new[] { "fresh", "reuse" })
+            {
+                await Ws.Exec(owner, "select pg_stat_statements_reset()", ct);
+                JsonObject result;
+                if (controls)
+                {
+                    await using var db = await connections.OpenAsync(ct);
+                    await using var tx = await db.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
+                    await Ws.Exec(db, """
+                        set transaction read only; set local statement_timeout='5000ms'; set local constraint_exclusion=off;
+                        set local time zone 'UTC'; set local jit=off
+                        """, ct);
+                    Assert.Equal("off", await Ws.Scalar(db, "show constraint_exclusion", ct));
+                    result = await WorkstationControlsReader.ReadAsync(db, tx, facts.Value, context.Access, null,
+                        "7d", from, to, journal.ShortRetentionBoundary, to, ct);
+                    await tx.CommitAsync(ct);
+                }
+                else result = await reader.QueryAsync(context, ct);
+                Assert.Equal(exclusion, connections.Exclusion);
+                if (pid == 0) Assert.True(pids.Add(pid = connections.Pid));
+                Assert.Equal(pid, connections.Pid);
+                output.WriteLine($"{(controls ? "controls" : "fleet")} {mode} {run} pid={pid}");
+                await PrintStatements(owner, ct);
+                Assert.DoesNotContain(denied, result.ToJsonString());
+                if (controls)
+                {
+                    Assert.NotNull(result["posture_summary"]);
+                    expectedControls ??= result;
+                    Assert.True(JsonNode.DeepEquals(expectedControls, result));
+                    continue;
+                }
+                Assert.True(result.Text("state") == "ok", result["coverage"]?.ToJsonString());
+                var rows = result["items"]!.AsArray();
+                Assert.Equal(50, rows.Count);
+                Assert.Equal(1, rows[0]!["high_count"]!.GetValue<int>());
+                Assert.Equal(0, rows[1]!["high_count"]!.GetValue<int>());
+                Assert.All(rows.Skip(2), row => Assert.Null(row!["high_count"]));
+                Assert.True(rows[0]!["hardware_changed"]!.GetValue<bool>());
+                Assert.Equal(Ws.Time(sample.Text("group_last_seen_utc")), Ws.Time(rows[0].Text("last_logon_utc")));
+                firstPage ??= rows;
+                Assert.True(JsonNode.DeepEquals(firstPage, rows));
+                if (run == "fresh") continue;
+                var next = await reader.QueryAsync(WorkstationWorkspaceTests.Context(query + "&cursor="
+                    + Uri.EscapeDataString(result.Text("next_cursor")!), facts.Value), ct);
+                Assert.False(next["has_more"]!.GetValue<bool>());
+                var all = new JsonArray(rows.Concat(next["items"]!.AsArray()).Select(r => r!.DeepClone()).ToArray());
+                Assert.Equal(54, all.Count);
+                Assert.Equal(54, all.Select(r => r.Text("station_id")).Distinct().Count());
+                Assert.DoesNotContain(denied, all.ToJsonString());
+                Assert.Equal("ws:ad:701", all[^1].Text("station_id"));
+                Assert.Null(all[^1]!["high_count"]);
+                expected ??= all;
+                Assert.True(JsonNode.DeepEquals(expected, all));
+            }
+            if (!controls && mode == "partition")
+            {
+                // Cancel a blocked read in this fixture only. An explicit next request
+                // must use a new transaction with the normal reader settings.
+                await using (var blocker = await owner.BeginTransactionAsync(ct))
+                {
+                    await Ws.Exec(owner, "lock table sli_agents in access exclusive mode", ct);
+                    var blocked = reader.QueryAsync(context, ct);
+                    while (!blocked.IsCompleted)
+                    {
+                        if (await Ws.Scalar(owner, """
+                            select pg_cancel_backend(pid) from pg_locks
+                            where pid=@p0 and relation='sli_agents'::regclass and not granted
+                            """, ct, pid) is true) break;
+                        await Task.Delay(10, ct);
+                    }
+                    var cancelled = await blocked;
+                    Assert.Equal("error", cancelled.Text("state"));
+                    Assert.Equal("source_timeout", cancelled["coverage"].Text("reason"));
+                    await blocker.RollbackAsync(ct);
+                }
+                Assert.True(JsonNode.DeepEquals(firstPage, (await reader.QueryAsync(context, ct))["items"]));
+
+                var grant = JsonNode.Parse(facts.Value.ReportAssignments[1].GetRawText())!.AsObject();
+                grant["scope_json"] = new JsonObject { ["kind"] = "channel", ["values"] = new JsonArray("System") };
+                var restricted = new ReportFixture.FactsRepo(facts.Value with
+                {
+                    ReportAssignments = [facts.Value.ReportAssignments[0], System.Text.Json.JsonSerializer.SerializeToElement(grant)]
+                });
+                var limited = new WorkstationWorkspaceReader(connections, restricted, journal, new ReportDefinitionRegistry());
+                var filtered = await limited.QueryAsync(WorkstationWorkspaceTests.Context(query, restricted.Value), ct);
+                Assert.Equal("ok", filtered.Text("state"));
+                Assert.All(filtered["items"]!.AsArray(), row => Assert.Null(row!["high_count"]));
+            }
+            await using var cleanup = await factory.OpenAsync(ct);
+            NpgsqlConnection.ClearPool(cleanup);
+        }
+    }
+
+    private async Task PrintStatements(NpgsqlConnection owner, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            select calls,total_plan_time,total_exec_time,case
+                when query like '%ranked as materialized%' then 'ranked page'
+                when query like '%workstation_row%' then 'bound candidates'
+                when query like '%to_jsonb(ws_row)%' then 'unsigned programs'
+                when query like '%kinds.high_ids%' then 'High observations and presence'
+                else left(regexp_replace(query,'\s+',' ','g'),95) end
+            from pg_stat_statements where userid='adlog_user'::regrole and toplevel and plans>0
+            order by total_plan_time+total_exec_time desc
+            """, owner);
+        await using var rows = await cmd.ExecuteReaderAsync(ct);
+        double planning = 0, execution = 0;
+        Assert.True(rows.HasRows);
+        while (await rows.ReadAsync(ct))
+        {
+            planning += rows.GetDouble(1);
+            execution += rows.GetDouble(2);
+            output.WriteLine($"{rows.GetInt64(0)}x plan={rows.GetDouble(1):F3} exec={rows.GetDouble(2):F3} {rows.GetString(3)}");
+        }
+        output.WriteLine($"Total plan={planning:F3} exec={execution:F3} ms");
+    }
+
 
     [Fact]
     public async Task Fleet_count_reads_bounded_indexes_with_sixty_thousand_process_starts()

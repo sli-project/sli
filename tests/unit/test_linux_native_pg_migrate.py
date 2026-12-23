@@ -736,11 +736,11 @@ def test_native_535_upgrade_installs_trigrams_and_backfills_a_journal_row(tmp_pa
     assert execute("select event_id from public.event_hot where journal_search like '%fixtureaccount%';") == "1234"
     ledger = "select json_agg(m order by version) from (select version,name,sha256 from public.schema_migrations) m;"
     assert json.loads(execute(ledger)) == inventory.expected_ledger(ROOT)
-    # Re-enter the native package upgrader from the last version before expiry.
-    expiry = next(item for item in migrations if item.name == "ad_snapshot_expiry")
-    previous = max(item.version for item in migrations if item.version < expiry.version)
+    # Re-enter the native package upgrader from the last version before family coverage.
+    coverage = next(item for item in migrations if item.name == "ad_snapshot_family_coverage")
+    previous = max(item.version for item in migrations if item.version < coverage.version)
     for item in reversed(migrations):
-        if item.version >= expiry.version:
+        if item.version >= coverage.version:
             execute(item.path.with_suffix(".rollback.sql").read_text(encoding="utf-8"))
     assert execute("select max(version) from public.schema_migrations;") == str(previous)
     execute(subject.upgrade_sql(ROOT))

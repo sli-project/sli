@@ -63,20 +63,7 @@ internal sealed class SnapshotHistory()
         var result = new JsonObject { ["status"] = pending.Count == limit || gpo.Count == limit ? "partial" : "ok", ["manifests_published"] = pending.Count,
             ["records_published"] = records, ["gpo_cycles_published"] = gpo.Count, ["coverage_state"] = coverage[0]["partial"]!.GetValue<bool>() ? "partial" : "complete",
             ["deleted_records"] = 0L, ["history_days"] = days };
-        if (apply && !await LifecycleRuntime.ExpiryInstalledAsync(db, ct)) {
-            result["snapshot_expiry"] = "migration_729_required";
-            return result;
-        }
-        if (apply) {
-            step = "retention_connect";
-            await using var purge = await deletion().OpenConnectionAsync(ct);
-            step = "postgres_history_expiry";
-            var partitions = await Rows(purge, null, "select public.expire_ad_snapshot_change_partitions(@cutoff) as count", ct, ("cutoff", now.AddDays(-days)));
-            result["deleted_postgres_partitions"] = partitions[0]["count"]?.DeepClone();
-            step = "confirmation_expiry";
-            var expired = await Rows(purge, null, "select public.expire_storage_lifecycle_confirmations_v319(@cutoff) as count", ct, ("cutoff", now.AddDays(-days)));
-            result["deleted_confirmations"] = expired[0]["count"]?.DeepClone();
-        }
+        if (apply) result["snapshot_expiry"] = "proof_required";
         return result;
     }
     internal static async Task<List<Guid>> PendingManifests(NpgsqlConnection db, NpgsqlTransaction? tx,
@@ -101,8 +88,8 @@ internal sealed class SnapshotHistory()
         step = "manifest_previous";
         var previous = (await Rows(db, tx, "select manifest_id,coverage_state from ad_snapshot_manifests where domain_id=@domain and slot_start_utc<@slot order by slot_start_utc desc limit 1", ct, ("domain", domain), ("slot", slot))).SingleOrDefault();
         step = "manifest_sources";
-        var members = await Rows(db, tx, "select family,source_id,observed_at_utc,encode(payload_sha256,'hex') as hash from ad_snapshot_manifest_sources where manifest_id=@id order by family", ct, ("id", id));
-        var oldMembers = previous is null ? [] : await Rows(db, tx, "select family,source_id,observed_at_utc,encode(payload_sha256,'hex') as hash from ad_snapshot_manifest_sources where manifest_id=@id order by family", ct, ("id", Guid.Parse(LifecycleJson.Text(previous, "manifest_id"))));
+        var members = await Rows(db, tx, "select family,source_id,source_state,observed_at_utc,encode(payload_sha256,'hex') as hash from ad_snapshot_manifest_sources where manifest_id=@id order by family", ct, ("id", id));
+        var oldMembers = previous is null ? [] : await Rows(db, tx, "select family,source_id,source_state,observed_at_utc,encode(payload_sha256,'hex') as hash from ad_snapshot_manifest_sources where manifest_id=@id order by family", ct, ("id", Guid.Parse(LifecycleJson.Text(previous, "manifest_id"))));
         long count = 0;
         foreach (string family in families ?? Families) {
             var member = members.SingleOrDefault(r => LifecycleJson.Text(r, "family") == family);
@@ -116,6 +103,8 @@ internal sealed class SnapshotHistory()
                 DateTimeOffset.Parse(LifecycleJson.Text(member, "observed_at_utc"), CultureInfo.InvariantCulture), payload, oldPayload,
                 LifecycleJson.Text(member, "hash"), oldMember?["hash"]?.ToString(),
                 LifecycleJson.Text(current, "coverage_state") == "complete" && (previous is null || LifecycleJson.Text(previous, "coverage_state") == "complete"), ct,
+                oldMember is null ? null : LifecycleJson.Text(member, "source_state") == "complete" &&
+                    LifecycleJson.Text(oldMember, "source_state") == "complete" ? "complete" : "partial",
                 oldMember is null ? null : DateTimeOffset.Parse(LifecycleJson.Text(oldMember, "observed_at_utc"), CultureInfo.InvariantCulture));
         }
         return count;
@@ -163,7 +152,7 @@ internal sealed class SnapshotHistory()
     }
 
     async Task<long> PublishPair(NpgsqlConnection db, NpgsqlTransaction tx, Guid id, Guid? previousId, long domain, string family, DateTime slot, DateTimeOffset sourceObserved,
-        JsonObject payload, JsonObject? oldPayload, string hash, string? oldHash, bool coverageComplete, CancellationToken ct, DateTimeOffset? previousObserved = null)
+        JsonObject payload, JsonObject? oldPayload, string hash, string? oldHash, bool coverageComplete, CancellationToken ct, string? familyCoverage = null, DateTimeOffset? previousObserved = null)
     {
         step = "changes_extract";
         var values = new List<(string? Before, string? After)>();
@@ -194,12 +183,13 @@ internal sealed class SnapshotHistory()
         (string Key, object Value)[] parameters = [("id", id), ("family", family), ("domain", domain),
             ("previous", (object?)previousId?.ToString("D") ?? DBNull.Value), ("hash", hash),
             ("oldHash", (object?)oldHash ?? DBNull.Value), ("batch", batch), ("records", LifecycleJson.Hash(sequence).ToLowerInvariant()),
-            ("count", records.Length), ("observed", slot), ("coverage", complete ? "complete" : "partial")];
+            ("count", records.Length), ("observed", slot), ("familyCoverage", (object?)familyCoverage ?? DBNull.Value),
+            ("coverage", complete ? "complete" : "partial")];
         step = "confirmation_insert";
         await Execute(db, tx, """
             insert into ad_snapshot_history_confirmations(manifest_id,family,domain_id,previous_manifest_id,source_sha256,previous_sha256,
-              batch_id,records_sha256,record_count,observed_at,coverage_state)
-            values(@id,@family,@domain,cast(@previous as uuid),@hash,@oldHash,@batch,@records,@count,@observed,@coverage)
+              batch_id,records_sha256,record_count,observed_at,coverage_state,family_coverage_state)
+            values(@id,@family,@domain,cast(@previous as uuid),@hash,@oldHash,@batch,@records,@count,@observed,@coverage,cast(@familyCoverage as text))
             on conflict(manifest_id,family) do nothing
             """, ct, parameters);
         step = "confirmation_readback";
@@ -208,6 +198,7 @@ internal sealed class SnapshotHistory()
               and previous_manifest_id is not distinct from cast(@previous as uuid) and source_sha256=@hash
               and previous_sha256 is not distinct from @oldHash and batch_id=@batch and records_sha256=@records
               and record_count=@count and observed_at=@observed and coverage_state=@coverage
+              and family_coverage_state is not distinct from cast(@familyCoverage as text)
             """, ct, parameters);
         if (confirmed.Count != 1) throw new LifecycleBlocked("snapshot_history_confirmation_readback_mismatch");
         return records.Length;

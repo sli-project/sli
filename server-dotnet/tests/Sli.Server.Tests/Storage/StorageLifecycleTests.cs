@@ -52,13 +52,6 @@ public sealed class StorageLifecycleTests
             if (Publish is not null) await Publish(phase, details, ct);
             Beats.Add((status, phase, interval, (JsonObject)details.DeepClone()));
         }
-        public Task<JsonObject> ExpireAdSnapshotsAsync(DateTime now, int batch, CancellationToken ct, Action<JsonObject> progress)
-        {
-            ct.ThrowIfCancellationRequested();
-            Phases.Add("snapshots");
-            progress(new() { ["scanned"] = 1 });
-            return Task.FromResult(new JsonObject { ["scanned"] = 1 });
-        }
         public Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct,
             TimeSpan? processingBudget = null, Action<JsonObject>? progress = null)
         { Phases.Add("partitions"); return Partition?.Invoke(ct) ?? Task.FromResult(new JsonObject()); }
@@ -108,8 +101,6 @@ public sealed class StorageLifecycleTests
         var result = await new StorageLifecycleWorker(session, state.Files, () => Now)
             .CycleAsync(new(BatchSize: 2), TestContext.Current.CancellationToken);
         Assert.Equal("ok", result["status"]?.ToString());
-        Assert.Contains("snapshots", session.Phases);
-        Assert.True(session.Phases.IndexOf("snapshots") < session.Phases.IndexOf("partitions"));
         Assert.Contains("partitions", session.Phases);
         Assert.Equal(Now.AddDays(-7), Assert.Single(session.InboxCalls).Cutoff);
         Assert.Equal(Now.AddDays(-7), Assert.Single(session.ReceiptCalls).Cutoff);

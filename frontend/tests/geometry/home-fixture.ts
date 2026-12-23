@@ -1,3 +1,4 @@
+import type { ReportResultDto } from '../../src/api/report-v2-types';
 import type { Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 
@@ -109,7 +110,7 @@ export const longHomeObjects = [
 ];
 
 export async function setupHome(page: Page, changes: typeof context.changes | { total: 0; href: string; items: [] } = context.changes,
-  confirmedSidebar = false, longContent = false, locale: 'ru' | 'en' = 'ru', kindLabels: string[] = []) {
+  confirmedSidebar = false, longContent = false, locale: 'ru' | 'en' = 'ru', kindLabels: string[] = [], failures = 6) {
   // The current queue in this fixture contains only new and active group representatives.
   // Deferred and resolved groups contribute to All, never to the open severity buckets.
   const current = confirmedSidebar ? sidebarDemoRows : items;
@@ -148,9 +149,25 @@ export async function setupHome(page: Page, changes: typeof context.changes | { 
         ...(longContent ? { top_objects: longHomeObjects.map((name, i) => ({ ...trend.top_objects[i % trend.top_objects.length], name })) } : {}) } : {
       ...context, changes, ...(confirmedSidebar ? {
         domain_id: 7, weak_spots: { ...context.weak_spots, total: 17 }, changes: sidebarDemoChanges,
-        sidebar_counts: { domain_changes: 1, ad_failures: 4 },
+        sidebar_counts: { domain_changes: 1, ad_failures: failures, ad_total: 24 },
       } : {}),
     };
+    if (pathname === '/api/v2/reports/ad.infrastructure') json = {
+      ...read('server-dotnet/src/Sli.Server/Ad/report-definitions.json')['ad.infrastructure'].declaration,
+      default_domain_id: 7, filter_options: { domain: [{ value: '7', label: 'example.test' }] },
+    };
+    if (pathname.endsWith('/ad.infrastructure/data')) json = {
+      contract_id: 'sli.report-result.v2', report_key: 'ad.infrastructure', state: 'ok',
+      items: Array.from({ length: 24 }, (_, i) => ({
+        row_id: String(i + 1), control_id: 'dc.dns', label: 'DNS', entity_type: 'domain_controller',
+        entity_name: 'dc' + (i + 1) + '.example.test', domain_name: 'example.test',
+        qualification: i < failures ? 'failed' : i === 6 ? 'not_evaluated' : i === 7 ? 'policy_not_defined' : 'passed',
+        actual_value: i < failures ? 'failed' : i === 6 ? 'not_collected' : 'passed',
+        expected_condition: locale === 'en' ? 'Controller registered in DNS' : 'Контроллер зарегистрирован в DNS',
+      })),
+      has_more: false, next_cursor: null, filtered_count: 24, metrics: [], series: {}, coverage: {},
+      filter_options: {}, limitations: [], window: {},
+    } satisfies ReportResultDto;
     if (pathname === '/api/v2/reports/security.problems') json = { ...definition, default_domain_id: 7,
       filter_options: { domain: [{ value: '7', label: 'example.test' }] } };
     if (pathname.endsWith('/security.problems/data')) {
@@ -173,21 +190,5 @@ export async function setupHome(page: Page, changes: typeof context.changes | { 
         series: { queue_counts: counts } };
     }
     await route.fulfill({ json });
-  });
-}
-
-export async function mockPartialAssessment(page: Page) {
-  await page.route('/api/v1/home/summary?**', async route => {
-    const section = new URL(route.request().url()).searchParams.get('section');
-    if (section === 'score') return route.fulfill({ json: {
-      state: 'incomplete', domain_id: 7, domain_name: 'example.test', score: null, checked_count: 6, expected_count: 8,
-      observed_at: '2026-12-13T02:00:00Z', controller_count: 1, ldap_controller: null, sources: [],
-      checks: ['dc.advertising', 'dc.connectivity', 'dc.services', 'dc.sysvol', 'dc.netlogon', 'dc.dns',
-        'domain.ldap_signing', 'domain.ldap_channel_binding'].map((key, index) =>
-        ({ key, state: index < 5 ? 'passed' : index === 5 ? 'failed' : 'unknown' })),
-    } });
-    if (section === 'score-history') return route.fulfill({ json: { state: 'available', domain_id: 7, points: [] } });
-    if (section === 'weekly-review') return route.fulfill({ json: { state: 'denied' } });
-    await route.fallback();
   });
 }

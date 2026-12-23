@@ -222,6 +222,11 @@ internal static partial class AdInfrastructure
         if (usages.Any(oid => oid?.ToString() == "1.3.6.1.4.1.311.20.2.1")) attrs["esc3"] = trustees;
     }
 
+    internal static bool VisibleInOverview(JsonObject row) =>
+        row.Text("control_id") != "domain.ldap_channel_binding" ||
+        row["actual_value"]?.ToString().ToLowerInvariant() is not
+            (null or "" or "—" or "unknown" or "unavailable" or "timeout" or "not_collected" or "not_evaluated" or "partial");
+
     public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters, int? passwordMaxAgeDays = null,
         IReadOnlyDictionary<int, DcPatchLevel>? patchLevels = null,
         IReadOnlyDictionary<(long, string, string), JsonObject>? history = null, IEnumerable<JsonObject>? spn = null)

@@ -7,7 +7,7 @@ namespace Sli.Server.Storage.Lifecycle;
 internal interface ILifecycleSession : IAsyncDisposable
 {
     Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct);
-    Task<JsonObject> ExpireAdSnapshotsAsync(DateTime now, int batch, CancellationToken ct, Action<JsonObject> progress);
+
     Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct,
         TimeSpan? processingBudget = null, Action<JsonObject>? progress = null);
     Task PruneJournalHoursAsync(DateTime now, CancellationToken ct) => Task.CompletedTask;
@@ -132,16 +132,6 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         else state["agent_inbox_retention"] = lastInboxDrain?.DeepClone();
         if (!inboxOnly) {
             var retentionTime = Now;
-            ReportProgress("ad_snapshot_retention", state, advanced: false);
-            await session.EnsureLocksAsync(ct);
-            state["ad_snapshot_retention"] = await session.ExpireAdSnapshotsAsync(retentionTime, batch, ct, page =>
-            {
-                state["ad_snapshot_retention"] = page.DeepClone();
-                ReportProgress("ad_snapshot_retention", state);
-            });
-            if (state["ad_snapshot_retention"]?["failures"]?.GetValue<int>() > 0)
-                state["warning_reason"] = "ad_snapshot_expiry_failed";
-            ReportProgress("ad_snapshot_retention", state);
             ReportProgress("partition_retention", state, advanced: false);
             await session.EnsureLocksAsync(ct);
             state["partitions"] = await session.ExpirePartitionsAsync(retentionTime, batch, ct,
@@ -346,7 +336,7 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
     static string SafePhase(string? phase) => phase switch {
         "processing" or "waiting_for_lock" or "sleep" or "error" or "completed" or "failed" or "partial" or "blocked"
         or "agent_inbox_retention" or "agent_receipt_retention" or "semantic_outbox_retention" or "account_check_cleanup"
-        or "ad_snapshot_retention" or "partition_retention" or "journal_hourly_refresh" or "problem_autoclose" or "file_audit_check_receipt_retention" => phase,
+        or "partition_retention" or "journal_hourly_refresh" or "problem_autoclose" or "file_audit_check_receipt_retention" => phase,
         _ => "-"
     };
 

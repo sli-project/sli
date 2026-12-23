@@ -7,7 +7,7 @@ import { Button as ControlButton, DataTable, type TableColumn } from "../../desi
 import { t, type MessageKey } from "../../i18n";
 import { isValidTimeZone, zonedParts } from "../../shared/date-time";
 import { agentHasDcAudit } from "./agent-actions";
-import { auditPlanLabel } from "./agent-audit-plan";
+import { auditCheckLabel, auditPlanLabel } from "./agent-audit-plan";
 
 export function auditGroupPolicyStatus(report?: AgentItem["windows_audit"]) {
   if (report?.management_state !== "blocked") return null;
@@ -127,7 +127,7 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
         : match === null ? t("table.noValue") : auditMaskLabel(row.actual_success, row.actual_failure);
       return <>{match !== null ? <><span role="img" aria-label={t(match ? "agents.auditMatch" : "agents.auditMismatch")}>{match ? "✓" : "✕"}</span>{" "}</> : null}
         {current}
-        {planned && row.state === "managed_by_gpo" ? <div>{auditPlanLabel(row.state)}{row.policy_name ? ` · ${row.policy_name}` : ""}</div> : null}
+        {planned && row.state === "managed_by_gpo" ? <div>{auditCheckLabel(row.subcategory, row.state, match, row.policy_name)}{row.policy_name ? ` · ${row.policy_name}` : ""}</div> : null}
         {row.enabled_at ? <> · {t("agents.auditEnabledAt", { time: auditTime(row.enabled_at) })}</> : null}</>;
     } },
     { key: "required", label: t("agents.auditNeeded"), render: (row) => row.subcategory === "domain_root_sacl"

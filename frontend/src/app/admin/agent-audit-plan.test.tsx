@@ -533,3 +533,22 @@ it("preselects audit work without approving sensitive changes or submitting the 
   expect(preview).not.toHaveBeenCalled();
   expect(save).not.toHaveBeenCalled();
 });
+
+it("labels only fresh, unnamed, unmet subcategories as enabled through policy", () => {
+  const form = (fresh: boolean) => <AgentAuditPlanControls agent={{ ...agent, audit_plan_ready: fresh,
+    audit_plan_tasks: [{ group: "processes", state: "managed_by_gpo", checks: [
+      { name: "process_creation", state: "managed_by_gpo", confirmed: false, policy_name: null },
+      { name: "process_termination", state: "managed_by_gpo", confirmed: false, policy_name: "Example policy" },
+      { name: "other_policy_change", state: "managed_by_gpo", confirmed: true },
+      { name: "domain_root_sacl", state: "managed_by_gpo", confirmed: false },
+      { name: "process_command_line", state: "managed_by_gpo", confirmed: false },
+    ] }] }} canManage timeZone="UTC" onSaved={vi.fn()}/>;
+  const { container, rerender } = render(form(true));
+  const rows = () => Array.from(container.querySelectorAll(".sli-agent-audit-task-results > li"), li => li.textContent);
+  expect(rows()[0]).toContain(t("agents.auditPlan.enableThroughGpo"));
+  expect(rows()[1]).toContain("Example policy");
+  for (const row of rows().slice(1)) expect(row).toContain(t("agents.auditPlan.managed_by_gpo"));
+  rerender(form(false));
+  expect(container.textContent).not.toContain(t("agents.auditPlan.enableThroughGpo"));
+  expect(container.textContent).not.toContain("Example policy");
+});

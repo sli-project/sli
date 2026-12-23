@@ -124,8 +124,6 @@ public sealed class InboxPayloadRetentionPostgresTests
             return result;
         }
 
-        public Task<JsonObject> ExpireAdSnapshotsAsync(DateTime now, int batch, CancellationToken ct, Action<JsonObject> progress) =>
-            runtime.ExpireAdSnapshotsAsync(now, batch, ct, progress);
         public Task<bool> TryLockAsync(string name, CancellationToken ct) => runtime.TryLockAsync(name, ct);
         public Task ReleaseLockAsync(string name, CancellationToken ct) => runtime.ReleaseLockAsync(name, ct);
         public Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct) => runtime.ReadDatabaseSizeAsync(ct);

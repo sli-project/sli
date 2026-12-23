@@ -109,7 +109,7 @@ internal static class AdSnapshotChanges
                 where m.domain_id=$1
                 window slots as (order by m.slot_start_utc,m.manifest_id)
             ), retained as (
-                select manifest_id,previous_manifest_id,coverage_state,observed_at,batch_id
+                select manifest_id,previous_manifest_id,coalesce(family_coverage_state,coverage_state) as coverage_state,observed_at,batch_id
                 from ad_snapshot_history_confirmations
                 where domain_id=$1 and family=$2 and previous_manifest_id is not null
             )

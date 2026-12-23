@@ -236,6 +236,7 @@ internal sealed class PostCollectionPostgres(bool canonicalSchema = false, strin
     internal static async Task InstallSnapshotChangeStorageAsync(NpgsqlConnection db, CancellationToken ct)
     {
         await Sql(db, Table("165_ad_snapshot_change_history.sql", "ad_snapshot_history_confirmations"), ct);
+        await Sql(db, "alter table ad_snapshot_history_confirmations add column family_coverage_state text", ct);
         string migration = File.ReadAllText(Path.Combine(Repository(), "config/postgres_migrations/338_ad_snapshot_change_storage.sql"));
         await Sql(db, Regex.Match(migration, @"create table public\.ad_snapshot_change_history[\s\S]*?\) partition by range\(observed_at\);").Value, ct);
         await Sql(db, Regex.Match(migration, @"create function public\.create_ad_snapshot_change_partition[\s\S]*?\$\$;").Value, ct);
