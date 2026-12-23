@@ -12248,6 +12248,8 @@ export const ru = {
   "flagship.agents.availability": "Доступность и аудит",
   "flagship.agents.fleet": "Агенты и каналы событий",
   "flagship.agents.versions": "Версии агентов",
+  "screenError.title": "Экран не открылся",
+  "screenError.reload": "Обновить страницу",
 } as const;
 
 export const adRequirementExcerptTranslations: ReadonlyMap<string, string> = new Map([

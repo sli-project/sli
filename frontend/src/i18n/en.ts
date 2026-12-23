@@ -12254,4 +12254,6 @@ export const en: Record<MessageKey, string> = {
   "flagship.agents.availability": "Availability & audit",
   "flagship.agents.fleet": "Agents & event channels",
   "flagship.agents.versions": "Agent versions",
+  "screenError.title": "This screen did not open",
+  "screenError.reload": "Reload page",
 };
