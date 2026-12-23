@@ -190,3 +190,33 @@ it.each(["en", "ru"] as const)("keeps the firing and title with its SMTP refusal
   expect(cell.textContent).toContain(t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_auth_failed"));
   expect(cell.textContent).toContain("10:41");
 });
+
+it("handles scrollIntoView returning a Promise when editing a field and when closing with the cross", async () => {
+  const original = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+  Object.defineProperty(Element.prototype, "scrollIntoView", {
+    configurable: true,
+    writable: true,
+    value: vi.fn(() => Promise.resolve()),
+  });
+  try {
+    mount();
+    fireEvent.click(await screen.findByText("On call"));
+    const panel = within(screen.getByRole("dialog"));
+    fireEvent.click(panel.getByText(t("notify.preview")));
+    expect(await panel.findByRole("status")).toBeTruthy();
+
+    fireEvent.change(panel.getByLabelText(t("notify.name")), { target: { value: "Edited name" } });
+    expect(panel.queryByRole("status")).toBeNull();
+    expect(panel.getByLabelText(t("notify.name"))).toHaveProperty("value", "Edited name");
+
+    fireEvent.click(panel.getByText(t("notify.preview")));
+    expect(await panel.findByRole("status")).toBeTruthy();
+
+    fireEvent.click(panel.getByRole("button", { name: t("drawer.close") }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("On call")).toBeTruthy();
+  } finally {
+    if (original) Object.defineProperty(Element.prototype, "scrollIntoView", original);
+    else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+  }
+});
