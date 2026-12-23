@@ -15,6 +15,8 @@ export function workstationLogonPolicy(value: unknown) {
 type CheckSentence = { sentence: MessageKey; fields: Record<string, string> };
 
 export const checkSentences: Record<string, CheckSentence> = {
+  live_spray: { sentence: "pluginPage.checks.liveSpray", fields: {} },
+  live_brute: { sentence: "pluginPage.checks.liveBrute", fields: {} },
   password_age: { sentence: "pluginPage.checks.passwordAge", fields: { days: "ad.password_max_age_days" } },
   inactivity: { sentence: "pluginPage.checks.inactivity", fields: { days: "ad.inactivity_days" } },
   distributed_password_spray: {
@@ -35,15 +37,6 @@ export const checkSentences: Record<string, CheckSentence> = {
   "file-audit.mass-write": { sentence: "pluginPage.checks.file.massWrite", fields: {} },
   "file-audit.mass-delete": { sentence: "pluginPage.checks.file.massDelete", fields: {} },
 };
-
-export const livePasswordChecks = [
-  { code: "semantic.qw.password-spray", sentence: "pluginPage.checks.liveSpray", label: "pluginPage.checks.liveSprayLabel" },
-  { code: "semantic.qw.password-brute-force", sentence: "pluginPage.checks.liveBrute", label: "pluginPage.checks.liveBruteLabel" },
-] as const;
-
-export function problemRuleCode(ruleId: string) {
-  return ruleId === "file-audit.broad-write" ? "semantic.qw.file-acl-broad-write" : ruleId;
-}
 
 export function scheduleLabel(schedule: Pick<WorkingTime, "weekdays" | "start" | "end">) {
   const days = schedule.weekdays.slice().sort((a, b) => a - b);
