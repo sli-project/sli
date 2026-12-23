@@ -149,6 +149,7 @@ export function category(rule: string) {
     case "semantic.qw.password-brute-force": return t("problems.queue.brute");
     case "semantic.qw.password-spray": return t("problems.queue.spray");
     case "semantic.qw.disabled-account-logon":
+    case "semantic.qw.workstation-local-admin":
     case "semantic.qw.privileged-group-addition": return t("problems.queue.privilege");
     case "semantic.qw.kerberoasting": return t("problems.queue.kerberos");
     case "semantic.qw.asrep-roasting": return t("problems.queue.kerberosAttack");

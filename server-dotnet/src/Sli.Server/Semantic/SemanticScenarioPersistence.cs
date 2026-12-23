@@ -208,6 +208,13 @@ internal sealed partial class SemanticProduction
             await VerifyNative(session, await ScenarioNative(session, sid, ct, p.TaskProof), ct, p.TaskProof);
         }
         string fingerprint = "semantic:" + scenario.Text("scenario_key"), rule = "semantic." + scenario.Text("scenario_kind"); var strict = scenario["strict_keys_json"]!.AsObject(); string? actor = strict.Text("actor") ?? strict.Text("session_principal"), target = strict.Text("target_entity") ?? strict.Text("container_entity"), source = strict.Text("source_host") ?? strict.Text("source_ip");
+        if (p.WorkstationFacts is { } workstation)
+        {
+            fingerprint = "semantic:" + p.Strict.Text("entity");
+            actor = workstation.Text("actor_name") ?? workstation.Text("actor");
+            target = workstation.Text("member_name") ?? workstation.Text("member");
+            source = workstation.Text("station");
+        }
         if (p.DcCatalogEvidence is { } dcEvidence)
         {
             actor = dcEvidence.Text("actor");
@@ -240,7 +247,7 @@ internal sealed partial class SemanticProduction
             previousStatus is ("new" or "confirmed" or "repeated" or "active" or "review") &&
             (p.DcCatalogEvidence is not null || p.Policy.Source == "qw_signal" &&
                 Notifications.ProblemNotification.IsDiscreteEventRule(p.Policy.Selector)) ? [] : null;
-        if (kerberos && created.Count == 0)
+        if ((kerberos || p.WorkstationFacts is not null) && created.Count == 0)
         {
             if (SigmaProjection.At(finding, "first_seen_utc") < SigmaProjection.At(scenario, "first_seen_utc"))
                 findingFirst = finding.Text("first_seen_utc");
@@ -316,7 +323,7 @@ internal sealed partial class SemanticProduction
         var evidence = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding11, ct, id, id)).Single()!;
         if (evidence.Number("count") <= 0) throw new InvalidOperationException("finding_without_exact_evidence");
         int findingEvidenceCount = disabledAttempts ?? (int)evidence.Number("count");
-        int? repeats = dcRepeats ?? (rule == "semantic.qw.agent-tamper"
+        int? repeats = dcRepeats ?? (rule == "semantic.qw.agent-tamper" || p.WorkstationFacts is not null
             ? Math.Max(0, (int)evidence.Number("count") - 1) : (int?)null);
         string? severity = passwordSeverity ??
             (campaign is not null && finding.Text("severity") == "critical" ? "critical" : scenario.Text("risk_class"));

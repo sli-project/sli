@@ -163,7 +163,7 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
               </div>
               <div className="sli-ds-form__resets">{resetFields(ruleFields)}</div>
               <span>{enabled && active && (ad || fileAudit || workstation)
-                ? <OpenProblems ruleCode={problemRuleCode(rule.rule_id)} timeZone={timeZone}/> : null}</span>
+                ? <OpenProblems ruleCode={workstation && rule.rule_id === "C02" ? "semantic.qw.workstation-local-admin" : problemRuleCode(rule.rule_id)} timeZone={timeZone}/> : null}</span>
               {scoped ? <Switch label={name} checked={ruleEnabled} disabled={disabled}
                 onChange={next => {
                   const applyToggle = () => {

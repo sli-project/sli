@@ -79,6 +79,7 @@ public static class ProblemPresentation
         (DomainHttp.SelectEnglish(language) ? En.Value : Ru.Value).ContainsKey(RuleMessageCode(rule, suffix));
 
     private static readonly Dictionary<string, string> RuleNames = new() {
+        [Semantic.Detections.WorkstationLocalAdmin.Finding] = "workstation_local_admin",
         ["semantic.qw.password-spray"] = "password_spray", ["semantic.qw.password-brute-force"] = "password_brute",
         ["semantic.qw.disabled-account-logon"] = "disabled_logon", ["semantic.qw.account-decoy"] = "account_decoy",
         ["semantic.qw.account-watch"] = "account_watch", ["semantic.qw.file-decoy"] = "file_decoy",
@@ -255,6 +256,11 @@ public static class ProblemPresentation
                 parameters["actor"] = Name(finding["presentation_facts"]?["actor"]) ?? parameters["actor"]?.DeepClone();
             parameters["account"] = Name(finding["presentation_facts"]?["account"] ?? finding["account"] ?? finding["target"]);
             parameters["target"] = Name(finding["target"]);
+            if (finding.Text("rule_code") == Semantic.Detections.WorkstationLocalAdmin.Finding)
+            {
+                parameters["member"] = Name(finding["_queue_names"]?[finding["target"]?.ToString() ?? ""]) ??
+                    Name(finding["target"]) ?? (technical ? ProblemRepository.Sid(finding["target"]?.ToString() ?? "") : null);
+            }
             if (finding.Text("rule_code") == "semantic.qw.dc-user-audit-changed"
                 && finding["target"]?.ToString() is { } sid && ProblemRepository.Sid(sid) is not null)
                 parameters["target"] ??= Name(finding["_queue_names"]?[sid]);
@@ -265,7 +271,7 @@ public static class ProblemPresentation
             var hosts = ProblemJson.Array(finding["evidence"]).OfType<JsonObject>().Select(e => Name(e["hostname"])).Where(h => h is not null).Distinct().ToArray();
             parameters["computer"] = Name(finding["computer"] ?? finding["hostname"] ?? finding["presentation_facts"]?["computer"]) ?? (hosts.Length == 1 ? hosts[0] : null);
             if (parameters["computer"] is null && ProblemJson.Text(finding["rule_code"]).StartsWith("semantic.qw.agent-", StringComparison.Ordinal)) parameters["computer"] = Name(finding["target"]);
-            if (technical && (IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])) || IsSigmaProcessFinding(ProblemJson.Text(finding["rule_code"]))))
+            if (technical && (finding.Text("rule_code") == Semantic.Detections.WorkstationLocalAdmin.Finding || IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])) || IsSigmaProcessFinding(ProblemJson.Text(finding["rule_code"]))))
                 parameters["computer"] ??= Name(finding["source"]);
             if (!technical && parameters["computer"] is { } computer && IsSourceComputer(finding, computer.ToString()))
                 parameters["computer"] = null;
@@ -598,6 +604,12 @@ public static class ProblemPresentation
         string? account = Name(parameters["account"]) ?? Name(facts?["account"]) ?? Name(finding["target"]);
         switch (rule)
         {
+            case Semantic.Detections.WorkstationLocalAdmin.Finding:
+                Add("member", parameters["member"]?.ToString());
+                Add("actor", actor);
+                if (technical) Add("computer", computer);
+                row["queue_participant"] = parameters["member"]?.DeepClone();
+                break;
             case "semantic.qw.dc-adws-client":
                 if (technical) row["queue_fact"] = RuleMessage(finding, "what", language, access)["text"]?.DeepClone();
                 return;

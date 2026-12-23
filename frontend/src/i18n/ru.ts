@@ -9316,6 +9316,13 @@ export const ru = {
   "plugins.sli.workstations.settings.workstations.evidence_retention_days.help": "Сколько дней хранить события процессов и USB.",
   "plugins.sli.workstations.settings.workstations.logon_policy.label": "Время входа на станции",
   "plugins.sli.workstations.settings.workstations.logon_policy.help": "Задайте разрешённые часы входа для станции или подразделения.",
+  "security.problems.presentation.qw.workstation-local-admin.title": "Новый локальный администратор",
+  "security.problems.presentation.qw.workstation-local-admin.rule": "Новый локальный администратор",
+  "security.problems.presentation.qw.workstation-local-admin.what": "В локальную группу «Администраторы» добавлен участник. Участник: {member}. Компьютер: {computer}. Инициатор: {actor}. Время: {time}.",
+  "security.problems.presentation.qw.workstation-local-admin.next": "Удалите участника из локальной группы «Администраторы», если доступ не согласован.",
+  "notify.kind.qw.workstation-local-admin": "Новый локальный администратор",
+  "reports.v2.security.rule-quality.names.workstation_local_admin": "Новый локальный администратор",
+  "plugins.sli.workstations.rules.C02.name": "Новый локальный администратор",
   "plugins.sli.workstations.rules.C07.name": "Вход вне разрешённого времени",
 
   // pages:agents — keys of this area go right below this line

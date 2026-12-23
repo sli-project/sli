@@ -13,6 +13,25 @@ namespace Sli.Server.Tests.Reporting;
 
 public sealed class DetectionsCommonTests(ITestOutputHelper output)
 {
+    [Theory]
+    [InlineData("en", "New local administrator")]
+    [InlineData("ru", "Новый локальный администратор")]
+    public void Local_admin_details_obey_identity_and_source_permissions(string language, string title)
+    {
+        var finding = new JsonObject { ["rule_code"] = WorkstationLocalAdmin.Finding, ["target"] = "member.one",
+            ["source"] = "ws.example.test", ["last_seen_utc"] = "2026-12-23T12:00:00Z" };
+        var full = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+        var visible = ProblemPresentation.Finding(finding, full, language);
+        Assert.Equal(title, visible["title_text"]!.ToString());
+        Assert.Contains("member.one", visible["what_happened"]!.ToString());
+        Assert.DoesNotContain("{actor}", visible["what_happened"]!.ToString());
+        finding["actor"] = "operator.one";
+        var restricted = ProblemPresentation.Finding(finding, ProblemLifecycleTests.Access("security.queue", fields: ["security"]), language);
+        Assert.DoesNotContain("operator.one", restricted.ToJsonString());
+        Assert.DoesNotContain("ws.example.test", restricted.ToJsonString());
+        Assert.DoesNotContain("member.one", restricted.ToJsonString());
+    }
+
     [Fact]
     public void FindingRuleCatalogHasRussianAndEnglishWording()
     {

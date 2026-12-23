@@ -63,7 +63,8 @@ public sealed partial class ProblemQueuePagingTests
                 (3,'semantic.qw.audit-disabled'),(4,'semantic.qw.security-log-cleared'),
                 (5,'semantic.qw.privileged-group-addition'),(6,'semantic.qw.account-decoy'),
                 (7,'semantic.qw.file-decoy'),(8,'semantic.qw.kerberoasting'),(9,'semantic.qw.asrep-roasting'),
-                (10,'semantic.qw.file-ransom'),(11,'semantic.qw.agent-tamper'),(12,'semantic.security.dc_scheduled_task_created')) kind(id,rule_code)
+                (10,'semantic.qw.file-ransom'),(11,'semantic.qw.agent-tamper'),(12,'semantic.security.dc_scheduled_task_created'),
+                (13,'semantic.qw.workstation-local-admin')) kind(id,rule_code)
             where findings.id=kind.id;
             update findings set password_threshold_facts418=jsonb_build_object('version',1,'attempts',1000000,
                 'account','synthetic-account','account_count',1,'address_count',100,'addresses',jsonb_build_array('192.0.2.1'),

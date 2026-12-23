@@ -92,7 +92,7 @@ beforeEach(() => {
     });
     if (path.startsWith("/api/v2/reports/security.problems/data?")) {
       const code = new URL(path, "https://example.test").searchParams.get("rule_code");
-      const count = code === "semantic.qw.password-spray" ? 2 : code === "semantic.qw.password-brute-force" ? 9 : 0;
+      const count = code === "semantic.qw.workstation-local-admin" ? 3 : code === "semantic.qw.password-spray" ? 2 : code === "semantic.qw.password-brute-force" ? 9 : 0;
       return json({ state: count ? "ok" : "empty", filtered_count: count });
     }
     if (path.startsWith("/api/v2/reports/workstations.overview/data?")) return json({
@@ -483,6 +483,11 @@ it.each(["sli.ad", "sli.file-audit", "sli.workstations"])("%s shows a queue coun
     expect(brute.getAttribute("href")).toContain("rule_code=semantic.qw.password-brute-force");
     expect(within(checks).getByRole("spinbutton", { name: "Максимальный возраст пароля, дней" })).toHaveProperty("value", "180");
     expect(within(checks).getByRole("spinbutton", { name: "Порог неактивности, дней" })).toHaveProperty("value", "90");
+  }
+  if (id === "sli.workstations") {
+    const link = within(checks).getByRole("link", { name: "Открытых проблем: 3" });
+    expect(link.closest('[role="listitem"]')?.textContent).toContain("Новый локальный администратор");
+    expect(link.getAttribute("href")).toContain("rule_code=semantic.qw.workstation-local-admin");
   }
   if (id === "sli.file-audit") {
     for (const operation of ["Прочитано", "Изменено", "Удалено"])

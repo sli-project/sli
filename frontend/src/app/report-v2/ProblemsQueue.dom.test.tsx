@@ -60,7 +60,7 @@ it("categorizes published Home rules in both languages", () => {
   const groups = [
     ["brute", "qw.password-success", "qw.password-brute-force"],
     ["spray", "qw.password-spray"],
-    ["privilege", "qw.disabled-account-logon", "qw.privileged-group-addition"],
+    ["privilege", "qw.disabled-account-logon", "qw.privileged-group-addition", "qw.workstation-local-admin"],
     ["kerberos", "qw.kerberoasting"],
     ["kerberosAttack", "qw.asrep-roasting"],
     ["agent", "qw.agent-tamper", "qw.agent-silenced"],

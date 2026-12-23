@@ -36,7 +36,7 @@ public sealed partial class ProblemRepository
         };
         string rule = ProblemJson.Text(card["rule_code"]);
         bool password = ProblemPresentation.IsPasswordFinding(rule);
-        bool accountTarget = password || rule is "semantic.qw.disabled-account-logon" or "semantic.qw.account-watch"
+        bool accountTarget = password || rule is Semantic.Detections.WorkstationLocalAdmin.Finding or "semantic.qw.disabled-account-logon" or "semantic.qw.account-watch"
             or "semantic.qw.account-decoy" or "semantic.qw.kerberoasting" or "semantic.qw.asrep-roasting";
         if (!password) Add(facts?["actor"] ?? card["actor"], "user");
         Add(facts?["account"] ?? (accountTarget ? card["target"] : null), "user");
