@@ -88,14 +88,21 @@ public sealed class DpapiBackupKeyTests
 
         const string prefix = "S-1-5-21-100000001-200000002-300000003-";
         const string local = "fe80::1111:222:3333:4444";
-        string Pair(int id, int record) => File.ReadAllText(Path.Combine(repository,
-                "agent-dotnet/tests/Sli.Agent.Tests/Dpapi", $"sample-{id}.xml"))
-            .Replace(">DC01$<", $">{actor}<")
-            .Replace(">S-1-5-18<", rid == 0 ? ">S-1-5-18<" : $">{prefix}{rid}<")
-            .Replace($">{record}<", $">{record + offset}<")
-            .Replace("0x33f831c20", $"0x{0x33f831c20 + offset:x}");
-        var login = Pair(4624, 55720586).Replace(local, address);
-        var read = Pair(4662, 55720589).Replace("11111111-2222-3333-4444-555555555555", target);
+        string Pair(int id, int record, DateTimeOffset occurredAt)
+        {
+            var xml = File.ReadAllText(Path.Combine(repository,
+                "agent-dotnet/tests/Sli.Agent.Tests/Dpapi", $"sample-{id}.xml"));
+            var timestamp = System.Xml.Linq.XElement.Parse(xml).Descendants()
+                .Single(e => e.Name.LocalName == "TimeCreated").Attribute("SystemTime")!.Value;
+            return xml.Replace(timestamp, occurredAt.UtcDateTime.ToString("O"))
+                .Replace(">DC01$<", $">{actor}<")
+                .Replace(">S-1-5-18<", rid == 0 ? ">S-1-5-18<" : $">{prefix}{rid}<")
+                .Replace($">{record}<", $">{record + offset}<")
+                .Replace("0x33f831c20", $"0x{0x33f831c20 + offset:x}");
+        }
+        // Keep both events inside the fresh detection window, with the logon first.
+        var login = Pair(4624, 55720586, now.AddSeconds(-2)).Replace(local, address);
+        var read = Pair(4662, 55720589, now.AddSeconds(-1)).Replace("11111111-2222-3333-4444-555555555555", target);
         // A changed interface lets the original SYSTEM pair reach the server.
         var sessions = new DcLogonSessions(addresses: () => [IPAddress.Parse(rid == 0 ? "192.0.2.1" : local)]);
         var module = new AdDcModule(host.ToString("D"), AdDcConfig.Parse(policy, catalog), new SecurityLog(login, read),
