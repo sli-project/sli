@@ -60,7 +60,8 @@ public sealed class DisabledModuleIntakeTests
         string migration=Path.Combine(PostCollectionPostgres.Repository(),"config/postgres_migrations/380_disabled_module_intake.sql");
         await fixture.Pg.ApplyFileAsync(migration,null,ct);
         async Task AssertMarker(bool marked) {
-            await using var query=new NpgsqlCommand("select module_disabled_at is not null,imported_at is null,packet=@payload::jsonb from sli_agent_packet_inbox where envelope->>'module_id'='sli.workstations'",owner);
+            await using var query=new NpgsqlCommand("select module_disabled_at is not null,imported_at is null,packet=@payload::jsonb and event_rows='[]'::jsonb from sli_agent_packet_inbox where packet_id=@id",owner);
+            query.Parameters.AddWithValue("id",Guid.Parse(signed.Envelope.PacketId));
             query.Parameters.AddWithValue("payload",signed.Payload.ToJsonString());
             await using var row=await query.ExecuteReaderAsync(ct); Assert.True(await row.ReadAsync(ct));
             Assert.Equal(marked,row.GetBoolean(0)); Assert.True(row.GetBoolean(1)); Assert.True(row.GetBoolean(2));
@@ -172,7 +173,10 @@ public sealed class DisabledModuleIntakeTests
         var retention=new InboxRetention(deletion,state.Files);
         Assert.Equal(0,LifecycleJson.Number(await retention.RunAsync(DateTime.UtcNow.AddDays(-7),Guid.Empty,1000,ct),"deleted_count"));
         await using(var aged=new NpgsqlCommand("update sli_agent_packet_inbox set module_disabled_at=now()-interval '10 days' where envelope->>'module_id'='sli.workstations'",db)) await aged.ExecuteNonQueryAsync(ct);
-        Assert.Equal(1,LifecycleJson.Number(await retention.RunAsync(DateTime.UtcNow.AddDays(-7),Guid.Empty,1000,ct),"deleted_count"));
+        var agedResult=await retention.RunAsync(DateTime.UtcNow.AddDays(-7),Guid.Empty,1000,ct);
+        Assert.Equal(0,LifecycleJson.Number(agedResult,"deleted_count"));
+        Assert.Equal(3,LifecycleJson.Number(agedResult["held_reasons"]!.AsObject(),"not_imported"));
+        await AssertMarker(true);
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 }

@@ -41,7 +41,7 @@ public sealed class FileAuditBetaGateTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task SignedPacketIsRejectedAndQueuedPacketIsNotImportedOrHeldForever(bool dedicatedConsumer)
+    public async Task SignedPacketIsRejectedAndQueuedPacketLeavesActiveQueueWithoutLosingUnimportedData(bool dedicatedConsumer)
     {
         var ct=TestContext.Current.CancellationToken;
         await using var fixture=new SqlPostgresFixture(); await fixture.StartAsync(ct);
@@ -121,7 +121,7 @@ public sealed class FileAuditBetaGateTests
         await using var owner=new NpgsqlConnection(fixture.Pg.ConnectionString); await owner.OpenAsync(ct);
         await using(var count=new NpgsqlCommand("select (select count(*) from sli_plugin_file_audit.observations)+(select count(*) from sli_plugin_file_audit.access_snapshots)",owner))
             Assert.Equal(0L,(long)(await count.ExecuteScalarAsync(ct))!);
-        // Expiration still uses the ordinary seven-day queue cutoff.
+        // Aging the disable marker does not establish a successful import.
         await using var deletion=NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(fixture.Dsn("sli_storage_lifecycle_delete_login")) {
             Options="-c role=adlog_storage_lifecycle_delete",CommandTimeout=0 }.ConnectionString);
         var retention=new InboxRetention(deletion,state.Files);
@@ -129,7 +129,16 @@ public sealed class FileAuditBetaGateTests
         Assert.Equal(0,LifecycleJson.Number(recent,"deleted_count"));
         await Sql("update sli_agent_packet_inbox set module_disabled_at=now()-interval '10 days'");
         var expired=await retention.RunAsync(DateTime.UtcNow.AddDays(-7),Guid.Empty,1000,ct);
-        Assert.Equal(1,LifecycleJson.Number(expired,"deleted_count")); Assert.Equal(0,LifecycleJson.Number(expired,"held_count"));
+        Assert.Equal(0,LifecycleJson.Number(expired,"deleted_count")); Assert.Equal(1,LifecycleJson.Number(expired,"held_count"));
+        Assert.Equal(1,LifecycleJson.Number(expired["held_reasons"]!.AsObject(),"not_imported"));
+        await using var retained=new NpgsqlCommand("""
+            select packet=@payload and event_rows=@rows and imported_at is null and module_disabled_at is not null
+            from sli_agent_packet_inbox where packet_id=@id
+            """,db);
+        retained.Parameters.AddWithValue("id",Guid.Parse(signed.Envelope.PacketId));
+        retained.Parameters.AddWithValue("payload",NpgsqlDbType.Jsonb,payload.ToJsonString());
+        retained.Parameters.AddWithValue("rows",NpgsqlDbType.Jsonb,rows.ToJsonString());
+        Assert.Equal(true,await retained.ExecuteScalarAsync(ct));
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 }

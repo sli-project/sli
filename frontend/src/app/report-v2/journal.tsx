@@ -607,8 +607,8 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
           { value: "", label: journalText("result.any") },
           { value: "success", label: journalText("result.success") },
           { value: "failure", label: journalText("result.failure") },
-        ] } : field.kind === "text" ? { ...field, label: field.key === "source_ip" ? journalText("source_ip")
-          : field.key === "computer" ? journalText("computer") : journalText("event_code") } : field
+        ] } : field.kind === "text" && (field.key === "source_ip" || field.key === "computer" || field.key === "event_code")
+          ? { ...field, label: journalText(field.key), showLabel: true, placeholder: "" } : field
   ));
   filterDefinitions.push(
     { key: "collapse", kind: "checkbox", label: journalText("collapse"), onValue: "on", offValue: "off" },

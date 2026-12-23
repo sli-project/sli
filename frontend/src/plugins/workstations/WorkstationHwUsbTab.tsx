@@ -2,8 +2,9 @@ import { useMemo, useState } from "react";
 import { Radio, RadioGroup } from "react-aria-components";
 import { Badge, SeverityBadge } from "../../design-system";
 import { useDateFormatters } from "../../design-system/useDateFormatters";
-import { t, type MessageKey } from "../../i18n";
+import { getLocale, t, type MessageKey } from "../../i18n";
 import { formatNumber } from "../../shared/format";
+import { deviceClassLabel } from "./StationActivity";
 import { hardwareChangeLabel, hardwareChangeValues, type HardwareChange } from "./hardware-model";
 import type { SeverityLevel, StationDrawerTab, WorkstationControlsDto } from "./controls-types";
 
@@ -23,12 +24,14 @@ interface HwUsbRow {
   observedAt: string | null;
   object: string;
   detail: string;
+  rawClass?: string | null;
 }
 
 export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer }: WorkstationHwUsbTabProps) {
   const { formatDateTime } = useDateFormatters();
   const [mode, setMode] = useState<"all" | "hw" | "usb">("all");
   const [showVirtual, setShowVirtual] = useState(false);
+  const locale = getLocale();
   const q = searchQuery.trim().toLowerCase();
 
   const virtualUsbCount = useMemo(
@@ -90,6 +93,7 @@ export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer
 
     for (const usb of controls.hardware_usb.usb_events) {
       if (!showVirtual && usb.is_virtual === true) continue;
+      const deviceClass = usb.class_name ? deviceClassLabel(usb.class_name) : null;
       const eventKey = `workstations.flagship.hwusb.usb_${usb.event_kind}` as MessageKey;
       const kindDesc =
         usb.event_kind === 6416 || usb.event_kind === 6423 || usb.event_kind === 6424
@@ -104,13 +108,14 @@ export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer
         stationId: usb.station_id,
         stationName: usb.station_name || usb.station_id,
         observedAt: usb.observed_at_utc,
-        object: usb.device_description || usb.device_id || usb.class_name || "USB",
-        detail: [kindDesc, usb.class_name, usb.location].filter(Boolean).join(" · "),
+        object: usb.device_description || usb.device_id || deviceClass || "USB",
+        rawClass: usb.class_name,
+        detail: [kindDesc, deviceClass, usb.location].filter(Boolean).join(" · "),
       });
     }
 
     return list;
-  }, [controls, showVirtual]);
+  }, [controls, showVirtual, locale]);
 
   const hwCount = items.filter((i) => i.category === "hw").length;
   const usbCount = items.filter((i) => i.category === "usb").length;
@@ -119,7 +124,7 @@ export function WorkstationHwUsbTab({ controls, searchQuery, onOpenStationDrawer
     return items.filter((row) => {
       if (mode !== "all" && row.category !== mode) return false;
       if (q) {
-        const hay = `${row.stationName} ${row.stationId} ${row.object} ${row.detail} ${row.kindLabel}`.toLowerCase();
+        const hay = `${row.stationName} ${row.stationId} ${row.object} ${row.detail} ${row.kindLabel} ${row.rawClass ?? ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;

@@ -8,7 +8,6 @@ import definitions from "../../../../server-dotnet/src/Sli.Server/Ad/report-defi
 import { api } from "../../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-types";
 import { localeRuntime, setLocale } from "../../i18n";
-import * as appContext from "../App";
 import { ReportRenderer } from "./ReportRenderer";
 
 const dnsBasis = {
@@ -42,11 +41,7 @@ beforeEach(() => {
   setLocale("en");
   window.history.replaceState(null, "", "/app/report/ad.infrastructure?domain=2");
   vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
-  vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => {
-    if (params.get("tab") === "spn_collisions") return result([], { spn_collisions: [] });
-    if (params.get("tab") === "semantic") return result([], { semantic: [{ finding_id: 23, entity_name: "example.test", title: "Lockout threshold disabled", severity: "low", last_seen_utc: observed }] });
-    return result(controls);
-  });
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(result(controls));
   vi.spyOn(api, "reportV2Detail");
 });
 
@@ -66,18 +61,6 @@ it.each([
   renderReport();
   const row = (await screen.findByRole("button", { name: "krbtgt" })).closest("tr")!;
   expect(row.textContent).toContain(expected);
-});
-
-it("opens the full deviations filter from the remaining count", async () => {
-  const failures = Array.from({ length: 7 }, (_, i) => ({ ...controls[1], row_id: String(i), label: "Check " + i }));
-  vi.mocked(api.reportV2Data).mockResolvedValue(result([...failures, controls[0]]));
-  renderReport();
-  const more = await screen.findByRole("button", { name: "2 more" });
-  expect(within(more.closest("section")!).getByText(/Check 4/)).toBeTruthy();
-  expect(screen.queryByText(/Click a controller/)).toBeNull();
-  fireEvent.click(more);
-  expect(screen.queryByText("Minimum password length")).toBeNull();
-  expect(screen.getByRole("button", { name: "Check 6" })).toBeTruthy();
 });
 
 it("keeps an unknown DC build neutral and filters patch failures by controller", async () => {
@@ -144,19 +127,9 @@ it("opens with deviations first, hides snapshot period controls and retains the 
   const table = screen.getByRole("table", { name: "Parameters" });
   expect(within(table).getByRole("button", { name: "Lockout threshold" })).toBeTruthy();
   expect(within(table).getByRole("button", { name: "Minimum password length" })).toBeTruthy();
-  expect(screen.getByRole("tab", { name: /AD changes/ })).toBeTruthy();
+  expect(screen.queryByRole("tablist")).toBeNull();
   expect(screen.getByText(/^AD data as of /).closest("header")).toBeTruthy();
   expect(screen.getByText("OS version")).toBeTruthy();
-});
-
-it("hides linked findings when the result is empty", async () => {
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "semantic"
-    ? { ...result([], { semantic: [] }), state: "partial" }
-    : result(controls));
-  renderReport();
-  await screen.findByRole("button", { name: "Lockout threshold" });
-  expect(screen.queryByRole("tab", { name: /Linked findings/ })).toBeNull();
-  expect(screen.queryByRole("table", { name: "Linked findings" })).toBeNull();
 });
 
 it("accepts the legacy all view on a domain-scoped AD URL", async () => {
@@ -287,15 +260,6 @@ it("shows only the fact without a requirement and suppresses an unsafe source UR
   expect(within(panel).queryByRole("link", { name: dnsBasis.title })).toBeNull();
 });
 
-it("keeps linked findings and the snapshot history reachable", async () => {
-  renderReport();
-  fireEvent.click(await screen.findByRole("tab", { name: "Linked findings 1" }));
-  expect(await screen.findByText("Lockout threshold disabled")).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Open problem" }).getAttribute("href")).toContain("id=23");
-  expect(screen.getByRole("tab", { name: /AD changes/ })).toBeTruthy();
-  expect(vi.mocked(api.reportV2Data).mock.calls.some(([, query]) => query.get("tab") === "parameter_changes")).toBe(false);
-});
-
 it("opens and closes the check panel by keyboard", async () => {
   renderReport();
   const toggle = await screen.findByRole("button", { name: "Lockout threshold" });
@@ -305,27 +269,6 @@ it("opens and closes the check panel by keyboard", async () => {
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
   await userEvent.keyboard("{Escape}");
   expect(screen.queryByRole("dialog")).toBeNull();
-});
-
-it("lists distinct confirmed SPN owners in their own domain and snapshot", async () => {
-  const owner = { domain_id: 2, run_id: "run-a", spn: "HTTP/svc.example.test", normalized_spn: "http/svc.example.test", owner_count: 2, observed_at_utc: observed };
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "spn_collisions"
-    ? { ...result([], { spn_collisions: [
-      { ...owner, entity_id: 42, entity_name: "account-a" },
-      { ...owner, entity_id: 42, entity_name: "account-a" },
-      { ...owner, entity_id: 43, entity_name: "account-b" },
-      { ...owner, entity_id: 52, entity_name: "other-domain", domain_id: 5 },
-      { ...owner, entity_id: 62, entity_name: "other-run", run_id: "run-b" },
-    ] }), state: "partial" }
-    : result(params.get("tab") === "controls" ? controls : []));
-  renderReport();
-  fireEvent.click(await screen.findByRole("tab", { name: "SPN collisions 4" }));
-  const table = await screen.findByRole("table", { name: "SPN collisions" });
-  const rows = within(table).getAllByRole("row").slice(1);
-  expect(rows).toHaveLength(4);
-  const links = rows.map((row) => within(row).getByRole("link"));
-  expect(links.map((link) => link.getAttribute("href")?.split("?")[0])).toEqual(
-    ["/app/entities/42", "/app/entities/43", "/app/entities/52", "/app/entities/62"]);
 });
 
 it("hides a deep-linked check and its history when the domain is denied", async () => {
@@ -375,168 +318,38 @@ it("keeps unassessed observations in the table and filters replication by result
   expect(new URLSearchParams(window.location.search).get("domain")).toBe("2");
 });
 
-it("keeps the Parameters filter when returning from partial privileged membership history", async () => {
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => {
-    if (params.get("tab") === "privileged_changes") return {
-      ...result([], { privileged_changes: [{ row_id: "1:added", entity_id: 42, group_id: 52, kind: "added", observed_at_utc: observed }] }),
-      state: "partial",
-    };
-    return result(params.get("tab") === "controls" ? controls : []);
-  });
+it.each(["controls", "replication_events", "ntlm_events", "ldap_audit", "dpapi_activity", "changes",
+  "privileged_changes", "spn_collisions", "semantic", "unknown"])("normalizes the former %s URL once", async (tab) => {
+  window.history.replaceState(null, "", "/app/report/ad.infrastructure?domain=2&tab=" + tab + "&period=custom&from=1&to=2");
   renderReport();
-  fireEvent.click(await screen.findByRole("button", { name: "Deviations 1" }));
-  fireEvent.click(screen.getByRole("tab", { name: "AD changes" }));
-  await chooseOption(await screen.findByLabelText("AD changes", { selector: "button" }), "privileged_changes");
-  const history = await screen.findByRole("table", { name: "Privileged membership" });
-  expect(within(history).getByRole("link", { name: "42" }).getAttribute("href")).toContain("/app/entities/42");
-  expect(within(history).getByRole("link", { name: "52" })).toBeTruthy();
-  expect(vi.mocked(api.reportV2Data).mock.calls.some(([, params]) => params.get("tab") === "privileged_changes"
-    && params.get("period") === "24h" && params.get("domain") === "2")).toBe(true);
-  fireEvent.click(screen.getByRole("tab", { name: /Parameters/ }));
-  expect(screen.getByRole("button", { name: "Deviations 1", pressed: true })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Minimum password length" })).toBeNull();
+  await screen.findByRole("table", { name: "Parameters" });
+  const search = new URLSearchParams(location.search);
+  for (const key of ["tab", "period", "from", "to"]) expect(search.has(key)).toBe(false);
+  expect(search.get("domain")).toBe("2");
+  expect(api.reportV2Data).toHaveBeenCalledTimes(1);
 });
 
-it("names the missing portion of an empty privileged membership period", async () => {
-  window.history.replaceState(null, "", "/app/report/ad.infrastructure?domain=2&tab=privileged_changes");
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "privileged_changes"
-    ? { ...result([], { privileged_changes: [] }), state: "partial" }
-    : result(params.get("tab") === "controls" ? controls : []));
+it("shows the previous service value in report time and clears the last unknown on refresh", async () => {
+  window.history.replaceState(null, "", "/app/report/ad.infrastructure?domain=2&qualification=not_evaluated");
+  vi.mocked(api.reportV2Data)
+    .mockResolvedValueOnce(result([{ ...controls[3], control_id: "dc.services", actual_value: "passed",
+      previous_at_utc: "2026-12-21T09:05:00Z" }]))
+    .mockResolvedValueOnce(result([controls[2]]));
   renderReport();
-  expect(await screen.findByText("No changes observed in the available part of the selected period")).toBeTruthy();
-  expect(screen.queryByRole("table", { name: "Privileged membership" })).toBeNull();
+  const at = await screen.findByText(/16:05/);
+  expect(at.closest(".sli-ds-muted")?.textContent).toMatch(/running/i);
+  fireEvent.click(screen.getByRole("button", { name: /refresh/i }));
+  await screen.findByRole("button", { name: "DNS" });
+  await waitFor(() => expect(location.search).not.toContain("qualification"));
+  expect(screen.queryByRole("button", { name: /Not assessed/ })).toBeNull();
+  expect(api.reportV2Data).toHaveBeenCalledTimes(2);
 });
 
-it.each(["replication_events", "ldap_audit", "ntlm_events", "dpapi_activity"])("shows just the empty result when %s has no visible observations", async tab => {
-  window.history.replaceState(null, "", `/app/report/ad.infrastructure?domain=2&tab=${tab}`);
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === tab
-    ? { ...result([], { [tab]: [] }), state: "partial", coverage: { scope_limited: true } }
-    : result(controls));
+it("retries a failed controls request and displays the empty result", async () => {
+  vi.mocked(api.reportV2Data).mockRejectedValueOnce(new Error()).mockResolvedValueOnce(result([]));
   renderReport();
-  expect(await screen.findByText(/No (replication events|LDAP observations|NTLM observations|DPAPI records)/)).toBeTruthy();
-  expect(screen.queryByText(/The report covers sources/)).toBeNull();
-  expect(screen.queryByRole("table")).toBeNull();
-});
-
-it("shows replication observations separately from current checks and only loads them on demand", async () => {
-  setLocale("ru");
-  const observations = [
-    { row_id: "1", controller: "dc2.example.test", category: "error", event_id: 2087, observation: "2087", occurrences: 12506, observed_at_utc: observed },
-    { row_id: "2", controller: "dc3.example.test", domain_name: "example.test", category: "warning", event_id: 2088, observation: "2088", occurrences: 1, observed_at_utc: observed },
-    { row_id: "3", controller: "dc2.example.test", category: "information", event_id: 4930, observation: "source_changed", occurrences: 1, observed_at_utc: observed },
-    { row_id: "4", controller: "dc2.example.test", category: "error", event_id: 4012, observation: "sysvol_stale", occurrences: 2, observed_at_utc: observed },
-    { row_id: "5", controller: "dc2.example.test", category: "information", event_id: 4602, observation: "4602", occurrences: 2, observed_at_utc: observed },
-    { row_id: "6", controller: "dc2.example.test", category: "information", event_id: 4604, observation: "4604", occurrences: 2, observed_at_utc: observed },
-  ];
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "replication_events"
-    ? { ...result([], { replication_events: params.get("period") === "30d" ? [] : observations }),
-      state: "partial", coverage: { policy_incomplete: true } } : result(controls));
-  renderReport();
-  const tab = await screen.findByRole("tab", { name: "Репликация" });
-  expect(vi.mocked(api.reportV2Data).mock.calls.some(([, p]) => p.get("tab") === "replication_events")).toBe(false);
-  await userEvent.click(tab);
-  expect(await screen.findByText("Ошибка DNS помешала репликации")).toBeTruthy();
-  for (const event of observations) expect(screen.getByText(String(event.event_id))).toBeTruthy();
-  expect(screen.getByText(/^12\s506$/u)).toBeTruthy();
-  expect(screen.getByText("Репликация прошла после ошибки DNS")).toBeTruthy();
-  expect(screen.getByText("Изменены параметры источника репликации")).toBeTruthy();
-  expect(within(screen.getByText("DFSR завершила начальную синхронизацию SYSVOL").closest("tr")!).getByText("Сведения")).toBeTruthy();
-  expect(within(screen.getByText("DFSR инициализировала SYSVOL").closest("tr")!).getByText("Сведения")).toBeTruthy();
-  expect(screen.getByText(/DFSR остановила репликацию SYSVOL/)).toBeTruthy();
-  expect(screen.queryByText(/Сбор событий репликации может быть неполным/)).toBeNull();
-  const table = screen.getByRole("table", { name: "Репликация" });
-  expect(table.closest("[data-wrap]")?.getAttribute("data-wrap")).toBe("words");
-  expect(within(table).getByText("dc3.example.test")).toBeTruthy();
-  expect(within(table).getByText("example.test")).toBeTruthy();
-  expect(screen.getByRole("link", { name: /CSV/ }).getAttribute("href")).toContain("tab=replication_events");
-  expect(window.location.search).toContain("tab=replication_events");
-  expect(window.location.search).toContain("domain=2");
-  await chooseOption(screen.getByLabelText("Период", { selector: "button" }), "30d");
-  expect(await screen.findByText(/нет событий репликации/)).toBeTruthy();
-});
-
-it("opens LDAP observations on demand and keeps missing diagnostics separate from historical counts", async () => {
-  setLocale("ru");
-  const insecure = { row_id: "1", client_ip: "192.0.2.14", event_id: 2889, observation: "unsigned_sasl", occurrences: 2, observed_at_utc: observed };
-  const compat = { row_id: "2", event_id: 3075, observation: "cbt_missing_compat", occurrences: 1, observed_at_utc: observed };
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "ldap_audit"
-    ? { ...result([], { ldap_audit: params.get("period") === "30d" ? [] : [insecure, compat] }),
-      state: "partial", coverage: { policy_incomplete: true, ldap_sources: [{ controller: "dc.example.test", state: "logging_low", level: 1 }] } }
-    : result(controls));
-  renderReport();
-  const tab = await screen.findByRole("tab", { name: "Аудит LDAP" });
-  expect(within(tab).getByText("LDAP").getAttribute("aria-hidden")).toBe("true");
-  expect(vi.mocked(api.reportV2Data).mock.calls.some(([, p]) => p.get("tab") === "ldap_audit")).toBe(false);
-  await userEvent.click(tab);
-  const table = await screen.findByRole("table", { name: "Аудит LDAP" });
-  expect(within(table).getByText("192.0.2.14")).toBeTruthy();
-  expect(within(table).getByText("SASL-привязка без подписи")).toBeTruthy();
-  expect(within(table).getByText("Совместимость: CBT отсутствует")).toBeTruthy();
-  expect(screen.queryByText(/Текущие настройки сбора или диагностики подтверждены не для всех доступных контроллеров/)).toBeNull();
-  expect(screen.queryByRole("link", { name: /CSV|Аудит Windows/ })).toBeNull();
-  expect(screen.queryByText(/dc.example.test · уровень диагностики ниже 2/)).toBeNull();
-  expect(screen.queryByText("Получено записей за период — 3.")).toBeNull();
-  expect(screen.queryByText(/16 LDAP Interface Events/)).toBeNull();
-  await chooseOption(screen.getByLabelText("Период", { selector: "button" }), "30d");
-  expect(await screen.findByText("За выбранный период не получено наблюдений LDAP.")).toBeTruthy();
-});
-
-it("loads NTLM by request and keeps four signing states distinct from event level", async () => {
-  setLocale("ru");
-  const events = ["negotiated", "absent", "unparsed", "not_available"].map((signing, i) => ({
-    row_id: String(i), client: "ws.example.test", target: "server.example.test", controller: "dc.example.test",
-    event_id: [4023, 4022, 4032, 8004][i], observation: ["receiving_server", "receiving_server", "server_dc", "domain"][i],
-    signing, occurrences: 1, observed_at_utc: observed,
-  }));
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "ntlm_events"
-    ? { ...result([], { ntlm_events: events }), state: "partial", coverage: { policy_incomplete: true } } : result(controls));
-  renderReport();
-  const tab = await screen.findByRole("tab", { name: "NTLM" });
-  expect(vi.mocked(api.reportV2Data).mock.calls.some(([, p]) => p.get("tab") === "ntlm_events")).toBe(false);
-  await userEvent.click(tab);
-  expect(await screen.findByText("SIGN согласован")).toBeTruthy();
-  expect(screen.getAllByText("Приём на контроллере")).toHaveLength(2);
-  for (const state of ["SIGN отсутствует", "Флаги не разобраны", "Нет покрытия", "4023", "8004"])
-    expect(screen.getByText(state)).toBeTruthy();
-  expect(screen.queryByText(/Покрытие неполное/)).toBeNull();
-  expect(screen.getByRole("link", { name: /CSV/ }).getAttribute("href")).toContain("tab=ntlm_events");
-});
-
-it("omits NTLM collection details even for administrators", async () => {
-  setLocale("ru");
-  vi.spyOn(appContext, "useEffectiveAccess").mockReturnValue({ capabilities: ["access.manage"], subject: { coarse_role: "admin" } } as ReturnType<typeof appContext.useEffectiveAccess>);
-  const id = "d12d0459-eed3-471c-92ae-142bf03234c7";
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "ntlm_events"
-    ? { ...result([], { ntlm_events: [{ row_id: "1", client: "pc.example.test", target: "peer.example.test",
-      controller: "dc.example.test", event_id: 8004, observation: "domain", signing: "not_available", occurrences: 8, observed_at_utc: observed }] }),
-      state: "partial", coverage: { policy_incomplete: true, ntlm_sources: [
-        { controller: "dc.example.test", agent_id: id, state: "stale" },
-        { controller: "dc2.example.test", state: "channel_disabled", channel_enabled: false, checked_at: observed },
-      ] } }
-    : result(controls));
-  renderReport();
-  await userEvent.click(await screen.findByRole("tab", { name: "NTLM" }));
-  expect(await screen.findByText("peer.example.test")).toBeTruthy();
-  expect(screen.queryByRole("link", { name: /Аудит Windows/ })).toBeNull();
-  expect(screen.queryByText(/Текущее состояние сбора/)).toBeNull();
-});
-
-it("opens scoped DPAPI counts without export, names, event links or an attribution claim", async () => {
-  setLocale("ru");
-  const records = ["audit_success", "audit_failure", "unknown"].map((outcome, i) => ({
-    row_id: String(i), hour_utc: observed, event_id: i === 0 ? 4692 : 4693, outcome, occurrences: i + 1,
-  }));
-  vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "dpapi_activity"
-    ? result([], { dpapi_activity: records }) : result(controls));
-  renderReport();
-  const tab = await screen.findByRole("tab", { name: "DPAPI" });
-  expect(vi.mocked(api.reportV2Data).mock.calls.some(([, p]) => p.get("tab") === "dpapi_activity")).toBe(false);
-  await userEvent.click(tab);
-  const table = await screen.findByRole("table", { name: "DPAPI" });
-  for (const label of ["4692 · Резервное копирование", "Успех", "Отказ", "Не определена"])
-    expect(within(table).getByText(label)).toBeTruthy();
-  expect(within(table).queryByRole("link")).toBeNull();
-  expect(screen.queryByRole("link", { name: /CSV|Аудит Windows/ })).toBeNull();
-  expect(screen.queryByText("Что подтверждают эти записи")).toBeNull();
-  expect(screen.queryByText(/Чтение резервного ключа домена выявляется отдельно по событию 4662/)).toBeNull();
+  const alert = await screen.findByRole("alert");
+  fireEvent.click(within(alert).getByRole("button"));
+  await waitFor(() => expect(api.reportV2Data).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole("alert")).toBeNull();
 });

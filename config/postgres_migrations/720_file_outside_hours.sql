@@ -1,15 +1,15 @@
 begin;
-select pg_advisory_xact_lock(hashtext('sli_file_outside_hours726'));
+select pg_advisory_xact_lock(hashtext('sli_file_outside_hours720'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=716 and name='ntlm_openings')
-       or exists(select 1 from public.schema_migrations where version>=726) then
-        raise exception 'file_outside_hours726_preflight' using errcode='55000';
+       or not exists(select 1 from public.schema_migrations where version=719 and name='file_inbox_purge')
+       or exists(select 1 from public.schema_migrations where version>=720) then
+        raise exception 'file_outside_hours720_preflight' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
 
-create function public.file_outside_hours726(
+create function public.file_outside_hours720(
     p_roots jsonb,p_start timestamptz,p_end timestamptz,p_path text,p_nested boolean,
     p_employee text,p_operation text,p_after jsonb,p_limit integer)
 returns jsonb language plpgsql stable security definer set search_path=pg_catalog,pg_temp as $$
@@ -69,8 +69,8 @@ begin
     return result;
 end $$;
 
-revoke all on function public.file_outside_hours726(jsonb,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer) from public;
-grant execute on function public.file_outside_hours726(jsonb,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer) to adlog_user;
-insert into public.schema_migrations(version,name) values(726,'file_outside_hours');
+revoke all on function public.file_outside_hours720(jsonb,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer) from public;
+grant execute on function public.file_outside_hours720(jsonb,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer) to adlog_user;
+insert into public.schema_migrations(version,name) values(720,'file_outside_hours');
 reset role;
 commit;

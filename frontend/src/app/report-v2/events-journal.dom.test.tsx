@@ -674,6 +674,24 @@ it("restores the selected row and page in the original bounded slice after retur
     from: windowBounds.from_utc, to: windowBounds.to_utc_exclusive });
 });
 
+it("submits the three labelled additional filters with the journal domain", async () => {
+  const requests = journal();
+  fireEvent.click(await screen.findByText("More filters"));
+  const filters = { source_ip: "192.0.2.10", computer: "dc01.example.test", event_code: "4625" };
+  for (const key of ["source_ip", "computer", "event_code"] as const) {
+    const name = t(`reports.v2.events.journal.${key}`);
+    const input = screen.getByRole<HTMLInputElement>("searchbox", { name });
+    expect(screen.getByText(name, { selector: "label" }).getAttribute("for")).toBe(input.id);
+    expect(input.placeholder).toBe("");
+    fireEvent.change(input, { target: { value: filters[key] } });
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+  await waitFor(() => {
+    const data = requests.filter(url => url.pathname.endsWith("/data")).at(-1)!;
+    expect(Object.fromEntries(data.searchParams)).toMatchObject({ domain: "7", ...filters });
+  });
+});
+
 it("exports the fixed filtered slice and reports the server's truncation", async () => {
   const RealURL = URL;
   vi.stubGlobal("URL", class extends RealURL {
