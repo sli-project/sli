@@ -230,7 +230,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 | Outlook uses legacy authentication | Legacy Outlook NTLM / Basic auth detected<br>`outlook_ntlm_auth`<br>Events 4020, 4021 | Workstation | In product, unverified | — |
 | Insecure SMB connection rejected | SMB client insecure connection rejected<br>`smb_client_rejected`<br>Events 31017 | Workstation | In product, unverified | — |
 | Audited folder access or permission change | Audited folder access or ACL change<br>`folder_audit_access`<br>Events 4660, 4663, 4670 | Workstation | Partial | The workstation report showed file access and permission changes, but SLI lost deletion event 4660 when it arrived in a different batch from event 4663. |
-| Defender disabled or changed | Windows Defender protection disabled or modified<br>`defender_tampered`<br>Events 5001, 5007 | Workstation | In product, unverified | — |
+| Defender disabled or changed | Windows Defender protection disabled or modified<br>`defender_tampered`<br>Events 5001, 5007, 5010, 5012 | Workstation | In product, unverified | — |
 | Process launched from an unusual path | Process launch in user profile or non-standard path<br>`C04`<br>`suspicious_process`<br>Events 4688<br>The Threats tab groups by event ID. Check C04 evaluates the path. | Workstation | In product, unverified | — |
 | New local administrator | Member added to local privileged group<br>`C02`<br>`local_admin_added`<br>Events 4732<br>The Threats tab groups by event ID. Check C02 evaluates membership. | Workstation | In product, unverified | — |
 | New workstation service | New Windows service installed<br>`C05`<br>`service_installed`<br>Events 7045, 4697 | Workstation | In product, unverified | — |
