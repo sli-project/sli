@@ -17,7 +17,7 @@ using Xunit;
 
 namespace Sli.Server.Tests.Agents;
 
-public sealed class PostCollectionDatabaseTests
+public sealed partial class PostCollectionDatabaseTests
 {
     private sealed class PluginEnvironment : IDisposable
     {
