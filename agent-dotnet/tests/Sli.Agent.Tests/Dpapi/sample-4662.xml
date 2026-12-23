@@ -1,0 +1,7 @@
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Security-Auditing' Guid='{54849625-5478-4994-a5ba-3e3b0328c30d}'/><EventID>4662</EventID><Version>0</Version><Level>0</Level><Task>14080</Task><Opcode>0</Opcode><Keywords>0x8020000000000000</Keywords><TimeCreated SystemTime='2026-12-23T00:30:27.223435400Z'/><EventRecordID>55720589</EventRecordID><Correlation/><Execution ProcessID='608' ThreadID='732'/><Channel>Security</Channel><Computer>DC01.example.test</Computer><Security/></System><EventData><Data Name='SubjectUserSid'>S-1-5-18</Data><Data Name='SubjectUserName'>DC01$</Data><Data Name='SubjectDomainName'>EXAMPLE</Data><Data Name='SubjectLogonId'>0x33f831c20</Data><Data Name='ObjectServer'>DS</Data><Data Name='ObjectType'>%{bf967aae-0de6-11d0-a285-00aa003049e2}</Data><Data Name='ObjectName'>%{11111111-2222-3333-4444-555555555555}</Data><Data Name='OperationType'>Object Access</Data><Data Name='HandleId'>0x0</Data><Data Name='AccessList'>%%7684
+				</Data><Data Name='AccessMask'>0x10</Data><Data Name='Properties'>%%7684
+		{e48d0154-bcf8-11d1-8702-00c04fb96050}
+			{bf9679e5-0de6-11d0-a285-00aa003049e2}
+			{bf96793f-0de6-11d0-a285-00aa003049e2}
+	{bf967aae-0de6-11d0-a285-00aa003049e2}
+</Data><Data Name='AdditionalInfo'>-</Data><Data Name='AdditionalInfo2'></Data></EventData></Event>

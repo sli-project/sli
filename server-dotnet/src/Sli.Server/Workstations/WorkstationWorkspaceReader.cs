@@ -527,8 +527,9 @@ public sealed class WorkstationWorkspaceReader(IPostgresConnectionFactory connec
         IReadOnlyList<IReadOnlyList<AccessResource>> resources = [[new("server", Ws.Number(station, "server_id")),
             new("domain", Ws.Number(station, "domain_id")), new("channel", Value: channel)]];
         var fields = identities ? new HashSet<string> { "security", "technical", "identity_basic" } : ["security", "technical"];
-        return ResourceAccessDecisions.ReportAction(access, "events.explorer", "view", resources, fields).Allowed
-            && fields.All(field => ResourceAccessDecisions.Capability(access.Capabilities, "field." + field, resources).Allowed);
+        return ResourceAccessDecisions.ReportAction(access, "events.explorer", "view", resources, new HashSet<string> { "security", "technical" }).Allowed
+            && fields.All(field => ResourceAccessDecisions.Capability(access.Capabilities, "field." + field, resources).Allowed)
+            && (!identities || ResourceAccessDecisions.ReportAction(access, Key, "view", resources, new HashSet<string> { "identity_basic" }).Allowed);
     }
 
     // events.v2 declares both subject and target as security fields. The
