@@ -101,7 +101,9 @@ export function PolicyLinks({ rows, policy, unavailable, truncated }: {
     groups.set(key, group);
   }
   if (groups.size) return <>
-    {Array.from(groups, ([key, links]) => <details key={key} onToggle={event => {
+    {Array.from(groups, ([key, links]) => {
+      const ordered = sortWinningLinks(links);
+      return <details key={key} onToggle={event => {
       const open = event.currentTarget.open;
       setExpanded(current => {
         const next = new Set(current);
@@ -110,10 +112,11 @@ export function PolicyLinks({ rows, policy, unavailable, truncated }: {
         return next;
       });
     }}>
-      <summary>{scopeName(links[0])} · {formatNumber(links.length)}</summary>
-      {expanded.has(key) && <DataTable caption={t("reports.gpo.linked_scopes")} rows={links} columns={columns}
+      <summary>{scopeName(ordered[0])} · {formatNumber(ordered.length)}</summary>
+      {expanded.has(key) && <DataTable caption={t("reports.gpo.linked_scopes")} rows={ordered} columns={columns}
         rowKey={row => row.id} localPagination/>}
-    </details>)}
+    </details>;
+    })}
     {truncated && <span>{t("reports.gpo.links_truncated")}</span>}
   </>;
   return <DataTable caption={t("reports.gpo.linked_scopes")} rows={rows} columns={columns}
@@ -151,9 +154,40 @@ export function groupPolicyLinks(rows: LinkRow[]) {
   return [...groups.values()];
 }
 
+function linkPathDepth(row: LinkRow) {
+  return (row.path ?? "").split(" → ").filter(Boolean).length;
+}
+
+export function sortWinningLinks(rows: LinkRow[]) {
+  return [...rows].sort((a, b) => {
+    const aActive = a.enabled !== false && !isBlockedLink(a);
+    const bActive = b.enabled !== false && !isBlockedLink(b);
+    if (aActive !== bActive) return aActive ? -1 : 1;
+    if (aActive) {
+      const aEnforced = a.enforced === true;
+      const bEnforced = b.enforced === true;
+      if (aEnforced !== bEnforced) return aEnforced ? -1 : 1;
+      if (aEnforced) {
+        // Outermost ancestor (smallest path depth) wins among enforced links.
+        const depth = linkPathDepth(a) - linkPathDepth(b);
+        if (depth !== 0) return depth;
+      } else {
+        // Closest/direct scope wins among non-enforced links.
+        const aDirect = a.inherited !== true;
+        const bDirect = b.inherited !== true;
+        if (aDirect !== bDirect) return aDirect ? -1 : 1;
+        const depth = linkPathDepth(b) - linkPathDepth(a);
+        if (depth !== 0) return depth;
+      }
+    }
+    return (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER);
+  });
+}
+
 export function PolicyCardLinks({ groups, unavailable }: { groups: LinkGroup[]; unavailable: boolean }) {
-  const orders = new Set(groups.map(({ row }) => row.order));
-  return <DataTable caption={t("reports.gpo.links")} rows={groups} rowKey={({ row }) => row.id}
+  const ordered = sortWinningLinks(groups.map((g) => g.row)).map((row) => groups.find((g) => g.row === row)!);
+  const orders = new Set(ordered.map(({ row }) => row.order));
+  return <DataTable caption={t("reports.gpo.links")} rows={ordered} rowKey={({ row }) => row.id}
     pageScroll showFooter={false} emptyContent={t(unavailable ? "reports.gpo.links_not_collected" : "reports.gpo.links_empty")}
     columns={[
       { key: "scope", label: t("reports.gpo.scope"), wrap: true, render: ({ row, inherited, copies }) => {
