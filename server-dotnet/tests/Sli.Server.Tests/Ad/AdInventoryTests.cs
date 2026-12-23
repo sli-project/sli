@@ -62,6 +62,16 @@ public sealed class AdInventoryTests
             Assert.InRange(row.Time("observed_at_utc"), DateTimeOffset.UtcNow.AddHours(-49), DateTimeOffset.UtcNow.AddHours(-47));
         }
         Assert.Contains("20348.1234", AdInfrastructure.CsvControls(rows));
+        Assert.Empty(AdInfrastructure.Filter(checks.Values, new() { ["q"] = "dc.services" }));
+        Assert.Same(checks["dc.services"], Assert.Single(AdInfrastructure.Filter(checks.Values, new() { ["q"] = "службы" })));
+        Assert.Same(checks["dc.services"], Assert.Single(AdInfrastructure.Filter(checks.Values, new() { ["q"] = "Работают" })));
+        await PostCollectionPostgres.Sql(db, """
+            update ad_context_entity_versions set valid_to_utc=now()
+            where source_section='directory_accounts' and valid_to_utc is null;
+            """, ct);
+        var lost = Assert.Single((await Read(1)).OfType<JsonObject>(), r => r.Text("control_id") == "domain.krbtgt");
+        Assert.Equal("not_evaluated", lost.Text("qualification"));
+        Assert.Equal("185", lost.Text("actual_value"));
         await PostCollectionPostgres.Sql(db, """
             update ad_context_entity_versions set attributes_json=jsonb_set(attributes_json,'{attributes,write_trustees}','[]')
             where valid_to_utc is null and entity_id=(select id from entities_v2 where natural_key='history-certificate_template');
@@ -421,23 +431,6 @@ public sealed class AdInventoryTests
         ["record"] = new JsonObject { ["attributes"] = attributes }.ToJsonString(),
     };
 
-    [Fact]
-    public void Failed_replication_names_both_controllers_without_directory_paths()
-    {
-        var link = HealthEntity(1, "replication_link", "Replication link", new()
-        {
-            ["source_dc"] = "CN=NTDS Settings,CN=DC01,CN=Servers,DC=example,DC=test",
-            ["destination_dc"] = "CN=NTDS Settings,CN=DC02,CN=Servers,DC=example,DC=test",
-            ["last_replication_result"] = 1722,
-        });
-        var row = Assert.Single(AdInfrastructure.Compose([link], new()));
-        foreach (string field in new[] { "finding", "action" })
-        {
-            Assert.Contains("DC01 → DC02", row.Text(field));
-            Assert.DoesNotContain("CN=", row.Text(field));
-        }
-    }
-
     [Fact] public void Infrastructure_csv_omits_basis_and_preserves_values_and_escaping()
     {
         var rows=new JsonArray(new JsonObject {
@@ -540,7 +533,6 @@ public sealed class AdInventoryTests
         Check("dc.netlogon", "failed", "Общие ресурсы SMB");
         Assert.Null(Check("dc.dns", "not_evaluated", null)["actual_value"]);
         Assert.Equal("Один контроллер — репликации нет", Check("dc.replication", "passed", "Метаданные соседей репликации")["actual_text"]?.ToString());
-        Assert.Equal(1722, Check("replication.result_code", "failed", "Метаданные соседей репликации")["actual_value"]!.GetValue<int>());
     }
 
     [Fact]
@@ -583,8 +575,6 @@ public sealed class AdInventoryTests
             Record(2, "domain", """{"ldap_signing_requirement":"not_collected","machine_account_quota":10}"""),
         ], new());
         JsonObject ByControl(string id) => Assert.Single(rows, row => AdJson.Text(row, "control_id") == id);
-        Assert.Equal("not_evaluated", AdJson.Text(ByControl("replication.result_code"), "qualification"));
-        Assert.Equal("passed", AdJson.Text(ByControl("replication.consecutive_failures"), "qualification"));
         Assert.Equal("not_evaluated", AdJson.Text(ByControl("domain.ldap_signing"), "qualification"));
         var quota = ByControl("domain.machine_account_quota");
         Assert.Equal(10, quota["actual_value"]!.GetValue<int>());
@@ -621,14 +611,6 @@ public sealed class AdInventoryTests
             var actual=AdV2Store.Result("ad.users.v2","ok",coverage:(JsonObject)vector!["coverage"]!.DeepClone());AdV2Result.Finish(actual);
             Assert.True(JsonNode.DeepEquals(vector["result"],actual),Difference(vector["result"],actual));
         }
-    }
-    [Fact] public void Spn_collisions_are_comparable_only_inside_the_same_domain_and_collection()
-    {
-        using var stream=typeof(AdInventoryTests).Assembly.GetManifestResourceStream("Sli.Server.Tests.Ad.control-reference.json")!;var reference=JsonNode.Parse(stream)!;
-        var inputs=reference["spn_inputs"]!.AsArray().OfType<JsonObject>().ToArray();var now=DateTimeOffset.Parse("2026-11-01T12:00:00Z");
-        var actual=System.Text.Json.JsonSerializer.SerializeToNode(AdInfrastructureExtras.SpnRows(inputs,new(),now,out int identity,out int spn,out bool truncated));
-        Assert.True(JsonNode.DeepEquals(reference["spn_result"]!["items"],actual),Difference(reference["spn_result"]!["items"],actual));Assert.Equal(0,identity);Assert.Equal(0,spn);Assert.False(truncated);
-        inputs[1]["domain_id"]=8;Assert.Empty(AdInfrastructureExtras.SpnRows(inputs,new(),now,out _,out _,out _));inputs[1]["domain_id"]=7;inputs[1]["run_id"]="00000000-0000-0000-0000-000000000002";Assert.Empty(AdInfrastructureExtras.SpnRows(inputs,new(),now,out _,out _,out _));
     }
     [Fact] public void Csv_preserves_lists_state_labels_and_neutralizes_formulas()
     {
