@@ -64,7 +64,7 @@ internal sealed class SnapshotHistory()
             ["records_published"] = records, ["gpo_cycles_published"] = gpo.Count, ["coverage_state"] = coverage[0]["partial"]!.GetValue<bool>() ? "partial" : "complete",
             ["deleted_records"] = 0L, ["history_days"] = days };
         if (apply && !await LifecycleRuntime.ExpiryInstalledAsync(db, ct)) {
-            result["snapshot_expiry"] = "migration_721_required";
+            result["snapshot_expiry"] = "migration_729_required";
             return result;
         }
         if (apply) {

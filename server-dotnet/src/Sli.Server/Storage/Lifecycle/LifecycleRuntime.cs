@@ -277,7 +277,7 @@ internal sealed partial class LifecycleRuntime : ILifecycleSession
             "select * from public.expire_short_storage_partitions342(@hot,@cold,@snapshots)", ct,
             ("hot", hotCutoff), ("cold", day.AddDays(-cold)), ("snapshots", protectedHistory ? day.AddDays(-snapshots) : new DateTime(2, 1, 1, 0, 0, 0, DateTimeKind.Utc)));
         var result = rows.Single();
-        if (!protectedHistory) result["snapshot_expiry"] = "migration_721_required";
+        if (!protectedHistory) result["snapshot_expiry"] = "migration_729_required";
         await using var ready = new NpgsqlCommand(
             "select to_regprocedure('public.prune_account_detection_pending455(timestamptz,integer)') is not null", db);
         if (await ready.ExecuteScalarAsync(ct) is true)

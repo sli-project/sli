@@ -114,17 +114,24 @@ internal static class HomePresentation
                 foreach (string field in new[] { "actor", "account", "computer" }) facts.Remove(field);
         }
         if (!technical) {
+            // Compare before discarding the source, including aliases in the evidence.
+            foreach (var field in new[] { "computer", "hostname" })
+                if (ProblemPresentation.IsSourceComputer(finding, ProblemJson.Text(finding[field]))) finding.Remove(field);
+            if (finding["presentation_facts"] is JsonObject facts && ProblemPresentation.IsSourceComputer(finding, ProblemJson.Text(facts["computer"])))
+                facts.Remove("computer");
+            foreach (var item in ProblemJson.Array(finding["evidence"]).OfType<JsonObject>())
+                if (ProblemPresentation.IsSourceComputer(finding, ProblemJson.Text(item["hostname"]))) item.Remove("hostname");
             finding.Remove("source");
             (finding["presentation_facts"] as JsonObject)?.Remove("source");
         }
         var view = new JsonObject();
         foreach (var (field, suffix) in new[] { ("title", "title"), ("what", "what"), ("why", "why"), ("next_step", "next") }) {
-            var message = Problems.ProblemPresentation.RuleMessage(finding, suffix, language);
+            var message = Problems.ProblemPresentation.RuleMessage(finding, suffix, language, identity, technical);
             view[field] = message["text"].Copy();
             view[field + "_code"] = message["code"].Copy();
             if (field == "title") view["title_message"] = message;
         }
-        view["presentation_code"] = Problems.ProblemPresentation.PresentationCode(finding);
+        view["presentation_code"] = Problems.ProblemPresentation.PresentationCode(ProblemJson.Text(finding["rule_code"]));
         return view;
     }
 }

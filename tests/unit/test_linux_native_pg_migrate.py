@@ -736,6 +736,15 @@ def test_native_535_upgrade_installs_trigrams_and_backfills_a_journal_row(tmp_pa
     assert execute("select event_id from public.event_hot where journal_search like '%fixtureaccount%';") == "1234"
     ledger = "select json_agg(m order by version) from (select version,name,sha256 from public.schema_migrations) m;"
     assert json.loads(execute(ledger)) == inventory.expected_ledger(ROOT)
+    # Re-enter the native package upgrader from the last version before expiry.
+    expiry = next(item for item in migrations if item.name == "ad_snapshot_expiry")
+    previous = max(item.version for item in migrations if item.version < expiry.version)
+    for item in reversed(migrations):
+        if item.version >= expiry.version:
+            execute(item.path.with_suffix(".rollback.sql").read_text(encoding="utf-8"))
+    assert execute("select max(version) from public.schema_migrations;") == str(previous)
+    execute(subject.upgrade_sql(ROOT))
+    assert json.loads(execute(ledger)) == inventory.expected_ledger(ROOT)
 
 
 def test_native_396_queue_upgrade_preserves_published_397(tmp_path, postgres, monkeypatch):
@@ -1091,7 +1100,7 @@ def test_unsupported_transaction_control_is_refused(body):
 
 def test_no_migration_commits_inside_a_do_block():
     # 17.12: migration 635 committed inside DO; the native upgrade runs every migration in one fenced
-    # transaction, so the stand upgrade failed with «invalid transaction termination» and rolled back.
+    # transaction, so the stand upgrade failed with В«invalid transaction terminationВ» and rolled back.
     root = Path(__file__).resolve().parents[2] / "config" / "postgres_migrations"
     block = re.compile(r"\bdo\s+(\$[A-Za-z_0-9]*\$)(.*?)\1", re.IGNORECASE | re.DOTALL)
     control = re.compile(r"(?<![A-Za-z_0-9'\"])(commit|rollback)\s*(and\s+(no\s+)?chain\s*)?;", re.IGNORECASE)

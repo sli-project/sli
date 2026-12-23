@@ -114,7 +114,9 @@ internal static class AdSnapshotChanges
                 where domain_id=$1 and family=$2 and previous_manifest_id is not null
             )
             select coalesce(l.manifest_id,h.manifest_id)::text as manifest_id,
-                l.observed_at_utc,l.source_state,l.prior_id::text,l.prior_at,l.prior_state,
+                l.observed_at_utc,l.source_state,case when h.previous_manifest_id is not null and not exists (
+                    select from ad_snapshot_manifests prior where prior.manifest_id=h.previous_manifest_id
+                ) then null else l.prior_id::text end as prior_id,l.prior_at,l.prior_state,
                 h.previous_manifest_id::text as published_prior,h.coverage_state
             from live l full join retained h using(manifest_id)
             where (l.observed_at_utc >= $3 and l.observed_at_utc < $4)

@@ -16,7 +16,23 @@ namespace Sli.Server.Tests.Storage;
 
 public sealed partial class SnapshotHistoryPostgresTests
 {
-    const string Sid721 = "S-1-5-21-100000001-200000002-300000003";
+    const string Sid729 = "S-1-5-21-100000001-200000002-300000003";
+
+    static async Task<JsonArray> Readers(AdV2Store store, AdV2Request request, CancellationToken ct)
+    {
+        var all = await store.ReadAsync(request, _ => true, ct);
+        var limited = await store.ReadAsync(request, fields => !fields.Contains("contact"), ct);
+        var outside = await store.ReadAsync(request with { Domains = [21] }, _ => true, ct);
+        foreach (var answer in new[] { all, limited, outside })
+            Assert.NotEqual("error", answer["state"]!.ToString());
+        Assert.DoesNotContain("hidden", limited.ToJsonString());
+        Assert.DoesNotContain("\"mail\"", limited.ToJsonString());
+        Assert.DoesNotContain("Synthetic ", outside.ToJsonString());
+        Assert.DoesNotContain("hidden", outside.ToJsonString());
+        Assert.Empty(outside["items"]!.AsArray());
+        Assert.Null(outside["next_cursor"]);
+        return new JsonArray(all, limited, outside);
+    }
 
     [Theory]
     [InlineData(false)]
@@ -28,7 +44,7 @@ public sealed partial class SnapshotHistoryPostgresTests
         await fixture.StartAsync(ct);
         await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
         await db.OpenAsync(ct);
-        await PostCollectionPostgres.Sql(db,$"update domains set domain_sid='{Sid721}' where id=1",ct);
+        await PostCollectionPostgres.Sql(db,$"update domains set domain_sid='{Sid729}' where id=1",ct);
         await using var publisher = new NpgsqlConnection(fixture.Dsn("sli_context_login"));
         await publisher.OpenAsync(ct);
         await PostCollectionPostgres.Sql(publisher,"set role adlog_context_worker",ct);
@@ -90,7 +106,7 @@ public sealed partial class SnapshotHistoryPostgresTests
             Options="-c role=adlog_storage_lifecycle_worker" }.ConnectionString);
         var history = new SnapshotHistory(worker,settings.GetValueOrDefault,()=>throw new InvalidOperationException());
         await history.RunAsync(false,now,1,ct);
-        Assert.Equal("1",(await Page())["holds"]!["confirmation"]!.ToString());
+        Assert.Equal("4",(await Page())["holds"]!["confirmation"]!.ToString());
         Assert.Equal(original.Count,(await Publications()).Count);
         await history.RunAsync(false,now,10,ct);
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?> {
@@ -102,8 +118,7 @@ public sealed partial class SnapshotHistoryPostgresTests
             foreach (string key in new[]{"ad.users.v2","ad.computers.v6"}) {
                 var period = new JsonObject { ["from_utc"]=AdJson.Iso(start), ["to_utc"]=AdJson.Iso(start.AddDays(7)) };
                 var request = new AdV2Request(key,"view",null,[1],new() { ["period"]=period },"changes",null,false,50,null,"UTC");
-                var view = await store.ReadAsync(request,_=>true,ct);
-                Assert.NotEqual("error",view["state"]!.ToString());
+                var view = await Readers(store,request,ct);
                 rows.Add(view);
             }
             rows.Add(Assert.Single(await LifecyclePostgres.Rows(db,null,"""
@@ -120,7 +135,7 @@ public sealed partial class SnapshotHistoryPostgresTests
         Assert.True(JsonNode.DeepEquals(before,await Read()));
     }
 
-    static async Task<Guid> SeedAd721(NpgsqlConnection db, int n, DateTime slot, string zone, CancellationToken ct)
+    static async Task<Guid> SeedAd729(NpgsqlConnection db, int n, DateTime slot, string zone, CancellationToken ct, int changed = 0)
     {
         var id = Guid.NewGuid(); var run = Guid.NewGuid(); var computer = Guid.NewGuid();
         var observed = slot.AddMinutes(5);
@@ -128,13 +143,20 @@ public sealed partial class SnapshotHistoryPostgresTests
         var users = new JsonObject {
             ["metadata"] = new JsonObject { ["domain"] = "example.test", ["collection_status"] = "complete", ["observed_at"] = stamp },
             ["users"] = new JsonArray(new JsonObject { ["objectGuid"] = "00000000-0000-4000-8000-000000000001",
-                ["domainId"] = 1, ["sid"] = Sid721 + "-1001", ["sam"] = "synthetic",
-                ["displayName"] = "Synthetic " + n / 2, ["description"] = new string('x', 4096) }),
+                ["domainId"] = 1, ["sid"] = Sid729 + "-1001", ["sam"] = "synthetic",
+                ["displayName"] = "Synthetic " + n / 2, ["mail"] = $"hidden{n}@example.test", ["description"] = new string('x', 4096) }),
             ["groups"] = new JsonArray()
         };
+        for (int i=0;i<changed;i++) {
+            var user = new JsonObject { ["objectGuid"] = $"00000000-0000-4002-8000-{i:000000000000}" };
+            foreach (string field in ("name displayName givenName surname samAccountName userPrincipalName distinguishedName canonicalName ou department " +
+                "title company office description employeeID employeeNumber mail telephoneNumber mobile ipPhone").Split(' '))
+                user[field] = $"value-{i}-{n}";
+            users["users"]!.AsArray().Add(user);
+        }
         // One measured page and its neighbours carry ~450 KiB per user inventory.
         if (n is >=3 and <=7) {
-            var random = new Random(721);
+            var random = new Random(729);
             for (int j=1;j<=320;j++) {
                 var bytes = new byte[990];
                 random.NextBytes(bytes);
@@ -165,7 +187,7 @@ public sealed partial class SnapshotHistoryPostgresTests
             ("uh",Convert.FromHexString(Hash(users))), ("ch",Convert.FromHexString(Hash(computers))), ("computers",computers.ToJsonString()), ("computer",computer));
         string schedule = n % 2 == 0 ? "UTC" : zone;
         var manifest = new JsonObject {
-            ["manifest_id"] = id.ToString(), ["domain_id"] = 1L, ["domain_sid"] = Sid721, ["domain_dns"] = "example.test",
+            ["manifest_id"] = id.ToString(), ["domain_id"] = 1L, ["domain_sid"] = Sid729, ["domain_dns"] = "example.test",
             ["slot_start_utc"] = AdJson.Iso(slot), ["assembled_at_utc"] = stamp, ["coverage_state"] = "complete",
             ["contract_version"] = "sli.ad-snapshot-manifest/" + (schedule == "UTC" ? "3.0" : "2.0"),
             ["schedule_timezone"] = schedule, ["scheduled_local_at"] = TimeZoneInfo.ConvertTimeFromUtc(slot, TimeZoneInfo.FindSystemTimeZoneById(schedule)).ToString("yyyy-MM-dd'T'HH:mm:ss"),
@@ -186,7 +208,7 @@ public sealed partial class SnapshotHistoryPostgresTests
             insert into sli_agent_snapshot_chunks(packet_id,cycle_id,family,chunk_index,payload)
               values(@packet,@cycle,'ad_context_base',0,jsonb_build_object('contract','sli.ad-snapshot.chunk.v1',
                 'cycle_id',@cycle,'family','ad_context_base','chunk_index',0));
-            """, ct, ("cycle",Guid.NewGuid()), ("packet",Guid.NewGuid()), ("slot",AdJson.Iso(slot)), ("sid",Sid721),
+            """, ct, ("cycle",Guid.NewGuid()), ("packet",Guid.NewGuid()), ("slot",AdJson.Iso(slot)), ("sid",Sid729),
             ("at",observed), ("id",id), ("n",n));
         if (n is >=3 and <=6) {
             // Approximate 57 MiB / 65 collections for the timed page only.
@@ -206,6 +228,101 @@ public sealed partial class SnapshotHistoryPostgresTests
         }
         await tx.CommitAsync(ct);
         return id;
+    }
+
+    [Fact]
+    public async Task Legacy_and_gpo_slots_survive_without_blocking_65_independent_inventories()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = new NpgsqlConnection(fixture.Pg.ConnectionString);
+        await db.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db,$"""
+            update domains set domain_sid='{Sid729}' where id=1;
+            insert into sli_agents(id,host_id,key_fingerprint)
+                values('00000000-0000-4000-8000-000000000900','00000000-0000-4000-8000-000000000901',repeat('a',64));
+            insert into sli_agent_snapshot_bindings(agent_id,module_id,config)
+                values('00000000-0000-4000-8000-000000000900','sli.ad-snapshot',jsonb_build_object('domain_sid','{Sid729}'));
+            insert into ad_snapshot_manifests(manifest_id,domain_id,domain_sid,domain_dns,slot_start_utc,assembled_at_utc,contract_version,coverage_state,manifest_sha256)
+                values(gen_random_uuid(),1,'{Sid729}','example.test','2024-01-01','2024-01-01','sli.ad-snapshot-manifest/1.0','partial',sha256('old'::bytea));
+            """,ct);
+        var first = new DateTime(2024,1,2,6,0,0,DateTimeKind.Utc);
+        var ids = new List<Guid>();
+        for (int i=0;i<68;i++)
+            ids.Add(await SeedAd729(db,100+i,first.AddDays(i),"UTC",ct,i is 6 or 7 ? 1000 : 0));
+        var gpo = await GpoSnapshotPostgresTests.PublishVersionAsync(db,1,1,"1",ct,version:1,size:1,observed:first.AddDays(32));
+        await LifecyclePostgres.Execute(db,null,"""
+            insert into ad_snapshot_manifest_sources(manifest_id,family,source_id,contract_id,source_state,payload_sha256,observed_at_utc)
+            select @id,'gpo_v2',source_run_id::text,'sli.gpo','complete',payload_sha256,source_observed_at_utc
+            from gpo_report_v2_source_snapshots where source_run_id=@run
+            """,ct,("id",ids[32]),("run",gpo));
+        using var state = new StorageLifecycleTests.State();
+        var settings = new Dictionary<string,string?> {
+            ["ADLOG_PG_DSN"]=fixture.Dsn("sli_storage_lifecycle_login"),
+            ["ADLOG_STORAGE_LIFECYCLE_DELETE_DSN"]=fixture.Dsn("sli_storage_lifecycle_delete_login")
+        };
+        await using var runtime = new LifecycleRuntime(settings.GetValueOrDefault,state.Files);
+        await using var worker = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(settings["ADLOG_PG_DSN"]) {
+            Options="-c role=adlog_storage_lifecycle_worker" }.ConnectionString);
+        var history = new SnapshotHistory(worker,settings.GetValueOrDefault,()=>throw new InvalidOperationException());
+        var now = DateTime.UtcNow;
+        await history.RunAsync(false,now,100,ct);
+        var proof = Assert.Single(await LifecyclePostgres.Rows(db,null,
+            "select record_count from ad_snapshot_history_confirmations where manifest_id=@id and family='users_v2'",ct,("id",ids[7])));
+        Assert.True(LifecycleJson.Number(proof,"record_count")>=20000);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?> {
+            ["ConnectionStrings:Sli"]=fixture.Dsn("adlog_user"), ["Sli:Storage:ShortEventReads"]="true"
+        }).Build();
+        var store = new AdV2Store(new PostgresConnectionFactory(config),config);
+        async Task<JsonArray> Views() {
+            var result = new JsonArray();
+            foreach (string key in new[]{"ad.users.v2","ad.computers.v6"}) {
+                var period = new JsonObject { ["from_utc"]=AdJson.Iso(first.AddDays(30)), ["to_utc"]=AdJson.Iso(first.AddDays(68)) };
+                result.Add(await Readers(store,new AdV2Request(key,"view",null,[1],new() { ["period"]=period },"changes",null,false,3,null,"UTC"),ct));
+            }
+            return result;
+        }
+        var before = await Views();
+        Assert.Contains("hidden",before[0]![0]!.ToJsonString());
+        await using (var tx = await db.BeginTransactionAsync(ct)) {
+            await LifecyclePostgres.Execute(db,tx,"set transaction read only",ct);
+            var plan = await LifecyclePostgres.Rows(db,tx,"""
+                select public.ad_snapshot_plan729(manifest_id,@cutoff)->>'reason' as reason
+                from ad_snapshot_manifests order by slot_start_utc
+                """,ct,("cutoff",now.AddDays(-365)));
+            Assert.Equal(65,plan.Count(r=>r["reason"]!.ToString()=="eligible"));
+            Assert.Equal("gpo",plan[33]["reason"]!.ToString());
+            await tx.RollbackAsync(ct);
+        }
+        int removed=0;
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        for (int i=0;i<69;i++) {
+            long heap = i is 4 or 8 ? GC.GetTotalMemory(true) : 0;
+            process.Refresh();
+            long rss = process.WorkingSet64, peak = rss;
+            var run = runtime.ExpireAdSnapshotsAsync(now,1,ct,_=>{});
+            while (heap!=0 && !run.IsCompleted) {
+                process.Refresh();
+                peak = Math.Max(peak,process.WorkingSet64);
+                await Task.Delay(10,ct);
+            }
+            var page = await run;
+            if (heap!=0) {
+                long live = GC.GetTotalMemory(true);
+                TestContext.Current.TestOutputHelper!.WriteLine($"Slot {i}, live bytes before {heap}, after {live}, RSS {rss}, peak {peak}, {page}");
+                Assert.True(live-heap<16L*1024*1024);
+            }
+            if (i==33) Assert.Equal("1",page["holds"]!["gpo"]!.ToString());
+            if (i is >0 and <67 and not 33)
+                Assert.True(page["deleted"]!["ad_snapshot_manifests"]?.ToString()=="1", $"Slot {i} {page}");
+            removed+=(int)(page["deleted"]!["ad_snapshot_manifests"]?.GetValue<long>()??0);
+        }
+        Assert.Equal(65,removed);
+        var remaining = await LifecyclePostgres.Rows(db,null,"select manifest_id,contract_version from ad_snapshot_manifests order by slot_start_utc",ct);
+        Assert.Equal("sli.ad-snapshot-manifest/1.0",remaining[0]["contract_version"]!.ToString());
+        Assert.Equal(new[]{ids[32],ids[66],ids[67]},remaining.Skip(1).Select(r=>Guid.Parse(r["manifest_id"]!.ToString())));
+        Assert.True(JsonNode.DeepEquals(before,await Views()));
     }
 
     static async Task CheckStoppedReaders(NpgsqlConnection db, List<Guid> ids, DateTime now, CancellationToken ct)
@@ -244,7 +361,7 @@ public sealed partial class SnapshotHistoryPostgresTests
         }
         await Verify();
         var result = await LifecyclePostgres.Rows(db,tx,
-            "select public.expire_ad_snapshot721(@id,@cutoff)->>'reason' as reason",ct,("id",ids[0]),("cutoff",now.AddDays(-366)));
+            "select public.expire_ad_snapshot729(@id,@cutoff)->>'reason' as reason",ct,("id",ids[0]),("cutoff",now.AddDays(-366)));
         Assert.Equal("deleted",result.Single()["reason"]!.ToString());
         await Verify();
         await tx.RollbackAsync(ct);
@@ -266,8 +383,8 @@ public sealed partial class SnapshotHistoryPostgresTests
         await using var runtime = new LifecycleRuntime(settings.GetValueOrDefault, state.Files);
         var now = DateTime.UtcNow;
         Task<JsonObject> Page(DateTime at) => runtime.ExpireAdSnapshotsAsync(at, 100, ct, _ => { });
-        Assert.Equal("migration_721_required", (await Page(now))["reason"]!.ToString());
-        var file = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/721_ad_snapshot_expiry.sql");
+        Assert.Equal("migration_729_required", (await Page(now))["reason"]!.ToString());
+        var file = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/729_ad_snapshot_expiry.sql");
         await fixture.Pg.ApplyFileAsync(file,null,ct);
         await fixture.Pg.ApplyFileAsync(Path.ChangeExtension(file,".rollback.sql"),null,ct);
         await fixture.Pg.ApplyFileAsync(file,null,ct);
@@ -276,7 +393,7 @@ public sealed partial class SnapshotHistoryPostgresTests
             return (long)(await c.ExecuteScalarAsync(ct))!;
         }
         Assert.Equal(1, await Count("""
-            select count(*) from pg_proc where oid='public.expire_ad_snapshot721(uuid,timestamptz)'::regprocedure
+            select count(*) from pg_proc where oid='public.expire_ad_snapshot729(uuid,timestamptz)'::regprocedure
               and proowner='adlog_storage_lifecycle_guard'::regrole and prosecdef
               and not has_schema_privilege(proowner,'public','CREATE')
               and not has_function_privilege('adlog_user',oid,'EXECUTE')
@@ -286,7 +403,7 @@ public sealed partial class SnapshotHistoryPostgresTests
         settings["SLI_AD_SNAPSHOT_HISTORY_DAYS"]="6";
         await Assert.ThrowsAsync<LifecycleBlocked>(() => Page(now));
         settings.Remove("SLI_AD_SNAPSHOT_HISTORY_DAYS");
-        await PostCollectionPostgres.Sql(db, $"update domains set domain_sid='{Sid721}' where id=1",ct);
+        await PostCollectionPostgres.Sql(db, $"update domains set domain_sid='{Sid729}' where id=1",ct);
         var first = new DateTime(2024,3,10,6,0,0,DateTimeKind.Unspecified);
         await PostCollectionPostgres.Sql(db, """
             insert into sli_agents(id,host_id,key_fingerprint)
@@ -308,7 +425,7 @@ public sealed partial class SnapshotHistoryPostgresTests
                 values(gen_random_uuid(),'00000000-0000-4000-8000-000000000900','sli.gpo-snapshot',@slot,@sid,
                   jsonb_build_object('domain_sid',@sid,'domain_dns','example.test','scope','synthetic','source_instance_id','synthetic'),
                   'complete',now(),'published',now(),@run)
-                """,ct,("slot",AdJson.Iso(slot)),("sid",Sid721),("run",run));
+                """,ct,("slot",AdJson.Iso(slot)),("sid",Sid729),("run",run));
         }
         await using var worker = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(settings["ADLOG_PG_DSN"]) {
             Options="-c role=adlog_storage_lifecycle_worker" }.ConnectionString);
@@ -321,7 +438,7 @@ public sealed partial class SnapshotHistoryPostgresTests
         for (int i=0;i<65;i++) {
             string zone = i<10 ? "Asia/Krasnoyarsk" : i<20 ? "Asia/Novosibirsk" : "Europe/Berlin";
             slots.Add(TimeZoneInfo.ConvertTimeToUtc(first.AddHours(i*12),TimeZoneInfo.FindSystemTimeZoneById(zone)));
-            ids.Add(await SeedAd721(db,i+1,slots[^1],zone,ct));
+            ids.Add(await SeedAd729(db,i+1,slots[^1],zone,ct));
         }
         await AdInventoryTests.SeedRecentFactsAsync(db,ct);
         // A complete newer posture section no longer contains this template.
@@ -385,7 +502,7 @@ public sealed partial class SnapshotHistoryPostgresTests
         Assert.Equal(0,(await Page(comparison))["scanned"]!.GetValue<int>());
         await using var purge = await deletion.OpenConnectionAsync(ct);
         async Task<string> Reason(Guid id, DateTime cutoff) {
-            var rows=await LifecyclePostgres.Rows(purge,null,"select public.expire_ad_snapshot721(@id,@cutoff)->>'reason' as reason",ct,("id",id),("cutoff",cutoff));
+            var rows=await LifecyclePostgres.Rows(purge,null,"select public.expire_ad_snapshot729(@id,@cutoff)->>'reason' as reason",ct,("id",id),("cutoff",cutoff));
             return rows.Single()["reason"]!.ToString();
         }
         async Task Denied(NpgsqlConnection connection, string sql) {
@@ -396,7 +513,7 @@ public sealed partial class SnapshotHistoryPostgresTests
         await using (var app = new NpgsqlConnection(fixture.Dsn("adlog_user")))
         await using (var reader = await worker.OpenConnectionAsync(ct)) {
             await app.OpenAsync(ct);
-            const string invoke = "select public.expire_ad_snapshot721(gen_random_uuid(),now()-interval '500 days')";
+            const string invoke = "select public.expire_ad_snapshot729(gen_random_uuid(),now()-interval '500 days')";
             await Denied(app,invoke);
             await Denied(reader,invoke);
             await PostCollectionPostgres.Sql(purge,"set ad_snapshot_retention.expiry_active='on'",ct);
@@ -420,10 +537,10 @@ public sealed partial class SnapshotHistoryPostgresTests
         async Task<JsonArray> Comparisons() {
             var results = new JsonArray();
             foreach (var key in new[]{"ad.users.v2","ad.computers.v6"}) {
-                var period = new JsonObject { ["from_utc"]=AdJson.Iso(slots[2]), ["to_utc"]=AdJson.Iso(slots[8]) };
+                var period = new JsonObject { ["from_utc"]=AdJson.Iso(slots[2]), ["to_utc"]=AdJson.Iso(slots[10]) };
                 var request = new AdV2Request(key,"view",null,[1],new() { ["period"]=period },"changes",null,false,50,null,"UTC");
-                var result = await store.ReadAsync(request,_=>true,ct);
-                Assert.NotEqual("error",result["state"]!.ToString());
+                var result = await Readers(store,request,ct);
+                if (key=="ad.users.v2") Assert.Contains("hidden",result[0]!.ToJsonString());
                 results.Add(result);
             }
             return results;
@@ -442,11 +559,11 @@ public sealed partial class SnapshotHistoryPostgresTests
             await using var tx = await db.BeginTransactionAsync(ct);
             await LifecyclePostgres.Execute(db,tx,mutation,ct,("id",ids[0]),("next",ids[1]));
             var rows = await LifecyclePostgres.Rows(db,tx,
-                "select public.expire_ad_snapshot721(@id,@cutoff)->>'reason' as reason",ct,("id",ids[0]),("cutoff",now.AddDays(-366)));
+                "select public.expire_ad_snapshot729(@id,@cutoff)->>'reason' as reason",ct,("id",ids[0]),("cutoff",now.AddDays(-366)));
             Assert.Equal(reason,rows.Single()["reason"]!.ToString());
             await tx.RollbackAsync(ct);
         }
-        await Held("""
+        const string shared = """
             with added as (
                 insert into ad_snapshot_manifests(manifest_id,domain_id,domain_sid,domain_dns,slot_start_utc,assembled_at_utc,contract_version,coverage_state,manifest_sha256)
                 select gen_random_uuid(),domain_id,domain_sid,domain_dns,'2024-11-01 00:00+00','2024-11-01 00:00+00','sli.ad-snapshot-manifest/1.0','partial',manifest_sha256
@@ -455,7 +572,10 @@ public sealed partial class SnapshotHistoryPostgresTests
             insert into ad_snapshot_manifest_sources(manifest_id,family,source_id,contract_id,source_state,payload_sha256,observed_at_utc)
             select added.manifest_id,s.family,s.source_id,s.contract_id,s.source_state,s.payload_sha256,s.observed_at_utc
             from ad_snapshot_manifest_sources s cross join added where s.manifest_id=@id and s.family='users_v2'
-            ""","source_binding");
+            """;
+        await Held(shared,"source_binding");
+        await Held(shared.Replace("s.source_id,", "'01',"),"source_binding");
+        await Held(shared.Replace("users_v2","computers_v6").Replace("s.source_id,", "upper(s.source_id),"),"source_binding");
         await Held("update users_report_v2_snapshots set payload_sha256=sha256('wrong'::bytea) where snapshot_id=1","source_hash");
         await Held("update users_report_v2_snapshots set captured_at_utc='2024-05-01' where snapshot_id=1","reader");
         await Held("""
@@ -497,7 +617,7 @@ public sealed partial class SnapshotHistoryPostgresTests
             ["active_phase"]="ad_snapshot_retention", ["ad_snapshot_retention"]=interrupted },ct);
         var saved = Assert.Single(await LifecyclePostgres.Rows(db,null,"""
             select details_json#>'{ad_snapshot_retention,cursor}' as cursor, slot, id
-            from runtime_worker_heartbeats cross join ad_snapshot_cursor721 where worker_name='storage_lifecycle'
+            from runtime_worker_heartbeats cross join ad_snapshot_cursor729 where worker_name='storage_lifecycle'
             """,ct));
         Assert.Equal(slots[0],DateTimeOffset.Parse(saved["cursor"]![0]!.GetValue<string>()).UtcDateTime);
         Assert.Equal(ids[0],Guid.Parse(saved["cursor"]![1]!.GetValue<string>()));
@@ -506,19 +626,21 @@ public sealed partial class SnapshotHistoryPostgresTests
         await using var restarted = new LifecycleRuntime(settings.GetValueOrDefault,state.Files);
         var page=await restarted.ExpireAdSnapshotsAsync(now,4,ct,_ => { });
         Assert.Equal(ids[4].ToString(),page["cursor"]![1]!.ToString());
-        Assert.True(page["deleted"]!["ad_snapshot_manifests"]?.ToString()=="1",page.ToJsonString());
+        Assert.True(page["deleted"]!["ad_snapshot_manifests"]?.ToString()=="3",page.ToJsonString());
         Assert.Equal(1,page["failures"]!.GetValue<int>());
-        Assert.Equal(123,await Count("select count(*) from sli_agent_snapshot_chunks"));
-        Assert.Equal("earlier_or_ambiguous_slot",await Reason(ids[3],now.AddDays(-366)));
+        Assert.Equal(91,await Count("select count(*) from sli_agent_snapshot_chunks"));
+        Assert.Equal("missing",await Reason(ids[3],now.AddDays(-366)));
         Assert.True(JsonNode.DeepEquals(comparisons,await Comparisons()));
         await PostCollectionPostgres.Sql(db,"drop trigger expiry_test_failure on users_report_v2_snapshots",ct);
+        int removed=4;
         for (int i=0; page["continuation"]!.GetValue<bool>(); i++) {
             Assert.True(i<18,page.ToJsonString());
             page=await Page(now);
+            removed+=(int)(page["deleted"]!["ad_snapshot_manifests"]?.GetValue<long>()??0);
         }
-        await PostCollectionPostgres.Sql(db,"analyze ad_snapshot_manifests; analyze ad_snapshot_cursor721",ct);
+        await PostCollectionPostgres.Sql(db,"analyze ad_snapshot_manifests; analyze ad_snapshot_cursor729",ct);
         foreach (var query in new[] {
-            "select m.manifest_id from public.ad_snapshot_manifests m where m.slot_start_utc<now()-interval '365 days' and (m.slot_start_utc,m.manifest_id)>(select slot,id from public.ad_snapshot_cursor721) order by m.slot_start_utc,m.manifest_id limit 4",
+            "select m.manifest_id from public.ad_snapshot_manifests m where m.slot_start_utc<now()-interval '365 days' and (m.slot_start_utc,m.manifest_id)>(select slot,id from public.ad_snapshot_cursor729) order by m.slot_start_utc,m.manifest_id limit 4",
             "select * from public.ad_snapshot_change_history where manifest_id=(select manifest_id from public.ad_snapshot_manifests order by slot_start_utc limit 1) and family='users_v2'"
         }) {
             await using var plan = new NpgsqlCommand("explain (analyze,buffers) "+query, db);
@@ -528,18 +650,18 @@ public sealed partial class SnapshotHistoryPostgresTests
         const string HeartbeatTime = "select (extract(epoch from heartbeat_at)*1000)::bigint from runtime_worker_heartbeats where worker_name='storage_lifecycle'";
         await runtime.HeartbeatAsync("running","processing",30,new() { ["active_phase"]="ad_snapshot_retention" },ct);
         var pulseAt = await Count(HeartbeatTime);
-        int removed=2, pages=0;
+        int pages=0;
         do {
             page=await Page(now);
             Assert.True(page["failures"]!.GetValue<int>()==0,page.ToJsonString());
             Assert.True(++pages<=17,page.ToJsonString());
             removed+=(int)(page["deleted"]!["ad_snapshot_manifests"]?.GetValue<long>()??0);
-            if (removed==6) {
+            if (pages==1) {
                 TestContext.Current.TestOutputHelper!.WriteLine(page.ToJsonString());
                 await runtime.HeartbeatAsync("running","processing",30,new() {
                     ["active_phase"]="ad_snapshot_retention",["ad_snapshot_retention"]=page.DeepClone() },ct);
                 TestContext.Current.TestOutputHelper!.WriteLine($"Page heartbeat gap {await Count(HeartbeatTime)-pulseAt} ms");
-                Assert.Equal(4,await Count("""
+                Assert.Equal(page["scanned"]!.GetValue<int>(),await Count("""
                     select (details_json#>>'{ad_snapshot_retention,scanned}')::bigint from runtime_worker_heartbeats
                     where worker_name='storage_lifecycle'
                     """));
@@ -572,17 +694,17 @@ public sealed partial class SnapshotHistoryPostgresTests
             select gen_random_uuid(),id,'S-1-5-21-100000001-200000002-300000003-21',fqdn,'2024-01-01 00:00+00','2024-01-01 00:00+00',
                    'sli.ad-snapshot-manifest/1.0','partial',sha256('old'::bytea) from d
             """,ct);
-        for (int i=0;i<3;i++) await SeedAd721(db,66+i,new DateTime(2024,5+i,1,6,0,0,DateTimeKind.Utc),"UTC",ct);
-        var edgeId = await SeedAd721(db,69,edge,"UTC",ct);
-        await SeedAd721(db,70,now.Date.AddDays(-30).AddHours(6),"UTC",ct);
-        await SeedAd721(db,71,now.Date.AddDays(-1).AddHours(6),"UTC",ct);
+        for (int i=0;i<3;i++) await SeedAd729(db,66+i,new DateTime(2024,5+i,1,6,0,0,DateTimeKind.Utc),"UTC",ct);
+        var edgeId = await SeedAd729(db,69,edge,"UTC",ct);
+        await SeedAd729(db,70,now.Date.AddDays(-30).AddHours(6),"UTC",ct);
+        await SeedAd729(db,71,now.Date.AddDays(-1).AddHours(6),"UTC",ct);
         await history.RunAsync(true,now,100,ct);
-        async Task<JsonObject> AsOf() {
+        async Task<JsonArray> AsOf() {
             var current = Assert.Single(await AdV2Store.Snapshots(db,"users_v2",[1],ct));
             var selected = await AdV2Store.PreviousSnapshot(db,current,"users_v2",ct,edge.AddMinutes(10));
             Assert.Equal(edgeId.ToString(),selected!["manifest_id"]!.ToString());
-            return await store.ReadAsync(new AdV2Request("ad.users.v2","view",null,[1],
-                new() { ["as_of"]=edge.ToString("yyyy-MM-dd") },"privileged",null,false,50,null,"UTC"),_=>true,ct);
+            return await Readers(store,new AdV2Request("ad.users.v2","view",null,[1],
+                new() { ["as_of"]=edge.ToString("yyyy-MM-dd") },"privileged",null,false,50,null,"UTC"),ct);
         }
         var oldView = await AsOf();
         page = await Page(now);

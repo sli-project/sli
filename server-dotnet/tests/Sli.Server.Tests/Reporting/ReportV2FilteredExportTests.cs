@@ -37,17 +37,24 @@ public sealed class ReportV2FilteredExportTests
     {
         internal AdV2Request? Last;
         internal bool Unavailable;
-        static JsonObject Entity(int id, string name, string kind, string field, string value) => new()
+        static JsonObject Entity(int id, string name, string kind, object attributes) => new()
         {
             ["entity_id"] = id, ["domain_id"] = 1, ["domain_name"] = "example.test", ["display_name"] = name,
             ["entity_type"] = kind, ["source_section"] = "domain_health", ["observed_at_utc"] = "2026-11-08T00:00:00Z",
-            ["record"] = new JsonObject { ["attributes"] = new JsonObject { [field] = value } }.ToJsonString()
+            ["record"] = AdJson.Obj(new { attributes }).ToJsonString()
         };
+        static JsonObject Link(int id, string source, int result) =>
+            Entity(id, source, "replication_link", new
+            {
+                source_dc = source, destination_dc = "DC01", naming_context = "DC=example,DC=test",
+                last_replication_result = result, consecutive_failure_count = result == 0 ? 0 : 1,
+                last_replication_success_utc = "2026-11-07T23:00:00Z"
+            });
         internal static JsonObject[] Entities() => [
-            Entity(1, "Synthetic link", "replication_link", "replication_state", "=synthetic"),
-            Entity(2, "Synthetic passed", "replication_link", "replication_state", "passed"),
-            Entity(3, "Synthetic controller", "domain_controller", "advertising_state", "failed"),
-            Entity(4, "Other link", "replication_link", "replication_state", "failed")];
+            Link(1, "Synthetic link", 1722), Link(2, "Synthetic passed", 0),
+            Entity(3, "Synthetic controller", "domain_controller", new { advertising_state = "=synthetic" }),
+            Link(4, "Other link", 8524),
+            Entity(5, "DC01", "ad_computer", new { infrastructure_role = "domain_controller" })];
         public Task<IReadOnlyList<JsonObject>> DomainsAsync(DomainGrant grant, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<JsonObject>>([O("""{"id":1,"display_name":"example.test"}""")]);
         public Task<JsonObject> ReadAsync(AdV2Request request, Func<IEnumerable<string>, bool> fields, CancellationToken ct)
@@ -61,10 +68,10 @@ public sealed class ReportV2FilteredExportTests
         }
     }
     [Theory]
-    [InlineData("tab=controls&view=replication&qualification=failed&entity_type=replication_link&q=synthetic", "Synthetic link")]
-    [InlineData("qualification=passed", "Synthetic passed")]
+    [InlineData("tab=controls&view=replication&qualification=failed&entity_type=replication_link&q=synthetic", "Synthetic link → DC01")]
+    [InlineData("qualification=passed", "Synthetic passed → DC01")]
     [InlineData("entity_type=domain_controller", "Synthetic controller")]
-    [InlineData("q=OTHER", "Other link")]
+    [InlineData("q=OTHER", "Other link → DC01")]
     [InlineData("q=no-match", null)]
     public async Task Ad_control_export_matches_screen_filters_and_preserves_empty_headers(string query, string? expected)
     {
@@ -81,6 +88,9 @@ public sealed class ReportV2FilteredExportTests
         if (query.StartsWith("tab=controls", StringComparison.Ordinal))
         {
             Assert.Equal("replication", store.Last.Params["view"]!.ToString());
+        }
+        if (query == "entity_type=domain_controller")
+        {
             Assert.Equal("'=synthetic", Assert.Single(Column(csv, "Фактическое значение")));
         }
     }

@@ -952,8 +952,8 @@
     "config/postgres_migrations/719_file_inbox_purge.sql": "287e6b6a4629c0339de1537a07887cfb245b7c2f07f17d413b23166ebbe40b59",
     "config/postgres_migrations/720_file_outside_hours.rollback.sql": "00071ecbd753804615960d9bff60d5ca8e65fce2b9270ef671eb7f31a3aea40c",
     "config/postgres_migrations/720_file_outside_hours.sql": "7e96a3953c60ab6c833a9537e61107ee73f9041e981e48587d229274d841267d",
-    "config/postgres_migrations/721_ad_snapshot_expiry.rollback.sql": "a22c99c804d32b93de72c3455a43c11024d7fb10c030d15f86616dd855980225",
-    "config/postgres_migrations/721_ad_snapshot_expiry.sql": "3a9af25cb6ae2218191ab9c96984dae7f36bd25cb0952d69b7502832d476e01d",
+    "config/postgres_migrations/729_ad_snapshot_expiry.rollback.sql": "2b9412a0937231bd1c3382ae48b4e66c1c4916995f0c33c0df3e724b3b14ae9d",
+    "config/postgres_migrations/729_ad_snapshot_expiry.sql": "2724cbd59e858df8c4b34bd470596aa7708ab0fe21a22f23fc9128ae6744a189",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

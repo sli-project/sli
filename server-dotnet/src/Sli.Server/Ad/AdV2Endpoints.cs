@@ -165,7 +165,12 @@ public static class AdV2Endpoints
                     : exportView?["columns"] as JsonArray ?? declaration["columns"]!.AsArray();
                 var exportRows=exportView.Text("source") is {} collection&&result["collections"]?[collection] is JsonArray collectionRows?collectionRows:result["items"]!.AsArray();
                 if(key=="ad.computers.v6"&&request.Tab=="checks")exportRows=Array(exportRows.OfType<JsonObject>().Select(r=>{var row=(JsonObject)r.DeepClone();row["objects"]=Array((r["objects"] as JsonArray??[]).Select(o=>o!.Text("name")));return row;}));
-                string csv = key=="ad.computers.v6"&&request.Tab=="computers"?AdInventoryRows.ComputerCsv(exportRows):key=="ad.infrastructure"?AdInfrastructure.CsvControls(exportRows):Csv(exportColumns,exportRows);
+                string csv;
+                if (key == "ad.infrastructure" && request.Tab == "controls")
+                {
+                    (csv, exportRows) = AdInfrastructure.Export(result, request);
+                }
+                else csv = key=="ad.computers.v6"&&request.Tab=="computers"?AdInventoryRows.ComputerCsv(exportRows):key=="ad.infrastructure"?AdInfrastructure.CsvControls(exportRows):Csv(exportColumns,exportRows);
                 byte[] body = [0xef, 0xbb, 0xbf, .. Encoding.UTF8.GetBytes(csv)]; c.Response.ContentType = "text/csv; charset=utf-8"; c.Response.ContentLength = body.Length;
                 c.Response.Headers.ContentDisposition = $"attachment; filename=\"sli-{key}.csv\""; c.Response.Headers["X-Sli-Export-Truncated"] = result["has_more"]!.GetValue<bool>() ? "true" : "false";
                 c.Response.Headers["X-Sli-Export-Rows"] = exportRows.Count.ToString(CultureInfo.InvariantCulture); await c.Response.Body.WriteAsync(body, ct); return;
@@ -196,6 +201,12 @@ public static class AdV2Endpoints
             names.Add("scope");
             if (q.ContainsKey("scope") && (q["scope"].Count != 1 || First("scope") != "all" || selected is not null))
                 throw new AdInputException("domain_scope_invalid");
+        }
+        var exportLanguage = key == "ad.infrastructure" && action == "export" && tab == "controls" ? First("lang") : null;
+        if (exportLanguage is not null)
+        {
+            if (q["lang"].Count != 1 || exportLanguage is not ("en" or "ru")) throw new AdInputException("report_parameter_invalid:lang");
+            names.Add("lang");
         }
         if (entityScoped) names.Add("entity_id");
         if (userDetail) names.Add("include_activity");
@@ -258,7 +269,7 @@ public static class AdV2Endpoints
         string? sort = First("sort");
         if (direction is not ("asc" or "desc") || sort is not null && !d["columns"]!.AsArray().Any(col => col!.Text("key") == sort && col!["sortable"]?.GetValue<bool>() == true)) throw new AdInputException("report_sort_invalid");
         return new(key, action, request.RouteValues["row"]?.ToString(), selected is null ? domains : [selected.Value], p, tab, sort, direction == "desc", action == "export" ? key=="ad.users.v2"?100000:10000 : limit, action=="export"?null:First("cursor"), zone)
-            { English = DomainHttp.SelectEnglish(request.Headers.AcceptLanguage.ToString()) };
+            { English = DomainHttp.SelectEnglish(exportLanguage ?? request.Headers.AcceptLanguage.ToString()) };
     }
     static long? SelectDomain(IQueryCollection query)
     {
