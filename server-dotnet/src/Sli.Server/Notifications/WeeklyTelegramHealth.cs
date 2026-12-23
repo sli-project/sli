@@ -7,19 +7,23 @@ public sealed class WeeklyTelegramHealth(TimeProvider clock)
 {
     internal sealed record Failure(string Step, string Reason, DateTimeOffset OccurredAt);
 
-    internal sealed class Cycle
+    internal Cycle BeginCycle() => new(clock);
+
+    internal sealed class Cycle(TimeProvider time)
     {
         internal readonly HashSet<string> Attempted = [];
-        internal readonly HashSet<(string Step, string Reason)> Failures = [];
+        internal readonly Dictionary<string, Failure> Failures = [];
 
-        internal void Fail(string step, Exception error)
+        internal void Fail(string step, Exception error) => Fail(step, Reason(step, error));
+
+        internal void Fail(string step, string reason)
         {
             Attempted.Add(step);
-            Failures.Add((step, Reason(step, error)));
+            Failures[step] = new(step, reason, time.GetUtcNow());
         }
     }
 
-    private readonly Dictionary<(string Step, string Reason), Failure> active = [];
+    private readonly Dictionary<string, Failure> active = [];
 
     internal Failure? Current
     {
@@ -30,17 +34,17 @@ public sealed class WeeklyTelegramHealth(TimeProvider clock)
     {
         lock (active)
         {
-            foreach (var key in active.Keys.Where(k => cycle.Attempted.Contains(k.Step) && !cycle.Failures.Contains(k)).ToArray())
-                active.Remove(key);
-            foreach (var key in cycle.Failures)
+            foreach (var step in cycle.Attempted)
+                if (!cycle.Failures.ContainsKey(step)) active.Remove(step);
+            foreach (var failure in cycle.Failures.Values)
             {
-                bool repeated = active.ContainsKey(key);
-                active[key] = new(key.Step, key.Reason, clock.GetUtcNow());
+                bool repeated = active.TryGetValue(failure.Step, out var prior) && prior.Reason == failure.Reason;
+                active[failure.Step] = failure;
                 if (repeated) continue;
-                if (key.Step is "scan" or "schedule" or "delivery")
-                    logger.LogWarning("weekly_telegram_stage_unavailable {Stage} step={Step} reason={Reason}", key.Step, key.Step, key.Reason);
+                if (failure.Step is "scan" or "schedule" or "delivery")
+                    logger.LogWarning("weekly_telegram_stage_unavailable {Stage} step={Step} reason={Reason}", failure.Step, failure.Step, failure.Reason);
                 else
-                    logger.LogWarning("weekly_telegram_producer_unavailable step={Step} reason={Reason}", key.Step, key.Reason);
+                    logger.LogWarning("weekly_telegram_producer_unavailable step={Step} reason={Reason}", failure.Step, failure.Reason);
             }
         }
     }

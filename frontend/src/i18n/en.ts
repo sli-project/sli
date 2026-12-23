@@ -684,7 +684,7 @@ export const en: Record<MessageKey, string> = {
   "systemStatus.weekly.botFile": "Cannot access the bot file telegram-weekly-bindings.json",
   "systemStatus.weekly.settings": "Invalid weekly summary settings",
   "systemStatus.weekly.telegram": "Telegram is not responding",
-  "systemStatus.weekly.internal": "SLI error. See the service log for details.",
+  "systemStatus.weekly.failed": "Error in SLI",
   "systemStatus.started": "Running since",
   "systemStatus.serverCertificate": "Server certificate",
   "systemStatus.serverCertificateExpiry": "Until {date} ({days} d)",

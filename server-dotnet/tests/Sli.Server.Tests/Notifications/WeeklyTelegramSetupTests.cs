@@ -44,16 +44,16 @@ public sealed class WeeklyTelegramSetupTests
         {
             language = "en", zone = "UTC", from = "2026-12-07T00:00:00Z", to = "2026-12-14T00:00:00Z", payload = summary.Store(),
         });
-        Assert.Equal("accepted", await setup.DeliverWeeklyAsync(7, grant, wire, ct));
+        Assert.Equal("accepted", (await setup.DeliverWeeklyAsync(7, grant, wire, ct)).Status);
         Assert.Contains("marked fixed 2", bot.Messages[^1].Text, StringComparison.Ordinal);
         Assert.Equal(80001, bot.Messages[^1].Chat);
         Assert.DoesNotContain("80001", bot.Messages[^1].Text, StringComparison.Ordinal);
-        Assert.Equal("denied", await setup.DeliverWeeklyAsync(8, grant, wire, ct));
+        Assert.Equal("denied", (await setup.DeliverWeeklyAsync(8, grant, wire, ct)).Status);
         files.Recipients("""{"7":"80001","8":"80001"}""");
-        Assert.Equal("denied", await setup.DeliverWeeklyAsync(7, grant, wire, ct));
+        Assert.Equal("denied", (await setup.DeliverWeeklyAsync(7, grant, wire, ct)).Status);
         await Assert.ThrowsAsync<NotificationException>(() => Call("weekly_begin"));
         files.Recipients("""{"7":"80003","8":"80002"}""");
-        Assert.Equal("denied", await setup.DeliverWeeklyAsync(7, grant, wire, ct));
+        Assert.Equal("denied", (await setup.DeliverWeeklyAsync(7, grant, wire, ct)).Status);
         await Call("weekly_revoke");
         Assert.Null((await Call("weekly_binding"))["binding_revision"]);
         Assert.Equal(3, bot.Messages.Count);
@@ -88,7 +88,7 @@ public sealed class WeeklyTelegramSetupTests
             () => { trace.Add("newly queued"); return true; },
             () => false,
         });
-        var cycle = new WeeklyTelegramHealth.Cycle();
+        var cycle = new WeeklyTelegramHealth.Cycle(TimeProvider.System);
         await WeeklyTelegramProducer.RunCycleAsync(
             (after, _) => after == 0 ? Task.FromResult(new[] { first, sameBatch })
                 : Task.FromException<WeeklyTelegramSchedule[]>(new IOException("Synthetic batch read failure")),
@@ -102,16 +102,31 @@ public sealed class WeeklyTelegramSetupTests
             cycle,
             TestContext.Current.CancellationToken);
         Assert.Equal(new[] { "already queued", "following schedule", "newly queued" }, trace);
-        Assert.Contains(("delivery", "unexpected_failure"), cycle.Failures);
-        Assert.Contains(("schedule", "invalid_configuration"), cycle.Failures);
-        Assert.Contains(("scan", "unexpected_failure"), cycle.Failures);
+        Assert.Equal("unexpected_failure", cycle.Failures["delivery"].Reason);
+        Assert.Equal("invalid_configuration", cycle.Failures["schedule"].Reason);
+        Assert.Equal("unexpected_failure", cycle.Failures["scan"].Reason);
     }
 
-    private sealed class PrivateFiles : INotificationSetupFiles
+    [Theory]
+    [InlineData("""{"status":"delivery_unknown"}""", null)]
+    [InlineData("""{"status":"delivery_unknown","cause":"synthetic-private-value"}""", "connection_failed")]
+    public async Task Delivery_accepts_old_replies_and_filters_unknown_causes(string reply, string? cause)
+    {
+        // Reserve the first three bytes for the outgoing "{}" and newline.
+        await using var lease = new WeeklyTelegramBindingLease(Guid.NewGuid(),
+            new MemoryStream(Encoding.UTF8.GetBytes("   " + reply)));
+        var result = await lease.SendAsync("{}", TestContext.Current.CancellationToken);
+        Assert.Equal("delivery_unknown", result.Status);
+        Assert.Equal(cause, result.Cause);
+    }
+
+    internal sealed class PrivateFiles : INotificationSetupFiles
     {
         private readonly Dictionary<string, byte[]> files = new() { ["notification_telegram_token"] = "1:synthetic"u8.ToArray() };
         public bool Exists(string name) => files.ContainsKey(name);
-        public byte[] Read(string name) => files[name].ToArray();
+        internal bool Unreadable;
+        public byte[] Read(string name) => Unreadable && name == TelegramWeeklyBinding.FileName
+            ? throw new UnauthorizedAccessException("synthetic-private-value") : files[name].ToArray();
         public void Publish(string name, byte[] content) => files[name] = content.ToArray();
         public void Remove(string name) => files.Remove(name);
         public IDisposable LockWeeklyBinding(bool exclusive) => new MemoryStream();
@@ -119,14 +134,16 @@ public sealed class WeeklyTelegramSetupTests
             new JsonObject { ["base_url"] = "https://sli.example.test/app", ["recipients"] = JsonNode.Parse(recipients), ["names"] = new JsonObject() });
     }
 
-    private sealed class FakeBot : INotificationSetupBot
+    internal sealed class FakeBot : INotificationSetupBot
     {
+        internal Exception? Failure;
         internal List<(long Chat, string Text)> Messages { get; } = [];
         public Task<JsonNode> RequestAsync(string token, string method, JsonObject values, string proxy, CancellationToken ct)
         {
             Assert.Equal("1:synthetic", token);
             Assert.Equal("sendMessage", method);
             Messages.Add((values["chat_id"]!.GetValue<long>(), values["text"]!.GetValue<string>()));
+            if (Failure is not null) throw Failure;
             return Task.FromResult<JsonNode>(new JsonObject { ["message_id"] = 5L });
         }
     }

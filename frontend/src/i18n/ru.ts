@@ -681,7 +681,7 @@ export const ru = {
   "systemStatus.weekly.botFile": "Нет доступа к файлу бота telegram-weekly-bindings.json",
   "systemStatus.weekly.settings": "Неверные настройки недельной сводки",
   "systemStatus.weekly.telegram": "Telegram не отвечает",
-  "systemStatus.weekly.internal": "Ошибка в SLI. Подробности в журнале службы.",
+  "systemStatus.weekly.failed": "Ошибка в SLI",
   "systemStatus.started": "Работает с",
   "systemStatus.serverCertificate": "Сертификат сервера",
   "systemStatus.serverCertificateExpiry": "до {date} ({days} дн.)",

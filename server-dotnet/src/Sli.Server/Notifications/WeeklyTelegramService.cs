@@ -12,21 +12,21 @@ internal sealed record WeeklyTelegramDomain(long Id, string Name);
 
 internal interface IWeeklyTelegramBinding
 {
-    Task<Guid?> CurrentAsync(long user, CancellationToken ct);
-    Task<WeeklyTelegramBindingLease?> HoldAsync(long user, CancellationToken ct);
+    Task<Guid?> CurrentAsync(long user, CancellationToken ct, Action<string>? fail = null);
+    Task<WeeklyTelegramBindingLease?> HoldAsync(long user, CancellationToken ct, Action<string>? fail = null);
 }
 
 internal sealed class WeeklyTelegramBindingReader(INotificationSetupClient setup) : IWeeklyTelegramBinding
 {
-    public Task<WeeklyTelegramBindingLease?> HoldAsync(long user, CancellationToken ct) => setup.HoldWeeklyAsync(user, ct);
-    public async Task<Guid?> CurrentAsync(long user, CancellationToken ct)
+    public Task<WeeklyTelegramBindingLease?> HoldAsync(long user, CancellationToken ct, Action<string>? fail = null) => setup.HoldWeeklyAsync(user, ct, fail);
+    public async Task<Guid?> CurrentAsync(long user, CancellationToken ct, Action<string>? fail = null)
     {
         try
         {
             var response = await setup.RequestAsync("weekly_binding", user, new(), ct);
-            return response.Count == 1 && Guid.TryParseExact(response["binding_revision"]?.ToString(), "D", out var value) && value != Guid.Empty ? value : null;
+            return NotificationSetupClient.WeeklyRevision(response, fail);
         }
-        catch (NotificationException) { return null; }
+        catch (NotificationException) { fail?.Invoke("connection_failed"); return null; }
     }
 }
 
@@ -86,11 +86,11 @@ internal sealed class WeeklyTelegramService(WeeklyTelegramStore store, WeeklyTel
         return (await authorization.ReadAsync(schedule.Owner, schedule.Input.Domain, ct)).Sections == WeeklyReviewSections.None ? "denied" : "enabled";
     }
 
-    internal async Task<bool> ProduceAsync(WeeklyTelegramSchedule schedule, CancellationToken ct)
+    internal async Task<bool> ProduceAsync(WeeklyTelegramSchedule schedule, CancellationToken ct, Action<string>? fail = null)
     {
         var now = clock.GetUtcNow();
         if (schedule.Due(now) is not { } window || await store.AlreadyEnqueuedAsync(schedule.Owner, window.Slot, ct)
-            || !await store.IsCurrentAsync(schedule, ct) || await bindings.CurrentAsync(schedule.Owner, ct) != schedule.BindingRevision) return false;
+            || !await store.IsCurrentAsync(schedule, ct) || await bindings.CurrentAsync(schedule.Owner, ct, fail) != schedule.BindingRevision) return false;
         var (actor, allowed) = await authorization.ReadAsync(schedule.Owner, schedule.Input.Domain, ct);
         if (actor is null || allowed == WeeklyReviewSections.None) return false;
 
@@ -103,7 +103,7 @@ internal sealed class WeeklyTelegramService(WeeklyTelegramStore store, WeeklyTel
         // Materializing the report may take time. Revalidate before publishing the immutable projection.
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromSeconds(5));
-        await using var binding = await bindings.HoldAsync(schedule.Owner, budget.Token);
+        await using var binding = await bindings.HoldAsync(schedule.Owner, budget.Token, fail);
         if (binding?.Revision != schedule.BindingRevision) return false;
         var fresh = await authorization.ReadAsync(schedule.Owner, schedule.Input.Domain, budget.Token);
         if ((summary.Sections & fresh.Sections) != summary.Sections) return false;
@@ -127,7 +127,7 @@ internal sealed class WeeklyTelegramProducer(IServiceScopeFactory scopes, Weekly
     internal async Task TickAsync(CancellationToken ct, bool upgrading = false)
     {
         if (upgrading || ct.IsCancellationRequested) return;
-        var cycle = new WeeklyTelegramHealth.Cycle();
+        var cycle = health.BeginCycle();
         string step = "scope_create";
         try
         {
@@ -145,7 +145,9 @@ internal sealed class WeeklyTelegramProducer(IServiceScopeFactory scopes, Weekly
                 var producer = scope.ServiceProvider.GetRequiredService<WeeklyTelegramService>();
                 cycle.Attempted.Add(step = "delivery_resolve");
                 var delivery = scope.ServiceProvider.GetRequiredService<WeeklyTelegramDelivery>();
-                await RunCycleAsync(store.ScanAsync, producer.ProduceAsync, delivery.ProcessAsync, cycle, ct);
+                await RunCycleAsync(store.ScanAsync,
+                    (schedule, token) => producer.ProduceAsync(schedule, token, cause => cycle.Fail("schedule", cause)),
+                    token => delivery.ProcessAsync(token, cause => cycle.Fail("delivery", cause)), cycle, ct);
             }
             catch (Exception error) when (!ct.IsCancellationRequested) { cycle.Fail(step, error); }
             finally { cycle.Attempted.Add(step = "scope_dispose"); }
@@ -189,8 +191,11 @@ internal sealed class WeeklyTelegramProducer(IServiceScopeFactory scopes, Weekly
             while (attempts-- > 0)
             {
                 ct.ThrowIfCancellationRequested();
-                cycle.Attempted.Add("delivery");
-                try { if (!await deliver(ct)) break; }
+                try
+                {
+                    if (!await deliver(ct)) break;
+                    cycle.Attempted.Add("delivery");
+                }
                 catch (Exception error) when (!ct.IsCancellationRequested) { cycle.Fail("delivery", error); }
             }
         }

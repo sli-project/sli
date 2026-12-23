@@ -189,7 +189,7 @@ function weeklyFailureCause(step: string, reason: string) {
   if (reason === "connection_failed") return t("systemStatus.weekly.database");
   if (reason === "invalid_configuration" && (step === "schedule" || step === "delivery"))
     return t("systemStatus.weekly.settings");
-  return t("systemStatus.weekly.internal");
+  return t("systemStatus.weekly.failed");
 }
 
 type StatusRow = {

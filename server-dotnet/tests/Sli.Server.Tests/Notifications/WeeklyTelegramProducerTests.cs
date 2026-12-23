@@ -30,10 +30,12 @@ public sealed class WeeklyTelegramProducerTests
     private sealed class Database(SqlPostgresFixture? fixture = null) : IPostgresConnectionFactory, IAsyncDisposable
     {
         internal int Opens;
+        internal Exception? WorkError;
         internal bool FailDispose;
         public Task<NpgsqlConnection> OpenAsync(CancellationToken cancellationToken)
         {
             Opens++;
+            if (Opens % 2 == 0 && WorkError is not null) throw WorkError;
             return fixture?.Pg.OpenAsync(cancellationToken, "adlog_user") ?? throw new UnauthorizedAccessException(Marker);
         }
         public ValueTask DisposeAsync() => FailDispose ? throw new InvalidOperationException(Marker) : ValueTask.CompletedTask;
@@ -84,17 +86,12 @@ public sealed class WeeklyTelegramProducerTests
         await worker.TickAsync(ct);
         Assert.Empty(log.Lines);
 
-        void FailWorkCheck(Exception error)
-        {
-            var cycle = new WeeklyTelegramHealth.Cycle();
-            cycle.Fail("work_check", error);
-            health.Publish(cycle, log);
-        }
-
-        FailWorkCheck(new PostgresException(Marker, "ERROR", "ERROR", "42501"));
+        database.WorkError = new PostgresException(Marker, "ERROR", "ERROR", "42501");
+        await worker.TickAsync(ct);
+        Assert.Equal("work_check", health.Current?.Step);
         Assert.Equal(clock.Now, health.Current?.OccurredAt);
         clock.Now = clock.Now.AddHours(2);
-        FailWorkCheck(new PostgresException(Marker, "ERROR", "ERROR", "42501"));
+        await worker.TickAsync(ct);
         Assert.Equal(clock.Now, health.Current?.OccurredAt);
         Assert.Contains("step=work_check reason=access_denied", Assert.Single(log.Lines));
         var opens = database.Opens;
@@ -102,11 +99,14 @@ public sealed class WeeklyTelegramProducerTests
         await worker.TickAsync(new CancellationToken(true));
         Assert.Equal(opens, database.Opens);
         Assert.Equal("access_denied", health.Current?.Reason);
-        FailWorkCheck(new NpgsqlException(Marker));
+        database.WorkError = new NpgsqlException(Marker);
+        await worker.TickAsync(ct);
         Assert.Equal("connection_failed", health.Current?.Reason);
+        database.WorkError = null;
         await worker.TickAsync(ct);
         Assert.Null(health.Current);
-        FailWorkCheck(new NpgsqlException(Marker));
+        database.WorkError = new NpgsqlException(Marker);
+        await worker.TickAsync(ct);
         Assert.Equal(3, log.Lines.Count);
         Assert.DoesNotContain(Marker, string.Join(" ", log.Lines));
         Assert.Equal(0, resolutions);
@@ -115,15 +115,23 @@ public sealed class WeeklyTelegramProducerTests
     [Fact]
     public void Delivery_distinguishes_database_telegram_and_named_file_failures()
     {
-        var cycle = new WeeklyTelegramHealth.Cycle();
+        var clock = new Clock();
+        var health = new WeeklyTelegramHealth(clock);
+        var cycle = health.BeginCycle();
         cycle.Fail("delivery", new NpgsqlException(Marker));
-        cycle.Fail("delivery", new HttpRequestException(Marker));
+        Assert.Equal("connection_failed", cycle.Failures["delivery"].Reason);
         cycle.Fail("delivery", new UnauthorizedAccessException(TelegramWeeklyBinding.FileName));
+        Assert.Equal("binding_file_unavailable", cycle.Failures["delivery"].Reason);
         cycle.Fail("delivery", new UnauthorizedAccessException(Marker));
-        Assert.Contains(("delivery", "connection_failed"), cycle.Failures);
-        Assert.Contains(("delivery", "telegram_unavailable"), cycle.Failures);
-        Assert.Contains(("delivery", "binding_file_unavailable"), cycle.Failures);
-        Assert.Contains(("delivery", "access_denied"), cycle.Failures);
+        Assert.Equal("access_denied", cycle.Failures["delivery"].Reason);
+        clock.Now = clock.Now.AddMinutes(1);
+        cycle.Fail("delivery", new HttpRequestException(Marker));
+        clock.Now = clock.Now.AddMinutes(1);
+        cycle.Fail("delivery", new HttpRequestException(Marker));
+        var failedAt = clock.Now;
+        clock.Now = clock.Now.AddMinutes(1);
+        health.Publish(cycle, new Log());
+        Assert.Equal(new WeeklyTelegramHealth.Failure("delivery", "telegram_unavailable", failedAt), health.Current);
     }
 
     [Fact]
@@ -151,7 +159,7 @@ public sealed class WeeklyTelegramProducerTests
         var log = new Log();
         for (int i = 0; i < 2; i++)
         {
-            var cycle = new WeeklyTelegramHealth.Cycle();
+            var cycle = health.BeginCycle();
             int attempts = 0;
             await WeeklyTelegramProducer.RunCycleAsync((_, _) => Task.FromResult(Array.Empty<WeeklyTelegramSchedule>()),
                 (_, _) => throw new Exception(), _ => ++attempts % 3 == 0 ? Task.FromResult(false) : throw new FormatException(Marker),
@@ -160,9 +168,9 @@ public sealed class WeeklyTelegramProducerTests
             health.Publish(cycle, log);
         }
         Assert.Contains("weekly_telegram_stage_unavailable delivery step=delivery reason=invalid_configuration", Assert.Single(log.Lines));
-        health.Publish(new(), log);
+        health.Publish(health.BeginCycle(), log);
         Assert.Equal("delivery", health.Current?.Step);
-        health.Publish(new() { Attempted = { "delivery" } }, log);
+        health.Publish(new(TimeProvider.System) { Attempted = { "delivery" } }, log);
         Assert.Null(health.Current);
     }
 }

@@ -27,7 +27,7 @@ public sealed class OperationsEndpointTests
     public async Task Weekly_failure_is_private_to_authorized_workers_view()
     {
         var health = new WeeklyTelegramHealth(new Clock());
-        var cycle = new WeeklyTelegramHealth.Cycle();
+        var cycle = health.BeginCycle();
         cycle.Fail("work_check", new UnauthorizedAccessException("synthetic-private-value"));
         health.Publish(cycle, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
         const string route = "/api/v1/operations/overview?view=workers";
@@ -50,7 +50,9 @@ public sealed class OperationsEndpointTests
         }
         var reduced = await app.Service.WorkersAsync(TestContext.Current.CancellationToken, includeQueues: false, includeStatusDetails: false);
         Assert.False(reduced.ContainsKey("weekly_telegram_failure"));
-        health.Publish(new() { Attempted = { "work_check" } }, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        var recovered = health.BeginCycle();
+        recovered.Attempted.Add("work_check");
+        health.Publish(recovered, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
         using var restored = await Request(app, "GET", route);
         Assert.DoesNotContain("weekly_telegram_failure", (await Body(restored)).ToString());
     }

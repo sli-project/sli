@@ -1,3 +1,6 @@
+using System.Net.Sockets;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Sli.Server.Tests.Notifications;
 using Npgsql;
@@ -13,6 +16,100 @@ namespace Sli.Server.Tests.Domains;
 
 public sealed partial class HomeSummaryEndpointTests
 {
+    [Fact]
+    public async Task Weekly_telegram_helper_failures_preserve_outcomes_and_never_retry()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var admin = await fixture.Pg.OpenAsync(ct);
+        await ScoreSeed(admin, ct, """
+            update notification_channels set enabled=true,tls_mode='tls' where kind='telegram';
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled,object_kind)
+            values('00000000-0000-4000-8000-000000000001',1,1,'telegram',true,'semantic_finding');
+            """);
+        var connections = new ScoreConnections(fixture);
+        var score = WithWeeklyCapabilities(Report("ad.infrastructure", ids: [1]));
+        var grant = WithWeeklyCapabilities(Report(HomeWeeklyReview.PrintKey, fields: ["security"], ids: [1]), export: true);
+        grant = grant with { Rule = grant.Rule with { RequiredFields = new HashSet<string> { "security" } } };
+        var reports = new WeeklyTestReports { Current = [score, grant] };
+        var clock = new WeeklyTestClock();
+        var files = new WeeklyTelegramSetupTests.PrivateFiles();
+        files.Recipients("""{"1":"80001"}""");
+        var data = new JsonObject();
+        TelegramWeeklyBinding.Confirm(data, 1, "80001", TelegramSettingsReader.BotGeneration("1:synthetic"));
+        void Restore() => files.Publish(TelegramWeeklyBinding.FileName, JsonSerializer.SerializeToUtf8Bytes(data));
+        Restore();
+        var bot = new WeeklyTelegramSetupTests.FakeBot();
+        var helper = new NotificationSetupService(files, bot, "https://sli.example.test", native: true, clock: clock);
+        var path = Path.Combine(Path.GetTempPath(), "weekly-" + Guid.NewGuid().ToString("N")[..12]);
+        using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        listener.Bind(new UnixDomainSocketEndPoint(path));
+        listener.Listen(4);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var serving = NotificationSetupCommand.ServeAsync(listener, helper, true, stop.Token);
+        try
+        {
+            var client = new NotificationSetupClient { SocketPath = path };
+            var reader = new WeeklyTelegramBindingReader(client);
+            using var host = WeeklyTelegramProducerTests.Graph(connections, reports, reader, clock);
+            await using var scope = host.Services.CreateAsyncScope();
+            var service = scope.ServiceProvider.GetRequiredService<WeeklyTelegramService>();
+            var health = host.Services.GetRequiredService<WeeklyTelegramHealth>();
+            var log = new WeeklyTelegramProducerTests.Log();
+            var worker = new WeeklyTelegramProducer(host.Services.GetRequiredService<IServiceScopeFactory>(), health, log);
+            var schedule = await service.ConfigureAsync(1, new(1, new Guid("00000000-0000-4000-8000-000000000001"),
+                "UTC", "09:00", 0, "en", true, 0), ct);
+            clock.Now = clock.Now.AddDays(1);
+
+            async Task Deliver(Action change, string state, string? reason, int sends)
+            {
+                Assert.True(await service.ProduceAsync(schedule, ct));
+                int before = bot.Messages.Count;
+                change();
+                await worker.TickAsync(ct);
+                await using var read = new NpgsqlCommand("select state from public.weekly_telegram_jobs order by slot desc limit 1", admin);
+                Assert.Equal(state, await read.ExecuteScalarAsync(ct));
+                Assert.Equal(reason, health.Current?.Reason);
+                Assert.Equal(reason is null ? null : "delivery", health.Current?.Step);
+                await worker.TickAsync(ct);
+                Assert.Equal(reason, health.Current?.Reason);
+                Assert.Equal(before + sends, bot.Messages.Count);
+                clock.Now = clock.Now.AddDays(7);
+            }
+
+            await Deliver(() => bot.Failure = new HttpRequestException("synthetic-private-value"), "delivery_unknown", "telegram_unavailable", 1);
+            await Deliver(() => bot.Failure = new TaskCanceledException(), "delivery_unknown", "telegram_unavailable", 1);
+            await Deliver(() => bot.Failure = null, "accepted", null, 1);
+            var blocked = Assert.Throws<NotificationException>(() => NotificationSetupBot.Parse("sendMessage", 403,
+                """{"ok":false,"error_code":403}"""u8.ToArray()));
+            await Deliver(() => bot.Failure = blocked, "delivery_unknown", null, 1);
+            await Deliver(() => reports.Current = [score], "denied", null, 0);
+            reports.Current = [score, grant];
+            await Deliver(() => files.Unreadable = true, "denied", "binding_file_unavailable", 0);
+            files.Unreadable = false;
+            await Deliver(() => files.Remove(TelegramWeeklyBinding.FileName), "denied", "binding_file_unavailable", 0);
+            await worker.TickAsync(ct);
+            Assert.Equal("schedule", health.Current?.Step);
+            Assert.Equal("binding_file_unavailable", health.Current?.Reason);
+            Restore();
+            await Deliver(() => { stop.Cancel(); listener.Dispose(); }, "denied", "connection_failed", 0);
+            await worker.TickAsync(ct);
+            Assert.Equal("schedule", health.Current?.Step);
+            Assert.Equal("connection_failed", health.Current?.Reason);
+            Assert.DoesNotContain("synthetic-private-value", string.Join(" ", log.Lines));
+        }
+        finally
+        {
+            stop.Cancel();
+            try { await serving; }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch (SocketException) when (listener.SafeHandle.IsClosed) { }
+            File.Delete(path);
+        }
+    }
+
     [Fact]
     public async Task Weekly_telegram_uses_one_slot_and_rechecks_access_and_binding_before_test_transport()
     {
@@ -49,9 +146,9 @@ public sealed partial class HomeSummaryEndpointTests
             scope.ServiceProvider.GetRequiredService<WeeklyTelegramService>();
             scope.ServiceProvider.GetRequiredService<WeeklyTelegramDelivery>();
             var error = Assert.Throws<InvalidOperationException>(scope.Dispose);
-            var cycle = new WeeklyTelegramHealth.Cycle();
+            var cycle = new WeeklyTelegramHealth.Cycle(clock);
             cycle.Fail("scope_dispose", error);
-            Assert.Contains(("scope_dispose", "async_disposal_required"), cycle.Failures);
+            Assert.Equal("async_disposal_required", cycle.Failures["scope_dispose"].Reason);
             var log = new WeeklyTelegramProducerTests.Log();
             var worker = new WeeklyTelegramProducer(host.Services.GetRequiredService<IServiceScopeFactory>(),
                 host.Services.GetRequiredService<WeeklyTelegramHealth>(), log);
@@ -262,8 +359,8 @@ public sealed partial class HomeSummaryEndpointTests
         internal Action? OnHold { get; set; }
         internal string Outcome { get; set; } = "accepted";
         internal List<string> Delivered { get; } = [];
-        public Task<Guid?> CurrentAsync(long user, CancellationToken ct) => Task.FromResult<Guid?>(Current);
-        public Task<WeeklyTelegramBindingLease?> HoldAsync(long user, CancellationToken ct)
+        public Task<Guid?> CurrentAsync(long user, CancellationToken ct, Action<string>? fail = null) => Task.FromResult<Guid?>(Current);
+        public Task<WeeklyTelegramBindingLease?> HoldAsync(long user, CancellationToken ct, Action<string>? fail = null)
         {
             OnHold?.Invoke();
             return Task.FromResult<WeeklyTelegramBindingLease?>(new(Current, send: (payload, _) =>

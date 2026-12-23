@@ -1445,7 +1445,7 @@ it.each(["en", "ru"] as const)("shows current SMTP refusal in service and summar
 });
 
 it.each([
-  ["scope_dispose", "async_disposal_required", "systemStatus.weekly.internal"],
+  ["scope_dispose", "async_disposal_required", "systemStatus.weekly.failed"],
   ["schedule", "binding_file_unavailable", "systemStatus.weekly.botFile"],
   ["schedule", "invalid_configuration", "systemStatus.weekly.settings"],
   ["delivery", "telegram_unavailable", "systemStatus.weekly.telegram"],
