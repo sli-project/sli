@@ -25,11 +25,11 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     }
 
     [Fact]
-    public async Task Migration_750_applies_from_720_rolls_back_and_reapplies()
+    public async Task Migration_750_applies_from_721_rolls_back_and_reapplies()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 720);
+        await fixture.StartAsync(ct, throughVersion: 721);
         await using var owner = await fixture.Pg.OpenAsync(ct);
 
         await fixture.Pg.ApplyFileAsync(MigrationPath(750), null, ct);
@@ -145,7 +145,7 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 720);
+        await fixture.StartAsync(ct, throughVersion: 721);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
@@ -221,6 +221,19 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
         report.Add($"AFTER (v750, {totalRows} rows) actions: {afterReg.Ms:F1} ms, {afterReg.Blocks:F0} blocks");
         report.Add($"AFTER (v750, {totalRows} rows) checks: {afterChk.Ms:F1} ms, {afterChk.Blocks:F0} blocks");
         report.Add($"AFTER (v750, {totalRows} rows) mass_candidates: {afterMass.Ms:F1} ms, {afterMass.Blocks:F0} blocks");
+        await using (var sz = new NpgsqlCommand("""
+            select indexrelid::regclass::text, pg_size_pretty(pg_relation_size(indexrelid)), pg_relation_size(indexrelid)
+            from pg_index
+            where indexrelid::regclass::text like '%750'
+            order by 1
+            """, owner))
+        await using (var rd = await sz.ExecuteReaderAsync(ct))
+            while (await rd.ReadAsync(ct))
+                report.Add($"INDEX SIZE {rd.GetString(0)}: {rd.GetString(1)} ({rd.GetInt64(2)} bytes)");
+        report.Add($"EXPLAIN_BEFORE_REGULAR={beforeReg.Plan}");
+        report.Add($"EXPLAIN_AFTER_ACTIONS={afterReg.Plan}");
+        report.Add($"EXPLAIN_AFTER_CHECKS={afterChk.Plan}");
+        report.Add($"EXPLAIN_AFTER_MASS={afterMass.Plan}");
         foreach (var line in report.TakeLast(3)) output.WriteLine(line);
 
         var reader = new FileAuditReportReader(new SemanticDatabase(new Connections(fixture)));
@@ -249,6 +262,172 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
         Console.WriteLine(string.Join(Environment.NewLine, report));
         Assert.True(actionsMs <= 3000, $"actions 30d took {actionsMs:F0} ms (> 3000 ms)");
         Assert.True(massMs <= 3000, $"mass-operations 30d took {massMs:F0} ms (> 3000 ms)");
+    }
+
+    [Fact]
+    public async Task Regression_burst_pagination_long_checks_changes_filter_and_forbidden_existing_root()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 721);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await FileServersReportFixture.SeedAsync(owner, ct);
+        var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
+        var from = to.AddDays(-2);
+
+        // Seed:
+        // 1) 120-file write burst near `to - 5m` (same subject/logon/process) -> must collapse to 1 file_burst.
+        // 2) 30 older regular reads behind the burst (`to - 25m .. to - 54m`) -> must ALL survive pagination & export.
+        // 3) 15 access_check rows spaced 4 minutes apart (`to - 60m .. to - 4m`, 56 min span) -> must collapse into 1 series!
+        // 4) A second EXISTING forbidden root with its own row -> must NEVER leak in items, keys, filtered_count, or cursor.
+        const string forbiddenScope = "forbidden-scope-750";
+        await using (var seed = new NpgsqlCommand("""
+            insert into sli_plugin_file_audit.actions
+                (action_id,contract_version,agent_id,source_instance_id,collection_scope_id,observed_at,subject_sid,
+                 path,share_name,object_type,operation,outcome,projection_version,correlation_state,logon_id,server_process_id)
+            select
+                lpad(to_hex(2000000 + n), 64, '0'), 1, @agent, @source, @scope,
+                @to - interval '10 minutes' + (n * interval '1 second'),
+                @subject, @path || chr(92) || 'Mass' || chr(92) || 'f' || n || '.txt',
+                'Finance', 'file', 'write', 'success', 1, 'complete', 'burst-logon', 77
+            from generate_series(1, 120) n;
+
+            insert into sli_plugin_file_audit.observations
+                (evidence_key,agent_id,source_instance_id,collection_scope_id,channel,provider,generation,record_id,event_id,
+                 event_version,observed_at,policy_revision,core_evidence_ref,payload_sha256,normalized)
+            select
+                encode(sha256(convert_to('burst-ev:' || n, 'UTF8')), 'hex'),
+                @agent, @source, @scope, 'Security', 'Microsoft-Windows-Security-Auditing',
+                'burst-gen-1', 200000 + n, 4663, 0,
+                @to - interval '10 minutes' + (n * interval '1 second'),
+                2, 'burst-ref:' || n, repeat('c', 64),
+                jsonb_build_object('path', @path || chr(92) || 'Mass' || chr(92) || 'f' || n || '.txt')
+            from generate_series(1, 120) n;
+
+            insert into sli_plugin_file_audit.action_evidence(action_id,core_evidence_ref,evidence_key,role)
+            select lpad(to_hex(2000000 + n), 64, '0'), 'burst-ref:' || n,
+                encode(sha256(convert_to('burst-ev:' || n, 'UTF8')), 'hex'), 'primary'
+            from generate_series(1, 120) n;
+
+            insert into sli_plugin_file_audit.actions
+                (action_id,contract_version,agent_id,source_instance_id,collection_scope_id,observed_at,subject_sid,
+                 path,share_name,object_type,operation,outcome,projection_version,correlation_state,logon_id,server_process_id)
+            select
+                lpad(to_hex(3000000 + n), 64, '0'), 1, @agent, @source, @scope,
+                @to - interval '25 minutes' - (n * interval '1 minute'),
+                @subject, @path || chr(92) || 'Old' || chr(92) || 'old' || n || '.txt',
+                'Finance', 'file', 'read', 'success', 1, 'complete', 'old-logon-' || n, 200 + n
+            from generate_series(1, 30) n;
+
+            insert into sli_plugin_file_audit.observations
+                (evidence_key,agent_id,source_instance_id,collection_scope_id,channel,provider,generation,record_id,event_id,
+                 event_version,observed_at,policy_revision,core_evidence_ref,payload_sha256,normalized)
+            select
+                encode(sha256(convert_to('old-ev:' || n, 'UTF8')), 'hex'),
+                @agent, @source, @scope, 'Security', 'Microsoft-Windows-Security-Auditing',
+                'old-gen-1', 300000 + n, 4663, 0,
+                @to - interval '25 minutes' - (n * interval '1 minute'),
+                2, 'old-ref:' || n, repeat('d', 64),
+                jsonb_build_object('path', @path || chr(92) || 'Old' || chr(92) || 'old' || n || '.txt')
+            from generate_series(1, 30) n;
+
+            insert into sli_plugin_file_audit.action_evidence(action_id,core_evidence_ref,evidence_key,role)
+            select lpad(to_hex(3000000 + n), 64, '0'), 'old-ref:' || n,
+                encode(sha256(convert_to('old-ev:' || n, 'UTF8')), 'hex'), 'primary'
+            from generate_series(1, 30) n;
+
+            insert into sli_plugin_file_audit.actions
+                (action_id,contract_version,agent_id,source_instance_id,collection_scope_id,observed_at,subject_sid,
+                 path,share_name,object_type,operation,outcome,projection_version,correlation_state,logon_id,server_process_id)
+            select
+                lpad(to_hex(4000000 + n), 64, '0'), 1, @agent, @source, @scope,
+                @to - interval '60 minutes' + ((n - 1) * interval '4 minutes'),
+                @subject, @path || chr(92) || 'Checks' || chr(92) || 'c' || n || '.txt',
+                'Finance', 'file', 'access_check', 'success', 1, 'complete', 'chk-logon', 300
+            from generate_series(1, 15) n;
+
+            insert into sli_plugin_file_audit.observations
+                (evidence_key,agent_id,source_instance_id,collection_scope_id,channel,provider,generation,record_id,event_id,
+                 event_version,observed_at,policy_revision,core_evidence_ref,payload_sha256,normalized)
+            select
+                encode(sha256(convert_to('chk-ev:' || n, 'UTF8')), 'hex'),
+                @agent, @source, @scope, 'Security', 'Microsoft-Windows-Security-Auditing',
+                'chk-gen-1', 400000 + n, 5145, 0,
+                @to - interval '60 minutes' + ((n - 1) * interval '4 minutes'),
+                2, 'chk-ref:' || n, repeat('b', 64),
+                jsonb_build_object('path', @path || chr(92) || 'Checks' || chr(92) || 'c' || n || '.txt')
+            from generate_series(1, 15) n;
+
+            insert into sli_plugin_file_audit.action_evidence(action_id,core_evidence_ref,evidence_key,role)
+            select lpad(to_hex(4000000 + n), 64, '0'), 'chk-ref:' || n,
+                encode(sha256(convert_to('chk-ev:' || n, 'UTF8')), 'hex'), 'primary'
+            from generate_series(1, 15) n;
+
+            insert into sli_plugin_file_audit.actions
+                (action_id,contract_version,agent_id,source_instance_id,collection_scope_id,observed_at,subject_sid,
+                 path,share_name,object_type,operation,outcome,projection_version,correlation_state,logon_id,server_process_id)
+            values (
+                lpad(to_hex(9999999), 64, '0'), 1, @agent, @source, @forbidden,
+                @to - interval '1 minute', 'S-1-5-21-999-999-999-999',
+                '\\fs.example.test\Secret\hidden-file.txt', 'Secret', 'file', 'read', 'success', 1, 'complete', 'sec-logon', 999);
+            """, owner))
+        {
+            seed.Parameters.AddWithValue("to", to);
+            seed.Parameters.AddWithValue("agent", FileServersReportFixture.Agent);
+            seed.Parameters.AddWithValue("source", FileServersReportFixture.Source.ToString("D"));
+            seed.Parameters.AddWithValue("scope", FileServersReportFixture.Scope);
+            seed.Parameters.AddWithValue("forbidden", forbiddenScope);
+            seed.Parameters.AddWithValue("path", FileServersReportFixture.RootPath);
+            seed.Parameters.AddWithValue("subject", FileServersReportFixture.Subject);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        await fixture.Pg.ApplyFileAsync(MigrationPath(750), null, ct);
+
+        var reader = new FileAuditReportReader(new SemanticDatabase(new Connections(fixture)));
+        async Task<JsonObject> Read(string extra = "")
+        {
+            await using var host = await ReportFixture.Start(FileAuditReportTests.Facts("actions"),
+                new ReportDefinitionRegistry().Get("file-audit.actions"), nativeReader: reader);
+            using var response = await host.Client.GetAsync($"/api/v2/reports/file-audit.actions/data?source_kind=server&period=custom"
+                + $"&from={Uri.EscapeDataString(from.ToString("O"))}&to={Uri.EscapeDataString(to.ToString("O"))}"
+                + $"&share={Uri.EscapeDataString(sample["share_key"]!.ToString())}{extra}", ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return await ReportFixture.Body(response);
+        }
+
+        // P1: Walk ALL pages at limit=50 -> must NEVER return empty page with has_more=true & after=null,
+        // and must include the 1 file_burst AND all 30 older regular actions.
+        var allItems = new List<JsonObject>();
+        string? cursor = null;
+        for (int pageNo = 0; pageNo < 5; pageNo++)
+        {
+            var body = await Read("&limit=50" + (cursor is null ? "" : "&cursor=" + Uri.EscapeDataString(cursor)));
+            string raw = body.ToJsonString();
+            Assert.DoesNotContain(forbiddenScope, raw);
+            Assert.DoesNotContain("hidden-file.txt", raw);
+            var items = body["items"]!.AsArray().OfType<JsonObject>().ToArray();
+            allItems.AddRange(items);
+            bool hasMore = body["has_more"]?.GetValue<bool>() == true;
+            if (!hasMore) break;
+            Assert.NotEmpty(items);
+            cursor = body["next_cursor"]?.ToString();
+            Assert.False(string.IsNullOrEmpty(cursor));
+        }
+        Assert.Contains(allItems, r => r["record_unit"]?.ToString() == "file_burst");
+        int oldReadCount = allItems.Count(r => r["path"]?.ToString()?.Contains(@"\Old\old") == true);
+        Assert.Equal(30, oldReadCount);
+
+        // P1: Long 15-event access_check chain (4 min apart = 56 min span) stays ONE single series!
+        var checksPage = await Read("&operation=access_check&limit=50");
+        var checkSeries = Assert.Single(checksPage["items"]!.AsArray().OfType<JsonObject>());
+        Assert.Equal(15L, checkSeries["count"]!.GetValue<long>());
+
+        // P1: activity=changes still groups the 120-file write burst into 1 file_burst row (not 120 loose rows).
+        var changesPage = await Read("&activity=changes&limit=50");
+        var changeItems = changesPage["items"]!.AsArray().OfType<JsonObject>().ToArray();
+        Assert.Single(changeItems, r => r["record_unit"]?.ToString() == "file_burst");
+        Assert.DoesNotContain(changeItems, r => r["path"]?.ToString()?.Contains(@"\Mass\f") == true && r["record_unit"]?.ToString() != "file_burst");
     }
 
     private static async Task SeedRowsAsync(NpgsqlConnection owner, JsonObject sample, DateTime from, DateTime to, int totalRows, CancellationToken ct)

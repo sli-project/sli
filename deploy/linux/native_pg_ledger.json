@@ -956,7 +956,7 @@
     "config/postgres_migrations/721_password_live.sql": "f79485c20609865055661ead08dbcfc21dc3d9e06bf31b05ef8cb80d1bd2e971",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80",
-    "config/postgres_migrations/750_file_actions_fast_page.sql": "1b723abf4ec58ecb811c83a098af93b6b7cea6811eb995c6b9fa36f223852727",
-    "config/postgres_migrations/750_file_actions_fast_page.rollback.sql": "7b1629c884fccaec7f407d9c91c8ad99b6268821a564a45404124d94a73aa7ec"
+    "config/postgres_migrations/750_file_actions_fast_page.sql": "0b216571302a95a95f432ffaf2f4ebdcfcc99aad16958890f95500089398ef6d",
+    "config/postgres_migrations/750_file_actions_fast_page.rollback.sql": "119a26bc4e7cd665ab6e8c95d2a1a90e23b996af0f2d60eed68c15b1f22a4ea2"
   }
 }

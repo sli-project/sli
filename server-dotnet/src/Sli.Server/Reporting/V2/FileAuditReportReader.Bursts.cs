@@ -194,49 +194,117 @@ public sealed partial class FileAuditReportReader
         }
 
         var limit = context.Paging.Limit;
+        var outerAt = Text(options, "at") is { } outerStamp ? ParseTime(outerStamp) : (DateTimeOffset?)null;
+        var outerId = Text(options, "id");
+        bool AfterOuter(JsonObject row) => outerAt is null || LastSeen(row) < outerAt
+            || LastSeen(row) == outerAt && string.CompareOrdinal(Text(row, "id"), outerId) < 0;
+
         if (tab == "mass-operations")
         {
-            var denseActions = await ReadMassCandidates(from, to, options, 4096);
-            var candidateRows = BuildBurstRows(denseActions, rootPaths);
-            var published = await ReadAll(scopedMassRows ? ScopedMassRowsSql : MassRowsSql, tab, from, to, null, null, options, 200);
-            var massFiltered = MassRows(candidateRows, published, denseActions)
-                .Where(row => MatchesActivity(row, operation, changes, exactPath, nested)).ToArray();
-            var massPage = BurstPage(massFiltered, options, limit);
+            var seenMassIds = new HashSet<string>(StringComparer.Ordinal);
+            var massRows = new List<JsonObject>();
+            var winHi = outerAt?.UtcDateTime ?? to;
+            if (winHi > to) winHi = to;
+            var step = TimeSpan.FromDays(1);
+            var maxStep = TimeSpan.FromDays(31);
+            var overlap = TimeSpan.FromMinutes(10);
+            while (winHi > from)
+            {
+                var winLo = winHi - step;
+                if (winLo < from) winLo = from;
+                var readHi = winHi + overlap;
+                if (readHi > to) readHi = to;
+                var chunkOptions = options.Copy();
+                chunkOptions.Remove("at");
+                chunkOptions.Remove("id");
+                var denseActions = await ReadMassCandidates(winLo, readHi, chunkOptions, 4096);
+                var candidateRows = BuildBurstRows(denseActions, rootPaths);
+                var published = await ReadAll(scopedMassRows ? ScopedMassRowsSql : MassRowsSql, tab, winLo, readHi, null, null, chunkOptions, 200);
+                foreach (var row in MassRows(candidateRows, published, denseActions)
+                    .Where(row => MatchesActivity(row, operation, changes, exactPath, nested)))
+                {
+                    if (Text(row, "id") is { } mid && seenMassIds.Add(mid) && AfterOuter(row))
+                        massRows.Add(row);
+                }
+                if (massRows.Count >= limit + 1 || winLo <= from) break;
+                winHi = winLo;
+                step = step + step > maxStep ? maxStep : step + step;
+            }
+            var massPage = BurstPage(massRows, options, limit);
+            if (winHi > from && !massPage.Flag("has_more")) massPage["has_more"] = true;
             await ResolveSubjectsAsync(session, context, Array(massPage["items"]), ct);
             return massPage;
         }
 
-        var regularOptions = options.Copy();
-        regularOptions["mode"] = "regular";
-        regularOptions["include_mutations"] = true;
-        var regularData = await Query(FastActionPageSql, "actions", from, to, exactPath, operation, regularOptions, limit);
-        var regularItems = Array(regularData["items"]).OfType<JsonObject>().Select(r => r.Copy()).ToList();
-
-        var burstRows = new List<JsonObject>();
+        // Refill loop: bursting can strip all rows from a single regular batch (e.g. a 120-file burst with limit=50).
+        // Advance an internal regular cursor until limit+1 visible rows (regular + bursts) are assembled or regular ends.
+        var regularCursor = options.Copy();
+        regularCursor["mode"] = "regular";
+        regularCursor["include_mutations"] = true;
+        var regularItems = new List<JsonObject>();
+        var regularSeenIds = new HashSet<string>(StringComparer.Ordinal);
+        var burstRowsById = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
         var burstActionIds = new HashSet<string>(StringComparer.Ordinal);
-        if (!changes && operation is null or "write" or "rename" or "delete" or "delete_right"
-            && Text(regularData, "min_time_utc") is { } minStr && Text(regularData, "max_time_utc") is { } maxStr)
+        bool regularHasMore = false;
+        bool regularScannedFull = true;
+        JsonObject? lastRegularData = null;
+
+        for (int iteration = 0; iteration < 200; iteration++)
         {
-            var winFrom = ParseTime(minStr).UtcDateTime.AddMinutes(-5);
-            var winTo = ParseTime(maxStr).UtcDateTime.AddMinutes(5);
-            if (winFrom < from) winFrom = from;
-            if (winTo > to) winTo = to;
-            if (winTo > winFrom)
+            var regularData = await Query(FastActionPageSql, "actions", from, to, exactPath, operation, regularCursor, limit);
+            lastRegularData = regularData;
+            if (!regularData.Flag("scanned_full_window")) regularScannedFull = false;
+            var batch = Array(regularData["items"]).OfType<JsonObject>().Select(r => r.Copy()).ToList();
+
+            if (operation is null or "write" or "rename" or "delete" or "delete_right"
+                && Text(regularData, "min_time_utc") is { } minStr && Text(regularData, "max_time_utc") is { } maxStr)
             {
-                var burstCandidates = await ReadMassCandidates(winFrom, winTo, options, 4096);
-                foreach (var row in BuildBurstRows(burstCandidates, rootPaths)
-                    .Where(row => Text(row, "record_unit") == FileBurstUnit)
-                    .Where(row => MatchesActivity(row, operation, changes, exactPath, nested)))
+                var winFrom = ParseTime(minStr).UtcDateTime.AddMinutes(-10);
+                var winTo = ParseTime(maxStr).UtcDateTime.AddMinutes(10);
+                if (winFrom < from) winFrom = from;
+                if (winTo > to) winTo = to;
+                if (winTo > winFrom)
                 {
-                    burstRows.Add(row);
-                    foreach (var member in Array(row["member_actions"]))
-                        if (member?.GetValue<string>() is { } mid) burstActionIds.Add(mid);
+                    var burstOptions = options.Copy();
+                    burstOptions.Remove("at");
+                    burstOptions.Remove("id");
+                    var burstCandidates = await ReadMassCandidates(winFrom, winTo, burstOptions, 4096);
+                    foreach (var row in BuildBurstRows(burstCandidates, rootPaths)
+                        .Where(row => Text(row, "record_unit") == FileBurstUnit))
+                    {
+                        // Always record every member action ID (even if the burst itself is above the outer cursor)
+                        // so subsequent pages never re-emit raw members of an already-shown burst.
+                        foreach (var member in Array(row["member_actions"]))
+                            if (member?.GetValue<string>() is { } mid) burstActionIds.Add(mid);
+                        if (MatchesActivity(row, operation, changes, exactPath, nested)
+                            && AfterOuter(row) && Text(row, "id") is { } bid)
+                            burstRowsById[bid] = row;
+                    }
                 }
             }
-        }
 
-        if (burstActionIds.Count > 0)
-            regularItems.RemoveAll(row => Array(row["member_actions"]).Any(m => m?.GetValue<string>() is { } mid && burstActionIds.Contains(mid)));
+            if (burstActionIds.Count > 0)
+            {
+                regularItems.RemoveAll(row => Array(row["member_actions"]).Any(m => m?.GetValue<string>() is { } mid && burstActionIds.Contains(mid)));
+                batch.RemoveAll(row => Array(row["member_actions"]).Any(m => m?.GetValue<string>() is { } mid && burstActionIds.Contains(mid)));
+            }
+            foreach (var row in batch)
+            {
+                if (Text(row, "id") is { } rid && regularSeenIds.Add(rid))
+                    regularItems.Add(row);
+            }
+
+            regularHasMore = regularData.Flag("has_more");
+            int eligibleRegular = regularItems.Count(AfterOuter);
+            if (eligibleRegular + burstRowsById.Count >= limit + 1 || !regularHasMore) break;
+            if (regularData["after"] is not JsonObject next) break;
+            string? nextAt = Text(next, "at");
+            string? nextId = Text(next, "id");
+            if (nextAt is null || (nextAt == Text(regularCursor, "at") && nextId == Text(regularCursor, "id"))) break;
+            regularCursor["at"] = nextAt;
+            regularCursor["id"] = nextId;
+        }
+        var burstRows = burstRowsById.Values.ToList();
 
         JsonObject? checksData = null;
         if (accessChecks && !changes && operation is null or "access_check")
@@ -256,13 +324,20 @@ public sealed partial class FileAuditReportReader
             .Concat(Array(checksData?["items"]).OfType<JsonObject>().Select(r => r.Copy()))
             .Concat(Array(nativeData["items"]).OfType<JsonObject>().Select(r => r.Copy())).ToArray();
         var page = BurstPage(combined, options, limit);
-        bool fullScan = regularData.Flag("scanned_full_window")
+        bool fullScan = (lastRegularData?.Flag("scanned_full_window") == true || regularScannedFull)
             && (checksData is null || checksData.Flag("scanned_full_window"))
-            && !regularData.Flag("has_more") && checksData?.Flag("has_more") != true
+            && !regularHasMore && checksData?.Flag("has_more") != true
             && !nativeData.Flag("has_more") && Text(options, "at") is null;
         page["filtered_count"] = fullScan ? JsonValue.Create(combined.Length) : null;
-        page["has_more"] = page.Flag("has_more") || regularData.Flag("has_more")
+        bool hasMore = page.Flag("has_more") || regularHasMore
             || checksData?.Flag("has_more") == true || nativeData.Flag("has_more");
+        // Safety invariant: never claim has_more=true on an empty page with no cursor.
+        if (Array(page["items"]).Count == 0)
+        {
+            hasMore = false;
+            page["after"] = null;
+        }
+        page["has_more"] = hasMore;
         page["native_group_count"] = nativeData["native_group_count"]?.DeepClone();
         page["native_event_count"] = nativeData["native_event_count"]?.DeepClone();
         if (fullScan && accessChecks && page["native_event_count"] is JsonValue native)
