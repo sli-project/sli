@@ -27,15 +27,17 @@ function diagnostic(value: unknown): value is AgentDeliveryDiagnostic {
     && Date.parse(item.resolved_at_utc) >= Date.parse(item.observed_at_utc);
 }
 
-export function deliveryView(report: unknown, interval = 60, now = Date.now()) {
+export function deliveryView(report: unknown, interval = 60, now?: number | string | null) {
   const empty = { state: "unknown" as "unknown" | "empty" | "records", items: [] as AgentDeliveryDiagnostic[], reportedAt: null as string | null, stale: true, partial: false };
   if (!report || typeof report !== "object") return empty;
   const data = report as { reported_at?: unknown; items?: unknown };
   if (!Array.isArray(data.items)) return { ...empty, partial: true };
   const reportedAt = typeof data.reported_at === "string" && Number.isFinite(Date.parse(data.reported_at)) ? data.reported_at : null;
+  const nowMs = typeof now === "number" ? (Number.isFinite(now) ? now : null)
+    : typeof now === "string" && Number.isFinite(Date.parse(now)) ? Date.parse(now) : null;
   const budget = Math.max(120, (Number.isFinite(interval) && interval > 0 ? interval : 60) * 6 + 120) * 1000;
-  const age = reportedAt ? now - Date.parse(reportedAt) : Infinity;
-  const stale = !reportedAt || age > budget || age < -60_000;
+  const age = reportedAt && nowMs !== null ? nowMs - Date.parse(reportedAt) : Infinity;
+  const stale = !reportedAt || nowMs === null || age > budget || age < -60_000;
   const seen = new Set<string>();
   const items = data.items.slice(0, 16).filter((item): item is AgentDeliveryDiagnostic => {
     if (!diagnostic(item) || seen.has(item.module_id)) return false;

@@ -158,10 +158,13 @@ function ShellContent() {
   const isReport = location.pathname.startsWith("/report/");
   const canViewAgents = Boolean(access.data && (access.data.platform_owner || capabilities.has("access.manage")));
   const agentSetup = useAgentSetup(canViewAgents);
-  const counts = agentSetup.isError ? null : agentCounts(agentSetup.data?.agent_collection);
-  const agents = [...agentObservations(agentSetup.data?.agent_collection).values()];
+  const agentHealth = agentSetup.isError ? undefined : agentSetup.data?.agent_collection;
+  const counts = agentCounts(agentHealth);
+  const agents = [...agentObservations(agentHealth).values()];
   const latest = newestAgentTime(agents.map(agent => agent.last_seen));
-  const minutes = latest ? Math.floor((Date.now() - Date.parse(latest)) / 60000) : null;
+  const checkedAt = agentHealth?.checked_at_utc;
+  const checkedMs = checkedAt && Number.isFinite(Date.parse(checkedAt)) ? Date.parse(checkedAt) : null;
+  const minutes = latest && checkedMs !== null ? Math.floor((checkedMs - Date.parse(latest)) / 60000) : null;
   const statusLink = adminItems.find(item => item.id === "admin-status");
   const workspaceAccess = access.data?.capabilities.includes("workspace.view") ? access.data : undefined;
   const domainControl = workspaceAccess && isReport ? (id?: string) => <DomainSwitcher access={workspaceAccess} domain={id}/> : undefined;

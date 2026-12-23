@@ -56,7 +56,7 @@ export function pluginNextAction(status: PluginState["status"]) {
   }
   return status?.next_action ? t(`plugins.next.${status.next_action}`) : undefined;
 }
-export function moduleStatusText(item: PluginState, timeZone: string, serverCount?: number, silentAgents: ReturnType<typeof pluginSilentAgents> = []) {
+export function moduleStatusText(item: PluginState, timeZone: string, serverCount?: number, silentAgents: ReturnType<typeof pluginSilentAgents> = [], checkedAtUtc?: string | null) {
   const status = item.status;
   if (!status) return t("plugins.unavailable");
   if (status.state === "disabled") return t("plugins.status.disabled");
@@ -68,7 +68,8 @@ export function moduleStatusText(item: PluginState, timeZone: string, serverCoun
         .flatMap(module => module.channels).map(channel => channel.last_import_at)
         .filter((stamp): stamp is string => !!stamp && Number.isFinite(Date.parse(stamp)))
         .sort((left, right) => Date.parse(right) - Date.parse(left))[0] : undefined;
-    const hours = lastData ? Math.floor((Date.now() - Date.parse(lastData)) / 3_600_000) : 0;
+    const checkedMs = typeof checkedAtUtc === "string" && Number.isFinite(Date.parse(checkedAtUtc)) ? Date.parse(checkedAtUtc) : null;
+    const hours = lastData && checkedMs !== null ? Math.floor((checkedMs - Date.parse(lastData)) / 3_600_000) : 0;
     if (name) return hours > 0 ? t("plugins.status.checkAgentSince", { hours: formatNumber(hours, { style: "unit", unit: "hour", unitDisplay: "long" }), name })
       : t("plugins.status.checkAgent", { name });
     return silentAgents.length ? t("plugins.silentAgents", { count: silentAgents.length }) : t("plugins.status.deliveryDelayed");

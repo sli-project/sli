@@ -26,8 +26,11 @@ export function useTrendVisibility(user: string | undefined) {
   } };
 }
 
-function packetAge(at: string | null) {
-  const seconds = Math.floor((Date.now() - Date.parse(at ?? "")) / 1000);
+function packetAge(at: string | null, checkedAtUtc?: string | null) {
+  const checkedMs = typeof checkedAtUtc === "string" && Number.isFinite(Date.parse(checkedAtUtc)) ? Date.parse(checkedAtUtc) : null;
+  const atMs = typeof at === "string" && Number.isFinite(Date.parse(at)) ? Date.parse(at) : null;
+  if (checkedMs === null || atMs === null) return "—";
+  const seconds = Math.floor((checkedMs - atMs) / 1000);
   if (!Number.isFinite(seconds) || seconds < 0) return "—";
   return seconds < 60 ? t("problems.trend.seconds", { count: seconds })
     : t("problems.trend.minutes", { count: formatNumber(Math.floor(seconds / 60)) });
@@ -37,7 +40,8 @@ function Controllers({ domain, onObject }: { domain?: string; onObject?: (value:
   const access = useEffectiveAccess();
   const allowed = Boolean(access?.platform_owner || access?.capabilities.includes("access.manage"));
   const setup = useAgentSetup(allowed);
-  const hosts = [...agentObservations(allowed && !setup.isError ? setup.data?.agent_collection : null).values()]
+  const health = allowed && !setup.isError ? setup.data?.agent_collection : null;
+  const hosts = [...agentObservations(health).values()]
     .filter(agent => agent.modules.some(m => m.module_id === "sli.windows.ad-dc")
       && (!domain || agent.domains.some(name => name.toLowerCase() === domain.toLowerCase())));
   return <table className="sli-ds-dc-table">
@@ -45,7 +49,7 @@ function Controllers({ domain, onObject }: { domain?: string; onObject?: (value:
       <th key={key}>{t(`problems.trend.${key}`)}</th>)}</tr></thead>
     <tbody>{hosts.length ? hosts.map(agent => <tr key={agent.id}>
       <td><button onClick={() => onObject?.(agent.name)}>{agent.name}</button></td>
-      <td>{agentAvailability(agent).state === "online" && <span className="sli-ds-dot-ok"/>}{packetAge(agent.last_packet_at)}</td>
+      <td>{agentAvailability(agent).state === "online" && <span className="sli-ds-dot-ok"/>}{packetAge(agent.last_packet_at, health?.checked_at_utc)}</td>
       <td>—</td><td>—</td>
     </tr>) : <tr><td colSpan={4}>—</td></tr>}</tbody>
   </table>;

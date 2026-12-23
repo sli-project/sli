@@ -29,7 +29,7 @@ import { AgentSequenceRecovery } from "./agent-sequence-recovery";
 import { AgentConsoleEnrollment } from "./agent-console-enrollment";
 import { AgentRegistrationKeys, AgentRegistrationLimits } from "./agent-registration-settings";
 import { collectionDiagnosis, disabledDcSettings, missingAuditSetting } from "./collection-diagnosis";
-import { agentAvailability, agentCounts, agentObservations, isApplyingCollectionPolicy, isSilentAgent, useAgentSetup, type AgentObservation } from "./agent-state";
+import { agentAvailability, agentCounts, agentObservationFor, agentObservations, inventoryProvesNewerHeartbeat, isApplyingCollectionPolicy, isSilentAgent, useAgentSetup, type AgentObservation } from "./agent-state";
 import { statusSources } from "./status-view";
 import "./status.css";
 
@@ -111,11 +111,18 @@ function agentUpdateState(update: NonNullable<AgentItem["update"]>): string {
   return t("agents.update.failed", { reason: t(message) });
 }
 
-function agentCollectionState(agent: AgentItem, timeZone: string, observed?: AgentObservation, source?: ReturnType<typeof statusSources>[number]):
+function agentCollectionState(
+  agent: AgentItem,
+  timeZone: string,
+  observed?: AgentObservation,
+  source?: ReturnType<typeof statusSources>[number],
+  setupCheckedAtUtc?: string | null,
+):
   { state: string; action: string; href?: string } {
   if (agent.status !== "active") return { state: t("agents.disabled"), action: EMPTY_VALUE };
-  if (isApplyingCollectionPolicy(agent)) return { state: t("agents.collectionApplying"), action: EMPTY_VALUE };
-  const availability = agentAvailability(observed ?? agent);
+  if (isApplyingCollectionPolicy(agent, observed, setupCheckedAtUtc)) return { state: t("agents.collectionApplying"), action: EMPTY_VALUE };
+  const availability = agentAvailability(agent, observed, setupCheckedAtUtc);
+  if (availability.state === "unknown") return { state: EMPTY_VALUE, action: EMPTY_VALUE };
   if (availability.state === "offline") {
     const state = availability.since ? t("agents.silentSince", { date: formatDateTime(availability.since, timeZone, { withYear: false }) }) : t("agents.notConnected");
     return { state, action: t("systemStatus.action.agent") };
@@ -134,7 +141,13 @@ function agentCollectionState(agent: AgentItem, timeZone: string, observed?: Age
   if (agent.collection_policy && agent.collection_policy.state !== "active") {
     return { state: t("collectionDiagnosis.paused"), action: t("collectionDiagnosis.resume") };
   }
-  const issue = source ? null : collectionDiagnosis(observed ?? agent, timeZone, agent.collection_policy?.interval_seconds);
+  const useObserved = Boolean(observed) && !inventoryProvesNewerHeartbeat(agent, observed, setupCheckedAtUtc);
+  const issue = source ? null : collectionDiagnosis(
+    useObserved ? observed! : agent,
+    timeZone,
+    agent.collection_policy?.interval_seconds,
+    useObserved ? setupCheckedAtUtc : agent.checked_at_utc,
+  );
   if (issue) return issue;
   const count = auditDisabled(agent);
   if (count && !dcAuditFailure(agent)) return { state: pluralKey("agents.auditOffStatus", count), action: t("collectionDiagnosis.auditAction") };
@@ -232,12 +245,13 @@ function AgentsContent() {
   const selected = listed ?? card.data?.items.find((item) => item.id === selectedId);
   const setup = useAgentSetup();
   const health = setup.isError ? null : setup.data?.agent_collection;
+  const setupCheckedAt = health?.checked_at_utc;
   const observations = agentObservations(health);
   const sources = new Map(statusSources(health?.diagnostics ? null : health, setup.data?.domains ?? [], timeZone).map((row) => [row.id, row]));
-  const observed = (agent: AgentItem) => observations.get(agent.host_id || agent.id);
+  const observed = (agent: AgentItem) => agentObservationFor(agent, observations);
   const collectionState = (agent: AgentItem) => {
     const observation = observed(agent);
-    return agentCollectionState(agent, timeZone, observation, sources.get(observation?.id ?? agent.id));
+    return agentCollectionState(agent, timeZone, observation, observation ? sources.get(observation.id) : sources.get(agent.id), setupCheckedAt);
   };
   const counts = agentCounts(health);
   const [probe, setProbe] = useState<{ id: string; previous?: string }>();
@@ -296,7 +310,11 @@ function AgentsContent() {
   const rejections = inventory.data?.pages[0]?.rejected_enrollments ?? [];
   const groups = {
     all: [...items.filter((item) => item.status === "active"), ...rejections],
-    silent: items.filter((item) => item.status === "active" && !isApplyingCollectionPolicy(item) && isSilentAgent(observed(item) ?? item)),
+    silent: items.filter((item) => {
+      if (item.status !== "active") return false;
+      const observation = observed(item);
+      return !isApplyingCollectionPolicy(item, observation, setupCheckedAt) && isSilentAgent(item, observation, setupCheckedAt);
+    }),
     auditOff: items.filter(item => {
       if (item.status !== "active") return false;
       const observation = observed(item);
@@ -307,7 +325,7 @@ function AgentsContent() {
   };
   const pendingFromOlderRead = items.filter((item) => {
     const observation = observed(item);
-    return isApplyingCollectionPolicy(item) && !!observation && isSilentAgent(observation);
+    return isApplyingCollectionPolicy(item, observation, setupCheckedAt) && !!observation && isSilentAgent(observation);
   }).length;
   const columns: TableColumn<InventoryRow>[] = [
     { key: "host_name", label: t("agents.hostName"), render: (row) => "reason" in row ? row.reported_hostname || EMPTY_VALUE : agentHostName(row) },
@@ -336,7 +354,7 @@ function AgentsContent() {
       </span> },
     { key: "windows_audit", label: t("agents.windowsAudit"), render: (agent) => {
       if ("reason" in agent) return EMPTY_VALUE;
-      if (isApplyingCollectionPolicy(agent)) return t("agents.collectionApplying");
+      if (isApplyingCollectionPolicy(agent, observed(agent), setupCheckedAt)) return t("agents.collectionApplying");
       const count = auditDisabled(agent);
       return dcAuditFailure(agent) ?? (count === null ? "—" : count ? t("agents.auditDisabledCount", { count }) : t("agents.auditConfigured"));
     } },
@@ -358,6 +376,9 @@ function AgentsContent() {
     result.policy_revision === selected.policy_revision ? result : undefined;
   const probePending = selected?.rights_probe.pending || action.isPending && action.variables?.kind === "rights-probe" &&
     action.variables.body.agent_id === selectedId;
+  const selectedObserved = selected && observed(selected);
+  const selectedAvailability = selected && agentAvailability(selected, selectedObserved, setupCheckedAt);
+  const selectedApplying = Boolean(selected && isApplyingCollectionPolicy(selected, selectedObserved, setupCheckedAt));
   const selectedState = selected && collectionState(selected);
   const auditRole = selected && computerRole(selected);
   const dcAudit = selected && auditRole === "domain_controller" && agentHasDcAudit(selected);
@@ -502,8 +523,10 @@ function AgentsContent() {
       <Tabs items={tabs} active={activeCardTab} onChange={(tab) => setCardView({ id: selectedId, tab })}><TabList label={agentHostName(selected)}/><TabPanel>
       {activeCardTab === "status" ? <section>
         <FactList facts={[
-          { label: t("agents.connection"), value: t(selected.status !== "active" ? "agents.disabled" :
-            agentAvailability(selected).state === "online" ? "agents.online" : selected.last_seen ? "agents.offline" : "agents.notConnected") },
+          { label: t("agents.connection"), value: selected.status !== "active" ? t("agents.disabled")
+            : selectedAvailability?.state === "unknown" ? EMPTY_VALUE
+            : selectedAvailability?.state === "online" || selectedAvailability?.state === "silent" ? t("agents.online")
+            : selected.last_seen ? t("agents.offline") : t("agents.notConnected") },
           { label: t("agents.version"), value: selected.agent_version || EMPTY_VALUE },
           ...(selected.update ? [{ label: t("agents.updateState"), value: agentUpdateState(selected.update) }] : []),
           { label: t("agents.lastData"), value: selected.last_seen ? date(selected.last_seen) : t("agents.notConnected") },
@@ -520,7 +543,7 @@ function AgentsContent() {
             : probeResult && `${date(probeResult.reported_at)} — ${t(probeResult.status === "allowed" ? "agents.probeAllowed"
               : probeResult.status === "denied" ? "agents.probeDenied" : "agents.probeUnavailable")}`}</span> }] : []),
         ]}/>
-        {isApplyingCollectionPolicy(selected) ? <p role="status">{t("agents.collectionApplying")}</p>
+        {selectedApplying ? <p role="status">{t("agents.collectionApplying")}</p>
           : selectedState && selectedState.action !== EMPTY_VALUE ? <p>{selectedState.state}. {collectionAction(selectedState)}</p> : null}
         {computerRole(selected) === "file_server" ? <a href="/app/report/file-audit.overview?tab=overview">{t("file-audit.screen.overview")}</a> : null}
         {selected.workstation_foreign_machine_count != null && selected.workstation_foreign_machine_count > 0
@@ -535,7 +558,7 @@ function AgentsContent() {
       </section> : null}
       {activeCardTab === "collection" ? <section>
         {showAudit ? <Button onClick={() => setCardView({ id: selectedId, tab: "audit" })}>{t(dcAudit ? "agents.auditPlan.title" : "agents.windowsAudit")}</Button> : null}
-        {isApplyingCollectionPolicy(selected) ? <p role="status">{t("agents.collectionApplying")}</p> : null}
+        {selectedApplying ? <p role="status">{t("agents.collectionApplying")}</p> : null}
         <AgentCollectionControls key={selected.id} agent={selected} busy={action.isPending} timeZone={timeZone}
           save={(body) => action.mutateAsync({ kind: "policy", body })} openPasswordDomain={openPasswordDomain}/>
         {selected.eventlog_diagnostics?.items.length ? <AgentEventlogDiagnostics agent={selected} timeZone={timeZone}/> : null}
@@ -580,7 +603,7 @@ function AgentsContent() {
         {!dcAudit && !auditRole && !npsAudit || auditRole === "domain_controller" && !dcAudit
           ? <p>{t("agents.auditWhy.role.unassigned")}</p> : null}
         {dcAudit || workstationAudit ? <AgentWindowsAuditStatus key={`${selected.id}:${selected.policy_revision}`} agent={selected} change={changePolicy}
-          diagnosticsOnly={Boolean(workstationAudit)} busy={action.isPending} timeZone={timeZone}
+          diagnosticsOnly={Boolean(workstationAudit)} busy={action.isPending} timeZone={timeZone} applying={selectedApplying}
           savedAt={auditSaved?.id === selected.id && !action.isError ? auditSaved.at : undefined}/> : null}
       </section> : null}
       {activeCardTab === "history" ? <AgentHistory key={selected.id} agent={selected} timeZone={timeZone}/> : null}

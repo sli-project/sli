@@ -517,6 +517,21 @@ describe("AppShell", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("computes header agent age from setup checked_at_utc rather than browser clock", async () => {
+    state.access = adminAccess;
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-13T01:00:00Z"));
+    vi.mocked(api.setupStatus).mockResolvedValueOnce({ api_version: "v1", read_only: true,
+      generated_at_utc: "2026-10-13T00:05:00Z", steps: [], sources: [], domains: [], domain_controllers: [],
+      domain_controller_source: null, report_domain: null, collection: null,
+      agent_collection: { state: "current", checked_at_utc: "2026-10-13T00:05:00Z",
+        items: [{ ...fixtureAgent, connection: "online", last_seen: "2026-10-13T00:02:00Z" }], active_agents: 1, current_agents: 1 },
+    });
+    await renderShell();
+    const header = within(screen.getByRole("banner"));
+    const pill = await header.findByRole("button", { name: "Агенты 1/1" });
+    expect(pill.textContent).toContain("3 мин");
+  });
+
   it("exposes the search icon as a visible keyboard submit action", async () => {
     await renderShell();
     const search = screen.getByRole("search");

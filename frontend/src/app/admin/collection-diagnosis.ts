@@ -19,12 +19,13 @@ export function disabledDcSettings(agent: Pick<CollectionReadback, "windows_audi
     row.subcategory !== "domain_root_sacl" && missingAuditSetting(row)) ?? [] : [];
 }
 
-export function collectionDiagnosis(agent: CollectionReadback, timeZone: string, intervalSeconds = 60) {
+export function collectionDiagnosis(agent: CollectionReadback, timeZone: string, intervalSeconds = 60, checkedAtUtc?: string | null) {
   const date = (value: string) => formatDateTime(value, timeZone, { withYear: false });
+  const nowMs = typeof checkedAtUtc === "string" && Number.isFinite(Date.parse(checkedAtUtc)) ? Date.parse(checkedAtUtc) : null;
   const freshness = (intervalSeconds * 6 + 120) * 1000;
-  const error = agent.eventlog_diagnostics?.items
+  const error = nowMs === null ? undefined : agent.eventlog_diagnostics?.items
     .filter((item) => {
-      const age = Date.now() - Date.parse(item.observed_at_utc);
+      const age = nowMs - Date.parse(item.observed_at_utc);
       return item.error && item.policy_revision === agent.applied_policy_revision
         && item.policy_revision === agent.policy_revision && age >= 0 && age <= freshness;
     })

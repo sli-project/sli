@@ -105,6 +105,7 @@ export type AgentItem = {
     reason: "agent_removal_requires_admin" | "agent_removal_unmanaged" | "agent_removal_cleanup_failed" | null;
     connection: "online" | "offline" | "never_seen"; requested_at: string; reported_at: string | null } | null;
   id: string; host_id: string; status: "active" | "disabled" | "replaced"; last_seen: string | null;
+  checked_at_utc?: string;
   last_packet_at?: string | null;
   workstation_foreign_machine_count?: number | null;
   machine_role?: AgentMachineRole | null;
