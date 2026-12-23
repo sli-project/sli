@@ -207,6 +207,7 @@ export function WorkstationThreatsTab({
                             <div className="sli-ws-section-label">{t("workstations.flagship.threats.sample_events")}</div>
                             <div className="sli-ws-sample-list">
                               {sig.sample_events.map((ev) => {
+                                const unsigned = ev.signer?.toLowerCase() === "unsigned";
                                 const resolvedActor =
                                   ev.actor && ev.actor !== "S-1-0-0"
                                     ? ev.actor
@@ -229,8 +230,8 @@ export function WorkstationThreatsTab({
                                         <span className="sli-ws-mono">{resolvedActor}</span>
                                       ) : null}
                                       {ev.signer ? (
-                                        <Badge tone={ev.signer.toLowerCase() === "unsigned" ? "warning" : "neutral"}>
-                                          {t("workstations.flagship.threats.signer_label")}: {ev.signer}
+                                        <Badge tone={unsigned ? "warning" : "neutral"}>
+                                          {t("workstations.flagship.threats.signer_label")}: {unsigned ? t("workstations.flagship.threats.unsigned") : ev.signer}
                                         </Badge>
                                       ) : null}
                                       <span className="sli-ws-mono sli-ws-muted">

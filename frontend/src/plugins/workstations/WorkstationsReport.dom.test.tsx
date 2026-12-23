@@ -82,7 +82,9 @@ const standActivity = (): StationActivity => ({
   logons: [{ account: "USER-ПК\\user", type: "2", last: "2026-11-29T09:10:27+07:00",
     count: 2143, failures: 35, failure_key: "a".repeat(64), sources: ["192.0.2.41"] }],
   devices: [{ class: "AudioEndpoint", name: "Головной телефон (Baseus Bowie 30 Max Hands-Free AG Audio)", first: from, last: to },
-    { class: "HIDClass", name: "USB Input Device", first: from, last: to, count: 5, device_count: 4 }],
+    { class: "HIDClass", name: "USB Input Device", first: from, last: to, count: 5, device_count: 4 },
+    { class: "network", name: "Example adapter", first: from, last: to },
+    { class: "PrintQueue", name: "Example queue", first: from, last: to }],
 });
 let standShaped = false;
 let standHeader = false;
@@ -708,6 +710,34 @@ it.each(["ru", "en"] as const)("uses the real registry for fleet → full statio
   }
 });
 
+it.each(["en", "ru"] as const)("localizes classes in station events and device details (%s)", async locale => {
+  setLocale(locale);
+  const classes = ["network", "PrintQueue", "AudioEndpoint", "HIDClass"];
+  const labels = locale === "ru" ? ["Сетевой адаптер", "Принтер", "Аудио", "Устройство ввода"]
+    : ["Network", "Printer", "Audio", "Input device"];
+  const respond = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, options) => {
+    const response = await respond(input, options);
+    if (!String(input).includes("detail_part=events")) return response;
+    const result = await response.json() as StationDetailResult;
+    result.detail!.events.items = classes.map((device_class, i) => ({
+      ...events[3], id: 410 + i, workstation_event: { device_class, device_name: `Device ${i}` },
+    }));
+    return Response.json(result);
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("link", { name: "WS-WORKSPACE-001" }));
+  await openAllEvents();
+  for (const [i, label] of labels.entries()) {
+    const link = await screen.findByRole("link", { name: new RegExp(`Device ${i}`) });
+    expect(link.closest("tr")?.textContent).toContain(label);
+    fireEvent.click(link);
+    const facts = await screen.findByRole("region", { name: t("workstations.workspace.event_facts") });
+    expect(within(facts).getByText(label)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: t("workstations.workspace.back_events") }));
+  }
+});
+
 it.each(["en", "ru"] as const)("shows the program, parent, account, device and collected command line (%s)", async locale => {
   setLocale(locale); mount();
   const firstStation = await screen.findByRole("link", { name: "WS-WORKSPACE-001" });
@@ -837,6 +867,9 @@ it("shows the grouped AppData launches, named interactive logons, and a scoped f
   expect(within(failures).getAllByRole("row")).toHaveLength(2);
   fireEvent.click(screen.getByRole("tab", { name: /^Устройства/ }));
   const devices = await screen.findByRole("table", { name: "Устройства" });
+  expect(within(devices).getByText("Сетевой адаптер")).toBeTruthy();
+  expect(within(devices).getByText("Принтер")).toBeTruthy();
+  expect(within(devices).getByText("Устройство ввода")).toBeTruthy();
   expect(within(devices).getByText("Аудио")).toBeTruthy();
   expect(within(devices).getAllByText(/Baseus Bowie/)).toHaveLength(1);
   expect(within(devices).getByText("USB Input Device ×4")).toBeTruthy();

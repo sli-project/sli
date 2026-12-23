@@ -20,7 +20,6 @@ internal static class WorkstationControlsReader
         string TitleRu,
         string PowerShellCommand);
 
-    private static readonly int[] DefenderSignalIds = [5001, 5007, 5010, 5012];
     private static readonly SignalSpec[] PromotedSignalSpecs =
     [
         new("boot_config_changed", [4826], "high",
@@ -47,7 +46,7 @@ internal static class WorkstationControlsReader
             "Audited folder access or ACL change",
             "Доступ к контролируемой папке или изменение ACL",
             "Get-AuditPol /subcategory:'File System'"),
-        new("defender_tampered", DefenderSignalIds, "critical",
+        new("defender_tampered", [5001, 5007, 5010, 5012], "critical",
             "Windows Defender protection disabled or modified",
             "Защита Windows Defender отключена или изменена",
             "Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,NISEnabled,IsTamperProtected"),
@@ -64,6 +63,9 @@ internal static class WorkstationControlsReader
             "Установлена новая служба Windows",
             "Get-Service | Where-Object {$_.Status -eq 'Running'} | Select-Object Name,DisplayName,StartType"),
     ];
+
+    private static readonly int[] DefenderSignalIds =
+        PromotedSignalSpecs.Single(spec => spec.Key == "defender_tampered").EventIds;
 
     private static readonly string[] DefenderComponentKeys =
     [
@@ -1220,7 +1222,7 @@ internal static class WorkstationControlsReader
     private static string InferChannel(int kind) => kind switch
     {
         7045 => "System",
-        5001 or 5007 or 5010 or 5012 => WorkstationDefender.Channel,
+        _ when DefenderSignalIds.Contains(kind) => WorkstationDefender.Channel,
         4020 or 4021 => "OAlerts",
         31017 => "Microsoft-Windows-SmbClient/Security",
         _ => "Security",

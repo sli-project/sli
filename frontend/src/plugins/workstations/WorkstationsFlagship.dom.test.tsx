@@ -11,6 +11,7 @@ import * as app from "../../app/App";
 import { localeRuntime, setLocale, t } from "../../i18n";
 import { TimeZoneContext } from "../../shared/time-zone";
 import { chooseOption } from "../../../tests/select-option";
+import { WorkstationHwUsbTab } from "./WorkstationHwUsbTab";
 import { WorkstationsPage } from "./route";
 import { WORKSTATIONS_KEY } from "./model";
 import { neutralizeCsvCell } from "./controls-helpers";
@@ -811,6 +812,94 @@ describe("Workstations Flagship 5-tab workspace", () => {
     const expandButtons = within(fleet).getAllByRole("button", { name: t("workstations.flagship.fleet.expand_row") });
     fireEvent.click(expandButtons[0]);
     expect(within(fleet).getByText(/Get-MpComputerStatus/)).toBeTruthy();
+  });
+
+  it.each(["en", "ru"] as const)("localizes volume states, signature evidence and inventory in %s", async locale => {
+    setLocale(locale);
+    const ru = locale === "ru";
+    controlsState.fleet_posture[0].bitlocker_volumes = [
+      { mount: "C:", bitlocker: "off", system: true },
+      { mount: "D:", bitlocker: "on", system: false },
+      { mount: "E:", bitlocker: "Paused", system: false },
+      { mount: null, bitlocker: null, system: false },
+      { mount: "F:", bitlocker: "", system: false },
+    ];
+    controlsState.fleet_posture[1].bitlocker_volumes = [];
+    const signal = controlsState.promoted_signals[0];
+    signal.sample_events = ["UnSiGnEd", "Microsoft Windows", "OtherStatus", null].map((signer, i) => ({
+      ...signal.sample_events[0], event_id: `sample-${i}`, signer, process_name: `sample-${i}.exe`,
+    }));
+    mount();
+    const fleet = await screen.findByRole("table", { name: t("workstations.overview.stations") });
+    const expand = within(fleet).getAllByRole("button", { name: t("workstations.flagship.fleet.expand_row") });
+    fireEvent.click(expand[0]);
+    const volumes = ru ? "C: Выкл. · D: Вкл." : "C: Off · D: On";
+    expect(within(fleet).getByText(`${volumes} · E: Paused · ? — · F: —`)).toBeTruthy();
+    fireEvent.click(expand[0]);
+    fireEvent.click(expand[1]);
+    expect(within(fleet).getByText(t("workstations.flagship.fleet.bitlocker_kv")).nextElementSibling?.textContent).toBe("—");
+
+    fireEvent.click(screen.getByText(t("workstations.flagship.tab.threats")));
+    const search = screen.getByLabelText(t("workstations.flagship.threats.search_placeholder"));
+    fireEvent.change(search, { target: { value: "unsigned" } });
+    fireEvent.click(screen.getByRole("button", { name: ru ? signal.title_ru : signal.title_en }));
+    const prefix = t("workstations.flagship.threats.signer_label");
+    expect(screen.getByText(`${prefix}: ${ru ? "Без подписи" : "Unsigned"}`).dataset.tone).toBe("warning");
+    expect(screen.getByText(`${prefix}: Microsoft Windows`)).toBeTruthy();
+    expect(screen.getByText(`${prefix}: OtherStatus`).dataset.tone).toBeUndefined();
+    expect(screen.getByText("sample-3.exe").closest(".sli-ws-sample-item")!.textContent).not.toContain(prefix);
+
+    fireEvent.click(screen.getByText(t("workstations.flagship.tab.controls")));
+    const channel = screen.getByText(ru ? "Инвентаризация агента" : "Agent inventory");
+    expect(channel.closest("tr")?.textContent).toContain("2/2");
+    expect(screen.getByText("Security + System")).toBeTruthy();
+  });
+
+  it("searches original and translated USB classes and refreshes labels on locale change", () => {
+    setLocale("en");
+    const usb = controlsState.hardware_usb.usb_events;
+    usb[0].class_name = "PrintQueue";
+    const tab = (searchQuery: string) => (
+      <WorkstationHwUsbTab controls={controlsState} searchQuery={searchQuery} onOpenStationDrawer={vi.fn()} />
+    );
+    const view = render(tab("printqueue"));
+    expect(screen.getByText(/ · Printer · Port_#0001/)).toBeTruthy();
+    setLocale("ru");
+    view.rerender(tab("принтер"));
+    expect(screen.getByText(/ · Принтер · Port_#0001/)).toBeTruthy();
+    view.rerender(tab("no-match"));
+    expect(screen.queryByText("Kingston DataTraveler")).toBeNull();
+  });
+
+  it.each(["en", "ru"] as const)("renders USB classes and preserves device identity in %s", async locale => {
+    setLocale(locale);
+    const labels = locale === "ru"
+      ? ["Сетевой адаптер", "Аудио", "Устройство ввода", "Принтер", "VendorClass"]
+      : ["Network", "Audio", "Input device", "Printer", "VendorClass"];
+    const usb = controlsState.hardware_usb.usb_events;
+    const classes = ["network", "AudioEndpoint", "HIDClass", "PrintQueue", "VendorClass", null];
+    controlsState.hardware_usb.usb_events = classes.map((class_name, i) => ({
+      ...usb[0], event_id: `usb-${i}`, class_name, location: null,
+      device_description: i < 2 ? `Device ${i}` : null, device_id: i < 3 ? `ID-${i}` : null,
+    }));
+    mount();
+    const fleet = await screen.findByRole("table", { name: t("workstations.overview.stations") });
+    fireEvent.click(within(fleet).getByText("IT-WS-014").closest("tr")!);
+    const dialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(dialog.getByRole("tab", { name: /USB/ }));
+    labels.forEach((label, i) => {
+      const name = i < 2 ? `Device ${i}` : i === 2 ? "ID-2" : "USB";
+      expect(dialog.getByText(`· ${label}`).textContent).toBe(`${name} · ${label}`);
+    });
+    expect(dialog.getAllByText("USB").some(el => el.parentElement?.textContent === "USB")).toBe(true);
+    await userEvent.keyboard("{Escape}");
+    fireEvent.click(screen.getByText(t("workstations.flagship.tab.hwusb")));
+    const kind = t("workstations.flagship.hwusb.usb_6423");
+    labels.forEach((label, i) => {
+      const row = screen.getByText(`${kind} · ${label}`).closest("tr")!;
+      expect(within(row).getByText(i < 2 ? `Device ${i}` : i === 2 ? "ID-2" : label)).toBeTruthy();
+    });
+    expect(within(screen.getByText(kind).closest("tr")!).getByText("USB", { selector: "strong" })).toBeTruthy();
   });
 
   it("opens the Right Slide-Over Station Drawer with wide toggle and all 5 inner tabs", async () => {

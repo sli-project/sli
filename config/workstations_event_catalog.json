@@ -51,6 +51,28 @@
       "channel": "Microsoft-Windows-Windows Defender/Operational",
       "stream": "Microsoft-Windows-Windows Defender/Operational",
       "provider_name": "Microsoft-Windows-Windows Defender",
+      "event_id": 5007,
+      "event_key": "5007",
+      "title": "Defender configuration changed",
+      "severity": "info",
+      "base_risk": "info",
+      "noise_class": "signal",
+      "purpose_tier": "important",
+      "category": "protection",
+      "why": "Source-native observation; completeness is not inferred.",
+      "fix": "Check native evidence and collection policy.",
+      "lifecycle": {
+        "raw_payload_days": 90,
+        "record_days": 90,
+        "warm_record_days": 365,
+        "rollup": null
+      }
+    },
+    {
+      "source": "sli.windows.workstations",
+      "channel": "Microsoft-Windows-Windows Defender/Operational",
+      "stream": "Microsoft-Windows-Windows Defender/Operational",
+      "provider_name": "Microsoft-Windows-Windows Defender",
       "event_id": 5010,
       "event_key": "5010",
       "title": "Protection disabled",
