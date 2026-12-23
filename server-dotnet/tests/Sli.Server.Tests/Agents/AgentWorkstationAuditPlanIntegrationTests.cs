@@ -82,13 +82,14 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
         var native = new ObservedWindows();
         var manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "ws-audit"), new PhysicalDurableFiles(), native);
 
-        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false, bool sessions = false, bool firewallPlan = false, bool appControl = false, int clockOffset = 0, bool outlook = false, bool smb = false, bool adminEvents = false)
+        async Task<(AgentPolicy Policy, JsonObject Wire)> CheckIn(bool report, bool supports = true, bool integrity = false, bool defender = false, bool sessions = false, bool firewallPlan = false, bool appControl = false, int clockOffset = 0, bool outlook = false, bool smb = false, bool adminEvents = false, bool groupOff = true)
         {
             await using var tx = await db.BeginTransactionAsync(ct);
             await AgentClientControlService.LockUpdateWavesAsync(db, tx, ct);
             var identity = await identities.AuthenticateAsync(db, tx, certificate, false, ct);
-            var wire = await control.CheckInAsync(db, tx, identity, ct, agentClock: appControl ? DateTimeOffset.UtcNow.AddSeconds(clockOffset) : null, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender, sessions: sessions, firewallPlan: firewallPlan, appControl: appControl, outlookNtlm: outlook, smbClient: smb, adminEvents: adminEvents);
+            var wire = await control.CheckInAsync(db, tx, identity, ct, agentClock: appControl ? DateTimeOffset.UtcNow.AddSeconds(clockOffset) : null, workstationAuditClientV1: supports, hostIntegrity: integrity, defender: defender, sessions: sessions, firewallPlan: firewallPlan, appControl: appControl, outlookNtlm: outlook, smbClient: smb, adminEvents: adminEvents, groupOff: groupOff);
             var policy = AgentPolicy.Parse(wire, id.ToString("D"), catalog);
+            if (!groupOff) policy = policy with { WindowsAuditGroupOff = false };
             if (report)
             {
                 var acknowledgement = policy.Report("active");
@@ -493,6 +494,38 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
             var requirement = Assert.Single(WorkstationAuditPlan.Requirements(group));
             Assert.Equal(1, native.Query([requirement.Guid])[requirement.Guid]);
         }
+        var legacyPolicy = (await CheckIn(true, adminEvents: true, firewallPlan: true, groupOff: false)).Policy;
+        var oldRemoval = Request(legacyPolicy.Revision, []);
+        oldRemoval["remove_groups"] = new JsonArray(WorkstationAuditPlan.Accounts);
+        var oldPlan = await Send(oldRemoval);
+        Assert.False(oldPlan["can_apply"]!.GetValue<bool>());
+        Assert.False(oldPlan["supports_group_removal"]!.GetValue<bool>());
+        Assert.Equal("agent_upgrade", oldPlan["blocking_reason"]!.ToString());
+        oldRemoval["plan_sha256"] = oldPlan["plan_sha256"]!.ToString();
+        var deniedRemoval = await Send(oldRemoval, apply: true, status: HttpStatusCode.Conflict);
+        Assert.Equal("agent_workstation_audit_agent_upgrade", deniedRemoval["error"]!.ToString());
+        var active = (await CheckIn(true, adminEvents: true, firewallPlan: true)).Policy;
+        Assert.Equal(legacyPolicy.Revision, active.Revision);
+        Assert.Empty(active.RemovedAuditGroups);
+        Assert.True(active.WindowsAuditGroupOff);
+        foreach (var group in new[] { WorkstationAuditPlan.Accounts, WorkstationAuditPlan.Services, "scheduled_tasks" })
+        {
+            var removal = Request(active.Revision, []);
+            removal["remove_groups"] = new JsonArray(group);
+            var plan = await Send(removal);
+            Assert.True(plan["supports_group_removal"]!.GetValue<bool>());
+            Assert.True(plan["can_apply"]!.GetValue<bool>());
+            removal["plan_sha256"] = plan["plan_sha256"]!.ToString();
+            await Send(removal, apply: true);
+            manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "ws-audit"), new PhysicalDurableFiles(), native);
+            active = (await CheckIn(true, adminEvents: true, firewallPlan: true)).Policy;
+            Assert.DoesNotContain(group, active.Control.WorkstationAuditGroups!);
+            var guid = Assert.Single(WorkstationAuditPlan.Requirements(group)).Guid;
+            Assert.Equal(0, native.Query([guid])[guid]);
+        }
+        Assert.Empty(active.Control.WorkstationAuditGroups!);
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+            await AgentDcAuditPlanIntegrationTests.CheckPrivateHistory(owner, id, active.Revision, true, ct);
     }
 
     private static async Task<(Guid, X509Certificate2)> EnrollAsync(NpgsqlConnection db, WriteSqlPostgresTests.Certificates certificates,
