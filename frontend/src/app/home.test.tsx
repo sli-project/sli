@@ -617,3 +617,21 @@ it.each(["en", "ru"] as const)("localizes GPO changes on Home in %s", async loca
   const table = (await screen.findByText("Example desktop")).closest("table")!;
   expect(table.textContent).toContain(locale === "ru" ? "Включено → Отключено" : "Enabled → Disabled");
 });
+
+it.each(["en", "ru"] as const)("shows failed replication facts in the report zone on Home in %s", async locale => {
+  setLocale(locale);
+  vi.mocked(shell.useTimeZone).mockReturnValue({ timeZone: "Asia/Bangkok", setTimeZone: vi.fn() });
+  const facts = locale === "ru"
+    ? ["Нет с 21.12, 16:05", "Не выполнялась", "Контроллер не отвечает", "Нет партнёров"]
+    : ["None since 21.12, 16:05", "Never succeeded", "Controller not responding", "No partners"];
+  vi.mocked(api.homePeriod).mockResolvedValue({
+    ...example,
+    weak_spots: { failed: [], items: ["2026-12-21T09:05:00Z", "never", "offline", "empty"].map((actual, i) => ({
+      ...example.weak_spots.items[0], id: `ad.infrastructure:${i}:replication.pair`, label: "Replication", actual,
+    })) },
+  });
+  show();
+  const table = await screen.findByRole("table", { name: t("home.weakSpots") });
+  for (const fact of facts) expect(table.textContent).toContain(fact);
+  expect(table.textContent).not.toMatch(/2026-12-21T|replication\.pair|\b(offline|empty|never)\b/);
+});

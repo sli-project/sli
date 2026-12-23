@@ -99,6 +99,7 @@ public sealed class InteropExportTests : IDisposable
     {
         public Dictionary<string, int> Query(IReadOnlyCollection<string> guids) => guids.ToDictionary(guid => guid, _ => 0);
         public void Set(IReadOnlyDictionary<string, int> changes) => throw new InvalidOperationException();
+        public bool? DomainAuditPolicy() => false;
         public string Ownership() => "ok";
         public bool IsSystem => false;
         public int? CommandLine { get; set; }

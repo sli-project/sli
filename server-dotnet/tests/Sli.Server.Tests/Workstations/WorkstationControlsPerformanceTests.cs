@@ -140,11 +140,28 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
                 Task<JsonObject> Read(string sql) => WorkstationControlsReader.ReadAsync(db, tx, sample, permission,
                     null, "7d", now.AddDays(-7), now, now.AddDays(-14), now, ct, sql);
                 var controls = await Read(WorkstationControlsReader.EventSql);
+                Assert.Equal(8, controls["promoted_signals"]!.AsArray().Single(s => s!.Text("signal_key") == "defender_tampered")!.Number("count"));
                 Assert.Equal(80, controls["hardware_usb"]!["usb_events"]!.AsArray().Count);
+                Assert.True(JsonNode.DeepEquals(await Read(LegacyEventSql()), controls));
+            }
+            // Move the hot twin out of scope, then bring it back while the exception key remains.
+            async Task CheckTwin(int hours)
+            {
+                await Ws.Exec(owner, "update event_hot set time_created_utc=time_created_utc+@p0*interval '1 hour' where event_id=450001", ct, hours);
+                Assert.Equal(true, await Ws.Scalar(owner, "select exists(select from ws_controls_exceptions635 where event_id=450001)", ct));
+                await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
+                await using var tx = await db.BeginTransactionAsync(ct);
+                await Ws.Exec(db, "set local jit=off; set local time zone 'UTC'", ct);
+                Task<JsonObject> Read(string sql) => WorkstationControlsReader.ReadAsync(db, tx, sample, permission,
+                    null, "7d", now.AddDays(-7), now, now.AddDays(-14), now, ct, sql);
+                var controls = await Read(WorkstationControlsReader.EventSql);
+                Assert.Equal(8, controls["promoted_signals"]!.AsArray().Single(s => s!.Text("signal_key") == "defender_tampered")!.Number("count"));
                 Assert.True(JsonNode.DeepEquals(await Read(LegacyEventSql()), controls));
             }
             await AddExceptionsAsync(owner, now.UtcDateTime, ct);
             Assert.Equal(2L, await Ws.Scalar(owner, "select count(*) from ws_controls_exceptions635", ct));
+            await CheckTwin(15);
+            await CheckTwin(-15);
             Assert.Equal(true, await Ws.Scalar(owner, "select exists(select from event_cold_facts where event_id=400001)", ct));
         }
 
@@ -157,7 +174,7 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
             var boundary = new DateTimeOffset(now.UtcDateTime.Date.AddDays(-14), TimeSpan.Zero);
             var scopes = new JsonArray(new JsonObject {
                 ["station_id"] = Agent, ["domain_id"] = domain, ["server_id"] = server.ToString(CultureInfo.InvariantCulture),
-                ["source_id"] = Source
+                ["source_id"] = Source, ["defender_allowed"] = true
             });
             await using var db = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(fixture.Dsn("adlog_user")) { CommandTimeout = 0 }.ConnectionString);
             await db.OpenAsync(ct);
@@ -298,7 +315,7 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
     // Reference scan with independent hot and cold limits per group.
     private static string LegacyEventSql()
     {
-        static string EventQuery(string table, string kindsPredicate, bool cold) => $$"""
+        static string EventQuery(string table, string kindsPredicate, bool cold, bool defender) => $$"""
             select s.station_id, h.event_id, h.time_created_utc, h.event_kind, h.domain_id,
                    h.actor, h.target, h.source, h.method, h.outcome, h.fields
             from scopes s
@@ -309,26 +326,36 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
              and h.method#>>'{$origin,plugin_id}' = 'sli.workstations'
             where {{kindsPredicate}}
               and h.time_created_utc >= @from and h.time_created_utc < @to
-              {{(cold ? "and (h.time_created_utc < @boundary or not exists (select 1 from event_hot hot where hot.event_id = h.event_id and hot.time_created_utc >= @boundary))" : "and h.time_created_utc >= @boundary")}}
+              {{(cold ? "and (h.time_created_utc < @boundary or not exists (select 1 from event_hot hot where hot.event_id = h.event_id and hot.time_created_utc = h.time_created_utc and hot.time_created_utc >= @boundary))" : "and h.time_created_utc >= @boundary")}}
             order by h.time_created_utc desc, h.event_id desc
-            limit 500
+            {{(defender ? "" : "limit 500")}}
             """;
 
         string[] groups = [
             "4624,4625", "4688", "4634", "4778,4779", "5140,5145", "4776", "4660,4663,4670",
             "6416,6419,6420,6421,6422,6424", "6423", "4826", "5038", "4020,4021", "31017",
-            "5001,5007", "4732", "7045"
+            "5001,5007,5010,5012", "4732", "7045"
         ];
         var queries = groups.SelectMany(group =>
         {
             string predicate = $"h.event_kind in ({group})";
-            return new[] { EventQuery("event_hot", predicate, false), EventQuery("event_cold_facts", predicate, true) };
+            bool defender = group.StartsWith("5001", StringComparison.Ordinal);
+            if (defender)
+                predicate += """
+                     and s.defender_allowed
+                     and h.method->>'$channel' = 'Microsoft-Windows-Windows Defender/Operational'
+                     and h.method->>'$provider' = 'Microsoft-Windows-Windows Defender'
+                     and (h.event_kind != 5007 or (
+                         lower(trim(reverse(split_part(reverse(split_part(h.fields->>'NewValue', '=', 1)), '\', 1)))) like 'disable%'
+                         and coalesce(substring(h.fields->>'NewValue' from '=(.*)$'), '') !~* '^\s*[+-]?(0x0+|0+(\.0*)?|\.0+)\s*$'))
+                    """;
+            return new[] { EventQuery("event_hot", predicate, false, defender), EventQuery("event_cold_facts", predicate, true, defender) };
         });
 
         return $$"""
             with scopes as materialized (
                 select * from jsonb_to_recordset(@scopes::jsonb)
-                    as s(station_id text, domain_id bigint, server_id text, source_id text)
+                    as s(station_id text, domain_id bigint, server_id text, source_id text, defender_allowed boolean)
             ), combined as (
                 ({{string.Join(") union all (", queries)}})
             )
@@ -412,6 +439,15 @@ public sealed class WorkstationControlsPerformanceTests(ITestOutputHelper output
                              (4625,51+(@p1<3)::int,410000),(7045,6+(@p1<4)::int,420000),
                              (6416,10,430000),(4698,2+(@p1<6)::int,440000)) k(kind,total,offset_id)
                 cross join lateral generate_series(1,k.total) n;
+                insert into {{table}}(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields,source_sha256)
+                select @p1*1000000+450000+n, @p6::timestamptz + n*interval '1 second',
+                    case when n=1 and @p1%2=0 then 5010 else 5007 end, @p2, 'ws.example.test',
+                    jsonb_build_object('$server_id',@p3,'$channel','Microsoft-Windows-Windows Defender/Operational',
+                        '$provider','Microsoft-Windows-Windows Defender',
+                        '$origin',jsonb_build_object('plugin_id','sli.workstations','source_instance_id',@p4)),
+                    '{}', jsonb_build_object('NewValue',case when n=1 then 'HKLM\DisableRealtimeMonitoring = 0x1'
+                        else 'HKLM\UX Configuration\ToastOrSsoTrigger = 0x1' end), sha256((@p1::text || '-' || n)::bytea)
+                from generate_series(1,502) n;
                 alter table {{table}} owner to adlog_storage_owner;
                 alter table event_hot attach partition {{table}} for values from ('{{lower}} 00:00:00+00') to ('{{upper}} 00:00:00+00');
                 insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,computer,method,outcome,fields,source_sha256)

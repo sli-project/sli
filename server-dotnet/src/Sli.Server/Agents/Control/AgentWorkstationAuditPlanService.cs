@@ -63,7 +63,8 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
             scope.Firewall ? WorkstationJournalAdmission.FirewallEventIds : WorkstationJournalAdmission.SessionEventIds)
             ? WorkstationPolicy.Parse(scope.Config) : null;
         bool supported = agent["rights_probe"]?[AgentWorkstationAuditConsent.CapabilityKey]?.GetValue<bool>() == true;
-        bool removalSupported = agent["windows_audit"]?["windows_audit_v2"]?.GetValue<bool>() == true;
+        bool removalSupported = agent["rights_probe"]?[WindowsAuditManager.GroupOffCapability]?.GetValue<bool>() == true
+            && agent["windows_audit"]?["windows_audit_v2"]?.GetValue<bool>() == true;
         if (remove) supported &= removalSupported;
         bool roleObserved = Enrollment.RoleForProductType(agent["rights_probe"]?["windows_product_type"]?.ToString()) == "workstation";
         var report = agent["windows_audit"] as JsonObject;

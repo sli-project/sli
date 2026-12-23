@@ -124,6 +124,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
     public bool AuthSmbManagement { get; init; }
     public bool OptionalDcLogs { get; init; }
     public bool DcLdapAuditReportV1 { get; init; }
+    public bool WindowsAuditGroupOff { get; init; }
     public bool WindowsAuditV2 { get; init; }
     public string[] RemovedAuditGroups { get; init; } = [];
     public bool DcPatchReportV1 { get; init; }
@@ -246,6 +247,7 @@ public sealed record AgentPolicy(long Revision, CollectionControl Control, JsonA
             HostIntegrityReport = body[HostIntegrityAudit.CapabilityKey] is JsonValue integrityFlag && integrityFlag.TryGetValue<bool>(out var integrity) && integrity,
             NpsAuditReportV1 = supportsNpsAudit, NpsAuditManage = manageNpsAudit,
             DcLdapAuditReportV1 = supportsLdapAudit,
+            WindowsAuditGroupOff = body[WindowsAuditManager.GroupOffCapability]?.GetValueKind() == System.Text.Json.JsonValueKind.True,
             WindowsAuditV2 = body["windows_audit_v2"]?.GetValueKind() == System.Text.Json.JsonValueKind.True,
             RemovedAuditGroups = body["windows_audit_v2"]?.GetValueKind() == System.Text.Json.JsonValueKind.True
                 && body["audit_group_removal"] is JsonArray removed

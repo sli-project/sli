@@ -48,7 +48,7 @@ public static class AgentWindowsAuditReport
         else if (!AgentDiagnosticRules.Keys(o, "windows_audit")) throw Invalid();
         if(!JsonRead.TryInteger(value["policy_revision"],out var revision)||revision<1||revision>agent["policy_revision"]!.GetValue<long>())throw Invalid();
         var requiredKeys=value.Select(p=>p.Key).Where(k=>k is not ("powershell_logging" or "checked_at"
-            or "windows_audit_v2" or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or "dc_patch" or "dc_health" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
+            or "windows_audit_v2" or WindowsAuditManager.GroupOffCapability or "dc_audit_support" or "dc_audit_groups" or "dc_settings" or "dc_patch" or "dc_health" or DcLdapAudit.ReportKey or WorkstationAuditPlan.ReportKey
             or "workstation_audit_gpos" or FirewallAuditPlan.Observation or WorkstationFolderAudit.ReportKey)).ToHashSet(StringComparer.Ordinal);
         string? management=AgentDiagnosticRules.Text(value["management_state"]);
         if(!requiredKeys.SetEquals(["policy_revision","management_state","command_line_enabled","families"])
@@ -58,6 +58,9 @@ public static class AgentWindowsAuditReport
         if (value.ContainsKey("windows_audit_v2") && (!Truthy(value["windows_audit_v2"])
             || value["windows_audit_v2"]?.GetValueKind() != JsonValueKind.True
             || !workstationReport && !AgentDcAuditPlanService.HasSupport(value))) throw Invalid();
+        if (value.ContainsKey(WindowsAuditManager.GroupOffCapability)
+            && (!Truthy(value["windows_audit_v2"]) || value[WindowsAuditManager.GroupOffCapability]?.GetValueKind() != JsonValueKind.True))
+            throw Invalid();
         bool firewallReport = value.ContainsKey(FirewallAuditPlan.Observation);
         bool needsTimestamp = families.ContainsKey("domain_controller") || workstationReport || firewallReport;
         if(needsTimestamp&&(!Iso8601.TryParseUtc(AgentDiagnosticRules.Text(value["checked_at"]),out var checkedAt)||checkedAt>now)

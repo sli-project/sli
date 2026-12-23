@@ -25,7 +25,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         DateTimeOffset? agentClock = null, bool dcAuditClientV1 = false, bool workstationAuditClientV1 = false, bool npsAuditClientV1 = false,
         bool optionalLogs = false, bool dcLdapAuditClientV1 = false, bool dcCertificatesClientV1 = false, bool ntlm = false, bool authSmb = false, bool authSmbManagement = false, bool dpapi = false, bool fileSpn = false, bool hostIntegrity = false, bool defender = false, bool sessions = false, bool firewall = false, bool firewallPlan = false, bool appControl = false, bool outlookNtlm = false, bool smbClient = false, bool workstationSigma = false,
         bool certificateAuthority = false, bool workstationSysmon = false, bool backupKey = false, bool adws = false, bool templates = false,
-        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false, bool adminEvents = false)
+        bool ntlmAudit = false, bool netlogonEvents = false, bool printService = false, bool adminEvents = false, bool groupOff = false)
     {
         var agent=await ReadAsync(db,tx,identity.Id,ct);bool fileHook=true;
         bool workstationAdmitted = await AgentPolicyAssignments.DisableUnavailableAsync(db,tx,agent,ct);
@@ -141,6 +141,7 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
         TrackAuditSupport("dc_ntlm_v1", ntlm);
         TrackAuditSupport(DcAuditPlan.AuthSmbCapability, authSmb);
         TrackAuditSupport(DcAuthSmbSettings.Capability, authSmbManagement && authSmb);
+        TrackAuditSupport(WindowsAuditManager.GroupOffCapability, groupOff);
         TrackAuditSupport(WorkstationAuditPlan.AdminCapability, adminEvents);
         TrackAuditSupport(DcAuditPlan.PrintCapability, printService);
         TrackAuditSupport(DcAuditPlan.AdwsCapability, adws);

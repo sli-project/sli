@@ -11,6 +11,42 @@ public sealed class NpsWindowsAuditTests : IDisposable
     private readonly AuditApi _native = new();
     public void Dispose() => Directory.Delete(_directory, true);
 
+    [Fact]
+    public void Domain_policy_blocks_unlisted_nps_mask()
+    {
+        _native.DomainPolicy = true;
+        Assert.Equal("managed_by_gpo", Run(true, true)!["state"]!.ToString());
+        Assert.Empty(_native.Writes);
+    }
+
+    [Theory]
+    [InlineData(true, "managed_by_gpo")]
+    [InlineData(null, "unknown")]
+    public void Policy_change_before_write_allows_a_later_retry(bool? domain, string expected)
+    {
+        _native.FirstReadClear = true;
+        _native.DomainPolicy = domain;
+        var blocked = Run(true, true)!;
+        Assert.Equal(expected, blocked["state"]!.ToString());
+        Assert.Null(blocked["original_mask"]);
+        Assert.Empty(Directory.EnumerateFiles(_directory));
+        Assert.Empty(_native.Writes);
+        _native.DomainPolicy = false;
+        Assert.Equal("ok", Run(true, true)!["state"]!.ToString());
+        Assert.Equal(3, Assert.Single(_native.Writes));
+    }
+
+    [Fact]
+    public void Unlisted_enabled_mask_retains_its_timestamp_under_domain_policy()
+    {
+        var initial = Run(true, true)!;
+        _native.DomainPolicy = true;
+        var observed = Run(true, false)!;
+        Assert.Equal("ok", observed["state"]!.ToString());
+        Assert.Equal(initial["enabled_at"]!.ToString(), observed["enabled_at"]!.ToString());
+        Assert.Single(_native.Writes);
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
@@ -89,6 +125,14 @@ public sealed class NpsWindowsAuditTests : IDisposable
         public bool IsSystem { get; set; } = true;
         public int? CommandLine { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public string CommandLineOwnership() => throw new NotSupportedException();
+        public bool? DomainPolicy { get; set; } = false;
+        public bool FirstReadClear { get; set; }
+        public bool? DomainAuditPolicy()
+        {
+            if (!FirstReadClear) return DomainPolicy;
+            FirstReadClear = false;
+            return false;
+        }
         public string Ownership() => throw new NotSupportedException();
         public string Ownership(IReadOnlyCollection<string> guids)
         {

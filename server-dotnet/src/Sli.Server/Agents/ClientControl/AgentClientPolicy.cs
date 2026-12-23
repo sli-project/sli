@@ -45,6 +45,7 @@ internal static class AgentClientPolicy
         if (dcAuditClientV1 || workstationAuditClientV1 && workstationAdmitted)
         {
             result["windows_audit_v2"] = true;
+            result[WindowsAuditManager.GroupOffCapability] = true;
             if (dcAuditClientV1 && control["dc_audit_groups"] is JsonArray && dcJournal?["removed"] is JsonArray { Count: > 0 } removed)
                 result["audit_group_removal"] = removed.DeepClone();
             else if (workstationAuditClientV1 && workstationAdmitted && wsRemoved is JsonArray { Count: > 0 }

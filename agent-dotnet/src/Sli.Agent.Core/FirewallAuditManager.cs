@@ -31,11 +31,12 @@ internal sealed class FirewallAuditManager(string directory, IDurableFiles files
             try
             {
                 actual = Read(setting);
-                var owner = Ownership(setting);
+                var owner = Ownership(setting, out bool domainPolicy);
                 bool pending = entries?[name]?["phase"]?.ToString() is not (null or "restored");
                 if (entries is null) state = "unknown";
                 else if (!registrationMatches) state = "registration_changed";
                 else if (owner != "ok") state = owner;
+                else if (domainPolicy) state = Status(actual.Value, setting.Mask) == "ok" ? "ok" : "managed_by_gpo";
                 else if (!Guid.TryParseExact(registration, "D", out var id) || id == Guid.Empty || consent is null)
                     state = pending ? "restore_required" : Status(actual.Value, setting.Mask);
                 else
@@ -99,8 +100,9 @@ internal sealed class FirewallAuditManager(string directory, IDurableFiles files
                 entry["phase"] = transition;
                 Save(saved);
             }
-            var owner = Ownership(requirement);
+            var owner = Ownership(requirement, out bool domainPolicy);
             if (owner != "ok") return owner;
+            if (domainPolicy) return Status(current, requirement.Mask) == "ok" ? "ok" : "managed_by_gpo";
             actual = Read(requirement);
             if (actual != current)
             {
@@ -136,9 +138,16 @@ internal sealed class FirewallAuditManager(string directory, IDurableFiles files
         return mask.Value;
     }
 
-    private string Ownership(AuditRequirement setting)
+    private string Ownership(AuditRequirement setting, out bool domainPolicy)
     {
+        domainPolicy = false;
         if (!api.IsSystem) return "access_denied";
+        if (setting.Name != FirewallAuditPlan.ChannelSetting)
+        {
+            var domain = api.DomainAuditPolicy();
+            if (domain is null) return "unknown";
+            domainPolicy = domain.Value;
+        }
         string owner = setting.Name == FirewallAuditPlan.ChannelSetting ? api.DcSettingOwnership(DcFirewallAudit.Channel) : api.Ownership([setting.Guid]);
         return owner is "ok" or "managed_by_gpo" or "access_denied" or "unavailable" ? owner : "unknown";
     }

@@ -54,7 +54,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         bool remove = removed.Length != 0;
         if (remove && (additions.Length != 0 || body.GetProperty("windows").ValueKind != JsonValueKind.Null)) throw Invalid();
         var requested = remove ? removed : additions;
-        bool canRemove = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true && report?["windows_audit_v2"]?.GetValue<bool>() == true;
+        bool canRemove = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true &&
+            agent["rights_probe"]?[WindowsAuditManager.GroupOffCapability]?.GetValue<bool>() == true && report?["windows_audit_v2"]?.GetValue<bool>() == true;
         if (explicitPlan && (agent["machine_role"]?.ToString() != "domain_controller"
             || AgentDcRoleConfirmation.Waiting(agent) || AgentDcAuditConsent.Suspended(agent)
             || control["state"]?.ToString() != "active"))
@@ -68,7 +69,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         }
         bool ldap = requested.Contains(DcLdapAudit.Group);
         bool supported = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
-        supported &= !explicitPlan || canRemove;
+        supported &= !remove || canRemove;
         supported &= !ldap || agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcKerberosCertificateAudit.Group)
             || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
@@ -132,7 +133,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             && !AgentDcRoleConfirmation.Waiting(agent) && SupportsOptionalLogs(agent)
             && agent["rights_probe"]?[DcAuditPlan.PrintCapability]?.GetValue<bool>() == true;
         var change = Plan(config, control, body.GetProperty("groups"), windows, printService, removed,
-            canRemove);
+            canRemove || remove);
         if (windows.ValueKind == JsonValueKind.Object && windows.TryGetProperty(DcAuditPlan.TemplateConsent, out var templates)
             && templates.ValueKind == JsonValueKind.True && !await CertificateAuthorityControl.SubscribedAsync(db, tx, ct))
             throw new AgentControlException("agent_audit_plan_ca_required", 409);
@@ -426,12 +427,15 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         bool unrestricted = oldIds is null || journal?["unrestricted"]?.GetValue<bool>() == true;
         if (remove)
         {
-            bool hasPrint = oldChannels.Contains(DcCursor.PrintAdmin) && DcAuditPlan.PrintIds.All(originalIds.Contains);
+            bool printChannel = oldChannels.Contains(DcCursor.PrintAdmin);
+            bool hasPrint = printChannel && DcAuditPlan.PrintIds.Any(originalIds.Contains);
+            bool fullPrint = printChannel && DcAuditPlan.PrintIds.All(originalIds.Contains);
             var (keepChannels, keepIds) = CollectionFor(remaining, hasPrint);
             var (dropChannels, dropIds) = CollectionFor(removed, hasPrint);
+            if (printChannel && removed.Contains("processes")) dropChannels.Add(DcCursor.PrintAdmin);
             bool Present(string group)
             {
-                var (channels, ids) = CollectionFor([group], hasPrint);
+                var (channels, ids) = CollectionFor([group], fullPrint);
                 return channels.IsSubsetOf(oldChannels) && ids.IsSubsetOf(originalIds);
             }
             if (removed.Except(previousGroups).Any(group => !track || !Present(group))) throw Invalid();
@@ -441,7 +445,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             var accountedIds = dropIds.Union(keepIds).ToHashSet();
             foreach (var other in DcAuditPlan.Groups.Keys.Except(removed).Except(remaining))
             {
-                var (channels, ids) = CollectionFor([other], hasPrint);
+                var (channels, ids) = CollectionFor([other], fullPrint);
                 if (!channels.IsSubsetOf(oldChannels) || !ids.IsSubsetOf(originalIds)
                     || channels.IsSubsetOf(accountedChannels) && ids.IsSubsetOf(accountedIds)) continue;
                 keepChannels.UnionWith(channels);

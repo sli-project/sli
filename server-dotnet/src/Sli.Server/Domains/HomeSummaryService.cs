@@ -101,7 +101,7 @@ public sealed class HomeSummaryService(IHomeSummaryAccess access, IDomainReposit
                 data = report.RequiresDomain && query.Domain is null ? HomeSummaryReaders.Result("not_collected", reason: "domain_required")
                     : await Safe(() => report.Reader is not null ? report.Reader(reads, ids, query, ct) : report.Key switch
                 {
-                    "security.problems" => reads.Problems(ids, query, ct, report.Fields(ids, "identity_basic"), report.Fields(ids, "technical")), "ad.infrastructure" => reads.Directory(ids, query, ct),
+                    "security.problems" => reads.Problems(ids, query, ct, report.Fields(ids, "identity_basic"), report.Fields(ids, "technical")), "ad.infrastructure" => HomeDirectoryControls.Read(ad, report, ids, query, new(), ct),
                     _ => new HomeComputerReader(reads).Read(ids, query, ct)
                 }, ct);
                 data["scope"] = Scope(ids);

@@ -5,7 +5,7 @@ namespace Sli.Agent.Core;
 
 // Separate from the legacy audit backup. Missing DWORD and explicit zero must
 // remain distinct on restoration. Channels have a boolean native value.
-internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWindowsAuditApi api, Lazy<Guid[]> inventory, DateTimeOffset? observedAt = null)
+internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWindowsAuditApi api, Lazy<Guid[]> inventory, DateTimeOffset? observedAt = null, bool reportRemoved = false)
 {
     private static int NativeCode(Exception error)
     {
@@ -237,7 +237,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
                     NativeCode(error));
             }
             if ((enableKeys || ownsKeys) && status is not ("ok" or "restored")) blocked = true;
-            if (inspectKeys || observedAt.HasValue && ownsKeys && status is not ("ok" or "restored"))
+            if (inspectKeys || reportRemoved && ownsKeys && status is not ("ok" or "restored"))
             {
                 var row = keyRow;
                 row["state"] = status;
@@ -275,7 +275,7 @@ internal sealed class DcAuditSettings(string directory, IDurableFiles files, IWi
             if ((enableTemplates || ownsTemplates) && status is not ("ok" or "restored")) blocked = true;
             row["state"] = status;
             row["enabled"] = present;
-            if (inspectTemplates || observedAt.HasValue && ownsTemplates && status is not ("ok" or "restored")) rows.Add(row);
+            if (inspectTemplates || reportRemoved && ownsTemplates && status is not ("ok" or "restored")) rows.Add(row);
         }
         (api as IBackupKeyAuditDiagnostics)?.RecordBackupKeyError(directoryErrors.Count == 0 ? null
             : "Windows audit read-back failed. " + string.Join(" ", directoryErrors));
