@@ -168,15 +168,16 @@ export function sortWinningLinks(rows: LinkRow[]) {
       const bEnforced = b.enforced === true;
       if (aEnforced !== bEnforced) return aEnforced ? -1 : 1;
       if (aEnforced) {
-        // Outermost ancestor (smallest path depth) wins among enforced links.
-        const depth = linkPathDepth(a) - linkPathDepth(b);
+        // Server writes paths from link anchor to target OU:
+        // longer path = outermost ancestor, which wins among enforced links.
+        const depth = linkPathDepth(b) - linkPathDepth(a);
         if (depth !== 0) return depth;
       } else {
-        // Closest/direct scope wins among non-enforced links.
+        // Direct link wins; among inherited links, shorter path = closest parent OU wins.
         const aDirect = a.inherited !== true;
         const bDirect = b.inherited !== true;
         if (aDirect !== bDirect) return aDirect ? -1 : 1;
-        const depth = linkPathDepth(b) - linkPathDepth(a);
+        const depth = linkPathDepth(a) - linkPathDepth(b);
         if (depth !== 0) return depth;
       }
     }
