@@ -186,7 +186,9 @@ it("keeps the home journal link hidden when evidence is unavailable", async () =
 });
 
 it("filters the queue from the bar and removes the filter with the chip", async () => {
-  show();
+  show(period + "&rule_code=semantic.qw.file-ransom&file_check=write", undefined, {
+    ...definition, params: [...definition.params, { key: "rule_code", kind: "text", label: "Rule" }, { key: "file_check", kind: "text", label: "File check" }],
+  });
   const bar = await screen.findByRole("button", { name: "Chart bar" });
   const other = screen.getByRole("button", { name: "Second chart bar" });
   const fullOpacity = other.style.opacity;
@@ -196,6 +198,8 @@ it("filters the queue from the bar and removes the filter with the chip", async 
   expect(Number(other.style.opacity)).toBeLessThan(1);
   expect(bar.style.opacity).toBe(fullOpacity);
   const search = new URLSearchParams(window.location.search);
+  expect(search.has("rule_code")).toBe(false);
+  expect(search.has("file_check")).toBe(false);
   expect(search.get("activity_from")).toBe(trend.from);
   expect(search.get("activity_to")).toBe(trend.items[1].at);
   await waitFor(() => expect(vi.mocked(api.reportV2Data).mock.calls.at(-1)?.[1].get("activity_from")).toBe(trend.from));

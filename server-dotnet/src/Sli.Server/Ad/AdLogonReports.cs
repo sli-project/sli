@@ -68,7 +68,7 @@ internal static class AdLogonReports
         """;
 
     // Keep account extraction above the storage filters and evaluate it once per candidate.
-    private static readonly string Matching = $$"""
+    private const string Candidates = """
         , candidates as (
             select e.event_id,e.time_created_utc,e.first_seen_utc,e.entity_id,e.server_id::bigint as source_server_id,
                    e.domain_id,e.method->>'$channel' as channel,e.event_count,e.grouping_key,
@@ -86,22 +86,43 @@ internal static class AdLogonReports
                    e.logon_type,e.aliases,e.source,e.fields,e.method
             from bound e
             offset 0
-        ), logons as (
-            select e.event_id,e.time_created_utc,e.first_seen_utc,e.entity_id,e.source_server_id,
-                   e.domain_id,e.channel,e.event_count,e.grouping_key,e.user_display_name,
+        )
+        """;
+
+    // Filter repeated accounts once per station. Raw tokens retain their event keys for pairing.
+    private const string StationCandidates = """
+        , station_candidates as (
+            select entity_id,source_server_id,account,account_domain,user_display_name,logon_type,
+                   case when fields->>'TargetLogonId' is not null then event_id end as event_id,
+                   max(time_created_utc) as time_created_utc,sum(event_count)::bigint as event_count,
+                   any_value(fields) as fields
+            from candidates
+            group by entity_id,source_server_id,account,account_domain,user_display_name,logon_type,
+                     case when fields->>'TargetLogonId' is not null then event_id end,
+                     case when fields->>'TargetLogonId' is not null then time_created_utc end
+        )
+        """;
+
+    private static string Matching(bool stations) => $$"""
+        , logons as (
+            select e.event_id,e.time_created_utc,e.entity_id,e.source_server_id,e.event_count,e.user_display_name,
                    coalesce(principal.qualifier || chr(92) || e.account, e.account) as user_name,
                    e.logon_type,
-                   coalesce(nullif(concat_ws(' / ',
-                       case when lower(rtrim(e.workstation,'.') collate pg_catalog.pg_unicode_fast)=any(e.aliases)
-                            then null else e.workstation end, e.address), ''), e.source) as source,
                    ($7 or e.logon_type in ('2', '7', '10', '11')
                        and right(e.account, 1)<>'$'
                        and lower(split_part(e.account, chr(92), -1)) not in
                            ('system', 'local service', 'network service', 'anonymous', 'anonymous logon')
                        and lower(split_part(coalesce(principal.qualifier,e.account), chr(92), 1)) not in
                            ('virtual users', 'window manager', 'font driver host')) as included,
-                   {{StationLogonPairs.Fields("e", "coalesce(principal.qualifier || chr(92) || e.account, e.account)")}}
-            from candidates e
+                   {{(stations ? """
+                   e.fields->>'TargetLogonId' as target_logon_id,e.fields->>'TargetLinkedLogonId' as linked_logon_id
+                   """ : """
+                   e.first_seen_utc,e.domain_id,e.channel,e.grouping_key,
+                   coalesce(nullif(concat_ws(' / ',
+                       case when lower(rtrim(e.workstation,'.') collate pg_catalog.pg_unicode_fast)=any(e.aliases)
+                            then null else e.workstation end, e.address), ''), e.source) as source,
+                   """ + StationLogonPairs.Fields("e", "coalesce(principal.qualifier || chr(92) || e.account, e.account)"))}}
+            from {{(stations ? "station_candidates" : "candidates")}} e
             cross join lateral (
                 select case when strpos(e.account,chr(92))=0 and strpos(e.account,'@')=0 then e.account_domain end as qualifier
             ) principal
@@ -114,7 +135,7 @@ internal static class AdLogonReports
         )
         """;
 
-    internal static readonly string StoredMatching = StoredScope + Matching;
+    internal static readonly string StoredMatching = StoredScope + Candidates + Matching(false);
 
     private const string DetailPairs = """
         , pair_entries as not materialized (
@@ -125,7 +146,7 @@ internal static class AdLogonReports
         """ + StationLogonPairs.FromEntries;
 
     // Presence and matched counts come from the same scan of each station's journal.
-    private static readonly string StoredStations = StoredMatching + """
+    private static readonly string StoredStations = StoredScope + Candidates + StationCandidates + Matching(true) + """
         , counted as materialized (
             select entity_id,source_server_id,time_created_utc,event_count,event_id,matches,
                    target_logon_id,linked_logon_id,logon_type,

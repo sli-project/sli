@@ -866,11 +866,26 @@ public sealed partial class ProblemQueuePagingTests
         await PostCollectionPostgres.Sql(db, $$"""
             insert into servers(id,domain_id,hostname,fqdn,role)
                 select 1,id,'dc01','dc01.example.test','domain_controller' from domains where fqdn='example.test';
+            insert into semantic_risk_policies(policy_id,policy_version,source_kind,lifecycle_status,definition_json,definition_sha256)
+            values('synthetic-paging',1,'control_health','disabled','{}',sha256('{}'::bytea));
+            """, ct);
+        await SeedFindings(db, ct, 1, 214, pendingFinding);
+        await PostCollectionPostgres.Sql(db, """
+            insert into semantic_suppressions(semantic_type,domain_id,scope_kind,scope_value,reason,expires_at,created_by)
+            select 'synthetic-rule',id,'subject_sid','S-1-5-21-100000001-200000002-300000003-9999','Synthetic suppression',now()+interval '1 day','synthetic-user' from domains where fqdn='example.test';
+            insert into semantic_suppressions(semantic_type,scope_kind,scope_value,kind,finding_id,reason,responsible_user_id,expires_at,created_by)
+            select 'synthetic-rule','finding','214','risk_acceptance',214,'Synthetic accepted risk',id,now()+interval '1 day','synthetic-user' from auth_users where username='platform-owner';
+            """, ct);
+    }
+
+    private static async Task SeedFindings(NpgsqlConnection db, CancellationToken ct, int firstId, int lastId, int? pendingFinding = null)
+    {
+        await PostCollectionPostgres.Sql(db, $$"""
             insert into findings(id,fingerprint,rule_code,title,status,severity,source,actor,target,evidence_count,first_seen_utc,last_seen_utc)
             select n,'semantic:'||encode(sha256(('finding-'||n)::bytea),'hex'),'synthetic-rule','Synthetic finding',
                 case n when 208 then 'active' when 209 then 'review' when 212 then 'closed' else 'new' end,'high','semantic-production',
                 'synthetic-actor',case when n<=149 or n>=210 then 'synthetic-object' else 'object-'||n end,1,now()::text,now()::text
-            from generate_series(1,214) n;
+            from generate_series({{firstId}},{{lastId}}) n;
             -- 210 is unpublished; 211 has no witness proving access to this domain;
             -- 212 is closed; 213 is suppressed; 214 has an active risk acceptance.
             insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields,source_sha256,evidence_role)
@@ -880,27 +895,21 @@ public sealed partial class ProblemQueuePagingTests
                     '$principals',jsonb_build_object('SubjectUserSid',case when n=213 then 'S-1-5-21-100000001-200000002-300000003-9999'
                         else 'S-1-5-21-100000001-200000002-300000003-1101' end)),
                 '{}','{}',sha256(n::text::bytea),'semantic_scenario'
-            from generate_series(1,214) n cross join domains d where n<>211 and d.fqdn='example.test';
+            from generate_series({{firstId}},{{lastId}}) n cross join domains d where n<>211 and d.fqdn='example.test';
             insert into semantic_security_scenarios(scenario_id,scenario_kind,result_class,identity_key,scenario_key,partition_key,strict_keys_json,merge_window_seconds,title,explanation,first_seen_utc,last_seen_utc,risk_class)
-            select md5('scenario-'||n)::uuid,'synthetic','control_gap',sha256(('identity-'||n)::bytea),sha256(('scenario-'||n)::bytea),'synthetic','{}',300,'Synthetic scenario','Synthetic paging',now(),now(),'low' from generate_series(1,214) n;
-            insert into semantic_risk_policies(policy_id,policy_version,source_kind,lifecycle_status,definition_json,definition_sha256)
-            values('synthetic-paging',1,'control_health','disabled','{}',sha256('{}'::bytea));
+            select md5('scenario-'||n)::uuid,'synthetic','control_gap',sha256(('identity-'||n)::bytea),sha256(('scenario-'||n)::bytea),'synthetic','{}',300,'Synthetic scenario','Synthetic paging',now(),now(),'low' from generate_series({{firstId}},{{lastId}}) n;
             insert into semantic_control_health_observations(observation_id,observation_key,control_id,partition_key,coverage_status,reason,observed_at_utc,source_reference)
-            select md5('observation-'||n)::uuid,sha256(('observation-'||n)::bytea),'synthetic','synthetic','unknown','Synthetic paging',now(),'synthetic-'||n from generate_series(1,214) n;
+            select md5('observation-'||n)::uuid,sha256(('observation-'||n)::bytea),'synthetic','synthetic','unknown','Synthetic paging',now(),'synthetic-'||n from generate_series({{firstId}},{{lastId}}) n;
             insert into semantic_risk_evaluation_jobs(job_id,policy_id,policy_version,source_kind,control_health_id,source_reference,evaluation_mode,idempotency_key,evaluation_status,completed_at)
-            select md5('job-'||n)::uuid,'synthetic-paging',1,'control_health',md5('observation-'||n)::uuid,(md5('observation-'||n)::uuid)::text,'enabled',sha256(('job-'||n)::bytea),'completed',now() from generate_series(1,214) n;
+            select md5('job-'||n)::uuid,'synthetic-paging',1,'control_health',md5('observation-'||n)::uuid,(md5('observation-'||n)::uuid)::text,'enabled',sha256(('job-'||n)::bytea),'completed',now() from generate_series({{firstId}},{{lastId}}) n;
             insert into semantic_risk_evaluation_results(job_id,scenario_id,evaluation_mode,risk_class,raw_score,display_score,hard_critical,confidence,confidence_score,coverage_status,evaluation_ms)
-            select md5('job-'||n)::uuid,md5('scenario-'||n)::uuid,'enabled','low',1,1,false,'low',1,'unknown',1 from generate_series(1,214) n;
+            select md5('job-'||n)::uuid,md5('scenario-'||n)::uuid,'enabled','low',1,1,false,'low',1,'unknown',1 from generate_series({{firstId}},{{lastId}}) n;
             insert into semantic_finding_publications(scenario_id,finding_id,first_job_id,finding_fingerprint,published_evidence_count)
-            select md5('scenario-'||n)::uuid,n,md5('job-'||n)::uuid,'semantic:'||encode(sha256(('finding-'||n)::bytea),'hex'),1 from generate_series(1,214) n where n<>210 and n<>{{pendingFinding ?? 0}};
-            insert into semantic_suppressions(semantic_type,domain_id,scope_kind,scope_value,reason,expires_at,created_by)
-            select 'synthetic-rule',id,'subject_sid','S-1-5-21-100000001-200000002-300000003-9999','Synthetic suppression',now()+interval '1 day','synthetic-user' from domains where fqdn='example.test';
-            insert into semantic_suppressions(semantic_type,scope_kind,scope_value,kind,finding_id,reason,responsible_user_id,expires_at,created_by)
-            select 'synthetic-rule','finding','214','risk_acceptance',214,'Synthetic accepted risk',id,now()+interval '1 day','synthetic-user' from auth_users where username='platform-owner';
+            select md5('scenario-'||n)::uuid,n,md5('job-'||n)::uuid,'semantic:'||encode(sha256(('finding-'||n)::bytea),'hex'),1 from generate_series({{firstId}},{{lastId}}) n where n<>210 and n<>{{pendingFinding ?? 0}};
             """, ct);
     }
 
-    sealed class ReaderConnections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
+    internal sealed class ReaderConnections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
     {
         public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");
     }

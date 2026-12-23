@@ -5135,6 +5135,14 @@
         ]
       },
       {
+        "key": "file_check",
+        "label": "File check",
+        "kind": "text",
+        "hidden": true,
+        "field_categories": [],
+        "max_length": 6
+      },
+      {
         "key": "rule_code",
         "label": "Правило",
         "kind": "text",
