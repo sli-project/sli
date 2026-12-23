@@ -894,6 +894,7 @@
   "reports.v2.security.problems.params.risk.options.all": "All decisions",
   "reports.v2.security.problems.columns.risk_acceptance.label": "Snooze",
   "reports.v2.security.problems.presets.{\"risk\":\"accepted\"}": "Snoozed",
+  "reports.v2.security.problems.params.file_check.label": "File check",
   "reports.v2.security.problems.params.rule_code.label": "Rule",
   "reports.v2.security.problems.params.page.label": "Page",
   "reports.v2.security.problems.params.created_from.label": "Created from (UTC)",

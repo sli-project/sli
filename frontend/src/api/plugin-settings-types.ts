@@ -23,10 +23,12 @@ export type SettingsSchema = {
   "x-core-settings"?: string[];
 };
 
+export type ProblemSelector = { rule_code: string; file_check?: "write" | "delete" | null };
+
 export type PluginSettings = {
   plugin_id: string;
   schema: SettingsSchema;
   values: Record<string, unknown>;
   sources: Record<string, string>;
-  rules?: Array<{ rule_id: string; name: string; settings: string[]; core_settings: string[] }>;
+  rules?: Array<{ rule_id: string; name: string; settings: string[]; core_settings: string[]; problem?: ProblemSelector | null }>;
 };

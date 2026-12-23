@@ -54,14 +54,18 @@ function AdminPlaceholderPage({ entry }: { entry: NavigationEntryDto }) {
   return <section className="sli-ds-report"><PageHeader title={title}/>{content}</section>;
 }
 
+function UnknownPage() {
+  return <section className="sli-ds-report">
+    <PageHeader title={t("shell.pageNotFound")}/>
+    <Link to="/">{t("shell.nav.problems")}</Link>
+  </section>;
+}
+
 export function createAdminPlaceholderRoutes(parent: AnyRootRoute) {
   const routes = adminPlaceholderEntries.map((entry) => createRoute({
     getParentRoute: () => parent, path: entry.path, component: () => <AdminPlaceholderPage entry={entry}/>,
   }));
-  return [...routes, createRoute({
-    getParentRoute: () => parent, path: "/admin/$", component: () => <section className="sli-ds-report">
-      <PageHeader title={t("shell.pageNotFound")}/>
-      <Link to="/">{t("shell.nav.problems")}</Link>
-    </section>,
-  })];
+  return [...routes, ...["/admin/$", "/$"].map((path) => createRoute({
+    getParentRoute: () => parent, path, component: UnknownPage,
+  }))];
 }
