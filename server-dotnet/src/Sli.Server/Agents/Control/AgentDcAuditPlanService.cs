@@ -10,11 +10,10 @@ namespace Sli.Server.Agents.Control;
 
 internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assignments, IAgentControlAudit audit)
 {
-    internal const string JournalKey = "dc_audit_collection_journal";
     internal const string AdwsThreshold = "adws_burst_threshold";
     internal const string PreviewPath = "/api/v1/admin/agents/audit-plan";
     internal const string ApplyPath = PreviewPath + "/apply";
-    internal static bool IsPlanKey(string key) => key is JournalKey or AdwsThreshold or "dc_audit_groups" or "dc_audit_managed_event_channels" or AgentDcAuditConsent.RegistrationKey || OptionalPlanFlags.Contains(key);
+    internal static bool IsPlanKey(string key) => key is AdwsThreshold or "dc_audit_groups" or "dc_audit_managed_event_channels" or AgentDcAuditConsent.RegistrationKey || OptionalPlanFlags.Contains(key);
     internal static readonly object Options = DcAuditPlan.Groups.Select(item => new
     {
         group = item.Key, managed_event_channels = DcAuditPlan.IsCollectionOnly(item.Key) ? []
@@ -24,12 +23,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
     internal async Task<JsonElement> ExecuteAsync(NpgsqlConnection db, NpgsqlTransaction tx, JsonElement body,
         string actor, bool apply, CancellationToken ct)
     {
-        var keys = new HashSet<string> { "agent_id", "expected_revision", "groups", "windows" };
-        if (apply) keys.Add("plan_sha256");
-        bool explicitPlan = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("remove_groups", out _);
-        if (explicitPlan) keys.Add("remove_groups");
-        if (body.ValueKind != JsonValueKind.Object || body.EnumerateObject().Count() != keys.Count
-            || !keys.SetEquals(body.EnumerateObject().Select(item => item.Name))
+        if (body.ValueKind != JsonValueKind.Object || body.EnumerateObject().Count() != (apply ? 5 : 4) || !body.EnumerateObject().Select(item => item.Name).ToHashSet()
+            .SetEquals(apply ? ["agent_id", "expected_revision", "groups", "windows", "plan_sha256"] : ["agent_id", "expected_revision", "groups", "windows"])
             || body.GetProperty("expected_revision").ValueKind != JsonValueKind.Number
             || !body.GetProperty("expected_revision").TryGetInt64(out long expected) || expected < 1)
             throw Invalid();
@@ -49,16 +44,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             throw new AgentControlException("agent_audit_plan_dc_required", 409);
         var report = agent["windows_audit"] as JsonObject;
         var control = AgentDcAuditConsent.Effective(agent);
-        var additions = ReadGroups(body.GetProperty("groups"));
-        string[] removed = explicitPlan ? ReadGroups(body.GetProperty("remove_groups")) : [];
-        bool remove = removed.Length != 0;
-        if (remove && (additions.Length != 0 || body.GetProperty("windows").ValueKind != JsonValueKind.Null)) throw Invalid();
-        var requested = remove ? removed : additions;
-        bool canRemove = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true && report?["windows_audit_v2"]?.GetValue<bool>() == true;
-        if (explicitPlan && (agent["machine_role"]?.ToString() != "domain_controller"
-            || AgentDcRoleConfirmation.Waiting(agent) || AgentDcAuditConsent.Suspended(agent)
-            || control["state"]?.ToString() != "active"))
-            throw new AgentControlException("agent_audit_plan_agent_check_pending", 409);
+        var requested = ReadGroups(body.GetProperty("groups"));
         if (requested.Any(AgentDcRoleConfirmation.RequiresRole))
         {
             if (agent["machine_role"]?.ToString() != "domain_controller")
@@ -68,7 +54,6 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         }
         bool ldap = requested.Contains(DcLdapAudit.Group);
         bool supported = agent["rights_probe"]?["dc_audit_client_v1"]?.GetValue<bool>() == true;
-        supported &= !explicitPlan || canRemove;
         supported &= !ldap || agent["rights_probe"]?["dc_ldap_audit_client_v1"]?.GetValue<bool>() == true;
         supported &= !requested.Contains(DcKerberosCertificateAudit.Group)
             || agent["rights_probe"]?[DcKerberosCertificateAudit.CapabilityKey]?.GetValue<bool>() == true;
@@ -106,7 +91,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 && (!SupportsAuthSmbManagement(agent) || DcAuthSmbSettings.ReportNames.All(settings.Contains));
         }
         bool unavailable = false;
-        if (!remove && current && optional.Length != 0)
+        if (current && optional.Length != 0)
         {
             var observations = (report?["dc_settings"] as JsonArray ?? []).OfType<JsonObject>();
             bool Observed(string name, Func<JsonObject, bool> valid) =>
@@ -131,32 +116,23 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         bool printService = requested.Contains("processes") && agent["machine_role"]?.ToString() == "domain_controller"
             && !AgentDcRoleConfirmation.Waiting(agent) && SupportsOptionalLogs(agent)
             && agent["rights_probe"]?[DcAuditPlan.PrintCapability]?.GetValue<bool>() == true;
-        var change = Plan(config, control, body.GetProperty("groups"), windows, printService, removed,
-            canRemove);
+        var change = Plan(config, control, body.GetProperty("groups"), windows, printService);
         if (windows.ValueKind == JsonValueKind.Object && windows.TryGetProperty(DcAuditPlan.TemplateConsent, out var templates)
             && templates.ValueKind == JsonValueKind.True && !await CertificateAuthorityControl.SubscribedAsync(db, tx, ct))
             throw new AgentControlException("agent_audit_plan_ca_required", 409);
         var plannedPolicy = control.DeepClone().AsObject();
         foreach (var (key, value) in change.Policy) plannedPolicy[key] = value?.DeepClone();
-        var tasks = ObserveTasks(change.Groups, current ? report : null, remove ? control : plannedPolicy);
+        var tasks = ObserveTasks(change.Groups, current ? report : null, plannedPolicy);
         var definition = new JsonObject
         {
             ["agent_id"] = id.ToString("D"), ["policy_revision"] = expected,
             ["groups"] = JsonSerializer.SerializeToNode(change.Groups), ["collection"] = change.Collection.DeepClone(),
             ["windows"] = change.Windows.DeepClone(),
         };
-        if (explicitPlan)
-        {
-            definition["remove_groups"] = JsonSerializer.SerializeToNode(removed);
-            definition["resulting_groups"] = (change.Policy[JournalKey]?["groups"] ?? control[JournalKey]?["groups"]
-                ?? control["dc_audit_groups"])?.DeepClone() ?? new JsonArray();
-            definition["role"] = agent["machine_role"]?.DeepClone();
-        }
         string digest = PlanDigest(definition, tasks);
         if (!apply)
         {
             definition["plan_sha256"] = digest;
-            definition["supports_group_removal"] = canRemove && current;
             definition["can_apply"] = ready && change.HasChanges;
             definition["requires_agent_update"] = !supported;
             definition["awaiting_current_report"] = supported && !ready && !unavailable;
@@ -190,7 +166,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 await CertificateAuthorityControl.AdvanceTemplateSubscriptionAsync(db, tx, agent, revision, ct);
         }
         await audit.AppendAsync(db, tx, "policy_update", actor, id.ToString("D"),
-            new { revision, base_revision = expected, kind = "windows_audit_plan", groups = change.Groups, remove_groups = removed, plan_sha256 = digest,
+            new { revision, base_revision = expected, kind = "windows_audit_plan", groups = change.Groups, plan_sha256 = digest,
                 collection = change.Collection, windows = change.Windows }, ct);
         return JsonSerializer.SerializeToElement(new { agent_id = id, policy_revision = revision, status = "saved" });
     }
@@ -359,18 +335,10 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         return AgentAdDcValidator.NormalizePolicy(updated, false);
     }
 
-    internal static PlanChange Plan(JsonObject config, JsonObject control, JsonElement groupInput, JsonElement windows, bool printService = false,
-        string[]? removed = null, bool track = false)
+    internal static PlanChange Plan(JsonObject config, JsonObject control, JsonElement groupInput, JsonElement windows, bool printService = false)
     {
         var groups = ReadGroups(groupInput);
-        removed ??= [];
-        bool remove = removed.Length > 0;
-        if (remove ? groups.Length != 0 || windows.ValueKind != JsonValueKind.Null : groups.Length == 0) throw Invalid();
-        var journal = control[JournalKey] as JsonObject;
-        string[] managed = control["dc_audit_groups"] is JsonArray selected ? ReadGroups(AgentControlJson.Element(selected)) : [];
-        var recorded = journal?["groups"]?.Deserialize<string[]>() ?? [];
-        var inherited = (journal?["inherited"]?.Deserialize<string[]>() ?? []).Union(managed.Except(recorded)).ToHashSet();
-        var previousGroups = recorded.Union(managed).ToArray();
+        if (groups.Length == 0) throw Invalid();
         bool adws = groups.Contains(DcAuditPlan.Adws);
         bool hasConsent = windows.ValueKind == JsonValueKind.Object && windows.TryGetProperty(DcAuditPlan.AdwsConsent, out _);
         if (adws != hasConsent) throw Invalid();
@@ -412,55 +380,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             : newChannels.Except(oldChannels).Any(name => !DcCursor.AuthSmbLog(name)) || groupIds.Overlaps(DcAuditPlan.ExplicitEventIds)
                 ? DefaultIds(catalog, oldChannels).Union(groupIds).ToHashSet() : null;
         if (revokeAdws) newIds?.Remove(5156);
-        // Track only additions, never infer ownership of a legacy or manual subscription.
-        var remaining = previousGroups.Union(collect).Except(removed).Where(group => !revokeAdws || group != DcAuditPlan.Adws).ToArray();
-        var ownedChannels = (journal?["channels"]?.Deserialize<string[]>() ?? []).Intersect(oldChannels)
-            .Union(newChannels.Except(oldChannels)).ToHashSet();
-        var originalIds = oldIds ?? DefaultIds(catalog, oldChannels).ToHashSet();
-        var ownedIds = (journal?["ids"]?.Deserialize<int[]>() ?? []).Intersect(originalIds)
-            .Union((newIds ?? originalIds).Except(originalIds)).ToHashSet();
-        bool unrestricted = oldIds is null || journal?["unrestricted"]?.GetValue<bool>() == true;
-        if (remove)
-        {
-            var legacy = removed.Where(group => !recorded.Contains(group) || inherited.Contains(group)).ToArray();
-            var keepChannels = DcAuditPlan.CollectionChannels(remaining).ToHashSet();
-            var keepIds = remaining.Select(group => DcAuditPlan.Groups[group])
-                .Where(group => !group.Channels.Any(DcCursor.AuthSmbLog)).SelectMany(group => group.EventIds).ToHashSet();
-            if (remaining.Contains("processes"))
-            {
-                keepChannels.Add(DcCursor.PrintAdmin);
-                keepIds.UnionWith(DcAuditPlan.PrintIds);
-            }
-            if (legacy.Length != 0)
-            {
-                // A pre-journal collection has no ownership history. Require the complete
-                // subscription and preserve other subscriptions and unrelated filters.
-                bool Present(string group) => DcAuditPlan.Groups[group].Channels.All(oldChannels.Contains)
-                    && (DcAuditPlan.Groups[group].Channels.Any(DcCursor.AuthSmbLog)
-                        || DcAuditPlan.Groups[group].EventIds.All(originalIds.Contains));
-                if (legacy.Except(previousGroups).Any(group => !track || !Present(group))) throw Invalid();
-                legacy = legacy.Where(Present).ToArray();
-                // Shared subscriptions must be released when the last remaining group goes away.
-                var legacyIds = DcAuditPlan.EventIds(legacy);
-                ownedIds.UnionWith(legacyIds.Intersect(keepIds));
-                ownedChannels.UnionWith(DcAuditPlan.CollectionChannels(legacy).Intersect(keepChannels)
-                    .Where(channel => !catalog.EventIds(channel).Except(legacyIds).Except(keepIds).Any(originalIds.Contains)));
-                var others = DcAuditPlan.Groups.Keys.Except(removed).Where(Present).ToArray();
-                keepIds.UnionWith(DcAuditPlan.EventIds(others));
-                keepChannels.UnionWith(DcAuditPlan.CollectionChannels(others));
-                newIds ??= originalIds.ToHashSet();
-                newIds.ExceptWith(legacyIds.Except(keepIds));
-                foreach (var channel in DcAuditPlan.CollectionChannels(legacy).Except(keepChannels))
-                    if (DcCursor.AuthSmbLog(channel) || !catalog.EventIds(channel).Any(newIds.Contains))
-                        newChannels.Remove(channel);
-            }
-            newChannels.ExceptWith(ownedChannels.Except(keepChannels));
-            newIds?.ExceptWith(ownedIds.Except(keepIds));
-            if (unrestricted && newIds?.SetEquals(DefaultIds(catalog, newChannels)) == true) newIds = null;
-            addedChannels = !newChannels.SetEquals(oldChannels);
-        }
         if (newIds is { Count: > 512 } || groupIds.Any(id => !catalog.KnownEventIds.Contains(id))) throw Invalid();
-        bool idsChanged = newIds is null ? oldIds is not null : oldIds is null || !newIds.SetEquals(oldIds);
+        bool idsChanged = newIds is not null && (oldIds is null || !newIds.SetEquals(oldIds));
         var collection = JsonSerializer.SerializeToNode(new
         {
             allow_event_ids_before = oldIds?.Order().ToArray(),
@@ -488,14 +409,14 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 var shape = core.Concat(DcCursor.Extensions.Where(retained.Contains));
                 assignment["channels"] = new JsonObject(shape.Select(channel => KeyValuePair.Create(channel, (JsonNode?)JsonValue.Create(newChannels.Contains(channel)))));
             }
-            if (idsChanged) assignment["allow_event_ids"] = JsonSerializer.SerializeToNode(newIds?.Order());
+            if (idsChanged) assignment["allow_event_ids"] = JsonSerializer.SerializeToNode(newIds!.Order());
             _ = AgentAdDcValidator.NormalizePolicy(assignment, false);
         }
         var windowsGroups = groups.Where(group => !DcAuditPlan.IsCollectionOnly(group)
             && (!DcAuthSmbSettings.OwnsGroup(group) || windows.ValueKind == JsonValueKind.Object
                 && DcAuthSmbSettings.Consents.Any(item => item.Value.Group == group && windows.TryGetProperty(item.Key, out _)))).ToArray();
         if (windowsGroups.Length == 0 && windows.ValueKind != JsonValueKind.Null) throw Invalid();
-        var wanted = remove ? RemoveWindowsGroups(control, managed, removed) : WindowsPolicy(windows, windowsGroups, control);
+        var wanted = WindowsPolicy(windows, windowsGroups, control);
         if (threshold.HasValue || revokeAdws) wanted[AdwsThreshold] = threshold ?? 0;
         var policy = new JsonObject();
         foreach (var (key, value) in wanted)
@@ -507,7 +428,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             requirements = [.. requirements, WindowsAuditManager.DomainRootRequirement];
         var preview = JsonSerializer.SerializeToNode(new
         {
-            requested = remove && managed.Intersect(removed).Any() || windows.ValueKind != JsonValueKind.Null,
+            requested = windows.ValueKind != JsonValueKind.Null,
             flags = WindowsFlags.Select(key => new
             {
                 name = key, before = control[key]?.GetValue<bool>() ?? false,
@@ -522,59 +443,11 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
             }).ToArray(),
         })!.AsObject();
         if (adws) preview[AdwsThreshold] = threshold ?? (revokeAdws ? 0 : control[AdwsThreshold]?.GetValue<int>() ?? 0);
-        if ((journal is not null || track) && (assignment is not null || policy.Count != 0 || remove))
-        {
-            var released = (journal?["removed"]?.Deserialize<string[]>() ?? []).Union(removed).Except(remaining);
-            var updated = JsonSerializer.SerializeToNode(new
-            {
-                groups = remaining.Order(), removed = released.Order(), unrestricted,
-                inherited = inherited.Intersect(remaining).Order(),
-                channels = ownedChannels.Intersect(newChannels).Order(), ids = ownedIds.Intersect(newIds ?? []).Order(),
-            });
-            if (!JsonNode.DeepEquals(journal, updated)) policy[JournalKey] = updated;
-        }
-        return new(remove ? removed : groups, assignment, policy, collection, preview);
+        return new(groups, assignment, policy, collection, preview);
 
         int[] EventIds(string channel, HashSet<int>? allowed) => catalog.EventIds(channel)
             .Where(id => DcCursor.AuthSmbLog(channel) || (allowed?.Contains(id)
                 ?? (!DcAuditPlan.ExplicitEventIds.Contains(id) && !CaEventIds.Contains(id)))).ToArray();
-    }
-
-    private static JsonObject RemoveWindowsGroups(JsonObject current, string[] managed, string[] removed)
-    {
-        if (!managed.Intersect(removed).Any()) return [];
-        var kept = managed.Except(removed).ToArray();
-        var channels = (current["dc_audit_managed_event_channels"]?.Deserialize<string[]>() ?? [])
-            .Intersect(DcAuditPlan.Channels(kept)).ToArray();
-        var answer = new JsonObject
-        {
-            ["manage_windows_audit"] = kept.Length != 0 && current["manage_windows_audit"]?.GetValue<bool>() == true,
-            ["dc_audit_groups"] = JsonSerializer.SerializeToNode(kept),
-            ["dc_audit_managed_event_channels"] = JsonSerializer.SerializeToNode(channels),
-            ["audit_event_channels"] = channels.Length != 0,
-        };
-        if (removed.Contains("processes")) answer["audit_process_command_line"] = false;
-        if (removed.Contains("powershell"))
-        {
-            answer["audit_powershell_script_block"] = false;
-            answer["audit_powershell_modules"] = false;
-        }
-        if (!kept.Any(group => group is "directory_changes" or "group_policy") && removed.Any(group => group is "directory_changes" or "group_policy"))
-        {
-            answer["manage_domain_root_sacl"] = false;
-            answer["audit_gpo_children_sacl"] = false;
-        }
-        if (removed.Contains("directory_changes")) answer["audit_replication_rights_sacl"] = false;
-        if (removed.Contains(DcAuditPlan.Adws))
-        {
-            answer[DcAuditPlan.AdwsConsent] = false;
-            answer[AdwsThreshold] = 0;
-        }
-        if (removed.Contains(DcAuditPlan.DpapiBackupKey)) answer[DcAuditPlan.BackupKeyConsent] = false;
-        if (removed.Contains(DcAuditPlan.CertificateTemplates)) answer[DcAuditPlan.TemplateConsent] = false;
-        foreach (var (key, consent) in DcAuthSmbSettings.Consents)
-            if (removed.Contains(consent.Group)) answer[key] = false;
-        return answer;
     }
 
     private static JsonObject WindowsPolicy(JsonElement input, string[] groups, JsonObject current)

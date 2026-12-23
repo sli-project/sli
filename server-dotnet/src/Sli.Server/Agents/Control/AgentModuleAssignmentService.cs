@@ -394,8 +394,6 @@ internal sealed class AgentModuleAssignmentService(IAgentControlAudit audit)
         var control=JsonNode.Parse(AgentPolicyStore.NormalizeCollectionPolicy(AgentControlJson.Element(effective)).GetRawText())!.AsObject();
         AgentFirewallAuditConsent.RemovePrivateKeys(control);
         control.Remove(FirewallAuditPlan.Selection);
-        control.Remove(AgentDcAuditPlanService.JournalKey);
-        control.Remove(AgentWorkstationAuditConsent.RemovedKey);
         if (!control["manage_windows_audit"]!.GetValue<bool>()) { control.Remove("manage_windows_audit");control.Remove("audit_process_command_line"); }
         var result=new JsonObject { ["agent_id"]=agent["id"]!.DeepClone(),["assigned_modules"]=modules.DeepClone(),["policy_revision"]=revision,
             ["rights_probe_request"]=agent["rights_probe"]?["pending"]?.DeepClone(),["collection_policy"]=control,

@@ -33,7 +33,6 @@ internal static class AgentDcAuditConsent
             || !authSmb && control["dc_audit_groups"] is JsonArray readOnly && readOnly.Any(group =>
                 group?.ToString() is "authentication_policies" or "smb_server_audit")
             || (!dpapi || !hostIntegrity || !backupKey || !adws || !templates) && control["dc_audit_groups"] is JsonArray { Count: 0 }
-                && control[AgentDcAuditPlanService.JournalKey]?["removed"] is not JsonArray { Count: > 0 }
             || !ntlm && control["dc_audit_groups"] is JsonArray targeted && targeted.Any(group => group?.ToString() == "ntlm_dc")
             || !optionalLogs && control["dc_audit_groups"] is JsonArray groups
                 && groups.Any(group => group?.ToString() is "dc_laps" or "dns_records")))

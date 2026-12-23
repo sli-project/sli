@@ -195,8 +195,6 @@ public sealed partial class AgentManagementService
             AgentWorkstationAuditConsent.Limit(policy, agent, capable: true);
             AgentFirewallAuditConsent.RemovePrivateKeys(policy);
             policy.Remove(FirewallAuditPlan.Selection);
-            policy.Remove(AgentDcAuditPlanService.JournalKey);
-            policy.Remove(AgentWorkstationAuditConsent.RemovedKey);
             agent["collection_policy"] = policy;
             var auditGroups = AgentDcAuditPlanService.AssignedTasks(agent, policy).ToList();
             if (assignment?["enabled"]?.GetValue<bool>() == true && DcLdapAudit.EventIds.All(HasEvent))

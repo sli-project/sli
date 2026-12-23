@@ -112,7 +112,6 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
     private long _revision;
     private bool _ldapSupported, _hostIntegrityReport, _sessionReport, _firewallReport, _firewallPlanReport;
     private bool _patchSupported, _auditV2;
-    private string[] _removedGroups = [];
     private string? _firewallRegistration;
     private string[]? _firewallSelection;
     private DateTimeOffset _checkedAt, _verifyUntil;
@@ -136,7 +135,7 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             || policy.SessionReport || policy.FirewallAudit || policy.FirewallAuditPlanSupported || policy.DcPatchReportV1
             ? TimeSpan.FromMinutes(10) : TimeSpan.FromDays(1);
         if (cacheable && _cached is not null && _optionalLogs == policy.OptionalDcLogs && _ntlm == policy.NtlmDcLog && _authSmb == policy.AuthSmbDcLogs && _authSmbManagement == policy.AuthSmbManagement && _revision == policy.Revision && _ldapSupported == policy.DcLdapAuditReportV1 && _hostIntegrityReport == policy.HostIntegrityReport && _sessionReport == policy.SessionReport
-            && _auditV2 == policy.WindowsAuditV2 && _removedGroups.SequenceEqual(policy.RemovedAuditGroups)
+            && _auditV2 == policy.WindowsAuditV2
             && _patchSupported == policy.DcPatchReportV1
             && _firewallReport == policy.FirewallAudit && _firewallPlanReport == policy.FirewallAuditPlanSupported
             && _backupKeyConsent == policy.Control.AuditDpapiBackupKeySacl
@@ -166,7 +165,6 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
         if (_cached is null || _revision != policy.Revision) _verifyUntil = now.AddMinutes(2);
         var report = ReconcileNow(policy, now, inventory);
         _auditV2 = policy.WindowsAuditV2;
-        _removedGroups = policy.RemovedAuditGroups;
         _cached = !cacheable || report["windows_audit"]?["management_state"]?.ToString() == "unknown" ? null : (JsonObject)report.DeepClone();
         _revision = policy.Revision; _checkedAt = now;
         _ldapSupported = policy.DcLdapAuditReportV1;
@@ -294,8 +292,6 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                     foreach (var guid in baseline.Keys)
                         if (!auditTargets.Any(target => target.Guid == guid)) release.Add(guid);
                 }
-                var removed = (profile is not null ? DcAuditPlan.Requirements(policy.RemovedAuditGroups)
-                    : policy.RemovedAuditGroups.SelectMany(WorkstationAuditPlan.Requirements)).Select(item => item.Guid).ToHashSet();
                 var changes = new Dictionary<string, int>();
                 var restoring = new List<string>();
                 var conflict = false;
@@ -304,9 +300,9 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                     if (release.Contains(pair.Key)) continue;
                     // A targeted apply cannot revoke settings that SLI manages for another group.
                     // Switching management off still restores the recorded original masks.
-                    if (!removed.Contains(pair.Key) && profile is not null && policy.Control.ManageWindowsAudit && !needed.ContainsKey(pair.Key)
+                    if (profile is not null && policy.Control.ManageWindowsAudit && !needed.ContainsKey(pair.Key)
                         && pair.Key != DcFirewallAudit.RejectedConnections.Guid) continue;
-                    if (!removed.Contains(pair.Key) && workstationTargets.Length > 0 && !needed.ContainsKey(pair.Key) && unavailable?.Contains(pair.Key) != true
+                    if (workstationTargets.Length > 0 && !needed.ContainsKey(pair.Key) && unavailable?.Contains(pair.Key) != true
                         && pair.Key != WorkstationFolderAudit.FileSystemAuditGuid) continue;
                     if (pair.Key == WorkstationFolderAudit.FileSystemAuditGuid && folderAuditMask > 0 && policy.Control.State != "active") continue;
                     var spec = pair.Value!.AsObject();

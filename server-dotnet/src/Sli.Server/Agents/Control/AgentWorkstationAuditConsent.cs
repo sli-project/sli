@@ -9,11 +9,10 @@ namespace Sli.Server.Agents.Control;
 internal static class AgentWorkstationAuditConsent
 {
     internal const string RegistrationKey = "workstation_audit_consent_agent_id";
-    internal const string RemovedKey = "workstation_audit_removed_groups";
     internal const string ProfileKey = "workstation_audit_consent_profile_sha256";
     internal const string CapabilityKey = "workstation_audit_client_v1";
 
-    internal static bool IsPlanKey(string key) => key is RemovedKey or WorkstationAuditPlan.GroupsKey or WorkstationAuditPlan.CommandLineKey or RegistrationKey or ProfileKey;
+    internal static bool IsPlanKey(string key) => key is WorkstationAuditPlan.GroupsKey or WorkstationAuditPlan.CommandLineKey or RegistrationKey or ProfileKey;
 
     internal static string ProfileSha256(JsonObject config) =>
         Convert.ToHexStringLower(SHA256.HashData(CanonicalJson.ToBytes(config)));

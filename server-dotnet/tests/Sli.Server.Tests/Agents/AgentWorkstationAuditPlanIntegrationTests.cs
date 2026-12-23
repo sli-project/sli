@@ -493,23 +493,6 @@ public sealed class AgentWorkstationAuditPlanIntegrationTests
             var requirement = Assert.Single(WorkstationAuditPlan.Requirements(group));
             Assert.Equal(1, native.Query([requirement.Guid])[requirement.Guid]);
         }
-        var active = (await CheckIn(true, adminEvents: true, firewallPlan: true)).Policy;
-        foreach (var group in new[] { WorkstationAuditPlan.Accounts, WorkstationAuditPlan.Services, "scheduled_tasks" })
-        {
-            var removal = Request(active.Revision, []);
-            removal["remove_groups"] = new JsonArray(group);
-            var plan = await Send(removal);
-            Assert.True(plan["supports_group_removal"]!.GetValue<bool>());
-            Assert.True(plan["can_apply"]!.GetValue<bool>());
-            removal["plan_sha256"] = plan["plan_sha256"]!.ToString();
-            await Send(removal, apply: true);
-            manager = new WindowsAuditManager(Path.Combine(fixture.Pg.Root, "ws-audit"), new PhysicalDurableFiles(), native);
-            active = (await CheckIn(true, adminEvents: true, firewallPlan: true)).Policy;
-            Assert.DoesNotContain(group, active.Control.WorkstationAuditGroups!);
-            var guid = Assert.Single(WorkstationAuditPlan.Requirements(group)).Guid;
-            Assert.Equal(0, native.Query([guid])[guid]);
-        }
-        Assert.Empty(active.Control.WorkstationAuditGroups!);
     }
 
     private static async Task<(Guid, X509Certificate2)> EnrollAsync(NpgsqlConnection db, WriteSqlPostgresTests.Certificates certificates,
