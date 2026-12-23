@@ -23,6 +23,8 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
     internal const string StreamsSql = "select * from public.notification_collection_health534(@requested::jsonb)";
     private static readonly TimeSpan StatusInterval = TimeSpan.FromMinutes(1);
     private readonly SystemStatusIncidents agents = new();
+    private readonly Dictionary<string, string> agentErrors = new(StringComparer.Ordinal);
+    private (string Source, string Type, string? SqlState)? agentReadError;
     private readonly SystemStatusIncidents storage = new();
     private readonly SystemStatusIncidents workers = new();
     private readonly Dictionary<string, string> published = new(StringComparer.Ordinal);
@@ -109,7 +111,7 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         if (!stateLoaded) Restore(files);
         var observed = clock.GetUtcNow();
         if (await AgentProblemsAsync(queries, observed, ct) is { } agentProblems)
-            await PublishAsync(db, files, "agents", agents.Observe(agentProblems, observed, StatusInterval), observed, ct);
+            await PublishAsync(db, files, "agents", agentProblems, observed, ct);
         else agents.InterruptRecovery();
 
         var disk = operations.StorageOverview()["storage"];
@@ -257,19 +259,69 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         }
     }
 
-    private static async Task<JsonArray?> AgentProblemsAsync(IOperationsQueries queries, DateTimeOffset observed, CancellationToken ct)
+    private async Task<JsonArray?> AgentProblemsAsync(IOperationsQueries queries, DateTimeOffset observed, CancellationToken ct)
     {
+        string source = "agents";
+        var unavailable = new HashSet<string>(StringComparer.Ordinal);
+        void Invalid(string id, Exception error)
+        {
+            unavailable.Add(id);
+            string type = error.GetType().Name;
+            if (agentErrors.TryGetValue(id, out var previous) && previous == type) return;
+            agentErrors[id] = type;
+            logger.LogWarning("system_status_agent_unavailable {AgentId} {ErrorType}", id, type);
+        }
+
         try
         {
-            var agents = await queries.ReadAsync(AgentsSql, ct);
+            var rows = await queries.ReadAsync(AgentsSql, ct);
+            source = "domains";
             var domains = await queries.ReadAsync(DomainsSql, ct);
-            var requested = SetupCollectionHealth.Requested(agents);
+            var candidates = new List<(string Id, JsonArray Agent)>();
+            var requested = new JsonArray();
+            foreach (var row in rows.OfType<JsonObject>())
+            {
+                string id = S(row["id"]);
+                try
+                {
+                    var modules = row["assigned_modules"] as JsonArray ?? [];
+                    var visible = A(modules.OfType<JsonObject>().Where(m => SystemStatusProblems.SourceModules.Contains(S(m["module_id"]))));
+                    if (modules.Count > 0 && visible.Count == 0) continue;
+                    row["assigned_modules"] = visible;
+                    var agent = new JsonArray(row.DeepClone());
+                    foreach (var request in SetupCollectionHealth.Requested(agent)) requested.Add(request?.DeepClone());
+                    candidates.Add((id, agent));
+                }
+                catch (Exception error) when (!ct.IsCancellationRequested) { Invalid(id, error); }
+            }
+
+            source = "streams";
             var streams = requested.Count == 0 ? new JsonArray()
                 : await queries.ReadAsync(StreamsSql, ct, ("requested", requested.ToJsonString()));
-            return AgentIncidents(domains, SetupCollectionHealth.View(agents, streams, observed));
+            agentReadError = null;
+            var byAgent = streams.OfType<JsonObject>().ToLookup(s => S(s["agent_id"]));
+            var problems = new JsonArray();
+            foreach (var (id, agent) in candidates)
+            {
+                try
+                {
+                    var health = SetupCollectionHealth.View(agent, A(byAgent[id]), observed);
+                    var incidents = AgentIncidents(domains, health);
+                    if (incidents is null) return null;
+                    foreach (var incident in incidents) problems.Add(incident?.DeepClone());
+                }
+                catch (Exception error) when (!ct.IsCancellationRequested) { Invalid(id, error); }
+            }
+            foreach (string id in agentErrors.Keys.Where(id => !unavailable.Contains(id)).ToArray()) agentErrors.Remove(id);
+            return agents.Observe(problems, observed, StatusInterval,
+                id => new(StatusInterval, observed, Unavailable: unavailable.Contains(id)));
         }
-        catch (Exception) when (!ct.IsCancellationRequested)
+        catch (Exception error) when (!ct.IsCancellationRequested)
         {
+            var reason = (source, error.GetType().Name, (error as PostgresException)?.SqlState);
+            if (agentReadError != reason)
+                logger.LogWarning("system_status_agent_read_failed {Source} {ErrorType} {SqlState}", source, reason.Name, reason.SqlState);
+            agentReadError = reason;
             return null;
         }
     }
@@ -294,7 +346,7 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
                 foreach (var module in (agent["modules"] as JsonArray ?? []).OfType<JsonObject>())
                 {
                     string id = S(module["module_id"]);
-                    if (id is not ("sli.windows.ad-dc" or "sli.ad-snapshot" or "sli.gpo-snapshot")) continue;
+                    if (!SystemStatusProblems.SourceModules.Contains(id)) continue;
                     foreach (var channel in (module["channels"] as JsonArray ?? []).OfType<JsonObject>())
                         if (S(channel["state"]) == "error")
                             failed.Add(new JsonObject { ["module"] = id, ["channel"] = NotificationMessage.Line(S(channel["channel"]), 80) });
