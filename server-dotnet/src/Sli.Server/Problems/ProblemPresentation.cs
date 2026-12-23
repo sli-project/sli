@@ -246,7 +246,7 @@ public static class ProblemPresentation
             var hosts = ProblemJson.Array(finding["evidence"]).OfType<JsonObject>().Select(e => Name(e["hostname"])).Where(h => h is not null).Distinct().ToArray();
             parameters["computer"] = Name(finding["computer"] ?? finding["hostname"] ?? finding["presentation_facts"]?["computer"]) ?? (hosts.Length == 1 ? hosts[0] : null);
             if (parameters["computer"] is null && ProblemJson.Text(finding["rule_code"]).StartsWith("semantic.qw.agent-", StringComparison.Ordinal)) parameters["computer"] = Name(finding["target"]);
-            if (IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])) || IsSigmaProcessFinding(ProblemJson.Text(finding["rule_code"])))
+            if (technical && (IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])) || IsSigmaProcessFinding(ProblemJson.Text(finding["rule_code"]))))
                 parameters["computer"] ??= Name(finding["source"]);
             parameters["host"] = parameters["computer"]?.DeepClone();
             if (CatalogDetection(ProblemJson.Text(finding["rule_code"])) || ProblemJson.Text(finding["rule_code"]) == "semantic.security.audit_controls_changed") {
@@ -738,6 +738,14 @@ public static class ProblemPresentation
         if (assigned.Length == 0) messages["assigned_to_text"] = M("security.problems.assignee.unassigned");
         row["assigned_to_text"] = assigned.Length > 0 ? assigned : ProblemJson.Text(messages["assigned_to_text"]?["text"]);
         var entities = ProblemJson.Array(finding["entities"]).OfType<JsonObject>();
+        if (!access.Fields("identity_basic", "technical"))
+        {
+            static bool Visible(JsonObject entity) => entity.Text("entity_role") is not ("source" or "source_host" or "source_ip");
+            entities = entities.Where(Visible);
+            if (row["entities"] is JsonArray details)
+                row["entities"] = new JsonArray(details.OfType<JsonObject>().Where(Visible).Select(e => e.DeepClone()).ToArray());
+        }
+        var visibleEntities = entities;
         if (queue) entities = entities.Where(e => !(ProblemJson.Text(e["entity_role"]) == "source_host" && Regex.IsMatch(ProblemJson.Text(e["display_name"]), @"\A[0-9]+\z")));
         // Stored queue previews can still have actor-first entity order.
         if (queue && ProblemRepository.DirectoryObjectRules.Contains(rule))
@@ -752,7 +760,7 @@ public static class ProblemPresentation
         }).DistinctBy(e => e?.ToJsonString()).ToArray();
         row["entity_messages"] = new JsonArray(entityMessages);
         row["entity_text"] = entityMessages.Length > 0 ? string.Join(", ", entityMessages.Select(e => e is JsonObject m ? ProblemJson.Text(m["text"]) : ProblemJson.Text(e))) : null;
-        string identifiers = string.Join(", ", ProblemJson.Array(finding["entities"]).OfType<JsonObject>().Select(e => ProblemJson.Text(e["display_name"])));
+        string identifiers = string.Join(", ", visibleEntities.Select(e => ProblemJson.Text(e["display_name"])));
         row["entity_identifiers"] = identifiers.Length > 0 ? identifiers : null;
         string status = ProblemJson.Text(finding["status"]); if (status.Length == 0) status = "new"; row["status"] = status;
         row["status_message"] = FindingStatusInput.Statuses.Contains(status) ? M("security.problems.status." + status) : null;
@@ -814,6 +822,8 @@ public static class ProblemPresentation
         foreach (string field in new[] { "identity_context", "identity_sources_text", "presentation_messages.identity_sources_text", "risk_audit", "status_history" }) Hide(field, "identity_basic", "raw_evidence");
         foreach (string field in new[] { "evidence", "status_reason", "risk_acceptance.reason" }) Hide(field, "raw_evidence");
         if (!access.Fields("raw_evidence", "technical") && row["evidence"] is JsonArray visible) foreach (var e in visible.OfType<JsonObject>()) { e.Remove("hostname"); e.Remove("channel"); }
+        if (row["problem_cohort"] is JsonArray groupKey)
+            row["problem_cohort"] = ProblemCohorts.PublicKey(groupKey, ProblemJson.Long(row["id"]), access.Fields("identity_basic", "technical"));
         if (parameters is null) return row;
         var queueRow = ProblemJson.Pick(row, "id", "status", "severity", "title_text", "rule_name", "entity_text", "actor_text", "last_seen_utc",
             "published_at_utc", "occurrence_count", "problem_cohort", "risk_acceptance", "review_hint_text", "suppressed", "assigned_to",

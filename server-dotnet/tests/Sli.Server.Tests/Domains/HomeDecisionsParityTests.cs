@@ -154,6 +154,19 @@ public sealed class HomeDecisionsParityTests
     }
 
     [Fact]
+    public async Task HiddenSourceIsAbsentFromHomeGroupAndDrilldown()
+    {
+        var rows = new Rows();
+        rows.Groups![0]["id"] = 7;
+        rows.Groups[0]["cohort"] = new JsonArray("rule-source", "synthetic-0", "private-host");
+        var payload = await Summary(rows, Queue(), "&domain_id=7");
+        Assert.DoesNotContain("private-host", payload.ToJsonString());
+        var group = payload["groups"]![0]!;
+        Assert.Equal(group["key"]!.ToString(), Link(group)["cohort"].ToString());
+        Assert.True(JsonNode.DeepEquals(new JsonArray("group", 7), JsonNode.Parse(Link(group)["cohort"].ToString())));
+    }
+
+    [Fact]
     public async Task MixedFieldGrantsRedactGlobalIdentityAndKeepSelectedDomainNamesWithoutCohort()
     {
         var queue = Queue(ids: [7]);
