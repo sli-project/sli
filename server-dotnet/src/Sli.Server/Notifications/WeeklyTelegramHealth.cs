@@ -65,7 +65,8 @@ public sealed class WeeklyTelegramHealth(TimeProvider clock)
         UnauthorizedAccessException denied when denied.Message.Contains(TelegramWeeklyBinding.FileName, StringComparison.Ordinal) => "binding_file_unavailable",
         HttpRequestException or TimeoutException or SocketException { SocketErrorCode: SocketError.TimedOut } when step == "delivery" => "telegram_unavailable",
         UnauthorizedAccessException or SocketException { SocketErrorCode: SocketError.AccessDenied } => "access_denied",
-        NpgsqlException or SocketException or TimeoutException or HttpRequestException => "connection_failed",
+        NpgsqlException => "connection_failed",
+        SocketException or TimeoutException or HttpRequestException => "helper_unavailable",
         FormatException or ArgumentException or TimeZoneNotFoundException or InvalidTimeZoneException
             or Microsoft.Extensions.Options.OptionsValidationException => "invalid_configuration",
         InvalidOperationException when step == "scope_dispose"

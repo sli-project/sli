@@ -93,10 +93,10 @@ public sealed partial class HomeSummaryEndpointTests
             Assert.Equal("schedule", health.Current?.Step);
             Assert.Equal("binding_file_unavailable", health.Current?.Reason);
             Restore();
-            await Deliver(() => { stop.Cancel(); listener.Dispose(); }, "denied", "connection_failed", 0);
+            await Deliver(() => { stop.Cancel(); listener.Dispose(); }, "denied", "helper_unavailable", 0);
             await worker.TickAsync(ct);
             Assert.Equal("schedule", health.Current?.Step);
-            Assert.Equal("connection_failed", health.Current?.Reason);
+            Assert.Equal("helper_unavailable", health.Current?.Reason);
             Assert.DoesNotContain("synthetic-private-value", string.Join(" ", log.Lines));
         }
         finally

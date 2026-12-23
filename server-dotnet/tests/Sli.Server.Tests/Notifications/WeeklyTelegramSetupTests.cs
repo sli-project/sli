@@ -109,7 +109,7 @@ public sealed class WeeklyTelegramSetupTests
 
     [Theory]
     [InlineData("""{"status":"delivery_unknown"}""", null)]
-    [InlineData("""{"status":"delivery_unknown","cause":"synthetic-private-value"}""", "connection_failed")]
+    [InlineData("""{"status":"delivery_unknown","cause":"synthetic-private-value"}""", "helper_unavailable")]
     public async Task Delivery_accepts_old_replies_and_filters_unknown_causes(string reply, string? cause)
     {
         // Reserve the first three bytes for the outgoing "{}" and newline.

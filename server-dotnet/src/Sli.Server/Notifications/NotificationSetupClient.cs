@@ -34,10 +34,10 @@ public sealed class WeeklyTelegramBindingLease(Guid revision, Stream? stream = n
             var status = reply["status"]?.ToString();
             if (reply.All(p => p.Key is "status" or "cause") && status is "accepted" or "denied" or "unavailable" or "delivery_unknown")
                 return new(status, NotificationSetupClient.WeeklyCause(reply));
-            return new("delivery_unknown", "connection_failed");
+            return new("delivery_unknown", "helper_unavailable");
         }
         catch (Exception error) when (error is IOException or SocketException or NotificationException or OperationCanceledException or FormatException)
-        { return new("delivery_unknown", "connection_failed"); }
+        { return new("delivery_unknown", "helper_unavailable"); }
     }
 
     public ValueTask DisposeAsync() => stream?.DisposeAsync() ?? ValueTask.CompletedTask;
@@ -49,8 +49,8 @@ public sealed class NotificationSetupClient : INotificationSetupClient
     {
         if (!reply.TryGetPropertyValue("cause", out var node)) return null;
         return node is JsonValue value && value.TryGetValue<string>(out var cause)
-            && cause is "telegram_unavailable" or "binding_file_unavailable" or "connection_failed"
-            ? cause : "connection_failed";
+            && cause is "telegram_unavailable" or "binding_file_unavailable" or "helper_unavailable"
+            ? cause : "helper_unavailable";
     }
 
     internal static Guid? WeeklyRevision(JsonObject response, Action<string>? fail)
@@ -65,7 +65,7 @@ public sealed class NotificationSetupClient : INotificationSetupClient
             if (node is null) return null;
             if (Guid.TryParseExact(node.ToString(), "D", out var revision) && revision != Guid.Empty) return revision;
         }
-        fail?.Invoke("connection_failed");
+        fail?.Invoke("helper_unavailable");
         return null;
     }
 
@@ -94,7 +94,7 @@ public sealed class NotificationSetupClient : INotificationSetupClient
             socket = null;
             return lease;
         }
-        catch (Exception) when (!ct.IsCancellationRequested) { fail?.Invoke("connection_failed"); return null; }
+        catch (Exception) when (!ct.IsCancellationRequested) { fail?.Invoke("helper_unavailable"); return null; }
         finally { stream?.Dispose(); socket?.Dispose(); }
     }
 

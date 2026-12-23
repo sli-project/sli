@@ -118,7 +118,11 @@ public sealed class WeeklyTelegramProducerTests
         var clock = new Clock();
         var health = new WeeklyTelegramHealth(clock);
         var cycle = health.BeginCycle();
-        cycle.Fail("delivery", new NpgsqlException(Marker));
+        cycle.Fail("schedule", new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused));
+        Assert.Equal("helper_unavailable", cycle.Failures["schedule"].Reason);
+        cycle.Fail("schedule", new HttpRequestException(Marker));
+        Assert.Equal("helper_unavailable", cycle.Failures["schedule"].Reason);
+        cycle.Fail("delivery", new NpgsqlException(Marker, new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused)));
         Assert.Equal("connection_failed", cycle.Failures["delivery"].Reason);
         cycle.Fail("delivery", new UnauthorizedAccessException(TelegramWeeklyBinding.FileName));
         Assert.Equal("binding_file_unavailable", cycle.Failures["delivery"].Reason);

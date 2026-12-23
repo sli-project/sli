@@ -26,7 +26,7 @@ internal sealed class WeeklyTelegramBindingReader(INotificationSetupClient setup
             var response = await setup.RequestAsync("weekly_binding", user, new(), ct);
             return NotificationSetupClient.WeeklyRevision(response, fail);
         }
-        catch (NotificationException) { fail?.Invoke("connection_failed"); return null; }
+        catch (NotificationException) { fail?.Invoke("helper_unavailable"); return null; }
     }
 }
 

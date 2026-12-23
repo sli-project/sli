@@ -1457,6 +1457,16 @@ it.each([
   expect(within(row).getByText(t(key))).toBeTruthy();
 });
 
+it.each(["en", "ru"] as const)("shows a weekly helper failure as an SLI error (%s)", async locale => {
+  setLocale(locale);
+  vi.mocked(api.operationsWorkers).mockResolvedValueOnce({ workers: { ...operations.workers,
+    weekly_telegram_failure: { step: "delivery", reason: "helper_unavailable", occurred_at_utc: "2026-11-14T12:00:00Z" } } });
+  renderPage();
+  const row = (await screen.findByText(t("systemStatus.weekly"))).closest("tr")!;
+  expect(within(row).getByText(t("systemStatus.weekly.failed"))).toBeTruthy();
+  expect(row.textContent).not.toContain(t("systemStatus.weekly.database"));
+});
+
 it.each(["en", "ru"] as const)("shows a weekly failure once alongside SMTP until weekly recovery (%s)", async locale => {
   setLocale(locale);
   const data = notifications(true);
