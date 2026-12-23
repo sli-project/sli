@@ -140,6 +140,11 @@ public sealed partial class FileAuditReportReader
         )
         """ + ActionMerge;
 
+    private const string OutsideHoursSql = """
+        select public.file_outside_hours720($1::jsonb,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) as data
+        where $2::text='actions'
+        """;
+
     private const string FileActionsSql = NativePermissionCandidates + """
         , legacy as materialized (
             select case when $9->>'record_unit'='saved_event_group' then

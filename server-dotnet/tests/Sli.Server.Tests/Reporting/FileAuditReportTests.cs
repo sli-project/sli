@@ -349,7 +349,7 @@ public sealed partial class FileAuditReportTests
         public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");
     }
 
-    private static AccessFacts WithProblemGrant(AccessFacts facts) => facts with
+    internal static AccessFacts WithProblemGrant(AccessFacts facts) => facts with
             {
                 ReportAssignments = [..facts.ReportAssignments, ReportFixture.J("""
                     {"report_key":"security.queue","effect":"allow","allowed_actions":["view"],
@@ -544,15 +544,25 @@ public sealed partial class FileAuditReportTests
         public object?[]? Last; public Exception? Failure; public JsonObject? Page;
         public JsonArray OverviewMass = [], OverviewAcl = [], OverviewSeverities = [];
         public JsonArray? BurstActions;
+        public bool OutsideHours;
+        public int OutsideHoursCalls;
         public JsonArray PublishedMass = [];
         public bool PageOverviewByRoot;
         public Task<ISemanticSession> OpenAsync(bool write, CancellationToken ct) { Assert.False(write); Opens++; return Task.FromResult<ISemanticSession>(this); }
         public Task<JsonArray> QueryAsync(string sql, CancellationToken ct, params object?[] values)
         {
-            if (Failure is not null) throw Failure;
+            if (!OutsideHours && Failure is not null) throw Failure;
             if (sql.Contains("report_roots")) return Task.FromResult(new JsonArray(new JsonObject {
-                ["roots"] = Roots.DeepClone(), ["file_activity"] = BurstActions is not null, ["action_groups"] = BurstActions is not null,
+                ["roots"] = Roots.DeepClone(), ["file_activity"] = BurstActions is not null, ["action_groups"] = OutsideHours || BurstActions is not null,
+                ["outside_hours_candidates"] = OutsideHours,
             }));
+            if (OutsideHours && sql.Contains("public.platform_settings")) return Task.FromResult(new JsonArray());
+            if (OutsideHours && sql.Contains("public.file_outside_hours720("))
+            {
+                OutsideHoursCalls++;
+                if (Failure is not null) throw Failure;
+                return Task.FromResult(new JsonArray(new JsonObject { ["data"] = Page!.DeepClone() }));
+            }
             if (sql.Contains("read_file_ransom_details")) { Decisions++; return Task.FromResult(new JsonArray(new JsonObject { ["decisions"] = new JsonObject() })); }
             if (sql.Contains("ids(fingerprint)")) return Task.FromResult(OverviewSeverities.DeepClone().AsArray());
             if (sql.Contains("null,true,null,null,$5"))
