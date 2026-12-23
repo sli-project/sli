@@ -12,16 +12,14 @@ public sealed class HomeSummaryService(IHomeSummaryAccess access, IDomainReposit
     IGpoReadStore? gpo = null, IConfiguration? configuration = null, ILogger<HomeSummaryService>? logger = null,
     IAdV2Store? ad = null, IProblemRepository? problems = null, IAdReportStore? changes = null)
 {
+    internal async Task<JsonObject> WeeklyTelegramAsync(Principal principal, long domain, string zone,
+        HomeWindow window, CancellationToken ct) =>
+        await new HomeWeeklyReview(domains, reads, problems).BuildAsync(principal,
+            await access.LoadWeeklyAsync(principal, ct), domain, zone, window, ct);
+
     public async Task<JsonObject> BuildAsync(Principal principal, HomeSummaryQuery query, CancellationToken ct)
     {
-        if (query.Section is "weekly-review" or "weekly-print")
-            return await new HomeWeeklyReview(domains, reads, problems).BuildAsync(principal, await access.LoadWeeklyAsync(principal, ct), query, ct);
         var reports = await access.LoadAsync(principal, ct);
-        if (query.Section is "score" or "score-history")
-        {
-            var report = reports.FirstOrDefault(r => r.Key == "ad.infrastructure" && r.Registered && r.Available());
-            return await new HomeDomainScore(reads).BuildAsync(report, query, ct);
-        }
         // v3 resolves its selector against queue grants, never against the workspace union.
         var queue = reports.FirstOrDefault(r => r.Key == "security.problems");
         if (query.Section == "trend")

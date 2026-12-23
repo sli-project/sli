@@ -2,7 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { HomePeriod, HomeWeeklyReview, ProblemsTrendData } from "../api/home-period";
+import type { HomePeriod, ProblemsTrendData } from "../api/home-period";
 import { api } from "../api/client";
 import type { ReportDefinitionDto, ReportResultDto } from "../api/report-v2-types";
 import { OverlayProvider } from "../design-system";
@@ -13,7 +13,6 @@ import { ReportRenderer } from "./report-v2/ReportRenderer";
 import { parseShellSearch, stringifyShellSearch } from "./navigation";
 import reports from "../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import { SidebarCountsContext, type SidebarCounts } from "./sidebar-counts";
-import { HomeWeeklyReview as WeeklyReview } from "./report-v2/HomeWeeklyReview";
 import * as shell from "./App";
 import { AccessRequestContext } from "./access-request-state";
 
@@ -104,9 +103,6 @@ beforeEach(() => {
     changes: { ...example.changes, items: Array.from({ length: 10 }, (_, i) => ({ ...example.changes.items[0], name: `Change ${i + 1}` })) },
   });
   vi.spyOn(api, "problemsTrend").mockResolvedValue(trend);
-  vi.spyOn(api, "homeDomainScore").mockResolvedValue({ state: "denied" });
-  vi.spyOn(api, "homeDomainScoreHistory").mockResolvedValue({ state: "denied" });
-  vi.spyOn(api, "homeWeeklyReview").mockResolvedValue({ state: "denied" });
   vi.spyOn(api, "reportV2Data").mockResolvedValue(queue);
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
@@ -186,108 +182,6 @@ it("keeps the home journal link hidden when evidence is unavailable", async () =
   const drawer = within(await screen.findByRole("dialog"));
   expect(drawer.queryByRole("link", { name: t("problems.drawer.journal") })).toBeNull();
   expect(detail).not.toHaveBeenCalled();
-});
-
-it("loads the sole domain's score after the queue and history only on disclosure", async () => {
-  let finish!: (value: ReportResultDto) => void;
-  vi.mocked(api.reportV2Data).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
-  vi.mocked(api.homeDomainScore).mockResolvedValue({ state: "available", domain_id: 7, domain_name: "example.test",
-    score: 88, checked_count: 8, expected_count: 8, observed_at: example.to, controller_count: 1,
-    ldap_controller: "dc.example.test", sources: [], checks: [{ key: "domain.ldap_channel_binding", state: "failed" }] });
-  vi.mocked(api.homeDomainScoreHistory).mockResolvedValue({ state: "available", domain_id: 7, points: [] });
-  show("?scope=all");
-  await waitFor(() => expect(api.reportV2Data).toHaveBeenCalled());
-  expect(api.homeDomainScore).not.toHaveBeenCalled();
-  finish(queue);
-  expect(await screen.findByText("88 / 100")).toBeTruthy();
-  expect(api.homeDomainScore).toHaveBeenCalledWith("", expect.any(AbortSignal));
-  expect(api.homeDomainScoreHistory).not.toHaveBeenCalled();
-  expect(api.homeWeeklyReview).not.toHaveBeenCalled();
-  const disclosure = screen.getByText(t("home.score.title")).closest("details")!;
-  disclosure.open = true;
-  fireEvent(disclosure, new Event("toggle"));
-  expect(await screen.findByText(t("home.score.noHistory"))).toBeTruthy();
-  expect(api.homeDomainScoreHistory).toHaveBeenCalledWith(7, expect.any(AbortSignal));
-  expect(screen.getByText(t("home.score.ldap", { controller: "dc.example.test" }))).toBeTruthy();
-});
-
-it.each([
-  ["ldap_channel_binding_absent", "absent"],
-  ["ldap_channel_binding_unreadable", "unreadable"],
-  ["ldap_channel_binding_invalid_type", "invalidType"],
-  ["ldap_channel_binding_out_of_range", "outOfRange"],
-  ["not_received", "notReceived"],
-] as const)("explains %s only in the unknown channel binding check", async (reason, phrase) => {
-  const binding = { key: "domain.ldap_channel_binding", state: "unknown", reason } as const;
-  vi.mocked(api.homeDomainScore).mockResolvedValue({ state: "incomplete", domain_id: 7, domain_name: "example.test",
-    score: null, checked_count: 7, expected_count: 8, observed_at: example.to, controller_count: 1,
-    ldap_controller: "dc.example.test", sources: [{ section: "domain_posture", state: "incomplete" }],
-    checks: [{ key: "domain.ldap_signing", state: "failed" }, binding] });
-  vi.mocked(api.homeDomainScoreHistory).mockResolvedValue({ state: "available", domain_id: 7, points: [] });
-  show("?scope=all");
-  const disclosure = (await screen.findByText(t("home.score.coverage", { checked: 7, total: 8 }))).closest("details")!;
-  const message = t(`home.score.binding.${phrase}`);
-  expect(within(disclosure).queryByText(message)).toBeNull();
-  disclosure.open = true;
-  fireEvent(disclosure, new Event("toggle"));
-  const result = await within(disclosure).findByText(message);
-  expect(result.closest("li")?.textContent).toContain(t("reports.v2.ad.infrastructure.controls.domain.ldap_channel_binding.label"));
-  expect(within(disclosure).getByText(t("home.score.check.failed"))).toBeTruthy();
-});
-
-const weekly = {
-  state: "available", domain_id: 7, domain_name: "example.test", time_zone: "UTC",
-  period: { from_utc: "2026-11-14T00:00:00Z", to_utc: "2026-11-21T00:00:00Z" }, generated_at: example.updated_at, can_print: true,
-  score: { state: "partial", expected_count: 8, first: { at: "2026-11-14T01:00:00Z", score: 88 },
-    last: { at: "2026-11-20T01:00:00Z", score: 100 }, delta: null, changes: [], issues: ["observation_gap"] },
-  decisions: { state: "available", marked_fixed: 3, expected: 1, false_positive: 2 },
-  risks: { state: "partial", observed_at: example.updated_at, items: [] },
-} satisfies HomeWeeklyReview;
-
-it("loads the weekly review on request and prints only the independently authorized payload", async () => {
-  vi.mocked(api.homeWeeklyReview).mockImplementation(async (_domain, _zone, _signal, print) => print
-    ? { ...weekly, decisions: { state: "denied" }, risks: { state: "denied" } } : weekly);
-  let printed = "";
-  const print = vi.spyOn(window, "print").mockImplementation(() => {
-    printed = document.querySelector("body > .sli-weekly-review__print")?.textContent ?? "";
-  });
-  show();
-  const button = await screen.findByRole("button", { name: t("home.weekly.title") });
-  expect(api.homeWeeklyReview).not.toHaveBeenCalled();
-  fireEvent.click(button);
-  const dialog = await screen.findByRole("dialog", { name: t("home.weekly.title") });
-  expect(await within(dialog).findByText("3 marked as fixed")).toBeTruthy();
-  expect(within(dialog).getByText(t("home.weekly.score.partial"))).toBeTruthy();
-  expect(within(dialog).getByText(t("home.weekly.riskPartial"))).toBeTruthy();
-  expect(within(dialog).queryByText(t("home.weekly.noRisks"))).toBeNull();
-  expect(document.querySelector(".sli-weekly-review__print")).toBeNull();
-  fireEvent.click(within(dialog).getByRole("button", { name: t("home.weekly.print") }));
-  await waitFor(() => expect(print).toHaveBeenCalledOnce());
-  expect(printed).toContain("First observation 88 / 100");
-  expect(printed).not.toContain("3 marked as fixed");
-  expect(api.homeWeeklyReview).toHaveBeenNthCalledWith(2, "7", "UTC", expect.any(AbortSignal), true);
-  await waitFor(() => expect(document.querySelector(".sli-weekly-review__print")).toBeNull());
-});
-
-it("clears the weekly report on access or domain change and honors a newly denied print", async () => {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const page = (domain: string) => <QueryClientProvider client={client}><WeeklyReview domain={domain} zone="UTC"/></QueryClientProvider>;
-  vi.mocked(api.homeWeeklyReview).mockResolvedValueOnce(weekly).mockResolvedValue({ state: "denied" });
-  const print = vi.spyOn(window, "print").mockImplementation(() => undefined);
-  const view = render(page("7"));
-  fireEvent.click(screen.getByRole("button", { name: t("home.weekly.title") }));
-  expect(await screen.findByText("3 marked as fixed")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: t("home.weekly.print") }));
-  expect(await screen.findByText(t("home.weekly.printUnavailable"))).toBeTruthy();
-  expect(print).not.toHaveBeenCalled();
-
-  vi.mocked(shell.useEffectiveAccess).mockReturnValue({ reports: [], subject: { id: 18 } } as unknown as ReturnType<typeof shell.useEffectiveAccess>);
-  view.rerender(page("7"));
-  await waitFor(() => expect(screen.queryByText("3 marked as fixed")).toBeNull());
-  expect(screen.queryByRole("button", { name: t("home.weekly.print") })).toBeNull();
-  view.rerender(page("8"));
-  await waitFor(() => expect(api.homeWeeklyReview).toHaveBeenLastCalledWith("8", "UTC", expect.any(AbortSignal)));
-  expect(screen.queryByText("example.test")).toBeNull();
 });
 
 it("filters the queue from the bar and removes the filter with the chip", async () => {
@@ -421,10 +315,38 @@ it("shows historical problems and context tables when the open tab is empty", as
   expect(screen.queryByRole("link", { name: /more (changes|deviations)/ })).toBeNull();
 });
 
+it("refreshes the AD pair and drops it on a mismatched domain response", async () => {
+  const counts = vi.fn<(value: SidebarCounts) => void>();
+  const data = (domain_id: number, ad_failures: number, ad_total: number) => ({
+    ...example, domain_id, sidebar_counts: { ad_failures, ad_total, domain_changes: null },
+  });
+  vi.mocked(api.homePeriod).mockResolvedValue(data(7, 6, 24));
+  show(period, counts);
+  expect(await screen.findByText("6 of 24 failed")).toBeTruthy();
+  vi.mocked(api.homePeriod).mockResolvedValue(data(7, 2, 13));
+  fireEvent.click(screen.getByRole("button", { name: t("shell.header.refresh") }));
+  expect(await screen.findByText("2 of 13 failed")).toBeTruthy();
+  await waitFor(() => expect(counts.mock.lastCall?.[0].counts?.["ad-report"]).toBe(2));
+  vi.mocked(api.homePeriod).mockResolvedValue(data(8, 3, 12));
+  fireEvent.click(screen.getByRole("button", { name: t("shell.header.refresh") }));
+  await waitFor(() => expect(screen.queryByText(t("home.adSettings"))).toBeNull());
+  expect(counts.mock.lastCall?.[0].counts?.["ad-report"]).toBeUndefined();
+});
+
+it("keeps AD navigation when the previous login is missing", async () => {
+  vi.mocked(api.homePeriod).mockResolvedValue({ ...example, since_previous_login: null,
+    sidebar_counts: { ad_failures: 6, ad_total: 24, domain_changes: null } });
+  show(period);
+  const link = await screen.findByRole("link", { name: t("home.adFailed", { failed: "6", total: "24" }) });
+  expect(link.getAttribute("href")).toBe("/app/report/ad.infrastructure?domain=7&qualification=failed");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Print|Печать|Недельный обзор|Weekly review/ })).toBeNull();
+});
+
 it("publishes the target report totals and explains the independent 5 of 17 preview", async () => {
   vi.mocked(api.reportV2Data).mockResolvedValue({ ...queue, series: { queue_counts: { current: 55, open: 50, active: 5 } } });
   vi.mocked(api.homePeriod).mockResolvedValue({
-    ...example, sidebar_counts: { ad_failures: 4, domain_changes: 1 },
+    ...example, sidebar_counts: { ad_failures: 4, ad_total: 24, domain_changes: 1 },
     weak_spots: { ...example.weak_spots, total: 17, items: Array.from({ length: 5 }, (_, i) => ({
       ...example.weak_spots.items[0], id: String(i), name: `Check ${i + 1}`,
       ...(i === 1 ? { report: "ad.users.v2" as const, href: "/app/report/ad.users.v2?domain=7&row_id=12" } : {}),
@@ -449,9 +371,11 @@ it("publishes the target report totals and explains the independent 5 of 17 prev
 
 it.each([
   [period, undefined, 1, undefined, undefined],
-  [period, { ad_failures: 0, domain_changes: null }, 1, undefined, 0],
-  [period.replace("domain=7", "scope=all"), { ad_failures: 4, domain_changes: 1 }, 1, undefined, undefined],
-  [period + "&q=synthetic", { ad_failures: 4, domain_changes: 1 }, undefined, 1, 4],
+  [period, { ad_failures: 6, domain_changes: null }, 1, undefined, undefined],
+  [period, { ad_failures: 6, ad_total: 5, domain_changes: null }, 1, undefined, undefined],
+  [period, { ad_failures: 0, ad_total: 24, domain_changes: null }, 1, undefined, undefined],
+  [period.replace("domain=7", "scope=all"), { ad_failures: 4, ad_total: 24, domain_changes: 1 }, 1, undefined, undefined],
+  [period + "&q=synthetic", { ad_failures: 4, ad_total: 24, domain_changes: 1 }, undefined, 1, 4],
 ] as const)("suppresses unconfirmed or differently scoped counts for %s", async (search, sidebar_counts, problems, changes, ad) => {
   vi.mocked(api.homePeriod).mockResolvedValue({
     ...example, sidebar_counts, weak_spots: { ...example.weak_spots, total: 17 }, changes: { ...example.changes, total: 25 },
@@ -467,7 +391,7 @@ it.each([
   ["partial", 4, 4], ["stale", 4, 4], ["partial", 0, undefined], ["stale", null, undefined],
 ] as const)("publishes a %s AD count only for observed deviations (%s)", async (state, supplied, expected) => {
   vi.mocked(api.homePeriod).mockResolvedValue({ ...example,
-    sidebar_counts: { ad_failures: supplied, ad_failures_state: state, domain_changes: 1 },
+    sidebar_counts: { ad_failures: supplied, ad_total: 24, ad_failures_state: state, domain_changes: 1 },
   });
   const published = vi.fn<(value: SidebarCounts) => void>();
   show(period, published);

@@ -63,6 +63,21 @@ it.each([
   expect(row.textContent).toContain(expected);
 });
 
+it("opens the failed population and counts every visible qualification", async () => {
+  window.history.replaceState(null, "", "/app/report/ad.infrastructure?domain=2&qualification=failed");
+  const rows = Array.from({ length: 24 }, (_, index) => ({
+    ...controls[2], row_id: String(index), qualification: index < 6 ? "failed"
+      : index === 6 ? "not_evaluated" : index === 7 ? "policy_not_defined" : "passed",
+  }));
+  vi.mocked(api.reportV2Data).mockResolvedValue(result([...rows,
+    { ...controls[3], control_id: "domain.ldap_channel_binding", actual_value: "UNKNOWN" }]));
+  renderReport();
+  const failed = await screen.findByRole("button", { name: /^(Deviations|Failed) 6$/ });
+  expect(failed.getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("button", { name: "All 24" })).toBeTruthy();
+  expect(screen.getAllByRole("button", { name: "DNS" })).toHaveLength(6);
+});
+
 it("keeps an unknown DC build neutral and filters patch failures by controller", async () => {
   const kbUrl = "https://support.example.test/en-us/help/0000001";
   const row = { control_id: "dc.security_updates", label: "Domain controller security updates", entity_type: "domain_controller", category: "domain_controllers" };

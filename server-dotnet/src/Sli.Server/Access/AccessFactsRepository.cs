@@ -123,7 +123,8 @@ public sealed class AccessFactsRepository(IPostgresConnectionFactory connections
                 r.name,r.owner_name,r.purpose,r.sensitivity,r.status,r.requestable,r.request_profile_json,
                 d.dataset_key,d.version as dataset_version,d.fields_json,d.actions_json,d.status as dataset_status
             from report_registry_v4 r join report_datasets_v4 d on d.id=r.dataset_id
-            where r.status='published' order by r.report_key,r.version desc
+            where r.status='published' and r.report_key <> 'home.weekly-review' and d.dataset_key <> 'home.weekly-review'
+            order by r.report_key,r.version desc
             """);
         var requests = includeReadProjection && userId.HasValue ? await Read("""
             select distinct on (report_key) id,report_key,status,created_at,updated_at,decision_reason

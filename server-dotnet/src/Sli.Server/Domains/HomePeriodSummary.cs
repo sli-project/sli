@@ -109,7 +109,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
         var operatorTask = ReadBlock("operators", openQueue && queueIds.Length > 0
             ? reads.Read(HomePeriodSql.OperatorContext, ct, ("session", principal.Type == "session"), ("user", principal.Id))
             : Task.FromResult<IReadOnlyList<JsonObject>>([]));
-        long? adFailures = null, allDomainChanges = null;
+        long? adFailures = null, adTotal = null, allDomainChanges = null;
         string? adFailureState = null;
         var checkReaders = new (string Key, Task<WeakSpot[]?> Read)[]
         {
@@ -265,6 +265,7 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
             if (includeContext)
                 result["sidebar_counts"] = Object(new {
                     ad_failures = query.Domain.HasValue ? adFailures : null,
+                    ad_total = query.Domain.HasValue ? adTotal : null,
                     ad_failures_state = query.Domain.HasValue ? adFailureState : null,
                     domain_changes = query.Domain.HasValue && events is not null ? allDomainChanges : null
                 });
@@ -369,6 +370,9 @@ internal sealed class HomePeriodSummary(HomeSummaryReaders reads, IGpoReadStore?
                     && (state is "ok" or "empty" || limited && failed > 0))
                 {
                     adFailures = failed;
+                    if (data["overview_total"] is JsonValue total && total.GetValueKind() == JsonValueKind.Number
+                        && long.TryParse(total.ToJsonString(), NumberStyles.None, CultureInfo.InvariantCulture, out long visible)
+                        && visible >= failed) adTotal = visible;
                     adFailureState = limited ? state : null;
                 }
                 var localized = ReportPresentation.Apply(data, english);

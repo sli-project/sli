@@ -98,6 +98,7 @@ public sealed partial class HomeSummaryEndpointTests
         var result = await Read(Report("ad.infrastructure"), Report("ad.users.v2"), Report("ad.gpo.v2"), target);
         var counts = result["sidebar_counts"]!.AsObject();
         Assert.Equal(expectedAd, (int?)counts["ad_failures"]);
+        Assert.Equal(expectedAd.HasValue ? 24 : (int?)null, (int?)counts["ad_total"]);
         Assert.Equal(expectedAd > 0 && (controlsState is "partial" or "stale") ? controlsState : null,
             counts.Text("ad_failures_state"));
         Assert.Equal(expectedChanges, (int?)counts["domain_changes"]);
@@ -187,7 +188,7 @@ public sealed partial class HomeSummaryEndpointTests
             if (request.Tab == "controls")
             {
                 var result = HomeJson.Object(new {
-                    state = controlsState, filtered_count = controlsState == "empty" ? 0 : 2,
+                    state = controlsState, overview_total = 24, filtered_count = controlsState == "empty" ? 0 : 2,
                     items = controlsState == "empty" ? System.Array.Empty<object>() : items,
                 });
                 if (controlsCountJson is not null) result["filtered_count"] = JsonNode.Parse(controlsCountJson);

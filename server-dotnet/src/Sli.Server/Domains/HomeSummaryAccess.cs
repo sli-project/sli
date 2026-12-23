@@ -75,10 +75,7 @@ public sealed class HomeSummaryAccess(IPostgresConnectionFactory connections, IR
         if (weekly)
         {
             var explicitlyDenied = facts.ReportAssignments.Where(row => row.Text("effect") == "deny").Select(row => row.Text("report_key")).ToHashSet();
-            var print = decision.Reports.FirstOrDefault(report => report.ReportKey == ReportEligibility.WeeklyPrintKey && report.Allowed);
-            if (print is not null)
-                reports.Add(new(new(print.ReportKey, print.ReportKey, "domain", new HashSet<string> { "security" },
-                    new HashSet<string>(), null, false), print, default, default) { Registered = false, Capabilities = capabilities });
+            if (explicitlyDenied.Contains(ReportEligibility.RetiredWeeklyKey)) return [];
             return reports.Select(report => report with { WeeklyDenied = explicitlyDenied.Contains(report.Rule.ReportKey) })
                 .ToArray();
         }

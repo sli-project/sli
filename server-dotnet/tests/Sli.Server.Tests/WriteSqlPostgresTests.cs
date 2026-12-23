@@ -634,13 +634,12 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
             var destination = weeklySubscription?["item"]?["id"]?.GetValue<string>();
             Assert.True(Guid.TryParse(destination, out var subscriptionKey));
             client.DefaultRequestHeaders.Add("Origin", "https://localhost");
-            await Check(weekly + "/begin", new { domain_id = 1 }, 403, error: "notifications_access_denied");
             await Check("/api/v1/access/assignments", new
             {
                 subject_type = "user", subject_id = 1, report_key = "home.weekly-review",
                 business_reason = "Synthetic weekly summary authorization", scope = new { kind = "domain", ids = new[] { 1 } },
                 field_categories = new[] { "security" }, allowed_actions = new[] { "view", "export" },
-            }, 201);
+            }, 400, error: "report_not_found");
             var begin = await Check(weekly + "/begin", new { domain_id = 1 });
             Assert.Equal("challenge_sent", begin?["state"]?.GetValue<string>());
             var enableBody = new

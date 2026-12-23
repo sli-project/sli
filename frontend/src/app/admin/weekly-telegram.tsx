@@ -52,7 +52,6 @@ export function WeeklyTelegramPanel({ onClose, subscriptions }: {
     </> : data && <>
       <p role="status">{t(`notify.weeklyTelegram.state.${data.state}`)}</p>
       <p>{t("notify.weeklyTelegram.scope")}</p>
-      {!data.domains.length && <p>{t("notify.weeklyTelegram.noDomains")}</p>}
       {!data.subscriptions.length && <p>{t("notify.weeklyTelegram.noSubscription")}</p>}
       {data.domains.length > 0 && data.subscriptions.length > 0 && <>
         <Select label={t("problems.queue.domain")} options={data.domains.map(domain => ({ value: domain.id, label: domain.name }))}

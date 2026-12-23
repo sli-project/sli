@@ -9,7 +9,7 @@ export function reportCatalogTitle(items: ReadonlyArray<{ key: string; title: st
   if (key === "workstations.overview") return t("shell.section.workstations");
   if (key === "watch.registry") return t("watch.title");
   if (key === "decoys.registry") return t("decoys.title");
-  if (key === "home.weekly-review") return t("home.weekly.printGrant");
+  if (key === "home.weekly-review") return t("access.center.audit.report");
   const path = reportTargetPath({ report_key: key, target_path: targetPath });
   const match = /^\/report\/([^/?#]+)/.exec(path);
   const catalogKey = match ? decodeURIComponent(match[1]) : key;
@@ -23,6 +23,7 @@ export function useReportTitles() {
 
 export function ReportTitle({ reportKey, name, targetPath }: { reportKey: string; name: string; targetPath?: string }) {
   const title = useReportTitles();
+  if (reportKey === "home.weekly-review") return <>{t("access.center.audit.report")}</>;
   const resolved = title(reportKey, name, targetPath);
   return <>{resolved === reportKey ? t("access.center.audit.report") : resolved} <TechnicalKey value={reportKey} label={t("access.audit.reportKey")}/></>;
 }

@@ -565,6 +565,12 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         var history = await PreviousFacts(db, observations, request.Domains, ct);
         var controls = AdInfrastructure.Compose(observations, request.Params, days, history: history);
         var allControls=AdInfrastructure.Compose(observations,Obj(new{view=request.Params.Text("view")??"overview"}),days,history: history);
+        bool overview = request.Tab == "controls" && request.Action == "view" && request.Params.Text("view") is null or "overview";
+        if (overview)
+        {
+            controls.RemoveAll(row => !AdInfrastructure.VisibleInOverview(row));
+            allControls.RemoveAll(row => !AdInfrastructure.VisibleInOverview(row));
+        }
         if (request.Tab == "controls" && request.Action == "view" && request.Params.Text("include_previous") == "true")
             await AdParameterHistory.AddPreviousAsync(db, request, controls, ct);
         var coverageRows=await AdJson.ReadAsync(db,"""
@@ -581,6 +587,7 @@ public sealed class AdV2Store(IPostgresConnectionFactory connections, IConfigura
         var coverage=Obj(new{expected_sections=new[]{"domain_posture","domain_health"},missing,stale,failed,partial,domains=coverageRows,state=state=="ok"?"available":state,freshness_threshold_seconds=86400,observed_at_utc=coverageRows.Select(r=>r.Text("observed_at_utc")).Where(t=>t is not null).Order().FirstOrDefault(),missing_sources=missing.Concat(failed).Concat(partial)});
         var result = Result(request.Key,state,controls,coverage);
         result["filtered_count"]=controls.Count;
+        if (overview) result["overview_total"] = allControls.Count;
         result["metrics"]=Array(new[]{("failed","Не пройдено","danger"),("not_evaluated","Не оценено","warning"),("policy_not_defined","Требование не задано","neutral"),("passed","Пройдено","success")}.Select(p=>Obj(new{key=p.Item1,label=p.Item2,value=allControls.Count(r=>r.Text("qualification")==p.Item1),tone=allControls.Any(r=>r.Text("qualification")==p.Item1)?p.Item3:"neutral",filter=new{qualification=p.Item1}})));
         result["limitations"]=AdInfrastructure.Limitations(coverage);
         return result;

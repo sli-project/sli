@@ -1,5 +1,3 @@
-using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Primitives;
 using Sli.Server.Access;
 using Sli.Server.Access.Administration;
 using Sli.Server.Auth;
@@ -44,7 +42,7 @@ internal sealed class WeeklyTelegramAuthorization(IPostgresConnectionFactory dat
         while (await rows.ReadAsync(ct))
         {
             long id = rows.GetInt64(0);
-            if (HomeWeeklyReview.PrintedSections(allowed, id) != WeeklyReviewSections.None) domains.Add(new(id, rows.GetString(1)));
+            if (HomeWeeklyReview.AllowedSections(allowed, id) != WeeklyReviewSections.None) domains.Add(new(id, rows.GetString(1)));
         }
         return domains.ToArray();
     }
@@ -58,7 +56,7 @@ internal sealed class WeeklyTelegramAuthorization(IPostgresConnectionFactory dat
         await using var check = new Npgsql.NpgsqlCommand("select exists(select 1 from public.domains where id=@id and not is_archived)", db);
         check.Parameters.AddWithValue("id", domain);
         if (await check.ExecuteScalarAsync(ct) is not true) return (null, WeeklyReviewSections.None);
-        try { return (actor, HomeWeeklyReview.PrintedSections(await reports.LoadWeeklyAsync(actor, ct), domain)); }
+        try { return (actor, HomeWeeklyReview.AllowedSections(await reports.LoadWeeklyAsync(actor, ct), domain)); }
         catch (HomeQueryException error) when (error.Status == 403) { return (null, WeeklyReviewSections.None); }
     }
 }
@@ -94,10 +92,7 @@ internal sealed class WeeklyTelegramService(WeeklyTelegramStore store, WeeklyTel
         var (actor, allowed) = await authorization.ReadAsync(schedule.Owner, schedule.Input.Domain, ct);
         if (actor is null || allowed == WeeklyReviewSections.None) return false;
 
-        var query = HomeSummaryQuery.Parse(new QueryCollection(new Dictionary<string, StringValues> { ["contract"] = "v5",
-            ["section"] = "weekly-print", ["domain_id"] = schedule.Input.Domain.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            ["tz"] = schedule.Input.Timezone }), window.Slot) with { Now = now, Current = window.Period, Language = schedule.Input.Language };
-        var review = await home.BuildAsync(actor, query, ct);
+        var review = await home.WeeklyTelegramAsync(actor, schedule.Input.Domain, schedule.Input.Timezone, window.Period, ct);
         var summary = WeeklyTelegramSummary.FromReview(review);
         if (summary.Sections == WeeklyReviewSections.None || (summary.Sections & allowed) != summary.Sections) return false;
         // Materializing the report may take time. Revalidate before publishing the immutable projection.

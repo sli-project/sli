@@ -259,7 +259,7 @@ export function AdStateReport({ definition: sourceDefinition, initialSearch }: {
     row.control_id !== "domain.ldap_channel_binding" || observed(row));
   useEffect(() => {
     if (filters.result === "not_evaluated" && current.data && ["ok", "empty", "partial", "stale"].includes(current.data.state)
-      && !current.data.items.some((row) => group(row) === "not_evaluated")) {
+      && !controls.some((row) => group(row) === "not_evaluated")) {
       setFilters((previous) => ({ ...previous, result: "all" }));
     }
   }, [filters.result, current.data]);

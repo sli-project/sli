@@ -1,7 +1,5 @@
 using System.Text.Json.Nodes;
-using Sli.Server.Access;
 using Sli.Server.Ad;
-using Sli.Server.Agents.Ingress;
 using Sli.Server.Agents.SnapshotPublication;
 using static Sli.Server.Domains.HomeJson;
 
@@ -10,62 +8,12 @@ namespace Sli.Server.Domains;
 internal sealed class HomeDomainScore(HomeSummaryReaders reads)
 {
     private static readonly string[] Sections = ["domain_posture", "domain_health"];
-    private static readonly string[] Fields = ["identity_basic", "technical", "security"];
     private static readonly string[] CheckIds = ["domain.ldap_signing", "domain.ldap_channel_binding", "dc.advertising",
         "dc.connectivity", "dc.services", "dc.sysvol", "dc.netlogon", "dc.dns"];
 
-    internal async Task<JsonObject> BuildAsync(HomeReport? report, HomeSummaryQuery query, CancellationToken ct)
-    {
-        if (report is null) return Object(new { state = "denied" });
-        var grant = report.Grant;
-        if (grant.Kind == DomainGrantKind.None || query.Domain is { } selected && !AllowsDomain(report, selected))
-            return Object(new { state = "denied" });
-        if (query.Domain is { } requested) grant = DomainGrant.Scoped([requested]);
-        var domainRows = await reads.Read($"select * from ({DomainRepository.Selection}) domain where not domain.is_archived", ct,
-            ("ids", grant.Kind == DomainGrantKind.All ? null : grant.DomainIds.ToArray()), ("installer_domain", WorkstationJournalAdmission.InstallerDomain));
-        var candidates = domainRows.Select(row => (Id: row.Number("id"), Name: row.Text("fqdn")))
-            .Where(item => AllowsDomain(report, item.Id))
-            .ToArray();
-        if (candidates.Length != 1)
-            return Object(new { state = query.Domain.HasValue || candidates.Length == 0 ? "denied" : "select_domain" });
-        var domain = candidates[0];
-
-        bool history = query.Section == "score-history";
-        var rows = await reads.Read(Sql(history), ct, ("domain", domain.Id), ("to", query.Now), ("sections", Sections));
-        if (!report.Available()) return Object(new { state = "denied" });
-        if (!history)
-        {
-            var result = Evaluate(query.Now, rows);
-            return Object(new { state = result.Score.HasValue ? "available" : "incomplete", method = "ad-controls-v1",
-                domain_id = domain.Id, domain_name = domain.Name, score = result.Score, checked_count = result.Checks.Count(c => c.State != "unknown"),
-                expected_count = CheckIds.Length, observed_at = result.ObservedAt, ldap_controller = result.LdapController,
-                controller_count = result.Controllers.Length,
-                sources = result.Sources.Select(s => new { section = s.Section, state = s.State == "partial" ? "incomplete" : s.State }),
-                checks = result.Checks.Select(CheckJson) });
-        }
-
-        return Object(new { state = "available", method = "ad-controls-v1", domain_id = domain.Id,
-            points = Timeline(rows).Select(p => new { at = p.At, score = p.Score, connected = p.Connected, changed_checks = p.ChangedChecks?.Select(CheckJson) }) });
-    }
-
-    internal static bool AllowsDomain(HomeReport report, long domain)
-    {
-        if (report.Capabilities is not { } capabilities || !report.Fields([domain], Fields)) return false;
-        if (capabilities.IsOwner) return true;
-        IReadOnlyList<IReadOnlyList<AccessResource>> resources = [[new("domain", domain) { DomainId = domain }]];
-        return Fields.All(field =>
-        {
-            string capability = "field." + field;
-            // The snapshot cannot prove which server/channel authorization applies to each historical witness.
-            return !capabilities.Policies.Any(policy => policy.CapabilityKey == capability && policy.Effect == "deny"
-                    && policy.Valid && !policy.Global && policy.Scope.Text("kind") != "domain")
-                && capabilities.DecideForResourceGroups(capability, resources).Allowed;
-        });
-    }
-
     internal async Task<JsonObject> WeeklyAsync(long domain, HomeWindow window, string zone, CancellationToken ct)
     {
-        var rows = await reads.Read(Sql(true, weekly: true), ct, ("domain", domain), ("from", window.From.ToUniversalTime()),
+        var rows = await reads.Read(Sql, ct, ("domain", domain), ("from", window.From.ToUniversalTime()),
             ("to", window.To.ToUniversalTime()), ("zone", zone), ("sections", Sections));
         var points = Timeline(rows);
         var observed = points.Where(point => point.Score.HasValue).ToArray();
@@ -73,19 +21,12 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
             && window.To - points[^1].At <= TimeSpan.FromHours(24);
         bool comparable = points.Length >= 2 && edgesCovered && points[0].Score.HasValue && points.Skip(1).All(point => point.Connected);
         return Object(new { state = observed.Length == 0 ? "missing" : comparable ? "available" : "partial",
-            method = "ad-controls-v1", expected_count = CheckIds.Length,
-            first = Observation(observed.FirstOrDefault()), last = Observation(observed.LastOrDefault()), observations = observed.Length,
-            delta = comparable ? points[^1].Score - points[0].Score : null,
-            changes = points.Where(p => p.ChangedChecks?.Length > 0).Select(p => new { at = p.At, checks = p.ChangedChecks!.Select(CheckJson) }),
-            issues = points.Select(p => p.Issue).Append(edgesCovered ? null : "window_gap").Where(issue => issue is not null).Distinct() });
+            first = Observation(observed.FirstOrDefault()), last = Observation(observed.LastOrDefault()),
+            delta = comparable ? points[^1].Score - points[0].Score : null });
     }
 
-    private static object CheckJson(Check check) => check.Reason is null
-        ? new { key = check.Key, state = check.State }
-        : new { key = check.Key, state = check.State, reason = check.Reason };
-    private static object? Observation(TimelinePoint? point) => point is null ? null : new { at = point.At, score = point.Score };
-
-    private sealed record TimelinePoint(DateTimeOffset At, int? Score, bool Connected, Check[]? ChangedChecks, string? Issue);
+    private static object? Observation(TimelinePoint? point) => point is null ? null : new { score = point.Score };
+    private sealed record TimelinePoint(DateTimeOffset At, int? Score, bool Connected);
 
     private static TimelinePoint[] Timeline(IReadOnlyList<JsonObject> rows)
     {
@@ -94,22 +35,18 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
         foreach (var group in rows.Where(row => row.Stamp("at") is not null).GroupBy(row => row.Stamp("at")!.Value).OrderBy(group => group.Key))
         {
             var point = Evaluate(group.Key, group);
-            string? issue = point.Score is null ? "incomplete_observation" : previous is null ? null
-                : previous.Score is null ? "incomplete_observation" : point.At - previous.At > TimeSpan.FromHours(24) ? "observation_gap"
-                : !point.Controllers.SequenceEqual(previous.Controllers) || !StringComparer.OrdinalIgnoreCase.Equals(point.LdapController, previous.LdapController)
-                    ? "source_changed" : null;
-            bool comparable = previous is not null && issue is null;
-            points.Add(new(point.At, point.Score, comparable, comparable ? point.Checks.Zip(previous!.Checks)
-                .Where(pair => pair.First.State != pair.Second.State).Select(pair => pair.First).ToArray() : null, issue));
+            bool connected = previous?.Score is not null && point.Score.HasValue
+                && point.At - previous.At <= TimeSpan.FromHours(24)
+                && point.Controllers.SequenceEqual(previous.Controllers)
+                && StringComparer.OrdinalIgnoreCase.Equals(point.LdapController, previous.LdapController);
+            points.Add(new(point.At, point.Score, connected));
             previous = point;
         }
         return points.ToArray();
     }
 
     private sealed record Source(string Section, string State);
-    private sealed record Check(string Key, string State, string? Reason = null);
-    private sealed record Point(DateTimeOffset At, DateTimeOffset? ObservedAt, string? LdapController, long[] Controllers,
-        Source[] Sources, Check[] Checks, int? Score);
+    private sealed record Point(DateTimeOffset At, string? LdapController, long[] Controllers, int? Score);
 
     private static bool ConfirmedControllers(JsonObject row)
     {
@@ -205,27 +142,19 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
             var states = controls.Where(row => row.Text("control_id") == id).Select(row => row.Text("qualification")).ToArray();
             var state = expected == 0 || states.Length != expected || states.Any(state => state is not ("passed" or "failed"))
                 ? "unknown" : states.Contains("failed") ? "failed" : "passed";
-            if (id != "domain.ldap_channel_binding" || expected == 0 || state != "unknown") return new Check(id, state);
-            var errors = domain?["health_error_codes"] as JsonArray;
-            string? reason = errors?.Select(error => error?.ToString()).FirstOrDefault(code => code is
-                "ldap_channel_binding_absent" or "ldap_channel_binding_unreadable" or
-                "ldap_channel_binding_invalid_type" or "ldap_channel_binding_out_of_range");
-            return new Check(id, state, reason ?? "not_received");
+            return state;
         }).ToArray();
-        int? score = checks.All(check => check.State != "unknown")
-            ? (int)Math.Round(100.0 * checks.Count(check => check.State == "passed") / CheckIds.Length, MidpointRounding.AwayFromZero) : null;
-        var observed = bySection.Values.Select(row => row.Stamp("observed_at")).Min();
-        return new(at, observed, ldapController, controllers, sources, checks, score);
+        int? score = checks.All(check => check != "unknown")
+            ? (int)Math.Round(100.0 * checks.Count(check => check == "passed") / CheckIds.Length, MidpointRounding.AwayFromZero) : null;
+        return new(at, ldapController, controllers, score);
     }
 
-    private static string Sql(bool history, bool weekly = false) => $$$"""
+    private const string Sql = """
         with points as materialized (
-            {{{(history ? $$"""
-            select distinct on (date_trunc('day',r.observed_at_utc,{{(weekly ? "@zone" : "'UTC'")}})) r.observed_at_utc as at
-            from public.ad_context_runs r where r.domain_id=@domain and {{(weekly ? "r.observed_at_utc>=@from and r.observed_at_utc<@to" : "r.observed_at_utc>@to-interval '30 days' and r.observed_at_utc<=@to")}}
+            select distinct on (date_trunc('day',r.observed_at_utc,@zone)) r.observed_at_utc as at
+            from public.ad_context_runs r where r.domain_id=@domain and r.observed_at_utc>=@from and r.observed_at_utc<@to
               and exists(select 1 from public.ad_context_sections s where s.run_id=r.run_id and s.section_name=any(@sections))
-            order by date_trunc('day',r.observed_at_utc,{{(weekly ? "@zone" : "'UTC'")}}),r.observed_at_utc desc
-            """ : "select @to::timestamptz as at")}}}
+            order by date_trunc('day',r.observed_at_utc,@zone),r.observed_at_utc desc
         ), inputs as materialized (
             select point.at,expected.section,r.run_id,r.observed_at_utc,r.status,r.section_status,r.record_count,r.scope_json
             from points point cross join unnest(@sections::text[]) expected(section)
@@ -256,7 +185,7 @@ internal sealed class HomeDomainScore(HomeSummaryReaders reads)
                   or (kind.value='ad_computer' and v.source_section='domain_health'
                     and v.attributes_json#>>'{attributes,infrastructure_role}'='domain_controller'))
               and v.valid_from_utc<=@to
-              and (v.valid_to_utc is null or v.valid_to_utc>={{{(weekly ? "@from-interval '24 hours'" : history ? "@to-interval '31 days'" : "@to-interval '24 hours'")}}})
+              and (v.valid_to_utc is null or v.valid_to_utc>=@from-interval '24 hours')
               and exists(select 1 from selected_runs picked where picked.section=v.source_section)
         ), observations as materialized (
             select picked.run_id,picked.section,

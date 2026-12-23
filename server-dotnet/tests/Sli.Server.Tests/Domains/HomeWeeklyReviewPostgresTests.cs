@@ -15,20 +15,8 @@ namespace Sli.Server.Tests.Domains;
 
 public sealed partial class HomeSummaryEndpointTests
 {
-    [Theory]
-    [InlineData("2026-03-09T12:00:00Z", "2026-03-02T05:00:00Z", "2026-03-09T04:00:00Z", 167)]
-    [InlineData("2026-11-02T12:00:00Z", "2026-10-26T04:00:00Z", "2026-11-02T05:00:00Z", 169)]
-    public void Weekly_review_uses_seven_closed_civil_days_including_dst(string now, string from, string to, int hours)
-    {
-        var query = HomeSummaryQuery.Parse(new QueryCollection(new Dictionary<string, StringValues>
-        { ["contract"] = "v5", ["section"] = "weekly-review", ["tz"] = "America/New_York" }), DateTimeOffset.Parse(now));
-        Assert.Equal(DateTimeOffset.Parse(from), query.Current.From);
-        Assert.Equal(DateTimeOffset.Parse(to), query.Current.To);
-        Assert.Equal(hours, query.Current.To.Subtract(query.Current.From).TotalHours);
-    }
-
     [Fact]
-    public async Task Weekly_review_separates_scopes_typed_decisions_and_current_risks_and_checks_print_grants()
+    public async Task Weekly_review_separates_scopes_typed_decisions_and_current_risks_for_telegram()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -91,72 +79,52 @@ public sealed partial class HomeSummaryEndpointTests
         var connections = new ScoreConnections(fixture);
         var principal = (await new Authentication().AuthenticateAsync(new DefaultHttpContext(), ct)).Principal!;
         var score = WithWeeklyCapabilities(Report("ad.infrastructure", ids: [1]));
-        var queue = Report("security.problems", fields: ["security", "identity_basic", "raw_evidence"], ids: [1]);
-        var printGrant = WithWeeklyCapabilities(Report(HomeWeeklyReview.PrintKey, fields: ["security"], ids: [1]), export: true);
-        printGrant = printGrant with { Rule = printGrant.Rule with { RequiredFields = new HashSet<string> { "security" } } };
-        Task<JsonObject> Read(string mode, long? domain, params HomeReport[] reports)
+        var queue = WithWeeklyCapabilities(Report("security.problems", fields: ["security", "identity_basic", "raw_evidence"], ids: [1]));
+        Task<JsonObject> Read(long domain, params HomeReport[] reports)
         {
-            var query = new Dictionary<string, StringValues> { ["contract"] = "v5", ["section"] = mode };
-            if (domain.HasValue) query["domain_id"] = domain.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            var service = new HomeSummaryService(new Reports(reports.Select(report => WithWeeklyCapabilities(report)).ToArray()), new DomainRepository(connections), new(new HomeSummaryRepository(connections)),
+            var service = new HomeSummaryService(new Reports(reports), new DomainRepository(connections), new(new HomeSummaryRepository(connections)),
                 problems: new ProblemRepository(connections, TimeProvider.System));
-            return service.BuildAsync(principal, HomeSummaryQuery.Parse(new QueryCollection(query), now), ct);
+            return service.WeeklyTelegramAsync(principal, domain, "UTC", new(now.AddHours(-12).AddDays(-7), now.AddHours(-12)), ct);
         }
 
-        var review = await Read("weekly-review", null, score, queue);
-        Assert.Equal(1, review.Number("domain_id"));
-        Assert.Equal(false, review.Boolean("can_print"));
+        var review = await Read(1, score, queue);
+        Assert.Null(review["can_print"]);
         Assert.Equal("partial", review["score"].Text("state"));
         Assert.Null(review["score"]!["delta"]);
         Assert.Equal(88, review["score"]!["first"].Number("score"));
         Assert.Equal(100, review["score"]!["last"].Number("score"));
-        Assert.Single(review["score"]!["changes"]!.AsArray());
         Assert.True(review["decisions"].Text("state") == "available", review.ToJsonString());
         Assert.Equal(1, review["decisions"].Number("marked_fixed"));
         Assert.Equal(1, review["decisions"].Number("expected"));
         Assert.Equal(1, review["decisions"].Number("false_positive"));
-        Assert.Equal(new long[] { 11, 10, 7 }, review["risks"]!["items"]!.AsArray().Select(item => item.Number("id")));
         Assert.DoesNotContain("private note", review.ToJsonString(), StringComparison.Ordinal);
         Assert.DoesNotContain("secret-object", review.ToJsonString(), StringComparison.Ordinal);
 
-        var print = await Read("weekly-print", 1, score, queue, printGrant);
-        Assert.True(print.Text("state") == "available", print.ToJsonString());
-        Assert.Equal(1, print["decisions"].Number("marked_fixed"));
-        Assert.Equal(3, print["risks"]!["counts"].Number("critical"));
-        Assert.Null(print["risks"]!["items"]);
-        Assert.DoesNotContain("privileged-group-addition", print.ToJsonString(), StringComparison.Ordinal);
-        var restricted = await Read("weekly-review", 1, Report("security.problems", fields: ["security"], ids: [1]));
-        Assert.Equal("denied", restricted["score"].Text("state"));
-        Assert.Equal("denied", restricted["decisions"].Text("state"));
-        Assert.Equal(false, restricted.Boolean("can_print"));
-        Assert.Equal("denied", (await Read("weekly-print", 1, queue, printGrant with { WeeklyDenied = true })).Text("state"));
-        var exportDenied = printGrant with { Capabilities = printGrant.Capabilities! with
+        Assert.Equal(3, review["risks"]!["counts"].Number("critical"));
+        Assert.Null(review["risks"]!["items"]);
+        Assert.Equal("denied", (await Read(902, score, queue)).Text("state"));
+        Assert.Equal("denied", (await Read(1, queue with { WeeklyDenied = true })).Text("state"));
+        Assert.Equal("denied", (await Read(1, WithWeeklyCapabilities(Report("ad.infrastructure", ids: [1]), export: false))).Text("state"));
+        var exportDenied = queue with { Capabilities = queue.Capabilities! with
         {
             Policies = [new("reports.export", "deny", true, false, JsonSerializer.SerializeToElement(new { kind = "domain", ids = new[] { 1 } }))]
         } };
-        Assert.Equal("denied", (await Read("weekly-print", 1, queue, exportDenied)).Text("state"));
-        var partialPrint = await Read("weekly-print", 1, score, queue with { WeeklyDenied = true }, printGrant);
-        Assert.Equal("denied", partialPrint["decisions"].Text("state"));
-        Assert.Equal("denied", partialPrint["risks"].Text("state"));
+        Assert.Equal("denied", (await Read(1, exportDenied)).Text("state"));
+        var partialReview = await Read(1, score, queue with { WeeklyDenied = true });
+        Assert.Equal("denied", partialReview["decisions"].Text("state"));
+        Assert.Equal("denied", partialReview["risks"].Text("state"));
         var sourceDenied = queue with { Capabilities = queue.Capabilities! with
         {
             Policies = [new("field.security", "deny", true, false, JsonSerializer.SerializeToElement(new { kind = "channel", values = new[] { "Security" } }))]
         } };
-        var protectedPrint = await Read("weekly-print", 1, score, sourceDenied, printGrant);
-        Assert.Equal("partial", protectedPrint["score"].Text("state"));
-        Assert.Equal("denied", protectedPrint["decisions"].Text("state"));
-        Assert.Equal("denied", protectedPrint["risks"].Text("state"));
-        Assert.Null(protectedPrint["risks"]!["counts"]);
-        Assert.Equal("denied", (await Read("weekly-print", 902, Report("security.problems", ids: [902]), printGrant)).Text("state"));
-        Assert.Equal("denied", (await Read("weekly-review", 902, score, queue)).Text("state"));
-        var other = await Read("weekly-review", 902, Report("ad.infrastructure", ids: [902]), Report("security.problems", ids: [902], fields: ["security", "identity_basic", "raw_evidence"]));
-        Assert.Equal("missing", other["score"].Text("state"));
-        Assert.Equal(1, other["decisions"].Number("marked_fixed"));
-        Assert.Empty(other["risks"]!["items"]!.AsArray());
-        Assert.Equal("select_domain", (await Read("weekly-review", null, score, Report("security.problems", ids: [902]))).Text("state"));
+        var restrictedReview = await Read(1, score, sourceDenied);
+        Assert.Equal("partial", restrictedReview["score"].Text("state"));
+        Assert.Equal("denied", restrictedReview["decisions"].Text("state"));
+        Assert.Equal("denied", restrictedReview["risks"].Text("state"));
+        Assert.Null(restrictedReview["risks"]!["counts"]);
     }
 
-    private static HomeReport WithWeeklyCapabilities(HomeReport report, bool export = false) => report with
+    private static HomeReport WithWeeklyCapabilities(HomeReport report, bool export = true) => report with
     {
         Capabilities = report.Capabilities! with { Capabilities = new HashSet<string>
             { "field.security", "field.identity_basic", "field.technical", "field.raw_evidence", "evidence.exact", "reports.export" } },
@@ -166,7 +134,7 @@ public sealed partial class HomeSummaryEndpointTests
     };
 
     [Fact]
-    public async Task Weekly_print_requires_explicit_domain_assignment_and_survives_schema_rollback_and_reapply()
+    public async Task Retired_weekly_grants_are_unavailable_but_active_denials_block_telegram()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -176,30 +144,29 @@ public sealed partial class HomeSummaryEndpointTests
         var reader = new AccessReadService(connections);
         var admin = Assert.IsType<Principal>(await reader.FindUserAsync(1, ct));
         var catalog = new HomeSummaryAccess(connections, new ReportRuleCatalog());
-        Assert.DoesNotContain(await catalog.LoadWeeklyAsync(admin, ct), item => item.Key == HomeWeeklyReview.PrintKey);
+        Assert.DoesNotContain(await catalog.LoadWeeklyAsync(admin, ct), item => item.Key == "home.weekly-review");
 
+        var loaded = await reader.LoadAsync(admin, ct);
+        var effective = JsonSerializer.SerializeToNode(AccessReadProjection.Compose(admin, loaded.Facts,
+            loaded.Capabilities, loaded.Reports, false))!;
+        Assert.DoesNotContain(effective["reports"]!.AsArray(), item => item.Text("report_key") == "home.weekly-review");
         var options = JsonSerializer.SerializeToNode(await reader.GetGrantOptionsAsync(ct))!;
-        var option = Assert.Single(options["items"]!.AsArray(), item => item.Text("report_key") == HomeWeeklyReview.PrintKey);
-        Assert.Equal(new[] { "domain" }, option!["scope_kinds"]!.AsArray().Select(item => item!.GetValue<string>()));
-        Assert.Equal(new[] { "export", "view" }, option["allowed_actions"]!.AsArray().Select(item => item!.GetValue<string>()));
+        Assert.DoesNotContain(options["items"]!.AsArray(), item => item.Text("report_key") == "home.weekly-review");
         var writer = new ReportAssignmentWriter(connections);
         Task<ReportAssignmentResult> Grant(object scope, string effect = "allow") => writer.CreateAsync(new(JsonSerializer.SerializeToElement(new
         {
-            report_key = HomeWeeklyReview.PrintKey, subject_type = "user", subject_id = admin.Id, scope, effect,
+            report_key = "home.weekly-review", subject_type = "user", subject_id = admin.Id, scope, effect,
             allowed_actions = new[] { "view", "export" }, field_categories = new[] { "security" }, business_reason = "Synthetic weekly permissions"
         })), new AssignmentActor("session", admin.Id), null, ct);
         await Assert.ThrowsAsync<AssignmentValidationException>(() => Grant(new { kind = "all" }));
-        await Grant(new { kind = "domain", ids = new[] { 1 } });
-        HomeReport print = Assert.Single(await catalog.LoadWeeklyAsync(admin, ct), item => item.Key == HomeWeeklyReview.PrintKey);
-        Assert.True(print.Fields([1], "security"));
-        Assert.False(print.Fields([902], "security"));
-        Assert.DoesNotContain(await catalog.LoadAsync(admin, ct), item => item.Key == HomeWeeklyReview.PrintKey);
-
-        await fixture.RollbackAfterAsync(592, ct);
-        Assert.DoesNotContain(await catalog.LoadWeeklyAsync(admin, ct), item => item.Key == HomeWeeklyReview.PrintKey);
-        await fixture.Pg.ApplyFileAsync(MigrationDirectory.Read(593).Single(item => item.Version == 593).Path, null, ct);
-        Assert.Contains(await catalog.LoadWeeklyAsync(admin, ct), item => item.Key == HomeWeeklyReview.PrintKey);
-        await Grant(new { kind = "domain", ids = new[] { 1 } }, "deny");
-        Assert.DoesNotContain(await catalog.LoadWeeklyAsync(admin, ct), item => item.Key == HomeWeeklyReview.PrintKey);
+        await Assert.ThrowsAsync<AssignmentValidationException>(() => Grant(new { kind = "domain", ids = new[] { 1 } }));
+        Assert.NotEmpty(await catalog.LoadWeeklyAsync(admin, ct));
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into access_report_assignments(subject_type,subject_id,report_key,effect,scope_json,field_categories,allowed_actions,source_type,business_reason,created_by)
+            values ('user',1,'home.weekly-review','deny','{"kind":"domain","ids":[1]}','{}','{}','direct','Synthetic denial',1)
+            """, ct);
+        Assert.Empty(await catalog.LoadWeeklyAsync(admin, ct));
+        Assert.NotEmpty(await catalog.LoadAsync(admin, ct));
     }
 }

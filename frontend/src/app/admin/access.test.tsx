@@ -51,6 +51,7 @@ vi.mock("../v4-mutation-workflows", () => ({
   createPackageAssignmentWithVerification: (body: unknown) => state.createPackage(body),
 }));
 
+import { ReportTitle } from "../report-titles";
 import { AccessCenterPage, AccessRequestsPage, AccessUserPage } from "./access";
 import { localeRuntime, setLocale, t } from "../../i18n";
 
@@ -225,3 +226,12 @@ it.each((["ru", "en"] as const).flatMap((locale) => ["2026-03-08T02:30", "2026-1
   } finally { setLocale("ru"); vi.restoreAllMocks(); }
 });
 
+
+it("labels a stored weekly assignment without exposing its retired key", async () => {
+  const key = "home.weekly-review";
+  const { container } = render(<QueryClientProvider client={new QueryClient()}>
+    <ReportTitle reportKey={key} name={key}/>
+  </QueryClientProvider>);
+  expect(await screen.findByText(t("access.center.audit.report"))).toBeTruthy();
+  expect(container.innerHTML).not.toContain(key);
+});
