@@ -313,6 +313,162 @@ grant execute on function public.password_live_pass721(jsonb,text,timestamptz),
     public.complete_password_live721(jsonb,text,bigint,timestamptz),
     public.read_live_spray721(jsonb,timestamptz),
     public.open_password_window721(jsonb,text,boolean,timestamptz,timestamptz,bigint,bigint,bigint[]) to adlog_semantic_worker;
+-- The fast transaction appends a fixed set of seed keys. Only the background
+-- consumer takes the queue lock. A crash commits either the pages or the
+-- publication and removal of the head, never an intermediate result.
+create table public.ntlm_work721(
+    scope_key text not null, live boolean not null, ticket bigint generated always as identity,
+    plan jsonb not null, primary key(scope_key,live,ticket)
+);
+revoke all on public.ntlm_work721 from public,adlog_user,adlog_storage_worker,adlog_semantic_worker;
+
+create function public.ntlm_work721(s jsonb,p_live boolean,p_ticket bigint,p_plan jsonb)
+returns table(ticket bigint,plan jsonb,binding text,page integer,plan_hash text,resume jsonb)
+language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare k text:=public.password_threshold_scope418(s,'qw.password-spray');
+    b public.finding_evidence_source_bindings:=public.password_v2_source_binding(s);
+begin
+    binding:=b.agent_id::text||':'||b.log_source_id::text;
+    if p_ticket=0 and p_plan is not null then
+        insert into public.ntlm_work721(scope_key,live,plan)
+        values(k,p_live,p_plan||jsonb_build_object('binding',binding));
+        return;
+    end if;
+    perform pg_advisory_xact_lock(hashtextextended('ntlm721:'||k||p_live,0));
+    if p_ticket>0 then
+        if p_plan is null then
+            delete from public.ntlm_work721 w where w.scope_key=k and w.live=p_live and w.ticket=p_ticket;
+        else
+            update public.ntlm_work721 w set plan=p_plan||jsonb_build_object('binding',binding)
+            where w.scope_key=k and w.live=p_live and w.ticket=p_ticket;
+        end if;
+        perform public.ntlm_stage702(s,p_live,0,null,null,null);
+        return;
+    end if;
+    select w.ticket,w.plan into ticket,plan from public.ntlm_work721 w
+        where w.scope_key=k and w.live=p_live order by w.ticket limit 1;
+    if ticket is null then return; end if;
+    select p.page,p.plan_hash,p.data->'resume' into page,plan_hash,resume from public.ntlm_pages702 p
+        where p.scope_key=k and p.live=p_live order by p.page desc limit 1;
+    return next;
+end $$;
+
+-- The first history scan has a special ten-minute floor. When it consists
+-- solely of unfinished NTLM work, keep its deferred keys until the first
+-- continuation. Either worker can claim this boundary under the lane lock.
+create table public.ntlm_initial721(scope_key text primary key, end_id bigint not null, due jsonb not null);
+revoke all on public.ntlm_initial721 from public,adlog_user,adlog_storage_worker,adlog_semantic_worker;
+create function public.ntlm_initial721(s jsonb,t timestamptz,p_end bigint)
+returns boolean language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare k text:=public.password_threshold_scope418(s,'qw.password-spray');
+    pending public.ntlm_initial721;
+begin
+    perform pg_advisory_xact_lock(hashtextextended('password-threshold:'||k||'qw.password-spray',0));
+    if p_end is not null then
+        if p_end<0 then
+            delete from public.ntlm_initial721 where scope_key=k;
+            return false;
+        end if;
+        update public.ntlm_initial721 set end_id=p_end where scope_key=k returning * into strict pending;
+        insert into public.password_threshold_deferred539(scope_key,rule_id,live,native_id,due_at)
+        select k,'qw.password-spray',false,d.native_id,d.due_at
+        from jsonb_to_recordset(pending.due) d(native_id bigint,due_at timestamptz) on conflict do nothing;
+        return false;
+    end if;
+    delete from public.ntlm_initial721 where scope_key=k returning * into pending;
+    if found then
+        delete from public.password_threshold_deferred539 d using jsonb_to_recordset(pending.due) a(native_id bigint,due_at timestamptz)
+        where d.scope_key=k and d.rule_id='qw.password-spray' and not d.live and d.native_id=a.native_id and d.due_at=a.due_at;
+        perform public.write_password_threshold_pass517(s,'qw.password-spray',pending.end_id,'current','[]');
+    end if;
+    if t is null or exists(select 1 from public.semantic_identity_attack_episodes_v301 e where e.scope_key=k
+        and e.rule_id='qw.password-spray' and e.entity_key=repeat('0',64) and e.episode_key=repeat('0',64)
+        and (e.password_state418->>'cursor')::bigint>0) then return false; end if;
+    insert into public.ntlm_initial721
+    select k,0,jsonb_agg(to_jsonb(a)) from (
+        select native_id,due_at from public.password_threshold_deferred539
+        where scope_key=k and rule_id='qw.password-spray' and not live and due_at<=t
+        order by due_at,native_id limit 8192) a having count(*)>0;
+    return found;
+end $$;
+revoke all on function public.ntlm_initial721(jsonb,timestamptz,bigint) from public;
+grant execute on function public.ntlm_initial721(jsonb,timestamptz,bigint) to adlog_semantic_worker;
+
+create function public.ntlm_absorbed721(s jsonb,ids bigint[])
+returns jsonb language plpgsql stable security definer set search_path=pg_catalog,pg_temp as $$
+declare k text:=public.password_threshold_scope418(s,'qw.password-spray');
+begin
+    return (select coalesce(jsonb_agg(i.id),'[]') from unnest(ids) i(id)
+        join public.semantic_identity_attack_episodes_v301 e on e.scope_key=k and e.rule_id='qw.password-spray'
+            and e.entity_key=repeat('0',64) and e.episode_key=repeat('0',64)
+            and i.id<=(e.password_state418->>'cursor')::bigint
+        where not exists(select 1 from public.password_threshold_deferred539 d
+            where d.scope_key=k and d.rule_id='qw.password-spray' and not d.live and d.native_id=i.id));
+end $$;
+revoke all on function public.ntlm_absorbed721(jsonb,bigint[]) from public;
+grant execute on function public.ntlm_absorbed721(jsonb,bigint[]) to adlog_semantic_worker;
+
+create function public.ntlm_states721(s jsonb,states jsonb)
+returns void language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+declare k text:=public.password_threshold_scope418(s,'qw.password-spray');
+    current_id bigint;
+begin
+    select (e.password_state418->>'cursor')::bigint into strict current_id
+    from public.semantic_identity_attack_episodes_v301 e
+    where e.scope_key=k and e.rule_id='qw.password-spray' and e.entity_key=repeat('0',64) and e.episode_key=repeat('0',64);
+    perform public.write_password_threshold_pass517(s,'qw.password-spray',current_id,'current',states);
+end $$;
+revoke all on function public.ntlm_states721(jsonb,jsonb) from public;
+grant execute on function public.ntlm_states721(jsonb,jsonb) to adlog_semantic_worker;
+
+-- Revalidate only the original seed and correlation keys, including successes.
+create function public.ntlm_inputs721(s jsonb,p_live boolean,keys721 jsonb)
+returns table(native_id bigint,event_id integer,occurred_at_utc timestamptz,sha256 text,fields jsonb)
+language plpgsql stable security definer set search_path=pg_catalog,pg_temp as $$
+declare k text:=public.password_threshold_scope418(s,'qw.password-spray');
+    b public.finding_evidence_source_bindings:=public.password_v2_source_binding(s);
+begin
+    if jsonb_array_length(keys721)>8192 then raise exception 'ntlm_inputs721_page'; end if;
+    return query select h.event_id,h.event_kind,h.time_created_utc,encode(h.source_sha256,'hex'),
+        jsonb_build_object('TargetUserName',left(coalesce(h.method#>>'{$principals,TargetUserName}',h.fields->>'TargetUserName'),257),
+            'Workstation',left(public.ntlm_station702(h.method,h.fields),257),
+            'IpAddress',left(coalesce(h.method#>>'{$principals,IpAddress}',h.fields->>'IpAddress'),129),
+            'Status',left(coalesce(h.outcome->>'Status',h.fields->>'Status',h.method->>'Status'),32),
+            'domain_id',h.domain_id)
+    from jsonb_array_elements(keys721) a cross join lateral (
+        select e.* from public.password_threshold_inputs573 e
+        where e.time_created_utc=(a.value->>0)::timestamptz and e.event_id=(a.value->>1)::bigint
+          and e.event_kind in (4776,4625) and e.event_id>0
+          and e.source_instance_id=s->>'source_instance_id'
+          and (e.method->'$origin')-'agent_id'-'log_source_id'=s
+          and e.method#>>'{$origin,agent_id}'=b.agent_id::text and e.method#>>'{$origin,log_source_id}'=b.log_source_id::text
+        limit 1
+    ) h where not exists(select 1 from public.password_threshold_deferred539 d
+        where d.scope_key=k and d.rule_id='qw.password-spray' and d.live=p_live and d.native_id=h.event_id);
+end $$;
+
+-- Look ahead across storage and station boundaries before declaring a resume.
+do $patch$
+declare original text:=pg_get_functiondef('public.ntlm_history620(jsonb,jsonb,bigint,boolean,jsonb)'::regprocedure);
+    patched text;
+begin
+    insert into public.password_restore721 values(original);
+    patched:=replace(original,'keys702 jsonb:=','next_key jsonb; keys702 jsonb:=');
+    patched:=replace(patched,'8192-jsonb_array_length(keys702)','8193-jsonb_array_length(keys702)');
+    patched:=replace(patched,$old$                if jsonb_array_length(keys702)=8192 then
+                    return jsonb_build_object('keys',keys702,'resume',jsonb_build_array(w.idx,part->-1->0,part->-1->1,storage));
+                end if;$old$,$new$                if jsonb_array_length(keys702)>=8192 then
+                    next_key:=coalesce(next_key,jsonb_build_array(w.idx,keys702->8191->0,keys702->8191->1,storage));
+                    if jsonb_array_length(keys702)>8192 then
+                        return jsonb_build_object('keys',keys702-8192,'resume',next_key);
+                    end if;
+                end if;$new$);
+    if strpos(patched,'keys702-8192')=0 then raise exception 'ntlm_page721_shape'; end if;
+    execute patched;
+end $patch$;
+revoke all on function public.ntlm_work721(jsonb,boolean,bigint,jsonb),public.ntlm_inputs721(jsonb,boolean,jsonb) from public;
+grant execute on function public.ntlm_work721(jsonb,boolean,bigint,jsonb),public.ntlm_inputs721(jsonb,boolean,jsonb) to adlog_semantic_worker;
+
 insert into public.schema_migrations(version,name) values(721,'password_live');
 reset role;
 commit;

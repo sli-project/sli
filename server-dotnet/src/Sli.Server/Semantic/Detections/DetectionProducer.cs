@@ -93,7 +93,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             if (passwordThresholds && identity && scope.PluginId == "sli.windows.ad-dc")
                 foreach (string rule in PasswordAttacks.Rules)
                 {
-                    try { passwordJobs += await RunPasswordThreshold(connection, scope, rule, DateTimeOffset.UtcNow, ct, live==true); }
+                    try { passwordJobs += await RunPasswordThreshold(connection, scope, rule, DateTimeOffset.UtcNow, ct, live==true, separateNtlm: Work is not null && Runtime is not null); }
                     catch (Exception error) when (error is not OperationCanceledException && connection.FullState == ConnectionState.Open && !SemanticWork.ConnectionWait(error)) { passwordFailure = error; }
                 }
             if (identity && scope.PluginId=="sli.windows.ad-dc" && live==false)
@@ -153,6 +153,15 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                 : null;
             var batch = await Work.Run($"attack_source:{key}:{identity}:{live}",
                 () => RunSource((connection, diagnostic) => Run(connection, source, identity, diagnostic)), ct, live: live == true);
+            var ntlm = passwordThresholds && identity && source["scope"].Text("plugin_id") == "sli.windows.ad-dc"
+                ? await Work.Run($"ntlm_history:{key}:{live}", () => RunSource((connection, _) =>
+                    RunNtlmStep(connection, PasswordScope.Read(source["scope"]), live == true, ct)), ct)
+                : null;
+            added += ntlm?.Jobs ?? 0;
+            failed += ntlm?.Failed ?? 0;
+            if (ntlm is not null)
+                foreach (var reason in ntlm.FailureReasons)
+                    for (int i = 0; i < reason.Value!.GetValue<int>(); i++) diagnostics.Add(new JsonObject { ["reason"] = reason.Key });
             added += (batch?.Jobs ?? 0) + (kerberos?.Jobs ?? 0);
             failed += Math.Max(batch?.Failed ?? 0, kerberos?.Failed ?? 0);
             completed += Math.Max(batch?.Completed ?? 0, kerberos?.Completed ?? 0);
@@ -185,8 +194,80 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
         var execution=definition["source_selector"]!["execution"]!.AsObject();var rows=await sql.Rows("select public.ensure_default_qw_policy(@id,1,@definition) as enabled",ct,("id",DetectionSignal.PolicyId(execution)),("definition",CanonicalJson.Serialize(definition,ensureAscii:false)));
         D.Require(rows.Count==1&&rows[0]["enabled"] is JsonValue v&&v.TryGetValue<bool>(out _),"detection_admission_unconfirmed");return rows[0]["enabled"]!.GetValue<bool>();
     }
+    private static async Task<Dictionary<string, PasswordAttacks.Episode>> PasswordEpisodes(IDetectionSql sql,
+        PasswordScope scope, string rule, DateTimeOffset from, bool liveSpray, CancellationToken ct,
+        HashSet<string>? historyEntities = null)
+    {
+        var active = (await sql.Rows("select * from public.read_password_threshold_episodes418(@scope,@rule,@from)", ct,
+            ("scope", scope.Document), ("rule", rule), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds))))
+            .ToDictionary(row => D.Text(row["entity_key"]), row => PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject()) with
+            { ClosedAt = row["closed_at"] is { } closed ? D.Time(closed) : null });
+        historyEntities?.UnionWith(active.Keys);
+        if (liveSpray)
+        {
+            var saved = await sql.Rows("select * from public.read_live_spray721(@scope,@from)", ct,
+                ("scope", scope.Document), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds)));
+            foreach (var row in saved)
+            {
+                string entity = D.Text(row["entity_key"]);
+                var prior = PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject());
+                if (!active.TryGetValue(entity, out var history) ||
+                    history.ClosedAt is null && (prior.LastFailure > history.LastFailure ||
+                        prior.LastFailure == history.LastFailure && prior.Attempts > history.Attempts))
+                {
+                    historyEntities?.Remove(entity);
+                    active[entity] = prior;
+                }
+            }
+        }
+        return active;
+    }
+
+    private static async Task<int> PublishThresholds(IDetectionSql sql, PasswordScope scope, string rule,
+        PasswordThresholdPolicy policy, IEnumerable<JsonObject> signals, Dictionary<JsonObject, JsonObject> fullStates,
+        JsonArray states, bool live, bool liveSpray, bool lanes, bool batched, CancellationToken ct)
+    {
+        int jobs = 0;
+        foreach (var batch in signals.Chunk(batched ? 64 : 1))
+        {
+            var episodes = new JsonArray();
+            foreach (var signal in batch)
+            {
+                var facts = PasswordAttacks.Validate(signal);
+                if (liveSpray && fullStates.Remove(signal, out var full)) facts = full;
+                episodes.Add(new JsonObject { ["entity_key"] = signal["entity_key"]!.DeepClone(),
+                    ["episode_key"] = signal["episode_key"]!.DeepClone(), ["facts"] = facts.DeepClone(), ["policy"] = policy.Document });
+            }
+            if (lanes)
+            {
+                var keys = await sql.Rows("select * from public.password_threshold_episodes519(@scope,@rule,@live,@episodes) order by ordinal", ct,
+                    ("scope", scope.Document), ("rule", rule), ("live", live), ("episodes", episodes));
+                for (int i=0;i<batch.Length;i++)
+                {
+                    batch[i]["episode_key"] = keys[i]["episode_key"].Copy();
+                    episodes[i]!["episode_key"] = keys[i]["episode_key"].Copy();
+                }
+            }
+            if (!live)
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    var state = episodes[i].Copy();
+                    if (fullStates.Remove(batch[i], out var full)) state!["facts"] = full;
+                    states.Add(state);
+                }
+            if (batched)
+            {
+                await ResolveThresholdBatch(sql, batch, ct);
+                if (lanes) jobs += await EnqueueThresholdBatch(sql, batch, ct);
+                else foreach (var signal in batch) jobs += await EnqueueResolved(sql, signal, ct);
+            }
+            else jobs += await Enqueue(sql, batch[0], ct);
+        }
+        return jobs;
+    }
+
     internal static async Task<int> RunPasswordThreshold(NpgsqlConnection db, PasswordScope scope, string rule, DateTimeOffset now, CancellationToken ct,
-        bool live = false)
+        bool live = false, bool separateNtlm = false)
     {
         try
         {
@@ -240,13 +321,17 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                 }
             }
             JsonObject? progress = null;
-            if (rule == PasswordAttacks.Spray && schema.Flag("ntlm_pages"))
+            if (!bounded && rule == PasswordAttacks.Spray && schema.Flag("ntlm_pages"))
             {
                 progress = (await sql.Rows("select * from public.ntlm_resume702(@scope,@live)", ct,
                     ("scope", scope.Document), ("live", live))).Single();
                 if (progress["pass_at"] is { } passAt) now = D.Time(passAt);
                 await sql.Execute("savepoint ntlm_pass", ct);
             }
+            bool initialDue = bounded && !live && rule == PasswordAttacks.Spray &&
+                (await sql.Rows("select public.ntlm_initial721(@s,@now,null) as due", ct,
+                    ("s", scope.Document), ("now", now))).Single().Flag("due");
+            bool queuedNtlm = false;
             (string, object?)[] passArgs = [("scope", scope.Document), ("rule", rule), ("now", now)];
             string passQuery = bounded && live ? "select * from public.password_live_pass721(@scope,@rule,@now)"
                 : windowed ? "select * from public.password_threshold_pass539(@scope,@rule,@now,@live)"
@@ -359,25 +444,8 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                 bool ntlm = rule == PasswordAttacks.Spray && schema.Flag("ntlm") &&
                     rows.Any(row => row.EventId == 4776 && PasswordAttacks.Station(row) is not null);
                 if (ntlm) from -= PasswordAttacks.SlowWindow;
-                var active = (await sql.Rows("select * from public.read_password_threshold_episodes418(@scope,@rule,@from)", ct,
-                    ("scope", scope.Document), ("rule", rule), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds))))
-                    .ToDictionary(row => D.Text(row["entity_key"]), row => PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject()) with
-                    { ClosedAt = row["closed_at"] is { } closed ? D.Time(closed) : null });
+                var active = await PasswordEpisodes(sql, scope, rule, from, liveSpray, ct);
                 IReadOnlyDictionary<string, PasswordAttacks.SprayContinuity>? openings = null;
-                if (liveSpray)
-                {
-                    var saved = await sql.Rows("select * from public.read_live_spray721(@scope,@from)", ct,
-                        ("scope", scope.Document), ("from", from.AddSeconds(-PasswordAttacks.QuietSeconds)));
-                    foreach (var row in saved)
-                    {
-                        string entity = D.Text(row["entity_key"]);
-                        var prior = PasswordAttacks.Episode.Read(D.Text(row["episode_key"]), row["facts"]!.AsObject());
-                        if (!active.TryGetValue(entity, out var history) ||
-                            history.ClosedAt is null && (prior.LastFailure > history.LastFailure ||
-                                prior.LastFailure == history.LastFailure && prior.Attempts > history.Attempts))
-                            active[entity] = prior;
-                    }
-                }
                 if (!bounded && live && ntlm && schema.Flag("ntlm_openings"))
                 {
                     var retained = await sql.Rows("select * from public.read_ntlm_openings716(@scope,@now)", ct,
@@ -385,7 +453,9 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                     openings = retained.ToDictionary(row => D.Text(row["entity_key"]), row => new PasswordAttacks.SprayContinuity(
                         D.Text(row["episode_key"]), D.Time(row["first_at"]), D.Time(row["last_failure"])));
                 }
-                if (ntlm && freshIds is not null && !await PasswordAttacks.WarmNtlm(sql, scope, policy, rows,
+                if (ntlm && bounded)
+                    queuedNtlm = await QueueNtlm(sql, scope, policy, rows, freshIds!, active, cursor, Math.Max(end, cursor), live, now, liveFloor, ct);
+                else if (ntlm && freshIds is not null && !await PasswordAttacks.WarmNtlm(sql, scope, policy, rows,
                     freshIds, active, Math.Max(end, cursor), live, ct, progress, now, openings))
                 {
                     await tx.CommitAsync(ct);
@@ -396,46 +466,12 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
                 var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now,
                     prioritizeLive: batched, excludeUnknown: schema.Flag("failed_logon_counts"), continuity: continuity, freshIds: freshIds,
                     publishSuccess: schema.Flag("standalone_success") ? successes.Add : null,
-                    saveState: live && !liveSpray ? null : fullStates.Add, openings: openings);
+                    saveState: live && !liveSpray ? null : fullStates.Add, openings: openings, fastNtlm: bounded);
                 if (live) signals = signals.Where(signal => D.Time(signal["occurred_at_utc"]) >= liveFloor);
                 // The episode locks are shared with the live lane only for its short commit.
                 // Losing a whole history pass to a one-second wait would cost far more.
                 else if (lanes) await sql.Execute("set local lock_timeout='30s'", ct);
-                foreach (var batch in signals.Chunk(batched ? 64 : 1))
-                {
-                    var episodes = new JsonArray();
-                    foreach (var signal in batch)
-                    {
-                        var facts = PasswordAttacks.Validate(signal);
-                        if (liveSpray && fullStates.Remove(signal, out var full)) facts = full;
-                        episodes.Add(new JsonObject { ["entity_key"] = signal["entity_key"]!.DeepClone(),
-                            ["episode_key"] = signal["episode_key"]!.DeepClone(), ["facts"] = facts.DeepClone(), ["policy"] = policy.Document });
-                    }
-                    if (lanes)
-                    {
-                        var keys = await sql.Rows("select * from public.password_threshold_episodes519(@scope,@rule,@live,@episodes) order by ordinal", ct,
-                            ("scope", scope.Document), ("rule", rule), ("live", live), ("episodes", episodes));
-                        for (int i=0;i<batch.Length;i++)
-                        {
-                            batch[i]["episode_key"] = keys[i]["episode_key"].Copy();
-                            episodes[i]!["episode_key"] = keys[i]["episode_key"].Copy();
-                        }
-                    }
-                    if (!live)
-                        for (int i = 0; i < batch.Length; i++)
-                        {
-                            var state = episodes[i].Copy();
-                            if (fullStates.Remove(batch[i], out var full)) state!["facts"] = full;
-                            states.Add(state);
-                        }
-                    if (batched)
-                    {
-                        await ResolveThresholdBatch(sql, batch, ct);
-                        if (lanes) jobs += await EnqueueThresholdBatch(sql, batch, ct);
-                        else foreach (var signal in batch) jobs += await EnqueueResolved(sql, signal, ct);
-                    }
-                    else jobs += await Enqueue(sql, batch[0], ct);
-                }
+                jobs += await PublishThresholds(sql, scope, rule, policy, signals, fullStates, states, live, liveSpray, lanes, batched, ct);
                 if (live) successes.RemoveAll(signal => D.Time(signal["occurred_at_utc"]) < liveFloor);
                 if (successes.Count > 0 && await Admit(sql, PasswordAttacks.PolicyDefinition(scope, PasswordAttacks.Success, policy), ct))
                 {
@@ -455,8 +491,15 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             else if (live && (windows.Count > 0 || windowed && pass.Flag("advanced")))
                 await sql.Execute("select public.complete_password_threshold_live519(@scope,@rule,@end)", ct,
                     ("scope", scope.Document), ("rule", rule), ("end", end));
-            if (!live) await RecordPasswordPass(sql, scope, rule, end, "current", states, ct, batched);
+            bool pendingInitial = initialDue && cursor == 0 && queuedNtlm && jobs == 0 && states.Count == 0;
+            if (initialDue)
+                await sql.Execute("select public.ntlm_initial721(@s,null,@end)", ct,
+                    ("s", scope.Document), ("end", pendingInitial ? end : -1L));
+            if (!live && !pendingInitial) await RecordPasswordPass(sql, scope, rule, end, "current", states, ct, batched);
             await tx.CommitAsync(ct);
+            // Sequential callers also drain one background step after the fast commit.
+            if (bounded && rule == PasswordAttacks.Spray && !separateNtlm)
+                jobs += await RunNtlmStep(db, scope, live, ct);
             return jobs;
         }
         catch (Exception error) when (!live && error is not OperationCanceledException && !ct.IsCancellationRequested && db.FullState == ConnectionState.Open && !SemanticWork.ConnectionWait(error))

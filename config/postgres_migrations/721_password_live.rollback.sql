@@ -10,7 +10,12 @@ do $$ begin
 end $$;
 set local role adlog_storage_owner;
 
-do $$ begin execute (select definition from public.password_restore721); end $$;
+do $$ declare body text; begin
+    for body in select definition from public.password_restore721 loop execute body; end loop;
+end $$;
+drop function public.ntlm_absorbed721(jsonb,bigint[]),public.ntlm_states721(jsonb,jsonb),public.ntlm_work721(jsonb,boolean,bigint,jsonb),public.ntlm_inputs721(jsonb,boolean,jsonb);
+drop function public.ntlm_initial721(jsonb,timestamptz,bigint);
+drop table public.ntlm_initial721,public.ntlm_work721;
 drop table public.password_restore721;
 drop function public.password_live_pass721(jsonb,text,timestamptz),
     public.complete_password_live721(jsonb,text,bigint,timestamptz),
