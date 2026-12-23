@@ -135,22 +135,59 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         }
     }
 
-    private sealed class MeasuredSession(IReportSession inner, List<Measurement> measurements) : IReportSession
+    private sealed class MeasuredSession(IReportSession inner, List<Measurement> measurements, Action<string, JsonNode>? plan = null) : IReportSession
     {
         public async Task<IReadOnlyList<JsonObject>> QueryAsync(string sql, IReadOnlyList<object?> values, CancellationToken ct)
         {
-            if (sql.StartsWith("with short_events", StringComparison.Ordinal) ||
-                sql.StartsWith("select greatest(", StringComparison.Ordinal))
+            bool textWindows = sql.StartsWith("select max(time_created_utc) as window_event", StringComparison.Ordinal);
+            bool seek = textWindows || sql.StartsWith("select greatest(", StringComparison.Ordinal);
+            if (seek || sql.StartsWith("with short_events", StringComparison.Ordinal))
             {
-                var explanation = await inner.QueryAsync(Explain + sql, values, ct);
-                string name = sql.StartsWith("select greatest(", StringComparison.Ordinal) ? "Seek window" : "Read rows";
-                measurements.Add(Measure(name, explanation.Single()["QUERY PLAN"]![0]!));
+                string name = textWindows ? "Seek text windows" : seek ? "Seek window" : "Read rows";
+                var explanation = (await inner.QueryAsync(Explain + sql, values, ct)).Single()["QUERY PLAN"]![0]!;
+                measurements.Add(Measure(name, explanation));
+                if (plan is not null)
+                {
+                    plan(name, explanation);
+                    var timed = Explain.Replace("timing off", "timing on", StringComparison.Ordinal);
+                    plan(name, (await inner.QueryAsync(timed + sql, values, ct)).Single()["QUERY PLAN"]![0]!);
+                }
             }
             return await inner.QueryAsync(sql, values, ct);
         }
 
         public Task CommitAsync(CancellationToken ct) => inner.CommitAsync(ct);
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    internal static async Task MeasureVolumeIpAsync(SqlPostgresFixture fixture, DateTimeOffset end, string address, CancellationToken ct)
+    {
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+        var measurements = new List<Measurement>();
+        await using var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        var session = new MeasuredSession(db, measurements, (name, explanation) =>
+        {
+            var root = explanation["Plan"]!;
+            bool timed = root["Actual Total Time"] is not null;
+            Console.WriteLine(FormattableString.Invariant($"{name} timing={timed} execution={Number(explanation, "Execution Time"):F2} ms"));
+            foreach (var node in PlanNodes(root))
+            {
+                double loops = Number(node, "Actual Loops");
+                double ms = Number(node, "Actual Total Time") * loops;
+                if (loops == 0 || timed && ms < 1) continue;
+                string label = $"{node["Node Type"]} {node["Subplan Name"] ?? node["Alias"]}";
+                string buffers = $"hits={Number(node, "Shared Hit Blocks")} reads={Number(node, "Shared Read Blocks")}";
+                string temp = $"temp={Number(node, "Temp Read Blocks")}/{Number(node, "Temp Written Blocks")}";
+                string elapsed = timed ? FormattableString.Invariant($" ms={ms:F2}") : "";
+                Console.WriteLine($"  {label} rows={Number(node, "Actual Rows")} loops={loops} {buffers} {temp}{elapsed}");
+            }
+        });
+        var page = await ReadAsync(session, Options with { Domain = null, PageOnly = true, Part = JournalPart.Rows,
+            IncludePeriodMetadata = true, HideOpenEvidenceFor = access }, end.AddDays(-1), end, end.AddDays(-14), ct, term: address);
+        Assert.NotEmpty(page["items"]!.AsArray());
+        Assert.Contains(measurements, m => m.Statement == "Seek text windows");
+        Assert.Contains(measurements, m => m.Statement == "Read rows");
     }
 
     private sealed class SearchTimings(IReportDatabase database, ITestOutputHelper output) : IReportDatabase
@@ -2837,7 +2874,7 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
     }
 
     private static Task<JsonObject> ReadAsync(IReportSession db, JournalOptions options, DateTimeOffset start,
-        DateTimeOffset end, DateTimeOffset boundary, CancellationToken ct, string? cursor = null, JsonObject? definition = null, int limit = 50)
+        DateTimeOffset end, DateTimeOffset boundary, CancellationToken ct, string? cursor = null, JsonObject? definition = null, int limit = 50, string? term = null)
     {
         var query = new Dictionary<string, string>
         {
@@ -2845,11 +2882,12 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
             ["time_to"] = end.ToString("O", CultureInfo.InvariantCulture),
         };
         if (cursor is not null) query["cursor"] = cursor;
+        if (term is not null) query["q"] = term;
         return JournalPage.ReadAsync(db, new ReportQuery(), "", definition ?? new JsonObject(),
             ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"], query, options, limit, boundary, ct);
     }
 
-    private static async Task SeedAsync(SqlPostgresFixture fixture, DateTimeOffset end, CancellationToken ct,
+    internal static async Task SeedAsync(SqlPostgresFixture fixture, DateTimeOffset end, CancellationToken ct,
         int bulkEvents, bool pairedEvidence = false)
     {
         await using var db = await fixture.Pg.OpenAsync(ct);

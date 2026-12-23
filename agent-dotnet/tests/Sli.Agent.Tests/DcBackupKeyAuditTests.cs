@@ -68,8 +68,8 @@ public sealed class DcBackupKeyAuditTests : IDisposable
     private static IEnumerable<System.Net.IPAddress> Interfaces() =>
         [System.Net.IPAddress.Parse(Address + "%12"), System.Net.IPAddress.Parse("192.0.2.1")];
 
-    private static string Fixture(int id) =>
-        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Dpapi", $"sample-{id}.xml"));
+    private static string Fixture(int id, string prefix = "") =>
+        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Dpapi", $"sample-{prefix}{id}.xml"));
 
     [Theory]
     [InlineData("191047400")]
@@ -91,11 +91,14 @@ public sealed class DcBackupKeyAuditTests : IDisposable
         Assert.True(string.CompareOrdinal(Stamp(login.Replace("191047400", "191047600")), end) > 0);
     }
 
-    [Fact]
-    public void Another_interface_preserves_the_whole_pair()
+    [Theory]
+    [InlineData("")]
+    [InlineData("foreign-")]
+    [InlineData("local-admin-")]
+    public void Reads_without_controller_self_access_proof_preserve_the_whole_pair(string prefix)
     {
-        var login = Fixture(4624);
-        var read = Fixture(4662);
+        var login = Fixture(4624, prefix);
+        var read = Fixture(4662, prefix);
         var sample = Module([login, read], Controller, new(addresses: () => [System.Net.IPAddress.Parse("192.0.2.1")]))
             .Collect(null, Helpers.Now, "Security").Sample!;
         Assert.Equal(0, sample.FilteredCount);
@@ -369,7 +372,9 @@ public sealed class DcBackupKeyAuditTests : IDisposable
         var container = externalContainer ? WindowsAuditApi.WithDirectoryMask(Group, Other, 1, _api.SecretClass) : Other;
         _api.Secrets[Group] = container;
         string[] keys = [AddKey("P"), AddKey("PREFERRED"), AddKey(Guid.NewGuid().ToString("B")),
-            AddKey(Guid.NewGuid().ToString("B"), Other + "(AU;IDSA;RPCR;;;WD)")];
+            AddKey(Guid.NewGuid().ToString("B"), Other + "(AU;IDSA;RP;;;WD)")];
+        // SLIQA-DC01, 17 Dec, during.jsonl. The drill recorded no direct ACE.
+        var inherited = AddKey("INHERITED", Other + $"(OU;CIIDSA;RPCR;;{_api.SecretClass:D};WD)");
         var external = AddKey("EXTERNAL", Other + "(AU;SA;RPCR;;;WD)");
         var original = new Dictionary<string, string>(_api.Secrets);
         Reconcile(false);
@@ -388,6 +393,7 @@ public sealed class DcBackupKeyAuditTests : IDisposable
             Assert.True(ace.SecurityIdentifier.IsWellKnown(WellKnownSidType.WorldSid));
             Assert.False(ace.IsInherited);
         }
+        Assert.DoesNotContain(inherited, _api.Writes);
         Assert.DoesNotContain(external, _api.Writes);
         _api.Writes.Clear();
         Reconcile(true);
@@ -397,8 +403,27 @@ public sealed class DcBackupKeyAuditTests : IDisposable
         _api.Secrets[keys[0]] += added;
         original[keys[0]] += added;
         Reconcile(false);
+        Assert.DoesNotContain(inherited, _api.Writes);
         Assert.DoesNotContain(external, _api.Writes);
         foreach (var (name, sddl) in original) Assert.Equal(sddl, _api.Secrets[name]);
+    }
+
+    [Fact]
+    public void Inherited_coverage_is_effective_only_on_the_key_and_never_removed()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        // SLIQA-DC01 during.jsonl, varying one permission or scope at a time.
+        var entry = $"(OU;CIIDSA;RPCR;;{_api.SecretClass:D};WD)";
+        var name = AddKey("P", Other + entry);
+        Assert.True(WindowsAuditApi.CoversBackupKey(Other + entry));
+        Assert.False(WindowsAuditApi.CoversBackupKey(Other + entry.Replace("CIID", "CIIOID")));
+        Assert.False(WindowsAuditApi.CoversBackupKey(Other + entry.Replace("RPCR", "RP")));
+        Assert.False(WindowsAuditApi.CoversBackupKey(Other + entry.Replace("WD)", "SY)")));
+        Assert.False(WindowsAuditApi.CoversBackupKey(Other + entry.Replace(";;", $";{Guid.NewGuid():D};")));
+        var both = WindowsAuditApi.WithDirectoryMask(name, Other + entry, 1);
+        var restored = WindowsAuditApi.WithDirectoryMask(name, both, 0);
+        Assert.True(WindowsAuditApi.CoversBackupKey(restored));
+        Assert.Equal(0, WindowsAuditApi.DirectoryAuditMask(name, restored));
     }
 
     [Theory]

@@ -17,11 +17,13 @@ public sealed partial class ProblemRepository
             !ProblemJson.Bool((await One(tx, "select to_regclass('public.entities_v2_active') is not null as available", null, ct))?["available"])) return;
 
         var facts = card["presentation_facts"];
+        bool technical = access.Fields("technical");
         var roles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         void Add(JsonNode? value, string role)
         {
             string label = ProblemJson.Text(value).Trim();
             if (label.Length is 0 or > 256 || label is "-" or "—") return;
+            if (!technical && role == "computer" && ProblemPresentation.IsSourceComputer(card, label)) return;
             // The card indexes links by label. A label used in two roles cannot safely link to either.
             if (roles.TryGetValue(label, out var existing) && existing != role) roles[label] = "";
             else roles[label] = role;
@@ -40,12 +42,11 @@ public sealed partial class ProblemRepository
         Add(facts?["account"] ?? (accountTarget ? card["target"] : null), "user");
         Add(facts?["member"], "user");
         Add(facts?["computer"], "computer");
-        bool technical = access.Fields("technical");
         foreach (var entity in ProblemJson.Array(card["entities"]).OfType<JsonObject>()) {
             string role = entity.Text("entity_role") switch {
                 "source_host" => "computer", "source_ip" => "ip", _ => Role(entity.Text("entity_type"))
             };
-            if (!technical && (role == "ip" || entity.Text("entity_role") is "source" or "source_host")) continue;
+            if (!technical && (role == "ip" || ProblemPresentation.SourceRoles.Contains(entity.Text("entity_role")))) continue;
             if (role != "") Add(entity["display_name"], role);
         }
         foreach (var account in ProblemJson.Array(facts?["accounts"] ?? card["queue_attack_aliases"]?["accounts"]))

@@ -9,7 +9,7 @@ export type Options = {
   recipients: Recipient[]; schedule: "always" | "working_hours"; outside: "digest" | "critical_only";
   digest_time: string; reminder_hours?: number | null; escalation?: (Recipient & { minutes: number }) | null;
 };
-export type Rule = { legacy?: boolean; migrated?: boolean; id: string; revision: number; options: Options; fired_at?: string; problem_title?: string };
+export type Rule = { legacy?: boolean; migrated?: boolean; id: string; revision: number; options: Options; fired_at?: string; smtp_failure_code?: string; smtp_failure_at?: string; problem_title?: string };
 export type Catalog = { catalog: { kind: string; category: string }[]; subtypes: string[] };
 export type Directory = {
   data: NotificationWorkspace; smtp?: SmtpSetup; selfUserId?: number; telegram: string;

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
 using NpgsqlTypes;
+using Sli.Agent.Core;
 using Sli.Server.Access;
 using Sli.Server.Agents.Diagnostics;
 
@@ -45,7 +46,7 @@ internal static class WorkstationControlsReader
             "Audited folder access or ACL change",
             "Доступ к контролируемой папке или изменение ACL",
             "Get-AuditPol /subcategory:'File System'"),
-        new("defender_tampered", [5001, 5007], "critical",
+        new("defender_tampered", [5001, 5007, 5010, 5012], "critical",
             "Windows Defender protection disabled or modified",
             "Защита Windows Defender отключена или изменена",
             "Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,NISEnabled,IsTamperProtected"),
@@ -62,6 +63,9 @@ internal static class WorkstationControlsReader
             "Установлена новая служба Windows",
             "Get-Service | Where-Object {$_.Status -eq 'Running'} | Select-Object Name,DisplayName,StartType"),
     ];
+
+    private static readonly int[] DefenderSignalIds =
+        PromotedSignalSpecs.Single(spec => spec.Key == "defender_tampered").EventIds;
 
     private static readonly string[] DefenderComponentKeys =
     [
@@ -1053,6 +1057,30 @@ internal static class WorkstationControlsReader
                  ) e
                  order by e.time_created_utc desc, e.event_id desc limit 500)
                 """;
+        // Defender has no occurrence limit. Keep only the columns needed for
+        // counts and samples. A Disable setting is safe only at a known zero.
+        static string Defender(string table, string range) => $$"""
+            select s.station_id, h.event_id, h.time_created_utc, h.event_kind, h.target, h.method, h.fields
+            from scopes s join {{table}} h on {{match}}
+            where s.defender_allowed and {{range}}
+              and h.method->>'$channel' = '{{WorkstationDefender.Channel}}'
+              and h.method->>'$provider' = '{{WorkstationDefender.Provider}}'
+              and h.event_kind = any(array[5001,5007,5010,5012])
+              and (h.event_kind <> 5007 or (
+                  split_part(split_part(h.fields->>'NewValue', '=', 1), '\', -1) ~* '^\s*Disable'
+                  and h.fields->>'NewValue' !~* '^[^=]*=\s*[+-]?(0x0+|0+(\.0*)?|\.0+)\s*$'
+              ))
+            """;
+        string defenderArchive = recentOnly ? "" : $$"""
+            union all
+            {{Defender("event_cold_facts", "h.time_created_utc >= @from and h.time_created_utc < least(@boundary,@to) and @from < @boundary")}}
+            union all
+            {{Defender("exceptions", "true")}}
+            union all
+            select m.* from (select d from days where not covered) missing cross join lateral (
+                {{Defender("event_cold_facts", fallback + " and public.ws_controls_hot635(h.event_id,h.time_created_utc) is null")}}
+            ) m
+            """;
         string requireCoverage = recentOnly
             ? """
               where not exists(select from days where not covered)
@@ -1063,7 +1091,7 @@ internal static class WorkstationControlsReader
         return $$"""
             with scopes as materialized (
                 select * from jsonb_to_recordset(@scopes::jsonb)
-                    as s(station_id text, domain_id bigint, server_id text, source_id text)
+                    as s(station_id text, domain_id bigint, server_id text, source_id text, defender_allowed boolean)
             ), days as materialized (
                 select d, coalesce(c.complete and c.hot<>0
                     and c.hot=to_regclass('public.event_hot_d'||to_char(d,'YYYYMMDD'))
@@ -1083,6 +1111,9 @@ internal static class WorkstationControlsReader
                 where covered and x.time_created_utc >= greatest(@from,@boundary,d)
                   and x.time_created_utc < least(@to,d+interval '1 day')
                   and public.ws_controls_hot635(x.event_id,x.time_created_utc) is null
+            ), defender as materialized (
+                {{Defender("event_hot", "h.time_created_utc >= greatest(@from,@boundary) and h.time_created_utc < @to")}}
+                {{defenderArchive}}
             ), buckets(kinds) as (values
                 (array[4624,4625]),
                 (array[4688]),
@@ -1097,22 +1128,27 @@ internal static class WorkstationControlsReader
                 (array[5038]),
                 (array[4020,4021]),
                 (array[31017]),
-                (array[5001,5007]),
                 (array[4732]),
                 (array[7045])
+            ), combined as (
+                select to_jsonb(r) as item, r.time_created_utc, r.event_id from buckets b
+                cross join lateral (
+                    (select s.station_id, e.* from scopes s
+                     cross join unnest(b.kinds) k(kind)
+                     cross join lateral (
+                        {{Seek("event_hot", hotRange)}}
+                     ) e
+                     order by e.time_created_utc desc, e.event_id desc limit 500)
+                    {{archive}}
+                ) r
+                union all
+                select to_jsonb(sample) || to_jsonb(totals), sample.time_created_utc, sample.event_id
+                from (select * from defender order by time_created_utc desc, event_id desc limit 10) sample
+                cross join (select count(*) as defender_count, count(distinct station_id) as defender_stations from defender) totals
             )
-            select to_jsonb(r)::text from buckets b
-            cross join lateral (
-                (select s.station_id, e.* from scopes s
-                 cross join unnest(b.kinds) k(kind)
-                 cross join lateral (
-                    {{Seek("event_hot", hotRange)}}
-                 ) e
-                 order by e.time_created_utc desc, e.event_id desc limit 500)
-                {{archive}}
-            ) r
+            select item::text from combined
             {{requireCoverage}}
-            order by r.time_created_utc desc, r.event_id desc
+            order by time_created_utc desc, event_id desc
             """;
     }
 
@@ -1142,6 +1178,7 @@ internal static class WorkstationControlsReader
                 ["domain_id"] = domainId,
                 ["server_id"] = serverId.ToString(CultureInfo.InvariantCulture),
                 ["source_id"] = source,
+                ["defender_allowed"] = WorkstationWorkspaceReader.CanReadChannel(access, station, WorkstationDefender.Channel),
             });
         }
         if (scopes.Count == 0) return [];
@@ -1185,7 +1222,7 @@ internal static class WorkstationControlsReader
     private static string InferChannel(int kind) => kind switch
     {
         7045 => "System",
-        5001 or 5007 => Sli.Agent.Core.WorkstationDefender.Channel,
+        _ when DefenderSignalIds.Contains(kind) => WorkstationDefender.Channel,
         4020 or 4021 => "OAlerts",
         31017 => "Microsoft-Windows-SmbClient/Security",
         _ => "Security",
@@ -1730,6 +1767,7 @@ internal static class WorkstationControlsReader
         foreach (var spec in PromotedSignalSpecs)
         {
             var matching = events.Where(e => spec.EventIds.Contains((int)Ws.Number(e, "event_kind"))).ToList();
+            var newest = matching.FirstOrDefault();
             var samples = new JsonArray();
             foreach (var ev in matching.Take(10))
             {
@@ -1786,9 +1824,9 @@ internal static class WorkstationControlsReader
                 ["severity"] = spec.Severity,
                 ["title_en"] = spec.TitleEn,
                 ["title_ru"] = spec.TitleRu,
-                ["count"] = matching.Count,
-                ["stations_affected"] = matching.Select(e => e.Text("station_id")).Distinct(StringComparer.Ordinal).Count(),
-                ["latest_at_utc"] = matching.FirstOrDefault()?["time_created_utc"]?.DeepClone(),
+                ["count"] = newest?["defender_count"]?.GetValue<int>() ?? matching.Count,
+                ["stations_affected"] = newest?["defender_stations"]?.GetValue<int>() ?? matching.Select(e => e.Text("station_id")).Distinct(StringComparer.Ordinal).Count(),
+                ["latest_at_utc"] = newest?["time_created_utc"]?.DeepClone(),
                 ["powershell_command"] = spec.PowerShellCommand,
                 ["sample_events"] = samples,
             });

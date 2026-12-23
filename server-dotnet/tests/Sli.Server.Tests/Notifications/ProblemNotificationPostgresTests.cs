@@ -475,6 +475,122 @@ public sealed class ProblemNotificationPostgresTests(ITestOutputHelper output)
         });
     }
 
+    [Fact]
+    public async Task Workspace_buckets_count_jobs_before_grouping_and_read_completed_attempts()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'smtp',true);
+            insert into notification_outbox(id,subscription_id,subscription_revision,object_kind,object_id,recipient_user_id,
+                channel,state,result_code,created_at)
+            select gen_random_uuid(),s.id,1,'test_problem',s.id,i,i_channel,i_state,code,now()-i*interval '1 minute'
+            from notification_subscriptions s cross join (values
+                (1,'smtp','retry','smtp_unavailable'),(2,'smtp','pending',null),(3,'telegram','retry','transport_unavailable'),
+                (4,'smtp','failed','smtp_unavailable'),(5,'smtp','blocked','smtp_auth_failed'),
+                (6,'smtp','delivery_unknown','smtp_outcome_unknown'),(7,'smtp','accepted','accepted')
+            ) v(i,i_channel,i_state,code);
+            insert into notification_attempts(job_id,attempt,state,result_code,finished_at)
+            select id,num,case when num=5 then 'failed' else 'retry' end,'smtp_unavailable',
+              timestamptz '2026-12-22 10:00Z'+mins*interval '1 minute'
+            from notification_outbox cross join (values(1,0),(2,1),(3,6),(4,21),(5,81)) v(num,mins)
+            where recipient_user_id=4 or (recipient_user_id=1 and num<5);
+            """, ct);
+        var journal = new NotificationAdministrationRepository(new Factory(fixture), new NotificationRecipientsStub());
+        var actor = new Principal("session", 1, "admin", "platform-owner");
+        var query = new NotificationWorkspaceQuery(7, null, null, null, null, null);
+        Task<JsonObject> Read(NotificationWorkspaceQuery q) => journal.WorkspaceAsync(actor, q, null, true, "en", ct);
+        static JsonArray Items(JsonObject page) => page["items"]!.AsArray();
+        static string[] Ids(JsonObject page) => Items(page).Select(r => r!["id"]!.ToString()).ToArray();
+        static void Counts(JsonObject page, int errors, int accepted)
+        {
+            var counts = page["counts"]!;
+            Assert.Equal(7, counts["total"]!.GetValue<int>());
+            Assert.Equal(errors, counts["errors"]!.GetValue<int>());
+            Assert.Equal(2, counts["waiting"]!.GetValue<int>());
+            Assert.Equal(accepted, counts["accepted"]!.GetValue<int>());
+        }
+        var all = await Read(query);
+        Counts(all, 4, 1);
+        var ids = Ids(all);
+        var errors = query with { Status = "errors" };
+        var waiting = query with { Status = "waiting" };
+        Assert.Equal(new[] { ids[0], ids[3], ids[4], ids[5] }, Ids(await Read(errors)));
+        Assert.Equal(new[] { ids[1], ids[2] }, Ids(await Read(waiting)));
+        Assert.Equal(new[] { ids[6] }, Ids(await Read(query with { Status = "accepted" })));
+        Assert.Null(Items(all)[1]!["last_attempt_at"]);
+        var group = errors with { GroupId = Guid.Parse(ids[0]) };
+        var collapsed = errors with { Collapse = true };
+        foreach (var page in new[] { all, await Read(collapsed), await Read(group) })
+            Assert.Equal(DateTimeOffset.Parse("2026-12-22T10:21:00Z"), DateTimeOffset.Parse(Items(page)[0]!["last_attempt_at"]!.ToString()));
+        Assert.Equal(DateTimeOffset.Parse("2026-12-22T11:21:00Z"), DateTimeOffset.Parse(Items(await Read(group))[1]!["last_attempt_at"]!.ToString()));
+        await PostCollectionPostgres.Sql(db, """
+            update notification_outbox set state='accepted',result_code='accepted' where recipient_user_id=1;
+            insert into notification_attempts(job_id,attempt,state,result_code) select id,5,state,result_code from notification_outbox where recipient_user_id=1;
+            """, ct);
+        var refresh = await Read(collapsed);
+        Counts(refresh, 3, 2);
+        Assert.Equal(ids[3], Assert.Single(Ids(refresh)));
+        Assert.Equal(3, Items(refresh)[0]!["occurrence_count"]!.GetValue<int>());
+        Assert.Empty(Items(await Read(group)));
+        foreach (string? code in new[] { "smtp_unavailable", "transport_unavailable", "access_unavailable", null, "recipient_denied" })
+        {
+            await using var change = new NpgsqlCommand("update notification_outbox set state='retry',result_code=@code where recipient_user_id=2", db);
+            change.Parameters.AddWithValue("code", NpgsqlTypes.NpgsqlDbType.Text, (object?)code ?? DBNull.Value);
+            await change.ExecuteNonQueryAsync(ct);
+            bool error = code is not (null or "recipient_denied");
+            Assert.Equal(error, Ids(await Read(errors)).Contains(ids[1]));
+            Assert.Equal(!error, Ids(await Read(waiting)).Contains(ids[1]));
+        }
+        await PostCollectionPostgres.Sql(db, """
+            update notification_outbox set state='sending',lease_token=gen_random_uuid(),lease_until=now()+interval '1 minute'
+              where recipient_user_id=4;
+            """, ct);
+        Assert.Contains(ids[3], Ids(await Read(waiting)));
+        await using var unknown = new NpgsqlCommand($"""
+            select {NotificationWorkspaceQuery.States["waiting"]} and not {NotificationWorkspaceQuery.States["errors"]}
+            from (values('smtp','retry','future_code')) v(channel,state,result_code)
+            """, db);
+        Assert.Equal(true, await unknown.ExecuteScalarAsync(ct));
+    }
+
+    [Fact]
+    public async Task Collapsed_cursor_survives_a_boundary_leaving_the_filter()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'smtp',true);
+            insert into notification_outbox(id,subscription_id,subscription_revision,object_kind,object_id,recipient_user_id,
+                channel,state,result_code,created_at)
+            select gen_random_uuid(),id,1,'test_problem',md5(i::text)::uuid,dest,case when i=105 then 'telegram' else 'smtp' end,
+              'failed','transport_unavailable',now()-i*interval '1 minute'-case when i=104 then interval '8 days' else interval '0' end
+            from notification_subscriptions cross join generate_series(1,105) i cross join generate_series(1,2) dest;
+            """, ct);
+        var journal = new NotificationAdministrationRepository(new Factory(fixture), new NotificationRecipientsStub());
+        Task<JsonObject> Read(NotificationWorkspaceQuery q) => journal.WorkspaceAsync(
+            new Principal("session", 1, "admin", "platform-owner"), q, null, false, "en", ct);
+        var query = new NotificationWorkspaceQuery(7, "smtp", "errors", null, null, null) { Collapse = true };
+        var first = await Read(query);
+        Assert.Equal(206, first["counts"]!["errors"]!.GetValue<int>());
+        var next = NotificationWorkspaceQuery.Parse(new Microsoft.AspNetCore.Http.QueryCollection(new Dictionary<string, Microsoft.Extensions.Primitives.StringValues>()
+        {
+            ["channel"] = "smtp", ["status"] = "errors", ["collapse"] = "1", ["cursor"] = first["next_cursor"]!.ToString()
+        }));
+        var tail = await Read(next);
+        Assert.Equal(206, first["items"]!.AsArray().Concat(tail["items"]!.AsArray()).Sum(r => r!["occurrence_count"]!.GetValue<int>()));
+        await using var change = new NpgsqlCommand("update notification_outbox set state='accepted',result_code='accepted' where object_id=md5('100')::uuid", db);
+        Assert.Equal(2, await change.ExecuteNonQueryAsync(ct));
+        Assert.True(JsonNode.DeepEquals(tail["items"], (await Read(next))["items"]));
+        Assert.Empty((await Read(query with { Finding = 42 }))["items"]!.AsArray());
+    }
+
     private sealed class Factory(SqlPostgresFixture fixture) : IPostgresConnectionFactory
     {
         public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");

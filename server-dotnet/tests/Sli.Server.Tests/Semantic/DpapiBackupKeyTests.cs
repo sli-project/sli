@@ -36,18 +36,56 @@ public sealed class DpapiBackupKeyTests
         }
     }
 
-    private sealed class SecurityLog(string login, string read) : IEventLogSource
+    private sealed class SecurityLog(string[] events) : IEventLogSource
     {
         public SourceBatch Read(string channel, ChannelProgress progress, int limit) =>
-            new([new EventRow(login, "login"), new EventRow(read, "read")]);
+            new(events.Select((xml, i) => new EventRow(xml, $"bookmark-{i}")).ToArray());
     }
+
+    private static string[] FreshEvents(string repository, DateTimeOffset now, params string[] prefixes)
+    {
+        static string Stamp(string xml) => EventXml.ParseBounded(xml).Descendants()
+            .Single(e => e.Name.LocalName == "TimeCreated").Attribute("SystemTime")!.Value;
+        var events = prefixes.SelectMany(prefix => new[] { 4624, 4662 }.Select(id =>
+            File.ReadAllText(Path.Combine(repository, "agent-dotnet/tests/Sli.Agent.Tests/Dpapi",
+                $"sample-{prefix}{id}.xml")))).ToArray();
+        var stamps = events.Select(Stamp).ToArray();
+        var end = now.ToUnixTimeSeconds() - 1;
+        // The two administrator reads are four whole seconds apart. Keep them in one bucket.
+        if (prefixes.Length > 1 && end % 300 < 4) end -= 5;
+        var shift = end - Iso8601.ParseUtc(stamps[^1]).ToUnixTimeSeconds();
+        for (int i = 0; i < events.Length; i++)
+        {
+            var time = Iso8601.ParseUtc(stamps[i]).AddSeconds(shift);
+            var fraction = stamps[i][19..];
+            events[i] = events[i].Replace(stamps[i], time.UtcDateTime.ToString("s") + fraction);
+            Assert.Equal(fraction, Stamp(events[i])[19..]);
+            if (i % 2 == 1)
+                Assert.Equal(Iso8601.ParseUtc(stamps[i]) - Iso8601.ParseUtc(stamps[i - 1]),
+                    Iso8601.ParseUtc(Stamp(events[i])) - Iso8601.ParseUtc(Stamp(events[i - 1])));
+        }
+        return events;
+    }
+
+    private const string Key = "11111111-2222-3333-4444-555555555555";
+    private const string Controller = "DC01.example.test";
+
+    [Theory]
+    [InlineData("foreign-", "192.0.2.30")]
+    [InlineData("local-admin-", Controller)]
+    [InlineData("both", Controller)]
+    public Task Signed_administrator_reads_publish_one_high_problem_per_account_window(string pair, string expectedSource) =>
+        Publish("Administrator", 500, "192.0.2.30", 0, Key, pair, expectedSource);
 
     [Theory]
     [InlineData("Administrator", 500, "192.0.2.2", 10, "11111111-2222-3333-4444-555555555556")]
     [InlineData("DC02$", 1002, "192.0.2.3", 20, "11111111-2222-3333-4444-555555555557")]
     [InlineData("DC01$", 0, "fe80::1111:222:3333:4444", 0, "11111111-2222-3333-4444-555555555555")]
-    public async Task Signed_controller_pair_publishes_one_high_problem(string actor, int rid, string address,
-        int offset, string target)
+    public Task Signed_controller_pair_publishes_one_high_problem(string actor, int rid, string address,
+        int offset, string target) => Publish(actor, rid, address, offset, target, "", Controller);
+
+    private static async Task Publish(string actor, int rid, string address, int offset, string target,
+        string pair, string expectedSource)
     {
         var ct = TestContext.Current.CancellationToken;
         using var environment = new SemanticProducerPostgresTests.Admission();
@@ -60,7 +98,7 @@ public sealed class DpapiBackupKeyTests
         environment.Set("ADLOG_POSTGRES_IMPORT_QUEUE_LOCK", Path.Combine(fixture.Pg.Root, "post-collection.lock"));
         var agent = AdDcImportPerformanceTests.Agent;
         var host = AdDcImportPerformanceTests.Host;
-        const string source = "DC01.example.test";
+        const string source = Controller;
         var now = Iso8601.Truncate(DateTimeOffset.UtcNow);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var peer = new CertificateRequest("CN=synthetic.example.test", key, HashAlgorithmName.SHA256)
@@ -88,31 +126,25 @@ public sealed class DpapiBackupKeyTests
 
         const string prefix = "S-1-5-21-100000001-200000002-300000003-";
         const string local = "fe80::1111:222:3333:4444";
-        string Pair(int id, int record, DateTimeOffset occurredAt)
+        var events = FreshEvents(repository, now, pair == "both" ? ["local-admin-", "foreign-"] : [pair]);
+        if (pair == "")
         {
-            var xml = File.ReadAllText(Path.Combine(repository,
-                "agent-dotnet/tests/Sli.Agent.Tests/Dpapi", $"sample-{id}.xml"));
-            var timestamp = System.Xml.Linq.XElement.Parse(xml).Descendants()
-                .Single(e => e.Name.LocalName == "TimeCreated").Attribute("SystemTime")!.Value;
-            return xml.Replace(timestamp, occurredAt.UtcDateTime.ToString("O"))
+            string Adapt(string xml, int record) => xml
                 .Replace(">DC01$<", $">{actor}<")
                 .Replace(">S-1-5-18<", rid == 0 ? ">S-1-5-18<" : $">{prefix}{rid}<")
                 .Replace($">{record}<", $">{record + offset}<")
                 .Replace("0x33f831c20", $"0x{0x33f831c20 + offset:x}");
+            events[0] = Adapt(events[0], 55720586).Replace(local, address);
+            events[1] = Adapt(events[1], 55720589).Replace(Key, target);
         }
-        // Keep both events inside the fresh detection window, with the logon first.
-        var login = Pair(4624, 55720586, now.AddSeconds(-2)).Replace(local, address);
-        var read = Pair(4662, 55720589, now.AddSeconds(-1)).Replace("11111111-2222-3333-4444-555555555555", target);
         // A changed interface lets the original SYSTEM pair reach the server.
         var sessions = new DcLogonSessions(addresses: () => [IPAddress.Parse(rid == 0 ? "192.0.2.1" : local)]);
-        var module = new AdDcModule(host.ToString("D"), AdDcConfig.Parse(policy, catalog), new SecurityLog(login, read),
+        var module = new AdDcModule(host.ToString("D"), AdDcConfig.Parse(policy, catalog), new SecurityLog(events),
             catalog, new HashSet<Guid> { Guid.Parse(target) }, localController: () => new(prefix + "1001", source, "EXAMPLE"),
             sessions: sessions);
         var sample = Assert.IsType<Sample>(module.Collect(null, now, "Security").Sample);
         Assert.Equal(0, sample.FilteredCount);
-        Assert.Collection(sample.Payload["records"]!.AsArray(),
-            row => Assert.Equal(login, row!["payload"]!["xml"]!.ToString()),
-            row => Assert.Equal(read, row!["payload"]!["xml"]!.ToString()));
+        Assert.Equal(events, sample.Payload["records"]!.AsArray().Select(row => row!["payload"]!["xml"]!.ToString()));
         var packet = Packets.Make(signer, agent.ToString("D"), 1, sample, now);
         await using (var tx = await app.BeginTransactionAsync(ct))
         {
@@ -145,8 +177,25 @@ public sealed class DpapiBackupKeyTests
         Assert.Equal("high", result.GetString(0));
         Assert.Equal(actor, result.GetString(1));
         Assert.Equal(target, result.GetString(2));
-        Assert.Equal(source, result.GetString(3));
+        Assert.Equal(expectedSource, result.GetString(3));
         Assert.False(await result.ReadAsync(ct));
+        await result.CloseAsync();
+        if (pair == "both")
+        {
+            // Only the first read is a finding witness. Both sessions must survive import.
+            await using var sessionsQuery = new NpgsqlCommand("""
+                select r.fields->>'SubjectLogonId', l.method->'$principals'->>'IpAddress'
+                from event_hot r join event_hot l on l.fields->>'TargetLogonId'=r.fields->>'SubjectLogonId'
+                where r.event_kind=4662 and l.event_kind=4624 order by r.fields->>'SubjectLogonId'
+                """, owner);
+            await using var rows = await sessionsQuery.ExecuteReaderAsync(ct);
+            Assert.True(await rows.ReadAsync(ct));
+            Assert.Equal("0x809670", rows.GetString(0));
+            Assert.True(rows.IsDBNull(1)); // ShortEventRow normalizes the Windows dash to null.
+            Assert.True(await rows.ReadAsync(ct));
+            Assert.Equal(("0x80d06f", "192.0.2.30"), (rows.GetString(0), rows.GetString(1)));
+            Assert.False(await rows.ReadAsync(ct));
+        }
     }
 
     [Fact]

@@ -5,7 +5,9 @@ using Microsoft.AspNetCore.WebUtilities;
 using Sli.Server.Access;
 using Sli.Server.Auth;
 using Sli.Server.Domains;
+using Sli.Server.Problems;
 using Sli.Server.Reporting.V2;
+using Sli.Server.Semantic.Detections;
 using Xunit;
 
 namespace Sli.Server.Tests.Domains;
@@ -151,6 +153,87 @@ public sealed class HomeDecisionsParityTests
             Assert.Empty(group["objects"]!.AsArray());
         });
         Assert.DoesNotContain("synthetic-object", payload.ToJsonString()); Assert.DoesNotContain("synthetic-assignee", payload.ToJsonString());
+    }
+
+    [Fact]
+    public void HomeDoesNotRepeatTheHiddenSourceAsAComputer()
+    {
+        var finding = Row(new { rule_code = "semantic.qw.agent-tamper", source = "private-host",
+            evidence = new[] { new { hostname = "PRIVATE-HOST.example.test" } } });
+        Assert.DoesNotContain("private-host", HomePresentation.Finding(finding, technical: false).ToJsonString(),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void HomeMessagesRespectFieldRights(bool identity, bool technical)
+    {
+        var rules = DcAuditEvents.Rules.Keys.Concat(AttackPrecursors.Rules).Concat(IdentityAttacks.Rules.Keys)
+            .Concat(new[] {
+                "qw.password-spray", "qw.password-brute-force", "qw.password-success", "qw.disabled-account-logon",
+                "qw.account-watch", "qw.account-decoy", "qw.file-decoy", "qw.file-ransom", "qw.file-acl-broad-write",
+                "qw.nps-denials", "qw.dc-adws-client", "qw.new-account-admin", "qw.dcsync", "qw.privileged-group-addition",
+                "qw.audit-disabled", "qw.security-log-cleared", "security.audit_controls_changed",
+                "security.privileged_group_member_added", "security.scheduled_task_created",
+                "security.dc_scheduled_task_created", "security.dc_service_installed",
+                "sigma." + Sli.Server.Semantic.SemanticProduction.SigmaLsassRule, "sigma." + Sli.Server.Semantic.SemanticProduction.SigmaSchtasksRule
+            }).Distinct();
+        foreach (string language in new[] { "en", "ru" })
+        foreach (string rule in rules)
+        {
+            var finding = Row(new {
+                rule_code = "semantic." + rule, actor = "idRootActor", target = "idTarget", account = "idRootAccount",
+                computer = "idRootComputer", hostname = "idHost", source = "192.0.2.11",
+                evidence = new[] { new { hostname = "idEvidence" } },
+                identity_context = new { actor = new { label = "idLabel" } },
+                presentation_facts = new {
+                    version = 1, workstation = "bothStation", client = "bothClient", source = "192.0.2.12",
+                    actor = "idActor", account = "idAccount", computer = "idComputer", member = "idMember",
+                    member_dn_label = "idDn", group = "idGroup", creator = "idCreator", attempts = 7,
+                    account_count = 2, address_count = 1, addresses = new[] { "192.0.2.13" }, accounts = new[] { "idAlias" }
+                },
+                file_ransom_facts = new { actor = "idFileActor", share = "techShare", folder = "bothFolder" }
+            });
+            var answer = HomePresentation.Finding(finding, language, identity, technical).ToJsonString();
+            if (!identity)
+                foreach (var marker in new[] { "idRootActor", "idTarget", "idRootAccount", "idRootComputer", "idHost",
+                    "idEvidence", "idLabel", "idActor", "idAccount", "idComputer", "idMember", "idDn", "idGroup",
+                    "idCreator", "idAlias", "idFileActor" })
+                    Assert.DoesNotContain(marker, answer);
+            if (!technical)
+            {
+                Assert.DoesNotContain("192.0.2.", answer);
+                Assert.DoesNotContain("techShare", answer);
+            }
+            if (!identity || !technical)
+            {
+                Assert.DoesNotContain("bothStation", answer);
+                Assert.DoesNotContain("bothClient", answer);
+                Assert.DoesNotContain("bothFolder", answer);
+            }
+            else
+            {
+                if (ProblemPresentation.IsPasswordFinding("semantic." + rule)) Assert.Contains("bothStation", answer);
+                Assert.Equal(ProblemPresentation.RuleMessage(finding, "title", language).ToJsonString(),
+                    JsonNode.Parse(answer)!["title_message"]!.ToJsonString());
+            }
+        }
+    }
+
+    [Fact]
+    public async Task HiddenSourceIsAbsentFromHomeGroupAndDrilldown()
+    {
+        var rows = new Rows();
+        rows.Groups![0]["id"] = 7;
+        rows.Groups[0]["cohort"] = new JsonArray("rule-source", "synthetic-0", "private-host");
+        var payload = await Summary(rows, Queue(), "&domain_id=7");
+        Assert.DoesNotContain("private-host", payload.ToJsonString());
+        var group = payload["groups"]![0]!;
+        Assert.Equal(group["key"]!.ToString(), Link(group)["cohort"].ToString());
+        Assert.True(JsonNode.DeepEquals(new JsonArray("group", 7), JsonNode.Parse(Link(group)["cohort"].ToString())));
     }
 
     [Fact]

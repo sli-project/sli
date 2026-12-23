@@ -1606,11 +1606,14 @@ internal static partial class JournalPage
             // PostgreSQL can estimate one pair key for thousands of logons.
             // Avoid rescanning pair_keys and choices for every witness even
             // when the page must retain process events for evidence checks.
-            if (pairActions && (unfilteredPage || hideOpenIds is not null && !stationPage && options.View is "authentication" or "failures"))
+            bool hotIpRows = pairActions && exactIp is not null && plainFeed && options.Collapse && options.Part == JournalPart.Rows
+                && start >= boundary && end - start <= TimeSpan.FromDays(1);
+            if (pairActions && (unfilteredPage || hotIpRows
+                || hideOpenIds is not null && !stationPage && options.View is "authentication" or "failures"))
                 await db.QueryAsync("set local enable_nestloop=off" + (excludeProcesses ? "; set local work_mem='16MB'" : ""), [], ct);
             rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, boundary, cursorTime, options, stationPage, pairActions,
                 pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, countedFailures,
-                indexedSearch ? search : "", exactIp, excludeProcesses, longSearch ? searched : null, ct);
+                indexedSearch ? search : "", exactIp, hotIpRows, excludeProcesses, longSearch ? searched : null, ct);
         }
         else if (overview is not null)
         {
@@ -1850,7 +1853,7 @@ internal static partial class JournalPage
     private static async Task<JsonObject[]> ReadWindowsAsync(IReportSession db, string statement, List<object?> values,
         DateTimeOffset start, DateTimeOffset end, DateTimeOffset boundary, DateTimeOffset? cursor, JournalOptions options,
         bool stationPage, bool grouped, long[]? logonKinds, int scanStartIndex, int windowIndex, int limitIndex, int take,
-        long[]? searchKinds, bool countedFailures, string search, string? exactIp, bool excludeProcesses, SearchMatches? longSearch,
+        long[]? searchKinds, bool countedFailures, string search, string? exactIp, bool probeIpBucket, bool excludeProcesses, SearchMatches? longSearch,
         CancellationToken ct)
     {
         // Windows align with repeat_key. A pair can span two seconds. Its
@@ -2117,8 +2120,30 @@ internal static partial class JournalPage
         {
             if (remainingTextWindows is null)
             {
+                string windows = $"""
+                    select max(time_created_utc) as window_event
+                    from ({TextWitnesses("event_hot", eventText)} union all {TextWitnesses("event_cold_facts", coldText)}{countedWitnesses}
+                        {(dailyRows.Length == 0 ? "" : "union all " + dailyRows)}) witness
+                    group by date_bin(interval '10 minutes',time_created_utc,timestamptz '2000-01-01 00:00:00+00')
+                    order by window_event desc
+                    """;
                 var probeStart = upper;
-                if (exactIp is null)
+                if (probeIpBucket)
+                {
+                    // A frequent address can fill the page in one bucket. Probe it once
+                    // before reading all previous matches, even when access hides every hit.
+                    probeIpBucket = false;
+                    var edge = upper.AddTicks(-1);
+                    probeStart = new DateTimeOffset(edge.Ticks - edge.Ticks % bucket.Ticks, TimeSpan.Zero);
+                    if (probeStart > start)
+                    {
+                        seekValues[0] = probeStart;
+                        var recent = await db.QueryAsync(windows, seekValues, ct);
+                        if (recent.Count > 0) return recent.Single();
+                    }
+                    else probeStart = upper;
+                }
+                else if (exactIp is null)
                 {
                     var lookback = bucket * 3;
                     probeStart = upper - start > lookback ? upper - lookback : start;
@@ -2133,13 +2158,7 @@ internal static partial class JournalPage
                 // The main page query still applies visibility, matching and grouping.
                 seekValues[0] = start;
                 seekValues[1] = probeStart;
-                remainingTextWindows = new(await db.QueryAsync($"""
-                    select max(time_created_utc) as window_event
-                    from ({TextWitnesses("event_hot", eventText)} union all {TextWitnesses("event_cold_facts", coldText)}{countedWitnesses}
-                        {(dailyRows.Length == 0 ? "" : "union all " + dailyRows)}) witness
-                    group by date_bin(interval '10 minutes',time_created_utc,timestamptz '2000-01-01 00:00:00+00')
-                    order by window_event desc
-                    """, seekValues, ct));
+                remainingTextWindows = new(await db.QueryAsync(windows, seekValues, ct));
             }
             // A service page can consume several repeat windows together.
             // Discard cached witnesses in windows the page has already read.

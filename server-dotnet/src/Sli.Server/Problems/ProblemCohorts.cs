@@ -53,13 +53,21 @@ internal static class ProblemCohorts
             : "select public.password_problem_facts395(findings.id,findings.rule_code) as facts,null::jsonb as aliases");
         return sql;
     }
+    // Retained membership keys contain identity SIDs and numeric scope IDs only.
+    internal static bool RequiresTechnical(JsonArray key) =>
+        key[0]?.ToString() is not ("finding" or "group" or "membership");
+
+    // Only a reference to an admitted finding crosses the field boundary.
+    internal static JsonArray PublicKey(JsonArray key, long id, bool technical) =>
+        technical || !RequiresTechnical(key) ? key : new JsonArray("group", id);
+
     internal static JsonArray Parse(string raw) {
         try {
             if (raw.Length > 4096 || JsonNode.Parse(raw) is not JsonArray a) throw new FormatException();
             bool Text(JsonNode? n, int max = 2048) => n is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0 && s.Length <= max;
             bool Id(JsonNode? n) => n is JsonValue v && v.TryGetValue<long>(out var id) && id > 0;
             bool Day(JsonNode? n) => Text(n) && DateOnly.TryParseExact(n!.ToString(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
-            bool valid = a.Count == 2 && a[0]?.ToString() == "finding" && Id(a[1]);
+            bool valid = a.Count == 2 && a[0]?.ToString() is "finding" or "group" && Id(a[1]);
             valid |= a.Count == 6 && a[0]?.ToString() == "queue" && Text(a[1], 512) && Text(a[2]) && Text(a[3]) && a[4] is JsonArray names && names.All(n => Text(n)) && Day(a[5]);
             valid |= a.Count == 3 && a[0]?.ToString() is "rule-object" or "rule-source" && Text(a[1], 512) && Text(a[2]);
             valid |= a.Count == 3 && a[0]?.ToString() == "password" && ProblemPresentation.IsPasswordFinding(a[1]?.ToString() ?? "") &&

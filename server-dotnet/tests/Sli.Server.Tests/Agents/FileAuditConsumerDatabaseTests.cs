@@ -214,7 +214,13 @@ public class FileAuditConsumerDatabaseTests
     public Task Superseded_empty_packet_and_queued_events_resume_under_the_verified_revision(bool dedicated) =>
         VerifyFileStreamAsync(superseded: true, dedicated);
 
-    private static async Task VerifyFileStreamAsync(bool superseded, bool dedicated = false)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Superseded_packets_expire_without_rule_actions_during_working_hours(bool dedicated) =>
+        VerifyFileStreamAsync(superseded: true, dedicated, insideHours: true);
+
+    private static async Task VerifyFileStreamAsync(bool superseded, bool dedicated = false, bool insideHours = false)
     {
         const string source = "files.example.test";
         var ct = TestContext.Current.CancellationToken;
@@ -322,6 +328,23 @@ public class FileAuditConsumerDatabaseTests
 
         if (superseded)
         {
+            // Overnight shifts belong to their starting day. Monday is day zero.
+            var start = now.AddHours(-1);
+            var shiftDay = insideHours ? start : start.AddDays(3);
+            var weekday = ((int)shiftDay.DayOfWeek + 6) % 7;
+            var calendar = new JsonObject
+            {
+                ["timezone"] = "UTC", ["weekdays"] = new JsonArray(weekday),
+                ["start"] = start.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture),
+                ["end"] = start.AddHours(2).ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture),
+                ["excluded_dates"] = new JsonArray(), ["exceptions"] = new JsonArray()
+            };
+            await using var setting = new NpgsqlCommand("""
+                insert into platform_settings(key,value,updated_by) values ('security.working_time',@calendar,'test')
+                on conflict (key) do update set value=excluded.value
+                """, owner);
+            setting.Parameters.AddWithValue("calendar", NpgsqlDbType.Jsonb, InstallationSettings.WorkingTime(calendar.ToJsonString()));
+            await setting.ExecuteNonQueryAsync(ct);
             Assert.Equal("duplicate", Receipt.Status(await Send(previous)));
             using var queue = new Sli.Agent.Core.FilePacketQueue(Path.Combine(fixture.Pg.Root, "spool"),
                 new Sli.Agent.Core.PhysicalDurableFiles(), 10000000, 86400);
@@ -362,7 +385,13 @@ public class FileAuditConsumerDatabaseTests
                 await tx.CommitAsync(ct);
             }
             Assert.Empty(queue.Pending());
-            await ExpiredFilePacketsDrainAutomatically(fixture, owner, ct, linked: 2);
+            if (insideHours)
+            {
+                Assert.Equal(0, await Number(owner, "select count(*) from sli_plugin_file_audit.rule_actions", ct));
+                await ExpiredFilePacketsDrainAutomatically(fixture, owner, ct, linked: 0);
+            }
+            else
+                await ExpiredFilePacketsDrainAutomatically(fixture, owner, ct, linked: 2);
             Assert.Equal(8, await Number(owner, "select count(*) from sli_plugin_file_audit.observations where event_id=4663", ct));
             Assert.Equal(8, await Number(owner, "select count(*) from sli_plugin_file_audit.actions where operation='write'", ct));
             return;

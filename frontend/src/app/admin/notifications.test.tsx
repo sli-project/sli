@@ -760,3 +760,23 @@ it("refreshes the workspace after sending a test email from the SMTP panel", asy
 });
 
 
+
+it.each(["en", "ru"] as const)("filters retry errors and shows completion in the group and occurrences (%s)", async locale => {
+  setLocale(locale);
+  window.history.replaceState({}, "", "/app/notifications?tab=journal");
+  const data = fixture();
+  data.items[0].last_attempt_at = "2026-10-18T23:17:00Z";
+  const head = { ...data.items[0], occurrence_count: 2 };
+  mock.list.mockImplementation(async (params: URLSearchParams) => ({ ...data,
+    items: params.has("group_id") ? [data.items[0], { ...data.items[0], id: "older", last_attempt_at: null }] : [head],
+  }));
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: t("notify.errors") + " 4" }));
+  const label = t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_unavailable");
+  const result = await screen.findByText(new RegExp(label + ".*6:17"));
+  fireEvent.click(result.closest("tr")!);
+  const drawer = within(screen.getByRole("dialog"));
+  expect(await drawer.findByText(new RegExp(label + ".*6:17"))).toBeTruthy();
+  expect(mock.list.mock.calls.some(([p]) => p.get("group_id") === head.id && p.get("status") === "errors")).toBe(true);
+  expect(within(drawer.getByRole("table")).getByText(label)).toBeTruthy();
+});

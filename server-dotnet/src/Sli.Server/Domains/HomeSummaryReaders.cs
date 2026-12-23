@@ -152,24 +152,6 @@ public sealed class HomeSummaryReaders(IHomeSummaryRepository repository, Sli.Se
         return result;
     }
 
-    internal async Task<JsonObject> Directory(long[] ids, HomeSummaryQuery query, CancellationToken ct)
-    {
-        var sections = await Read(HomeSummarySql.Sections, ct, ("ids", ids), ("sections", "domain_posture,domain_health"));
-        var rows = await Read(HomeSummarySql.Entities, ct, ("ids", ids), ("sections", "domain_posture,domain_health"));
-        var coverage = SectionCoverage(sections, query.Now, false);
-        var controls = HomeDirectoryControls.Build(rows.Take(5000), ids.Length > 1);
-        long Count(string qualification) => controls.Count(c => c.Text("qualification") == qualification);
-        var state = coverage.Text("state")!;
-        if (rows.Count > 5000) state = "partial";
-        if (state == "ok" && controls.Count == 0) state = "empty";
-        return Limitations(Result(state, controls.OrderBy(c => c.Text("qualification") switch { "failed" => 0, "not_evaluated" => 1, "policy_not_defined" => 2, _ => 3 })
-            .ThenBy(c => c.Text("entity_name"), StringComparer.Ordinal).ThenBy(c => c.Text("label"), StringComparer.Ordinal),
-            new[] { ("failed", "Не пройдено", "danger"), ("not_evaluated", "Не оценено", "warning"),
-                ("policy_not_defined", "Требование не задано", "neutral"), ("passed", "Пройдено", "success") }
-                .Select(m => Metric(m.Item1, m.Item2, Count(m.Item1), Count(m.Item1) == 0 && m.Item1 is "failed" or "not_evaluated" ? "neutral" : m.Item3,
-                    new { qualification = m.Item1 })), coverage), ("unknown_not_safe", "Отсутствующие и недоступные параметры не считаются безопасным нулём: «Не оценено» — не «Пройдено»."));
-    }
-
     internal static JsonObject SectionCoverage(IReadOnlyList<JsonObject> sections, DateTimeOffset now, bool computers)
     {
         var missing = sections.Where(s => s.Stamp("observed_at_utc") is null).ToArray();

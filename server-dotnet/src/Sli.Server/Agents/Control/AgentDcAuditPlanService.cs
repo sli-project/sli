@@ -274,7 +274,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
         TaskCheck Setting(string name)
         {
             var observed = settings.GetValueOrDefault(name);
-            return new(name, observed?["state"]?.ToString() ?? "unknown", null, observed?["enabled"]?.GetValue<bool>());
+            return new(name, observed?["state"]?.ToString() ?? "unknown", null, observed?["enabled"]?.GetValue<bool>(),
+                failure: observed?["failure"]?.DeepClone());
         }
         TaskCheck Requirement(AuditRequirement need)
         {
@@ -293,7 +294,7 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
 
     internal sealed record TaskObservation(string group, string state, TaskCheck[] checks);
     internal sealed record TaskCheck(string name, string state, string? policy_name, bool? confirmed = null,
-        string? enabled_at = null, int[]? detections = null, bool domain_changes = false, int? audit_level = null);
+        string? enabled_at = null, int[]? detections = null, bool domain_changes = false, int? audit_level = null, JsonNode? failure = null);
 
     // A log may disappear after a role change. Revoking consent must still be
     // possible without enabling collection again or widening its ID filter.
