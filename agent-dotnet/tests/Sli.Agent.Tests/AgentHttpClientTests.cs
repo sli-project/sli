@@ -72,6 +72,7 @@ public class AgentHttpClientTests
                 && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity", request.Headers.Contains(FileServerSpn.Header));
             Assert.Equal(OperatingSystem.IsWindows() && request.Method == HttpMethod.Get
                 && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity", request.Headers.Contains(WorkstationDefender.Header));
+            Assert.Equal(request.Headers.Contains(WorkstationDefender.Header), request.Headers.Contains(WorkstationDefender.FirewallHeader));
             Assert.Equal(OperatingSystem.IsWindows() && request.Method == HttpMethod.Get
                 && request.RequestUri!.AbsolutePath == "/api/v1/agent/identity", request.Headers.Contains(WorkstationSessions.Header));
             Assert.Equal(OperatingSystem.IsWindows() && request.Method == HttpMethod.Get

@@ -128,7 +128,7 @@ internal static class WorkstationControlsEndpoints
     }
 
     private static Task HandleGetControlsAsync(HttpContext context) =>
-        ExecuteGuardedAsync(context, mutation: false, async (_, facts, access, db, tx) =>
+        ExecuteGuardedAsync(context, mutation: false, async (principal, facts, access, db, tx) =>
         {
             var services = context.RequestServices;
             var clock = services.GetService<TimeProvider>() ?? TimeProvider.System;
@@ -140,7 +140,7 @@ internal static class WorkstationControlsEndpoints
             if (collection is not ("" or "all" or "enabled" or "disabled" or "unbound"))
                 throw new WorkstationException("report_parameter_invalid:collection", 400);
             var result = await WorkstationControlsReader.ReadAsync(db, tx, facts, access, domainId, period, from, to, boundary, now,
-                context.RequestAborted, collection: collection);
+                context.RequestAborted, collection: collection, principal: principal);
             return (200, result);
         });
 
