@@ -11,6 +11,14 @@ public sealed class NpsWindowsAuditTests : IDisposable
     private readonly AuditApi _native = new();
     public void Dispose() => Directory.Delete(_directory, true);
 
+    [Fact]
+    public void Domain_policy_blocks_unlisted_nps_mask()
+    {
+        _native.DomainPolicy = true;
+        Assert.Equal("managed_by_gpo", Run(true, true)!["state"]!.ToString());
+        Assert.Empty(_native.Writes);
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
@@ -89,6 +97,8 @@ public sealed class NpsWindowsAuditTests : IDisposable
         public bool IsSystem { get; set; } = true;
         public int? CommandLine { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public string CommandLineOwnership() => throw new NotSupportedException();
+        public bool? DomainPolicy { get; set; } = false;
+        public bool? DomainAuditPolicy() => DomainPolicy;
         public string Ownership() => throw new NotSupportedException();
         public string Ownership(IReadOnlyCollection<string> guids)
         {

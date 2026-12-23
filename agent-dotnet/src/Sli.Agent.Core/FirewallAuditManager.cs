@@ -139,6 +139,11 @@ internal sealed class FirewallAuditManager(string directory, IDurableFiles files
     private string Ownership(AuditRequirement setting)
     {
         if (!api.IsSystem) return "access_denied";
+        if (setting.Name != FirewallAuditPlan.ChannelSetting)
+        {
+            var domain = api.DomainAuditPolicy();
+            if (domain != false) return domain == true ? "managed_by_gpo" : "unknown";
+        }
         string owner = setting.Name == FirewallAuditPlan.ChannelSetting ? api.DcSettingOwnership(DcFirewallAudit.Channel) : api.Ownership([setting.Guid]);
         return owner is "ok" or "managed_by_gpo" or "access_denied" or "unavailable" ? owner : "unknown";
     }

@@ -9802,6 +9802,7 @@ export const ru = {
   "agents.auditPlan.powershell_script_block": "Журналирование блоков сценариев PowerShell",
   "agents.auditPlan.ok": "Включено",
   "agents.auditPlan.missing": "Отключено",
+  "agents.auditPlan.enableThroughGpo": "включается групповой политикой",
   "agents.auditPlan.managed_by_gpo": "Управляется групповой политикой",
   "agents.auditPlan.access_denied": "Нет доступа",
   "agents.auditPlan.unavailable": "Недоступно",

@@ -21,7 +21,8 @@ drop function public.password_live_pass721(jsonb,text,timestamptz),
     public.complete_password_live721(jsonb,text,bigint,timestamptz),
     public.read_live_spray721(jsonb,timestamptz),
     public.open_password_window721;
-drop function public.repair_spray721(),public.spray_connected721(timestamptz,timestamptz,timestamptz,timestamptz,interval,boolean);
+drop function public.repair_spray721(),public.spray_duplicates721(bigint[],timestamptz[],timestamptz[]),
+    public.spray_connected721(timestamptz,timestamptz,timestamptz,timestamptz,interval,boolean);
 -- Do not split repaired episodes or rewind either cursor.
 alter table public.semantic_identity_attack_episodes_v301 drop column spray_live_facts721;
 delete from public.password_threshold_live_checkpoints519 where cursor_id=0;

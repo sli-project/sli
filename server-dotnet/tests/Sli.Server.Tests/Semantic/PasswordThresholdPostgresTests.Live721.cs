@@ -200,6 +200,64 @@ public sealed partial class PasswordThresholdPostgresTests
         Assert.Equal(1L, await alerts.ExecuteScalarAsync(ct));
     }
 
+    [Theory]
+    [InlineData(4625, 1, 672, 672)]
+    [InlineData(4771, 0, 12, 12)]
+    [InlineData(4625, 0, 12, 12)]
+    [InlineData(4625, 3, 12, 12)]
+    [InlineData(4771, 3, 12, 12)]
+    [InlineData(4625, 4, 12, 24)]
+    public async Task Live721_repair_counts_attempts_once(int firstKind, int gap, int attempts, int expected)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        // Odd second to cross a two-second bucket even for a one-second pair.
+        var start = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 2 * 2 - 599);
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        int sequence = 1, record = 1;
+        for (int offset = 0; offset < attempts; offset += 112)
+        {
+            var rows = Enumerable.Range(offset, Math.Min(112, attempts - offset))
+                .SelectMany(i => Enumerable.Range(0, gap == 0 ? 1 : 2).Select(j => new
+                {
+                    Kind = j == 0 ? firstKind : firstKind == 4625 ? 4771 : 4625,
+                    Name = $"fixture-{i % 12}",
+                    At = start.AddSeconds(i / 12 * 8 + i % 12 / 10 * 5 + j * gap)
+                })).ToArray();
+            var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                registered: sequence == 1 ? null : (agent, agent, 900001, 1),
+                packetId: Guid.NewGuid(), sequence: sequence++, firstRecordId: record,
+                eventKinds: rows.Select(r => r.Kind).ToArray(),
+                nativeTimestamps: rows.Select(r => D.Stamp(r.At)).ToArray(),
+                nativeAccounts: rows.Select(r => r.Name).ToArray(),
+                nativeAddresses: Enumerable.Repeat("192.0.2.11", rows.Length).ToArray(),
+                nativeKerberosStatus: "0x18");
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, packet, ct);
+            record += rows.Length;
+        }
+        await PostCollectionPostgres.Sql(owner,
+            "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        await Pass(runtime, worker, await Scope(worker, ct), PasswordAttacks.Spray, start.AddSeconds(gap), ct);
+        var before = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.True(before.Facts.Number("attempts") < expected);
+        await PostCollectionPostgres.Sql(owner, """
+            insert into semantic_identity_attack_episodes_v301(scope_key,rule_id,entity_key,episode_key,last_at,password_live519,password_finding418)
+            select scope_key,rule_id,entity_key,repeat('a',64),last_at+interval '8 minutes',
+                jsonb_build_object('first',last_at,'last_failure',last_at+interval '8 minutes'),password_finding418
+            from semantic_identity_attack_episodes_v301 where rule_id='qw.password-spray' and password_finding418 is not null;
+            select public.repair_spray721();
+            """, ct);
+        var after = Assert.Single(await Findings(owner, PasswordAttacks.Spray, ct));
+        Assert.Equal(before.Id, after.Id);
+        Assert.Equal(expected, after.Facts.Number("attempts"));
+        Assert.Equal(12, after.Facts.Number("account_count"));
+        Assert.All(after.Facts["account_attempts"]!.AsArray(), n => Assert.Equal(expected / 12, D.Number(n)));
+    }
+
     [Fact]
     public async Task Live721_repair_preserves_identity_and_borders_and_can_be_reapplied()
     {

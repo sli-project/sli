@@ -210,6 +210,24 @@ where e.rule_id='qw.password-spray' and e.password_live519 is not null and f.id=
   and f.password_threshold_facts418 ?& array['workstation','account_members','account_attempts','account_first_seen']
   and coalesce((e.spray_live_facts721->>'attempts')::bigint,0)<(f.password_threshold_facts418->>'attempts')::bigint;
 
+-- Mirror DeduplicateKerberos. Both streams are ordered by time and native ID
+-- within one scope, address and domain-qualified account.
+create function public.spray_duplicates721(ids bigint[], failures timestamptz[], kerberos timestamptz[])
+returns setof bigint language plpgsql immutable strict set search_path=pg_catalog,pg_temp as $$
+declare k integer:=1;
+begin
+    for i in 1..cardinality(ids) loop
+        while kerberos[k]<failures[i]-interval '3 seconds' loop k:=k+1; end loop;
+        exit when k>cardinality(kerberos);
+        if kerberos[k]<=failures[i]+interval '3 seconds' then
+            return next ids[i];
+            k:=k+1;
+        end if;
+    end loop;
+end $$;
+revoke all on function public.spray_duplicates721(bigint[],timestamptz[],timestamptz[])
+    from public,adlog_user,adlog_storage_worker,adlog_semantic_worker;
+
 create function public.repair_spray721() returns void
 language plpgsql set search_path=pg_catalog,pg_temp as $$
 declare pair record; lo timestamptz; hi timestamptz; facts jsonb; observed jsonb; proven bigint;
@@ -237,7 +255,9 @@ begin
         facts:=case when proven=(pair.history->>'attempts')::bigint then pair.history else pair.live end;
         -- Both lanes can contain the very same native ID. Count it once.
         with hits as (
-            select distinct on(h.event_id) h.event_id,h.time_created_utc,
+            select distinct on(h.event_id) h.event_id,h.time_created_utc,h.domain_id,h.event_kind,
+                h.event_kind=4625 and lower(btrim(coalesce(h.outcome->>'SubStatus',h.fields->>'SubStatus',
+                    h.method->>'SubStatus',''))) not in ('0xc0000064','-1073741724','3221225572') eligible,
                 btrim(coalesce(h.method#>>'{$principals,TargetUserName}',h.fields->>'TargetUserName')) label
             from public.password_threshold_inputs573 h
             where h.time_created_utc between lo and hi
@@ -251,9 +271,19 @@ begin
                 else h.event_kind in (4625,4771)
                   and public.password_address557(coalesce(h.method#>>'{$principals,IpAddress}',h.fields->>'IpAddress'))
                       =public.password_address557(facts->>'source') end
+        ), duplicates as (
+            select public.spray_duplicates721(
+                array_agg(event_id order by time_created_utc,event_id) filter(where eligible),
+                array_agg(time_created_utc order by time_created_utc,event_id) filter(where eligible),
+                array_agg(time_created_utc order by time_created_utc,event_id) filter(where event_kind=4771)
+            ) event_id
+            from hits where event_kind=4771 or eligible
+            group by domain_id,casefold(label collate pg_catalog.pg_unicode_fast)
+            having bool_or(eligible) and bool_or(event_kind=4771)
         ), names as (
             select min(label) label,count(*) n,min(time_created_utc) at
             from hits where length(label) between 1 and 256 and label<>'-'
+              and not exists(select 1 from duplicates d where d.event_id=hits.event_id)
             group by casefold(label collate pg_catalog.pg_unicode_fast)
         )
         select jsonb_build_object('attempts',sum(n),'account_count',count(*),
