@@ -228,8 +228,7 @@ public sealed class AccessReadService(IPostgresConnectionFactory connections)
         var rows = await ReadAsync(connection, """
             select distinct on(r.report_key) r.report_key,r.version,r.name,r.purpose,r.sensitivity,r.definition_json,
               d.dataset_key,d.fields_json,d.actions_json from report_registry_v4 r
-            join report_datasets_v4 d on d.id=r.dataset_id where r.status='published'
-                and r.report_key <> 'home.weekly-review' and d.dataset_key <> 'home.weekly-review' order by r.report_key,r.version desc
+            join report_datasets_v4 d on d.id=r.dataset_id where r.status='published' order by r.report_key,r.version desc
             """, ct);
         var items = rows.Select(row =>
         {
@@ -245,6 +244,7 @@ public sealed class AccessReadService(IPostgresConnectionFactory connections)
             var actions = row.Get("actions_json").Strings(); actions.IntersectWith(definition.Get("actions").Strings());
             string dataset = row.Text("dataset_key");
             var scopes = new List<string> { "all" };
+            if (dataset == "home.weekly-review") scopes = ["domain"];
             if (dataset is "entities.v2" or "ad.audit.snapshot" or "ad.accounts.privileged" or "ad.accounts.vpn" or "ad.gpo.governance" or "events.v2") scopes.AddRange(["server", "domain"]);
             if (dataset == "events.v2") scopes.Add("channel");
             if (dataset is "ad.gpo.reference.v2" or "security.problems" or "security.events.atomic" or "ad.accounts.users.reference.v2" or "ad.assets.computers.v6") scopes.Add("domain");

@@ -24,7 +24,14 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
         if (S("time_from") is not null || S("time_to") is not null) {
             _ = ReportParameters.Period("custom", S("time_from"), S("time_to"), TimeZoneInfo.FindSystemTimeZoneById(c.Paging.Timezone), 90, DateTimeOffset.UtcNow);
         }
-        if (S("cohort") is {} cohort) { if (!c.FieldAccess(["security", "identity_basic"])) throw new ReportRequestException("report_field_categories_not_allowed", 403); _ = ProblemCohorts.Parse(cohort); }
+        if (S("cohort") is {} cohort)
+        {
+            if (!c.FieldAccess(["security", "identity_basic"])) throw new ReportRequestException("report_field_categories_not_allowed", 403);
+            // Do not allow probing a hidden value with a guessed legacy key.
+            if (ProblemCohorts.RequiresTechnical(ProblemCohorts.Parse(cohort)) &&
+                !c.FieldAccess(["identity_basic", "technical"]))
+                throw new ReportRequestException("report_field_categories_not_allowed", 403);
+        }
         string? queueView = S("queue_view");
         DateTimeOffset? activityFrom = null, activityTo = null;
         if (S("activity_from") is not null || S("activity_to") is not null)

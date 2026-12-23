@@ -8,6 +8,7 @@ using Sli.Agent.Protocol;
 using Sli.Server.Storage.Direct;
 using Sli.Server.Storage.Lifecycle;
 using Sli.Server.Tests.Semantic;
+using static Sli.Server.Tests.Storage.InboxPayloadRetentionPostgresTests;
 using Xunit;
 
 namespace Sli.Server.Tests.Agents;
@@ -301,7 +302,27 @@ public sealed partial class AdDcImportPerformanceTests
         await using var lifecycle = ProcessingLifecycle(fixture);
         Assert.True(await lifecycle.TryLockAsync(StorageLifecycleWorker.LockName, ct));
 
-        var result = (await lifecycle.ExpirePartitionsAsync(ProcessingCycle, 1000, ct))["hot_processing_retention"]!;
+        const string hot = "hot_processing_retention";
+        var pages = new List<JsonObject>();
+        var complete = await lifecycle.ExpirePartitionsAsync(ProcessingCycle, 1000, ct,
+            progress: page => pages.Add((JsonObject)page.DeepClone()));
+        var first = pages.First();
+        const string stamp = "2026-10-07T00:00:05.000000+00:00";
+        await using var expected = new NpgsqlCommand("select md5('a5')::uuid::text", owner);
+        var uuid = (string)(await expected.ExecuteScalarAsync(ct))!;
+        // Exercise the UUID independently even if the preceding timestamp cannot serialize.
+        var normalized = (JsonObject)first.DeepClone();
+        normalized[hot]!["cursor"]![0] = stamp;
+        var timestampError = await Record.ExceptionAsync(() => PersistPartitions(lifecycle, owner, first, ct));
+        var uuidError = await Record.ExceptionAsync(() => PersistPartitions(lifecycle, owner, normalized, ct));
+        Assert.Multiple(() => Assert.Null(timestampError), () => Assert.Null(uuidError));
+        Assert.Equal(stamp, first[hot]!["cursor"]![0]!.GetValue<string>());
+        Assert.Equal(uuid, first[hot]!["cursor"]![1]!.GetValue<string>());
+        Assert.Equal(0L, first[hot]!["cursor"]![2]!.GetValue<long>());
+        foreach (var page in pages.Skip(1))
+            await PersistPartitions(lifecycle, owner, page, ct);
+        var result = (await PersistPartitions(lifecycle, owner, complete, ct))[hot]!;
+        Assert.False(result.AsObject().ContainsKey("cursor"));
         Assert.Equal(3, result["canonical_action_evidence"]!["deleted"]!.GetValue<long>());
         Assert.Equal(2, result["canonical_actions"]!["kept"]!.GetValue<long>());
         Assert.Equal(3, result["normalized_events"]!["kept"]!.GetValue<long>());
@@ -408,7 +429,7 @@ public sealed partial class AdDcImportPerformanceTests
         _ => null
     }, new LifecycleFiles(fixture.Pg.Root));
 
-    private static async Task SeedProcessingRows(NpgsqlConnection owner, int allocations, int old, int representations,
+    internal static async Task SeedProcessingRows(NpgsqlConnection owner, int allocations, int old, int representations,
         int normalized, int actions, CancellationToken ct)
     {
         await PostCollectionPostgres.Sql(owner, "insert into storage_v2_channel(value) values('Security') on conflict do nothing", ct);

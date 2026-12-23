@@ -58,7 +58,8 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
             throw new HomeQueryException("home_parameter_unknown");
         var filter = First("queue", "all");
         var section = First("section");
-        if (section is not ("" or "queue" or "context" or "trend") || filter is not ("all" or "unassigned" or "in_work")
+        bool weekly = section is "weekly-review" or "weekly-print";
+        if (section is not ("" or "queue" or "context" or "trend") && !weekly || filter is not ("all" or "unassigned" or "in_work")
             || query.ContainsKey("fold") && (section != "trend" || First("fold") is not ("true" or "false"))
             || !int.TryParse(First("page", "1"), NumberStyles.None, CultureInfo.InvariantCulture, out int page) || page < 1
             || !int.TryParse(First("limit", "25"), NumberStyles.None, CultureInfo.InvariantCulture, out int limit)
@@ -119,7 +120,9 @@ public sealed record HomeSummaryQuery(string Contract, long? Domain, string Time
             }
             catch (ArgumentException) { throw new HomeQueryException("report_period_invalid"); }
         }
-        var preset = First("period", periodSummary ? "24h" : "current");
+        if (weekly && new[] { "period", "from", "to", "queue", "page", "limit" }.Any(query.ContainsKey))
+            throw new HomeQueryException("home_parameter_invalid");
+        var preset = First("period", weekly ? "7d" : periodSummary ? "24h" : "current");
         HomeWindow? period = null;
         var days = preset switch { "current" or "24h" => 1, "7d" => 7, "30d" => 30, "90d" => 90, _ => 0 };
         if (preset == "current")

@@ -24,8 +24,6 @@ public sealed partial class HomeSummaryEndpointTests
     [Theory]
     [InlineData("score")]
     [InlineData("score-history")]
-    [InlineData("weekly-review")]
-    [InlineData("weekly-print")]
     public void Retired_home_sections_are_invalid(string section)
     {
         var request = new DefaultHttpContext().Request;

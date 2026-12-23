@@ -301,16 +301,11 @@ it("hides a deep-linked check and its history when the domain is denied", async 
 it("keeps unassessed observations in the table and filters replication by result", async () => {
   vi.mocked(api.reportV2Data).mockImplementation(async (_, params) => params.get("tab") === "controls" ? result([
     ...controls,
-    { row_id: "9:replication.result_code", label: "Replication result", entity_type: "replication_link",
-      category: "replication", entity_name: "DC-02 → DC-01", source_section: "domain_health",
-      actual_value: 1722, actual_text: "1722", qualification: "failed", observed_at_utc: observed,
-      object_context: { last_replication_attempt_utc: "2026-11-22T01:43:00Z" },
-      context: [
-        { code: "naming_context", label: "Directory partition", value: "DC=example,DC=test" },
-        { code: "last_replication_attempt_utc", label: "Last attempt", value: "2026-11-22T01:43:00Z" },
-      ] },
-    { row_id: "10:replication.result_code", label: "Other replication result", entity_type: "replication_link",
-      category: "replication", actual_value: null, qualification: "not_evaluated" },
+    { row_id: "9:replication.pair", control_id: "replication.pair", label: "Replication", entity_type: "replication_link",
+      category: "replication", entity_name: "DC-02 → DC-01", actual_value: "never", actual_text: "Never succeeded", qualification: "failed" },
+    { row_id: "10:replication.pair", control_id: "replication.pair", label: "Replication", entity_type: "replication_link",
+      category: "replication", entity_name: "DC-01 → DC-02", actual_value: "success", last_success_utc: "2026-12-22T10:46:00Z",
+      qualification: "not_evaluated" },
   ]) : result());
   renderReport();
   const table = await screen.findByRole("table", { name: "Parameters" });
@@ -321,15 +316,15 @@ it("keeps unassessed observations in the table and filters replication by result
   expect(within(unassessed.closest("tr")!).getAllByRole("cell")[2].textContent).toBe("Not collected");
   fireEvent.click(unassessed);
   expect(api.reportV2Detail).not.toHaveBeenCalled();
-  fireEvent.click(within(table).getByRole("button", { name: "Replication result" }));
+  fireEvent.click(within(table).getByText("Never succeeded"));
   expect(screen.queryByText("DC=example,DC=test")).toBeNull();
   await chooseOption(screen.getByLabelText("Category", { selector: "button" }), "replication");
   expect(screen.queryByRole("dialog")).toBeNull();
-  expect(within(table).getByText("Other replication result")).toBeTruthy();
+  expect(within(table).getByText("22.12, 17:46")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Passed 0" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Not assessed 1" }));
-  expect(within(table).getByText("Other replication result")).toBeTruthy();
-  expect(within(table).queryByText("Replication result")).toBeNull();
+  expect(within(table).getByText("22.12, 17:46")).toBeTruthy();
+  expect(within(table).queryByText("Never succeeded")).toBeNull();
   expect(new URLSearchParams(window.location.search).get("domain")).toBe("2");
 });
 
@@ -367,4 +362,80 @@ it("retries a failed controls request and displays the empty result", async () =
   fireEvent.click(within(alert).getByRole("button"));
   await waitFor(() => expect(api.reportV2Data).toHaveBeenCalledTimes(2));
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it.each(["en", "ru"] as const)("opens both AD panels and searches visible facts in %s", async (locale) => {
+  setLocale(locale);
+  const ru = locale === "ru";
+  const spn = ru ? "Повторяющиеся SPN" : "Duplicate SPNs";
+  const pair = ru ? "Репликация" : "Replication";
+  const rows = [
+    { row_id: "2:domain.spn", domain_id: 2, control_id: "domain.spn", label: spn, entity_type: "domain",
+      category: "policies", entity_name: "example.test", qualification: "failed", actual_value: 1,
+      actual_text: ru ? "1 SPN у двух записей" : "1 SPN on two accounts", action: "setspn -D HTTP/test <account>",
+      owners: [1, 2].map((id) => ({ entity_id: id, entity_name: "svc" + id, spn: "HTTP/test" })) },
+    { row_id: "pair", domain_id: 2, control_id: "replication.pair", label: pair, entity_type: "replication_link",
+      category: "replication", entity_name: "DC02 → DC01", qualification: "failed", actual_value: "since",
+      last_success_utc: "2026-12-21T09:05:00Z", finding: ru ? "Ошибка 8524." : "Error 8524.",
+      partitions: [{ naming_context: "DC=example,DC=test", last_replication_success_utc: "2026-12-21T09:05:00Z", consecutive_failure_count: 26 }] },
+    { ...controls[3], label: ru ? "Обязательные службы" : "Required services", control_id: "dc.services", actual_value: "passed",
+      previous_at_utc: "2026-12-21T09:05:00Z" },
+  ];
+  vi.mocked(api.reportV2Data).mockResolvedValue(result(rows));
+  renderReport();
+  const button = await screen.findByRole("button", { name: spn });
+  expect(screen.getByText(ru ? "Нет с 21.12, 16:05" : "None since 21.12, 16:05")).toBeTruthy();
+  fireEvent.click(button);
+  const panel = await screen.findByRole("dialog");
+  expect(within(panel).getByText(ru ? "Владелец" : "Owner")).toBeTruthy();
+  expect(within(panel).getByRole("link", { name: "svc1" }).getAttribute("href")).toContain("/app/entities/1");
+  const download = panel.querySelector("a[download]") as HTMLAnchorElement;
+  expect(new URL(download.href).searchParams.get("lang")).toBe(locale);
+  expect(new URL(download.href).searchParams.get("row_id")).toBe("2:domain.spn");
+  fireEvent.keyDown(panel, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: pair }));
+  const details = await screen.findByRole("dialog");
+  expect(within(details).getByText(ru ? "Ошибок подряд" : "Consecutive failures")).toBeTruthy();
+  expect(within(details).getByText("26")).toBeTruthy();
+  fireEvent.keyDown(details, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const search = screen.getByRole("searchbox");
+  for (const q of ["dc.services", ru ? "службы" : "services", ru ? "Работают" : "Running"]) {
+    fireEvent.change(search, { target: { value: q } });
+    expect(Boolean(screen.queryByText(rows[2].label))).toBe(q !== "dc.services");
+    expect(new URL((document.querySelector("a[download]") as HTMLAnchorElement).href).searchParams.get("q")).toBe(q);
+  }
+  expect(api.reportV2Data).toHaveBeenCalledTimes(1);
+});
+
+it.each(["one", "healthy", "failed"])("orders the mockup checks for %s", async (state) => {
+  setLocale("ru");
+  const failed = state === "failed";
+  const spn = { row_id: "2:domain.spn", control_id: "domain.spn", entity_name: "example.test", label: "Повторяющиеся SPN",
+    qualification: failed ? "failed" : "passed", actual_text: failed ? "1 SPN у двух записей" : "Нет", actual_value: failed ? 1 : 0 };
+  const quota = { row_id: "2:quota", label: "Квота", entity_name: "example.test", actual_value: 10, actual_text: "10", qualification: "policy_not_defined" };
+  const replication = state === "one" ? [
+    { row_id: "1:dc.replication", entity_name: "DC01", label: "Репликация", actual_value: "single_controller", qualification: "passed" },
+  ] : ["DC01 → DC02", "DC02 → DC01"].map((entity_name, index) => ({
+    entity_name, row_id: String(index), label: "Репликация", control_id: "replication.pair",
+    qualification: failed && index ? "failed" : "passed", actual_value: failed && index ? "since" : "success",
+    last_success_utc: failed && index ? "2026-12-21T09:05:00Z" : "2026-12-22T10:46:00Z",
+  }));
+  vi.mocked(api.reportV2Data).mockResolvedValue(result([spn, ...replication, quota]));
+  renderReport();
+  const table = await screen.findByRole("table");
+  const facts = within(table).getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[2].textContent);
+  expect(facts).toEqual(failed ? ["Нет с 21.12, 16:05", "1 SPN у двух записей", "10", "22.12, 17:46"]
+    : state === "one" ? ["10", "Один контроллер", "Нет"] : ["10", "22.12, 17:46", "22.12, 17:46", "Нет"]);
+});
+
+it("keeps loading separate from the empty result", async () => {
+  let finish!: (value: ReportResultDto) => void;
+  vi.mocked(api.reportV2Data).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+  const { container } = renderReport();
+  await waitFor(() => expect(container.querySelector('[data-state="loading"]')).toBeTruthy());
+  expect(screen.queryByRole("table")).toBeNull();
+  finish(result([]));
+  await waitFor(() => expect(container.querySelector('[data-state="loading"]')).toBeNull());
 });

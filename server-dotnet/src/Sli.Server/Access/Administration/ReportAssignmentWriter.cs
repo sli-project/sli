@@ -20,8 +20,7 @@ public sealed class ReportAssignmentWriter(IPostgresConnectionFactory connection
             select to_jsonb(r) from (
                 select r.definition_json,d.dataset_key,d.fields_json,d.actions_json
                 from report_registry_v4 r join report_datasets_v4 d on d.id=r.dataset_id
-                where r.report_key=@key and r.status='published'
-                    and r.report_key <> 'home.weekly-review' and d.dataset_key <> 'home.weekly-review' order by r.version desc limit 1
+                where r.report_key=@key and r.status='published' order by r.version desc limit 1
             ) r
             """, connection, transaction))
         {
@@ -87,6 +86,7 @@ public sealed class ReportAssignmentWriter(IPostgresConnectionFactory connection
 
     private static HashSet<string> SupportedScopes(string dataset)
     {
+        if (dataset == "home.weekly-review") return ["domain"];
         var result = new HashSet<string>(StringComparer.Ordinal) { "all" };
         if (dataset is "entities.v2" or "ad.audit.snapshot" or "ad.accounts.privileged" or "ad.accounts.vpn" or "ad.gpo.governance" or "events.v2") result.UnionWith(["server", "domain"]);
         if (dataset == "events.v2") result.Add("channel");

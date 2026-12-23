@@ -33,7 +33,14 @@ for (const width of [1000, 1366]) {
   });
 }
 
-for (const width of [1000, 1280, 1366, 1600]) {
+async function checkLayout(header: Locator, first: Locator, rowTop: number, headerHeight: number) {
+  expect(Math.abs((await first.boundingBox())!.y - rowTop)).toBeLessThanOrEqual(4);
+  expect(Math.abs((await header.boundingBox())!.height - headerHeight)).toBeLessThanOrEqual(2);
+}
+
+for (const [width, rowTop, headerHeight] of [
+  [1000, 316, 74], [1280, 516, 74], [1366, 465, 74], [1440, 465, 74], [1600, 425, 34],
+]) {
   test('Home at ' + width + 'px', async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 900 });
     await setupHome(page);
@@ -50,8 +57,7 @@ for (const width of [1000, 1280, 1366, 1600]) {
       await expect(control).toBeInViewport({ ratio: 0.99 });
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
-    const top = (await first.boundingBox())!.y;
-    expect(top).toBeLessThan(narrow ? 350 : width === 1280 ? 535 : 505);
+    await checkLayout(header, first, rowTop, headerHeight);
     await page.screenshot({ path: testInfo.outputPath('home-width-' + width + '.png'), animations: 'disabled' });
     if (narrow) await page.locator('[data-home-counters] [aria-expanded=false]').click();
     await expect(grid.locator('.sli-ds-chart__canvas svg')).toBeVisible();
@@ -121,12 +127,13 @@ test('Home shows the observed facts and opens only the named repeats', async ({ 
 
 for (const locale of ['en', 'ru'] as const) {
   for (const via of ['header', 'menu']) {
-    test('AD failures open from the ' + via + ' in ' + locale, async ({ page }) => {
+    test('AD failures open from the ' + via + ' in ' + locale, async ({ page }, testInfo) => {
       const sections: (string | null)[] = [];
       page.on('request', request => {
         const url = new URL(request.url());
         if (url.pathname === '/api/v1/home/summary') sections.push(url.searchParams.get('section'));
       });
+      await page.setViewportSize({ width: 1440, height: 900 });
       await setupHome(page, undefined, true, false, locale);
       await page.goto('/app/?domain=7&period=24h');
       const header = page.locator('.sli-ds-since-login a').last();
@@ -134,6 +141,14 @@ for (const locale of ['en', 'ru'] as const) {
       await expect(header).toHaveText(locale === 'en' ? '6 of 24 failed' : 'не пройдено 6 из 24', { timeout: 30000 });
       await expect(menu.locator('.sli-ds-nav-item__badge')).toHaveText('6');
       expect(sections.filter(section => ['score', 'score-history', 'weekly-review', 'weekly-print'].includes(section ?? ''))).toEqual([]);
+      await page.evaluate(() => document.fonts.ready);
+      const first = page.locator('[data-home-list] tbody tr').first();
+      await expect(first).toBeVisible();
+      const row = page.locator('.sli-ds-header__row').filter({ has: page.locator('.sli-ds-segmented') });
+      await checkLayout(row, first, locale === 'en' ? 458 : 465, 74);
+      if (via === 'header') {
+        await page.screenshot({ path: testInfo.outputPath('home-ad-' + locale + '.png'), animations: 'disabled' });
+      }
       await (via === 'header' ? header : menu).click();
       await expect(page.locator('.sli-ds-chip[aria-pressed=true] strong').first()).toHaveText('6');
       const destination = new URL(page.url());

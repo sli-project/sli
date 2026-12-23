@@ -91,8 +91,7 @@ export function AccessCenterContent() {
   const [packageExpires, setPackageExpires] = useState("");
   const [packageReason, setPackageReason] = useState("");
   const subjects = useQuery({ queryKey: ["v4", "subjects", accountFilter], queryFn: () => api.v4AccessSubjectsForAccountType(accountFilter) });
-  const grantOptions = useQuery({ queryKey: ["v4", "grant-options"], queryFn: api.v4AccessGrantOptions,
-    select: data => ({ ...data, items: data.items.filter(item => item.report_key !== "home.weekly-review" && item.dataset_key !== "home.weekly-review") }) });
+  const grantOptions = useQuery({ queryKey: ["v4", "grant-options"], queryFn: api.v4AccessGrantOptions });
   const audit = useQuery({ queryKey: ["v4", "access-audit"], queryFn: api.v4AccessAudit });
   const access = useQuery({ queryKey: [...ACCESS_KEY, selectedUser], queryFn: () => api.v4Access(selectedUser) });
   const selectedGrant = grantOptions.data?.items.find((item) => item.report_key === reportKey);
@@ -185,7 +184,7 @@ export function AccessCenterContent() {
       : row.outcome === "denied" ? t("access.center.effect.denied")
       : row.outcome === "failed" || row.outcome === "failure" || row.outcome === "error" ? t("operations.actions.sectionStatusFailed")
       : row.outcome || EMPTY_VALUE) },
-    { key: "target_key", label: t("access.audit.target"), render: (row) => row.target_key ? <>{subjects.data?.packages.find((item) => item.package_key === row.target_key)?.name ?? reportTitle(row.target_key, t("access.audit.targetDetails"))}{row.target_key !== "home.weekly-review" && <TechnicalKey value={row.target_key} label={t("access.audit.targetKey")}/>}</> : t("access.audit.noTarget") },
+    { key: "target_key", label: t("access.audit.target"), render: (row) => row.target_key ? <>{subjects.data?.packages.find((item) => item.package_key === row.target_key)?.name ?? reportTitle(row.target_key, t("access.audit.targetDetails"))}<TechnicalKey value={row.target_key} label={t("access.audit.targetKey")}/></> : t("access.audit.noTarget") },
     { key: "reason", label: t("access.center.audit.basis"), render: (row) => auditReasonLabel(row.reason) },
     { key: "created_at", label: t("access.center.col.time"), render: (row) => until(row.created_at) },
   ];
@@ -269,7 +268,7 @@ export function AccessCenterContent() {
         <div className="sli-ds-field"><label htmlFor="grant-reason">{t("access.center.audit.basis")}</label>
           <input id="grant-reason" required value={reason} onChange={(event) => setReason(event.target.value)} placeholder={t("access.center.report.field.reason.placeholder")}/></div>
       </div>
-      {selectedGrant ? <p className="sli-ds-header__subtitle">{selectedGrant.purpose} · {t("access.center.report.dataset", { dataset: selectedGrant.dataset_key })}</p> : null}
+      {selectedGrant ? <p className="sli-ds-header__subtitle">{selectedGrant.report_key === "home.weekly-review" ? t("home.weekly.printGrantPurpose") : selectedGrant.purpose} · {t("access.center.report.dataset", { dataset: selectedGrant.dataset_key })}</p> : null}
       {scopeKind === "all" ? <p className="sli-ds-header__subtitle">{t("access.center.report.scopeAll")}</p> : null}
       {selectedGrant && effect === "allow" && missingForSubject.length
         ? <Note title={t("access.center.report.note.title")}>{t("access.center.report.note.text", { caps: missingForSubject.join(", ") })}</Note> : null}

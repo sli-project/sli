@@ -12,13 +12,10 @@ public sealed class HomeSummaryService(IHomeSummaryAccess access, IDomainReposit
     IGpoReadStore? gpo = null, IConfiguration? configuration = null, ILogger<HomeSummaryService>? logger = null,
     IAdV2Store? ad = null, IProblemRepository? problems = null, IAdReportStore? changes = null)
 {
-    internal async Task<JsonObject> WeeklyTelegramAsync(Principal principal, long domain, string zone,
-        HomeWindow window, CancellationToken ct) =>
-        await new HomeWeeklyReview(domains, reads, problems).BuildAsync(principal,
-            await access.LoadWeeklyAsync(principal, ct), domain, zone, window, ct);
-
     public async Task<JsonObject> BuildAsync(Principal principal, HomeSummaryQuery query, CancellationToken ct)
     {
+        if (query.Section is "weekly-review" or "weekly-print")
+            return await new HomeWeeklyReview(domains, reads, problems).BuildAsync(principal, await access.LoadWeeklyAsync(principal, ct), query, ct);
         var reports = await access.LoadAsync(principal, ct);
         // v3 resolves its selector against queue grants, never against the workspace union.
         var queue = reports.FirstOrDefault(r => r.Key == "security.problems");
@@ -99,7 +96,7 @@ public sealed class HomeSummaryService(IHomeSummaryAccess access, IDomainReposit
                 data = report.RequiresDomain && query.Domain is null ? HomeSummaryReaders.Result("not_collected", reason: "domain_required")
                     : await Safe(() => report.Reader is not null ? report.Reader(reads, ids, query, ct) : report.Key switch
                 {
-                    "security.problems" => reads.Problems(ids, query, ct, report.Fields(ids, "identity_basic"), report.Fields(ids, "technical")), "ad.infrastructure" => reads.Directory(ids, query, ct),
+                    "security.problems" => reads.Problems(ids, query, ct, report.Fields(ids, "identity_basic"), report.Fields(ids, "technical")), "ad.infrastructure" => HomeDirectoryControls.Read(ad, report, ids, query, new(), ct),
                     _ => new HomeComputerReader(reads).Read(ids, query, ct)
                 }, ct);
                 data["scope"] = Scope(ids);

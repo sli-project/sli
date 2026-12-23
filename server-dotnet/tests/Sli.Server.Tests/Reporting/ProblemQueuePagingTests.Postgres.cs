@@ -15,6 +15,186 @@ namespace Sli.Server.Tests.Reporting;
 public sealed partial class ProblemQueuePagingTests
 {
     [Fact]
+    public async Task HiddenSourceCannotReturnThroughTheEvidenceComputer()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(db, ct);
+        await PostCollectionPostgres.Sql(db, """
+            update findings set target='',source='private-host',rule_code='source-test' where id in (1,2,3,4);
+            update findings set source='192.0.2.10' where id in (3,4);
+            update finding_event_copies337 set computer='192.0.2.11' where finding_id=4;
+            update finding_event_copies337 set computer=case finding_id when 1 then 'private-host'
+                else 'PRIVATE-HOST.example.test' end where finding_id in (1,3);
+            insert into storage_v2_entity_type(value) values('ad_computer') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select 500,t.id,'asset','asset',d.id,sha256('asset'::bytea) from domains d cross join storage_v2_entity_type t
+            where d.fqdn='example.test' and t.value='ad_computer';
+            insert into finding_entities(finding_id,entity_id,entity_type,display_name,entity_role)
+            values(1,500,'ad_computer','private-host','source_host');
+            insert into finding_entities(finding_id,entity_type,display_name,entity_role)
+            values(3,'host','private-host','source_host');
+            """, ct);
+        var reader = new SecurityProblemsReader(new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System), new NoEvidence());
+        var context = Context(new() { ["queue_view"] = "open", ["rule_code"] = "source-test", ["fold"] = "false" }) with { DomainIds = [1] };
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+        foreach (var filters in new JsonObject[] { new(), new() { ["entity_id"] = "500", ["population"] = "open" }, new() { ["id"] = "1" } })
+        {
+            var input = context.Params.DeepClone().AsObject();
+            foreach (var pair in filters) input[pair.Key] = pair.Value?.DeepClone();
+            var restricted = await reader.QueryAsync(context with { Params = input }, ct);
+            Assert.Contains(1L, Ids(restricted));
+            Assert.DoesNotContain("private-host", restricted.ToJsonString(), StringComparison.OrdinalIgnoreCase);
+            if (filters.Count == 0)
+            {
+                var dc = Assert.Single(restricted["items"]!.AsArray(), row => row!["id"]!.ToString() == "2");
+                Assert.Equal("dc01", dc!["queue_participant"]?.ToString());
+                Assert.Contains(3L, Ids(restricted));
+                var other = Assert.Single(restricted["items"]!.AsArray(), row => row!["id"]!.ToString() == "4");
+                Assert.Equal("192.0.2.11", other!["queue_participant"]?.ToString());
+            }
+            var full = await reader.QueryAsync(context with { Params = input, Access = access.Decision, FieldAccess = fields => access.Fields(fields.ToArray()) }, ct);
+            Assert.Contains("private-host", full.ToJsonString());
+        }
+    }
+
+    [Fact]
+    public async Task SearchingSourceIpRequiresTechnicalFields()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(db, ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into finding_entities(finding_id,entity_type,display_name,entity_role)
+            values(1,'ip_address','192.0.2.77','source_ip');
+            """, ct);
+        var reader = new SecurityProblemsReader(new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System), new NoEvidence());
+        var context = Context(new() { ["queue_view"] = "open", ["q"] = "192.0.2.77" }) with { DomainIds = [1] };
+        var restricted = await reader.QueryAsync(context, ct);
+        Assert.Empty(Ids(restricted));
+        Assert.Equal(0, restricted["filtered_count"]!.GetValue<long>());
+        Assert.All(restricted["series"]!["queue_counts"]!.AsObject(), count => Assert.Equal(0, count.Value!.GetValue<long>()));
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+        var full = await reader.QueryAsync(context with { Access = access.Decision, FieldAccess = fields => access.Fields(fields.ToArray()) }, ct);
+        Assert.Equal([1L], Ids(full));
+        Assert.Equal(1, full["filtered_count"]!.GetValue<long>());
+        Assert.Equal(1, full["series"]!["queue_counts"]!["all"]!.GetValue<long>());
+    }
+
+    [Fact]
+    public async Task OpaqueGroupFiltersMembersAfterAuthorizingTheAnchor()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(db, ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into domains(id,forest_id,fqdn) select 2,forest_id,'other.example.test' from domains where id=1;
+            update finding_event_copies337 set domain_id=2 where finding_id=4;
+            update findings set target='',source='private-host',rule_code='source-test' where id in (1,2,3,4);
+            update findings set severity='medium',status='confirmed',assigned_to='operator',title='matching' where id in (2,3);
+            """, ct);
+        var reader = new SecurityProblemsReader(new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System), new NoEvidence());
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+        var context = Context(new() { ["queue_view"] = "all" }) with { DomainIds = [1], Access = access.Decision,
+            FieldAccess = fields => access.Fields(fields.ToArray()) };
+        async Task<long[]> Pages(JsonArray key, string filter, string value)
+        {
+            var input = context with { Params = new() { ["queue_view"] = "all", ["cohort"] = key.ToJsonString(), [filter] = value },
+                Paging = context.Paging with { Limit = 1 } };
+            if (filter == "time_from") input.Params["time_to"] = HomeWindow.Iso(DateTimeOffset.UtcNow);
+            var first = await reader.QueryAsync(input, ct);
+            Assert.Equal(2, first["filtered_count"]!.GetValue<long>());
+            Assert.Single(Ids(first));
+            var second = await reader.QueryAsync(input with { Paging = input.Paging with { Cursor = first["next_cursor"]!.ToString() } }, ct);
+            Assert.Equal(2, second["filtered_count"]!.GetValue<long>());
+            Assert.Null(second["next_cursor"]);
+            return [.. Ids(first), .. Ids(second)];
+        }
+        var full = new JsonArray("rule-source", "source-test", "private-host");
+        var opaque = new JsonArray("group", 1);
+        foreach (var (filter, value) in new[] { ("severity", "medium"), ("status", "confirmed"),
+            ("queue_assignee", "operator"), ("q", "matching"), ("time_from", HomeWindow.Iso(DateTimeOffset.UtcNow.AddDays(-1))) })
+        {
+            if (filter == "time_from")
+                await PostCollectionPostgres.Sql(db, "update findings set status='closed',last_seen_utc=(now()-interval '5 days')::text where id=1", ct);
+            var expected = await Pages(full, filter, value);
+            Assert.Equal([2L, 3L], expected.Order());
+            Assert.Equal(expected, await Pages(opaque, filter, value));
+        }
+        foreach (long id in new[] { 4L, 999L })
+        {
+            context.Params["cohort"] = new JsonArray("group", id).ToJsonString();
+            var result = await reader.QueryAsync(context, ct);
+            Assert.Empty(Ids(result));
+            Assert.Equal(0, result["filtered_count"]!.GetValue<long>());
+        }
+    }
+
+    [Fact]
+    public async Task HiddenSourceGroupOpensOnlyThroughAnAdmittedFinding()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(db, ct);
+        await PostCollectionPostgres.Sql(db, """
+            update findings set target='',source='private-host',rule_code='source-test' where id in (1,2,211);
+            insert into storage_v2_entity_type(value) values('ad_computer') on conflict do nothing;
+            insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select 500,t.id,'asset','asset',d.id,sha256('asset'::bytea) from domains d cross join storage_v2_entity_type t
+            where d.fqdn='example.test' and t.value='ad_computer';
+            insert into finding_entities(finding_id,entity_id,entity_type,display_name,entity_role)
+            select id,500,'ad_computer','asset','target' from findings where id in (1,2);
+            insert into finding_entities(finding_id,entity_type,display_name,entity_role)
+            values(2,'host','private-host','source_host');
+            """, ct);
+        var reader = new SecurityProblemsReader(new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System), new NoEvidence());
+        var context = Context(new JsonObject { ["queue_view"] = "open", ["rule_code"] = "source-test" }) with { DomainIds = [1] };
+        async Task<JsonObject> Read(ReportQueryContext input)
+        {
+            var response = await reader.QueryAsync(input, ct);
+            Assert.DoesNotContain("private-host", response.ToJsonString(), StringComparison.OrdinalIgnoreCase);
+            return response;
+        }
+        string Key(JsonObject result) => Assert.Single(result["items"]!.AsArray())!["problem_cohort"]!.ToJsonString();
+        var key = Key(await Read(context));
+        var card = context.Params.DeepClone().AsObject();
+        card["entity_id"] = "500";
+        card["population"] = "open";
+        Assert.Equal(key, Key(await Read(context with { Params = card })));
+        var filters = context.Params.DeepClone().AsObject();
+        filters["cohort"] = key;
+        var group = context with { Params = filters, Paging = context.Paging with { Limit = 1 } };
+        var first = await Read(group);
+        Assert.Equal(2, first["filtered_count"]!.GetValue<long>());
+        var token = first["next_cursor"]!.ToString().Replace('-', '+').Replace('_', '/');
+        var decoded = Convert.FromBase64String(token.PadRight((token.Length + 3) / 4 * 4, '='));
+        Assert.DoesNotContain("private-host", System.Text.Encoding.UTF8.GetString(decoded));
+        var second = await Read(group with { Paging = group.Paging with { Cursor = first["next_cursor"]!.ToString() } });
+        Assert.Equal([1L, 2L], Ids(first).Concat(Ids(second)).Order());
+        Assert.Empty(Ids(await Read(group with { DomainIds = [2] })));
+        filters["cohort"] = new JsonArray("group", 211).ToJsonString();
+        Assert.Empty(Ids(await Read(group)));
+
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+        var full = context with { Access = access.Decision, FieldAccess = fields => access.Fields(fields.ToArray()) };
+        var original = Key(await reader.QueryAsync(full, ct));
+        Assert.Equal(new JsonArray("rule-source", "source-test", "private-host").ToJsonString(), original);
+        filters["cohort"] = original;
+        Assert.Equal([1L, 2L], Ids(await reader.QueryAsync(full with { Params = filters }, ct)).Order());
+        var denied = await Assert.ThrowsAsync<ReportRequestException>(() => Read(group));
+        Assert.Equal(403, denied.Status);
+        Assert.DoesNotContain("private-host", denied.Message);
+    }
+
+    [Fact]
     public async Task QueueSearchAndTrendUsePublishedTitlesAndTypedPasswordSources()
     {
         var ct = TestContext.Current.CancellationToken;

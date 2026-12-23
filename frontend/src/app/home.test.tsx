@@ -11,6 +11,7 @@ import { localeRuntime, setLocale, t } from "../i18n";
 import { ProblemsQueue } from "./report-v2/ProblemsQueue";
 import { ReportRenderer } from "./report-v2/ReportRenderer";
 import { parseShellSearch, stringifyShellSearch } from "./navigation";
+import adReports from "../../../server-dotnet/src/Sli.Server/Ad/report-definitions.json";
 import reports from "../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import { SidebarCountsContext, type SidebarCounts } from "./sidebar-counts";
 import * as shell from "./App";
@@ -125,9 +126,9 @@ it("requests context once when the queue mounts before shell access resolves", a
   expect(vi.mocked(api.homePeriod).mock.calls[0][0].get("section")).toBe("context");
 });
 
-function show(search = period, onCounts: (value: SidebarCounts) => void = () => {}, report = definition) {
+function show(search = period, onCounts: (value: SidebarCounts) => void = () => {}, report = definition,
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   window.history.replaceState(null, "", "/app/" + search);
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(<QueryClientProvider client={client}><OverlayProvider>
     <SidebarCountsContext.Provider value={onCounts}>
       <ProblemsQueue definition={report} initialSearch={search} startScreen/>
@@ -313,6 +314,43 @@ it("shows historical problems and context tables when the open tab is empty", as
   }
   expect(screen.getByText("6 of 10 in this selection")).toBeTruthy();
   expect(screen.queryByRole("link", { name: /more (changes|deviations)/ })).toBeNull();
+});
+
+it("reads AD failures again when returning through the refreshed Problems link", async () => {
+  const client = new QueryClient();
+  const counts = vi.fn<(value: SidebarCounts) => void>();
+  const ad = adReports["ad.infrastructure"].declaration as unknown as ReportDefinitionDto;
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue(ad);
+  let failures = 6;
+  vi.mocked(api.homePeriod).mockImplementation(async () => ({ ...example,
+    sidebar_counts: { ad_failures: failures, ad_total: 24, domain_changes: null } }));
+  vi.mocked(api.reportV2Data).mockImplementation(async key => key !== ad.key ? queue : {
+    ...queue, report_key: ad.key, coverage: {}, filtered_count: 24,
+    items: Array.from({ length: 24 }, (_, index) => ({
+      row_id: String(index), control_id: "dc.dns", label: "DNS", domain_id: 7,
+      qualification: index < failures ? "failed" : "passed",
+    })),
+  });
+  async function openAd(home: ReturnType<typeof show>) {
+    const link = await screen.findByRole("link", { name: failures + " of 24 failed" });
+    const href = link.getAttribute("href")!;
+    home.unmount();
+    window.history.pushState(null, "", href);
+    const page = render(<QueryClientProvider client={client}><ReportRenderer reportKey={ad.key}/></QueryClientProvider>);
+    await waitFor(() => expect(document.querySelectorAll("tbody tr")).toHaveLength(failures));
+    expect(screen.getByRole("button", { name: new RegExp("^(Deviations|Failed) " + failures + "$") })
+      .getAttribute("aria-pressed")).toBe("true");
+    return page;
+  }
+  const first = await openAd(show(period, counts, definition, client));
+  first.unmount();
+  const back = show(period, counts, definition, client);
+  await screen.findByText("6 of 24 failed");
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  failures = 2;
+  fireEvent.click(screen.getByRole("button", { name: t("shell.header.refresh") }));
+  await waitFor(() => expect(counts.mock.lastCall?.[0].counts?.["ad-report"]).toBe(2));
+  await openAd(back);
 });
 
 it("refreshes the AD pair and drops it on a mismatched domain response", async () => {
@@ -540,4 +578,22 @@ it.each(["en", "ru"] as const)("localizes GPO changes on Home in %s", async loca
   show();
   const table = (await screen.findByText("Example desktop")).closest("table")!;
   expect(table.textContent).toContain(locale === "ru" ? "Включено → Отключено" : "Enabled → Disabled");
+});
+
+it.each(["en", "ru"] as const)("shows failed replication facts in the report zone on Home in %s", async locale => {
+  setLocale(locale);
+  vi.mocked(shell.useTimeZone).mockReturnValue({ timeZone: "Asia/Bangkok", setTimeZone: vi.fn() });
+  const facts = locale === "ru"
+    ? ["Нет с 21.12, 16:05", "Не выполнялась", "Контроллер не отвечает", "Нет партнёров"]
+    : ["None since 21.12, 16:05", "Never succeeded", "Controller not responding", "No partners"];
+  vi.mocked(api.homePeriod).mockResolvedValue({
+    ...example,
+    weak_spots: { failed: [], items: ["2026-12-21T09:05:00Z", "never", "offline", "empty"].map((actual, i) => ({
+      ...example.weak_spots.items[0], id: `ad.infrastructure:${i}:replication.pair`, label: "Replication", actual,
+    })) },
+  });
+  show();
+  const table = await screen.findByRole("table", { name: t("home.weakSpots") });
+  for (const fact of facts) expect(table.textContent).toContain(fact);
+  expect(table.textContent).not.toMatch(/2026-12-21T|replication\.pair|\b(offline|empty|never)\b/);
 });

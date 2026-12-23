@@ -8,6 +8,7 @@ namespace Sli.Server.Domains;
 
 public sealed record HomeReport(ReportRule Rule, ReportDecision Decision, JsonElement Definition, JsonElement Preference)
 {
+    internal AccessDecision? DirectoryAccess { get; init; }
     public CapabilityDecisionSet? Capabilities { get; init; }
     public bool Registered { get; init; } = true;
     public Func<bool> Available { get; init; } = () => true;
@@ -70,12 +71,15 @@ public sealed class HomeSummaryAccess(IPostgresConnectionFactory connections, IR
             .Select(r => new { Rule = r, Decision = decision.Reports.FirstOrDefault(d => d.ReportKey == r.ReportKey && d.Allowed) })
             .Where(r => r.Decision is not null)
             .Select(r => new HomeReport(r.Rule, r.Decision!, facts.Definitions.FirstOrDefault(d => d.Text("report_key") == r.Rule.ReportKey),
-                facts.Preferences.FirstOrDefault(d => d.Text("report_key") == r.Rule.ReportKey)) { Capabilities = capabilities,
+                facts.Preferences.FirstOrDefault(d => d.Text("report_key") == r.Rule.ReportKey)) { Capabilities = capabilities, DirectoryAccess = decision,
                     Available = () => catalog.Recheck(current).Rules.Any(rule => rule.RegistryKey == r.Rule.RegistryKey) }).ToList();
         if (weekly)
         {
             var explicitlyDenied = facts.ReportAssignments.Where(row => row.Text("effect") == "deny").Select(row => row.Text("report_key")).ToHashSet();
-            if (explicitlyDenied.Contains(ReportEligibility.RetiredWeeklyKey)) return [];
+            var print = decision.Reports.FirstOrDefault(report => report.ReportKey == ReportEligibility.WeeklyPrintKey && report.Allowed);
+            if (print is not null)
+                reports.Add(new(new(print.ReportKey, print.ReportKey, "domain", new HashSet<string> { "security" },
+                    new HashSet<string>(), null, false), print, default, default) { Registered = false, Capabilities = capabilities });
             return reports.Select(report => report with { WeeklyDenied = explicitlyDenied.Contains(report.Rule.ReportKey) })
                 .ToArray();
         }

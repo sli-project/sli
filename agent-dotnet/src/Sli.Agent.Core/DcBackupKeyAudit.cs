@@ -49,6 +49,7 @@ public static class DcBackupKeyAudit
             string name = $"{DcAuditPlan.DpapiBackupKey}/{id:D}";
             var current = api.ReadDcSetting(name);
             if (current is not (0 or 1)) throw new InvalidDataException();
+            if (current == 0 && api.InheritedBackupKeyAudit(name)) continue;
             // Use the same write-ahead journal and read-back as the container.
             // An existing matching ACE must stay unowned, even across restarts.
             step = "SACL write";

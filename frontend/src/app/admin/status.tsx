@@ -1,3 +1,4 @@
+import { currentSmtpFailure } from "./channel-test";
 import { useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api/client";
@@ -473,7 +474,14 @@ export function SystemStatusPage() {
   const workers = operations.data?.workers;
   const liveAge = workers?.semantic_outbox_lag?.status === "ok" ? workers.semantic_outbox_lag.live_age_seconds : null;
   const stoppedRules = statusPasswordRules(workers?.password_detection, timeZone);
-  const services: StatusRow[] = statusServices(workers?.items ?? [], timeZone, workers?.status_problems).map((service) => {
+  const mailFailure = currentSmtpFailure(notifications.data?.channels.find(channel => channel.kind === "smtp"));
+  const workerItems = statusServices(workers?.items ?? [], timeZone, workers?.status_problems).map(service => {
+    if (service.id !== "notification_delivery" || !service.healthy) return service;
+    if (!notifications.data || notifications.isError) return { ...service, healthy: false, state: t("systemStatus.service.check") };
+    return mailFailure ? { ...service, healthy: false,
+      state: `${t("reports.v2.notifications.deliveries.columns.channel.labels.smtp")} · ${mailFailure}` } : service;
+  });
+  const services: StatusRow[] = workerItems.map((service) => {
     const row: StatusRow = { ...service, checked: service.checked === EMPTY_VALUE ? undefined : service.checked,
       facts: service.started === EMPTY_VALUE ? [] : [{ label: t("systemStatus.started"), value: service.started }] };
     if (service.id !== "semantic") return row;
@@ -576,7 +584,6 @@ export function SystemStatusPage() {
       render: (row) => row.forecast_days == null ? EMPTY_VALUE : daysLabel(Number(row.forecast_days.toFixed(1))) },
   ];
 
-  const workerItems = statusServices(workers?.items ?? [], timeZone, workers?.status_problems);
   const healthyWorkers = workerItems.filter((item) => item.healthy).length;
   const counts = setup.isError ? null : agentCounts(collection);
   const primaryStorage = storageRows.find((row) => row.place === "database") ?? storageRows[0];

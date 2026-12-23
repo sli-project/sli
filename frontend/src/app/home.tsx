@@ -1,3 +1,4 @@
+import { replicationFact } from "./report-v2/replicationFact";
 import { templateValue } from "../plugins/ad/gpo-settings";
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -71,7 +72,7 @@ function formatPolicyValue(raw: string | null | undefined, field?: string): stri
   return trimmed;
 }
 
-function diagnosticResult(item: Pick<HomeWeakSpot, "id" | "actual" | "report">) {
+function diagnosticResult(item: Pick<HomeWeakSpot, "id" | "actual" | "report">, zone: string) {
   const actual = item.actual?.trim();
   if (!actual) return item.actual;
   switch (actual.toLowerCase()) {
@@ -79,6 +80,10 @@ function diagnosticResult(item: Pick<HomeWeakSpot, "id" | "actual" | "report">) 
     case "passed": return t("reports.values.passed");
   }
   const control = item.id.split(":").at(-1);
+  if (item.report === "ad.infrastructure" && control === "replication.pair") {
+    // Only failed pairs reach Home. A timestamp here is their last success.
+    return replicationFact(/^\d{4}-\d{2}-\d{2}T/.test(actual) ? "since" : actual, actual, actual, zone);
+  }
   const formatted = formatPolicyValue(actual, control);
   if (formatted !== actual) return formatted;
   if (actual === "0" && item.report === "ad.infrastructure") return t("reports.ad.state.disabled");
@@ -106,7 +111,7 @@ function WeakSpots({ data, zone, fetching, retry }: {
     { key: "name", width: "27%", label: t("home.object"), wrap: true, render: ({ name, href }) => name ? link(href, name) : EMPTY_VALUE },
     { key: "label", width: "34%", label: t("home.fact"), wrap: true, render: (item) => {
       const name = item.label_key ? t(item.label_key) : item.label;
-      return <><span data-check-fail aria-hidden="true">✕</span>{[name, diagnosticResult(item)].filter(Boolean).join(": ") || EMPTY_VALUE}</>;
+      return <><span data-check-fail aria-hidden="true">✕</span>{[name, diagnosticResult(item, zone)].filter(Boolean).join(": ") || EMPTY_VALUE}</>;
     } },
     { key: "expected", width: "24%", label: t("home.expected"), wrap: true },
     { key: "actual", width: "15%", label: t("home.observed"), render: (item) => formatDateTime(item.at, zone, { withYear: false }) },

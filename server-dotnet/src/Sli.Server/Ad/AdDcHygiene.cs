@@ -15,22 +15,25 @@ internal static class AdDcHygiene
         {
             // RID 502 survives a rename. A different account named krbtgt is not the ticket account.
             var passwords = await AdJson.ReadAsync(db, """
-                select distinct on (e.domain_id) e.domain_id, e.id as account_id, v.last_observed_at_utc as observed,
+                select distinct on (e.domain_id) e.domain_id, e.id as account_id, v.last_observed_at_utc as observed, v.valid_to_utc is null as current_account,
                        v.attributes_json#>>'{attributes,password_last_set_utc}' as changed
                 from ad_context_entity_versions v join entities_v2 e on e.id=v.entity_id
                 join storage_v2_entity_type t on t.id=e.entity_type_id and t.value='ad_user'
                 join ad_context_runs r on r.run_id=v.source_run_id and r.domain_id=e.domain_id and r.status='completed'
-                where e.domain_id=any($1) and v.valid_to_utc is null and v.source_section='directory_accounts'
-                  and entity_v2_is_active(e.id)
+                where e.domain_id=any($1) and v.source_section='directory_accounts'
+                  and ((v.valid_to_utc is null and entity_v2_is_active(e.id)) or
+                       (v.valid_to_utc is not null and v.last_observed_at_utc between now()-interval '31 days' and now()
+                        and v.attributes_json#>>'{identity,object_sid}' like '%-502'))
                   and (v.attributes_json#>>'{identity,object_sid}' like '%-502'
                     or (v.attributes_json#>>'{identity,object_sid}' is null
                       and lower(v.attributes_json#>>'{attributes,sam_account_name}')='krbtgt'))
-                order by e.domain_id, v.last_observed_at_utc desc, v.id desc
+                order by e.domain_id, current_account desc, v.last_observed_at_utc desc, v.id desc
                 """, ct, request.Domains);
             foreach (var domain in rows.Where(row => row.Text("entity_type") == "domain"))
             {
                 var password = passwords.FirstOrDefault(p => p.Int("domain_id") == domain.Int("domain_id"));
                 domain["krbtgt_account_id"] = password?["account_id"]?.DeepClone();
+                if (password?["current_account"]?.GetValue<bool>() != true) password = null;
                 Set(domain, "krbtgt_password_days", JsonValue.Create(PasswordDays(password)), password?["observed"]);
             }
         }

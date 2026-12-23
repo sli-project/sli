@@ -3,6 +3,8 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Npgsql;
+using Sli.Server.Access;
+using Sli.Server.Auth;
 using Sli.Server.Infrastructure;
 using Sli.Server.Reporting;
 using Sli.Server.Tests.Agents;
@@ -66,12 +68,12 @@ public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
 
     private static Task<JsonObject> ReadAsync(IReportSession db, string term, CancellationToken ct, bool pageOnly = true,
         string? cursor = null, int limit = 50, JournalPart part = JournalPart.Rows, bool collapse = true,
-        Func<ReportQuery, string>? scope = null)
+        Func<ReportQuery, string>? scope = null, int days = 30, int retentionDays = 14, AccessDecision? hide = null)
     {
         var sql = new ReportQuery();
         var query = new Dictionary<string, string>
         {
-            ["time_from"] = End.AddDays(-30).ToString("O", CultureInfo.InvariantCulture),
+            ["time_from"] = End.AddDays(-days).ToString("O", CultureInfo.InvariantCulture),
             ["time_to"] = End.ToString("O", CultureInfo.InvariantCulture),
             ["q"] = term,
         };
@@ -81,7 +83,94 @@ public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
         return JournalPage.ReadAsync(db, sql, admitted, new JsonObject(),
             ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"], query,
             new JournalOptions(collapse, null, null, "all", "", "", null)
-                { PageOnly = pageOnly, Part = part, IncludePeriodMetadata = true }, limit, End.AddDays(-14), ct);
+                { PageOnly = pageOnly, Part = part, IncludePeriodMetadata = true, HideOpenEvidenceFor = hide }, limit, End.AddDays(-retentionDays), ct);
+    }
+
+    [Fact]
+    public async Task Hot_ip_rows_preserve_visible_members_pairs_and_cursor_after_anchor_deletion()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await JournalPagePerformanceTests.SeedAsync(fixture, End, ct, bulkEvents: 0);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, $$"""
+            insert into servers(id,domain_id,hostname,fqdn,role)
+            values (900002,1,'dc02','dc02.example.test','domain_controller');
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select n,timestamptz '{{End:O}}'-n*interval '3 seconds',4625,1,
+                case when n<=3 then 'repeated' else 'user-'||n end,
+                case when n=4 then '::ffff:192.0.2.1' else '192.0.2.1' end,'dc01.example.test',
+                jsonb_build_object('$server_id',case when n=6 then 900002 else 900001 end,
+                    '$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                    '$principals',jsonb_build_object('TargetUserName',case when n<=3 then 'repeated' else 'user-'||n end,
+                        'IpAddress',case when n=4 then '::ffff:192.0.2.1' else '192.0.2.1' end)),
+                '{"Status":"0xc000006a"}','{"LogonType":"3"}' from generate_series(1,110) n;
+            update event_hot set journal_search=null where event_id=5;
+            insert into event_cold_facts select * from event_hot where event_id=7;
+            insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields,source_sha256,evidence_role)
+            select 900001,event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields,
+                sha256(event_id::text::bytea),'synthetic_witness' from event_hot where event_id=1;
+            -- Only the validation across the ten-minute edge matches the stored text.
+            update event_hot set journal_search='192.0.2.1' where event_id=600001;
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+            select 800001,timestamptz '{{End:O}}'-interval '2 hours',4625,domain_id,'older',computer,method,outcome,fields
+            from event_hot where event_id=7;
+            update event_hot set journal_search='198.51.100.9' where event_id=800001;
+            select public.create_failed_logon_partitions535(date '{{End:yyyy-MM-dd}}'-1);
+            insert into failed_logon_counts(hour,domain_id,server_id,computer,event_kind,source,attempts,first_at,last_at,samples)
+            select at-interval '1 hour',1,900001,'dc01',4771,'192.0.2.1',17,at-interval '9 minutes',at-interval '8 minutes','[]'
+            from (select timestamptz '{{End:O}}' as at) stamp;
+            """, ct);
+        var facts = EventsJournalSemanticsTests.WithQueue(EventsJournalSemanticsTests.Facts());
+        var access = new ReportEligibility().Compose(facts, new CapabilityComposer().Compose(facts));
+        async Task<JsonObject> Page(bool windowed, string? cursor = null, string term = "192.0.2.1")
+        {
+            await using var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+            var session = new RecordingSession(db);
+            var page = await ReadAsync(session, term, ct, pageOnly: windowed, cursor: cursor, days: 1, hide: access,
+                scope: sql => " where server.id=" + sql.Parameter(900001L));
+            if (windowed && term.Length > 0)
+            {
+                var seek = session.Statements.First(q => q.Sql.StartsWith("select max(time_created_utc) as window_event", StringComparison.Ordinal));
+                Assert.Equal(End.AddMinutes(-10), seek.Values[0]);
+                Assert.Contains(session.Statements, q => q.Sql.Contains("open_problem_evidence as materialized", StringComparison.Ordinal));
+            }
+            return page;
+        }
+        async Task<(JsonArray Rows, string? Next)> Compare(string? cursor = null, string term = "192.0.2.1")
+        {
+            var baseline = await Page(false, cursor, term);
+            var actual = await Page(true, cursor, term);
+            Assert.Equal(baseline["items"]!.ToJsonString(), actual["items"]!.ToJsonString());
+            Assert.Equal(baseline["next_cursor"]?.ToString(), actual["next_cursor"]?.ToString());
+            Assert.Equal(baseline["has_more"]?.ToString(), actual["has_more"]?.ToString());
+            return (actual["items"]!.AsArray(), actual["next_cursor"]?.ToString());
+        }
+
+        await Compare(term: "");
+        var (older, _) = await Compare(term: "198.51.100.9");
+        Assert.Equal("800001", Assert.Single(older)!["id"]!.ToString());
+        var (first, cursor) = await Compare();
+        Assert.Equal(50, first.Count);
+        Assert.Equal("2", first[0]!["id"]!.ToString());
+        Assert.Equal("2", first[0]!["event_count"]!.ToString());
+        Assert.Contains(first, row => row!["id"]?.ToString() == "4");
+        Assert.Contains(first, row => row!["id"]?.ToString() == "5");
+        Assert.DoesNotContain(first, row => row!["id"]?.ToString() == "6");
+        Assert.NotNull(cursor);
+        await using var delete = new NpgsqlCommand("delete from event_hot where event_id=@id", owner);
+        delete.Parameters.AddWithValue("id", first.Last()!["id"]!.GetValue<long>());
+        Assert.Equal(1, await delete.ExecuteNonQueryAsync(ct));
+        var (second, next) = await Compare(cursor);
+        Assert.Equal(50, second.Count);
+        var ids = first.Concat(second).Select(row => row!["id"]!.ToString()).ToArray();
+        Assert.Distinct(ids);
+        Assert.NotNull(next);
+        var (last, tail) = await Compare(next);
+        Assert.Null(tail);
+        Assert.Contains(last, row => row!["journal_failed_logon_count"] is not null && row["event_count"]!.ToString() == "17");
+        Assert.Contains(last, row => row!["id"]?.ToString() == "600002");
     }
 
     // The statement without windows reads the whole period at once.

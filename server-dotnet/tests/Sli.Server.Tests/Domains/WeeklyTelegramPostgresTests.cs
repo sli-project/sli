@@ -25,7 +25,9 @@ public sealed partial class HomeSummaryEndpointTests
             """);
         var connections = new ScoreConnections(fixture);
         var score = WithWeeklyCapabilities(Report("ad.infrastructure", ids: [1]));
-        var reports = new WeeklyTestReports { Current = [score] };
+        var grant = WithWeeklyCapabilities(Report(HomeWeeklyReview.PrintKey, fields: ["security"], ids: [1]), export: true);
+        grant = grant with { Rule = grant.Rule with { RequiredFields = new HashSet<string> { "security" } } };
+        var reports = new WeeklyTestReports { Current = [score, grant] };
         var bindings = new WeeklyTestBinding();
         var store = new WeeklyTelegramStore(connections);
         var access = new WeeklyTelegramAuthorization(connections, reports);
@@ -42,11 +44,11 @@ public sealed partial class HomeSummaryEndpointTests
         clock.Now = clock.Now.AddDays(1);
         var outcomes = await Task.WhenAll(service.ProduceAsync(schedule, ct), service.ProduceAsync(schedule, ct));
         Assert.Single(outcomes, value => value);
-        bindings.OnHold = () => reports.Current = []; // Revoke the report grant after claim and before the authorization used for delivery.
+        bindings.OnHold = () => reports.Current = [score]; // Revoke the report grant after claim and before the authorization used for delivery.
         Assert.True(await delivery.ProcessAsync(ct));
         Assert.Empty(bindings.Delivered);
         Assert.Equal("denied", await LatestState());
-        reports.Current = [score];
+        reports.Current = [score, grant];
         bindings.OnHold = null;
 
         clock.Now = clock.Now.AddDays(7);
