@@ -52,13 +52,48 @@ internal static partial class AdInfrastructure
         string raw = AdV2Endpoints.PythonText(node);
         return map.TryGetValue(raw, out var label) ? label : raw;
     }
-    static string FormatCsvContext(JsonNode? node) => node switch
+    static readonly Dictionary<string, string> CsvContextLabelsEn = new(StringComparer.Ordinal)
+    {
+        ["dns_host_name"] = "DNS", ["site_name"] = "Site", ["is_global_catalog"] = "Global Catalog",
+        ["is_read_only"] = "RODC", ["operation_master_roles"] = "FSMO", ["distinguished_name"] = "DN",
+        ["forest_name"] = "Forest", ["netbios_name"] = "NetBIOS", ["ldap_policy_dc"] = "LDAP controller",
+        ["pdc_emulator"] = "PDC Emulator", ["rid_master"] = "RID Master", ["infrastructure_master"] = "Infrastructure Master",
+        ["schema_master"] = "Schema Master", ["domain_naming_master"] = "Domain Naming Master",
+        ["source_dc"] = "Source", ["destination_dc"] = "Destination", ["naming_context"] = "Naming context",
+        ["last_replication_attempt_utc"] = "Last attempt", ["trust_partner"] = "Partner", ["trust_flat_name"] = "Flat name",
+    };
+    static readonly Dictionary<string, string> CsvEnumLabelsEn = new(StringComparer.Ordinal)
+    {
+        ["passed"] = "Passed", ["unknown"] = "Unknown", ["inactive"] = "Inactive",
+        ["BiDirectional"] = "Bidirectional", ["Uplevel"] = "Active Directory trust",
+        ["Inbound"] = "Inbound", ["Outbound"] = "Outbound", ["Downlevel"] = "Downlevel trust",
+    };
+    static string FormatCsvContextValue(string key, JsonNode? value, bool english, string? timezone)
+    {
+        if (value is JsonValue bv && bv.TryGetValue<bool>(out bool flag))
+            return english ? (flag ? "Yes" : "No") : (flag ? "Да" : "Нет");
+        if (value is JsonArray arr)
+            return string.Join(", ", arr.Where(n => n is not null).Select(n => FormatCsvContextValue(key, n, english, timezone)));
+        string raw = AdV2Endpoints.PythonText(value);
+        if (!english && Metadata["ENUM_LABELS"]?[raw] is { } ruEnum) return ruEnum.ToString();
+        if (english && CsvEnumLabelsEn.TryGetValue(raw, out var enEnum)) return enEnum;
+        if (timezone is not null && key.EndsWith("_utc", StringComparison.Ordinal) && raw.Length > 0)
+            return Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(raw, timezone);
+        return raw;
+    }
+    static string FormatCsvContext(JsonNode? node, bool english = false, string? timezone = null) => node switch
     {
         null => "",
         JsonObject obj when obj.Count == 0 => "",
-        JsonObject obj => string.Join(", ", obj.Select(kv => kv.Key + ": " + AdV2Endpoints.PythonText(kv.Value))),
+        JsonObject obj => string.Join(", ", obj.Select(kv =>
+        {
+            string label = english
+                ? (CsvContextLabelsEn.TryGetValue(kv.Key, out var enLabel) ? enLabel : kv.Key)
+                : (Metadata["CONTEXT_LABELS"]?[kv.Key]?.ToString() ?? kv.Key);
+            return label + ": " + FormatCsvContextValue(kv.Key, kv.Value, english, timezone);
+        })),
         JsonArray arr when arr.Count == 0 => "",
-        JsonArray arr => string.Join(", ", arr.Where(n => n is not null).Select(AdV2Endpoints.PythonText)),
+        JsonArray arr => string.Join(", ", arr.Where(n => n is not null).Select(n => FormatCsvContextValue("", n, english, timezone))),
         _ => AdV2Endpoints.PythonText(node)
     };
     internal static string CsvControls(JsonArray rows, bool english = false, string? timezone = null)
@@ -72,7 +107,7 @@ internal static partial class AdInfrastructure
         foreach (var row in rows)
         {
             string actual = row?["actual_value"] is JsonObject or JsonArray
-                ? FormatCsvContext(row["actual_value"])
+                ? FormatCsvContext(row["actual_value"], english, timezone)
                 : english ? AdV2Endpoints.PythonText(row?["actual_value"]) : MapCsvCode(CsvQualificationsRu, row?["actual_value"]);
             string expected = english ? AdV2Endpoints.PythonText(row?["expected_condition"]) : MapCsvCode(CsvQualificationsRu, row?["expected_condition"]);
             string authority = row?["authority_text"] is not null
@@ -86,7 +121,7 @@ internal static partial class AdInfrastructure
                 AdV2Endpoints.PythonText(row?["label"]),
                 AdV2Endpoints.PythonText(row?["entity_name"]),
                 MapCsvCode(entityMap, row?["entity_type"]),
-                FormatCsvContext(row?["object_context"]),
+                FormatCsvContext(row?["object_context"], english, timezone),
                 actual,
                 expected,
                 MapCsvCode(qualMap, row?["qualification"]),

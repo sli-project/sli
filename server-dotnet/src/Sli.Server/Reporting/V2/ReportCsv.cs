@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -9,12 +10,16 @@ public static class ReportCsv
 {
     public const char Delimiter = ';';
     private static readonly Regex AwareTimestamp = new(@"(?:Z|[+-]\d{2}:?\d{2})$", RegexOptions.Compiled);
+    private static readonly ConcurrentDictionary<string, TimeZoneInfo> ZoneCache = new(StringComparer.Ordinal);
+
+    private static string ColumnLabel(JsonObject column, bool english) =>
+        english && column["label_en"] is { } en ? en.ToString() : column.Text("label");
 
     public static string FromColumns(IEnumerable<JsonObject> columns, IEnumerable<JsonObject> rows,
         string? timezone = null, bool english = false)
     {
         var list = columns.ToArray(); var output = new StringBuilder();
-        Write(output, list.Select(c => FormulaSafe(c.Text("label"))));
+        Write(output, list.Select(c => FormulaSafe(ColumnLabel(c, english))));
         foreach (var row in rows)
             Write(output, list.Select(c =>
             {
@@ -23,7 +28,8 @@ public static class ReportCsv
                 string text = value is JsonArray a
                     ? string.Join(", ", a.Where(n => n is not null).Select(n => CellText(n!, english)))
                     : value is null ? "" : CellText(value, english);
-                if (c["labels"] is JsonObject labels && labels[text] is { } label) text = label.GetValue<string>();
+                if (english && c["labels_en"] is JsonObject labelsEn && labelsEn[text] is { } labelEn) text = labelEn.GetValue<string>();
+                else if (c["labels"] is JsonObject labels && labels[text] is { } label) text = label.GetValue<string>();
                 else if (timezone is not null && IsTimestampColumn(c, path) && text.Length > 0)
                     text = FormatLocalTimestamp(text, timezone);
                 return FormulaSafe(text);
@@ -55,17 +61,19 @@ public static class ReportCsv
         if (string.IsNullOrWhiteSpace(timezone) || !AwareTimestamp.IsMatch(raw)
             || !DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.None, out var instant))
             return raw;
-        var zone = TimeZoneInfo.TryFindSystemTimeZoneById(timezone, out var found) ? found : TimeZoneInfo.Utc;
+        var zone = ZoneCache.GetOrAdd(timezone, static id =>
+            TimeZoneInfo.TryFindSystemTimeZoneById(id, out var found) ? found : TimeZoneInfo.Utc);
         return TimeZoneInfo.ConvertTime(instant, zone)
             .ToString(includeSeconds ? "dd.MM.yyyy HH:mm:ss" : "dd.MM.yyyy HH:mm", CultureInfo.InvariantCulture);
     }
 
-    internal static string Project(string body, ReportDefinition definition, ReportAccess access)
+    internal static string Project(string body, ReportDefinition definition, ReportAccess access, bool english = false)
     {
         var visible = access.VisibleColumns;
         if (visible.Length == definition.Columns.Length) return body;
         var rows = Parse(body); var header = rows.FirstOrDefault() ?? [];
-        if (!header.SequenceEqual(definition.Columns.Select(c => c.Text("label")))) throw new ReportRequestException("report_field_categories_not_allowed", 403);
+        if (!header.SequenceEqual(definition.Columns.Select(c => ColumnLabel(c, english))))
+            throw new ReportRequestException("report_field_categories_not_allowed", 403);
         var indices = definition.Columns.Select((c, i) => (c, i)).Where(p => visible.Contains(p.c)).Select(p => p.i).ToArray();
         var output = new StringBuilder();
         foreach (var row in rows)

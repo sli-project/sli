@@ -192,16 +192,94 @@ public static class AdSecurity
     { var change = (JsonObject)AdHistory.AccountObservation(row)["change"]!.DeepClone(); change["state"] = "observed"; return change; }
     static readonly Dictionary<string, string> CsvOperationsRu = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["added"] = "Добавлено", ["removed"] = "Удалено", ["modified"] = "Изменено", ["changed"] = "Изменено"
+        ["added"] = "Добавлено", ["removed"] = "Удалено", ["modified"] = "Изменено", ["changed"] = "Изменено", ["pair"] = "Замена"
+    };
+    static readonly Dictionary<string, string> CsvOperationsEn = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["added"] = "Added", ["removed"] = "Removed", ["modified"] = "Modified", ["changed"] = "Changed", ["pair"] = "Replaced"
     };
     static readonly Dictionary<string, string> CsvOutcomesRu = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["success"] = "Успешно", ["failure"] = "Отказ", ["failed"] = "Отказ"
+        ["success"] = "Успешно", ["failure"] = "Отказ", ["failed"] = "Отказ", ["unknown"] = "Не определено"
     };
-    public static string Csv(JsonObject payload, string? timezone = null)
+    static readonly Dictionary<string, string> CsvOutcomesEn = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["success"] = "Success", ["failure"] = "Failure", ["failed"] = "Failure", ["unknown"] = "Unknown"
+    };
+    static readonly Dictionary<string, string> CsvStatesRu = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["observed"] = "Наблюдалось", ["partial"] = "Частично", ["complete"] = "Полное", ["unknown"] = "Не определено",
+        ["available"] = "Доступно", ["empty"] = "Пусто", ["empty_unverified"] = "Пусто (не подтверждено)", ["not_collected"] = "Не собрано"
+    };
+    static readonly Dictionary<string, string> CsvStatesEn = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["observed"] = "Observed", ["partial"] = "Partial", ["complete"] = "Complete", ["unknown"] = "Unknown",
+        ["available"] = "Available", ["empty"] = "Empty", ["empty_unverified"] = "Empty (unverified)", ["not_collected"] = "Not collected"
+    };
+    static readonly Dictionary<string, string> CsvFamiliesRu = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["account_lock"] = "Блокировки учётных записей", ["account_change"] = "Изменения учётных записей",
+        ["group_membership"] = "Членство в группах", ["audit_configuration"] = "Политика аудита",
+        ["directory_change"] = "Изменения каталога", ["domain_configuration"] = "Политика домена",
+        ["password_change"] = "Смена паролей", ["authentication"] = "Входы"
+    };
+    static readonly Dictionary<string, string> CsvFamiliesEn = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["account_lock"] = "Account lockouts", ["account_change"] = "Account changes",
+        ["group_membership"] = "Group membership", ["audit_configuration"] = "Audit policy",
+        ["directory_change"] = "Directory changes", ["domain_configuration"] = "Domain policy",
+        ["password_change"] = "Password changes", ["authentication"] = "Sign-ins"
+    };
+    static readonly Dictionary<string, string> CsvKindsRu = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["directory_attribute"] = "Атрибут каталога", ["directory_object"] = "Объект каталога",
+        ["certificate_template"] = "Шаблон сертификата", ["domain_policy_changed"] = "Изменение политики домена",
+        ["audit_policy_changed"] = "Изменение политики аудита", ["member_added"] = "Добавление участника",
+        ["member_removed"] = "Удаление участника", ["group_created"] = "Создание группы", ["group_deleted"] = "Удаление группы",
+        ["group_changed"] = "Изменение группы", ["group_type_changed"] = "Изменение типа группы",
+        ["created"] = "Создание", ["deleted"] = "Удаление", ["enabled"] = "Включение", ["disabled"] = "Отключение",
+        ["locked"] = "Блокировка", ["unlocked"] = "Разблокировка", ["attributes_changed"] = "Изменение атрибутов",
+        ["renamed"] = "Переименование", ["password_changed"] = "Смена пароля", ["password_reset"] = "Сброс пароля"
+    };
+    static readonly Dictionary<string, string> CsvKindsEn = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["directory_attribute"] = "Directory attribute", ["directory_object"] = "Directory object",
+        ["certificate_template"] = "Certificate template", ["domain_policy_changed"] = "Domain policy changed",
+        ["audit_policy_changed"] = "Audit policy changed", ["member_added"] = "Member added",
+        ["member_removed"] = "Member removed", ["group_created"] = "Group created", ["group_deleted"] = "Group deleted",
+        ["group_changed"] = "Group changed", ["group_type_changed"] = "Group type changed",
+        ["created"] = "Created", ["deleted"] = "Deleted", ["enabled"] = "Enabled", ["disabled"] = "Disabled",
+        ["locked"] = "Locked", ["unlocked"] = "Unlocked", ["attributes_changed"] = "Attributes changed",
+        ["renamed"] = "Renamed", ["password_changed"] = "Password changed", ["password_reset"] = "Password reset"
+    };
+    static readonly Dictionary<string, string> CsvCoverageRu = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["retained_match_present"] = "есть записи", ["no_retained_match"] = "записей нет",
+        ["processing_unfinished"] = "обработка не завершена", ["not_selected"] = "не выбрано",
+        ["coverage_unavailable"] = "покрытие недоступно"
+    };
+    static readonly Dictionary<string, string> CsvCoverageEn = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["retained_match_present"] = "matches retained", ["no_retained_match"] = "no matches",
+        ["processing_unfinished"] = "processing unfinished", ["not_selected"] = "not selected",
+        ["coverage_unavailable"] = "coverage unavailable"
+    };
+    public static string Csv(JsonObject payload, string? timezone = null, bool english = false)
     {
         var output = new StringBuilder(); var items = payload["items"]!.AsArray(); bool more = payload["has_more"]!.GetValue<bool>();
         bool incomplete = more || payload.Text("state") != "available" || items.Any(i => i!["evidence"]!.Text("state") != "complete");
+        string yes = english ? "Yes" : "Да";
+        string no = english ? "No" : "Нет";
+        var ops = english ? CsvOperationsEn : CsvOperationsRu;
+        var outcomes = english ? CsvOutcomesEn : CsvOutcomesRu;
+        var states = english ? CsvStatesEn : CsvStatesRu;
+        var families = english ? CsvFamiliesEn : CsvFamiliesRu;
+        var kinds = english ? CsvKindsEn : CsvKindsRu;
+        var covLabels = english ? CsvCoverageEn : CsvCoverageRu;
+        string Map(Dictionary<string, string> map, string text) => map.TryGetValue(text, out var label) ? label : text;
+        string coverageSummary = payload["category_coverage"] is JsonObject cov && cov.Count > 0
+            ? string.Join(", ", cov.Select(kv => $"{Map(families, kv.Key)}: {Map(covLabels, kv.Value.Text("state") ?? "")}"))
+            : "";
         string Cell(string? text)
         {
             text ??= "";
@@ -209,7 +287,10 @@ public static class AdSecurity
         }
         void Write(IEnumerable<string?> cells) => output.AppendJoin(';', cells.Select(Cell)).Append("\r\n");
         string[] fields = ["event_db_id", "event_id", "event_family", "time_created_utc", "actor.sid", "actor.name", "affected_account.sid", "affected_account.name", "member.sid", "member.name", "group.sid", "group.name", "source_host.hostname", "caller_computer.hostname", "change.state", "change.kind", "change.observed_value", "outcome.state", "outcome.value", "outcome.result_code", "evidence.state", "affected_account.display_name", "affected_account.distinguished_name", "change.attribute", "change.operation"];
-        Write(["ID события", "Код события", "Категория", "Время", "SID исполнителя", "Исполнитель", "SID объекта", "Объект", "SID участника", "Участник", "SID группы", "Группа", "Контроллер", "Компьютер-инициатор", "Состояние изменения", "Тип изменения", "Значение", "Состояние результата", "Результат", "Код результата", "Полнота данных", "Отображаемое имя", "DN объекта", "Атрибут", "Операция", "Есть ещё", "Неполная выгрузка"]);
+        if (english)
+            Write(["Event ID", "Code", "Category", "Time", "Initiator SID", "Initiator", "Object SID", "Object", "Member SID", "Member", "Group SID", "Group", "Controller", "Caller computer", "Change state", "Change kind", "Value", "Outcome state", "Outcome", "Outcome code", "Evidence completeness", "Display name", "Object DN", "Attribute", "Operation", "Category coverage", "Has more", "Incomplete"]);
+        else
+            Write(["ID события", "Код события", "Категория", "Время", "SID исполнителя", "Исполнитель", "SID объекта", "Объект", "SID участника", "Участник", "SID группы", "Группа", "Контроллер", "Компьютер-инициатор", "Состояние изменения", "Тип изменения", "Значение", "Состояние результата", "Результат", "Код результата", "Полнота данных", "Отображаемое имя", "DN объекта", "Атрибут", "Операция", "Покрытие категорий", "Есть ещё", "Неполная выгрузка"]);
         foreach (var row in items)
         {
             var values = fields.Select(path =>
@@ -218,11 +299,20 @@ public static class AdSecurity
                 if (text is null) return "";
                 if (path == "time_created_utc" && timezone is not null)
                     return Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(text, timezone);
-                if (path == "outcome.value" && CsvOutcomesRu.TryGetValue(text, out var outcome)) return outcome;
-                if (path == "change.operation" && CsvOperationsRu.TryGetValue(text, out var op)) return op;
+                if (path == "event_family") return Map(families, text);
+                if (path is "change.state" or "outcome.state" or "evidence.state") return Map(states, text);
+                if (path == "change.kind") return Map(kinds, text);
+                if (path == "outcome.value") return Map(outcomes, text);
+                if (path == "change.operation") return Map(ops, text);
                 return text;
             });
-            Write(values.Concat([more ? "Да" : "Нет", incomplete ? "Да" : "Нет"]));
+            Write(values.Concat([coverageSummary, more ? yes : no, incomplete ? yes : no]));
+        }
+        if (items.Count == 0 && incomplete)
+        {
+            var emptyCells = Enumerable.Repeat("", fields.Length).ToArray();
+            emptyCells[14] = Map(states, payload.Text("state") ?? "partial");
+            Write(emptyCells.Concat([coverageSummary, more ? yes : no, yes]));
         }
         return output.ToString();
     }

@@ -62,6 +62,16 @@ public sealed class ReportV2CsvSecurityTests
         AssertSingleRow(document, ["Values", "State"], ["'  =1+1, safe", "'  =1+1"]);
     }
 
+    [Fact]
+    public void SemicolonFormulaPayloadRemainsSingleQuotedField()
+    {
+        string document = ReportCsv.FromColumns(
+            [new() { ["key"] = "host", ["label"] = "Host" }],
+            [new() { ["host"] = "host;=1+1;end" }]);
+        AssertSingleRow(document, ["Host"], ["host;=1+1;end"]);
+        Assert.Contains("\"host;=1+1;end\"", document);
+    }
+
     private static void AssertSingleRow(string document, string[] header, string[] row)
     {
         using var parser = new TextFieldParser(new StringReader(document)) { TrimWhiteSpace = false };

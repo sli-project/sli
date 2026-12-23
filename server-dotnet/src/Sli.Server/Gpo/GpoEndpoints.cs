@@ -193,7 +193,8 @@ public static class GpoEndpoints
             var view=Metadata["declaration"].Rows("views").FirstOrDefault(v=>v.Text("key")==request.Tab)??Metadata["declaration"].Rows("views").First();
             var columns=view["columns"] as JsonArray??Metadata["declaration"]!["columns"]!.AsArray();var rows=view.Text("source")=="items"?result.Rows("items"):result["collections"].Rows(view.Text("source"));var array=rows.ToArray();
             bool truncated=result["coverage"]?["reasons"] is JsonArray reasons&&reasons.Any(r=>r?.ToString()=="history_truncated")||result.Rows("limitations").Any(l=>l.Text("code")==view.Text("key")+"_truncated");
-            byte[] bytes=new UTF8Encoding(true).GetPreamble().Concat(Encoding.UTF8.GetBytes(Csv(columns,array,request.Timezone))).ToArray();
+            bool english=DomainHttp.SelectEnglish(c.Request.Headers.AcceptLanguage.ToString());
+            byte[] bytes=new UTF8Encoding(true).GetPreamble().Concat(Encoding.UTF8.GetBytes(Csv(columns,array,request.Timezone,english))).ToArray();
             string suffix=truncated?$"INCOMPLETE-first-{array.Length}-rows":$"complete-{array.Length}-rows";
             c.Response.StatusCode=200;c.Response.ContentType="text/csv; charset=utf-8";c.Response.Headers.ContentDisposition=$"attachment; filename=\"sli-ad.gpo.v2-{suffix}.csv\"";c.Response.Headers["X-Sli-Export-Truncated"]=truncated?"true":"false";c.Response.Headers["X-Sli-Export-Rows"]=array.Length.ToString(CultureInfo.InvariantCulture);c.Response.ContentLength=bytes.Length;await c.Response.Body.WriteAsync(bytes,ct);
         }
@@ -207,18 +208,19 @@ public static class GpoEndpoints
         catch(OperationCanceledException) when(hostDeadline.IsCancellationRequested) { await DomainHttp.WriteAsync(c,new {error="report_read_timeout",state="unavailable"},503,c.RequestAborted); }
         catch(Exception e) { if(c.Response.HasStarted) throw;await AuthResponse.UnexpectedAsync(c,e,ct,login:false); }
     }
-    internal static string Csv(JsonArray columns,IEnumerable<JsonObject> rows,string? timezone=null)
+    internal static string Csv(JsonArray columns,IEnumerable<JsonObject> rows,string? timezone=null,bool english=false)
     {
         string Quote(string s)=>Sli.Server.Reporting.V2.ReportCsv.QuoteCell(Sli.Server.Reporting.V2.ReportCsv.FormulaSafe(s),';');
-        string String(JsonNode? n)=>n is null?"":n.GetValueKind() switch { JsonValueKind.True=>"Да",JsonValueKind.False=>"Нет",JsonValueKind.String=>n.GetValue<string>(),_=>n.ToString() };
-        var cols=columns.OfType<JsonObject>().ToArray();var b=new StringBuilder();b.Append(string.Join(';',cols.Select(col=>Quote(col.Text("label"))))).Append("\r\n");
+        string String(JsonNode? n)=>n is null?"":n.GetValueKind() switch { JsonValueKind.True=>english?"Yes":"Да",JsonValueKind.False=>english?"No":"Нет",JsonValueKind.String=>n.GetValue<string>(),_=>n.ToString() };
+        var cols=columns.OfType<JsonObject>().ToArray();var b=new StringBuilder();b.Append(string.Join(';',cols.Select(col=>Quote(english&&col["label_en"] is {} en?en.ToString():col.Text("label"))))).Append("\r\n");
         foreach(var r in rows)
         {
             b.Append(string.Join(';',cols.Select(col=>
             {
                 string path=col.Text("path");
                 JsonNode? value=r;foreach(string part in path.Split('.')) value=(value as JsonObject)?[part];
-                if(col["labels"] is JsonObject labels&&value is not null&&labels.TryGetPropertyValue(String(value),out var label)) value=label;
+                if(english&&col["labels_en"] is JsonObject labelsEn&&value is not null&&labelsEn.TryGetPropertyValue(String(value),out var labelEn)) value=labelEn;
+                else if(col["labels"] is JsonObject labels&&value is not null&&labels.TryGetPropertyValue(String(value),out var label)) value=label;
                 string text=value is JsonArray a?string.Join(", ",a.Where(x=>x is not null).Select(String)):String(value);
                 if(timezone is not null && Sli.Server.Reporting.V2.ReportCsv.IsTimestampColumn(col, path) && text.Length>0)
                     text=Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(text,timezone);

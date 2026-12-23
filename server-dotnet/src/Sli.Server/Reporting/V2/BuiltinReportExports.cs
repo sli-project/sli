@@ -42,8 +42,9 @@ public sealed partial class BuiltinReportExports(ReportRunner runner, IAccessFac
             row.Remove("_journal_failed_logon_finding");
         }
         var columns = (raw["fields"] as JsonArray ?? []).OfType<JsonObject>().Select(f => new JsonObject { ["key"] = f["key"]!.DeepClone(), ["label"] = f["label"]?.DeepClone() ?? f["key"]!.DeepClone() });
+        bool english = Domains.DomainHttp.SelectEnglish(c.Language);
         bool truncated = raw["has_more"]?.GetValue<bool>() == true || long.TryParse((raw["filtered_count"] ?? raw["limits"]?["total_count"])?.ToString(), out long total) && total > rows.Length;
-        return new(ReportCsv.FromColumns(columns, rows, c.Paging.Timezone), rows.Length, truncated);
+        return new(ReportCsv.FromColumns(columns, rows, c.Paging.Timezone, english), rows.Length, truncated);
     }
     async Task<ReportExport> Security(ReportQueryContext c, CancellationToken ct)
     {
@@ -100,8 +101,10 @@ public sealed partial class BuiltinReportExports(ReportRunner runner, IAccessFac
         if (!authorized) throw new ReportRequestException("report_export_not_authorized", 403);
         var page = rows.OrderByDescending(r => r["time_created_utc"]!.ToString(), StringComparer.Ordinal).ThenByDescending(r => long.Parse(r["event_db_id"]!.ToString(), CultureInfo.InvariantCulture)).Take(500).ToArray();
         more |= rows.Count > 500;
+        bool incomplete = more || limited || !available;
+        bool english = Domains.DomainHttp.SelectEnglish(c.Language);
         var payload = new JsonObject { ["items"] = new JsonArray(page.Select(r => (JsonNode)r).ToArray()), ["has_more"] = more,
             ["state"] = limited ? "partial" : available ? "available" : "not_collected", ["category_coverage"] = coverage };
-        return new(AdSecurity.Csv(payload, c.Paging.Timezone), page.Length, more);
+        return new(AdSecurity.Csv(payload, c.Paging.Timezone, english), page.Length, incomplete);
     }
 }

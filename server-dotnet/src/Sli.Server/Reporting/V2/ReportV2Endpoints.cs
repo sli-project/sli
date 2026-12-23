@@ -263,7 +263,8 @@ public static class ReportV2Endpoints
             if (export)
             {
                 var document = reader is null ? await services.GetRequiredService<BuiltinReportExports>().ExportAsync(context, ct) : await reader.ExportAsync(context, ct);
-                string body = ReportCsv.Project(document.Body, definition, projection);
+                bool english = DomainHttp.SelectEnglish(http.Request.Headers.AcceptLanguage.ToString());
+                string body = ReportCsv.Project(document.Body, definition, projection, english);
                 EnsureCurrent(catalog, captured, key);
                 byte[] data = [0xef, 0xbb, 0xbf, .. Encoding.UTF8.GetBytes(body)];
                 string suffix = document.Truncated ? $"INCOMPLETE-first-{document.Rows}-rows" : $"complete-{document.Rows}-rows";

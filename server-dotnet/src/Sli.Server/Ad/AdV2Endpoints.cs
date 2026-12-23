@@ -170,7 +170,7 @@ public static class AdV2Endpoints
                 {
                     (csv, exportRows) = AdInfrastructure.Export(result, request);
                 }
-                else csv = key=="ad.computers.v6"&&request.Tab=="computers"?AdInventoryRows.ComputerCsv(exportRows,request.Timezone):key=="ad.infrastructure"?AdInfrastructure.CsvControls(exportRows,request.English,request.Timezone):Csv(exportColumns,exportRows,request.Timezone,request.English);
+                else csv = key=="ad.computers.v6"&&request.Tab=="computers"?AdInventoryRows.ComputerCsv(exportRows,request.Timezone,request.English):key=="ad.infrastructure"?AdInfrastructure.CsvControls(exportRows,request.English,request.Timezone):Csv(exportColumns,exportRows,request.Timezone,request.English);
                 byte[] body = [0xef, 0xbb, 0xbf, .. Encoding.UTF8.GetBytes(csv)]; c.Response.ContentType = "text/csv; charset=utf-8"; c.Response.ContentLength = body.Length;
                 c.Response.Headers.ContentDisposition = $"attachment; filename=\"sli-{key}.csv\""; c.Response.Headers["X-Sli-Export-Truncated"] = result["has_more"]!.GetValue<bool>() ? "true" : "false";
                 c.Response.Headers["X-Sli-Export-Rows"] = exportRows.Count.ToString(CultureInfo.InvariantCulture); await c.Response.Body.WriteAsync(body, ct); return;

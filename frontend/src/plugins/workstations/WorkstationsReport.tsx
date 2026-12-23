@@ -630,7 +630,7 @@ export function WorkstationsReport({
       "BitLocker",
       "Defender",
       "Secure Boot",
-      "Брандмауэр",
+      t("workstations.flagship.noc.firewall"),
       "AppLocker",
       t("workstations.overview.agent"),
       t("workstations.overview.high_count"),

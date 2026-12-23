@@ -446,6 +446,29 @@ public sealed class AdInventoryTests
             + "'=1+1;dc.example.test;Контроллер домена;;Пройдено;Пройдено;Пройдено;Диагностика сборщика;Состояние домена;01.11.2026 19:00:00\r\n",csv);
     }
 
+    [Fact] public void Infrastructure_and_computer_csv_localize_context_and_english_headers()
+    {
+        var infraRows = new JsonArray(new JsonObject {
+            ["label"]="GC", ["entity_name"]="dc.example.test", ["entity_type"]="domain_controller",
+            ["object_context"]=new JsonObject { ["is_global_catalog"] = true }, ["actual_value"]="passed",
+            ["expected_condition"]="passed", ["qualification"]="passed", ["authority"]="collector_diagnostic",
+            ["source_section"]="domain_health", ["observed_at_utc"]="2026-11-01T12:00:00Z"
+        });
+        var ruInfra = AdInfrastructure.CsvControls(infraRows, english: false, timezone: "UTC");
+        Assert.Contains("Global Catalog: Да", ruInfra);
+        Assert.DoesNotContain("is_global_catalog", ruInfra);
+        var enInfra = AdInfrastructure.CsvControls(infraRows, english: true, timezone: "UTC");
+        Assert.Contains("Global Catalog: Yes", enInfra);
+        Assert.StartsWith("Check;Object;Object type;Context;", enInfra);
+
+        var enComp = AdInventoryRows.ComputerCsv(new JsonArray(new JsonObject {
+            ["display_name"]="pc1.example.test", ["account_state"]=true
+        }), timezone: "UTC", english: true);
+        Assert.StartsWith("Computer;DNS name;AD state;", enComp);
+        Assert.Contains(";Yes;", enComp);
+        Assert.DoesNotContain(";Да;", enComp);
+    }
+
     [Fact] public void Password_parameters_compare_collected_values_with_the_report_conditions()
     {
         var entity = new JsonObject {

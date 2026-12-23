@@ -170,10 +170,12 @@ public static class ReportStudioEndpoints
     public static async Task ExportAsync(HttpContext context, string key, JsonObject data, CancellationToken ct)
     {
         DomainHttp.ApplyHeaders(context);
+        bool english = DomainHttp.SelectEnglish(context.Request.Headers.AcceptLanguage.ToString());
+        string timezone = context.Request.Query["tz"].ToString();
         var rows = data.Array("items"); var fields = data.Array("fields").OfType<JsonObject>().ToArray();
         var csv = new StringBuilder();
-        csv.AppendJoin(';', fields.Select(f => Cell(JsonValue.Create(f.Text("label", f.Text("key")))))).Append("\r\n");
-        foreach (var row in rows) csv.AppendJoin(';', fields.Select(f => Cell(row?[f.Text("key")]))).Append("\r\n");
+        csv.AppendJoin(';', fields.Select(f => Cell(JsonValue.Create(f.Text("label", f.Text("key"))), english, timezone))).Append("\r\n");
+        foreach (var row in rows) csv.AppendJoin(';', fields.Select(f => Cell(row?[f.Text("key")], english, timezone))).Append("\r\n");
         bool more = data.Flag("has_more"), truncated = more || (data["limits"]?.Number("total_count", -1) ?? -1) > rows.Count;
         string safe = Regex.Replace(key, "[^A-Za-z0-9._-]+", "-").Trim('-'); if (safe.Length == 0) safe = "report";
         string filename = $"sli-report-{safe}-" + (truncated ? $"INCOMPLETE-first-{rows.Count}-rows.csv" : $"complete-{rows.Count}-rows.csv");
@@ -184,10 +186,17 @@ public static class ReportStudioEndpoints
         byte[] body = new byte[] { 0xef, 0xbb, 0xbf }.Concat(Encoding.UTF8.GetBytes(csv.ToString())).ToArray(); context.Response.ContentLength = body.Length;
         await context.Response.Body.WriteAsync(body, ct);
     }
-    private static string Cell(JsonNode? node)
+    private static string FormatPlain(JsonNode? node, bool english, string? timezone) => node switch
     {
-        string value = node is null ? "" : node is JsonObject or JsonArray ? node.ToJsonString(new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping })
-            : node is JsonValue v && v.TryGetValue<bool>(out bool b) ? b ? "Да" : "Нет" : node.ToString();
+        null => "",
+        JsonObject obj => string.Join(", ", obj.Select(kv => kv.Key + ": " + FormatPlain(kv.Value, english, timezone))),
+        JsonArray arr => string.Join(", ", arr.Where(n => n is not null).Select(n => FormatPlain(n, english, timezone))),
+        JsonValue v when v.TryGetValue<bool>(out bool b) => english ? (b ? "Yes" : "No") : (b ? "Да" : "Нет"),
+        _ => !string.IsNullOrWhiteSpace(timezone) ? Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(node.ToString(), timezone) : node.ToString(),
+    };
+    private static string Cell(JsonNode? node, bool english, string? timezone)
+    {
+        string value = FormatPlain(node, english, timezone);
         return Sli.Server.Reporting.V2.ReportCsv.QuoteCell(Sli.Server.Reporting.V2.ReportCsv.FormulaSafe(value), ';');
     }
 }
