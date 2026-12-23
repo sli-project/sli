@@ -783,7 +783,7 @@ describe("Workstations Flagship 5-tab workspace", () => {
   it.each(["en", "ru"] as const)("names active and disabled firewall profiles in both views in %s", async locale => {
     setLocale(locale);
     Object.assign(controlsState.fleet_posture[0], {
-      fw: "off", firewall_profiles: { domain: true, private: false, public: false },
+      df: "ok", fw: "off", firewall_profiles: { domain: true, private: false, public: false },
       firewall_active_profiles: 3, firewall_service_running: false,
     });
     Object.assign(controlsState.posture_summary, { firewall_ok: 1, firewall_off: 1 });
@@ -795,6 +795,7 @@ describe("Workstations Flagship 5-tab workspace", () => {
     const row = (await within(fleet).findByText("IT-WS-014")).closest("tr")!;
     fireEvent.click(within(row).getByRole("button", { name: t("workstations.flagship.fleet.expand_row") }));
     expect(within(fleet).getByText(details)).toBeTruthy();
+    expect(within(fleet).getByText(/Get-NetFirewallProfile -PolicyStore ActiveStore \| Select-Object Name, Enabled/)).toBeTruthy();
     expect(within(row).getByText("FW").dataset.tone).toBe("fail");
     const firewall = screen.getByRole("button", { name: /Windows Firewall|Брандмауэр Windows/ });
     expect(within(firewall).getByText("1/2 (1)")).toBeTruthy();

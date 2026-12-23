@@ -280,7 +280,7 @@ export function stationRemediationPowerShell(row: FleetPostureRow): string {
     return `Invoke-Command -ComputerName ${host} { Get-BitLockerVolume | Select-Object MountPoint, VolumeStatus, ProtectionStatus }`;
   }
   if (row.fw === "off" || row.fw === "conflict") {
-    return `Invoke-Command -ComputerName ${host} { Get-NetFirewallProfile | Select-Object Name, Enabled }`;
+    return `Invoke-Command -ComputerName ${host} { Get-NetFirewallProfile -PolicyStore ActiveStore | Select-Object Name, Enabled }`;
   }
   return `Invoke-Command -ComputerName ${host} { Get-ComputerInfo | Select-Object CsName, OsName, OsVersion }`;
 }

@@ -478,12 +478,20 @@ internal static class WorkstationControlsReader
         string hwJoin = hasHardware
             ? "left join public.workstation_hardware_latest465 hw on hw.server_id=a.server_id and hw.domain_id=a.domain_id and hw.source_id::text=a.source_instance_id"
             : "";
+        string targetScope = "";
         string targets = "null::jsonb";
         if (hasDefender && await WorkstationFolderAuditControl.TableAvailableAsync(db, tx, ct))
         {
-            // Match the consent binding, including targets assigned before enrollment.
+            // Reuse active targets across stations, including targets assigned before enrollment.
+            targetScope = """
+                , active_targets as materialized (
+                    select agent_id,station_key,target_id,local_path,recursive,audit_read,audit_write_delete,
+                           audit_permissions,audit_denials,created_at
+                    from public.workstation_folder_audit_targets625 where revoked_at is null
+                )
+                """;
             string registration = "nullif(lower(rtrim(btrim(sa.registration_host_name), '.')), '')";
-            string names = $"array[{registration},lower(rtrim(btrim(fa.computer), '.')),lower(rtrim(btrim(fa.alias), '.'))]";
+            string names = $"array[{registration},lower(rtrim(btrim(fa.computer), '.')),lower(rtrim(btrim(fa.host_name), '.'))]";
             string ownership = WorkstationFolderAuditControl.AgentOwnershipPredicate
                 .Replace("@agent_id_text", "a.transport_agent_id").Replace("@agent_id", "sa.id")
                 .Replace("@agent_key", "a.agent_key").Replace("@station_names", names)
@@ -492,8 +500,8 @@ internal static class WorkstationControlsReader
             targets = $"""
                 (select jsonb_agg(items) from (
                     select t.target_id,t.local_path as path,t.recursive,t.audit_read,t.audit_write_delete,t.audit_permissions,t.audit_denials
-                    from public.workstation_folder_audit_targets625 t
-                    where t.revoked_at is null and {ownership}
+                    from active_targets t
+                    where {ownership}
                     order by t.created_at,t.target_id limit 16
                 ) items)
                 """;
@@ -502,7 +510,7 @@ internal static class WorkstationControlsReader
             df.enabled as df_enabled, df.received_at as df_received_at, df.observation as df_observation,
             case when df.enabled and df.observation ? 'firewall' and sa.machine_role='workstation' and sa.status='active'
                       and a.collection_state='enabled' and sa.applied_collection_state='active'
-                 then jsonb_build_object('binding',df.binding_sha256,'config',fa.config,'targets',{targets},
+                 then jsonb_build_object('binding',df.binding_sha256,'config',fa.module->'config','targets',{targets},
                      'rights_probe',jsonb_build_object('windows_product_type',sa.rights_probe->'windows_product_type',
                          'workstation_defender_v1',sa.rights_probe->'workstation_defender_v1'),
                      'policy_revision',sa.policy_revision,'applied_policy_revision',sa.applied_policy_revision,
@@ -511,9 +519,8 @@ internal static class WorkstationControlsReader
         string dfJoin = hasDefender
             ? """
               left join public.sli_workstation_defender597 df on df.agent_id=sa.id
-              left join lateral public.workstation_journal_scope412(
-                  case when df.enabled and df.observation ? 'firewall' then sa.id end, a.source_instance_id, null
-              ) fa on fa.server_id=a.server_id and fa.domain_id=a.domain_id
+              left join agents fa on fa.transport_agent_id=a.transport_agent_id
+                  and fa.server_id=a.server_id and fa.domain_id=a.domain_id
               """
             : "";
         string adIpSelect = hasAdVersions ? "coalesce(ev.attributes_json#>>'{attributes,ipv4s,0}', ev.attributes_json#>>'{ipv4s,0}') as ip_address" : "null::text as ip_address";
@@ -525,7 +532,7 @@ internal static class WorkstationControlsReader
             ? "left join sli_plugin_workstations.station_summary ss on ss.station_id=a.station_id"
             : "";
 
-        string sql = WorkstationWorkspaceReader.Population + $$"""
+        string sql = WorkstationWorkspaceReader.Population + targetScope + $$"""
 
             select to_jsonb(row)::text from (
                 select a.station_id, a.agent_key, a.transport_agent_id, a.source_instance_id,

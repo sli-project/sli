@@ -658,7 +658,6 @@ public sealed class WorkstationsV2ControlsPostgresTests
             Assert.Equal(0, counts.Number("firewall_off"));
             Assert.Equal(conflict ? 1 : 0, counts.Number("gpo_conflict_stations"));
         }
-        host.Facts.Value = AdminFacts() with { IsOwner = true };
         await Ws.Exec(owner, """
             update public.sli_agents set rights_probe=rights_probe || '{"workstation_defender_v1":true}'::jsonb,
                 applied_policy_revision=policy_revision, applied_collection_state='active',last_seen=now()
@@ -676,6 +675,45 @@ public sealed class WorkstationsV2ControlsPostgresTests
                 """,ct,target.Binding,target.Revision,agentId);
             await tx.CommitAsync(ct);
         }
+        async Task<JsonObject> ReadControls()
+        {
+            using var response = await host.Client.GetAsync($"{ControlsRoute}?domain={domainId}&period=24h", ct);
+            response.EnsureSuccessStatusCode();
+            return await ReportFixture.Body(response);
+        }
+
+        // A report reader without Defender access must see the same posture as before collection.
+        var absent = await ReadControls();
+        var disabledProfile = new WorkstationDefender.Firewall(true, false, true, true, false, 3);
+        await Ws.Exec(owner, """
+            update public.sli_workstation_defender597 set observation=observation || jsonb_build_object('firewall',@p0)
+            where agent_id=@p1
+            """, ct, disabledProfile.ToJson(), agentId);
+        var hidden = await ReadControls();
+        var hiddenRow = Assert.Single(hidden["fleet_posture"]!.AsArray())!.AsObject();
+        Assert.Equal("unknown", hiddenRow.Text("fw"));
+        Assert.Null(hiddenRow["firewall_profiles"]);
+        Assert.Null(hiddenRow["firewall_service_running"]);
+        Assert.Null(hiddenRow["firewall_active_profiles"]);
+        Assert.True(JsonNode.DeepEquals(absent["fleet_posture"], hidden["fleet_posture"]));
+        // The rolling 24-hour window advances between requests.
+        foreach (var body in new[] { absent, hidden })
+        {
+            body["posture_summary"]!.AsObject().Remove("from_utc");
+            body["posture_summary"]!.AsObject().Remove("to_utc");
+        }
+        Assert.True(JsonNode.DeepEquals(absent["posture_summary"], hidden["posture_summary"]));
+
+        host.Facts.Value = AdminFacts() with { IsOwner = true };
+        var visible = await ReadControls();
+        var visibleRow = Assert.Single(visible["fleet_posture"]!.AsArray())!.AsObject();
+        Assert.Equal(hiddenRow.Text("station_id"), visibleRow.Text("station_id"));
+        Assert.Equal("off", visibleRow.Text("fw"));
+        Assert.False(visibleRow["firewall_profiles"]!["private"]!.GetValue<bool>());
+        Assert.True(visibleRow["firewall_service_running"]!.GetValue<bool>());
+        Assert.Equal(3, visibleRow.Number("firewall_active_profiles"));
+        Assert.Equal(1, visible["posture_summary"]!.Number("firewall_off"));
+
         (WorkstationDefender.Firewall Value,string Expected)[] measurements =
         [
             (new(true,true,true,true,false,3),"ok"), (new(false,true,true,null,false,3),"off"),
@@ -697,9 +735,7 @@ public sealed class WorkstationsV2ControlsPostgresTests
                     management_state = management, firewall_audit = new { checks = new[] { new { state = check } } }
                 })!.AsObject();
                 await Ws.Exec(owner,"update public.sli_agents set windows_audit=@p0 where id=@p1",ct,audit,agentId);
-                using var response = await host.Client.GetAsync($"{ControlsRoute}?domain={domainId}&period=24h",ct);
-                response.EnsureSuccessStatusCode();
-                var body = await ReportFixture.Body(response);
+                var body = await ReadControls();
                 var row = Assert.Single(body["fleet_posture"]!.AsArray())!.AsObject();
                 Assert.Equal(expected,row.Text("fw"));
                 Assert.Equal(1,body["posture_summary"]!.Number("firewall_"+expected));
