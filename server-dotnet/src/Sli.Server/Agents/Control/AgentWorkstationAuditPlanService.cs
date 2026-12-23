@@ -17,6 +17,8 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
         string actor, bool apply, CancellationToken ct)
     {
         var keys = new HashSet<string>(["agent_id", "expected_revision", "groups", "command_line", "restore"], StringComparer.Ordinal);
+        bool remove = body.ValueKind == JsonValueKind.Object && body.TryGetProperty("remove_groups", out _);
+        if (remove) keys.Add("remove_groups");
         if (apply) keys.Add("plan_sha256");
         if (body.ValueKind != JsonValueKind.Object || body.EnumerateObject().Count() != keys.Count
             || !keys.SetEquals(body.EnumerateObject().Select(item => item.Name))
@@ -27,10 +29,12 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
 
         Guid id = AgentControlJson.Id(body.GetProperty("agent_id"));
         string[] requested;
-        try { requested = WorkstationAuditPlan.ReadGroups(JsonNode.Parse(body.GetProperty("groups").GetRawText())); }
+        try { requested = WorkstationAuditPlan.ReadGroups(JsonNode.Parse(body.GetProperty(remove ? "remove_groups" : "groups").GetRawText())); }
         catch (AgentException) { throw Invalid(); }
         bool restore = body.GetProperty("restore").GetBoolean();
         bool? commandRequest = body.GetProperty("command_line").ValueKind == JsonValueKind.Null ? null : body.GetProperty("command_line").GetBoolean();
+        if (remove && (restore || commandRequest.HasValue || requested.Length == 0
+            || body.GetProperty("groups").ValueKind != JsonValueKind.Array || body.GetProperty("groups").GetArrayLength() != 0)) throw Invalid();
         if (restore && (requested.Length != 0 || commandRequest.HasValue) || commandRequest == true && !requested.Contains("processes")) throw Invalid();
 
         JsonObject agent;
@@ -59,6 +63,8 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
             scope.Firewall ? WorkstationJournalAdmission.FirewallEventIds : WorkstationJournalAdmission.SessionEventIds)
             ? WorkstationPolicy.Parse(scope.Config) : null;
         bool supported = agent["rights_probe"]?[AgentWorkstationAuditConsent.CapabilityKey]?.GetValue<bool>() == true;
+        bool removalSupported = agent["windows_audit"]?["windows_audit_v2"]?.GetValue<bool>() == true;
+        if (remove) supported &= removalSupported;
         bool roleObserved = Enrollment.RoleForProductType(agent["rights_probe"]?["windows_product_type"]?.ToString()) == "workstation";
         var report = agent["windows_audit"] as JsonObject;
         var now = AgentControlJson.Now();
@@ -82,8 +88,9 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
         bool previousCommand = hasBinding ? controls[WorkstationAuditPlan.CommandLineKey]?.GetValue<bool>() == true
             : !controls.ContainsKey(WorkstationAuditPlan.GroupsKey) && controls["manage_windows_audit"]?.GetValue<bool>() == true
                 && controls["audit_process_command_line"]?.GetValue<bool>() == true && options.Any(option => option.group == "processes" && option.unavailable is null);
-        bool command = !restore && (commandRequest ?? previousCommand);
-        var chosen = restore ? [] : WorkstationAuditPlan.Groups.Keys.Where(group => requested.Contains(group) || previous.Contains(group)
+        if (remove && requested.Except(previous).Any()) throw Invalid();
+        bool command = !restore && !(remove && requested.Contains("processes")) && (commandRequest ?? previousCommand);
+        var chosen = restore ? [] : remove ? previous.Except(requested).ToArray() : WorkstationAuditPlan.Groups.Keys.Where(group => requested.Contains(group) || previous.Contains(group)
             || command && group == "processes").ToArray();
         bool changed = restore ? hasBinding && previous.Length > 0
             : (requested.Length != 0 || commandRequest.HasValue && hasBinding) && (!hasBinding || !previous.SequenceEqual(chosen) || previousCommand != command);
@@ -91,8 +98,8 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
         var definition = new
         {
             id, expected, profile = workstation is null ? null : AgentWorkstationAuditConsent.ProfileSha256(scope!.Config),
-            requested, commandRequest, restore, chosen, command,
-            observations = options.Where(option => chosen.Contains(option.group) || restore && previous.Contains(option.group)).ToArray(),
+            requested, commandRequest, restore, remove, chosen, command,
+            observations = options.Where(option => chosen.Contains(option.group) || (restore || remove) && previous.Contains(option.group)).ToArray(),
             command_line_enabled = observed ? report?["command_line_enabled"] : null,
         };
         string digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(definition)));
@@ -104,7 +111,7 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
                 blocking_reason = pending, unavailable_groups = unavailable, groups = options,
                 defender_event_ids = workstation is null ? [] : new[] { 5001, 5004, 5007, 5010, 5012 }
                     .Where(code => (code != 5004 || adminEvents) && workstation.DefenderEnabled(code)).ToArray(),
-                active_groups = previous, command_line = previousCommand, resulting_groups = chosen, resulting_command_line = command,
+                supports_group_removal = removalSupported && observed, active_groups = previous, command_line = previousCommand, resulting_groups = chosen, resulting_command_line = command,
                 command_line_enabled = observed ? report?["command_line_enabled"] : null,
                 powershell = observed ? report?["powershell_logging"] : null, powershell_unavailable = "not_admitted",
                 observed_at = observed ? report?["checked_at"] : null,
@@ -120,6 +127,12 @@ internal sealed class AgentWorkstationAuditPlanService(IAgentControlAudit audit)
             [WorkstationAuditPlan.CommandLineKey] = command,
             [AgentWorkstationAuditConsent.ProfileKey] = definition.profile,
         };
+        if (remove || controls.ContainsKey(AgentWorkstationAuditConsent.RemovedKey))
+        {
+            var released = hasBinding && controls[AgentWorkstationAuditConsent.RemovedKey] is JsonArray prior
+                ? WorkstationAuditPlan.ReadGroups(prior) : [];
+            settings[AgentWorkstationAuditConsent.RemovedKey] = JsonSerializer.SerializeToNode(released.Union(previous).Except(chosen));
+        }
         var resultPolicy = await new AgentPolicyService(audit).UpdateWorkstationAuditPlanAsync(db, tx, JsonSerializer.SerializeToElement(new
         {
             agent_id = id, expected_revision = expected, collection_policy = settings,

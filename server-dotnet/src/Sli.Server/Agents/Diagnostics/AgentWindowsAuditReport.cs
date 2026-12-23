@@ -189,6 +189,16 @@ public static class AgentWindowsAuditReport
                 var spec=specs[i];
                 string[] keys = family.Key=="domain_controller" ? ["subcategory","guid","success","failure","actual_success","actual_failure","state","detections","domain_changes","enabled_at","policy_name"]
                     : ["subcategory","guid","success","failure","actual_success","actual_failure"];
+                if (family.Key == "domain_controller" && rows[i] is JsonObject auditRow && auditRow.ContainsKey("write_failure"))
+                {
+                    if (!Truthy(value["windows_audit_v2"]) || management != "blocked"
+                        || spec.Name == WindowsAuditManager.DomainRootRequirement.Name
+                        || AgentDiagnosticRules.Text(auditRow["state"]) != "missing" || auditRow["policy_name"] is not null
+                        || auditRow["write_failure"] is not JsonObject writeFailure || !AgentDiagnosticRules.Keys(writeFailure, "reason", "observed_at")
+                        || AgentDiagnosticRules.Text(writeFailure["reason"]) != "write"
+                        || !JsonNode.DeepEquals(writeFailure["observed_at"], value["checked_at"])) throw Invalid();
+                    keys = [.. keys, "write_failure"];
+                }
                 if(rows[i] is not JsonObject row||!AgentDiagnosticRules.Keys(row,keys)
                     ||AgentDiagnosticRules.Text(row["subcategory"])!=spec.Name||AgentDiagnosticRules.Text(row["guid"])!=spec.Guid
                     ||row["success"] is not JsonValue success||success.GetValueKind() is not(JsonValueKind.True or JsonValueKind.False)||success.GetValue<bool>()!=((spec.Mask&1)!=0)
@@ -342,10 +352,15 @@ public static class AgentWindowsAuditReport
             && first["name"]?.ToString() == DcAuthSmbSettings.NtlmDomain)
             names = [.. names, .. DcAuthSmbSettings.NtlmNames];
         if (firewall) names = [.. names, DcFirewallAudit.Channel];
-        if (groupJson is JsonArray selected && selected.Any(entry => entry?.ToString() == DcAuditPlan.DpapiBackupKey))
-            names = [.. names, DcAuditPlan.DpapiBackupKey];
-        if (groupJson is JsonArray groupsWithTemplates && groupsWithTemplates.Any(entry => entry?.ToString() == DcAuditPlan.CertificateTemplates))
-            names = [.. names, DcAuditPlan.CertificateTemplates];
+        foreach (string group in new[] { DcAuditPlan.DpapiBackupKey, DcAuditPlan.CertificateTemplates })
+        {
+            bool selected = groupJson is JsonArray selection && selection.Any(entry => entry?.ToString() == group);
+            if (selected || Truthy(value["windows_audit_v2"]) && value["dc_settings"] is JsonArray observed
+                && observed.Count > names.Length && observed[names.Length] is JsonObject restore
+                && AgentDiagnosticRules.Text(restore["name"]) == group
+                && AgentDiagnosticRules.Text(restore["state"]) is "unknown" or "unavailable" or "access_denied" or "conflict" or "managed_by_gpo")
+                names = [.. names, group];
+        }
         if (!isDc || !AgentDcAuditPlanService.HasSupport(value) || value["dc_settings"] is not JsonArray settings
             || settings.Count != names.Length || current is not null && expectedGroups != reportedGroups) throw Invalid();
         for (int index = 0; index < settings.Count; index++)

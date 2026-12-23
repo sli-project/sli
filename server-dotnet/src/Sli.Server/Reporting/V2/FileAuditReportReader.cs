@@ -65,6 +65,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     to_regprocedure('public.file_audit_scan_prefix458(uuid,text,uuid,integer,timestamptz)') is not null as file_activity,
                     to_regclass('public.sli_file_server_spn') is not null as spn_installed,
                     to_regprocedure('public.file_action_problems462(jsonb)') is not null as action_episodes,
+                    to_regprocedure('public.file_outside_hours720(jsonb,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as outside_hours_candidates,
                     to_regprocedure('public.file_action_group_page466(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_groups,
                     to_regprocedure('public.file_action_series488(jsonb,text,timestamptz,timestamptz,text,boolean,text,text,jsonb,integer)') is not null as action_series,
                     exists (select 1 from public.schema_migrations where version=507 and name='file_audit_report_reads') as action_batches,
@@ -148,7 +149,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                 if (tab is "overview" or "actions" or "permission-changes" or "out-of-hours" or "mass-operations")
                 {
                     var excluded = await ExcludedAccountsAsync(session, ct);
-                    if (excluded.Count > 0) options["excluded_accounts"] = excluded;
+                    if (excluded.Count > 0) options["excluded_accounts"] = excluded.DeepClone();
                 }
                 if (context.Params["record_unit"] is { } unit) options["record_unit"] = unit.DeepClone();
                 string? operation = context.Params["operation"]?.GetValue<string>();
@@ -164,6 +165,7 @@ public sealed partial class FileAuditReportReader : IReportV2Reader
                     ? await InstallationSettings.ReadWorkingTimeAsync(session, ct) : null;
                 bool scheduled = calendar is not null;
                 var sql = tab == "overview" ? PermissionOverviewSql : actionGroups ? FileActionGroupsSql
+                    : scheduled && discovery.Flag("outside_hours_candidates") ? OutsideHoursSql
                     : actionEpisodes || scheduled ? FileActionsSql
                     : tab is "actions" or "permission-changes" or "access-denials" ? PermissionChangesSql
                     : tab == "mass-operations" && discovery.Flag("scoped_mass_rows") && context.Params["path"] is null && operation is null

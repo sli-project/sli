@@ -6,6 +6,7 @@ using Sli.Server.Infrastructure;
 using Sli.Server.Tests.Agents;
 using static Sli.Server.Ad.AdJson;
 using Sli.Server.Ad;
+using Sli.Server.Storage.EventReports;
 using Xunit;
 
 namespace Sli.Server.Tests.Ad;
@@ -324,8 +325,8 @@ public sealed class UsersActivityV2Tests
         var result = Assert.Single(await AdJson.ReadAsync(db,
             AdAccountEvents.Source(config) + AdUserCard.ActivitySql, Ct, new[] { 4624, 4625 }, today.AddDays(-30),
             today, 1L, Sid, new[] { "test-user@example.test" }, "Asia/Bangkok"));
-        var page = Assert.Single(await AdJson.ReadAsync(db, AdUserCard.RecentSql(config), Ct,
-            new[] { 4624, 4625 }, today.AddDays(-30), today, 1L, Sid, new[] { "test-user@example.test" }));
+        var page = Assert.Single(await AdJson.ReadAsync(db, AdUserCard.RecentSql(), Ct,
+            new[] { 4624, 4625 }, today.AddDays(-30), today, 1L, Sid, new[] { "test-user@example.test" }, EventReadService.ShortBoundary(config)));
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse(result.Text("timeline")!), JsonNode.Parse(page.Text("timeline")!)));
         var totals = JsonNode.Parse(result.Text("logon_totals")!)!;
         Assert.Equal(4, totals.Int("successes"));
@@ -339,6 +340,127 @@ public sealed class UsersActivityV2Tests
         Assert.Equal(1, Assert.Single(computers).Int("id"));
         var timeline = JsonNode.Parse(result.Text("timeline")!)!.AsArray();
         Assert.Equal([1L, 2L], timeline.Where(row => row.Int("id") > 0).Select(row => row.Int("id")).Order());
+    }
+
+    [Fact]
+    public async Task RecentTimelineMatchesFullPagesAcrossRetentionAndWindowEdges()
+    {
+        await using var pg = new PostCollectionPostgres(canonicalSchema: true);
+        await pg.StartAsync(Ct);
+        await using var db = await pg.OpenAsync(Ct);
+        await Schema(db);
+        var boundary = EventReadService.ShortBoundary(null);
+        var start = boundary.AddDays(-2).AddHours(1);
+        var end = boundary.AddDays(1);
+        const string alias = "fixture@example.test";
+        async Task<JsonArray> Compare(DateTimeOffset from, DateTimeOffset to, int count)
+        {
+            async Task<JsonNode?> Read(string sql, object last)
+            {
+                var row = Assert.Single(await AdJson.ReadAsync(db, sql, Ct, new[] { 4624, 4625 },
+                    from, to, 1L, Sid, new[] { alias, Sid.ToLowerInvariant() }, last));
+                return JsonNode.Parse(row.Text("timeline") ?? "null");
+            }
+            var full = await Read(AdAccountEvents.Source(null) + AdUserCard.ActivitySql, "UTC");
+            var recent = await Read(AdUserCard.RecentSql(), boundary);
+            Assert.True(JsonNode.DeepEquals(full, recent));
+            var rows = recent?.AsArray() ?? [];
+            Assert.Equal(count, rows.Count);
+            Assert.Equal(count, rows.Select(r => (r.Int("id"), r.Text("summary_key"))).Distinct().Count());
+            return rows;
+        }
+
+        await using var seed = new NpgsqlCommand("""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,target,source,method)
+            select n,@boundary,case when n%2=0 then 4625 else 4624 end,1,
+                   case when n%4=0 then upper(@alias) else @sid end,@sid,repeat('x',300),
+                   '{"$server_id":7,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}'
+            from generate_series(@lo,@hi) n
+            """, db);
+        seed.Parameters.AddWithValue("boundary", boundary);
+        seed.Parameters.AddWithValue("alias", alias);
+        seed.Parameters.AddWithValue("sid", Sid);
+        var lo = seed.Parameters.AddWithValue("lo", 1);
+        var hi = seed.Parameters.AddWithValue("hi", 0);
+        foreach (int n in new[] { 0, 1, 49, 50, 51 })
+        {
+            hi.Value = n;
+            await seed.ExecuteNonQueryAsync(Ct);
+            lo.Value = n + 1;
+            var page = await Compare(start, end, Math.Min(n, 50));
+            Assert.Equal(Enumerable.Range(1, n).Reverse().Take(50).Select(i => (long)i), page.Select(r => r.Int("id")));
+            Assert.All(page, r => Assert.Equal(256, r.Text("source")!.Length));
+        }
+
+        await PostCollectionPostgres.Sql(db, """
+            insert into event_cold_facts(event_id,time_created_utc,event_kind,domain_id,actor,method)
+            select 100+event_id,time_created_utc - (event_id-1)*interval '1 hour',event_kind,domain_id,actor,method
+            from event_hot where event_id in (1,2,4);
+            insert into event_cold_daily(day,event_kind,domain_id,actor,method,grouping_key,event_count,first_seen_utc,last_seen_utc)
+            select (time_created_utc at time zone 'UTC')::date-2,event_kind,domain_id,actor,method,
+                   decode(key,'hex'),5,time_created_utc-interval '2 days'+a*interval '1 hour',
+                   time_created_utc-interval '2 days'+b*interval '1 hour'
+            from event_hot cross join (values ('01',0,2),('02',1,2),('03',2,3),('04',0,4)) v(key,a,b)
+            where event_id=4;
+            delete from event_hot where event_id>49;
+            """, Ct);
+        var mixed = await Compare(start, end, 50);
+        Assert.Equal(102, mixed[49].Int("id"));
+        await Compare(start, boundary, 6);
+        var clipped = await Compare(start, start.AddHours(2), 3);
+        Assert.Equal(new[] { "01", "02", "03" }, clipped.Select(r => r.Text("summary_key")));
+        Assert.Null(clipped[0]!["event_count"]);
+        Assert.Equal(5, clipped[1].Int("event_count"));
+        Assert.Null(clipped[2]!["event_count"]);
+        await PostCollectionPostgres.Sql(db, "delete from event_hot where event_id>1", Ct);
+        await Compare(start, end, 7);
+    }
+
+    [Fact]
+    public async Task RecentCardRequiresUniqueOwnedSidBothFieldsAndSecurityDc()
+    {
+        await using var pg = new PostCollectionPostgres(canonicalSchema: true);
+        await pg.StartAsync(Ct);
+        await using var db = await pg.OpenAsync(Ct);
+        await Schema(db);
+        await using var seed = new NpgsqlCommand("""
+            insert into servers values(9,1,'workstation');
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,method)
+            select n,@at,4625,case when n=3 then 2 else 1 end,
+                   case when n=1 then 'EXAMPLE.TEST'||chr(92)||'Fixture' else @sid end,
+                   jsonb_build_object('$server_id',case n when 4 then 8 when 5 then 9 else 7 end,
+                       '$channel',case when n=6 then 'System' else 'Security' end,
+                       '$provider',case when n>=7 then 'other' else 'Microsoft-Windows-Security-Auditing' end)
+            from generate_series(1,60) n
+            """, db);
+        seed.Parameters.AddWithValue("at", At);
+        seed.Parameters.AddWithValue("sid", Sid);
+        await seed.ExecuteNonQueryAsync(Ct);
+        var request = Request("all") with { Row = "1" };
+        request.Params["include_activity"] = "recent";
+        var user = User();
+        user["domainId"] = 1;
+        user["userPrincipalName"] = @"EXAMPLE.TEST\Fixture";
+        var users = new JsonArray(user);
+        var source = new JsonObject { ["domain_id"] = 1, ["fqdn"] = "example.test",
+            ["snapshot"] = new JsonObject { ["users"] = users } };
+        async Task<JsonObject> Card(string denied = "")
+        {
+            var result = await AdUserCard.ReadAsync(db, request, [source], f => !f.Contains(denied), null, Ct);
+            return result["items"]![0]!.AsObject();
+        }
+        Assert.False((await Card()).ContainsKey("timeline"));
+        user["sid"] = Sid;
+        foreach (var field in new[] { "security", "technical" })
+            Assert.False((await Card(field)).ContainsKey("timeline"));
+        user["domainId"] = 2;
+        Assert.False((await Card()).ContainsKey("timeline"));
+        user["domainId"] = 1;
+        var timeline = (await Card())["timeline"]!.AsArray();
+        Assert.Equal(new long[] { 2, 1 }, timeline.Select(r => r.Int("id")));
+        Assert.Equal("fixture", timeline[0].Text("actor"));
+        users.Add(Obj(new { entityId = 2, sid = Sid.ToLowerInvariant() }));
+        Assert.False((await Card()).ContainsKey("timeline"));
     }
 
     [Fact]
