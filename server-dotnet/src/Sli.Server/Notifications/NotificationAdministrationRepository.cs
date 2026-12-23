@@ -182,8 +182,7 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         await using var db = await database.OpenAsync(ct);
         return await Rows(db, null, "select " + SubscriptionReadFields + """
             ,to_jsonb(notification_subscriptions)->>'rule_id' as rule_id
-            from notification_subscriptions where channel=@channel
-              and (rule_id is null or exists(select from notification_rules681 r where r.id=rule_id)) order by id
+            from notification_subscriptions where channel=@channel order by id
             """, ct, ("channel", channel));
     }
 
@@ -409,10 +408,7 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
             """, ct, ("kind", kind));
         if (enabled)
         {
-            // The outbound setup also runs during upgrades before migration 681.
-            await using var rules = Command(db, tx, "select to_regclass('public.notification_rules681') is not null");
-            bool hasRules = await rules.ExecuteScalarAsync(ct) is true;
-            await Execute(db, tx, $"""
+            await Execute(db, tx, """
                 with existing as (
                     update notification_subscriptions set enabled=true,revision=revision+1,updated_at=clock_timestamp()
                     where id=(select id from notification_subscriptions where channel=@kind and owner_user_id=@user
@@ -422,7 +418,7 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
                 insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
                 select gen_random_uuid(),@user,@user,@kind,true where not exists(select from existing)
                     and not exists(select from notification_subscriptions where channel=@kind
-                        {(hasRules ? "and exists(select from notification_rules681 r where r.id=rule_id)" : "and false")})
+                        and to_jsonb(notification_subscriptions)->>'rule_id' is not null)
                 """, ct, ("kind", kind), ("user", actor.Id));
         }
         var previous = (await Rows(db, tx,
