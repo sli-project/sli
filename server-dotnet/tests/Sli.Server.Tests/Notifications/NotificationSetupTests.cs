@@ -208,7 +208,7 @@ public sealed class NotificationSetupTests
         await using var h = new NotificationHarness(); var admin = new NotificationAdministration(h.Repository, h.Client, h.Recipients);
         var chats = await admin.TelegramAsync(h.Principal, "chats", new(), Ct);
         await admin.TelegramAsync(h.Principal, "bind", new JsonObject { ["choice"] = chats["chats"]![0]!["choice"]!.DeepClone() }, Ct);
-        await admin.TelegramAsync(h.Principal, "test", new(), Ct);
+        await admin.TestAsync(h.Principal, "telegram", new(), Ct);
         Assert.Contains("channel:subscription:save", h.Repository.Operations); Assert.Contains("channel:test:enqueue", h.Repository.Operations);
         Assert.True(h.Repository.Enabled);
     }

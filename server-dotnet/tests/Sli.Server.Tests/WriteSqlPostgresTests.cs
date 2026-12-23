@@ -589,7 +589,9 @@ public sealed class WriteSqlPostgresTests(ITestOutputHelper output)
         var subscription = await Check("/api/v1/notification-subscriptions", new { recipient_user_id = 2, channel = "smtp", enabled = true });
         string subscriptionId = subscription?["item"]?["id"]?.ToString() ?? agent;
         await Check("/api/v1/notification-subscriptions/" + subscriptionId, new { recipient_user_id = 2, channel = "smtp", enabled = true, revision = 1 });
-        await Check("/api/v1/notification-subscriptions/" + subscriptionId + "/test", new { problem_id = agent });
+        await Check(channels + "/smtp/setup/test", new { });
+        await Check(channels + "/syslog/setup/test", new { });
+        await Check(channels + "/webhook/setup/test", new { });
         var systemRule = await Check("/api/v1/notification-subscriptions", new { recipient_user_id = 1, channel = "smtp", enabled = true, object_kind = "system_status" });
         Assert.Equal("system_status", systemRule?["item"]?["object_kind"]?.GetValue<string>());
         var systemId = systemRule!["item"]!["id"]!.GetValue<string>();

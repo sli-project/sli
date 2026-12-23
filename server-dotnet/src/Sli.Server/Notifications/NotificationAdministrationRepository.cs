@@ -44,7 +44,7 @@ public interface INotificationAdministrationRepository
     Task<JsonObject> WorkspaceAsync(Principal actor, NotificationWorkspaceQuery query, ProblemAccess? problems, bool configure, string language, CancellationToken ct);
     Task<JsonObject> UpdateChannelAsync(Principal actor, string kind, JsonObject body, CancellationToken ct);
     Task<JsonObject> SaveSubscriptionAsync(Principal actor, string? id, JsonObject body, CancellationToken ct, bool channelAudit = false);
-    Task<JsonObject> EnqueueAsync(Principal actor, string id, Guid problem, CancellationToken ct, bool channelAudit = false);
+    Task<JsonObject> EnqueueTestAsync(Principal actor, string channel, long revision, CancellationToken ct);
     Task AuditSetupAsync(Principal actor, string kind, string operation, string phase, CancellationToken ct, JsonArray? changes = null);
     Task TelegramChannelAsync(Principal actor, bool enabled, string operation, string phase, CancellationToken ct, JsonArray? connectionChanges = null);
     Task<JsonObject?> LatestTelegramTestAsync(long user, CancellationToken ct);
@@ -182,7 +182,8 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         await using var db = await database.OpenAsync(ct);
         return await Rows(db, null, "select " + SubscriptionReadFields + """
             ,to_jsonb(notification_subscriptions)->>'rule_id' as rule_id
-            from notification_subscriptions where channel=@channel order by id
+            from notification_subscriptions where channel=@channel
+              and (rule_id is null or exists(select from notification_rules681 r where r.id=rule_id)) order by id
             """, ct, ("channel", channel));
     }
 
@@ -308,29 +309,41 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         await tx.CommitAsync(ct); return Project(row, SubscriptionFields);
     }
 
-    public async Task<JsonObject> EnqueueAsync(Principal actor, string id, Guid problem, CancellationToken ct, bool channelAudit = false)
+    public async Task<JsonObject> EnqueueTestAsync(Principal actor, string channel, long revision, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
-        var subscription = (await Rows(db, tx, "select * from notification_subscriptions where id=@id for share", ct, ("id", NotificationInput.Id(id)))).FirstOrDefault()?.AsObject();
-        if (subscription is null || !subscription["enabled"]!.GetValue<bool>()) throw new NotificationException("notification_subscription_conflict", 409);
-        long recipient = subscription["recipient_user_id"]!.GetValue<long>(); string channel = subscription["channel"]!.GetValue<string>();
-        await recipients.RequireAsync(subscription["owner_user_id"]!.GetValue<long>(), ct); await recipients.RequireAsync(recipient, ct);
+        await recipients.RequireAsync(actor.Id, ct);
+        // Serialize the lookup and insert even when there is no subscription to lock yet.
+        await Execute(db, tx, "select pg_advisory_xact_lock(hashtext(@key))", ct,
+            ("key", $"notification_test:{channel}:{actor.Id}"));
+        var subscription = (await Rows(db, tx, """
+            select id,revision from notification_subscriptions
+            where recipient_user_id=@user and channel=@channel order by id limit 1 for share
+            """, ct, ("user", actor.Id), ("channel", channel))).FirstOrDefault()?.AsObject();
+        await using var current = Command(db, tx,
+            "select enabled from notification_channels where kind=@channel and revision=@revision for share",
+            ("channel", channel), ("revision", revision));
+        if (await current.ExecuteScalarAsync(ct) is not true)
+            throw new NotificationException("notification_channel_revision_conflict", 409);
+        // A null rule_id would trigger creation of a visible legacy rule.
+        subscription ??= await Mutate(db, tx, """
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled,rule_id)
+            values(gen_random_uuid(),@user,@user,@channel,false,gen_random_uuid()) returning id,revision
+            """, ct, ("user", actor.Id), ("channel", channel)) ?? throw new InvalidOperationException();
         await Execute(db, tx, "select pg_advisory_xact_lock(hashtext('notification_outbox_admission'))", ct);
-        var row = (await Rows(db, tx, "select * from notification_outbox where object_kind='test_problem' and object_id=@problem and recipient_user_id=@recipient and channel=@channel", ct,
-            ("problem", problem), ("recipient", recipient), ("channel", channel))).FirstOrDefault()?.AsObject();
-        if (row is null)
-        {
-            await using var count = Command(db, tx, "select count(*) from notification_outbox where state in ('pending','sending','retry')");
-            if ((long)(await count.ExecuteScalarAsync(ct))! >= 10000) throw new NotificationException("notification_queue_full", 429);
-            row = await Mutate(db, tx, """
-                insert into notification_outbox(id,subscription_id,subscription_revision,object_kind,object_id,recipient_user_id,channel)
-                values(@id,@subscription,@revision,'test_problem',@problem,@recipient,@channel) on conflict do nothing returning *
-                """, ct, ("id", Guid.NewGuid()), ("subscription", NotificationInput.Id(id)), ("revision", subscription["revision"]!.GetValue<long>()),
-                ("problem", problem), ("recipient", recipient), ("channel", channel)) ?? throw new InvalidOperationException();
-            await JournalChannelAsync(tx, actor, channel, new(), ct, test: true);
-        }
-        await Audit(db, tx, actor, channelAudit ? "notification_channel_update" : "notification_test_enqueue", channelAudit ? "notification_channel" : "notification", channelAudit ? "telegram" : row["id"]!.GetValue<string>(), new { id = row["id"]!.GetValue<string>(), simulated = true }, ct);
-        await tx.CommitAsync(ct); return Project(row, JobFields);
+        await using var count = Command(db, tx, "select count(*) from notification_outbox where state in ('pending','sending','retry')");
+        if ((long)(await count.ExecuteScalarAsync(ct))! >= 10000) throw new NotificationException("notification_queue_full", 429);
+        var row = await Mutate(db, tx, """
+            insert into notification_outbox(id,subscription_id,subscription_revision,object_kind,object_id,recipient_user_id,channel)
+            values(gen_random_uuid(),@subscription,@revision,'test_problem',gen_random_uuid(),@recipient,@channel)
+            returning id as job_id,state
+            """, ct, ("subscription", NotificationInput.Id(subscription["id"]!.ToString())), ("revision", subscription["revision"]!.GetValue<long>()),
+            ("recipient", actor.Id), ("channel", channel)) ?? throw new InvalidOperationException();
+        await JournalChannelAsync(tx, actor, channel, new(), ct, test: true);
+        await Audit(db, tx, actor, "notification_channel_update", "notification_channel", channel,
+            new { id = row["job_id"]!.ToString(), simulated = true }, ct);
+        await tx.CommitAsync(ct);
+        return row;
     }
 
     public async Task AuditSetupAsync(Principal actor, string kind, string operation, string phase, CancellationToken ct, JsonArray? changes = null)
@@ -396,7 +409,10 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
             """, ct, ("kind", kind));
         if (enabled)
         {
-            await Execute(db, tx, """
+            // The outbound setup also runs during upgrades before migration 681.
+            await using var rules = Command(db, tx, "select to_regclass('public.notification_rules681') is not null");
+            bool hasRules = await rules.ExecuteScalarAsync(ct) is true;
+            await Execute(db, tx, $"""
                 with existing as (
                     update notification_subscriptions set enabled=true,revision=revision+1,updated_at=clock_timestamp()
                     where id=(select id from notification_subscriptions where channel=@kind and owner_user_id=@user
@@ -406,7 +422,7 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
                 insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
                 select gen_random_uuid(),@user,@user,@kind,true where not exists(select from existing)
                     and not exists(select from notification_subscriptions where channel=@kind
-                        and to_jsonb(notification_subscriptions)->>'rule_id' is not null)
+                        {(hasRules ? "and exists(select from notification_rules681 r where r.id=rule_id)" : "and false")})
                 """, ct, ("kind", kind), ("user", actor.Id));
         }
         var previous = (await Rows(db, tx,
