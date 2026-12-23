@@ -191,11 +191,77 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
         output.WriteLine(report[^2]);
         output.WriteLine(report[^1]);
 
+        async Task<double> Insert10kMs(string tag)
+        {
+            var swIns = Stopwatch.StartNew();
+            await using var ins = new NpgsqlCommand("""
+                insert into sli_plugin_file_audit.actions
+                    (action_id,contract_version,agent_id,source_instance_id,collection_scope_id,observed_at,subject_sid,
+                     path,share_name,object_type,operation,outcome,projection_version,correlation_state,logon_id,server_process_id)
+                select
+                    lpad(to_hex(@base + n), 64, '0'), 1, @agent, @source, @scope,
+                    @to - interval '20 days' + (n * interval '1 millisecond'),
+                    @subject, @path || chr(92) || 'Bench' || chr(92) || n || '.txt',
+                    'Finance', 'file', 'write', 'success', 1, 'complete', 'bench-logon', 555
+                from generate_series(1, 10000) n
+                """, owner) { CommandTimeout = 120 };
+            ins.Parameters.AddWithValue("base", tag == "before" ? 9000000L : 9100000L);
+            ins.Parameters.AddWithValue("agent", FileServersReportFixture.Agent);
+            ins.Parameters.AddWithValue("source", FileServersReportFixture.Source.ToString("D"));
+            ins.Parameters.AddWithValue("scope", FileServersReportFixture.Scope);
+            ins.Parameters.AddWithValue("to", to);
+            ins.Parameters.AddWithValue("subject", FileServersReportFixture.Subject);
+            ins.Parameters.AddWithValue("path", FileServersReportFixture.RootPath);
+            await ins.ExecuteNonQueryAsync(ct);
+            swIns.Stop();
+            await using var del = new NpgsqlCommand("delete from sli_plugin_file_audit.actions where logon_id = 'bench-logon'", owner) { CommandTimeout = 120 };
+            await del.ExecuteNonQueryAsync(ct);
+            return swIns.Elapsed.TotalMilliseconds;
+        }
+        double insertBeforeMs = await Insert10kMs("before");
+
         await fixture.Pg.ApplyFileAsync(MigrationPath(750), null, ct);
         await using (var v1 = new NpgsqlCommand("vacuum analyze sli_plugin_file_audit.actions", owner) { CommandTimeout = 120 })
             await v1.ExecuteNonQueryAsync(ct);
         await using (var v2 = new NpgsqlCommand("vacuum analyze sli_plugin_file_audit.action_evidence", owner) { CommandTimeout = 120 })
             await v2.ExecuteNonQueryAsync(ct);
+        double insertAfterMs = await Insert10kMs("after");
+        report.Add($"INSERT 10k rows: before={insertBeforeMs:F1} ms, after={insertAfterMs:F1} ms");
+
+        async Task<string> ExplainText(string label, string sql)
+        {
+            await using var cmd = new NpgsqlCommand("explain (analyze, buffers, format text) " + sql, owner) { CommandTimeout = 120 };
+            cmd.Parameters.AddWithValue("agent", FileServersReportFixture.Agent);
+            cmd.Parameters.AddWithValue("source", FileServersReportFixture.Source.ToString("D"));
+            cmd.Parameters.AddWithValue("scope", FileServersReportFixture.Scope);
+            cmd.Parameters.AddWithValue("from", from);
+            cmd.Parameters.AddWithValue("to", to);
+            var lines = new List<string>();
+            await using var rd = await cmd.ExecuteReaderAsync(ct);
+            while (await rd.ReadAsync(ct)) lines.Add(rd.GetString(0));
+            return $"INNER_EXPLAIN_{label}:\n" + string.Join("\n", lines);
+        }
+        report.Add(await ExplainText("ACTIONS_PROBE", """
+            select a.observed_at from sli_plugin_file_audit.actions a
+            where a.agent_id = @agent and a.source_instance_id = @source and a.collection_scope_id = @scope
+              and a.observed_at >= @from and a.observed_at < @to and (a.operation <> 'access_check' or a.outcome = 'failure')
+            order by a.observed_at desc, a.action_id desc limit 1
+            """));
+        report.Add(await ExplainText("CHECKS_PROBE", """
+            select a.observed_at from sli_plugin_file_audit.actions a
+            where a.agent_id = @agent and a.source_instance_id = @source and a.collection_scope_id = @scope
+              and a.observed_at >= @from and a.observed_at < @to and a.operation = 'access_check' and a.outcome = 'success'
+            order by a.observed_at desc, a.action_id desc limit 1
+            """));
+        report.Add(await ExplainText("MUT_KEYS_SCAN", """
+            select a.subject_sid, a.logon_id, a.server_process_id, a.observed_at, a.action_id
+            from sli_plugin_file_audit.actions a
+            where a.agent_id = @agent and a.source_instance_id = @source and a.collection_scope_id = @scope
+              and a.observed_at >= @to - interval '1 day' and a.observed_at < @to
+              and a.outcome = 'success' and a.operation in ('write','rename','delete','delete_right')
+              and a.object_type is distinct from 'directory' and a.subject_sid is not null
+              and a.logon_id is not null and a.server_process_id is not null
+            """));
 
         async Task<(double Ms, double Blocks, string Plan)> ExplainMassCandidates(int limit, string options)
         {

@@ -157,23 +157,6 @@ public sealed partial class FileAuditReportReader
             return data;
         }
 
-        async Task<List<JsonObject>> ReadAll(string sql, string sourceTab, DateTime winFrom, DateTime winTo,
-            string? path, string? selectedOperation, JsonObject baseOptions, int batchSize)
-        {
-            var list = new List<JsonObject>();
-            var cursor = baseOptions.Copy();
-            cursor.Remove("at");
-            cursor.Remove("id");
-            while (true)
-            {
-                var response = await Query(sql, sourceTab, winFrom, winTo, path, selectedOperation, cursor, batchSize);
-                list.AddRange(Array(response["items"]).OfType<JsonObject>().Select(row => row.Copy()));
-                if (!response.Flag("has_more") || response["after"] is not JsonObject next) return list;
-                cursor["at"] = next["at"]?.DeepClone();
-                cursor["id"] = next["id"]?.DeepClone();
-            }
-        }
-
         async Task<List<JsonObject>> ReadMassCandidates(DateTime winFrom, DateTime winTo, JsonObject baseOptions, int batchSize)
         {
             var list = new List<JsonObject>();
@@ -201,37 +184,42 @@ public sealed partial class FileAuditReportReader
 
         if (tab == "mass-operations")
         {
-            var seenMassIds = new HashSet<string>(StringComparer.Ordinal);
-            var massRows = new List<JsonObject>();
-            var winHi = outerAt?.UtcDateTime ?? to;
-            if (winHi > to) winHi = to;
-            var step = TimeSpan.FromDays(1);
-            var maxStep = TimeSpan.FromDays(31);
-            var overlap = TimeSpan.FromMinutes(10);
-            while (winHi > from)
+            var publishedData = await Query(scopedMassRows ? ScopedMassRowsSql : MassRowsSql, tab, from, to, null, null, options, limit);
+            var published = Array(publishedData["items"]).OfType<JsonObject>().Select(row => row.Copy()).ToList();
+            var candCursor = options.Copy();
+            var denseActions = new List<JsonObject>();
+            var denseSeen = new HashSet<string>(StringComparer.Ordinal);
+            bool candHasMore = false;
+            JsonObject[] massFiltered = [];
+            for (int iteration = 0; iteration < 32; iteration++)
             {
-                var winLo = winHi - step;
-                if (winLo < from) winLo = from;
-                var readHi = winHi + overlap;
-                if (readHi > to) readHi = to;
-                var chunkOptions = options.Copy();
-                chunkOptions.Remove("at");
-                chunkOptions.Remove("id");
-                var denseActions = await ReadMassCandidates(winLo, readHi, chunkOptions, 4096);
+                var response = (await session.QueryAsync(MassCandidatesSql, ct, roots, from, to,
+                    employee, candCursor, 4096))[0]!["data"]!.AsObject();
+                if (response["service_filter_version"]?.GetValue<int>() != 1)
+                    throw new InvalidDataException("file_audit_report_version_invalid");
+                foreach (var item in Array(response["items"]).OfType<JsonObject>())
+                    if (Text(item, "id") is { } id && denseSeen.Add(id))
+                        denseActions.Add(item.Copy());
                 var candidateRows = BuildBurstRows(denseActions, rootPaths);
-                var published = await ReadAll(scopedMassRows ? ScopedMassRowsSql : MassRowsSql, tab, winLo, readHi, null, null, chunkOptions, 200);
-                foreach (var row in MassRows(candidateRows, published, denseActions)
-                    .Where(row => MatchesActivity(row, operation, changes, exactPath, nested)))
-                {
-                    if (Text(row, "id") is { } mid && seenMassIds.Add(mid) && AfterOuter(row))
-                        massRows.Add(row);
-                }
-                if (massRows.Count >= limit + 1 || winLo <= from) break;
-                winHi = winLo;
-                step = step + step > maxStep ? maxStep : step + step;
+                massFiltered = MassRows(candidateRows, published, denseActions)
+                    .Where(row => MatchesActivity(row, operation, changes, exactPath, nested)).ToArray();
+                candHasMore = response.Flag("has_more");
+                if (massFiltered.Count(AfterOuter) >= limit + 1 || !candHasMore) break;
+                if (response["after"] is not JsonObject next) break;
+                string? nextAt = Text(next, "at");
+                string? nextId = Text(next, "id");
+                if (nextAt is null || (nextAt == Text(candCursor, "at") && nextId == Text(candCursor, "id"))) break;
+                candCursor["at"] = nextAt;
+                candCursor["id"] = nextId;
             }
-            var massPage = BurstPage(massRows, options, limit);
-            if (winHi > from && !massPage.Flag("has_more")) massPage["has_more"] = true;
+            var massPage = BurstPage(massFiltered, options, limit);
+            bool massHasMore = massPage.Flag("has_more") || candHasMore || publishedData.Flag("has_more");
+            if (Array(massPage["items"]).Count == 0)
+            {
+                massHasMore = false;
+                massPage["after"] = null;
+            }
+            massPage["has_more"] = massHasMore;
             await ResolveSubjectsAsync(session, context, Array(massPage["items"]), ct);
             return massPage;
         }

@@ -120,55 +120,91 @@ begin
         v_read_lo := case when v_mode = 'checks' then greatest(p_start, v_lo - interval '5 minutes') else v_lo end;
 
         if v_mode = 'checks' then
-            -- Extend continuous access_check chains (gap <= 5 min) so long series are never truncated or split.
+            -- Extend continuous access_check chains (gap <= 5 min) only for (generation, subject_sid, parent_key)
+            -- series candidates that actually touch the slice boundary.
             declare
                 v_edge timestamptz;
+                v_lo_keys jsonb;
+                v_hi_keys jsonb;
             begin
-                while v_read_lo > p_start loop
-                    with roots as materialized (
-                        select distinct agent_id, source_instance_id, collection_scope_id
-                        from jsonb_to_recordset(p_roots) r(agent_id uuid, source_instance_id text, collection_scope_id text)
-                    )
-                    select min(m.observed_at) into v_edge
-                    from roots r
-                    cross join lateral (
-                        select a.observed_at
-                        from sli_plugin_file_audit.actions a
-                        where a.agent_id = r.agent_id
-                          and a.source_instance_id = r.source_instance_id
-                          and a.collection_scope_id = r.collection_scope_id
-                          and a.operation = 'access_check' and a.outcome = 'success'
-                          and (coalesce(p_employee, '') = '' or a.subject_sid = p_employee)
-                          and (v_show_service or a.subject_sid is distinct from 'S-1-5-18')
-                          and a.observed_at >= greatest(p_start, v_read_lo - interval '5 minutes')
-                          and a.observed_at < v_read_lo
-                        order by a.observed_at asc, a.action_id asc
-                        limit 1
-                    ) m;
+                with roots as materialized (
+                    select distinct agent_id, source_instance_id, collection_scope_id
+                    from jsonb_to_recordset(p_roots) r(agent_id uuid, source_instance_id text, collection_scope_id text)
+                )
+                select jsonb_agg(distinct jsonb_build_object(
+                    'agent_id', a.agent_id, 'source_instance_id', a.source_instance_id,
+                    'collection_scope_id', a.collection_scope_id, 'generation', o.generation,
+                    'subject_sid', a.subject_sid,
+                    'parent_key', regexp_replace(lower(replace(a.path, '/', chr(92)) collate pg_catalog.pg_unicode_fast), '[^\\]+$', '')))
+                into v_lo_keys
+                from roots r
+                join sli_plugin_file_audit.actions a
+                  on a.agent_id = r.agent_id and a.source_instance_id = r.source_instance_id
+                 and a.collection_scope_id = r.collection_scope_id
+                 and a.operation = 'access_check' and a.outcome = 'success'
+                 and a.object_type is distinct from 'directory' and a.subject_sid is not null
+                 and (coalesce(p_employee, '') = '' or a.subject_sid = p_employee)
+                 and (v_show_service or a.subject_sid is distinct from 'S-1-5-18')
+                 and a.observed_at >= v_read_lo and a.observed_at < least(p_end, v_read_lo + interval '5 minutes')
+                join sli_plugin_file_audit.action_evidence e on e.action_id = a.action_id and e.role = 'primary'
+                join sli_plugin_file_audit.observations o on o.evidence_key = e.evidence_key and o.generation is not null
+                where regexp_replace(lower(replace(a.path, '/', chr(92)) collate pg_catalog.pg_unicode_fast), '[^\\]+$', '') <> '';
+
+                while v_lo_keys is not null and v_read_lo > p_start loop
+                    select min(a.observed_at) into v_edge
+                    from jsonb_to_recordset(v_lo_keys) k(agent_id uuid, source_instance_id text, collection_scope_id text,
+                        generation text, subject_sid text, parent_key text)
+                    join sli_plugin_file_audit.actions a
+                      on a.agent_id = k.agent_id and a.source_instance_id = k.source_instance_id
+                     and a.collection_scope_id = k.collection_scope_id
+                     and a.operation = 'access_check' and a.outcome = 'success'
+                     and a.object_type is distinct from 'directory' and a.subject_sid = k.subject_sid
+                     and a.observed_at >= greatest(p_start, v_read_lo - interval '5 minutes')
+                     and a.observed_at < v_read_lo
+                     and regexp_replace(lower(replace(a.path, '/', chr(92)) collate pg_catalog.pg_unicode_fast), '[^\\]+$', '') = k.parent_key
+                    join sli_plugin_file_audit.action_evidence e on e.action_id = a.action_id and e.role = 'primary'
+                    join sli_plugin_file_audit.observations o on o.evidence_key = e.evidence_key and o.generation = k.generation;
                     exit when v_edge is null;
                     v_read_lo := greatest(p_start, least(v_edge, v_read_lo - interval '5 minutes'));
                 end loop;
-                while v_read_hi < p_end loop
-                    with roots as materialized (
-                        select distinct agent_id, source_instance_id, collection_scope_id
-                        from jsonb_to_recordset(p_roots) r(agent_id uuid, source_instance_id text, collection_scope_id text)
-                    )
-                    select max(m.observed_at) into v_edge
-                    from roots r
-                    cross join lateral (
-                        select a.observed_at
-                        from sli_plugin_file_audit.actions a
-                        where a.agent_id = r.agent_id
-                          and a.source_instance_id = r.source_instance_id
-                          and a.collection_scope_id = r.collection_scope_id
-                          and a.operation = 'access_check' and a.outcome = 'success'
-                          and (coalesce(p_employee, '') = '' or a.subject_sid = p_employee)
-                          and (v_show_service or a.subject_sid is distinct from 'S-1-5-18')
-                          and a.observed_at >= v_read_hi
-                          and a.observed_at < least(p_end, v_read_hi + interval '5 minutes')
-                        order by a.observed_at desc, a.action_id desc
-                        limit 1
-                    ) m;
+
+                with roots as materialized (
+                    select distinct agent_id, source_instance_id, collection_scope_id
+                    from jsonb_to_recordset(p_roots) r(agent_id uuid, source_instance_id text, collection_scope_id text)
+                )
+                select jsonb_agg(distinct jsonb_build_object(
+                    'agent_id', a.agent_id, 'source_instance_id', a.source_instance_id,
+                    'collection_scope_id', a.collection_scope_id, 'generation', o.generation,
+                    'subject_sid', a.subject_sid,
+                    'parent_key', regexp_replace(lower(replace(a.path, '/', chr(92)) collate pg_catalog.pg_unicode_fast), '[^\\]+$', '')))
+                into v_hi_keys
+                from roots r
+                join sli_plugin_file_audit.actions a
+                  on a.agent_id = r.agent_id and a.source_instance_id = r.source_instance_id
+                 and a.collection_scope_id = r.collection_scope_id
+                 and a.operation = 'access_check' and a.outcome = 'success'
+                 and a.object_type is distinct from 'directory' and a.subject_sid is not null
+                 and (coalesce(p_employee, '') = '' or a.subject_sid = p_employee)
+                 and (v_show_service or a.subject_sid is distinct from 'S-1-5-18')
+                 and a.observed_at >= greatest(p_start, v_read_hi - interval '5 minutes') and a.observed_at < v_read_hi
+                join sli_plugin_file_audit.action_evidence e on e.action_id = a.action_id and e.role = 'primary'
+                join sli_plugin_file_audit.observations o on o.evidence_key = e.evidence_key and o.generation is not null
+                where regexp_replace(lower(replace(a.path, '/', chr(92)) collate pg_catalog.pg_unicode_fast), '[^\\]+$', '') <> '';
+
+                while v_hi_keys is not null and v_read_hi < p_end loop
+                    select max(a.observed_at) into v_edge
+                    from jsonb_to_recordset(v_hi_keys) k(agent_id uuid, source_instance_id text, collection_scope_id text,
+                        generation text, subject_sid text, parent_key text)
+                    join sli_plugin_file_audit.actions a
+                      on a.agent_id = k.agent_id and a.source_instance_id = k.source_instance_id
+                     and a.collection_scope_id = k.collection_scope_id
+                     and a.operation = 'access_check' and a.outcome = 'success'
+                     and a.object_type is distinct from 'directory' and a.subject_sid = k.subject_sid
+                     and a.observed_at >= v_read_hi
+                     and a.observed_at < least(p_end, v_read_hi + interval '5 minutes')
+                     and regexp_replace(lower(replace(a.path, '/', chr(92)) collate pg_catalog.pg_unicode_fast), '[^\\]+$', '') = k.parent_key
+                    join sli_plugin_file_audit.action_evidence e on e.action_id = a.action_id and e.role = 'primary'
+                    join sli_plugin_file_audit.observations o on o.evidence_key = e.evidence_key and o.generation = k.generation;
                     exit when v_edge is null;
                     v_read_hi := least(p_end, greatest(v_edge + interval '1 microsecond', v_read_hi + interval '5 minutes'));
                 end loop;
