@@ -22,6 +22,8 @@ public sealed class FirewallAuditPlanTests : IDisposable
         public bool IsSystem { get; set; } = true;
         public int? CommandLine { get; set; }
         public int Writes { get; private set; }
+        public bool? DomainPolicy { get; set; } = false;
+        public bool? DomainAuditPolicy() => DomainPolicy;
         public string Ownership() => Owner;
         public string CommandLineOwnership() => Owner;
         public Dictionary<string, int> Query(IReadOnlyCollection<string> guids) =>
@@ -58,6 +60,17 @@ public sealed class FirewallAuditPlanTests : IDisposable
             ["windows_audit"]![FirewallAuditPlan.Observation]!.AsObject();
     private static JsonObject Check(JsonObject report, string name) =>
         report["checks"]!.AsArray().Single(item => item!["name"]!.ToString() == name)!.AsObject();
+
+    [Fact]
+    public void Domain_policy_blocks_masks_but_allows_the_channel()
+    {
+        api.DomainPolicy = true;
+        var rule = DcFirewallAudit.Rules;
+        var report = Report(Policy([rule.Name, FirewallAuditPlan.ChannelSetting]));
+        Assert.Equal("managed_by_gpo", Check(report, rule.Name)["state"]!.ToString());
+        Assert.Equal(1, api.Channel);
+        Assert.Equal(1, api.Writes);
+    }
 
     [Fact]
     public void Explicit_choice_adds_only_missing_bits_and_revocation_restores_recorded_values_once()

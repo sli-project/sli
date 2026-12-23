@@ -16,6 +16,7 @@ public interface IWindowsAuditApi
     void SetDomainRootAudit(string domain, string expected, string sddl) => throw new AgentException("agent_domain_audit_unavailable");
     Dictionary<string, int> Query(IReadOnlyCollection<string> guids);
     void Set(IReadOnlyDictionary<string, int> changes);
+    bool? DomainAuditPolicy();
     string Ownership();
     string Ownership(IReadOnlyCollection<string> guids) => Ownership();
     bool IsSystem { get; }
@@ -263,12 +264,10 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             ownership = scopedAudit ? api.Ownership(inspectGuids) : api.Ownership();
             if (scopedAudit || policy.WorkstationAuditReportV1 && ws is not null) policyNames = api.PolicyNames(inspectGuids);
             if (scopedAudit) policyGuids.UnionWith(policyNames.Keys);
-            if (scopedAudit && ownership == "managed_by_gpo" && policyNames.Count > 0)
-            {
-                // Native scope resolution is complete: retain the block on each owned
-                // setting while unrelated subcategories may still be configured.
-                ownership = "ok";
-            }
+            // A domain refresh resets even GUIDs omitted from every audit.csv.
+            var domain = api.DomainAuditPolicy();
+            bool freezeMasks = domain != false;
+            if (freezeMasks) ownership = domain == true ? "managed_by_gpo" : "unknown";
             command = api.CommandLine;
             commandKnown = true;
             var wantCommand = workstationProfile is not null && policy.AdDc is null
@@ -276,11 +275,13 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                 : policy.Control.ManageWindowsAudit && policy.Control.AuditProcessCommandLine
                     && (required.ContainsKey("processes") || profile?.Contains("processes") == true);
             var commandOwner = wantCommand || state["command_line"] is not null ? api.CommandLineOwnership() : "ok";
-            if (!scopedAudit && commandOwner != "ok") ownership = commandOwner;
+            if (!freezeMasks && !scopedAudit && commandOwner != "ok") ownership = commandOwner;
             management = controlled ? "blocked" : "disabled";
-            if (ownership == "ok" && api.IsSystem && !(workstationProfile is not null && ws is not null && policy.Control.State != "active"))
+            bool canManage = api.IsSystem && !(workstationProfile is not null && ws is not null && policy.Control.State != "active");
+            var hadPrevious = saved.Count > 0 || state["command_line"] is not null;
+            var conflict = false;
+            if (canManage && ownership == "ok")
             {
-                var hadPrevious = saved.Count > 0 || state["command_line"] is not null;
                 // The file manager has checked the folder and the original masks. Re-read
                 // under the normal ownership guards and never release a DC group's settings.
                 var release = new HashSet<string>();
@@ -294,7 +295,6 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                 }
                 var changes = new Dictionary<string, int>();
                 var restoring = new List<string>();
-                var conflict = false;
                 foreach (var pair in saved)
                 {
                     if (release.Contains(pair.Key)) continue;
@@ -399,55 +399,59 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                             && (workstationTargets.Length == 0 || needed.ContainsKey(pair.Key)))
                             pair.Value!["phase"] = "confirmed";
                     Save(state);
-                    var savedCommand = state["command_line"] as JsonObject;
-                    if (commandOwner != "ok") management = "blocked";
-                    else if (savedCommand is not null && (savedCommand["phase"]!.GetValue<string>() == "conflict"
-                        || savedCommand["phase"]!.GetValue<string>() == "confirmed" && command != savedCommand["applied"]!.GetValue<int>()
-                        || command != savedCommand["previous"]?.GetValue<int>() && command != savedCommand["applied"]!.GetValue<int>()))
+                }
+            }
+            if (canManage && (ownership == "ok" || freezeMasks))
+            {
+                var savedCommand = state["command_line"] as JsonObject;
+                if (commandOwner != "ok") management = "blocked";
+                else if (savedCommand is not null && (savedCommand["phase"]!.GetValue<string>() == "conflict"
+                    || savedCommand["phase"]!.GetValue<string>() == "confirmed" && command != savedCommand["applied"]!.GetValue<int>()
+                    || command != savedCommand["previous"]?.GetValue<int>() && command != savedCommand["applied"]!.GetValue<int>()))
+                {
+                    savedCommand["phase"] = "conflict";
+                    Save(state);
+                    if (!scopedAudit) ownership = "managed_by_gpo";
+                    management = "blocked";
+                }
+                else
+                {
+                    if (wantCommand && command != 1)
                     {
-                        savedCommand["phase"] = "conflict";
+                        state["command_line"] = new JsonObject { ["previous"] = command, ["applied"] = 1, ["phase"] = "pending" };
                         Save(state);
-                        if (!scopedAudit) ownership = "managed_by_gpo";
-                        management = "blocked";
+                        api.CommandLine = 1;
+                        command = api.CommandLine;
+                        state["command_line"]!["phase"] = command == 1 ? "confirmed" : "conflict";
+                        Save(state);
+                        if (command != 1) throw new AgentException("agent_audit_readback_failed");
                     }
-                    else
+                    else if (!wantCommand && savedCommand is not null)
                     {
-                        if (wantCommand && command != 1)
+                        savedCommand["phase"] = "restoring";
+                        Save(state);
+                        api.CommandLine = savedCommand["previous"]?.GetValue<int>();
+                        command = api.CommandLine;
+                        if (command != savedCommand["previous"]?.GetValue<int>())
                         {
-                            state["command_line"] = new JsonObject { ["previous"] = command, ["applied"] = 1, ["phase"] = "pending" };
-                            Save(state);
-                            api.CommandLine = 1;
-                            command = api.CommandLine;
-                            state["command_line"]!["phase"] = command == 1 ? "confirmed" : "conflict";
-                            Save(state);
-                            if (command != 1) throw new AgentException("agent_audit_readback_failed");
-                        }
-                        else if (!wantCommand && savedCommand is not null)
-                        {
-                            savedCommand["phase"] = "restoring";
-                            Save(state);
-                            api.CommandLine = savedCommand["previous"]?.GetValue<int>();
-                            command = api.CommandLine;
-                            if (command != savedCommand["previous"]?.GetValue<int>())
+                            if (command != savedCommand["applied"]!.GetValue<int>())
                             {
-                                if (command != savedCommand["applied"]!.GetValue<int>())
-                                {
-                                    savedCommand["phase"] = "conflict";
-                                    Save(state);
-                                }
-                                throw new AgentException("agent_audit_readback_failed");
+                                savedCommand["phase"] = "conflict";
+                                Save(state);
                             }
-                            state["command_line"] = null;
-                            Save(state);
+                            throw new AgentException("agent_audit_readback_failed");
                         }
-                        bool blocked = conflict || (workstationProfile is not null
-                            ? policyGuids.Any(needed.ContainsKey)
-                            : !policy.WindowsAuditV2
-                                ? policyGuids.Any(guid => firewallObservations.All(item => item.Guid != guid))
-                                : auditTargets.Any(item => policyGuids.Contains(item.Guid)
-                                    && (actual[item.Guid] & item.Mask) != item.Mask));
-                        management = blocked ? "blocked" : controlled ? "applied" : hadPrevious ? "restored" : "disabled";
+                        state["command_line"] = null;
+                        Save(state);
                     }
+                    bool blocked = conflict || freezeMasks && (saved.Count > 0 && !controlled
+                        || needed.Any(pair => (actual[pair.Key] & pair.Value) != pair.Value)) || (workstationProfile is not null
+                        ? policyGuids.Any(needed.ContainsKey)
+                        : !policy.WindowsAuditV2
+                            ? policyGuids.Any(guid => firewallObservations.All(item => item.Guid != guid))
+                            : auditTargets.Any(item => policyGuids.Contains(item.Guid)
+                                && (actual[item.Guid] & item.Mask) != item.Mask));
+                    management = blocked ? "blocked" : controlled ? "applied" : hadPrevious ? "restored" : "disabled";
                 }
             }
             else if (saved.Count > 0 || state["command_line"] is not null) management = "blocked";
@@ -472,7 +476,9 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
                     if (management == "applied" && spec.Guid == DcFirewallAudit.RejectedConnections.Guid
                         && (mask & spec.Mask) != spec.Mask) management = "blocked";
                     var conflict = saved[spec.Guid]?["phase"]?.ToString() == "conflict";
-                    row["state"] = conflict || policyGuids.Contains(spec.Guid) || ownership == "managed_by_gpo" ? "managed_by_gpo" : !known || ownership == "unknown" ? "unknown" : (mask & spec.Mask) == spec.Mask ? "ok" : "missing";
+                    bool unmet = known && (mask & spec.Mask) != spec.Mask;
+                    row["state"] = conflict || policyGuids.Contains(spec.Guid) || ownership == "managed_by_gpo" && unmet
+                        ? "managed_by_gpo" : !known || ownership == "unknown" ? "unknown" : unmet ? "missing" : "ok";
                     row["detections"] = new JsonArray((spec.Detections ?? []).Select(n => (JsonNode?)JsonValue.Create(n)).ToArray());
                     row["domain_changes"] = spec.DomainChanges;
                     row["enabled_at"] = row["state"]!.ToString() == "ok" ? saved[spec.Guid]?["enabled_at"]?.DeepClone() : null;
@@ -490,7 +496,14 @@ public sealed class WindowsAuditManager(string directory, IDurableFiles files, I
             }
             string[] channels = family.Key == "protection" ? [WorkstationPolicy.Channels[1], WorkstationPolicy.Channels[2], WorkstationPolicy.Channels[3]]
                 : family.Key == "usb" ? [WorkstationPolicy.Channels[4], WorkstationPolicy.Channels[5]] : [];
-            families[family.Key] = new JsonObject { ["state"] = family.Key == "domain_controller" && rows.Any(r => r?["state"]?.ToString() == "managed_by_gpo") ? "managed_by_gpo" : ownership != "ok" && rows.Count != 0 ? ownership : unknown ? "unknown" : missing ? "missing" : "ok",
+            string familyState = unknown ? "unknown" : missing ? "missing" : "ok";
+            if (family.Key == "domain_controller")
+            {
+                if (rows.Any(r => r?["state"]?.ToString() == "managed_by_gpo")) familyState = "managed_by_gpo";
+                else if (rows.Any(r => r?["state"]?.ToString() == "unknown")) familyState = "unknown";
+            }
+            else if (ownership != "ok" && rows.Count != 0) familyState = ownership;
+            families[family.Key] = new JsonObject { ["state"] = familyState,
                 ["required"] = rows, ["non_security_channels"] = new JsonArray(channels.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()) };
         }
         var report = new JsonObject { ["policy_revision"] = policy.Revision, ["management_state"] = management,

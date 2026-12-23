@@ -86,6 +86,11 @@ export const auditPlanLabel = (name: string) => {
   const subcategory = `agents.auditSubcategory.${name}` as MessageKey;
   return Object.hasOwn(ru, key) ? t(key) : Object.hasOwn(ru, subcategory) ? t(subcategory) : name;
 };
+export function auditCheckLabel(name: string, state: string, confirmed?: boolean | null, policyName?: string | null) {
+  if (state === "managed_by_gpo" && confirmed === false && !policyName && name !== "domain_root_sacl"
+    && Object.hasOwn(ru, `agents.auditSubcategory.${name}`)) return t("agents.auditPlan.enableThroughGpo");
+  return auditPlanLabel(state);
+}
 const flagLabel = (value: boolean) => t(value ? "agents.on" : "agents.off");
 const templateSteps = {
   journal: "agents.templates.journal", bind: "agents.templates.bind", privilege: "agents.templates.privilege",
@@ -112,7 +117,7 @@ function TaskObservations({ tasks, current, timeZone }: { tasks?: DcAuditTaskObs
     <summary>{auditPlanLabel(task.group)} · {auditPlanLabel(current ? task.state : "unknown")}</summary>
     <AuditPurpose group={task.group}/>
     <ul className="sli-agent-audit-task-results">{task.checks.map(check => <li key={check.name}>
-      <strong>{auditPlanLabel(check.name)}</strong> · {auditPlanLabel(current ? check.state : "unknown")}{current && check.policy_name ? ` · ${check.policy_name}` : ""}
+      <strong>{auditPlanLabel(check.name)}</strong> · {auditCheckLabel(check.name, current ? check.state : "unknown", check.confirmed, check.policy_name)}{current && check.policy_name ? ` · ${check.policy_name}` : ""}
       {current && typeof check.audit_level === "number" ? <> · {t("agents.auditPlan.ldapLevel", { level: check.audit_level })}</> : null}
       {current && check.confirmed === true && check.state !== "ok" ? <> · {t("agents.auditMatch")}</> : null}
       {current && check.enabled_at ? <> · {t("agents.auditEnabledAt", { time: formatDateTime(check.enabled_at, timeZone, { withYear: false }) })}</> : null}
