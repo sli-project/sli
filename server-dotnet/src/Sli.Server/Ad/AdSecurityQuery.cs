@@ -334,6 +334,41 @@ internal sealed class AdSecurityQuery
                 and old_value !~ '^%%[0-9]+$' and new_value !~ '^%%[0-9]+$'
             {CertificateTemplateChange.Pairs}
             """;
+        string directorySamPairs = request.Export || request.Filters.Text("repeat_mode") != "collapsed" || !selected.Contains(5136)
+            ? "select null::bigint as side_id,null::bigint as main_id where false"
+            : """
+            select side.event_db_id as side_id, min(primary_event.event_db_id) as main_id
+            from candidates side
+            join ad_context_entity_aliases guid_alias
+                on guid_alias.domain_id=side.domain_id
+                and guid_alias.alias_type='object_guid'
+                and guid_alias.normalized_value=lower(btrim(side.op_object_guid::text,chr(123)||chr(125)))
+            join ad_context_entity_aliases sid_alias
+                on sid_alias.domain_id=guid_alias.domain_id
+                and sid_alias.entity_id=guid_alias.entity_id
+                and sid_alias.alias_type='object_sid'
+            join candidates primary_event
+                on primary_event.domain_id=side.domain_id
+                and primary_event.server_id=side.server_id
+                and primary_event.initiator_key=side.initiator_key
+                and primary_event.object_key=upper(sid_alias.normalized_value)
+                and primary_event.time_created_utc between side.time_created_utc - interval '2 seconds'
+                    and side.time_created_utc + interval '2 seconds'
+                and (
+                    (side.object_field='member' and (
+                        side.op_type='%%14674' and primary_event.event_id in (4728,4732,4756)
+                        or side.op_type='%%14675' and primary_event.event_id in (4729,4733,4757)
+                    ))
+                    or (side.object_field='useraccountcontrol' and primary_event.event_id in (4722,4725))
+                )
+            where side.event_id=5136
+              and side.op_object_guid is not null
+              and side.object_field in ('member','useraccountcontrol')
+              and side.initiator_key is not null
+              and side.template_marker is null
+            group by side.event_db_id
+            having count(distinct primary_event.event_db_id)=1
+            """;
         string problemColumns = "", problemJoin = "", auditJoin = "";
         string auditProblem = "null::bigint";
         if (request.ChangeProblemDomains is not { Length: 0 })
@@ -435,6 +470,7 @@ internal sealed class AdSecurityQuery
                     case when event.event_id=5136 then event.fields->>'OperationType' end as op_type
                 {joins} {auditJoin} {scope} and {sourceFilter} and event.day is null and event.id>0
             ), directory_pairs as materialized ({directoryPairs}
+            ), directory_sam_pairs as materialized ({directorySamPairs}
             ), membership_groups as materialized ({membershipGroups}
             ), membership_pairs as materialized (
                 select ids[1] as side_id,ids[2] as main_id from membership_groups where cardinality(ids)=2
@@ -443,6 +479,7 @@ internal sealed class AdSecurityQuery
                 select companion.side_id,coalesce(pair.main_id,companion.main_id) as main_id
                 from companion_records companion left join membership_pairs pair on pair.side_id=companion.main_id
                 union all select side_id,main_id from directory_pairs
+                union all select side_id,main_id from directory_sam_pairs
                 union all select side_id,main_id from membership_pairs
             ), matched_side_ids as materialized (
                 select side_links.side_id
@@ -487,7 +524,7 @@ internal sealed class AdSecurityQuery
                         when 4781 then {NativeValue("account_name_after")}
                         when 4719 then audit_has_value
                         when 4739 then {NativeValue("fields->>'MinPasswordLength'")} or {NativeValue("fields->>'PasswordHistoryLength'")} or {NativeValue("fields->>'LockoutThreshold'")}
-                        when 5136 then template_origin is not null or op_type in ('%%14674','%%14675') or lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber','samaccountname','grouptype','gpoptions','useraccountcontrol')
+                        when 5136 then template_origin is not null or op_type in ('%%14674','%%14675') or lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber','samaccountname','grouptype','gpoptions','useraccountcontrol','member')
                             and {NativeValue("fields->>'AttributeValue'")}
                         else event_id in ({stableOperation},5137,5139,5141)
                             or event_id in (4723,4724)

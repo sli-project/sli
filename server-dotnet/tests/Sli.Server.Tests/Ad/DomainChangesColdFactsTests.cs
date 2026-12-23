@@ -78,8 +78,21 @@ public sealed partial class DomainChangesColdFactsTests
         Assert.Equal(Actor, AdJson.Text(account, "sid"));
         Assert.Equal(512, DomainChangeNames.DisplayText(new string('a', 900))!.Length);
         Assert.Equal("version_number", DomainChangeNames.AttributeKey("versionNumber"));
+        Assert.Equal("members", DomainChangeNames.AttributeKey("member"));
         var audit = AdSecurityHydration.Change(4719, new JsonObject { ["AuditPolicyChanges"] = "%%8449" });
         Assert.Equal("%%8449", AdJson.Text(audit, "observed_value"));
+    }
+
+    [Fact]
+    public void Directory_query_allows_member_attribute_and_declares_sam_pair_collapsing()
+    {
+        var collapsed = AdSecurityQuery.Create(Request(filters: new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed" }));
+        Assert.Contains("'member'", collapsed.SelectSql);
+        Assert.Contains("directory_sam_pairs", collapsed.SelectSql);
+        Assert.Contains("having count(distinct primary_event.event_db_id)=1", collapsed.SelectSql);
+        var exported = AdSecurityQuery.Create(new("security", false, true, 7, Period, 200,
+            new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed" }, null));
+        Assert.Contains("select null::bigint as side_id,null::bigint as main_id where false", exported.SelectSql);
     }
 
     [Fact]
@@ -690,6 +703,7 @@ public sealed partial class DomainChangesColdFactsTests
 
         await CheckTemplatesAsync(db, current, connections, ct);
         await CheckDirectoryObjectsAsync(db, current, ct);
+        await CheckSamDirectoryPairsAsync(db, current, ct);
 
         // Record the S2 admission boundary without weakening it for this reader.
         // A separately numbered migration is required before API-role rollout.
@@ -768,6 +782,37 @@ public sealed partial class DomainChangesColdFactsTests
         Assert.Contains("servicePrincipalName,added", csv);
         Assert.Contains("nTSecurityDescriptor,removed", csv);
         Assert.DoesNotContain(original, csv);
+    }
+
+    private static async Task CheckSamDirectoryPairsAsync(NpgsqlConnection db, AdReportStore store, CancellationToken ct)
+    {
+        var start = EventReadService.ShortBoundary(null).AddDays(-2);
+        const string groupSid = "S-1-5-21-100000001-200000002-300000003-2001";
+        const string groupGuid = "55555555-1111-4222-9000-555555555601";
+        const string memberDn = "CN=example.member,OU=Users,DC=example,DC=test";
+        await AdJson.ReadAsync(db, "insert into entities_v2(id,domain_id,display_name) values(83,7,'Example Group')", ct);
+        await AdJson.ReadAsync(db, "insert into ad_context_entity_aliases values(7,83,'object_sid',$1),(7,83,'object_guid',$2)",
+            ct, groupSid.ToLowerInvariant(), groupGuid);
+        var paired5136 = DirectoryEvent("group", dn: "CN=Example Group,DC=example,DC=test", code: 5136,
+            attribute: "member", value: memberDn, operation: "%%14674", guid: groupGuid, domain: 7, server: 1)
+            with { EventId = 7902, Time = start.UtcDateTime.AddSeconds(11) };
+        var samMethod = """{"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing","$server_id":"1","$origin":{"plugin_id":"sli.windows.ad-dc"},"$principals":{"SubjectUserSid":"S-1-5-21-100000001-200000002-300000003-1001","TargetSid":"S-1-5-21-100000001-200000002-300000003-2001"}}""";
+        var paired4728 = new ShortEventRow(7901, start.UtcDateTime.AddSeconds(10), 4728, "fact", Actor, groupSid, null, "dc01.example.test", 7, samMethod, "{}",
+            new Dictionary<string, string?> { ["MemberSid"] = Member, ["MemberName"] = memberDn });
+        var lone5136 = paired5136 with { EventId = 7903, Time = start.UtcDateTime.AddSeconds(40) };
+        await SeedCompact(db, [paired4728, paired5136, lone5136], ct);
+
+        var request = Request(filters: new JsonObject { ["changes_view"] = "all", ["repeat_mode"] = "collapsed" })
+            with { Period = new AdPeriod(start, start.AddMinutes(1)) };
+        var result = await store.ReadAsync(request, false, ct);
+        var items = result["items"]!.AsArray().OfType<JsonObject>().ToDictionary(row => row.Int("event_db_id"));
+        Assert.True(items.ContainsKey(7901));
+        Assert.False(items.ContainsKey(7902));
+        Assert.Contains(items[7901]["side_events"]!.AsArray(), side => AdJson.Int(side, "event_db_id") == 7902);
+        Assert.True(items.ContainsKey(7903));
+        Assert.Equal("members", items[7903]["change"].Text("attribute_key"));
+        Assert.Equal(memberDn, items[7903]["change"].Text("observed_value"));
+        Assert.True(result["change_columns"]!["value"]!.GetValue<bool>());
     }
 
     private static async Task CreateEventPartitionsAsync(NpgsqlConnection db, DateOnly firstDay, DateOnly lastDay, CancellationToken ct)

@@ -118,6 +118,23 @@ function accountFlags(before: unknown, after: unknown, description: unknown) {
   return names.join(" · ");
 }
 
+function directoryUacFlags(before: unknown, after: unknown): { skip: boolean; text: string } {
+  const parse = (value: unknown) => /^\d{1,10}$/.test(text(value)) ? Number(text(value)) : undefined;
+  const oldMask = parse(before), newMask = parse(after);
+  if (newMask === undefined) return { skip: false, text: "" };
+  if (oldMask !== undefined && oldMask === newMask) return { skip: true, text: "" };
+  const bits = [
+    [0x0002, "disabled", "enabled"],
+    [0x0010, "locked", "unlocked"],
+    [0x0020, "password_not_required", "password_required"],
+    [0x10000, "password_never_expires", "password_expires"],
+  ] as const;
+  const changed = oldMask === undefined ? newMask & 0x10032 : oldMask ^ newMask;
+  const names = bits.filter(([bit]) => changed & bit).map(([bit, set, cleared]) => labels(newMask & bit ? set : cleared));
+  if (changed & ~0x10032 || !names.length) names.push(labels("flags_changed"));
+  return { skip: false, text: names.join(" · ") };
+}
+
 function toChange(row: Row, timeZone: string): Change {
   const event = text(row.event_id);
   const nativeChange = object(row.change);
@@ -187,11 +204,17 @@ function toChange(row: Row, timeZone: string): Change {
   const auditValue = event === "4719" ? [...new Set(auditCodes.map(auditChange).filter(Boolean))].join(" · ") : "";
   if (attributeLabel || kind === "directory_object") {
     const permissions = change.attribute_key === "permissions" || attribute.toLowerCase() === "ntsecuritydescriptor";
+    const isUac = change.attribute_key === "user_account_control" || attribute.toLowerCase() === "useraccountcontrol";
     const operation = directoryOperation(text(change.operation), permissions ? change.permissions : undefined);
     const before = permissions ? "" : displayValue(change.observed_before, timeZone);
     const after = permissions ? "" : displayValue(observedValue, timeZone);
-    const value = before ? `${before} → ${show(after)}` : [operation, after].filter(Boolean).join(" · ");
-    fields.push({ label: attributeLabel || labels("object"), value: value || labels("not_recorded") });
+    const uac = isUac ? directoryUacFlags(change.observed_before, observedValue) : null;
+    if (uac?.skip) {
+      // No-op userAccountControl write (e.g. 512 -> 512): omit redundant number pair.
+    } else {
+      const value = uac?.text || (before ? `${before} → ${show(after)}` : [operation, after].filter(Boolean).join(" · "));
+      fields.push({ label: attributeLabel || labels("object"), value: value || labels("not_recorded") });
+    }
   }
   if (auditValue) fields.push({ label: labels("audit"), value: auditValue });
   const flags = accountFlags(attributes.old_user_account_control, attributes.new_user_account_control, attributes.user_account_control);

@@ -258,7 +258,7 @@ public static class AdSecurity
                 directoryChange["operation"] = row["directory_pair"]?.GetValue<bool>() == true ? "pair"
                     : DomainChangeNames.Operation(fields.Text("OperationType"));
                 if (key is "description" or "display_name" or "user_principal_name" or "version_number"
-                    or "sam_account_name" or "group_type" or "gpo_options" or "user_account_control")
+                    or "sam_account_name" or "group_type" or "gpo_options" or "user_account_control" or "members")
                 {
                     directoryChange["observed_value"] = DomainChangeNames.DisplayText(fields.WindowsText("AttributeValue"));
                     if (row.WindowsText("directory_previous_value") is {} previous)
