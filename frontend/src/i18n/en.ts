@@ -9806,6 +9806,7 @@ export const en: Record<MessageKey, string> = {
   "agents.auditPlan.powershell_script_block": "PowerShell script block logging",
   "agents.auditPlan.ok": "Enabled",
   "agents.auditPlan.missing": "Disabled",
+  "agents.auditPlan.enableThroughGpo": "enabled through Group Policy",
   "agents.auditPlan.managed_by_gpo": "Managed by Group Policy",
   "agents.auditPlan.access_denied": "Access denied",
   "agents.auditPlan.unavailable": "Unavailable",

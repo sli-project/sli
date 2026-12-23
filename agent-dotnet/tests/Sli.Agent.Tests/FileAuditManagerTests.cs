@@ -217,6 +217,17 @@ public sealed class FileAuditManagerTests : IDisposable
         Assert.Equal(1, fileApi.Writes);
     }
 
+    [Fact]
+    public void DomainPolicyPreventsFileMaskWrites()
+    {
+        var audit = AuditForFilePolicy(out var windows);
+        windows.DomainPolicy = true;
+        var manager = new FileAuditManager(_dir, _files, new FakeFileApi(_dir) { Windows = windows });
+        manager.Reconcile(Policy(Request()), audit, Helpers.Now);
+        Assert.True(windows.Reads > 0);
+        Assert.Equal(0, windows.Writes);
+    }
+
     private WindowsAuditManager AuditForFilePolicy(out WindowsAuditTests.Api windowsApi)
     {
         windowsApi = new WindowsAuditTests.Api();
