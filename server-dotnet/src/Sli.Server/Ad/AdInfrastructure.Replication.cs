@@ -57,8 +57,15 @@ internal static partial class AdInfrastructure
                 lastComplete = Date(dc.Entity["observed_at_utc"]);
             var pairs = inbound[host].Where(l => Date(l.Entity["observed_at_utc"]) == latest ||
                     incomplete && (lastComplete is null || Date(l.Entity["observed_at_utc"]) >= lastComplete))
-                .GroupBy(l => Host(l.Attrs.Text("source_dc")))
-                .Where(g => g.Key == "—" || active.ContainsKey(g.Key)).ToArray();
+                .GroupBy(l =>
+                {
+                    var name = Host(l.Attrs.Text("source_dc"));
+                    var invocation = l.Attrs.Text("source_invocation_id")?.Trim();
+                    string? identity = name != "—" ? null : !string.IsNullOrEmpty(invocation)
+                        ? "invocation:" + invocation.ToLowerInvariant() : "entity:" + l.Entity.Int("entity_id");
+                    return (name, identity);
+                })
+                .Where(g => g.Key.identity != null || active.ContainsKey(g.Key.name)).ToArray();
             string destination = ControllerName(dc.Attrs.Text("dns_host_name") ?? dc.Entity.Text("display_name")?.Split('\\').Last());
             if (pairs.Length == 0 && incomplete && (!inbound[host].Any() || off || empty))
                 yield return Pair(dc.Entity, latest, "", destination, [], off, empty, true);
@@ -72,14 +79,14 @@ internal static partial class AdInfrastructure
                         return (l.Attrs, Date(l.Entity["observed_at_utc"]), previous);
                     }).ToArray();
                 var first = partitions[0].Attrs;
-                yield return Pair(dc.Entity, latest, pair.Key == "—" ? "" : ControllerName(first.Text("source_dc")),
-                    ControllerName(first.Text("destination_dc")), partitions, off, empty, incomplete);
+                yield return Pair(dc.Entity, latest, pair.Key.identity != null ? "—" : ControllerName(first.Text("source_dc")),
+                    ControllerName(first.Text("destination_dc")), partitions, off, empty, incomplete, pair.Key.identity);
             }
         }
     }
 
     static JsonObject Pair(JsonObject dc, DateTimeOffset? latest, string source, string destination,
-        (JsonObject Attrs, DateTimeOffset? At, DateTimeOffset? Previous)[] partitions, bool off, bool empty, bool incomplete)
+        (JsonObject Attrs, DateTimeOffset? At, DateTimeOffset? Previous)[] partitions, bool off, bool empty, bool incomplete, string? identity = null)
     {
         static int? Number(JsonNode? n) => int.TryParse(n?.ToString(), out int value) ? value : null;
         var parts = partitions.Select(p =>
@@ -95,7 +102,7 @@ internal static partial class AdInfrastructure
             return new { result, failures, success, context, failed, known, p.At };
         }).OrderBy(p => p.success).ThenBy(p => p.context, StringComparer.OrdinalIgnoreCase).ToArray();
         var failed = parts.Where(p => p.failed).ToArray();
-        bool unconfirmed = incomplete || source == "" || parts.Any(p => !p.known);
+        bool unconfirmed = incomplete || identity != null || source == "" || parts.Any(p => !p.known);
         string qualification = failed.Length > 0 || empty || off && unconfirmed ? "failed" : unconfirmed ? "not_evaluated" : "passed";
         var success = failed.Length > 0 ? failed[0].success : parts.FirstOrDefault(p => p.success != null)?.success;
         var error = failed.FirstOrDefault(p => p.result == 8614) ?? failed.FirstOrDefault(p => p.result is not (null or 0));
@@ -103,7 +110,7 @@ internal static partial class AdInfrastructure
         var fact = empty ? "empty" : off && parts.Length == 0 ? "offline" : success != null ?
             qualification == "failed" ? "since" : "success" : qualification == "failed" ? "never" : "unknown";
         long domain = dc.Int("domain_id");
-        string key = $"{domain}|{source.Split('.')[0]}|{destination.Split('.')[0]}".ToLowerInvariant();
+        string key = $"{domain}|{identity ?? source.Split('.')[0]}|{destination.Split('.')[0]}".ToLowerInvariant();
         var digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key)));
         var row = Obj(new
         {

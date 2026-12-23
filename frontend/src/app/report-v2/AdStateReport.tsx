@@ -1,3 +1,4 @@
+import { replicationFact, stamp } from "./replicationFact";
 import { Select } from "../../design-system/Select";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -102,21 +103,9 @@ function valueText(item: Row): string {
 const detailCopy = (key: string, params?: Record<string, string>) =>
   t(`reports.v2.ad.infrastructure.controls.${key}` as MessageKey, params);
 
-function stamp(value: unknown, zone: string) {
-  const at = text(value);
-  if (!at || !Number.isFinite(Date.parse(at))) return EMPTY_VALUE;
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: zone === "browser" ? undefined : zone, day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-  }).formatToParts(new Date(at));
-  const part = (key: string) => parts.find((p) => p.type === key)?.value;
-  return `${part("day")}.${part("month")}, ${part("hour")}:${part("minute")}`;
-}
-
 function factText(row: Row, zone: string) {
   if (row.control_id !== "replication.pair") return valueText(row);
-  const time = stamp(row.last_success_utc, zone);
-  if (row.actual_value === "since") return detailCopy("replication.pair.fact.since", { time });
-  return row.actual_value === "success" ? time : text(row.actual_text) ?? EMPTY_VALUE;
+  return replicationFact(row.actual_value, row.last_success_utc, text(row.actual_text), zone);
 }
 
 function Fact({ row }: { row: Row }) {

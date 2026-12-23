@@ -35,6 +35,66 @@ public sealed class AdStatePairTests
     static List<JsonObject> Pairs(params JsonObject[] data) => AdInfrastructure.Compose(data, new() { ["view"] = "replication" });
 
     [Theory]
+    [InlineData("passed")]
+    [InlineData("failed")]
+    public void Absent_controller_preserves_facts_until_seen_again(string services)
+    {
+        var dc = Entity(1, "ad_computer", "DC01", new
+        {
+            infrastructure_role = "domain_controller", services_state = services, dns_state = "passed",
+            sysvol_state = "passed", netlogon_state = "passed", advertising_state = "passed",
+            connectivity_state = "passed", replication_state = "single_controller", spooler_state = "stopped",
+            dc_patch = new { build = 20348, ubr = 9999 }
+        }, 1);
+        dc["spooler_state_at"] = Iso(At.AddHours(-2));
+        dc["dc_patch_checked_at"] = Iso(At.AddHours(-3));
+        List<JsonObject> Read() => AdInfrastructure.Compose([dc], new(), history: new Dictionary<(long,string,string), JsonObject>());
+        var absent = Read();
+        Assert.Equal(services, Assert.Single(absent, r => r.Text("control_id") == "dc.services").Text("actual_value"));
+        dc["observed_at_utc"] = Iso(At);
+        foreach (var current in Read())
+        {
+            var row = Assert.Single(absent, r => r.Text("row_id") == current.Text("row_id"));
+            Assert.Equal(current.Text("actual_value"), row.Text("actual_value"));
+            var failed = services == "failed" && row.Text("control_id") == "dc.services";
+            Assert.Equal((row.Text("control_id"), failed ? "failed" : "passed"), (current.Text("control_id"), current.Text("qualification")));
+            Assert.Equal(failed ? "failed" : "not_evaluated", row.Text("qualification"));
+            var time = At.AddHours(row.Text("control_id") switch { "dc.spooler" => -2, "dc.security_updates" => -3, _ => -1 });
+            Assert.Equal(time, row.Time("observed_at_utc"));
+            Assert.Equal(time, row.Time("previous_at_utc"));
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Unnamed_sources_keep_separate_errors_and_stable_ids(bool invocation, bool sameContext)
+    {
+        JsonObject Source(int id, string source, int context, int result) => Entity(id, "replication_link", "link", new
+        {
+            source_dc = "", source_invocation_id = invocation ? source : null, destination_dc = "DC01",
+            naming_context = $"DC=zone{context},DC=example,DC=test", last_replication_result = result,
+            consecutive_failure_count = 0, last_replication_success_utc = Iso(At.AddHours(-1))
+        });
+        var links = new List<JsonObject> { Source(3, "a", 1, 8524), Source(4, "b", sameContext ? 1 : 2, 0) };
+        if (invocation) links.Add(Source(5, "a", 3, 0));
+        var rows = Pairs([Dc(1), Dc(2), .. links]);
+        var failed = Assert.Single(rows, r => r.Text("qualification") == "failed");
+        var other = Assert.Single(rows, r => r.Text("qualification") == "not_evaluated");
+        Assert.Null(other["error_code"]);
+        Assert.Equal(invocation ? 2 : 1, failed["partitions"]!.AsArray().Count);
+        Assert.NotEqual(failed.Text("row_id"), other.Text("row_id"));
+        links.Reverse();
+        var again = Pairs([Dc(1), Dc(2), .. links]);
+        Assert.All(rows, row =>
+        {
+            Assert.Equal("— → DC01", row.Text("entity_name"));
+            Assert.Equal(row.Text("row_id"), Assert.Single(again, r => r.Text("qualification") == row.Text("qualification")).Text("row_id"));
+        });
+    }
+
+    [Theory]
     [InlineData(8524, "DNS", "nltest")]
     [InlineData(1722, "по сети", "135")]
     [InlineData(8614, "удалённых объектов", "Не запускайте")]

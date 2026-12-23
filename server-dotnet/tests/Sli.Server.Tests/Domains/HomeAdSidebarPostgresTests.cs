@@ -77,6 +77,42 @@ public sealed partial class HomeSummaryEndpointTests
 
         await AssertParityAsync("ok", 4, 4, null);
         await PostCollectionPostgres.Sql(owner, """
+            update ad_context_entity_versions set attributes_json=attributes_json ||
+                '{"identity":{"object_guid":"10000000-0000-4000-8000-000000000712"}}'::jsonb
+            where source_run_id='10000000-0000-4000-8000-000000000711';
+            insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status,scope_json)
+            values('10000000-0000-4000-8000-000000000713','sli.ad','1',1,'full',now(),sha256('missing-dc'::bytea),'completed',
+                '{"dc_enumeration_complete":true,"expected_dc_ids":["10000000-0000-4000-8000-000000000712"]}');
+            insert into ad_context_sections(run_id,section_name,status,record_count)
+            values('10000000-0000-4000-8000-000000000713','domain_health','complete',0);
+            """, ct);
+        async Task<JsonObject> Connectivity()
+        {
+            var controls = await HomeDirectoryControls.Read(store, permitted, [1], query, new(), ct);
+            return Assert.Single(controls["items"]!.AsArray().OfType<JsonObject>(),
+                row => HomeJson.Text(row, "control_id") == "dc.connectivity");
+        }
+        foreach (var complete in new[] { true, false })
+        {
+            if (!complete)
+                await PostCollectionPostgres.Sql(owner, """
+                    update ad_context_runs set scope_json=jsonb_set(scope_json,'{dc_enumeration_complete}','false')
+                    where run_id='10000000-0000-4000-8000-000000000713';
+                    """, ct);
+            var missing = await Connectivity();
+            Assert.Equal("not_evaluated", HomeJson.Text(missing, "qualification"));
+            Assert.Equal("passed", HomeJson.Text(missing, "actual_value"));
+            Assert.NotNull(missing["previous_at_utc"]);
+            await AssertParityAsync("ok", 4, 4, null);
+        }
+        await PostCollectionPostgres.Sql(owner, """
+            update ad_context_entity_versions v set last_observed_at_utc=r.observed_at_utc, source_run_id=r.run_id
+            from ad_context_runs r where r.run_id='10000000-0000-4000-8000-000000000713'
+                and v.source_run_id='10000000-0000-4000-8000-000000000711';
+            update ad_context_sections set record_count=1 where run_id='10000000-0000-4000-8000-000000000713';
+            """, ct);
+        Assert.Equal("passed", HomeJson.Text(await Connectivity(), "qualification"));
+        await PostCollectionPostgres.Sql(owner, """
             update ad_context_runs set observed_at_utc=now()-interval '25 hours'
             where run_id='10000000-0000-4000-8000-000000000711'
             """, ct);
@@ -94,7 +130,7 @@ public sealed partial class HomeSummaryEndpointTests
         await PostCollectionPostgres.Sql(owner, """
             update ad_context_entity_versions set attributes_json=
                 '{"attributes":{"infrastructure_role":"domain_controller","dns_state":"passed"}}'
-            where source_run_id='10000000-0000-4000-8000-000000000711'
+            where source_run_id='10000000-0000-4000-8000-000000000713'
             """, ct);
         await AssertParityAsync("partial", 0, null, null);
         await PostCollectionPostgres.Sql(owner, """

@@ -337,6 +337,12 @@ internal static partial class AdInfrastructure
                     row["previous_at_utc"] = previous["previous_at_utc"]?.DeepClone();
                     row["observed_at_utc"] = previous["previous_at_utc"]?.DeepClone();
                 }
+                if (kind == "domain_controller" && Older(entity) && qualification is "passed" or "failed")
+                {
+                    row["observed_at_utc"] ??= entity["observed_at_utc"]?.DeepClone();
+                    row["previous_at_utc"] = row["observed_at_utc"]?.DeepClone();
+                    if (qualification == "passed") qualification = "not_evaluated";
+                }
                 SetObservedValue(row, actual);
                 row["qualification"] = qualification; row["authority_text"] = template.Text("authority") switch { "collector_diagnostic" => "Проверка контроллера", "report_rule_v1" => "Правило отчёта", "cis" or "microsoft" => row["basis"].Text("title"), _ => "Политика организации не задана" };
                 var context=new JsonObject();foreach(var node in Metadata["_CONTROL_CONTEXT_FIELDS"]?[kind] as JsonArray??[]){string key=node!.ToString();if(attrs[key] is not null)context[key]=attrs[key]!.DeepClone();}row["object_context"]=context;
