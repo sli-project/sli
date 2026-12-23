@@ -1,3 +1,4 @@
+import { smtpFailure } from "./channel-test";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { Button, DataTable, SeverityBadge, StateView, useOverlays, type TableColumn } from "../../design-system";
@@ -89,13 +90,13 @@ export function NotificationRules({ onRefresh, onTemplates, ...directory }: Dire
   if (!compact) columns.push(
     { key: "repeats", label: t("notify.repeats"), render: ({ options }) => repeats(options, directory) },
     { key: "last", label: t("notify.lastFired"), minWidth: "150px", render: item => item.fired_at && item.problem_title
-      ? `${formatDateTime(item.fired_at, timeZone, { withYear: false })} · ${item.problem_title}` : "—" },
+      ? <>{item.smtp_failure_code && item.smtp_failure_at && <strong>{t("reports.v2.notifications.deliveries.columns.channel.labels.smtp")} · {smtpFailure(item.smtp_failure_code)} · </strong>}
+        {`${formatDateTime(item.fired_at, timeZone, { withYear: false })} · ${item.problem_title}`}</> : "—" },
   );
   for (const column of columns) {
     if (column.key === "on" || !column.render) continue;
     const renderCell = column.render;
-    column.render = item => <div className={item.options.enabled ? undefined : "sli-ds-muted"}
-      style={{ paddingBlock: "var(--sli-space-2)" }}>{renderCell(item)}</div>;
+    column.render = item => <div className={item.options.enabled ? undefined : "sli-ds-muted"}>{renderCell(item)}</div>;
   }
   const rules = list.data?.items ?? [];
   const rows = rules.filter(item => ruleName(item).toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));

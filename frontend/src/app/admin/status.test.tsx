@@ -1422,3 +1422,44 @@ it("shows reported policy names, legacy detections and other causes", async () =
   expect(within(panel).getAllByRole("listitem")).toHaveLength(1);
   expect(panel.textContent).not.toContain("synthetic-private-id");
 });
+
+it.each(["en", "ru"] as const)("shows current SMTP refusal in service and summary until mail recovers (%s)", async locale => {
+  setLocale(locale);
+  const data = notifications(true);
+  data.can_configure = false;
+  const mail = { ...data.channels[0], kind: "smtp" as const, state: "configured", smtp_failure_code: "smtp_auth_failed",
+    smtp_failure_at: "2026-11-14T01:00:00Z", last_result_code: "subscription_changed" };
+  data.channels = [mail, { ...data.channels[0], last_accepted_at: "2026-11-14T02:30:00Z" }];
+  vi.mocked(api.notificationWorkspace).mockResolvedValue(data);
+  const view = renderPage();
+  const reason = t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_auth_failed");
+  const row = (await screen.findByText(t("systemStatus.service.notifications"))).closest("tr")!;
+  await waitFor(() => expect(row.textContent).toContain(reason));
+  expect(screen.getByText("0 / 1")).toBeTruthy();
+  expect(api.smtpSetupStatus).not.toHaveBeenCalled();
+  view.unmount();
+  mail.last_accepted_at = "2026-11-14T03:00:00Z";
+  renderPage();
+  expect(await screen.findByText("1 / 1")).toBeTruthy();
+  expect(screen.getByText(t("systemStatus.service.notifications")).closest("tr")!.textContent).toContain(t("systemStatus.service.running"));
+});
+
+it("keeps the delivery service unconfirmed when the workspace is inaccessible", async () => {
+  vi.mocked(api.notificationWorkspace).mockRejectedValue(new Error("denied"));
+  renderPage();
+  const row = (await screen.findByText(t("systemStatus.service.notifications"))).closest("tr")!;
+  expect(row.textContent).toContain(t("systemStatus.service.check"));
+  expect(api.smtpSetupStatus).not.toHaveBeenCalled();
+});
+
+it("preserves a worker failure over an SMTP refusal", async () => {
+  const data = notifications(true);
+  data.channels[0] = { ...data.channels[0], kind: "smtp", state: "configured",
+    smtp_failure_code: "smtp_rejected", smtp_failure_at: "2026-11-14T01:00:00Z" };
+  vi.mocked(api.notificationWorkspace).mockResolvedValue(data);
+  vi.mocked(api.operationsWorkers).mockResolvedValue({ workers: { ...operations.workers,
+    items: [{ ...operations.workers.items[0], state: "failed", status: "failed" }] } });
+  renderPage();
+  const row = (await screen.findByText(t("systemStatus.service.notifications"))).closest("tr")!;
+  expect(row.textContent).toContain(t("systemStatus.service.failed"));
+});

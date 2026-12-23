@@ -92,12 +92,12 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         ) accepted on true
         left join lateral (
             select a.finished_at from notification_outbox j join notification_attempts a on a.job_id=j.id
-            where j.channel=c.kind and a.result_code=c.kind || '_not_configured' and a.finished_at >= c.updated_at
+            where j.channel=c.kind and a.state not in ('cancelled','dry_run') and a.result_code=c.kind || '_not_configured' and a.finished_at >= c.updated_at
             order by a.finished_at desc limit 1
         ) failed on true
         left join lateral (
             select a.result_code,a.finished_at from notification_outbox j join notification_attempts a on a.job_id=j.id
-            where j.channel=c.kind
+            where j.channel=c.kind and a.state not in ('cancelled','dry_run')
             order by a.finished_at desc,a.job_id desc,a.attempt desc limit 1
         ) attempted on true
         """;
@@ -125,7 +125,7 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
     }
     private static JsonObject StampRow(JsonObject row)
     {
-        foreach (string key in new[] { "created_at", "updated_at", "available_at", "last_accepted_at", "last_attempt_at", "previous_login_at", "first_at" })
+        foreach (string key in new[] { "created_at", "updated_at", "available_at", "last_accepted_at", "last_attempt_at", "smtp_failure_at", "previous_login_at", "first_at" })
         {
             if (row[key] is JsonValue value && value.TryGetValue<string>(out var raw) && DateTimeOffset.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var time))
             {
@@ -477,15 +477,16 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         string where = "created_at>=clock_timestamp()-(@days * interval '1 day')";
         if (query.Channel is not null) where += " and channel=@channel";
         if (query.Finding is not null) where += " and object_kind='semantic_finding' and public.notification_finding_object(object_id)=@finding";
-        var counts = (await Rows(db, null, """
-            select count(*) as total,count(*) filter(where state='accepted') as accepted,
-              count(*) filter(where state in ('failed','blocked','delivery_unknown')) as errors,
-              count(*) filter(where state in ('pending','sending','retry')) as waiting,
-              count(*) filter(where state in ('dry_run','cancelled')) as other,
+        var buckets = NotificationWorkspaceQuery.States;
+        var counts = (await Rows(db, null, $"""
+            select count(*) as total,count(*) filter(where {buckets["accepted"]}) as accepted,
+              count(*) filter(where {buckets["errors"]}) as errors,
+              count(*) filter(where {buckets["waiting"]}) as waiting,
+              count(*) filter(where {buckets["other"]}) as other,
               case when @since::timestamptz is null then null else count(*) filter(where created_at>@since::timestamptz) end as new_count
             from notification_outbox where
             """ + " " + where, ct, parameters.ToArray()))[0]!.DeepClone().AsObject();
-        if (query.Status is not null) { where += " and state=any(@states)"; parameters.Add(("states", NotificationWorkspaceQuery.States[query.Status])); }
+        if (query.Status is not null) where += " and " + buckets[query.Status];
         const string pageOrder = " order by created_at desc,id desc limit 101";
         string before = "";
         if (query.Before is not null)
@@ -495,6 +496,7 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         string fields = JobFields + $",object_kind,object_severity,available_at,to_jsonb({source})->'severity_raised' as severity_raised";
         fields += $",to_jsonb({source})->>'rule_name' as rule_name,to_jsonb({source})->>'rule_stage' as rule_stage";
         fields += $",exists(select 1 from notification_subscriptions s where s.id=(to_jsonb({source})->>'rule_id')::uuid) as migrated";
+        fields += $",(select a.finished_at from notification_attempts a where a.job_id={source}.id and a.state not in ('cancelled','dry_run') order by a.attempt desc limit 1) as last_attempt_at";
         if (query.ShowSystemStatus) fields += $",to_jsonb({source})->'system_status' as system_status";
         string pageSql = "select " + fields + "," + finding + " as finding_id from notification_outbox where " + where + before;
         if (query.Collapse || query.GroupId is not null)
@@ -545,7 +547,14 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         }
         if (problems is not null) await AttachProblemTitles(db, items, problems, language, ct);
         foreach (var item in items.OfType<JsonObject>()) item.Remove("severity_raised");
-        var channels = await Rows(db, null, ChannelStatus + " order by c.kind", ct);
+        var channels = await Rows(db, null, "select c.*, refusal.* from (" + ChannelStatus + """
+            ) c left join lateral (
+                select a.result_code as smtp_failure_code,a.finished_at as smtp_failure_at
+                from notification_outbox j join notification_attempts a on a.job_id=j.id
+                where c.kind='smtp' and j.channel='smtp' and a.state in ('retry','failed','blocked','delivery_unknown')
+                order by a.finished_at desc,a.job_id desc,a.attempt desc limit 1
+            ) refusal on true order by c.kind
+            """, ct);
         return new JsonObject { ["channels"] = channels, ["subscriptions"] = await SubscriptionsAsync(ct), ["counts"] = counts,
             ["items"] = items, ["has_more"] = more, ["next_cursor"] = more ? query.Cursor(items[^1]!.AsObject()) : null,
             ["previous_login_at"] = since, ["can_configure"] = configure };
