@@ -252,6 +252,64 @@ public sealed class AgentDcAuditPlanIntegrationTests
             AgentDcAuditPlanService.Plan(config, [], empty, none, removed: ["powershell"], track: true));
     }
 
+    [Theory]
+    [InlineData(25)]
+    [InlineData(0)]
+    public void Removal_preview_matches_policy(int threshold)
+    {
+        var (config, _) = BeforeJournal([]);
+        var empty = JsonSerializer.SerializeToElement(Array.Empty<string>());
+        var none = JsonSerializer.SerializeToElement<object?>(null);
+        foreach (var group in DcAuditPlan.Groups.Keys)
+        {
+            var flags = new JsonObject();
+            if (group == DcAuditPlan.Adws)
+            {
+                flags[DcAuditPlan.AdwsConsent] = true;
+                flags[AgentDcAuditPlanService.AdwsThreshold] = threshold;
+            }
+            if (group == "processes") flags["audit_process_command_line"] = true;
+            if (group == "powershell")
+            {
+                flags["audit_powershell_script_block"] = true;
+                flags["audit_powershell_modules"] = true;
+            }
+            if (group is "directory_changes" or "group_policy")
+            {
+                flags["manage_domain_root_sacl"] = true;
+                flags["audit_gpo_children_sacl"] = true;
+            }
+            if (group == "directory_changes") flags["audit_replication_rights_sacl"] = true;
+            if (group == DcAuditPlan.DpapiBackupKey) flags[DcAuditPlan.BackupKeyConsent] = true;
+            if (group == DcAuditPlan.CertificateTemplates) flags[DcAuditPlan.TemplateConsent] = true;
+            foreach (var (name, consent) in DcAuthSmbSettings.Consents)
+                if (consent.Group == group) flags[name] = true;
+            bool managed = !DcAuditPlan.IsCollectionOnly(group);
+            if (managed && DcAuditPlan.Channels([group]).Any(DcAuditPlan.CanEnableWindowsChannel))
+                flags["audit_event_channels"] = true;
+            var add = AgentDcAuditPlanService.Plan(config, [], JsonSerializer.SerializeToElement(new[] { group }),
+                managed ? JsonSerializer.SerializeToElement(flags) : none, track: true);
+            var off = AgentDcAuditPlanService.Plan(add.Config ?? config, add.Policy, empty, none, removed: [group], track: true);
+            var preview = off.Windows;
+            foreach (var (key, value) in off.Policy)
+            {
+                if (key is AgentDcAuditPlanService.JournalKey or AgentDcAuditConsent.RegistrationKey) continue;
+                var after = key switch
+                {
+                    "dc_audit_groups" => preview["audit_groups_after"],
+                    "dc_audit_managed_event_channels" => preview["event_channels_after"],
+                    AgentDcAuditPlanService.AdwsThreshold => preview[key],
+                    _ => preview["flags"]!.AsArray().Single(flag => flag!["name"]!.ToString() == key)!["after"],
+                };
+                Assert.True(JsonNode.DeepEquals(value, after), $"{group}: {key} expected {value}, preview {after}");
+            }
+            if (group != DcAuditPlan.Adws) continue;
+            Assert.False(off.Policy[DcAuditPlan.AdwsConsent]!.GetValue<bool>());
+            if (threshold == 0) Assert.False(preview.ContainsKey(AgentDcAuditPlanService.AdwsThreshold));
+            else Assert.Equal(0, preview[AgentDcAuditPlanService.AdwsThreshold]!.GetValue<int>());
+        }
+    }
+
     public static TheoryData<string, bool> CollectionCases()
     {
         var cases = new TheoryData<string, bool>();

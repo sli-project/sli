@@ -34,8 +34,7 @@ public sealed class NpsWindowsAudit(string stateDirectory, IDurableFiles files, 
                     throw new AgentException("agent_audit_state_invalid");
                 journal = saved;
             }
-            service = serviceState();
-            if (service is not ("running" or "stopped" or "missing" or "unknown")) service = "unknown";
+            service = ReadService();
             if (observe || journal?["phase"]?.ToString() is not (null or "restored")) ReconcileMask();
         }
         catch (UnauthorizedAccessException) { state = "access_denied"; }
@@ -48,6 +47,11 @@ public sealed class NpsWindowsAudit(string stateDirectory, IDurableFiles files, 
             ["enabled_at"] = state == "ok" && journal?["phase"]?.ToString() == "confirmed" ? journal["enabled_at"]?.DeepClone() : null,
         };
 
+        string ReadService()
+        {
+            var value = serviceState();
+            return value is "running" or "stopped" or "missing" ? value : "unknown";
+        }
         void Save() => files.WriteAtomic(path, CanonicalJson.ToBytes(journal!));
         int Read() => api.Query(Scope).TryGetValue(Subcategory, out int value) && value is >= 0 and <= RequiredMask
             ? value : throw new AgentException("agent_audit_readback_failed");
@@ -93,14 +97,38 @@ public sealed class NpsWindowsAudit(string stateDirectory, IDurableFiles files, 
                 var expected = mask;
                 mask = Read();
                 if (!CanChangeMask() || mask != expected) return;
+                var before = journal?.DeepClone().AsObject();
                 if (starting) journal = new JsonObject { ["previous"] = mask, ["enabled_at"] = null };
                 journal!["phase"] = manage ? "pending" : "restoring";
                 Save();
+                bool ready = false;
+                try
+                {
+                    bool wasRunning = service == "running";
+                    service = ReadService();
+                    mask = Read();
+                    if (!CanChangeMask()) return;
+                    if (mask != expected || (manage || wasRunning) && service != "running")
+                    {
+                        state = mask == RequiredMask ? "ok" : "missing";
+                        return;
+                    }
+                    ready = true;
+                }
+                finally
+                {
+                    if (!ready)
+                    {
+                        journal = before;
+                        if (journal is null) files.Delete(path);
+                        else Save();
+                    }
+                }
                 api.Set(new Dictionary<string, int> { [Subcategory] = target });
                 mask = Read();
                 if (mask != target || api.DomainAuditPolicy() != false || api.Ownership(Scope) != "ok")
                 {
-                    journal["phase"] = "conflict";
+                    journal!["phase"] = "conflict";
                     Save();
                     state = "conflict";
                     return;

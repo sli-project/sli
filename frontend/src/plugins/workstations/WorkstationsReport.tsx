@@ -492,7 +492,9 @@ export function WorkstationsReport({
           <span className="sli-ws-posture-strip">
             {POSTURE_GLYPHS.map((g) => {
               const tone = postureGlyphTone(g.key, p);
-              const stateText = t(`workstations.flagship.fleet.posture_state_${tone}` as Parameters<typeof t>[0]);
+              const stateText = g.key === "firewall" && p.fw === "unknown"
+                ? t("workstations.flagship.drawer.state_unknown")
+                : t(`workstations.flagship.fleet.posture_state_${tone}` as Parameters<typeof t>[0]);
               return (
                 <span
                   key={g.key}

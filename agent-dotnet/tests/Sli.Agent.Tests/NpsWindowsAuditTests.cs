@@ -36,6 +36,53 @@ public sealed class NpsWindowsAuditTests : IDisposable
         Assert.Equal(3, Assert.Single(_native.Writes));
     }
 
+    [Theory]
+    [InlineData(true, "mask", "missing")]
+    [InlineData(false, "mask", "missing")]
+    [InlineData(true, "domain", "managed_by_gpo")]
+    [InlineData(false, "domain", "ok")]
+    [InlineData(true, "owner", "unknown")]
+    [InlineData(false, "owner", "unknown")]
+    [InlineData(true, "service", "missing")]
+    [InlineData(false, "service", "ok")]
+    public void Change_during_journal_save_cancels_write_and_preserves_retry(bool manage, string change, string expected)
+    {
+        _native.Mask = 1;
+        if (!manage) Run(true, true);
+        _native.Writes.Clear();
+        var path = Path.Combine(_directory, $"nps-audit-{_registration:D}.json");
+        var files = new FaultyFiles(new PhysicalDurableFiles());
+        var before = files.ReadAll(path);
+        string service = "running";
+        files.FailWrite = _ =>
+        {
+            files.FailWrite = null;
+            switch (change)
+            {
+                case "mask": _native.Mask = 2; break;
+                case "domain": _native.DomainPolicy = true; break;
+                case "owner": _native.Owner = "unknown"; break;
+                case "service": service = "stopped"; break;
+            }
+            return false;
+        };
+        var report = new NpsWindowsAudit(_directory, files, _native, () => service)
+            .Reconcile(_registration, true, manage, Helpers.Now)!;
+        Assert.Empty(_native.Writes);
+        Assert.Equal(before, files.ReadAll(path));
+        Assert.Equal(expected, report["state"]!.ToString());
+        Assert.Equal(service, report["service"]!.ToString());
+        Assert.Equal(_native.Mask, report["actual_mask"]!.GetValue<int>());
+
+        _native.DomainPolicy = false;
+        _native.Owner = "ok";
+        if (!manage) _native.Mask = 3;
+        var retry = Run(true, manage)!;
+        Assert.Equal(manage ? "ok" : "restored", retry["state"]!.ToString());
+        Assert.Equal(manage ? 3 : 1, Assert.Single(_native.Writes));
+        Assert.Equal(manage && change == "mask" ? 2 : 1, retry["original_mask"]!.GetValue<int>());
+    }
+
     [Fact]
     public void Unlisted_enabled_mask_retains_its_timestamp_under_domain_policy()
     {

@@ -71,6 +71,7 @@ public sealed partial class HomeSummaryEndpointTests
             Assert.Equal(failures, (int?)failedView["filtered_count"]);
             Assert.Equal(failures > 0 || state != "ok" ? state : "empty", HomeJson.Text(failedView, "state"));
             var result = await HomeAsync(permitted);
+            Assert.Equal(badge.HasValue ? overview["items"]!.AsArray().Count : (int?)null, (int?)result["ad_total"]);
             Assert.Equal(badge, (int?)result["ad_failures"]);
             Assert.Equal(badgeState, HomeJson.Text(result, "ad_failures_state"));
         }
@@ -112,18 +113,33 @@ public sealed partial class HomeSummaryEndpointTests
             update ad_context_sections set record_count=1 where run_id='10000000-0000-4000-8000-000000000713';
             """, ct);
         Assert.Equal("passed", HomeJson.Text(await Connectivity(), "qualification"));
+        // Reuse the same synthetic health fixture for a second DC to exceed the five-item preview.
+        await PostCollectionPostgres.Sql(owner, """
+            insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+            select entity_type_id,'home-sidebar-dc2','Synthetic DC 2',1,sha256('home-sidebar-dc2'::bytea)
+            from entities_v2 where natural_key='home-sidebar-dc';
+            insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,last_observed_at_utc,
+                content_sha256,attributes_json,source_run_id)
+            select e.id,v.source_section,v.valid_from_utc,v.last_observed_at_utc,e.source_core_sha256,
+                jsonb_set(v.attributes_json,'{identity,object_guid}','"10000000-0000-4000-8000-000000000716"'),v.source_run_id
+            from entities_v2 e cross join ad_context_entity_versions v
+            where e.natural_key='home-sidebar-dc2' and v.source_run_id='10000000-0000-4000-8000-000000000713';
+            update ad_context_sections set record_count=2
+            where run_id='10000000-0000-4000-8000-000000000713' and section_name='domain_health';
+            """, ct);
+        await AssertParityAsync("ok", 8, 8, null);
         await PostCollectionPostgres.Sql(owner, """
             update ad_context_runs set observed_at_utc=now()-interval '25 hours'
             where run_id='10000000-0000-4000-8000-000000000711'
             """, ct);
-        await AssertParityAsync("stale", 4, 4, "stale");
+        await AssertParityAsync("stale", 8, 8, "stale");
         await PostCollectionPostgres.Sql(owner, """
             update ad_context_runs set observed_at_utc=now()-interval '1 hour'
             where run_id='10000000-0000-4000-8000-000000000711';
             update ad_context_sections set status='partial'
             where run_id='10000000-0000-4000-8000-000000000711' and section_name='domain_posture'
             """, ct);
-        await AssertParityAsync("partial", 4, 4, "partial");
+        await AssertParityAsync("partial", 8, 8, "partial");
 
         var denied = await Assert.ThrowsAsync<HomeQueryException>(() => HomeAsync(Report("ad.infrastructure", ids: [2])));
         Assert.Equal("domain_scope_denied", denied.Message);

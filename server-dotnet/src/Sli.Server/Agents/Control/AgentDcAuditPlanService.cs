@@ -533,7 +533,8 @@ internal sealed class AgentDcAuditPlanService(AgentModuleAssignmentService assig
                 name = need.Name, success = (need.Mask & 1) != 0, failure = (need.Mask & 2) != 0,
             }).ToArray(),
         })!.AsObject();
-        if (adws) preview[AdwsThreshold] = threshold ?? (revokeAdws ? 0 : control[AdwsThreshold]?.GetValue<int>() ?? 0);
+        if (policy[AdwsThreshold] is { } changedThreshold) preview[AdwsThreshold] = changedThreshold.DeepClone();
+        else if (adws) preview[AdwsThreshold] = control[AdwsThreshold]?.GetValue<int>() ?? 0;
         if ((journal is not null || track) && (assignment is not null || policy.Count != 0 || remove))
         {
             var released = (journal?["removed"]?.Deserialize<string[]>() ?? []).Union(removed).Except(remaining);
