@@ -23,7 +23,7 @@ public sealed class DcBackupKeyAuditTests : IDisposable
     private static string Read(int id, string extra = "") => $"""
         <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{DcDpapiAudit.Provider}"/><EventID>4662</EventID>
         <EventRecordID>{id}</EventRecordID><Channel>Security</Channel><Computer>dc.example.test</Computer>
-        <Keywords>0x8020000000000000</Keywords><TimeCreated SystemTime="2026-10-07T11:00:00Z"/></System>
+        <Keywords>0x8020000000000000</Keywords><TimeCreated SystemTime="2026-10-07T11:00:00.000000000Z"/></System>
         <EventData><Data Name="SubjectUserSid">{Sid}</Data><Data Name="SubjectUserName">DC$</Data>
         <Data Name="SubjectDomainName">EXAMPLE</Data><Data Name="SubjectLogonId">0x3e7</Data>
         <Data Name="ObjectName">%{Key:B}</Data><Data Name="ObjectType">secret</Data>
@@ -45,14 +45,14 @@ public sealed class DcBackupKeyAuditTests : IDisposable
 
     private const string Address = "fe80::1111:222:3333:4444";
     private static readonly LocalController Controller = new(Sid, "DC01.example.test", "EXAMPLE");
-    private static string SampleRead(int record) => Read(record).Replace("dc.example", "DC01.example")
+    private static string SampleRead(int record, string extra = "") => Read(record, extra).Replace("dc.example", "DC01.example")
         .Replace("DC$", "DC01$").Replace(Sid, "S-1-5-18").Replace("0x3e7", "0x33bb2d404")
         .Replace("secret", "%{bf967aae-0de6-11d0-a285-00aa003049e2}");
 
     private static string Logon(int record = 1) => $"""
         <Event xmlns="{EventXml.Namespace}"><System><Provider Name="{DcDpapiAudit.Provider}"/><EventID>4624</EventID>
         <EventRecordID>{record}</EventRecordID><Channel>Security</Channel><Computer>DC01.example.test</Computer>
-        <Keywords>0x8020000000000000</Keywords><TimeCreated SystemTime="2026-10-07T10:59:59.600Z"/></System>
+        <Keywords>0x8020000000000000</Keywords><TimeCreated SystemTime="2026-10-07T10:59:59.600000000Z"/></System>
         <EventData><Data Name="TargetUserSid">S-1-5-18</Data><Data Name="TargetUserName">DC01$</Data>
         <Data Name="TargetDomainName">EXAMPLE.TEST</Data><Data Name="TargetLogonId">0x33bb2d404</Data>
         <Data Name="LogonType">3</Data><Data Name="IpAddress">{Address}</Data>
@@ -67,6 +67,70 @@ public sealed class DcBackupKeyAuditTests : IDisposable
 
     private static IEnumerable<System.Net.IPAddress> Interfaces() =>
         [System.Net.IPAddress.Parse(Address + "%12"), System.Net.IPAddress.Parse("192.0.2.1")];
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Controller_pair_filters_only_the_key_read(bool restart)
+    {
+        var login = Logon(55707910).Replace("0x33bb2d404", "0x33f474372")
+            .Replace("2026-10-07T10:59:59.600000000Z", "2026-12-23T00:22:42.414383800Z");
+        var read = SampleRead(55707918).Replace("0x33bb2d404", "0x33f474372")
+            .Replace("2026-10-07T11:00:00.000000000Z", "2026-12-23T00:22:42.446383800Z");
+        int calls = 0;
+        string Lookup(ulong id, DateTimeOffset start, DateTimeOffset end, long before)
+        {
+            calls++;
+            return id == 0x33f474372 && before == 55707918
+                && end == Iso8601.ParseUtc("2026-12-23T00:22:42.446383800Z")
+                && start == end.AddMinutes(-1) ? login : "";
+        }
+        var sample = Module(restart ? [read] : [login, read], Controller, new(Lookup, Interfaces))
+            .Collect(null, Helpers.Now, "Security").Sample!;
+        Assert.Equal(1, sample.FilteredCount);
+        Assert.Equal(55707918, DcCursor.Parse(sample.CursorAfter).Progress["Security"].RecordId);
+        Assert.Equal(restart ? 1 : 0, calls);
+        var records = sample.Payload["records"]!.AsArray();
+        if (restart) Assert.Empty(records);
+        else Assert.Equal(login, Assert.Single(records)!["payload"]!["xml"]!.ToString());
+    }
+
+    [Theory]
+    [InlineData("2026-10-07T11:00:00Z", true)]
+    [InlineData("2026-10-07T11:00:00.123Z", true)]
+    [InlineData("2026-10-07T11:00:00.1234567Z", true)]
+    [InlineData("2026-10-07T11:00:00.123456789Z", true)]
+    [InlineData(null, false)]
+    [InlineData("2026-10-07T12:00:00+01:00", false)]
+    [InlineData("invalid", false)]
+    public void Only_a_valid_utc_time_can_prove_a_read(string? time, bool filtered)
+    {
+        var read = SampleRead(2).Replace("<TimeCreated SystemTime=\"2026-10-07T11:00:00.000000000Z\"/>",
+            time is null ? "" : $"<TimeCreated SystemTime=\"{time}\"/>");
+        var sample = Module([Logon(), read], Controller, new(addresses: Interfaces))
+            .Collect(null, Helpers.Now, "Security").Sample!;
+        Assert.Equal(filtered ? 1 : 0, sample.FilteredCount);
+        var records = sample.Payload["records"]!.AsArray();
+        if (filtered) Assert.Single(records);
+        else Assert.Equal(read, records.Last()!["payload"]!["xml"]!.ToString());
+    }
+
+    [Fact]
+    public void Other_windows_event_readers_keep_nine_digit_timestamps()
+    {
+        const string time = "2026-12-23T00:22:42.446383800Z";
+        var xml = SampleRead(2).Replace("2026-10-07T11:00:00.000000000Z", time);
+        System.Xml.Linq.XElement Security(int id) => EventXml.ParseBounded(
+            xml.Replace(">4662</EventID>", $">{id}</EventID><Version>0</Version>"));
+        Assert.Contains(time, DcDpapiAudit.Minimize(Security(4692)));
+        Assert.Contains(time, DcFirewallAudit.Minimize(Security(5157)));
+        Assert.Contains(time, HostIntegrityAudit.Minimize(Security(5038)));
+        Assert.Contains(time, WorkstationSessions.Minimize(Security(4778)));
+        var laps = xml.Replace(DcDpapiAudit.Provider, "Microsoft-Windows-LAPS")
+            .Replace(">Security<", $">{DcCursor.Laps}<").Replace(">4662<", ">10031<");
+        Assert.Contains(time, DcOptionalEvent.Project(laps, DcCursor.Laps));
+        Assert.Equal(time, EventXml.Parse(xml, Controller.HostName, "localhost", "Security")["time_created"]!.ToString());
+    }
 
     [Fact]
     public void Only_the_latest_local_logon_proves_the_read()
@@ -91,6 +155,11 @@ public sealed class DcBackupKeyAuditTests : IDisposable
         Assert.Equal(2, Sent(login, read.Replace("DC01$", "DC02$")).Count);
         Assert.Equal(2, Sent(login, read.Replace("S-1-5-18", Sid[..^1] + "2")).Count);
         Assert.Equal(2, Sent(login, read.Replace("bf967aae", "bf967a86")).Count);
+        foreach (var ambiguous in new[] {
+            read.Replace("</System>", "<TimeCreated SystemTime='2026-10-07T11:00:00.000000000Z'/></System>"),
+            SampleRead(3, $"<Data Name='Properties'>{Laps:B}</Data>"),
+            SampleRead(3, $"<Data Name='Properties'>{Replication}</Data>") })
+            Assert.Equal(ambiguous, Sent(login, ambiguous).Last()!["payload"]!["xml"]!.ToString());
     }
 
     [Fact]
@@ -104,7 +173,7 @@ public sealed class DcBackupKeyAuditTests : IDisposable
         }
         var sessions = new DcLogonSessions(Lookup, Interfaces);
         var first = Module([Logon()], Controller, sessions).Collect(null, Helpers.Now, "Security").Sample!;
-        var rows = new[] { Logon() }.Concat(Enumerable.Range(2, 23).Select(SampleRead)).ToArray();
+        var rows = new[] { Logon() }.Concat(Enumerable.Range(2, 23).Select(id => SampleRead(id))).ToArray();
         JsonArray Next(DcLogonSessions cache) => Module(rows, Controller, cache)
             .Collect(new(Helpers.HostId, first.CursorAfter), Helpers.Now, "Security").Sample!.Payload["records"]!.AsArray();
         Assert.Empty(Next(sessions));
