@@ -38,11 +38,23 @@ public sealed partial class WindowsAuditApi
         catch (EventLogNotFoundException error) { throw new NotSupportedException("agent_channel_unavailable", error); }
     }
 
+    internal static object RegistryPolicyRows(object service, string name) =>
+        ((dynamic)service).ExecQuery(WindowsSmbAuditSettings.Property(name) is { } smb
+            ? $"SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='{smb}'"
+            : name == DcAuditPlan.ModuleLogging
+            ? "SELECT * FROM RSOP_RegistryPolicySetting WHERE registryKey LIKE '%ModuleLogging%'"
+            : name == DcAuditPlan.ScriptBlock
+            ? "SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='EnableScriptBlockLogging'"
+            : "SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='Enabled'");
+
+    public int? SettingOwnershipError { get; private set; }
+
     public string DcSettingOwnership(string name) => SettingOwnership(name, false);
     internal string WorkstationLogOwnership(string name) => SettingOwnership(name, true);
 
     private string SettingOwnership(string name, bool workstation)
     {
+        SettingOwnershipError = null;
         bool appControl = (workstation || name is not (DcCursor.Ntlm or WorkstationSmbClient.Channel))
             && WorkstationAppControl.Logs.Any(log => log.Channel == name);
         bool channel = appControl || DcAuditPlan.CanEnableWindowsChannel(name) || DcCursor.AuthSmbLog(name) || name == DcFirewallAudit.Channel;
@@ -85,7 +97,7 @@ public sealed partial class WindowsAuditApi
                     {
                         try
                         {
-                            string key = row.keyName;
+                            string key = registry ? row.registryKey : row.KeyName;
                             if (registry
                                 ? key.EndsWith(audit.Path, StringComparison.OrdinalIgnoreCase)
                                     || key.Contains(@"SOFTWARE\Policies\", StringComparison.OrdinalIgnoreCase)
@@ -103,18 +115,12 @@ public sealed partial class WindowsAuditApi
                 return "unknown";
             if (smb is not null && ReadDword(@"SOFTWARE\Policies\Microsoft\Windows\LanmanServer", smb) is not null)
                 return "managed_by_gpo";
-            rows = ((dynamic)service).ExecQuery(smb is not null
-                ? $"SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='{smb}'"
-                : name == DcAuditPlan.ModuleLogging
-                ? "SELECT * FROM RSOP_RegistryPolicySetting WHERE keyName LIKE '%ModuleLogging%'"
-                : name == DcAuditPlan.ScriptBlock
-                ? "SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='EnableScriptBlockLogging'"
-                : "SELECT * FROM RSOP_RegistryPolicySetting WHERE valueName='Enabled'");
+            rows = RegistryPolicyRows(service, name);
             foreach (dynamic row in (System.Collections.IEnumerable)rows)
             {
                 try
                 {
-                    string key = row.keyName;
+                    string key = row.registryKey;
                     if (smb is not null
                         ? key.EndsWith(@"\LanmanServer\Parameters", StringComparison.OrdinalIgnoreCase)
                           || key.EndsWith(@"\LanmanServer", StringComparison.OrdinalIgnoreCase)
@@ -131,7 +137,11 @@ public sealed partial class WindowsAuditApi
             }
             return "ok";
         }
-        catch (Exception error) when (error is not OperationCanceledException) { return "unknown"; }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            SettingOwnershipError = error.HResult;
+            return "unknown";
+        }
         finally
         {
             foreach (var obj in new[] { rows, service, locator })

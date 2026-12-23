@@ -137,7 +137,11 @@ public static class DcAuditPlan
     }
 
     public static AuditRequirement[] Requirements(IEnumerable<string> groups) =>
-        Selected(groups).SelectMany(group => group.Requirements).DistinctBy(item => item.Guid).ToArray();
+        MergeRequirements(Selected(groups).SelectMany(group => group.Requirements));
+
+    public static AuditRequirement[] MergeRequirements(IEnumerable<AuditRequirement> requirements) =>
+        requirements.GroupBy(item => item.Guid)
+            .Select(items => items.First() with { Mask = items.Aggregate(0, (mask, item) => mask | item.Mask) }).ToArray();
 
     public static string[] Channels(IEnumerable<string> groups) =>
         Selected(groups).SelectMany(group => group.AuditChannels).Distinct().ToArray();

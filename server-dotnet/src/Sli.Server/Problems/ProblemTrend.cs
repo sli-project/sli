@@ -163,7 +163,7 @@ public sealed partial class ProblemRepository
             """, null, ct);
         bool stored = CanReadStoredRows(query) && ProblemJson.Bool(projections?["stored_rows"]);
         return (stored, IsQueueList(query) && ProblemJson.Bool(projections?["queue_read"]),
-            !stored && (query.GroupQueue || StoredPasswordCohort(query)) && ProblemJson.Bool(projections?["password_projection"]),
+            !stored && (query.GroupQueue || RequiresGroupMembers(query)) && ProblemJson.Bool(projections?["password_projection"]),
             ProblemJson.Bool(projections?["counted_attempts"]));
     }
 }
