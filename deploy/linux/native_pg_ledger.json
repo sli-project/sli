@@ -954,6 +954,8 @@
     "config/postgres_migrations/720_file_outside_hours.sql": "7e96a3953c60ab6c833a9537e61107ee73f9041e981e48587d229274d841267d",
     "config/postgres_migrations/721_password_live.rollback.sql": "472421eed80587a208bbc1fffdc11a79c70a1daba43565e49eee5859eb1ee4d2",
     "config/postgres_migrations/721_password_live.sql": "f79485c20609865055661ead08dbcfc21dc3d9e06bf31b05ef8cb80d1bd2e971",
+    "config/postgres_migrations/722_file_ransom_check.rollback.sql": "35b62b6b350b461b7fe2afa79d8ba9bd1be4de37cc545dcf0afc5bc49ca3ce2c",
+    "config/postgres_migrations/722_file_ransom_check.sql": "912486519de0124e766f376e1a5b8b9594d1c439f7fcc679437fea8afcec29e0",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

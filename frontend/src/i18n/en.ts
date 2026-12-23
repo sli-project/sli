@@ -6890,6 +6890,7 @@ export const en: Record<MessageKey, string> = {
   "reports.v2.security.rule-quality.limitations.truncated": "The read limit of 10,000 findings was reached. Metrics and ordering are partial; narrow the period.",
   "reports.v2.security.rule-quality.limitations.history_missing": "Some findings have no retained history in the selected window. Decisions and time to decision are incomplete.",
   "reports.v2.security.rule-quality.limitations.unavailable": "Retained rule-quality data is unavailable. Quality has not been assessed.",
+  "reports.v2.security.problems.params.file_check.label": "File check",
   "reports.v2.security.problems.params.rule_code.label": "Rule",
   "reports.v2.security.problems.params.page.label": "Page",
   "reports.v2.security.problems.params.created_from.label": "Created from (UTC)",
