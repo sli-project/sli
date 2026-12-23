@@ -114,6 +114,18 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
         Assert.Equal(beforeChecks["items"]!.AsArray().Select(r => r!["id"]!.ToString()).Take(10),
             afterChecks["items"]!.AsArray().Select(r => r!["id"]!.ToString()).Take(10));
 
+        // Full-scan small window populates action_observation_count (required by menu-walk).
+        await using (var fullHost = await ReportFixture.Start(FileAuditReportTests.Facts("actions"),
+            new ReportDefinitionRegistry().Get("file-audit.actions"), nativeReader: reader))
+        {
+            using var r = await fullHost.Client.GetAsync("/api/v2/reports/file-audit.actions/data?source_kind=server&period=custom"
+                + $"&from={Uri.EscapeDataString(to.AddMinutes(-5).ToString("O"))}&to={Uri.EscapeDataString(to.ToString("O"))}"
+                + $"&share={Uri.EscapeDataString(sample["share_key"]!.ToString())}&limit=200", ct);
+            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+            var fullScanActions = await ReportFixture.Body(r);
+            Assert.NotNull(fullScanActions["coverage"]?["action_observation_count"]);
+        }
+
         // Unauthorized root still returns empty items (never leaks rows from other roots).
         var unauthKey = "[\"00000000-0000-0000-0000-000000000000\",\"other\",\"other\"]";
         await using (var unauthHost = await ReportFixture.Start(FileAuditReportTests.Facts("actions"),

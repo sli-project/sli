@@ -265,6 +265,13 @@ public sealed partial class FileAuditReportReader
             || checksData?.Flag("has_more") == true || nativeData.Flag("has_more");
         page["native_group_count"] = nativeData["native_group_count"]?.DeepClone();
         page["native_event_count"] = nativeData["native_event_count"]?.DeepClone();
+        if (fullScan && accessChecks && page["native_event_count"] is JsonValue native)
+        {
+            long projectedTotal = regularItems.Sum(Observations)
+                + burstRows.Sum(b => b["observation_count"]?.GetValue<long>() ?? Observations(b))
+                + Array(checksData?["items"]).OfType<JsonObject>().Sum(Observations);
+            page["action_observation_count"] = native.GetValue<long>() + projectedTotal;
+        }
         await ResolveSubjectsAsync(session, context, Array(page["items"]), ct);
         return page;
     }
