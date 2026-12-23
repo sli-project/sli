@@ -7,34 +7,6 @@ namespace Sli.Server.Ad;
 
 internal static class AdInfrastructure
 {
-    internal static long[] SemanticEntityIds(IReadOnlyList<JsonObject> entities, JsonObject parameters)
-    {
-        var filters = (JsonObject)parameters.DeepClone(); filters.Remove("q");
-        bool restrictControls = parameters.Text("qualification") is not null || parameters.Text("view") is not (null or "overview");
-        var eligible = restrictControls ? Compose(entities, filters).Select(r => r.Int("entity_id")).ToHashSet() : null;
-        string? EntityType(JsonObject entity) => entity.Text("entity_type") == "ad_computer"
-            && entity.Text("source_section") == "domain_health"
-            && JsonNode.Parse(entity.Text("record")!)?["attributes"].Text("infrastructure_role") == "domain_controller"
-                ? "domain_controller" : entity.Text("entity_type");
-        return (restrictControls ? entities : entities.Take(200)).Where(e => (eligible is null || eligible.Contains(e.Int("entity_id")))
-            && (parameters.Text("entity_type") is not {} kind || EntityType(e) == kind))
-            .Select(e => e.Int("entity_id")).Distinct().ToArray();
-    }
-    internal static JsonArray SemanticRows(IEnumerable<JsonObject> findings, IReadOnlyList<JsonObject> entities, JsonObject parameters)
-    {
-        var eligible = SemanticEntityIds(entities, parameters).ToHashSet();
-        var rows = new List<JsonObject>();
-        foreach (var finding in findings.Where(f => eligible.Contains(f.Int("entity_id"))))
-        {
-            var entity = entities.First(e => e.Int("entity_id") == finding.Int("entity_id"));
-            var row = (JsonObject)finding.DeepClone();
-            row["entity_name"] = entity["display_name"]?.DeepClone();
-            row["domain_id"] = entity["domain_id"]?.DeepClone(); row["domain_name"] = entity["domain_name"]?.DeepClone();
-            if (parameters.Text("q") is not {} query || new[] { "entity_name", "title", "summary", "why_it_matters", "recommended_action" }
-                .Any(k => row.Text(k)?.Contains(query, StringComparison.OrdinalIgnoreCase) == true)) rows.Add(row);
-        }
-        return Array(rows);
-    }
     internal static JsonArray Limitations(JsonObject coverage)
     {
         var limitations = new JsonArray(Obj(new { code = "unknown_not_safe", text = "Отсутствующие и недоступные параметры не считаются безопасным нулём: «Не оценено» — не «Пройдено»." }));
@@ -220,7 +192,15 @@ internal static class AdInfrastructure
         }
     }
 
-    static void CertificateTemplateChecks(JsonObject attrs)
+    // A complete template without a finding is a resolution, not a missing observation.
+    internal static bool TemplateMeasured(JsonObject attrs, string field) =>
+        attrs["publishing_cas"] is JsonArray cas && (cas.Count == 0 || (field == "esc4"
+            ? attrs["write_trustees"] is JsonArray
+            : attrs["enroll_trustees"] is JsonArray trustees && (trustees.Count == 0 ||
+                attrs["extended_key_usage"] is JsonArray && (field != "esc1" ||
+                    attrs["certificate_name_flags"] is not null && attrs["enrollment_flags"] is not null && attrs["ra_signatures"] is not null))));
+
+    internal static void CertificateTemplateChecks(JsonObject attrs)
     {
         if (attrs["publishing_cas"] is not JsonArray { Count: > 0 }) return;
         if (attrs["write_trustees"] is JsonArray { Count: > 0 } writers)
@@ -241,7 +221,8 @@ internal static class AdInfrastructure
     }
 
     public static List<JsonObject> Compose(IReadOnlyList<JsonObject> entities, JsonObject parameters, int? passwordMaxAgeDays = null,
-        IReadOnlyDictionary<int, DcPatchLevel>? patchLevels = null)
+        IReadOnlyDictionary<int, DcPatchLevel>? patchLevels = null,
+        IReadOnlyDictionary<(long, string, string), JsonObject>? history = null)
     {
         int days = Math.Min(passwordMaxAgeDays ?? 365, 365);
         var rows = new List<JsonObject>();
@@ -274,7 +255,10 @@ internal static class AdInfrastructure
             var canonical = candidates.Length == 1 ? candidates[0].Attributes as JsonObject : null;
             foreach (var (templateKind, field, template) in ControlTemplates())
             {
-                if (templateKind != kind || !attrs.ContainsKey(field)) continue;
+                if (templateKind != kind) continue;
+                var previous = history?.GetValueOrDefault((entity.Int("entity_id"), entity.Text("source_section")!, field));
+                if (!attrs.ContainsKey(field) && (previous is null ||
+                    kind == "certificate_template" && TemplateMeasured(attrs, field))) continue;
                 if (canonical?.ContainsKey(field) == true) continue;
                 var patch = field == "dc_patch" ? DcPatchLevel.Evaluate(attrs[field] as JsonObject, patchLevels ?? DcPatchLevel.Shipped) : default;
                 var actual = field == "dc_patch" ? JsonValue.Create(patch.Fact) : attrs.Text(field) == "not_collected" ? null : attrs[field];
@@ -307,7 +291,11 @@ internal static class AdInfrastructure
                         switch { true => "passed", false => "failed", _ => "not_evaluated" },
                     _ => string.IsNullOrEmpty(value) || new[] { "unknown", "unavailable", "timeout", "not_collected", "not_evaluated", "partial" }.Contains(value.ToLowerInvariant()) ? "not_evaluated" : value.Equals("passed", StringComparison.OrdinalIgnoreCase) ? "passed" : "failed"
                 };
-                if (qualification == "policy_not_defined" && actual is null) continue;
+                if (qualification == "policy_not_defined" && actual is null)
+                {
+                    if (previous is null) continue;
+                    qualification = "not_evaluated";
+                }
                 var row = (JsonObject)template.DeepClone();
                 if (field == "dc_patch")
                 {
@@ -331,6 +319,15 @@ internal static class AdInfrastructure
                     row["entity_id"] = candidates.Length == 1 ? candidates[0].Entity["entity_id"]?.DeepClone() : null;
                 }
                 if (kind == "password_policy" && domains.TryGetValue(domainId, out var domainEntity)) row["domain_entity_id"] = domainEntity.Int("entity_id");
+                if (history is not null && qualification == "not_evaluated" &&
+                    value is null or "" or "unknown" or "unavailable" or "timeout" or "not_collected" or "not_evaluated" or "partial" or "—")
+                {
+                    if (previous is null) continue;
+                    actual = JsonNode.Parse(previous.Text("previous_json")!);
+                    value = actual?.ToString();
+                    row["previous_at_utc"] = previous["previous_at_utc"]?.DeepClone();
+                    row["observed_at_utc"] = previous["previous_at_utc"]?.DeepClone();
+                }
                 SetObservedValue(row, actual);
                 row["qualification"] = qualification; row["authority_text"] = template.Text("authority") switch { "collector_diagnostic" => "Проверка контроллера", "report_rule_v1" => "Правило отчёта", "cis" or "microsoft" => row["basis"].Text("title"), _ => "Политика организации не задана" };
                 var context=new JsonObject();foreach(var node in Metadata["_CONTROL_CONTEXT_FIELDS"]?[kind] as JsonArray??[]){string key=node!.ToString();if(attrs[key] is not null)context[key]=attrs[key]!.DeepClone();}row["object_context"]=context;

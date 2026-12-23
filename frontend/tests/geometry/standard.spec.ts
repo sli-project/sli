@@ -582,7 +582,8 @@ for (const screen of screens) {
       await expect(page).toHaveURL(/q=/);
     }
     if (isAdState) {
-      await expect(page.getByRole('tab', { name: 'Изменения AD', exact: true })).toBeVisible();
+      await expect(page.locator('main').getByRole('tab')).toHaveCount(0);
+      await expect(page.locator('main .sli-ds-table__toolbar input[type=search]')).toBeVisible();
       await expect(page.locator('main header').getByLabel(/^Период ·/)).toHaveCount(0);
       const passed = page.getByRole('button', { name: 'Пройдено 10', exact: true });
       await expect(passed).toHaveAttribute('aria-pressed', 'false');
@@ -985,13 +986,6 @@ for (const locale of ['ru', 'en']) {
       const condition = russian ? 'Контроллер зарегистрирован в DNS' : 'Controller is registered in DNS';
       const definition = definitions.get('ad.infrastructure')!;
       const reportPath = '/api/v2/reports/ad.infrastructure';
-      const spn = 'HTTP/service.example.test';
-      const owners = ['svc_demo_reports', 'svc_demo_archive'].map((name, index) => ({
-        entity_id: 40 + index, entity_name: name, owner_count: 2, domain_id: 1, run_id: 'demo-run',
-        spn, normalized_spn: spn.toLowerCase(), observed_at_utc: observed,
-      }));
-      await page.route(url => url.pathname === reportPath + '/data' && url.searchParams.get('tab') === 'spn_collisions',
-        route => route.fulfill({ json: { ...resultFor(definition, 0), state: 'ok', collections: { spn_collisions: owners } } }));
       const current = {
         row_id: '7:dc.dns', control_id: 'dc.dns', entity_id: 7, entity_name: host,
         entity_type: 'domain_controller', label: title, domain_id: 1, domain_name: 'example.test',
@@ -1027,7 +1021,11 @@ for (const locale of ['ru', 'en']) {
           items: [current, ldap, ...passed], filtered_count: passed.length + 2 } }));
 
       await page.goto('/app/report/ad.infrastructure?domain=1');
-      const parameter = page.getByRole('button', { name: title, exact: true });
+      const main = page.locator('main');
+      await expect(main.getByRole('heading', { level: 1 })).toBeVisible();
+      await expect(main.getByRole('tab')).toHaveCount(0);
+      await expect(main.locator('.sli-ds-table__toolbar input[type=search]')).toBeVisible();
+      const parameter = main.getByRole('table').getByRole('button', { name: title, exact: true });
       const scroll = page.locator('main .sli-ds-table__scroll').first();
       await expect(parameter).toBeVisible();
       const fullWidth = (await scroll.boundingBox())!.width;
@@ -1067,18 +1065,7 @@ for (const locale of ['ru', 'en']) {
       await expect(ldapPanel.getByText(ldapCondition, { exact: true })).toBeVisible();
       await expect(ldapPanel.getByRole('heading', { name: russian ? 'Что сделать' : 'What to do' })).toHaveCount(0);
 
-      if (russian && width === 1920) {
-        await page.getByRole('tab', { name: 'Коллизии SPN 2', exact: true }).click();
-        const collisions = page.getByRole('table', { name: 'Коллизии SPN', exact: true }).getByRole('row').filter({
-          has: page.getByRole('cell', { name: spn, exact: true }),
-        });
-        const links = collisions.getByRole('link');
-        await expect(collisions).toHaveCount(2);
-        await expect(links).toHaveText(['svc_demo_reports', 'svc_demo_archive']);
-        const objects = testInfo.outputPath('ad-state-affected-objects.png');
-        await page.screenshot({ path: objects });
-        await testInfo.attach('ad-state-affected-objects.png', { path: objects, contentType: 'image/png' });
-      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
       expect(unexpected).toEqual([]);
     });
   }

@@ -159,7 +159,7 @@ it.each([
   expect(screen.getByLabelText(t("reports.ad.state.category"), { selector: "button" })).toBeTruthy();
 });
 
-it.each(["ru", "en"] as const)("keeps a privileged history bookmark in AD changes (%s)", async (locale) => {
+it.each(["ru", "en"] as const)("opens a privileged history bookmark on Parameters (%s)", async (locale) => {
   setLocale(locale);
   const raw = { ...definition, ...adDefinitions["ad.infrastructure"].declaration } as unknown as ReportDefinitionDto;
   window.history.replaceState(null, "", "/app/report/ad.infrastructure?tab=privileged_changes&spn_collisions_only=false");
@@ -168,9 +168,9 @@ it.each(["ru", "en"] as const)("keeps a privileged history bookmark in AD change
     return Response.json(url.includes("/data?") ? page({ report_key: raw.key, items: [] }) : raw);
   }));
   renderReport(raw.key);
-  await screen.findByText(t("reports.ad.state.no_changes"));
-  expect(screen.getByRole("tab", { name: t("reports.ad.state.tab.changes") }).getAttribute("aria-selected")).toBe("true");
-  expect(requested.some((url) => /tab=privileged_changes(?:&|$)/.test(url))).toBe(true);
+  await screen.findByText(t("reports.ad.state.no_checks"));
+  expect(screen.queryByRole("tablist")).toBeNull();
+  expect(requested.some((url) => /tab=controls(?:&|$)/.test(url))).toBe(true);
   expect(requested.some((url) => /tab=parameter_changes(?:&|$)/.test(url))).toBe(false);
 });
 

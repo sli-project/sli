@@ -165,7 +165,7 @@ public static class AdV2Endpoints
                     : exportView?["columns"] as JsonArray ?? declaration["columns"]!.AsArray();
                 var exportRows=exportView.Text("source") is {} collection&&result["collections"]?[collection] is JsonArray collectionRows?collectionRows:result["items"]!.AsArray();
                 if(key=="ad.computers.v6"&&request.Tab=="checks")exportRows=Array(exportRows.OfType<JsonObject>().Select(r=>{var row=(JsonObject)r.DeepClone();row["objects"]=Array((r["objects"] as JsonArray??[]).Select(o=>o!.Text("name")));return row;}));
-                string csv = key=="ad.computers.v6"&&request.Tab=="computers"?AdInventoryRows.ComputerCsv(exportRows):key=="ad.infrastructure"&&request.Tab is not ("semantic" or "changes" or "spn_collisions" or "privileged_changes" or "replication_events" or "ntlm_events")?AdInfrastructure.CsvControls(exportRows):Csv(exportColumns,exportRows);
+                string csv = key=="ad.computers.v6"&&request.Tab=="computers"?AdInventoryRows.ComputerCsv(exportRows):key=="ad.infrastructure"?AdInfrastructure.CsvControls(exportRows):Csv(exportColumns,exportRows);
                 byte[] body = [0xef, 0xbb, 0xbf, .. Encoding.UTF8.GetBytes(csv)]; c.Response.ContentType = "text/csv; charset=utf-8"; c.Response.ContentLength = body.Length;
                 c.Response.Headers.ContentDisposition = $"attachment; filename=\"sli-{key}.csv\""; c.Response.Headers["X-Sli-Export-Truncated"] = result["has_more"]!.GetValue<bool>() ? "true" : "false";
                 c.Response.Headers["X-Sli-Export-Rows"] = exportRows.Count.ToString(CultureInfo.InvariantCulture); await c.Response.Body.WriteAsync(body, ct); return;
