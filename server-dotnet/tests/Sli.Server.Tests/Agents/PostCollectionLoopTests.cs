@@ -4,6 +4,7 @@ using Xunit;
 
 namespace Sli.Server.Tests.Agents;
 
+[Collection("Agent inbox stderr")]
 public sealed class PostCollectionLoopTests
 {
     private static PostCollectionBatch Batch(int scanned = 0, string? reason = null, int quarantined = 0) => new(scanned, 0,
