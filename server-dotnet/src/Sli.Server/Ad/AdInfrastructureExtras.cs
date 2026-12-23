@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json.Nodes;
 using Npgsql;
 using static Sli.Server.Ad.AdJson;
@@ -7,69 +6,88 @@ namespace Sli.Server.Ad;
 
 internal static class AdInfrastructureExtras
 {
-    internal static List<JsonObject> SpnRows(IEnumerable<JsonObject> rows,JsonObject parameters,DateTimeOffset now,out int unknownIdentity,out int unknownSpn,out bool truncated)
+    internal static async Task<List<JsonObject>> SpnAsync(NpgsqlConnection db, long[] domains, CancellationToken ct)
     {
-        unknownIdentity=0;unknownSpn=0;truncated=false;int values=0;
-        var groups=new Dictionary<(long,string,string),Dictionary<long,JsonObject>>();
-        foreach(var row in rows)
-        {
-            var record=JsonNode.Parse(row.Text("attributes_json")??"{}")!;var attrs=record["attributes"];var identity=record["identity"];
-            if((identity.Text("object_guid")??identity.Text("object_sid")) is null||row.Int("entity_id")<=0||row.Text("run_id") is null){unknownIdentity++;continue;}
-            if(attrs?["service_principal_names"] is not JsonArray names){unknownSpn++;continue;}
-            var password=AdInventoryRows.Date(attrs["password_last_set_utc"]);int? age=password<=now?(int?)(now-password.Value).TotalDays:null;
-            var owner=new JsonObject();foreach(string field in new[]{"entity_id","entity_type","domain_id","run_id","observed_at_utc"})owner[field]=row[field]?.DeepClone();
-            if (row["entity_name"] is {} displayName) owner["entity_name"] = displayName.DeepClone();
-            owner["password_last_set_utc"]=password.HasValue?Iso(password.Value):null;owner["password_age_days"]=age;
-            foreach(string key in new[]{"enabled","trusted_for_delegation","trusted_to_auth_for_delegation","does_not_require_preauth"})owner[key]=AdInventoryRows.Bool(attrs?[key]);
-            owner["msds_supported_encryption_types"]=attrs?["msds_supported_encryption_types"]?.DeepClone();
-            owner["owner_quality"]=age is null||new[]{"enabled","trusted_for_delegation","trusted_to_auth_for_delegation","does_not_require_preauth","msds_supported_encryption_types"}.Any(k=>owner[k] is null)?"unknown":"known";
-            var at=AdInventoryRows.Date(row["observed_at_utc"]);owner["source_freshness"]=at is null?"unknown":at<now.AddHours(-36)?"stale":"fresh";
-            foreach(var name in names)
-            {
-                if(name?.GetValueKind()!=System.Text.Json.JsonValueKind.String||name.ToString().Length==0)continue;if(++values>50000){truncated=true;break;}
-                var key=(row.Int("domain_id"),row.Text("run_id")!,name.ToString().ToLowerInvariant());if(!groups.TryGetValue(key,out var entries))groups[key]=entries=[];var entry=(JsonObject)owner.DeepClone();entry["spn"]=name.DeepClone();entries[row.Int("entity_id")]=entry;
-            }
-            if(truncated)break;
-        }
-        var result=new List<JsonObject>();foreach(var(key,owners)in groups.OrderBy(g=>g.Key.Item1).ThenBy(g=>g.Key.Item2,StringComparer.Ordinal).ThenBy(g=>g.Key.Item3,StringComparer.Ordinal))
-        {
-            if(parameters.Text("spn_collisions_only")!="false"&&owners.Count<2||parameters.Text("spn_service") is {} service&&key.Item3.Split('/')[0]!=service.ToLowerInvariant())continue;
-            foreach(var owner in owners.Values)
-            {
-                var flags=new[]{"trusted_for_delegation","trusted_to_auth_for_delegation","does_not_require_preauth"}.Select(k=>AdInventoryRows.Bool(owner[k])).ToArray();bool? flagged=flags.Contains(true)?true:flags.All(v=>v==false)?false:null;
-                if(parameters.Text("spn_enabled") is "true" or "false"&&AdInventoryRows.Bool(owner["enabled"])!=(parameters.Text("spn_enabled")=="true")||parameters.Text("spn_delegation") is "true" or "false"&&flagged!=(parameters.Text("spn_delegation")=="true")||parameters["spn_password_days"] is not null&&(owner["password_age_days"] is null||owner.Int("password_age_days")<parameters.Int("spn_password_days"))||parameters.Text("q") is {} q&&!owner.Text("spn")!.Contains(q,StringComparison.OrdinalIgnoreCase))continue;
-                owner["owner_count"]=owners.Count;owner["normalized_spn"]=key.Item3;owner["row_id"]=$"{key.Item1}:{key.Item2}:{key.Item3}:{owner.Int("entity_id")}";result.Add(owner);
-            }
-        }
-        truncated|=result.Count>5000;return result.Take(5000).ToList();
+        var sources = await ReadAsync(db, """
+            select distinct on (r.domain_id) r.run_id::text,r.domain_id,d.fqdn as domain_name,r.observed_at_utc,
+                r.status as run_status,s.status as section_status,s.record_count
+            from ad_context_runs r join ad_context_sections s using(run_id) join domains d on d.id=r.domain_id
+            where s.section_name='directory_accounts' and r.mode in ('full','reconcile') and r.status<>'importing'
+              and r.observed_at_utc between now()-interval '31 days' and now() and r.domain_id=any($1)
+            order by r.domain_id,r.observed_at_utc desc,r.created_at desc,r.run_id desc
+            """, ct, domains);
+        var runs = sources.Where(s => s.Text("run_status") == "completed" && s.Text("section_status") is "complete" or "partial")
+            .Select(s => Guid.Parse(s.Text("run_id")!)).ToArray();
+        if (runs.Length == 0) return [];
+        // Match unchanged versions through this run's observation, not the run that first created the version.
+        var rows = await ReadAsync(db, """
+            select o.run_id::text,e.domain_id,e.id as entity_id,e.display_name as entity_name,
+                (v.attributes_json#>'{attributes,service_principal_names}')::text as names
+            from ad_context_runs o join entities_v2 e on e.domain_id=o.domain_id
+            join storage_v2_entity_type k on k.id=e.entity_type_id and k.value in ('ad_user','ad_computer')
+            join ad_context_entity_versions v on v.entity_id=e.id and v.source_section='directory_accounts'
+                and v.valid_from_utc<=o.observed_at_utc and v.last_observed_at_utc>=o.observed_at_utc
+                and (v.valid_to_utc is null or v.valid_to_utc>o.observed_at_utc)
+            join lateral (
+                select 1 from ad_context_evidence observed
+                where observed.source_run_id=o.run_id and observed.evidence_type='entity_observation'
+                  and observed.locator_json->>'record_key'=v.attributes_json->>'record_key'
+                  and observed.locator_json->>'section'='directory_accounts'
+                limit 1) matched on true
+            where o.run_id=any($1)
+            order by e.domain_id,e.id
+            """, ct, runs);
+        return SpnRows(sources, rows);
     }
-    internal static async Task<JsonObject> SpnAsync(NpgsqlConnection db,AdV2Request request,CancellationToken ct)
+
+    internal static List<JsonObject> SpnRows(IEnumerable<JsonObject> sources, IEnumerable<JsonObject> rows)
     {
-        long[] domains=request.Domains;if(request.Params["spn_domain"] is not null){long domain=request.Params.Int("spn_domain");if(!domains.Contains(domain))throw new AdAccessException("report_scope_not_executable");domains=[domain];}
-        var now=DateTimeOffset.UtcNow;var sources=await AdJson.ReadAsync(db,"""
-            select distinct on(run.domain_id) run.run_id::text,run.domain_id,run.observed_at_utc,run.scope_json::text,run.status as run_status,section.status as section_status,section.record_count
-            from ad_context_runs run join ad_context_sections section on section.run_id=run.run_id
-            where section.section_name='directory_accounts' and run.mode in ('full','reconcile') and run.status<>'importing'
-              and run.observed_at_utc>=$1 and run.observed_at_utc<=$2 and run.domain_id=any($3)
-            order by run.domain_id,run.observed_at_utc desc,run.created_at desc,run.run_id desc limit 101
-            """,ct,now.AddDays(-31),now,domains);
-        var eligible=sources.Take(100).Where(r=>r.Text("run_status")=="completed"&&r.Text("section_status") is "complete" or "partial"&&JsonNode.Parse(r.Text("scope_json")??"{}")!.Text("search_base") is not null).ToArray();
-        var rows=await AdJson.ReadAsync(db,"""
-            select entity.id as entity_id,entity.domain_id,entity.display_name as entity_name,kind.value as entity_type,evidence.source_run_id::text as run_id,evidence.observed_at_utc,version.attributes_json::text
-            from ad_context_evidence evidence join ad_context_runs run on run.run_id=evidence.source_run_id
-            join entities_v2 entity on entity.domain_id=run.domain_id join storage_v2_entity_type kind on kind.id=entity.entity_type_id
-            join ad_context_entity_versions version on version.entity_id=entity.id and version.source_section='directory_accounts'
-              and version.attributes_json->>'record_key'=evidence.locator_json->>'record_key' and version.valid_from_utc<=evidence.observed_at_utc
-              and (version.valid_to_utc is null or version.valid_to_utc>evidence.observed_at_utc)
-            where evidence.source_run_id=any($1) and evidence.evidence_type='entity_observation' and evidence.locator_json->>'section'='directory_accounts'
-              and kind.value in ('ad_user','ad_computer') order by entity.domain_id,entity.id limit 5001
-            """,ct,eligible.Select(r=>Guid.Parse(r.Text("run_id")!)).ToArray());
-        var items=SpnRows(rows.Take(5000),request.Params,now,out int unknownIdentity,out int unknownSpn,out bool truncated);truncated|=sources.Count>100||rows.Count>5000;
-        bool missing=eligible.Sum(s=>s.Int("record_count"))>rows.Count;bool partial=truncated||missing||domains.Except(eligible.Select(s=>s.Int("domain_id"))).Any()||unknownIdentity>0||unknownSpn>0||eligible.Length!=sources.Count||eligible.Any(s=>s.Text("section_status")!="complete");
-        string state=eligible.Length==0?"error":partial?"partial":eligible.Any(s=>s.Time("observed_at_utc")<now.AddHours(-36))?"stale":items.Count>0?"ok":"empty";
-        var coverage=Obj(new{state=state=="error"?"unavailable":state,sources=sources.Take(100).Select(s=>new{domain_id=s.Int("domain_id"),run_id=s.Text("run_id"),observed_at_utc=s.Text("observed_at_utc"),section_status=s.Text("section_status"),run_status=s.Text("run_status"),search_base=JsonNode.Parse(s.Text("scope_json")??"{}")!.Text("search_base")}),unknown_identity_count=unknownIdentity,unknown_spn_count=unknownSpn,missing_records=missing,truncated});
-        var result=AdV2Store.Result(request.Key,state,coverage:coverage);result["collections"]!["spn_collisions"]=Array(items);result["filtered_count"]=items.Count;
-        var owners=items.DistinctBy(i=>(i.Int("domain_id"),i.Text("run_id"),i.Int("entity_id"))).ToArray();bool known=!truncated&&!missing&&eligible.Length>0;
-        result["metrics"]=Array(new[]{("spn_collisions","SPN с несколькими владельцами",items.Where(i=>i.Int("owner_count")>1).DistinctBy(i=>(i.Int("domain_id"),i.Text("run_id"),i.Text("normalized_spn"))).Count()),("spn_disabled","Отключённых владельцев SPN",owners.Count(i=>AdInventoryRows.Bool(i["enabled"])==false)),("spn_flagged","Владельцев с delegation/preauth-флагами",owners.Count(i=>new[]{"trusted_for_delegation","trusted_to_auth_for_delegation","does_not_require_preauth"}.Any(k=>AdInventoryRows.Bool(i[k])==true))),("spn_unknown","Владельцев с неизвестными параметрами",owners.Count(i=>i.Text("owner_quality")=="unknown"))}.Select(m=>Obj(new{key=m.Item1,label=m.Item2,value=known?(int?)m.Item3:null})));result["limitations"]=new JsonArray(Obj(new{code="spn_scope",text="Владельцы сравниваются только внутри одного запуска сбора directory_accounts и его SearchBase. Разные домены и снимки не объединяются; область сбора может быть неполной."}),Obj(new{code="spn_encryption",text="Поддерживаемое шифрование аккаунта не доказывает фактическое шифрование Kerberos-билета. Неизвестные атрибуты не считаются безопасными."}));return result;
+        var result = new List<JsonObject>();
+        var accounts = rows.ToLookup(r => (r.Int("domain_id"), r.Text("run_id")));
+        foreach (var source in sources)
+        {
+            long domain = source.Int("domain_id");
+            var owners = new Dictionary<string, Dictionary<long, JsonObject>>(StringComparer.OrdinalIgnoreCase);
+            bool complete = source.Text("section_status") == "complete";
+            var seen = new HashSet<long>();
+            foreach (var row in accounts[(domain, source.Text("run_id"))])
+            {
+                long id = row.Int("entity_id");
+                if (id <= 0 || !seen.Add(id)) complete = false;
+                if (row.Text("names") is not { } json) continue;
+                if (JsonNode.Parse(json) is not JsonArray names) { complete = false; continue; }
+                foreach (var item in names)
+                {
+                    if (item is not JsonValue value || !value.TryGetValue<string>(out var name) ||
+                        string.IsNullOrWhiteSpace(name) || name.Length > 512 || name.Any(char.IsControl))
+                    { complete = false; continue; }
+                    if (!owners.TryGetValue(name, out var group)) owners[name] = group = [];
+                    group[id] = row;
+                }
+            }
+            var duplicates = owners.Where(entry => entry.Value.Count > 1).OrderBy(entry => entry.Key, StringComparer.OrdinalIgnoreCase).ToArray();
+            int count = duplicates.Length;
+            if (count == 0 && (!complete || owners.Count == 0 || seen.Count != source.Int("record_count"))) continue;
+            bool many = duplicates.Any(entry => entry.Value.Count > 2);
+            var nameForCommand = count == 1 && duplicates[0].Value.Values.All(o => !string.IsNullOrWhiteSpace(o.Text("entity_name")))
+                && System.Text.RegularExpressions.Regex.IsMatch(duplicates[0].Key, @"\A[A-Za-z0-9_./:-]+\z") ? duplicates[0].Key : "<SPN>";
+            var args = Obj(new { count, spn = count == 1 ? duplicates[0].Key : "", commandSpn = nameForCommand });
+            var rowData = Obj(new
+            {
+                row_id = $"{domain}:domain.spn", control_id = "domain.spn", category = "policies",
+                domain_id = domain, domain_name = source.Text("domain_name"), entity_name = source.Text("domain_name"),
+                entity_type = "domain", source_section = "directory_accounts", observed_at_utc = source.Text("observed_at_utc"),
+                qualification = count > 0 ? "failed" : "passed", actual_value = count, authority = "report_rule_v1",
+                owners = duplicates.SelectMany(entry => entry.Value.Values.Select(owner => new
+                {
+                    spn = entry.Key, entity_id = owner.Int("entity_id"), entity_name = owner.Text("entity_name") is { } name
+                        ? new string(name.Where(c => !char.IsControl(c)).Take(253).ToArray()) : null
+                }))
+            });
+            AdInfrastructure.Describe(rowData, args, count == 0 ? "none" : (many ? "several" : "two") + (count == 1 ? "_one" : ""),
+                count == 1 ? many ? "one_many" : "one" : "multiple", many || count > 1 ? "multiple" : "single");
+            result.Add(rowData);
+        }
+        return result;
     }
 }

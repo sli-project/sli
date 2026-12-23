@@ -54,7 +54,7 @@ internal static class AdParameterHistory
 
     internal static async Task AddPreviousAsync(NpgsqlConnection db, AdV2Request request, List<JsonObject> controls, CancellationToken ct)
     {
-        var comparable = controls.Where(row => row["actual_value"] is not null && row.Text("qualification") != "not_evaluated")
+        var comparable = controls.Where(row => Parameters.ContainsKey(row.Text("control_id")!) && row["actual_value"] is not null && row.Text("qualification") != "not_evaluated")
             .DistinctBy(row => row.Text("row_id"))
             .ToDictionary(row => row.Text("row_id")!);
         if (comparable.Count == 0) return;
