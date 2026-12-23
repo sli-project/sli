@@ -6,6 +6,10 @@ using Npgsql;
 using NpgsqlTypes;
 using Sli.Agent.Core;
 using Sli.Server.Access;
+using Sli.Agent.Protocol;
+using Sli.Server.Agents.Control;
+using Sli.Server.Agents.Ingress;
+using Sli.Server.Auth;
 using Sli.Server.Agents.Diagnostics;
 
 namespace Sli.Server.Workstations;
@@ -125,7 +129,7 @@ internal static class WorkstationControlsReader
         DateTimeOffset boundary,
         DateTimeOffset now,
         CancellationToken ct,
-        string? eventSql = null, string? collection = null)
+        string? eventSql = null, string? collection = null, Principal? principal = null)
     {
         var scope = WorkstationAgentScope.Build(facts, access, reportKey: WorkstationWorkspaceReader.Key, workspace: true);
         bool hasHardware = await TableExistsAsync(db, tx, "public.workstation_hardware_latest465", ct);
@@ -224,6 +228,7 @@ internal static class WorkstationControlsReader
 
         var fleetPosture = new JsonArray();
         int onlineCount = 0, blOk = 0, blOff = 0, blUnknown = 0;
+        int fwOk = 0, fwOff = 0;
         int dfOk = 0, dfDegraded = 0, dfUnknown = 0;
         int sbOk = 0, sbOff = 0, sbUnknown = 0;
         int acOk = 0, acPartial = 0, acOff = 0, acUnknown = 0;
@@ -242,6 +247,8 @@ internal static class WorkstationControlsReader
             var (sbState, secureBoot, tpmEnabled, tpmVersion) = EvaluateSecureBoot(station["hw_inventory"] as JsonObject);
             if (sbState == "ok") sbOk++; else if (sbState == "off") sbOff++; else sbUnknown++;
 
+            var (fw, profiles, running, mask) = EvaluateFirewall(station, now, access, principal);
+            if (fw == "ok") fwOk++; else if (fw == "off") fwOff++;
             var (dfState, dfFlags, dfEngine, dfObserved) = EvaluateDefender(station);
             if (dfState == "ok") dfOk++; else if (dfState == "degraded") dfDegraded++; else dfUnknown++;
 
@@ -279,7 +286,10 @@ internal static class WorkstationControlsReader
                 ["bl"] = blState,
                 ["df"] = dfState,
                 ["sb"] = sbState,
-                ["fw"] = "unknown", // The agent reports audit checks only, without firewall profile states.
+                ["fw"] = fw,
+                ["firewall_profiles"] = profiles,
+                ["firewall_service_running"] = running,
+                ["firewall_active_profiles"] = mask,
                 ["ac"] = acState,
                 ["defender_flags"] = dfFlags,
                 ["defender_engine_version"] = dfEngine,
@@ -358,10 +368,10 @@ internal static class WorkstationControlsReader
             ["secure_boot_ok"] = sbOk,
             ["secure_boot_off"] = sbOff,
             ["secure_boot_unknown"] = sbUnknown,
-            ["firewall_ok"] = 0,
+            ["firewall_ok"] = fwOk,
             ["firewall_conflict"] = 0,
-            ["firewall_off"] = 0,
-            ["firewall_unknown"] = stations.Count,
+            ["firewall_off"] = fwOff,
+            ["firewall_unknown"] = stations.Count - fwOk - fwOff,
             ["app_control_ok"] = acOk,
             ["app_control_partial"] = acPartial,
             ["app_control_off"] = acOff,
@@ -398,10 +408,125 @@ internal static class WorkstationControlsReader
         };
     }
 
+    internal static (string State, JsonObject? Profiles, bool? Running, int? Mask) EvaluateFirewall(
+        JsonObject station, DateTimeOffset now, AccessDecision access, Principal? principal)
+    {
+        const string unknown = "unknown";
+        if (principal is null || station["fw_context"] is not JsonObject agent
+            || agent["config"] is not JsonObject config || agent["collection_policy"] is not JsonObject
+            || station["df_observation"] is not JsonObject observation
+            || observation["firewall"] is not JsonObject fw || !WorkstationDefender.ValidFirewall(fw)
+            || fw["third_party"]?.GetValue<bool>() != false
+            || !Iso8601.TryParseUtc(observation["observed_at"]?.ToString(), out var at)
+            || !Guid.TryParse(station["transport_agent_id"]?.ToString(), out var id)
+            || station["source_instance_id"]?.ToString() is not string source)
+            return (unknown, null, null, null);
+
+        var scope = new WorkstationJournalScope(station["server_id"]!.GetValue<long>(), station["domain_id"]!.GetValue<long>(),
+            "", "", WorkstationFolderAuditControl.WithFolderTargets(config, agent["targets"] as JsonArray), false);
+        if (!WorkstationDefenderControl.CanRead(access, principal, scope))
+            return (unknown, null, null, null);
+        WorkstationDefenderControl.Target target;
+        try { target = WorkstationDefenderControl.EvaluateTarget(agent, id, source, scope, now); }
+        catch (AgentException) { return (unknown, null, null, null); }
+        if (target.Blocker != null || target.Binding != agent["binding"]?.ToString()
+            || !JsonRead.TryInteger(observation["revision"], out var revision) || revision != target.Revision
+            || at > now || now - at >= TimeSpan.FromSeconds(target.MaxAge))
+            return (unknown, null, null, null);
+
+        bool? running = fw["service_running"]?.GetValue<bool>();
+        var profiles = new JsonObject();
+        foreach (string name in new[] { "domain", "private", "public" }) profiles[name] = fw[name]?.DeepClone();
+        string state = running == false || profiles.Any(p => p.Value?.GetValue<bool>() == false) ? "off"
+            : running == true && profiles.All(p => p.Value?.GetValue<bool>() == true) ? "ok" : unknown;
+        return (state, profiles, running, fw["active_profiles"]?.GetValue<int>());
+    }
+
     private static async Task<bool> TableExistsAsync(NpgsqlConnection db, NpgsqlTransaction tx, string regclass, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand($"select to_regclass('{regclass}') is not null", db, tx);
         return await cmd.ExecuteScalarAsync(ct) is true;
+    }
+
+    // Only unassigned targets may match aliases. Use separate key kinds so a
+    // short name never equates two different fully qualified registrations.
+    internal const string FolderTargetScope = """
+        , pending_keys as materialized (
+            select t.target_id,k.kind,k.value
+            from public.workstation_folder_audit_targets625 t
+            cross join lateral (values
+                ('exact',t.station_key),
+                ('name',lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast)),
+                ('registration',lower(split_part(btrim(t.station_key),'.',1) collate pg_catalog.pg_unicode_fast))
+            ) k(kind,value)
+            where t.revoked_at is null and t.agent_id is null
+        ), owner_keys as (
+            select a.transport_agent_id,k.kind,k.value
+            from agents a
+            cross join lateral (values
+                (nullif(lower(rtrim(btrim(a.registration_host_name),'.')),''),true),
+                (lower(rtrim(btrim(a.computer),'.')),false),
+                (lower(rtrim(btrim(a.host_name),'.')),false)
+            ) n(name,registration)
+            cross join lateral (values
+                ('name',n.name),('name',split_part(n.name,'.',1)),
+                ('registration',case when n.registration and strpos(n.name,'.')=0 then n.name end)
+            ) k(kind,value)
+            union all
+            select a.transport_agent_id,'exact',unnest(array[a.transport_agent_id,a.agent_key])
+            from agents a
+            union all
+            select a.transport_agent_id,'exact',unnest(array[si.station_id,'ws:ad:' || si.ad_computer_id::text,
+                                                             'ws:ad:' || si.entity_id::text])
+            from agents a join sli_plugin_workstations.station_inventory si
+              on si.agent_key in (a.transport_agent_id,a.agent_key)
+            union all
+            select issued.target,'exact','ws:ad:' || r.computer_entity_id::text
+            from public.sli_agent_audit issued
+            join public.sli_agent_group_approval_links c on issued.actor='enrollment:' || c.enrollment_token_id::text
+            join public.sli_agent_group_requests r on r.id=c.request_id
+            where issued.action='issue'
+            union all
+            select a.transport_agent_id,'exact','ws:ad:' || cea.target_entity_id::text
+            from agents a join public.core_entity_scope_resources csr
+              on csr.natural_key='core:' || encode(sha256(convert_to(
+                 '["device","sli.agent.key","agent-registry","' || a.transport_agent_id || '"]','UTF8')),'hex')
+            join public.core_entity_associations cea on cea.source_entity_id=csr.entity_id
+            where csr.plugin_id='sli.workstations' and csr.entity_type='device'
+              and csr.resolution='resolved' and cea.relation='directory_computer'
+        ), pending_targets as (
+            select o.transport_agent_id,array_agg(distinct p.target_id) as ids
+            from pending_keys p join owner_keys o using(kind,value)
+            where exists (select 1 from pending_keys)
+            group by o.transport_agent_id
+        )
+        """;
+
+    internal const string FolderTargetJoin = """
+        left join pending_targets pt on pt.transport_agent_id=a.transport_agent_id
+        """;
+
+    internal static readonly string FolderTargets = BuildFolderTargets();
+
+    private static string BuildFolderTargets()
+    {
+        // Candidate keys only narrow the lookup. Keep the delivery predicate authoritative.
+        string registration = "nullif(lower(rtrim(btrim(sa.registration_host_name), '.')), '')";
+        string names = $"array[{registration},lower(rtrim(btrim(fa.computer), '.')),lower(rtrim(btrim(fa.host_name), '.'))]";
+        string ownership = WorkstationFolderAuditControl.AgentOwnershipPredicate
+            .Replace("@agent_id_text", "a.transport_agent_id").Replace("@agent_id", "sa.id")
+            .Replace("@agent_key", "a.agent_key").Replace("@station_names", names)
+            .Replace("@netbios_names", $"array(select split_part(n,'.',1) from unnest({names}) n)")
+            .Replace("@reg_netbios", $"(case when strpos({registration},'.')=0 then {registration} end)");
+        return $"""
+            (select jsonb_agg(items) from (
+                select t.target_id,t.local_path as path,t.recursive,t.audit_read,t.audit_write_delete,t.audit_permissions,t.audit_denials
+                from public.workstation_folder_audit_targets625 t
+                where t.revoked_at is null and (t.agent_id=sa.id or t.target_id=any(pt.ids))
+                  and {ownership}
+                order by t.created_at,t.target_id limit 16
+            ) items)
+            """;
     }
 
     private static async Task<List<JsonObject>> LoadStationsAsync(
@@ -434,9 +559,26 @@ internal static class WorkstationControlsReader
         string hwJoin = hasHardware
             ? "left join public.workstation_hardware_latest465 hw on hw.server_id=a.server_id and hw.domain_id=a.domain_id and hw.source_id::text=a.source_instance_id"
             : "";
-        string dfSelect = hasDefender ? "df.enabled as df_enabled, df.received_at as df_received_at, df.observation as df_observation" : "false as df_enabled, null::timestamptz as df_received_at, null::jsonb as df_observation";
+        bool hasTargets = hasDefender && await WorkstationFolderAuditControl.TableAvailableAsync(db, tx, ct);
+        string targetScope = hasTargets ? FolderTargetScope : "";
+        string targets = hasTargets ? FolderTargets : "null::jsonb";
+        string targetJoin = hasTargets ? FolderTargetJoin : "";
+        string dfSelect = hasDefender ? $"""
+            df.enabled as df_enabled, df.received_at as df_received_at, df.observation as df_observation,
+            case when df.enabled and df.observation ? 'firewall' and sa.machine_role='workstation' and sa.status='active'
+                      and a.collection_state='enabled' and sa.applied_collection_state='active'
+                 then jsonb_build_object('binding',df.binding_sha256,'config',fa.module->'config','targets',{targets},
+                     'rights_probe',jsonb_build_object('windows_product_type',sa.rights_probe->'windows_product_type',
+                         'workstation_defender_v1',sa.rights_probe->'workstation_defender_v1'),
+                     'policy_revision',sa.policy_revision,'applied_policy_revision',sa.applied_policy_revision,
+                     'last_seen',sa.last_seen,'collection_policy',sa.collection_policy) end as fw_context
+            """ : "false as df_enabled, null::timestamptz as df_received_at, null::jsonb as df_observation";
         string dfJoin = hasDefender
-            ? "left join public.sli_workstation_defender597 df on df.agent_id=sa.id"
+            ? """
+              left join public.sli_workstation_defender597 df on df.agent_id=sa.id
+              left join agents fa on fa.transport_agent_id=a.transport_agent_id
+                  and fa.server_id=a.server_id and fa.domain_id=a.domain_id
+              """
             : "";
         string adIpSelect = hasAdVersions ? "coalesce(ev.attributes_json#>>'{attributes,ipv4s,0}', ev.attributes_json#>>'{ipv4s,0}') as ip_address" : "null::text as ip_address";
         string adIpJoin = hasAdVersions
@@ -447,7 +589,7 @@ internal static class WorkstationControlsReader
             ? "left join sli_plugin_workstations.station_summary ss on ss.station_id=a.station_id"
             : "";
 
-        string sql = WorkstationWorkspaceReader.Population + $$"""
+        string sql = WorkstationWorkspaceReader.Population + targetScope + $$"""
 
             select to_jsonb(row)::text from (
                 select a.station_id, a.agent_key, a.transport_agent_id, a.source_instance_id,
@@ -470,6 +612,7 @@ internal static class WorkstationControlsReader
                 left join public.sli_agents sa on sa.id::text = a.transport_agent_id
                 {{hwJoin}}
                 {{dfJoin}}
+                {{targetJoin}}
                 {{adIpJoin}}
                 {{ssJoin}}
                 where {{predicate}}
