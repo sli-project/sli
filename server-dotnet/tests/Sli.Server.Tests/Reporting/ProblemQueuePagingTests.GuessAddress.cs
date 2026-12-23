@@ -66,8 +66,15 @@ public sealed partial class ProblemQueuePagingTests
         Assert.Equal("Подбор пароля с адреса 198.51.100.8: учётных записей — 3",
             Assert.Single(await Queue(context with { Language = "ru" }), row => row["id"]!.GetValue<long>() == 2)["title_text"]!.ToString());
         var noTechnical = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic"]);
-        var redacted = await Queue(context with { Access = noTechnical.Decision, FieldAccess = fields => noTechnical.Fields(fields.ToArray()) });
-        Assert.DoesNotContain("198.51.100.8", Assert.Single(redacted, row => row["id"]!.GetValue<long>() == 2).ToJsonString());
+        var limited = context with { Access = noTechnical.Decision, FieldAccess = fields => noTechnical.Fields(fields.ToArray()) };
+        var redacted = Assert.Single(await Queue(limited), row => row["id"]!.GetValue<long>() == 2);
+        Assert.DoesNotContain("198.51.100.8", redacted.ToJsonString());
+        Assert.False(JsonNode.DeepEquals(group["problem_cohort"], redacted["problem_cohort"]));
+        var restrictedParams = limited.Params.DeepClone().AsObject();
+        restrictedParams["cohort"] = redacted["problem_cohort"]!.ToJsonString();
+        var restrictedMembers = await Queue(limited with { Params = restrictedParams });
+        Assert.Equal([1L, 2L, 3L], restrictedMembers.Select(row => row["id"]!.GetValue<long>()).Order());
+        Assert.All(restrictedMembers, row => Assert.DoesNotContain("198.51.100.8", row.ToJsonString()));
         var spray = await Queue(context with { Params = new() { ["queue_view"] = "open", ["rule_code"] = "semantic.qw.password-spray" } });
         Assert.Equal(7, Assert.Single(spray)["id"]!.GetValue<long>());
 
