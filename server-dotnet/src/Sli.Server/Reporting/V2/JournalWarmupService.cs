@@ -2,6 +2,8 @@ using System.Globalization;
 using Microsoft.Extensions.Primitives;
 using Sli.Server.Access;
 using Sli.Server.Auth;
+using Sli.Server.Infrastructure;
+using Sli.Server.Storage.EventReports;
 using Sli.Server.Workstations;
 
 namespace Sli.Server.Reporting.V2;
@@ -53,6 +55,33 @@ internal sealed class JournalWarmupService(IServiceScopeFactory scopes, IHostApp
         _ = WorkstationActivity.Rank([], now, now, "").ToJson();
     }
 
+    internal static async Task WarmFleetAsync(IPostgresConnectionFactory connections, DateTimeOffset now,
+        DateTimeOffset boundary, CancellationToken ct)
+    {
+        await using var db = await connections.OpenAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
+        await Ws.Exec(db, """
+            set transaction read only; set local statement_timeout='5000ms'; set local jit=off;
+            set local constraint_exclusion=off; set local time zone 'UTC'
+            """, ct);
+        // Planning opens the partition and index descriptors on this backend.
+        // No user scope, event rows or prepared plans survive the transaction.
+        // The first launch of a program can predate the requested seven days.
+        await Ws.Exec(db, """
+            explain (costs off) select 1 from event_hot where event_kind=4688
+            union all select 1 from event_cold_facts where event_kind=4688
+            union all select 1 from event_cold_daily where event_kind=4624
+            """, ct);
+        await Ws.Exec(db, "explain (costs off) " + WorkstationWorkspaceReader.Population + " select * from bound limit 1", ct);
+        await using var cmd = new Npgsql.NpgsqlCommand("explain (costs off) " + WorkstationControlsReader.EventSql, db, tx);
+        cmd.Parameters.AddWithValue("scopes", NpgsqlTypes.NpgsqlDbType.Jsonb, "[]");
+        cmd.Parameters.AddWithValue("from", now.AddDays(-7));
+        cmd.Parameters.AddWithValue("to", now);
+        cmd.Parameters.AddWithValue("boundary", boundary);
+        await cmd.ExecuteNonQueryAsync(ct);
+        await tx.CommitAsync(ct);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -67,6 +96,19 @@ internal sealed class JournalWarmupService(IServiceScopeFactory scopes, IHostApp
             catch (Exception) when (!stoppingToken.IsCancellationRequested)
             {
                 logger.LogWarning("workstation_card_and_queue_warmup_failed");
+            }
+            // Fleet and controls open independent connections on the first visit.
+            try
+            {
+                var connections = services.GetRequiredService<IPostgresConnectionFactory>();
+                var boundary = EventReadService.ShortBoundary(services.GetService<IConfiguration>());
+                var stamp = clock.GetUtcNow();
+                await Task.WhenAll(WarmFleetAsync(connections, stamp, boundary, stoppingToken),
+                    WarmFleetAsync(connections, stamp, boundary, stoppingToken));
+            }
+            catch (Exception) when (!stoppingToken.IsCancellationRequested)
+            {
+                logger.LogWarning("workstation_fleet_warmup_failed");
             }
             long[] domains;
             await using (var db = await database.OpenAsync(false, stoppingToken))
