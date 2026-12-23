@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Server.Storage.EventReports;
 using static Sli.Server.Ad.AdJson;
 
 namespace Sli.Server.Ad;
@@ -74,7 +75,8 @@ internal static class AdUserCard
                 .OfType<string>().Select(s => s.ToLowerInvariant()).Distinct().ToArray();
             bool recent = mode == "recent";
             var rows = recent
-                ? await AdJson.ReadAsync(db, RecentSql(configuration), ct, new[] { 4624, 4625 }, start, end, domain, sid.ToUpperInvariant(), names)
+                ? await AdJson.ReadAsync(db, RecentSql(), ct, new[] { 4624, 4625 }, start, end, domain,
+                    sid.ToUpperInvariant(), names, EventReadService.ShortBoundary(configuration))
                 : await AdJson.ReadAsync(db, AdAccountEvents.Source(configuration, scope: " and h.domain_id=$4",
                 filter: " and h.event_kind in (4624,4625) and (upper(h.actor)=$5 or (h.event_kind=4625 and lower(h.actor)=any($6)))") + ActivitySql, ct,
                 new[] { 4624, 4625 }, start, end, domain, sid.ToUpperInvariant(), names, zone);
@@ -91,40 +93,62 @@ internal static class AdUserCard
         return AdV2Store.Result(request.Key, "ok", [card]);
     }
 
-    // Keep the individual SID and failed-name seeks separate so each can stop on
-    // its own partial index (435). Only the report drawer needs daily aggregates.
-    internal static string RecentSql(IConfiguration? configuration)
+    // OFFSET 0 keeps recorder predicates outside the actor seeks. Otherwise the
+    // recorder index can win over the partial SID/name indexes on busy partitions.
+    internal static string RecentSql()
     {
-        const string bySid = " and h.event_kind in (4624,4625) and upper(h.actor)=$5";
-        const string byName = " and h.event_kind=4625 and lower(h.actor)=candidate.name and upper(h.actor)<>$5";
-        string Hot(string filter) => $"""
-            (select h.event_id as id,h.event_kind as event_id,h.time_created_utc as at_utc,
-                    h.time_created_utc as first_seen_utc,1::bigint as event_count,
-                    left(h.actor,256) as actor,left(h.target,256) as target,left(h.source,256) as source,''::text as summary_key
-             from event_hot h
-             where h.domain_id=$4 and h.time_created_utc>={AdAccountEvents.Boundary(configuration)}
-               and h.time_created_utc>=$2 and h.time_created_utc<$3 {filter}
-               and h.method->>'$channel'='Security' and h.method->>'$provider'='Microsoft-Windows-Security-Auditing'
-               and (h.method->>'$server_id')::bigint=any(array(
-                   select s.id from servers s where s.domain_id=$4 and s.role='domain_controller'))
-             order by h.time_created_utc desc,h.event_id desc limit 50)
-            """;
-        return AdAccountEvents.Source(configuration, hot: false, scope: " and h.domain_id=$4",
-            filter: " and h.event_kind in (4624,4625) and (upper(h.actor)=$5 or (h.event_kind=4625 and lower(h.actor)=any($6)))") + $"""
-            , pages as (
-                {Hot(bySid)}
-                union all
-                select failed.* from unnest($6::text[]) candidate(name) cross join lateral {Hot(byName)} failed
-                union all
-                (select id,event_id,last_seen_utc as at_utc,first_seen_utc,event_count,
-                        left(actor,256),left(target,256),left(source,256),summary_key
-                 from account_events where time_created_utc >= $2 and time_created_utc < $3
-                 order by last_seen_utc desc,id desc nulls last,summary_key limit 50)
+        const string bySid = "k.sid and h.event_kind in (4624,4625) and upper(h.actor)=k.actor";
+        const string byName = "not k.sid and h.event_kind=4625 and lower(h.actor)=k.actor and upper(h.actor)<>$5";
+        return $"""
+            with keys as (select true as sid,$5 as actor union all select false,n from unnest($6::text[]) n),
+            pages as (
+                select p.* from keys k cross join lateral (
+                    select q.id,q.event_id,q.at_utc,q.first_seen_utc,q.event_count,
+                           left(q.actor,256) as actor,left(q.target,256) as target,left(q.source,256) as source,q.summary_key
+                    from (
+                        {RecentExact("event_hot", ">=", bySid)}
+                        union all
+                        {RecentExact("event_hot", ">=", byName)}
+                        union all
+                        {RecentExact("event_cold_facts", "<", bySid)}
+                        union all
+                        {RecentExact("event_cold_facts", "<", byName)}
+                        union all
+                        {RecentDaily(bySid)}
+                        union all
+                        {RecentDaily(byName)}
+                        offset 0
+                    ) q
+                    where q.event_id=any($1) and q.first_seen_utc>=$2 and q.first_seen_utc<$3
+                      and q.method->>'$channel'='Security' and q.method->>'$provider'='Microsoft-Windows-Security-Auditing'
+                      and (q.method->>'$server_id')::bigint=any(array(
+                          select id from servers where domain_id=$4 and role='domain_controller'))
+                    order by q.at_utc desc,q.id desc nulls last,q.summary_key limit 50
+                ) p
             )
             select jsonb_agg(to_jsonb(r) order by at_utc desc,id desc nulls last,summary_key)::text as timeline
             from (select * from pages order by at_utc desc,id desc nulls last,summary_key limit 50) r
             """;
     }
+
+    private static string RecentExact(string table, string comparison, string filter) => $"""
+        select h.event_id as id,h.event_kind as event_id,h.time_created_utc as at_utc,
+               h.time_created_utc as first_seen_utc,1::bigint as event_count,
+               h.actor,h.target,h.source,''::text as summary_key,h.method
+        from {table} h where {filter} and h.domain_id=$4 and h.time_created_utc{comparison}$7
+          and h.time_created_utc>=$2 and h.time_created_utc<$3
+        """;
+
+    private static string RecentDaily(string filter) => $"""
+        select null::bigint,h.event_kind,
+               case when h.last_seen_utc>=$3 then h.first_seen_utc else h.last_seen_utc end,
+               case when h.first_seen_utc<$2 then h.last_seen_utc else h.first_seen_utc end,
+               case when h.first_seen_utc>=$2 and h.last_seen_utc<$3 then h.event_count end,
+               h.actor,h.target,h.source,encode(h.grouping_key,'hex'),h.method
+        from event_cold_daily h where {filter} and h.domain_id=$4 and h.day<($7 at time zone 'UTC')::date
+          and h.day between ($2 at time zone 'UTC')::date and ($3 at time zone 'UTC')::date
+          and h.last_seen_utc>=$2 and h.first_seen_utc<$3
+        """;
 
     // A retained group that spans local midnight cannot be divided into exact local counts.
     // 4624 and 4625 both store the attempted account in actor.
