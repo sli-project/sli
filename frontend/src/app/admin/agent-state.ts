@@ -14,15 +14,55 @@ export function useAgentSetup(enabled = true) {
     enabled, staleTime: 5_000, retry: false, refetchInterval: 30_000 });
 }
 
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+
+export function parseAgentTimeNs(value?: string | null): bigint | null {
+  if (typeof value !== "string") return null;
+  const match = ISO_TIMESTAMP_RE.exec(value.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracRaw = match[7] ?? "";
+  const tz = match[8];
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return null;
+  const utcCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    utcCheck.getUTCFullYear() !== year ||
+    utcCheck.getUTCMonth() !== month - 1 ||
+    utcCheck.getUTCDate() !== day ||
+    utcCheck.getUTCHours() !== hour ||
+    utcCheck.getUTCMinutes() !== minute ||
+    utcCheck.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+  let offsetSeconds = 0n;
+  if (tz !== "Z") {
+    const sign = tz[0] === "+" ? 1n : -1n;
+    const tzH = Number(tz.slice(1, 3));
+    const tzM = Number(tz.slice(4, 6));
+    if (tzH > 23 || tzM > 59) return null;
+    offsetSeconds = sign * BigInt(tzH * 3600 + tzM * 60);
+  }
+  const epochSeconds = BigInt(Math.trunc(utcCheck.getTime() / 1000)) - offsetSeconds;
+  const fracNs = BigInt(fracRaw.padEnd(9, "0"));
+  return epochSeconds * 1_000_000_000n + fracNs;
+}
+
 export function newestAgentTime(times: Array<string | null | undefined>) {
-  return times.filter((time): time is string => Number.isFinite(Date.parse(time ?? "")))
-    .sort((left, right) => Date.parse(right) - Date.parse(left))[0] ?? null;
+  return times
+    .map((time) => ({ time, ns: parseAgentTimeNs(time) }))
+    .filter((entry): entry is { time: string; ns: bigint } => typeof entry.time === "string" && entry.ns !== null)
+    .sort((left, right) => (right.ns > left.ns ? 1 : right.ns < left.ns ? -1 : 0))[0]?.time ?? null;
 }
 
 export function parseAgentTime(value?: string | null): number | null {
-  if (typeof value !== "string") return null;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
+  const ns = parseAgentTimeNs(value);
+  return ns === null ? null : Number(ns / 1_000_000n);
 }
 
 function isPendingPolicy(agent: AgentItem) {
@@ -40,7 +80,9 @@ function observationDeliveryOutage(agent: AgentObservation, extraLastPacketAt?: 
   const lastData = newestAgentTime(stopped.map((channel) => channel.last_packet_at));
   const boundary = lastData ?? newestAgentTime(stopped.map((channel) => channel.issue_since_utc));
   const latestPacket = newestAgentTime([agent.last_packet_at, extraLastPacketAt]);
-  if (!latestPacket || boundary && Date.parse(latestPacket) <= Date.parse(boundary))
+  const latestPacketNs = parseAgentTimeNs(latestPacket);
+  const boundaryNs = parseAgentTimeNs(boundary);
+  if (latestPacketNs === null || (boundaryNs !== null && latestPacketNs <= boundaryNs))
     return { state: "silent", since: boundary };
   return null;
 }
@@ -48,23 +90,23 @@ function observationDeliveryOutage(agent: AgentObservation, extraLastPacketAt?: 
 function inventoryContactAvailability(agent: AgentItem): AgentAvailability {
   if (agent.status !== "active") return { state: "disabled" };
   if (agent.last_seen === null) return { state: "offline", since: null };
-  const lastSeen = parseAgentTime(agent.last_seen);
-  const checkedAt = parseAgentTime(agent.checked_at_utc);
-  if (lastSeen === null || checkedAt === null) return { state: "unknown" };
-  const ageMs = checkedAt - lastSeen;
-  if (ageMs < 0) return { state: "offline" };
+  const lastSeenNs = parseAgentTimeNs(agent.last_seen);
+  const checkedAtNs = parseAgentTimeNs(agent.checked_at_utc);
+  if (lastSeenNs === null || checkedAtNs === null) return { state: "unknown" };
+  const ageNs = checkedAtNs - lastSeenNs;
+  if (ageNs < 0n) return { state: "offline" };
   const rawInterval = agent.collection_policy?.interval_seconds;
   const interval = typeof rawInterval === "number" && Number.isFinite(rawInterval) && rawInterval >= 0 ? rawInterval : 60;
-  return Math.floor(ageMs / 1000) > Math.max(300, interval * 3)
+  return Number(ageNs / 1_000_000_000n) > Math.max(300, interval * 3)
     ? { state: "offline", since: agent.last_seen } : { state: "online" };
 }
 
 export function inventoryProvesNewerHeartbeat(agent: AgentItem, observation?: AgentObservation, setupCheckedAtUtc?: string | null) {
   if (!observation || observation.id !== agent.id) return false;
-  const setupChecked = parseAgentTime(setupCheckedAtUtc);
-  const invLastSeen = parseAgentTime(agent.last_seen);
-  const invChecked = parseAgentTime(agent.checked_at_utc);
-  return setupChecked !== null && invLastSeen !== null && invLastSeen > setupChecked && invChecked !== null;
+  const setupCheckedNs = parseAgentTimeNs(setupCheckedAtUtc);
+  const invLastSeenNs = parseAgentTimeNs(agent.last_seen);
+  const invCheckedNs = parseAgentTimeNs(agent.checked_at_utc);
+  return setupCheckedNs !== null && invLastSeenNs !== null && invLastSeenNs > setupCheckedNs && invCheckedNs !== null;
 }
 
 export function agentObservationFor(agent: Pick<AgentItem, "id" | "host_id">, observations: Map<string, AgentObservation>) {

@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { api, type AgentCollectionHealth, type PluginState } from "../../api/client";
 import { selectedDomain } from "../domain-navigation";
-import { agentObservations, isSilentAgent } from "./agent-state";
+import { agentObservations, isSilentAgent, parseAgentTime } from "./agent-state";
 import { plural, t, type MessageKey } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { EMPTY_VALUE, formatNumber } from "../../shared/format";
@@ -68,8 +68,9 @@ export function moduleStatusText(item: PluginState, timeZone: string, serverCoun
         .flatMap(module => module.channels).map(channel => channel.last_import_at)
         .filter((stamp): stamp is string => !!stamp && Number.isFinite(Date.parse(stamp)))
         .sort((left, right) => Date.parse(right) - Date.parse(left))[0] : undefined;
-    const checkedMs = typeof checkedAtUtc === "string" && Number.isFinite(Date.parse(checkedAtUtc)) ? Date.parse(checkedAtUtc) : null;
-    const hours = lastData && checkedMs !== null ? Math.floor((checkedMs - Date.parse(lastData)) / 3_600_000) : 0;
+    const checkedMs = parseAgentTime(checkedAtUtc);
+    const lastDataMs = parseAgentTime(lastData);
+    const hours = lastDataMs !== null && checkedMs !== null ? Math.floor((checkedMs - lastDataMs) / 3_600_000) : 0;
     if (name) return hours > 0 ? t("plugins.status.checkAgentSince", { hours: formatNumber(hours, { style: "unit", unit: "hour", unitDisplay: "long" }), name })
       : t("plugins.status.checkAgent", { name });
     return silentAgents.length ? t("plugins.silentAgents", { count: silentAgents.length }) : t("plugins.status.deliveryDelayed");

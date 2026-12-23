@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { ProblemsTrendData, TrendSeverity } from "../../api/home-period";
 import { Button, Chart, Select } from "../../design-system";
-import { agentAvailability, agentObservations, useAgentSetup } from "../admin/agent-state";
+import { agentAvailability, agentObservations, parseAgentTime, useAgentSetup } from "../admin/agent-state";
 import { useEffectiveAccess } from "../App";
 import { t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
@@ -27,8 +27,8 @@ export function useTrendVisibility(user: string | undefined) {
 }
 
 function packetAge(at: string | null, checkedAtUtc?: string | null) {
-  const checkedMs = typeof checkedAtUtc === "string" && Number.isFinite(Date.parse(checkedAtUtc)) ? Date.parse(checkedAtUtc) : null;
-  const atMs = typeof at === "string" && Number.isFinite(Date.parse(at)) ? Date.parse(at) : null;
+  const checkedMs = parseAgentTime(checkedAtUtc);
+  const atMs = parseAgentTime(at);
   if (checkedMs === null || atMs === null) return "—";
   const seconds = Math.floor((checkedMs - atMs) / 1000);
   if (!Number.isFinite(seconds) || seconds < 0) return "—";

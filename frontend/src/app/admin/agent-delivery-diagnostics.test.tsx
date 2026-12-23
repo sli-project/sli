@@ -26,14 +26,20 @@ it("does not mistake HTTP 200 or last_seen for successful delivery", () => {
   expect(screen.queryByRole("link")).toBeNull();
 });
 it("marks an old report stale despite a recent last_seen and opposite browser clock", () => {
-  vi.spyOn(Date, "now").mockReturnValue(Date.parse(now));
-  render(<AgentDeliveryDiagnostics agent={{ ...agent, checked_at_utc: "2026-10-23T09:00:00Z", last_seen: "2026-10-23T09:00:00Z" }}/>);
-  expect(screen.getByRole("status").textContent).toBe(t("agents.delivery.stale"));
+  for (const skew of [-600_000, 600_000]) {
+    cleanup();
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse(now) + skew);
+    render(<AgentDeliveryDiagnostics agent={{ ...agent, checked_at_utc: "2026-10-23T09:00:00Z", last_seen: "2026-10-23T09:00:00Z" }}/>);
+    expect(screen.getByRole("status").textContent).toBe(t("agents.delivery.stale"));
+  }
 });
-it("marks a report stale when inventory check time is missing", () => {
-  vi.spyOn(Date, "now").mockReturnValue(Date.parse(now));
-  render(<AgentDeliveryDiagnostics agent={{ ...agent, checked_at_utc: undefined }}/>);
-  expect(screen.getByRole("status").textContent).toBe(t("agents.delivery.stale"));
+it("marks a report stale when inventory check time is missing or malformed", () => {
+  for (const bad of [undefined, "0"]) {
+    cleanup();
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse(now));
+    render(<AgentDeliveryDiagnostics agent={{ ...agent, checked_at_utc: bad }}/>);
+    expect(screen.getByRole("status").textContent).toBe(t("agents.delivery.stale"));
+  }
 });
 it("renders unknown reasons safely without displaying arbitrary server text", () => {
   render(<AgentDeliveryDiagnostics agent={{ ...agent, delivery_diagnostics: { reported_at: now, items: [{ ...item, error_code: "private-token-text" }] } }}/>);

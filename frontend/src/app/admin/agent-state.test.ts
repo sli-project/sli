@@ -290,4 +290,63 @@ describe("server-time diagnostics and plugin status", () => {
     expect(moduleStatusText(plugin, "UTC", 1, [silent], "2026-12-23T08:19:00Z")).toContain("3 hours");
     expect(moduleStatusText(plugin, "UTC", 1, [silent], undefined)).toBe(t("plugins.status.checkAgent", { name: "FS-01" }));
   });
+
+  it("rejects malformed timestamps like \"0\" instead of treating them as year 2000 offline", () => {
+    for (const bad of ["0", "123", "2026-02-30T00:00:00Z", "2026-12-23T08:19:00"]) {
+      const item = makeAgent({
+        last_seen: "2026-12-23T08:19:00Z",
+        checked_at_utc: bad,
+      });
+      expect(agentAvailability(item), `checked_at_utc=${bad}`).toEqual({ state: "unknown" });
+      expect(isSilentAgent(item), `isSilentAgent checked_at_utc=${bad}`).toBe(false);
+    }
+  });
+
+  it("compares future contacts at microsecond precision matching server rules", () => {
+    const futureMicro = makeAgent({
+      checked_at_utc: "2026-12-24T08:19:10.000000Z",
+      last_seen: "2026-12-24T08:19:10.000001Z",
+    });
+    expect(agentAvailability(futureMicro)).toEqual({ state: "offline" });
+
+    const pastMicro = makeAgent({
+      checked_at_utc: "2026-12-24T08:19:10.000001Z",
+      last_seen: "2026-12-24T08:19:10.000000Z",
+    });
+    expect(agentAvailability(pastMicro)).toEqual({ state: "online" });
+  });
+
+  it("uses collectionDiagnosis with server checked_at_utc under both browser skew directions", () => {
+    setLocale("en");
+    const diagAgent = makeAgent({
+      policy_revision: 1,
+      applied_policy_revision: 1,
+      eventlog_diagnostics: {
+        reported_at: "2026-12-23T08:10:00Z",
+        items: [
+          {
+            channel: "Security",
+            observed_at_utc: "2026-12-23T08:10:00Z",
+            policy_revision: 1,
+            error: {
+              exception_class: "Win32Exception",
+              winerror: 5,
+              hresult: null,
+              channel: "Security",
+              record_id: 1,
+              bookmark_present: true,
+              stage: "open",
+            },
+          },
+        ],
+      },
+    });
+    const serverMs = Date.parse("2026-12-23T08:15:00Z");
+    for (const skew of [-600_000, 600_000]) {
+      vi.spyOn(Date, "now").mockReturnValue(serverMs + skew);
+      expect(collectionDiagnosis(diagAgent, "UTC", 60, "2026-12-23T08:15:00Z")?.state).toContain("Security");
+      expect(collectionDiagnosis(diagAgent, "UTC", 60, "2026-12-23T08:30:00Z")).toBeNull();
+      expect(collectionDiagnosis(diagAgent, "UTC", 60, "0")).toBeNull();
+    }
+  });
 });

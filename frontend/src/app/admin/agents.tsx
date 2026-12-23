@@ -128,21 +128,25 @@ function agentCollectionState(
     return { state, action: t("systemStatus.action.agent") };
   }
   if (availability.state === "silent") {
+    const newerInventory = inventoryProvesNewerHeartbeat(agent, observed, setupCheckedAtUtc);
+    const effectiveSource = newerInventory ? undefined : source;
     const state = availability.since ? t("systemStatus.source.silent", { name: agentHostName(agent),
-      time: formatDateTime(availability.since, timeZone, { withYear: false }) }) : source?.state ?? t("agents.notConnected");
-    return { state, action: source?.action ?? t("systemStatus.action.agent") };
+      time: formatDateTime(availability.since, timeZone, { withYear: false }) }) : effectiveSource?.state ?? t("agents.notConnected");
+    return { state, action: effectiveSource?.action ?? t("systemStatus.action.agent") };
   }
   if (!agent.assigned_modules.some((module) => typeof module === "string" || module.enabled)) {
     const role = computerRole(agent);
     return { state: t("agents.connectedWithoutCollection"), action: t("agents.enableCollection"),
       href: role ? `/app/admin/plugins/${rolePlugins[role]}` : "/app/plugins" };
   }
-  if (source?.href) return { state: source.state, action: source.action };
+  const newerInventory = inventoryProvesNewerHeartbeat(agent, observed, setupCheckedAtUtc);
+  const effectiveSource = newerInventory ? undefined : source;
+  if (effectiveSource?.href) return { state: effectiveSource.state, action: effectiveSource.action };
   if (agent.collection_policy && agent.collection_policy.state !== "active") {
     return { state: t("collectionDiagnosis.paused"), action: t("collectionDiagnosis.resume") };
   }
-  const useObserved = Boolean(observed) && !inventoryProvesNewerHeartbeat(agent, observed, setupCheckedAtUtc);
-  const issue = source ? null : collectionDiagnosis(
+  const useObserved = Boolean(observed) && !newerInventory;
+  const issue = effectiveSource ? null : collectionDiagnosis(
     useObserved ? observed! : agent,
     timeZone,
     agent.collection_policy?.interval_seconds,
@@ -253,7 +257,7 @@ function AgentsContent() {
     const observation = observed(agent);
     return agentCollectionState(agent, timeZone, observation, observation ? sources.get(observation.id) : sources.get(agent.id), setupCheckedAt);
   };
-  const counts = agentCounts(health);
+  const rawCounts = agentCounts(health);
   const [probe, setProbe] = useState<{ id: string; previous?: string }>();
   const [cardView, setCardView] = useState<{ id: string | undefined; tab: string }>();
   const cardTab = cardView && cardView.id === selectedId ? cardView.tab
@@ -323,10 +327,27 @@ function AgentsContent() {
     }),
     disabled: items.filter((item) => item.status !== "active"),
   };
-  const pendingFromOlderRead = items.filter((item) => {
+  let onlineDelta = 0;
+  let silentDelta = 0;
+  for (const item of items) {
+    if (item.status !== "active") continue;
     const observation = observed(item);
-    return isApplyingCollectionPolicy(item, observation, setupCheckedAt) && !!observation && isSilentAgent(observation);
-  }).length;
+    if (!observation) continue;
+    const oldAvail = agentAvailability(observation);
+    const oldSilent = isSilentAgent(observation);
+    const oldOnline = oldAvail.state === "online";
+    const newApplying = isApplyingCollectionPolicy(item, observation, setupCheckedAt);
+    const newAvail = agentAvailability(item, observation, setupCheckedAt);
+    const newSilent = !newApplying && isSilentAgent(item, observation, setupCheckedAt);
+    const newOnline = newAvail.state === "online";
+    if (oldSilent !== newSilent) silentDelta += newSilent ? 1 : -1;
+    if (oldOnline !== newOnline) onlineDelta += newOnline ? 1 : -1;
+  }
+  const counts = rawCounts ? {
+    total: rawCounts.total,
+    online: Math.max(0, rawCounts.online + onlineDelta),
+    silent: Math.max(0, rawCounts.silent + silentDelta),
+  } : null;
   const columns: TableColumn<InventoryRow>[] = [
     { key: "host_name", label: t("agents.hostName"), render: (row) => "reason" in row ? row.reported_hostname || EMPTY_VALUE : agentHostName(row) },
     { key: "agent_version", label: t("agents.version"), render: (row) => "reason" in row ? EMPTY_VALUE : row.agent_version || EMPTY_VALUE },
@@ -490,7 +511,7 @@ function AgentsContent() {
     ) : null}
     <FilterChips label={t("agents.title")} value={filter}
       items={quickFilters.map((key) => ({ key, label: t(`agents.quick.${key}`), count: String(key === "all" ? counts?.total ?? groups.all.length - rejections.length
-        : key === "silent" ? counts ? counts.silent - pendingFromOlderRead : groups.silent.length : groups[key].length) }))}
+        : key === "silent" ? counts ? counts.silent : groups.silent.length : groups[key].length) }))}
       onChange={(key) => { const next = quickFilters.find((item) => item === key); if (next) setQuickFilter(next); }}/>
     {inventory.isLoading ? <StateView state="loading"/> : inventory.isLoadingError ? <div><p role="alert">{t("agents.loadError")}</p><button className="sli-ds-button" onClick={() => void inventory.refetch()}>{t("state.retry")}</button></div>
       : groups[filter].length ? <div className="sli-ds-report__views"><DataTable key={filter} localPagination rows={groups[filter]}
