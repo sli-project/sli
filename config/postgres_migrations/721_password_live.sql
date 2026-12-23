@@ -230,7 +230,7 @@ revoke all on function public.spray_duplicates721(bigint[],timestamptz[],timesta
 
 create function public.repair_spray721() returns void
 language plpgsql set search_path=pg_catalog,pg_temp as $$
-declare target record; pair record; proven_names bigint; lo timestamptz; hi timestamptz; facts jsonb; observed jsonb; proven bigint;
+declare target record; pair record; proven_names bigint; lo timestamptz; hi timestamptz; facts jsonb; proven bigint;
 begin
     for target in
         select scope_key,entity_key,episode_key
@@ -265,6 +265,7 @@ begin
         hi:=greatest((pair.bounds->>'last_failure')::timestamptz,(pair.history->>'last_failure')::timestamptz);
         proven:=greatest((pair.live->>'attempts')::bigint,(pair.history->>'attempts')::bigint);
         facts:=case when proven=(pair.history->>'attempts')::bigint then pair.history else pair.live end;
+        proven_names:=greatest((pair.live->>'account_count')::bigint,(pair.history->>'account_count')::bigint);
         -- Both lanes can contain the very same native ID. Count it once.
         with hits as (
             select distinct on(h.event_id) h.event_id,h.time_created_utc,h.domain_id,h.event_kind,
@@ -292,48 +293,41 @@ begin
             from hits where event_kind=4771 or eligible
             group by domain_id,casefold(label collate pg_catalog.pg_unicode_fast)
             having bool_or(eligible) and bool_or(event_kind=4771)
-        ), names as (
+        ), observed as (
             select min(label) label,count(*) n,min(time_created_utc) at
             from hits where length(label) between 1 and 256 and label<>'-'
               and not exists(select 1 from duplicates d where d.event_id=hits.event_id)
             group by casefold(label collate pg_catalog.pg_unicode_fast)
+        ), proofs as (
+            -- Retention can leave more rows than either proof while losing a proven name.
+            select label,n,at from observed
+            union all
+            select label,coalesce(n::bigint,1),first_seen::timestamptz
+            from (values(pair.live),(pair.history)) lanes(doc)
+            cross join lateral rows from (
+                jsonb_array_elements_text(coalesce(doc->'account_members',doc->'accounts')),
+                jsonb_array_elements_text(doc->'account_attempts'),
+                jsonb_array_elements_text(doc->'account_first_seen')
+            ) a(label,n,first_seen)
+            where label is not null
+        ), names as (
+            select min(label) label,max(n) n,min(at) at from proofs
+            group by casefold(label collate pg_catalog.pg_unicode_fast)
+        ), ranked as (
+            select *,row_number() over w ord,
+                sum(octet_length(to_jsonb(label)::text)+64) over w bytes
+            from names window w as (order by at desc nulls last,n desc,label)
+        ), bounded as (
+            select *,case when facts ? 'workstation' then ord<=256 else bytes<=384*1024 end fitting
+            from ranked
         )
-        select jsonb_build_object('attempts',sum(n),'account_count',count(*),
-            'account_members',jsonb_agg(label order by at desc,n desc,label),
-            'account_attempts',jsonb_agg(n order by at desc,n desc,label),
-            'account_first_seen',jsonb_agg(at order by at desc,n desc,label)) into observed from names;
-        proven_names:=greatest((pair.live->>'account_count')::bigint,(pair.history->>'account_count')::bigint);
-        if (observed->>'attempts')::bigint>=proven and (observed->>'account_count')::bigint>=proven_names then
-            facts:=facts||observed||jsonb_build_object('accounts',(select jsonb_agg(value order by ord)
-                from jsonb_array_elements(observed->'account_members') with ordinality a(value,ord) where ord<=20));
-        else
-            -- Both proofs may describe the same attempts. Combine lower bounds by name.
-            with names as (
-                select min(label) label,max(coalesce(n::bigint,1)) n,min(first_seen::timestamptz) at
-                from (values(pair.live),(pair.history)) proofs(doc)
-                cross join lateral rows from (
-                    jsonb_array_elements_text(coalesce(doc->'account_members',doc->'accounts')),
-                    jsonb_array_elements_text(doc->'account_attempts'),
-                    jsonb_array_elements_text(doc->'account_first_seen')
-                ) a(label,n,first_seen)
-                where label is not null
-                group by casefold(label collate pg_catalog.pg_unicode_fast)
-            ), ranked as (
-                select *,row_number() over w ord,
-                    sum(octet_length(to_jsonb(label)::text)+64) over w bytes
-                from names window w as (order by at desc nulls last,n desc,label)
-            ), bounded as (
-                select *,case when facts ? 'workstation' then ord<=256 else bytes<=384*1024 end fitting
-                from ranked
-            )
-            select facts||jsonb_build_object('attempts',greatest(proven,sum(n)),
-                'account_count',greatest(proven_names,count(*)),
-                'accounts',jsonb_agg(label order by ord) filter(where ord<=20),
-                'account_members',jsonb_agg(label order by ord) filter(where fitting),
-                'account_attempts',jsonb_agg(n order by ord) filter(where fitting),
-                'account_first_seen',jsonb_agg(at order by ord) filter(where fitting))
-            into facts from bounded;
-        end if;
+        select facts||jsonb_build_object('attempts',greatest(proven,sum(n)),
+            'account_count',greatest(proven_names,count(*)),
+            'accounts',jsonb_agg(label order by ord) filter(where ord<=20),
+            'account_members',jsonb_agg(label order by ord) filter(where fitting),
+            'account_attempts',jsonb_agg(n order by ord) filter(where fitting),
+            'account_first_seen',jsonb_agg(at order by ord) filter(where fitting))
+        into facts from bounded;
         facts:=facts||jsonb_build_object('first',lo,'last_failure',hi,'last',
             greatest(hi,(pair.live->>'last')::timestamptz,(pair.history->>'last')::timestamptz),
             'password_success',coalesce((pair.live->>'password_success')::boolean,false) or coalesce((pair.history->>'password_success')::boolean,false));

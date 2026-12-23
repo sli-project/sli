@@ -126,7 +126,8 @@ public sealed partial class PasswordThresholdPostgresTests
             var page = (await sql.Rows("select * from public.password_live_pass721(@s,@rule,@at)", ct,
                 ("s", scope.Document), ("rule", PasswordAttacks.Spray), ("at", now))).Single();
             Assert.Equal(8192, page["seeds"]!.AsArray().Count);
-            Assert.Equal(2900012L, page["end_id"]!.GetValue<long>());
+            await using var latest = new NpgsqlCommand("select max(event_id) from event_hot where event_kind=4625", owner);
+            Assert.Equal(await latest.ExecuteScalarAsync(ct), page["end_id"]!.GetValue<long>());
             await plan.RollbackAsync(ct);
         }
         var work = new SemanticWork();
@@ -146,11 +147,50 @@ public sealed partial class PasswordThresholdPostgresTests
         }
         Assert.Contains(await Findings(owner, PasswordAttacks.Spray, ct), f => f.Facts.Text("source") == "192.0.2.22");
         Assert.Equal(restart ? 8192 : 12, scanned);
-        await using var tx = await worker.BeginTransactionAsync(ct);
-        Assert.Equal(0, await DetectionProducer.RunIdentity(new DetectionSql(worker, tx),
-            new JsonObject { ["scope"] = scope.Document }, now, ct, kerberosLive: true));
-        await tx.CommitAsync(ct);
-        output.WriteLine($"Kerberos completed after the first live pass at {watch.Elapsed.TotalSeconds:F3}s");
+    }
+
+    [Fact]
+    public async Task Live721_kerberos_precedes_waiting_spray_work()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var now = DateTimeOffset.UtcNow.AddSeconds(-30);
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        var pending = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            eventKinds: [4776], nativeAccounts: ["early"], nativeWorkstations: ["WS-01"],
+            nativeAddresses: ["-"], nativeCredentialStatus: "0xc000006a", occurredAt: now.AddMinutes(-1));
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, pending, ct);
+        await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
+        var scope = await Scope(worker, ct);
+        await Pass(runtime, worker, scope, PasswordAttacks.Spray, now.AddMinutes(-2), ct);
+        Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, PasswordAttacks.Spray, now, ct, true, separateNtlm: true));
+        await using var backlog = new NpgsqlCommand("select count(*) from ntlm_work721 where live", owner);
+        Assert.Equal(1L, await backlog.ExecuteScalarAsync(ct));
+        var spray = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            registered: (agent, agent, 900001, 1), packetId: Guid.NewGuid(), sequence: 2, firstRecordId: 2,
+            eventKinds: Enumerable.Repeat(4625, 12).ToArray(), occurredAt: now.AddSeconds(1),
+            nativeAccounts: Enumerable.Range(1, 12).Select(i => $"fixture-{i}").ToArray(),
+            nativeAddresses: Enumerable.Repeat("192.0.2.22", 12).ToArray());
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, spray, ct);
+        var ticket = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+            registered: (agent, agent, 900001, 1), packetId: Guid.NewGuid(), sequence: 3, firstRecordId: 14,
+            eventKinds: [4768], occurredAt: now.AddSeconds(2), nativeAccounts: ["fixture-ticket"],
+            nativeFields: new Dictionary<string, string> { ["Status"] = "0x0", ["PreAuthType"] = "0" });
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, ticket, ct);
+
+        var producer = new DetectionProducer(new(), new()) { Work = new SemanticWork(), Runtime = runtime };
+        var round = await producer.RunOnceAsync(worker, ct, discovered: null, refreshImport: false, live: true);
+        Assert.Equal(0, round.Failed);
+        await using var jobs = new NpgsqlCommand("""
+            select array_agg(s.document_json->>'rule_id' order by j.created_at)
+            from semantic_risk_evaluation_jobs j join semantic_qw_signals s on s.signal_id=j.qw_signal_id
+            where j.evaluation_status='queued' and s.document_json->>'rule_id' in ('qw.asrep-roasting','qw.password-spray')
+            """, owner);
+        Assert.Equal(new[] { "qw.asrep-roasting", PasswordAttacks.Spray }, (string[]?)await jobs.ExecuteScalarAsync(ct));
     }
 
     [Fact]

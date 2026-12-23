@@ -19,6 +19,9 @@ public sealed partial class PasswordThresholdPostgresTests
     [Fact]
     public Task Live721_repair_expired_proofs() => RepairHistory("expired");
 
+    [Fact]
+    public Task Live721_repair_partial_raw_keeps_proven_names() => RepairHistory("partial");
+
     private static async Task RepairHistory(string shape)
     {
         var ct = TestContext.Current.CancellationToken;
@@ -28,10 +31,12 @@ public sealed partial class PasswordThresholdPostgresTests
         await using var runtime = Runtime(fixture);
         await using var worker = await runtime.OpenAsync(ct);
         var now = DateTimeOffset.UtcNow.AddMinutes(-2);
+        bool partial = shape == "partial";
+        int size = partial ? 100 : 12;
         var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
-            eventKinds: Enumerable.Repeat(4625, 12).ToArray(), occurredAt: now,
-            nativeAccounts: Enumerable.Range(1, 12).Select(i => $"fixture-{i}").ToArray(),
-            nativeAddresses: Enumerable.Repeat("192.0.2.11", 12).ToArray());
+            eventKinds: Enumerable.Repeat(4625, size).ToArray(), occurredAt: now,
+            nativeAccounts: Enumerable.Range(1, size).Select(i => $"fixture-{(partial ? (i - 1) % 20 + 11 : i)}").ToArray(),
+            nativeAddresses: Enumerable.Repeat("192.0.2.11", size).ToArray());
         await ShortEventAdmissionPostgresTests.WriteAsync(fixture, packet, ct);
         await PostCollectionPostgres.Sql(owner, "update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc'", ct);
         await Pass(runtime, worker, await Scope(worker, ct), PasswordAttacks.Spray, now, ct);
@@ -43,7 +48,7 @@ public sealed partial class PasswordThresholdPostgresTests
         static DateTimeOffset At(int day, int hour, int minute, int second = 0) => new(2025, 12, day, hour, minute, second, TimeSpan.Zero);
         JsonObject Proof(DateTimeOffset start, DateTimeOffset end, int total, int count, bool success = false, bool live = false)
         {
-            var names = Enumerable.Range(0, count).Select(i => (live ? "Fixture-" : "fixture-") + i).ToArray();
+            var names = Enumerable.Range(partial && live ? 10 : 0, count).Select(i => (live ? "Fixture-" : "fixture-") + i).ToArray();
             return new JsonObject
             {
                 ["source"] = "192.0.2.11", ["first"] = D.Stamp(start), ["last_failure"] = D.Stamp(end), ["last"] = D.Stamp(end),
@@ -59,10 +64,12 @@ public sealed partial class PasswordThresholdPostgresTests
         {
             "stand" => [Proof(At(14,21,54), At(14,22,7), 20, 10), Proof(At(15,11,49), At(15,12,0), 14, 10),
                 Proof(At(17,13,47), At(18,4,14), 2713, 1050)],
+            "partial" => [Proof(now.AddMinutes(-4), now, 100, 10)],
             "expired" => [Proof(At(18,3,40), At(18,4,0), 100, 10)],
             _ => [Proof(At(18,2,0), shape == "chain" ? At(18,3,0) : At(18,4,5), 40, 30),
                 Proof(At(18,3,15), At(18,4,0), 100, 10, true)]
         };
+        if (partial) live = Proof(now.AddMinutes(-1), now.AddMinutes(1), 90, 20, live: true);
         string? previous = null;
         foreach (bool reverse in new[] { false, true })
         {
@@ -91,6 +98,16 @@ public sealed partial class PasswordThresholdPostgresTests
             remaining.Parameters.AddWithValue("id", before.Id);
             Assert.Equal(shape == "stand" ? 3L : 1L, await remaining.ExecuteScalarAsync(ct));
             var facts = after.Facts;
+            if (partial)
+            {
+                Assert.Equal(31, facts.Number("account_count"));
+                Assert.Contains(facts["account_members"]!.AsArray(), name => D.Text(name) == "fixture-0");
+                Assert.Contains(facts["account_members"]!.AsArray(), name => D.Text(name) == "Fixture-10");
+                Assert.Contains(facts["account_members"]!.AsArray(), name => D.Text(name) == "fixture-30");
+                Assert.Equal(205, facts.Number("attempts"));
+                await tx.RollbackAsync(ct);
+                continue;
+            }
             Assert.Equal(shape == "stand" ? 1050 : shape == "expired" ? 20 : 30, facts.Number("account_count"));
             Assert.Equal(20, facts["accounts"]!.AsArray().Count);
             Assert.Equal(D.Time(history[shape == "stand" ? 2 : 0]["first"]), D.Time(facts["first"]));

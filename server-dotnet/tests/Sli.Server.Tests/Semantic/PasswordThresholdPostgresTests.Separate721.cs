@@ -12,6 +12,79 @@ namespace Sli.Server.Tests.Semantic;
 public sealed partial class PasswordThresholdPostgresTests
 {
     [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 10)]
+    [InlineData(true, 10)]
+    [InlineData(false, 9)]
+    [InlineData(true, 9)]
+    [InlineData(false, 10, true)]
+    [InlineData(true, 10, true)]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    public async Task Separate721_slow_prefix_survives_a_fast_burst(bool live, int? split, bool backlog = false)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var runtime = Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var agent = ShortEventAdmissionPostgresTests.Agent;
+        var burst = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 90);
+        var first = burst.AddMinutes(-114);
+        var bootstrap = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, occurredAt: first.AddMinutes(-2),
+            eventKinds: [4625], nativeAccounts: ["bootstrap"], nativeAddresses: ["192.0.2.9"]);
+        await ShortEventAdmissionPostgresTests.WriteAsync(fixture, bootstrap, ct);
+        await PostCollectionPostgres.Sql(owner, """
+            update sli_agent_module_bindings set password_detection_domain_id=1 where module_id='sli.windows.ad-dc';
+            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                select '00000000-0000-4000-8000-000000000721',id,id,'telegram',true
+                from auth_users where username='platform-owner';
+            """, ct);
+        var scope = await Scope(worker, ct);
+        var rule = PasswordAttacks.Spray;
+        await Pass(runtime, worker, scope, rule, first.AddMinutes(-1), ct);
+        if (live) Assert.Equal(0, await DetectionProducer.RunPasswordThreshold(worker, scope, rule, first.AddMinutes(-1), ct, true));
+        int sequence = 2;
+        async Task<int> Import(int offset, int count, DateTimeOffset now)
+        {
+            var ids = Enumerable.Range(offset, count).ToArray();
+            var packet = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct,
+                registered: (agent, agent, 900001, 1), packetId: Guid.NewGuid(), sequence: sequence++,
+                firstRecordId: offset + 2, eventKinds: Enumerable.Repeat(4776, count).ToArray(),
+                nativeAccounts: ids.Select(i => $"fixture-{i}").ToArray(),
+                nativeTimestamps: ids.Select(i => D.Stamp(i < 10 ? first.AddMinutes(6 * i) : burst.AddSeconds(i - 10))).ToArray(),
+                nativeAddresses: Enumerable.Repeat("-", count).ToArray(),
+                nativeWorkstations: Enumerable.Repeat("WS-01", count).ToArray(), nativeCredentialStatus: "0xc000006a");
+            await ShortEventAdmissionPostgresTests.WriteAsync(fixture, packet, ct);
+            return await DetectionProducer.RunPasswordThreshold(worker, scope, rule, now, ct, live, separateNtlm: true);
+        }
+        if (split > 0)
+        {
+            Assert.Equal(0, await Import(0, split.Value, burst.AddMinutes(-59)));
+            if (!backlog) await Publish(runtime, worker, await DetectionProducer.RunNtlmStep(worker, scope, live, ct), ct);
+        }
+        // A null split sends only the burst, without a slow prefix.
+        int offset = split ?? 10;
+        Assert.Equal(1, await Import(offset, 22 - offset, burst.AddMinutes(1)));
+        await Publish(runtime, worker, 1, ct);
+        var immediate = Assert.Single(await Findings(owner, rule, ct));
+        // After nine rows the tenth seed also loads the ninth, six minutes earlier.
+        int expectedNow = split == 9 ? 14 : split is null || backlog ? 12 : 22;
+        Assert.Equal(expectedNow, immediate.Facts.Number("attempts"));
+        if (backlog) await Publish(runtime, worker, await DetectionProducer.RunNtlmStep(worker, scope, live, ct), ct);
+        await Publish(runtime, worker, await DetectionProducer.RunNtlmStep(worker, scope, live, ct), ct);
+        var final = Assert.Single(await Findings(owner, rule, ct));
+        Assert.Equal(immediate.Id, final.Id);
+        Assert.Equal(split is null ? 12 : 22, final.Facts.Number("attempts"));
+        Assert.Equal(split is null ? 12 : 22, final.Facts.Number("account_count"));
+        Assert.Equal(split is null ? burst : first, D.Time(final.Facts["first"]));
+        await using var alerts = new NpgsqlCommand("select count(*) from notification_outbox where object_kind='semantic_finding' and channel='telegram'", owner);
+        Assert.Equal(1L, await alerts.ExecuteScalarAsync(ct));
+    }
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(true, true)]
@@ -217,9 +290,16 @@ public sealed partial class PasswordThresholdPostgresTests
             await fixture.RollbackAfterAsync(720, ct);
             // Each history advance changes the old plan hash. No attempt
             // reaches the fifth page while that cursor keeps moving.
+            await using var inserted = new NpgsqlCommand("""
+                select array_agg(event_id order by event_id) from event_hot where event_kind=4625
+                """, owner);
+            var addresses = (long[])(await inserted.ExecuteScalarAsync(ct))!;
+            await using var validation = new NpgsqlCommand("select event_id from event_hot where event_kind=4776", owner);
+            var stationId = (long)(await validation.ExecuteScalarAsync(ct))!;
+            long end = Math.Max(stationId, addresses[^1]);
             var liveRows = new List<DetectionRow>
             {
-                new(new(scope, "core_event", "3100000", new string('a', 64)), at, 4776,
+                new(new(scope, "core_event", stationId.ToString(System.Globalization.CultureInfo.InvariantCulture), new string('a', 64)), at, 4776,
                     Fields: new() { ["Workstation"] = "WS-01", ["TargetUserName"] = "last",
                         ["Status"] = "0xc000006a", ["domain_id"] = 1 })
             };
@@ -230,12 +310,12 @@ public sealed partial class PasswordThresholdPostgresTests
                 await using var tx = await worker.BeginTransactionAsync(ct);
                 var sql = new DetectionSql(worker, tx);
                 await sql.Execute("select public.write_password_threshold_pass517(@s,'qw.password-spray',@id,'current','[]')",
-                    ct, ("s", scope.Document), ("id", 2900000L + i));
+                    ct, ("s", scope.Document), ("id", addresses[i]));
                 var saved = (await sql.Rows("select * from public.ntlm_resume702(@s,true)", ct, ("s", scope.Document))).Single();
                 await sql.Execute("savepoint ntlm_pass", ct);
-                var fresh = Enumerable.Range(i + 1, 3 - i).Select(n => 2900000L + n).Append(3100000L).ToHashSet();
+                var fresh = addresses.Skip(i + 1).Append(stationId).ToHashSet();
                 Assert.False(await PasswordAttacks.WarmNtlm(sql, scope, new(), liveRows, fresh,
-                    new Dictionary<string, PasswordAttacks.Episode>(), 3100000, true, ct, saved, at));
+                    new Dictionary<string, PasswordAttacks.Episode>(), end, true, ct, saved, at));
                 await tx.CommitAsync(ct);
                 await using var read = new NpgsqlCommand("select plan_hash from ntlm_pages702 where live and page=4", owner);
                 var next = Assert.IsType<string>(await read.ExecuteScalarAsync(ct));

@@ -89,10 +89,14 @@ public sealed partial class DetectionProducer
             if (key![2]!.GetValue<bool>()) fresh.Add(key[1]!.GetValue<long>());
         if (fresh.Count == 0) return await Finish(0);
         var active = await PasswordEpisodes(sql, scope, rule, from, live, ct);
+        var prefixStations = plan["windows"]!.AsArray().Where(w => w!.Flag("prefix"))
+            .Select(w => PasswordAttacks.StationKey(D.Number(w!["domain"])!.Value, D.Text(w["host"]))).ToHashSet();
         if (progress["page"] is null)
         {
             // A preceding ticket may already have opened the episode. In that
             // case only a missing success witness can still need a history read.
+            // A fast publication must not cancel its own prefix lookup.
+            foreach (var entity in prefixStations) active.Remove(entity);
             var windows = PasswordAttacks.NtlmWindows(policy, rows, fresh, active, fastOnly: true);
             if (!JsonNode.DeepEquals(windows, plan["windows"]))
             {
@@ -140,7 +144,7 @@ public sealed partial class DetectionProducer
         var full = new Dictionary<JsonObject, JsonObject>(ReferenceEqualityComparer.Instance);
         var states = new JsonArray();
         var signals = PasswordAttacks.Evaluate(scope, rule, policy, rows, cursor, active, now,
-            freshIds: fresh, saveState: full.Add);
+            freshIds: fresh, saveState: full.Add, prefixStations: prefixStations);
         if (live) signals = signals.Where(signal => D.Time(signal["occurred_at_utc"]) >= D.Time(plan["floor"]));
         int added = await PublishThresholds(sql, scope, rule, policy, signals, full, states, live, live, true, true, ct);
         if (!live && states.Count > 0)
