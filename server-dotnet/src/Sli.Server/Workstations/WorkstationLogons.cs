@@ -52,7 +52,8 @@ internal static partial class WorkstationEvaluators
         if (await Ws.Scalar(db,"select value from public.platform_settings where key='workstations.logon_policy'",ct)
             is not string raw || string.IsNullOrWhiteSpace(raw) || raw.Trim() == "null") return null;
         var config = ValidatePolicy(raw);
-        if (config["enabled"]?.GetValue<bool>() == true && config["policies"]!.AsArray().Count == 0)
+        bool active = config["enabled"]?.GetValue<bool>() ?? config["policies"]!.AsArray().Count > 0;
+        if (active)
             config["working_time"] = await InstallationSettings.ReadWorkingTimeAsync(db, null, ct);
         return config;
     }
