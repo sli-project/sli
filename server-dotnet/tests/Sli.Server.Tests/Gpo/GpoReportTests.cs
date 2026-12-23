@@ -44,6 +44,10 @@ public sealed class GpoReportTests
             Right("SeMyTokenPrivilege", "EXAMPLE\\User"),
             new JsonObject { ["category"] = "Registry", ["path"] = @"MACHINE\Software\SeAssignPrimaryTokenPrivilege", ["setting_name"] = "SeAssignPrimaryTokenPrivilege", ["value_display"] = "synthetic-marker" },
             new JsonObject { ["category"] = "User Rights Assignment", ["path"] = "Registry", ["setting_name"] = "SeAssignPrimaryTokenPrivilege", ["value_display"] = "synthetic-marker" },
+            new JsonObject { ["category"] = "User Rights Assignment", ["path"] = "UserRightsAssignment", ["source_xml_path"] = "/GPO/Computer/ExtensionData/Extension/Registry/UserRightsAssignment", ["setting_name"] = "SeAssignPrimaryTokenPrivilege", ["value_display"] = "synthetic-marker" },
+            new JsonObject { ["category"] = "User Rights Assignment", ["path"] = "UserRightsAssignment", ["source_xml_path"] = "/Registry/UserRightsAssignment", ["setting_name"] = "SeAssignPrimaryTokenPrivilege", ["value_display"] = "synthetic-marker" },
+            new JsonObject { ["category"] = "User Rights Assignment", ["path"] = "UserRightsAssignment", ["setting_name"] = "SeAssignPrimaryTokenPrivilege", ["value_display"] = "synthetic-marker", ["password"] = "secret-val" },
+            new JsonObject { ["category"] = "User Rights Assignment", ["path"] = "UserRightsAssignment", ["setting_name"] = "SeAssignPrimaryTokenPrivilege", ["value_display"] = "synthetic-marker", ["secret_note"] = "token=abc" },
             new JsonObject { ["category"] = "Preferences", ["path"] = "", ["setting_name"] = "ApiToken", ["value_display"] = "synthetic-marker" },
             new JsonObject { ["category"] = "Scheduled Tasks", ["path"] = "", ["setting_name"] = "cpassword", ["value_display"] = "synthetic-marker" },
             new JsonObject { ["category"] = "Registry", ["path"] = @"MACHINE\System\CurrentControlSet\Services\Netlogon\Parameters\DisablePasswordChange", ["setting_name"] = "DisablePasswordChange", ["value_display"] = "synthetic-marker" },
@@ -68,26 +72,73 @@ public sealed class GpoReportTests
         var nowOpen = Snap(
             Right("SeAssignPrimaryTokenPrivilege", "NT AUTHORITY\\LOCAL SERVICE", "new-1"),
             Right("SeCreateTokenPrivilege", "BUILTIN\\Administrators", "new-2"));
+        // Realistic collector ID changes when holder changes (id hashes seed|value_display).
         var changedOpen = Snap(
-            Right("SeAssignPrimaryTokenPrivilege", "NT AUTHORITY\\NETWORK SERVICE", "new-1"),
+            Right("SeAssignPrimaryTokenPrivilege", "NT AUTHORITY\\NETWORK SERVICE", "new-1-holder-changed"),
             Right("SeCreateTokenPrivilege", "BUILTIN\\Administrators", "new-2"));
         Assert.Empty(SnapshotChanges.Extract("gpo_v2", oldHidden, nowOpen));
         Assert.Empty(SnapshotChanges.Extract("gpo_v2", nowOpen, oldHidden));
-        Assert.Equal("value_display", Assert.Single(SnapshotChanges.Extract("gpo_v2", nowOpen, changedOpen)).Text("field"));
+        // Because collector IDs hash seed|value_display, a real holder change produces add+remove in raw snapshot history,
+        // while GpoSnapshotComparison matches by canonical setting key and reports a single "changed" row.
+        Assert.Equal(["object_added", "object_removed"],
+            SnapshotChanges.Extract("gpo_v2", nowOpen, changedOpen).Select(r => r.Text("kind")).Order(StringComparer.Ordinal).ToArray());
+
+        // Single merged fully-hidden row vs two open sensitive rights produces 0 diffs regardless of row order.
+        var singleMergedHidden = Snap(Right("значение скрыто", "значение скрыто", "old-merged"));
+        var twoOpenAB = Snap(
+            Right("SeAssignPrimaryTokenPrivilege", "EXAMPLE\\SvcA", "open-a"),
+            Right("SeCreateTokenPrivilege", "EXAMPLE\\SvcB", "open-b"));
+        var twoOpenBA = Snap(
+            Right("SeCreateTokenPrivilege", "EXAMPLE\\SvcB", "open-b"),
+            Right("SeAssignPrimaryTokenPrivilege", "EXAMPLE\\SvcA", "open-a"));
+        // Mixed case: both sides contain a hidden row plus open rights.
+        var mixedLeft = Snap(
+            Right("значение скрыто", "значение скрыто", "old-mixed"),
+            Right("SeBackupPrivilege", "BUILTIN\\Administrators", "bk-1"));
+        var mixedRight = Snap(
+            Right("SeAssignPrimaryTokenPrivilege", "EXAMPLE\\SvcA", "open-a"),
+            Right("SeCreateTokenPrivilege", "EXAMPLE\\SvcB", "open-b"),
+            Right("SeBackupPrivilege", "BUILTIN\\Administrators", "bk-1"));
 
         var store = new Store();
         var sOld = Guid.NewGuid();
         var sOpen = Guid.NewGuid();
         var sChanged = Guid.NewGuid();
+        var sMerged = Guid.NewGuid();
+        var sOpenAB = Guid.NewGuid();
+        var sOpenBA = Guid.NewGuid();
+        var sMixL = Guid.NewGuid();
+        var sMixR = Guid.NewGuid();
+        var sCaseUpper = Guid.NewGuid();
+        var sCaseLower = Guid.NewGuid();
         store.Snapshots.Add((1, "synthetic-policy", new(sOld, request.From, oldHidden)));
         store.Snapshots.Add((1, "synthetic-policy", new(sOpen, request.From.AddMinutes(1), nowOpen)));
         store.Snapshots.Add((1, "synthetic-policy", new(sChanged, request.From.AddMinutes(2), changedOpen)));
+        store.Snapshots.Add((1, "synthetic-policy", new(sMerged, request.From.AddMinutes(3), singleMergedHidden)));
+        store.Snapshots.Add((1, "synthetic-policy", new(sOpenAB, request.From.AddMinutes(4), twoOpenAB)));
+        store.Snapshots.Add((1, "synthetic-policy", new(sOpenBA, request.From.AddMinutes(5), twoOpenBA)));
+        store.Snapshots.Add((1, "synthetic-policy", new(sMixL, request.From.AddMinutes(6), mixedLeft)));
+        store.Snapshots.Add((1, "synthetic-policy", new(sMixR, request.From.AddMinutes(7), mixedRight)));
+        store.Snapshots.Add((1, "synthetic-policy", new(sCaseUpper, request.From.AddMinutes(8), Snap(Right("SeSystemTimePrivilege", "NT AUTHORITY\\LOCAL SERVICE", "cu")))));
+        store.Snapshots.Add((1, "synthetic-policy", new(sCaseLower, request.From.AddMinutes(9), Snap(Right("SeSystemtimePrivilege", "NT AUTHORITY\\LOCAL SERVICE", "cl")))));
+
         var diffHiddenToOpen = await GpoSnapshotComparison.QueryAsync(store, request with { ComparePolicySnapshots = (sOld, sOpen) }, ct);
         Assert.Empty(diffHiddenToOpen["collections"].Rows("snapshot_comparison"));
         var diffOpenToHidden = await GpoSnapshotComparison.QueryAsync(store, request with { ComparePolicySnapshots = (sOpen, sOld) }, ct);
         Assert.Empty(diffOpenToHidden["collections"].Rows("snapshot_comparison"));
         var diffChanged = await GpoSnapshotComparison.QueryAsync(store, request with { ComparePolicySnapshots = (sOpen, sChanged) }, ct);
         Assert.Equal("changed", Assert.Single(diffChanged["collections"].Rows("snapshot_comparison")).Text("kind"));
+        var diffMergedAB = await GpoSnapshotComparison.QueryAsync(store, request with { ComparePolicySnapshots = (sMerged, sOpenAB) }, ct);
+        Assert.Empty(diffMergedAB["collections"].Rows("snapshot_comparison"));
+        var diffMergedBA = await GpoSnapshotComparison.QueryAsync(store, request with { ComparePolicySnapshots = (sMerged, sOpenBA) }, ct);
+        Assert.Empty(diffMergedBA["collections"].Rows("snapshot_comparison"));
+        var diffMixed = await GpoSnapshotComparison.QueryAsync(store, request with { ComparePolicySnapshots = (sMixL, sMixR) }, ct);
+        Assert.Empty(diffMixed["collections"].Rows("snapshot_comparison"));
+        var diffCase = await GpoSnapshotComparison.QueryAsync(store, request with { ComparePolicySnapshots = (sCaseUpper, sCaseLower) }, ct);
+        Assert.Empty(diffCase["collections"].Rows("snapshot_comparison"));
+
+        // Partially-hidden old right (masked setting_name, open value_display) is excluded from visible rows.
+        Assert.Empty(GpoSettings.VisibleRows([Right("значение скрыто", "EXAMPLE\\Admins", "partial-hidden")]));
 
         // Case-insensitive right identity counts as one row on inventory and policy card.
         var caseSnap = Snap(
@@ -96,6 +147,10 @@ public sealed class GpoReportTests
         var caseStore = new Store { Pair = new JsonObject { ["state"] = "available", ["current"] = caseSnap, ["domain_id"] = 1 } };
         var card = await GpoReport.QueryAsync(caseStore, [1], request, ct);
         Assert.Single(card["collections"].Rows("visible_setting_rows"));
+        var searchUpper = await GpoReport.QueryAsync(caseStore, [1], request with { Query = "SeSystemTimePrivilege" }, ct);
+        Assert.Single(searchUpper["collections"].Rows("visible_setting_rows"));
+        var searchLower = await GpoReport.QueryAsync(caseStore, [1], request with { Query = "SeSystemtimePrivilege" }, ct);
+        Assert.Single(searchLower["collections"].Rows("visible_setting_rows"));
         var inventory = await GpoReport.QueryAsync(caseStore, [1], Request(tab: "gpos") with { VisibleSettings = true }, ct);
         Assert.Equal(1, Assert.Single(inventory.Rows("items")).Number("setting_count"));
     }

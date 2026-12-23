@@ -57,8 +57,9 @@ internal static class GpoSnapshotComparison
             var next = new Version(snapshot with { Payload = null, PreviousPayload = null }, policy is null ? new() : GpoInventory.Versions(policy), Rows(payload, policyId));
             if (current is not null && (!JsonNode.DeepEquals(current.Numbers, next.Numbers) || !SameVersion(current.Rows, next.Rows)))
                 choices.Add(Choice(current));
-            else if (current is not null && current.Rows.Any(Sli.Agent.Protocol.GpoPasswordPolicy.IsReadable)
-                && !next.Rows.Any(Sli.Agent.Protocol.GpoPasswordPolicy.IsReadable))
+            else if (current is not null
+                && ((current.Rows.Any(Sli.Agent.Protocol.GpoPasswordPolicy.IsReadable) && !next.Rows.Any(Sli.Agent.Protocol.GpoPasswordPolicy.IsReadable))
+                    || (current.Rows.Any(Sli.Agent.Protocol.GpoUserRights.IsReadable) && !next.Rows.Any(Sli.Agent.Protocol.GpoUserRights.IsReadable))))
                 continue; // Keep a readable observation when the earlier collector masked the same version.
             current = next;
         }
@@ -140,6 +141,9 @@ internal static class GpoSnapshotComparison
                 ? new SettingKey(row.Text("side"), "", row.Text("category"), row.Text("setting_name"))
                 : row.Text("category") == "Registry" && row.Text("path").Length > 0
                 ? new SettingKey(row.Text("side"), "", row.Text("path").ToUpperInvariant(), "")
+                : row.Text("category") == "User Rights Assignment"
+                ? new SettingKey(row.Text("side"), row.Text("extension"), row.Text("path"),
+                    Sli.Agent.Protocol.GpoUserRights.CanonicalName(row.Text("setting_name")) ?? row.Text("setting_name").ToLowerInvariant())
                 : new SettingKey(row.Text("side"), row.Text("extension"), row.Text("path"), row.Text("setting_name")))
             .ToDictionary(group => group.Key, group => group.GroupBy(row => row["value_display"]?.ToJsonString() ?? "null")
                 .ToDictionary(values => values.Key, values => values.First()));

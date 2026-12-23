@@ -56,7 +56,7 @@ internal static class GpoSettings
         return rows.Where(row => !IsBinary(row))
             .Select(row => securityOptions.GetValueOrDefault(row, row))
             .OfType<JsonObject>()
-            .Where(row => !Hidden(Value(row)))
+            .Where(row => !Hidden(Value(row)) && !Hidden(row.Text("setting_name")))
             .Select(NormalizeEfsPurpose)
             .DistinctBy(VisibleIdentity);
     }

@@ -102,4 +102,35 @@ it.each(["en", "ru"] as const)("translates user rights case-insensitively and fo
   const maskedRight = displaySetting({ id: "mr", side: "computer", category: "User Rights Assignment",
     setting_name: "значение скрыто", path: "UserRightsAssignment", value_display: "значение скрыто" });
   expect(maskedRight.masked).toBe(true);
+
+  const partiallyMaskedRight = { id: "pmr", side: "computer" as const, category: "User Rights Assignment",
+    setting_name: "значение скрыто", path: "UserRightsAssignment", value_display: "EXAMPLE\\Admins" };
+  expect(displaySetting(partiallyMaskedRight).masked).toBe(true);
+  expect(displaySettings([partiallyMaskedRight])).toHaveLength(0);
+
+  const all46Rights = [
+    "SeAssignPrimaryTokenPrivilege", "SeAuditPrivilege", "SeBackupPrivilege", "SeBatchLogonRight",
+    "SeChangeNotifyPrivilege", "SeCreateGlobalPrivilege", "SeCreatePagefilePrivilege",
+    "SeCreatePermanentPrivilege", "SeCreateSymbolicLinkPrivilege", "SeCreateTokenPrivilege",
+    "SeDebugPrivilege", "SeDelegateSessionUserImpersonatePrivilege", "SeDenyBatchLogonRight",
+    "SeDenyInteractiveLogonRight", "SeDenyNetworkLogonRight", "SeDenyRemoteInteractiveLogonRight",
+    "SeDenyServiceLogonRight", "SeEnableDelegationPrivilege", "SeImpersonatePrivilege",
+    "SeIncreaseBasePriorityPrivilege", "SeIncreaseQuotaPrivilege", "SeIncreaseWorkingSetPrivilege",
+    "SeInteractiveLogonRight", "SeLoadDriverPrivilege", "SeLockMemoryPrivilege",
+    "SeMachineAccountPrivilege", "SeManageVolumePrivilege", "SeNetworkLogonRight",
+    "SeProfileSingleProcessPrivilege", "SeRelabelPrivilege", "SeRemoteInteractiveLogonRight",
+    "SeRemoteShutdownPrivilege", "SeRestorePrivilege", "SeSecurityPrivilege",
+    "SeServiceLogonRight", "SeShutdownPrivilege", "SeSyncAgentPrivilege",
+    "SeSystemEnvironmentPrivilege", "SeSystemProfilePrivilege", "SeSystemtimePrivilege",
+    "SeTakeOwnershipPrivilege", "SeTcbPrivilege", "SeTimeZonePrivilege",
+    "SeTrustedCredManAccessPrivilege", "SeUndockPrivilege", "SeUnsolicitedInputPrivilege",
+  ];
+  expect(all46Rights).toHaveLength(46);
+  for (const right of all46Rights) {
+    expect(lookupUserRight(right)).toBeTruthy();
+    const rendered = displaySetting({ id: right, side: "computer", category: "User Rights Assignment",
+      setting_name: right, path: "UserRightsAssignment", value_display: "BUILTIN\\Administrators" });
+    expect(rendered.setting_name).not.toMatch(/^Se[A-Z]/);
+    expect(rendered.setting_name).not.toContain("reports.gpo.right.");
+  }
 });

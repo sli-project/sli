@@ -165,7 +165,7 @@ export function displaySetting(row: Setting) {
   const name = row.setting_name === maskedValue ? undefined : boundedGpoText(row.setting_name);
   let path = row.path === maskedValue ? undefined : boundedGpoText(row.path);
   const rawValue = boundedGpoText(row.value_display);
-  const masked = rawValue === maskedValue;
+  const masked = rawValue === maskedValue || row.setting_name === maskedValue;
   if (isTemplateSetting(row)) return {
     ...row, category: row.category ?? "", setting_name: row.setting_name ?? "", path: undefined, source_xml_path: undefined, principals: [] as string[], description: undefined,
     value_display: rawValue && templateValue(rawValue), masked,

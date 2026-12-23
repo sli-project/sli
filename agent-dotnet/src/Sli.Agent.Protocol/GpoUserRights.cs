@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Sli.Agent.Protocol;
 
@@ -7,6 +8,17 @@ namespace Sli.Agent.Protocol;
 // scripts/ad_context/GpoReportContract.psm1 ($script:SLIUserRightNames).
 public static class GpoUserRights
 {
+    private static readonly Regex StrictXmlPath = new(
+        @"^(?:/GPO/(?:Computer|User)/ExtensionData/Extension)?/UserRightsAssignment$|^UserRightsAssignment$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    private static readonly HashSet<string> AllowedKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "id", "gpo_id", "gpo_name", "side", "extension", "category", "path",
+        "setting_name", "value_display", "operation", "source_xml_path",
+        "source_state", "fingerprint",
+    };
+
     public static readonly IReadOnlyList<string> Names =
     [
         "SeAssignPrimaryTokenPrivilege",
@@ -75,8 +87,14 @@ public static class GpoUserRights
             || Text(row["setting_name"]) is not { } name
             || CanonicalName(name) is null)
             return false;
+        if (row.Any(property => !AllowedKeys.Contains(property.Key)))
+            return false;
+        if (Text(row["extension"]) is { Length: > 0 } ext
+            && (ext.Contains("registry", StringComparison.OrdinalIgnoreCase)
+                || ext.Contains("script", StringComparison.OrdinalIgnoreCase)))
+            return false;
         if (row["source_xml_path"] is JsonValue xmlPath && xmlPath.TryGetValue<string>(out var xml)
-            && xml.Length > 0 && !xml.Contains("UserRightsAssignment", StringComparison.Ordinal))
+            && xml.Length > 0 && !StrictXmlPath.IsMatch(xml))
             return false;
         return true;
     }

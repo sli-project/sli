@@ -28,33 +28,38 @@ internal static class GpoSettingFormat
             }
             var leftHiddenRights = group.Where(GpoUserRights.IsHiddenRow).ToArray();
             var rightHiddenRights = other.Where(GpoUserRights.IsHiddenRow).ToArray();
-            if ((leftHiddenRights.Length > 0) != (rightHiddenRights.Length > 0))
+            if (leftHiddenRights.Length > 0 || rightHiddenRights.Length > 0)
             {
-                var hiddenRights = leftHiddenRights.Length > 0 ? leftHiddenRights : rightHiddenRights;
-                var openRights = (leftHiddenRights.Length > 0 ? other : group)
-                    .Where(row => GpoUserRights.IsKnownRightNode(row) && GpoSnapshotDocument.IsSensitiveField(row.Text("setting_name")))
-                    .ToList();
-                foreach (var hiddenRow in hiddenRights)
+                static bool IsSensitiveOpenRight(JsonObject row) =>
+                    GpoUserRights.IsKnownRightNode(row) && GpoSnapshotDocument.IsSensitiveField(row.Text("setting_name"));
+                var leftOpenRights = group.Where(IsSensitiveOpenRight).ToList();
+                var rightOpenRights = other.Where(IsSensitiveOpenRight).ToList();
+                MatchPartialHidden(leftHiddenRights, rightOpenRights);
+                MatchPartialHidden(rightHiddenRights, leftOpenRights);
+
+                var leftFullyHidden = leftHiddenRights.Where(row => !removed.Contains(row) && row.Text("value_display") == "значение скрыто").ToArray();
+                var rightFullyHidden = rightHiddenRights.Where(row => !removed.Contains(row) && row.Text("value_display") == "значение скрыто").ToArray();
+                if ((leftFullyHidden.Length > 0) != (rightFullyHidden.Length > 0))
                 {
-                    string holders = hiddenRow.Text("value_display");
-                    if (holders == "значение скрыто") continue;
-                    var match = openRights.FirstOrDefault(open => open.Text("value_display") == holders);
-                    if (match is not null)
-                    {
-                        removed.Add(hiddenRow);
-                        removed.Add(match);
-                        openRights.Remove(match);
-                    }
+                    // Older collectors deduplicated every fully-hidden sensitive right into a single row.
+                    // Drop all fully-hidden rows and all remaining unmatched sensitive open rights deterministically.
+                    removed.UnionWith(leftFullyHidden.Length > 0 ? leftFullyHidden : rightFullyHidden);
+                    removed.UnionWith(leftFullyHidden.Length > 0 ? rightOpenRights : leftOpenRights);
                 }
-                foreach (var hiddenRow in hiddenRights)
+
+                void MatchPartialHidden(JsonObject[] hiddenRows, List<JsonObject> openRows)
                 {
-                    if (removed.Contains(hiddenRow) || hiddenRow.Text("value_display") != "значение скрыто") continue;
-                    var match = openRights.FirstOrDefault();
-                    if (match is not null)
+                    foreach (var hiddenRow in hiddenRows)
                     {
+                        string holders = hiddenRow.Text("value_display");
+                        if (holders == "значение скрыто") continue;
+                        var matches = openRows.Where(open => open.Text("value_display") == holders)
+                            .OrderBy(open => GpoUserRights.CanonicalName(open.Text("setting_name")) ?? open.Text("setting_name"), StringComparer.Ordinal)
+                            .ToArray();
+                        if (matches.Length == 0) continue;
                         removed.Add(hiddenRow);
-                        removed.Add(match);
-                        openRights.Remove(match);
+                        removed.Add(matches[0]);
+                        openRows.Remove(matches[0]);
                     }
                 }
             }
