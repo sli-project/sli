@@ -20,6 +20,81 @@ public sealed class NpsWindowsAuditTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true, "managed_by_gpo")]
+    [InlineData(null, "unknown")]
+    public void Policy_change_before_write_allows_a_later_retry(bool? domain, string expected)
+    {
+        _native.FirstReadClear = true;
+        _native.DomainPolicy = domain;
+        var blocked = Run(true, true)!;
+        Assert.Equal(expected, blocked["state"]!.ToString());
+        Assert.Null(blocked["original_mask"]);
+        Assert.Empty(Directory.EnumerateFiles(_directory));
+        Assert.Empty(_native.Writes);
+        _native.DomainPolicy = false;
+        Assert.Equal("ok", Run(true, true)!["state"]!.ToString());
+        Assert.Equal(3, Assert.Single(_native.Writes));
+    }
+
+    [Theory]
+    [InlineData(true, "mask", "missing")]
+    [InlineData(false, "mask", "missing")]
+    [InlineData(true, "domain", "managed_by_gpo")]
+    [InlineData(false, "domain", "ok")]
+    [InlineData(true, "owner", "unknown")]
+    [InlineData(false, "owner", "unknown")]
+    [InlineData(true, "service", "missing")]
+    [InlineData(false, "service", "ok")]
+    public void Change_during_journal_save_cancels_write_and_preserves_retry(bool manage, string change, string expected)
+    {
+        _native.Mask = 1;
+        if (!manage) Run(true, true);
+        _native.Writes.Clear();
+        var path = Path.Combine(_directory, $"nps-audit-{_registration:D}.json");
+        var files = new FaultyFiles(new PhysicalDurableFiles());
+        var before = files.ReadAll(path);
+        string service = "running";
+        files.FailWrite = _ =>
+        {
+            files.FailWrite = null;
+            switch (change)
+            {
+                case "mask": _native.Mask = 2; break;
+                case "domain": _native.DomainPolicy = true; break;
+                case "owner": _native.Owner = "unknown"; break;
+                case "service": service = "stopped"; break;
+            }
+            return false;
+        };
+        var report = new NpsWindowsAudit(_directory, files, _native, () => service)
+            .Reconcile(_registration, true, manage, Helpers.Now)!;
+        Assert.Empty(_native.Writes);
+        Assert.Equal(before, files.ReadAll(path));
+        Assert.Equal(expected, report["state"]!.ToString());
+        Assert.Equal(service, report["service"]!.ToString());
+        Assert.Equal(_native.Mask, report["actual_mask"]!.GetValue<int>());
+
+        _native.DomainPolicy = false;
+        _native.Owner = "ok";
+        if (!manage) _native.Mask = 3;
+        var retry = Run(true, manage)!;
+        Assert.Equal(manage ? "ok" : "restored", retry["state"]!.ToString());
+        Assert.Equal(manage ? 3 : 1, Assert.Single(_native.Writes));
+        Assert.Equal(manage && change == "mask" ? 2 : 1, retry["original_mask"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public void Unlisted_enabled_mask_retains_its_timestamp_under_domain_policy()
+    {
+        var initial = Run(true, true)!;
+        _native.DomainPolicy = true;
+        var observed = Run(true, false)!;
+        Assert.Equal("ok", observed["state"]!.ToString());
+        Assert.Equal(initial["enabled_at"]!.ToString(), observed["enabled_at"]!.ToString());
+        Assert.Single(_native.Writes);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
@@ -98,7 +173,13 @@ public sealed class NpsWindowsAuditTests : IDisposable
         public int? CommandLine { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public string CommandLineOwnership() => throw new NotSupportedException();
         public bool? DomainPolicy { get; set; } = false;
-        public bool? DomainAuditPolicy() => DomainPolicy;
+        public bool FirstReadClear { get; set; }
+        public bool? DomainAuditPolicy()
+        {
+            if (!FirstReadClear) return DomainPolicy;
+            FirstReadClear = false;
+            return false;
+        }
         public string Ownership() => throw new NotSupportedException();
         public string Ownership(IReadOnlyCollection<string> guids)
         {

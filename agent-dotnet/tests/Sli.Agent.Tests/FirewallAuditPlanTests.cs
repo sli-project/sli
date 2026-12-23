@@ -62,6 +62,16 @@ public sealed class FirewallAuditPlanTests : IDisposable
         report["checks"]!.AsArray().Single(item => item!["name"]!.ToString() == name)!.AsObject();
 
     [Fact]
+    public void Domain_policy_preserves_satisfied_unlisted_firewall_mask()
+    {
+        var rule = DcFirewallAudit.Rules;
+        Report(Policy([rule.Name]));
+        api.DomainPolicy = true;
+        Assert.Equal("ok", Check(Report(Policy([])), rule.Name)["state"]!.ToString());
+        Assert.Equal(1, api.Writes);
+    }
+
+    [Fact]
     public void Domain_policy_blocks_masks_but_allows_the_channel()
     {
         api.DomainPolicy = true;

@@ -22,7 +22,10 @@ public static class WindowsFirewallReader
                 if (!states.TryAdd(name, enabled switch { 0 => false, 1 => true, _ => null }))
                     states[name] = null;
         }
-        catch (Exception e) when (e is not OperationCanceledException) { states.Clear(); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // Keep completed readings when enumeration fails on a later profile.
+        }
         var mask = Try(active);
         return new(states.GetValueOrDefault("Domain"), states.GetValueOrDefault("Private"), states.GetValueOrDefault("Public"),
             Try(() => service() switch { "running" => true, "stopped" => false, _ => throw new InvalidOperationException() }),

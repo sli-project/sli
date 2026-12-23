@@ -76,6 +76,23 @@ public sealed class WorkstationDefenderTests
         Assert.Equal(3, denied.ActiveProfiles);
     }
 
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public void Interrupted_profile_enumeration_preserves_domain(int enabled, bool expected)
+    {
+        IEnumerable<(string, int)> Profiles()
+        {
+            yield return ("Domain", enabled);
+            throw new UnauthorizedAccessException();
+        }
+
+        var state = Windows.WindowsFirewallReader.Measure(Profiles, () => 1, () => "running", () => false);
+        Assert.Equal(expected, state.Domain);
+        Assert.Null(state.Private);
+        Assert.Null(state.Public);
+    }
+
     private static JsonObject Components()
     {
         var values = ProtectionSnapshot.Unavailable()["components"]!.DeepClone().AsObject();

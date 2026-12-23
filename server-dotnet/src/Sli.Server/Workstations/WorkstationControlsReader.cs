@@ -448,6 +448,87 @@ internal static class WorkstationControlsReader
         return await cmd.ExecuteScalarAsync(ct) is true;
     }
 
+    // Only unassigned targets may match aliases. Use separate key kinds so a
+    // short name never equates two different fully qualified registrations.
+    internal const string FolderTargetScope = """
+        , pending_keys as materialized (
+            select t.target_id,k.kind,k.value
+            from public.workstation_folder_audit_targets625 t
+            cross join lateral (values
+                ('exact',t.station_key),
+                ('name',lower(btrim(t.station_key) collate pg_catalog.pg_unicode_fast)),
+                ('registration',lower(split_part(btrim(t.station_key),'.',1) collate pg_catalog.pg_unicode_fast))
+            ) k(kind,value)
+            where t.revoked_at is null and t.agent_id is null
+        ), owner_keys as (
+            select a.transport_agent_id,k.kind,k.value
+            from agents a
+            cross join lateral (values
+                (nullif(lower(rtrim(btrim(a.registration_host_name),'.')),''),true),
+                (lower(rtrim(btrim(a.computer),'.')),false),
+                (lower(rtrim(btrim(a.host_name),'.')),false)
+            ) n(name,registration)
+            cross join lateral (values
+                ('name',n.name),('name',split_part(n.name,'.',1)),
+                ('registration',case when n.registration and strpos(n.name,'.')=0 then n.name end)
+            ) k(kind,value)
+            union all
+            select a.transport_agent_id,'exact',unnest(array[a.transport_agent_id,a.agent_key])
+            from agents a
+            union all
+            select a.transport_agent_id,'exact',unnest(array[si.station_id,'ws:ad:' || si.ad_computer_id::text,
+                                                             'ws:ad:' || si.entity_id::text])
+            from agents a join sli_plugin_workstations.station_inventory si
+              on si.agent_key in (a.transport_agent_id,a.agent_key)
+            union all
+            select issued.target,'exact','ws:ad:' || r.computer_entity_id::text
+            from public.sli_agent_audit issued
+            join public.sli_agent_group_approval_links c on issued.actor='enrollment:' || c.enrollment_token_id::text
+            join public.sli_agent_group_requests r on r.id=c.request_id
+            where issued.action='issue'
+            union all
+            select a.transport_agent_id,'exact','ws:ad:' || cea.target_entity_id::text
+            from agents a join public.core_entity_scope_resources csr
+              on csr.natural_key='core:' || encode(sha256(convert_to(
+                 '["device","sli.agent.key","agent-registry","' || a.transport_agent_id || '"]','UTF8')),'hex')
+            join public.core_entity_associations cea on cea.source_entity_id=csr.entity_id
+            where csr.plugin_id='sli.workstations' and csr.entity_type='device'
+              and csr.resolution='resolved' and cea.relation='directory_computer'
+        ), pending_targets as (
+            select o.transport_agent_id,array_agg(distinct p.target_id) as ids
+            from pending_keys p join owner_keys o using(kind,value)
+            where exists (select 1 from pending_keys)
+            group by o.transport_agent_id
+        )
+        """;
+
+    internal const string FolderTargetJoin = """
+        left join pending_targets pt on pt.transport_agent_id=a.transport_agent_id
+        """;
+
+    internal static readonly string FolderTargets = BuildFolderTargets();
+
+    private static string BuildFolderTargets()
+    {
+        // Candidate keys only narrow the lookup. Keep the delivery predicate authoritative.
+        string registration = "nullif(lower(rtrim(btrim(sa.registration_host_name), '.')), '')";
+        string names = $"array[{registration},lower(rtrim(btrim(fa.computer), '.')),lower(rtrim(btrim(fa.host_name), '.'))]";
+        string ownership = WorkstationFolderAuditControl.AgentOwnershipPredicate
+            .Replace("@agent_id_text", "a.transport_agent_id").Replace("@agent_id", "sa.id")
+            .Replace("@agent_key", "a.agent_key").Replace("@station_names", names)
+            .Replace("@netbios_names", $"array(select split_part(n,'.',1) from unnest({names}) n)")
+            .Replace("@reg_netbios", $"(case when strpos({registration},'.')=0 then {registration} end)");
+        return $"""
+            (select jsonb_agg(items) from (
+                select t.target_id,t.local_path as path,t.recursive,t.audit_read,t.audit_write_delete,t.audit_permissions,t.audit_denials
+                from public.workstation_folder_audit_targets625 t
+                where t.revoked_at is null and (t.agent_id=sa.id or t.target_id=any(pt.ids))
+                  and {ownership}
+                order by t.created_at,t.target_id limit 16
+            ) items)
+            """;
+    }
+
     private static async Task<List<JsonObject>> LoadStationsAsync(
         NpgsqlConnection db,
         NpgsqlTransaction tx,
@@ -478,34 +559,10 @@ internal static class WorkstationControlsReader
         string hwJoin = hasHardware
             ? "left join public.workstation_hardware_latest465 hw on hw.server_id=a.server_id and hw.domain_id=a.domain_id and hw.source_id::text=a.source_instance_id"
             : "";
-        string targetScope = "";
-        string targets = "null::jsonb";
-        if (hasDefender && await WorkstationFolderAuditControl.TableAvailableAsync(db, tx, ct))
-        {
-            // Reuse active targets across stations, including targets assigned before enrollment.
-            targetScope = """
-                , active_targets as materialized (
-                    select agent_id,station_key,target_id,local_path,recursive,audit_read,audit_write_delete,
-                           audit_permissions,audit_denials,created_at
-                    from public.workstation_folder_audit_targets625 where revoked_at is null
-                )
-                """;
-            string registration = "nullif(lower(rtrim(btrim(sa.registration_host_name), '.')), '')";
-            string names = $"array[{registration},lower(rtrim(btrim(fa.computer), '.')),lower(rtrim(btrim(fa.host_name), '.'))]";
-            string ownership = WorkstationFolderAuditControl.AgentOwnershipPredicate
-                .Replace("@agent_id_text", "a.transport_agent_id").Replace("@agent_id", "sa.id")
-                .Replace("@agent_key", "a.agent_key").Replace("@station_names", names)
-                .Replace("@netbios_names", $"array(select split_part(n,'.',1) from unnest({names}) n)")
-                .Replace("@reg_netbios", $"(case when strpos({registration},'.')=0 then {registration} end)");
-            targets = $"""
-                (select jsonb_agg(items) from (
-                    select t.target_id,t.local_path as path,t.recursive,t.audit_read,t.audit_write_delete,t.audit_permissions,t.audit_denials
-                    from active_targets t
-                    where {ownership}
-                    order by t.created_at,t.target_id limit 16
-                ) items)
-                """;
-        }
+        bool hasTargets = hasDefender && await WorkstationFolderAuditControl.TableAvailableAsync(db, tx, ct);
+        string targetScope = hasTargets ? FolderTargetScope : "";
+        string targets = hasTargets ? FolderTargets : "null::jsonb";
+        string targetJoin = hasTargets ? FolderTargetJoin : "";
         string dfSelect = hasDefender ? $"""
             df.enabled as df_enabled, df.received_at as df_received_at, df.observation as df_observation,
             case when df.enabled and df.observation ? 'firewall' and sa.machine_role='workstation' and sa.status='active'
@@ -555,6 +612,7 @@ internal static class WorkstationControlsReader
                 left join public.sli_agents sa on sa.id::text = a.transport_agent_id
                 {{hwJoin}}
                 {{dfJoin}}
+                {{targetJoin}}
                 {{adIpJoin}}
                 {{ssJoin}}
                 where {{predicate}}

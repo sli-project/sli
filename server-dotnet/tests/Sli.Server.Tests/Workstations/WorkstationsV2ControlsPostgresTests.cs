@@ -39,6 +39,59 @@ public sealed class WorkstationsV2ControlsPostgresTests
         return baseFacts with { Role = role };
     }
 
+    [Fact]
+    public async Task Firewall_folder_targets_match_delivery_ownership_and_order()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        var id = Guid.NewGuid();
+        string key = Guid.NewGuid().ToString("D");
+        const string host = "desk.example.test";
+        await using var cmd = new NpgsqlCommand($"""
+            insert into public.workstation_folder_audit_targets625(agent_id,station_key,local_path,created_by,created_at)
+            select owner_id,station_key,'C:\' || label,'test',now() + pos * interval '1 second'
+            from (values
+                (@agent_id,'other','bound',1),
+                (null,@agent_id_text,'id',2),
+                (null,@agent_key,'key',3),
+                (null,' DESK.example.test ','full',4),
+                (null,'DESK','short',5),
+                (null,'desk.other.example.test','foreign',0),
+                (gen_random_uuid(),'desk','foreign-bound',0)
+            ) v(owner_id,station_key,label,pos);
+            insert into public.workstation_folder_audit_targets625(agent_id,station_key,local_path,created_by,created_at)
+            select @agent_id,@agent_key,'C:\later' || n,'test',now() + interval '1 minute'
+            from generate_series(1,16) n;
+
+            with agents as (
+                select @agent_id_text as transport_agent_id,@agent_key as agent_key,
+                       @host as registration_host_name,@host as computer,@host as host_name
+            )
+            {WorkstationControlsReader.FolderTargetScope}
+            select {WorkstationControlsReader.FolderTargets}::text,
+                   array(select t.target_id from public.workstation_folder_audit_targets625 t
+                         where t.revoked_at is null and {WorkstationFolderAuditControl.AgentOwnershipPredicate}
+                         order by t.created_at,t.target_id limit 16)
+            from agents a
+            cross join (select @agent_id as id,@host as registration_host_name) sa
+            cross join agents fa
+            {WorkstationControlsReader.FolderTargetJoin}
+            """, db, tx);
+        cmd.Parameters.AddWithValue("host", host);
+        await WorkstationFolderAuditControl.BindAgentOwnershipAsync(db, tx, cmd, id,
+            new JsonObject { ["registration_host_name"] = host, ["source_agent_id"] = key }, ct);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        Assert.True(await reader.ReadAsync(ct));
+        var targets = JsonNode.Parse(reader.GetString(0))!.AsArray().OfType<JsonObject>().ToArray();
+        Assert.Equal(reader.GetFieldValue<Guid[]>(1), targets.Select(t => Guid.Parse(t.Text("target_id")!)));
+        Assert.Equal(new[] { @"C:\bound", @"C:\id", @"C:\key", @"C:\full", @"C:\short" },
+            targets.Take(5).Select(t => t.Text("path")));
+    }
+
+
     [Theory]
     [InlineData(60, 900)]
     [InlineData(400, 1200)]
@@ -716,6 +769,7 @@ public sealed class WorkstationsV2ControlsPostgresTests
 
         (WorkstationDefender.Firewall Value,string Expected)[] measurements =
         [
+            (new(false,null,null,true,false,1),"off"), (new(true,null,null,true,false,1),"unknown"),
             (new(true,true,true,true,false,3),"ok"), (new(false,true,true,null,false,3),"off"),
             (new(true,false,true,true,false,3),"off"), (new(true,true,false,true,false,3),"off"),
             (new(false,false,false,false,false,7),"off"), (new(true,true,true,false,false,0),"off"),
