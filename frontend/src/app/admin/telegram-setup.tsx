@@ -48,14 +48,21 @@ export const telegramStatusOptions = {
 };
 
 export function useChannelSeverity(item: NotificationChannel) {
-  const [edit, setEdit] = useState<{ previous: NotificationSeverity; next: NotificationSeverity }>();
+  const [edit, setEdit] = useState<{ previous?: NotificationSeverity; next: NotificationSeverity }>();
   const current = item.minimum_severity;
-  const changed = edit !== undefined && edit.previous !== edit.next;
+  const previous = edit?.previous ?? current;
+  const changed = edit !== undefined && previous !== undefined && previous !== edit.next;
   const save = async (channel = item) => {
     if (!changed) return;
     const body = { enabled: channel.enabled, tls_mode: channel.tls_mode, secret_ref: channel.secret_ref, revision: channel.revision,
-      minimum_severity: edit.next, previous_minimum_severity: edit.previous };
-    await api.updateNotificationChannel(item.kind, body);
+      minimum_severity: edit.next, previous_minimum_severity: previous };
+    try {
+      await api.updateNotificationChannel(item.kind, body);
+    } catch (error) {
+      // Both dialogs refresh the channel after a conflict. Keep only the draft choice.
+      if (error instanceof ApiResponseError && error.status === 409) setEdit({ next: edit.next });
+      throw error;
+    }
     setEdit(undefined);
   };
   const field = (disabled: boolean) => current && <div className="sli-ds-field" data-width="compact">

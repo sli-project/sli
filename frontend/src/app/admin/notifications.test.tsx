@@ -646,6 +646,39 @@ it("requests server filters and never treats a page length as the total", async 
   await waitFor(() => expect(mock.list.mock.calls.at(-1)?.[0].get("days")).toBe("30"));
 });
 
+it.each(["telegram", "smtp"] as const)("retries %s severity against the refreshed minimum after a conflict", async kind => {
+  const data = kind === "smtp" ? fixture() : telegramFixture();
+  data.channels[0].minimum_severity = "high";
+  mock.list.mockImplementation(async () => structuredClone(data));
+  mock.update.mockImplementationOnce(async () => {
+    data.channels[0].minimum_severity = "medium";
+    throw new ApiResponseError(409, "notification_channel_revision_conflict");
+  }).mockImplementation(async () => { data.channels[0].minimum_severity = "critical"; });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: t("notify.edit") }));
+  const severity = () => screen.getByLabelText(t("notify.severityFrom"), { selector: "button" });
+  const save = () => within(screen.getByRole("dialog")).getByRole("button", { name: t("notify.save") });
+  await waitFor(() => expect(severity()).toHaveProperty("disabled", false));
+  expect(severity().textContent).toContain(t("shell.severity.high"));
+  await chooseOption(severity(), "critical");
+  fireEvent.click(save());
+  await screen.findByText(kind === "smtp" ? t("pluginPage.saveFailed", { label: t("notify.minimumSeverity") }) : t("notify.conflict"));
+  expect(mock.update).toHaveBeenNthCalledWith(1, kind, expect.objectContaining({
+    minimum_severity: "critical", previous_minimum_severity: "high"
+  }));
+  await waitFor(() => expect(save()).toHaveProperty("disabled", false));
+  expect(severity().textContent).toContain(t("shell.severity.critical"));
+  fireEvent.click(save());
+  await waitFor(() => expect(mock.update).toHaveBeenNthCalledWith(2, kind, expect.objectContaining({
+    minimum_severity: "critical", previous_minimum_severity: "medium"
+  })));
+  await waitFor(() => {
+    expect(severity()).toHaveProperty("disabled", false);
+    expect(severity().textContent).toContain(t("shell.severity.critical"));
+    expect(save()).toHaveProperty("disabled", true);
+  });
+});
+
 it.each(["telegram", "smtp"] as const)("saves the minimum in the %s dialog without changing the binding", async kind => {
   const data = kind === "smtp" ? fixture() : telegramFixture();
   if (kind === "smtp") mock.smtpStatus.mockResolvedValue({ ...await mock.smtpStatus(), secret_set: false });
