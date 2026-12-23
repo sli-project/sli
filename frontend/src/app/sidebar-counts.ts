@@ -12,3 +12,9 @@ export const SidebarCountsContext = createContext<(counts: SidebarCounts) => voi
 
 export const confirmedSidebarCount = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+export type AdCounts = { domain: number; failed: number; total: number };
+
+export function adStateSearch<T extends number | string>(domain: T, failed?: number): Record<string, T | "failed"> {
+  return failed ? { domain, qualification: "failed" } : { domain };
+}

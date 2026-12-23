@@ -230,7 +230,7 @@ internal static class DcAuditEvents
     private static async Task<string?> BackupKeyClient(ISemanticSession session, DetectionRow read, CancellationToken ct)
     {
         if (read.Get("SubjectLogonId") is "" or "-" or "0x0" or "0" ||
-            Label(read.Get("SubjectUserSid")) is null || Label(read.Get("SubjectDomainName")) is null)
+            Label(read.Get("SubjectUserSid")) is null or "S-1-5-18" || Label(read.Get("SubjectDomainName")) is null)
             return null;
 
         // Use the agent's one-minute session window. Ambiguous logons leave the DC as source.
@@ -245,7 +245,14 @@ internal static class DcAuditEvents
               and l.event_id=4624 and l.time_created_utc between $3 - interval '1 minute' and $3
               and l.event_data_json->>'LogonType'='3'
               and l.target_user_sid=r.subject_user_sid and lower(l.target_user_name)=lower(r.subject_user_name)
-              and lower(l.event_data_json->>'TargetDomainName')=lower(r.event_data_json->>'SubjectDomainName')
+              and not exists (
+                  select 1 from public.semantic_event_source355 b
+                  where b.event_id=4608 and b.time_created_utc between $3 - interval '1 minute' and $3
+                    and b.source_origin=r.source_origin and b.server_id=r.server_id
+                    and b.computer=r.computer and b.channel_id=r.channel_id
+                    and ((b.event_record_id>l.event_record_id and b.event_record_id<r.event_record_id)
+                         or (b.time_created_utc>l.time_created_utc and b.time_created_utc<$3))
+              )
             limit 2
             """, ct, long.Parse(read.Ref.NativeId, CultureInfo.InvariantCulture), read.Ref.Sha256, read.At);
         return logons.Count == 1 && System.Net.IPAddress.TryParse(logons[0].Text("ip_address"), out var address)

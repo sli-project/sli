@@ -368,6 +368,7 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         if (!IsSystem) throw new AgentException("agent_audit_system_required");
         var rows = changes.Select(pair => new PolicyInformation { Subcategory = Guid.Parse(pair.Key), Mask = pair.Value == 0 ? 4u : (uint)pair.Value }).ToArray();
         using var privilege = new SecurityPrivilege();
+        if (DomainAuditPolicy() != false) throw new AgentException("agent_audit_policy_changed");
         if (!AuditSetSystemPolicy(rows, (uint)rows.Length)) throw new AgentException("agent_audit_set_failed");
     }
 
@@ -436,22 +437,37 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         }
     }
 
+    private static Dictionary<string, (string Path, string? Display)> ReadAuditHistory()
+    {
+        using var root = Machine();
+        using var history = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\" + AuditCse);
+        Dictionary<string, (string, string?)> policies = [];
+        if (history is null) return policies;
+        if (history.SubKeyCount > 1024) throw new InvalidDataException();
+        foreach (var key in history.GetSubKeyNames())
+        {
+            using var item = history.OpenSubKey(key);
+            if (item?.GetValue("FileSysPath") is not string path || string.IsNullOrWhiteSpace(path))
+                throw new InvalidDataException();
+            if (path.StartsWith(@"\\", StringComparison.Ordinal))
+                policies[key] = (path, item.GetValue("DisplayName") as string);
+        }
+        return policies;
+    }
+
+    public bool? DomainAuditPolicy()
+    {
+        try { return ReadAuditHistory().Count != 0; }
+        catch (Exception error) when (error is not OperationCanceledException) { return null; }
+    }
+
     public string Ownership()
     {
         ReadbackError = null;
         try
         {
-            using var root = Machine();
-            using var history = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\" + AuditCse);
-            if (history is not null)
-            {
-                if (history.SubKeyCount > 1024) return "unknown";
-                foreach (var name in history.GetSubKeyNames())
-                {
-                    using var item = history.OpenSubKey(name);
-                    if (item?.GetValue("FileSysPath") is string path && path.StartsWith(@"\\", StringComparison.Ordinal)) return "managed_by_gpo";
-                }
-            }
+            var domain = DomainAuditPolicy();
+            if (domain != false) return domain == true ? "managed_by_gpo" : "unknown";
             var force = ReadDword(@"SYSTEM\CurrentControlSet\Control\Lsa", "SCENoApplyLegacyAuditPolicy");
             return ReadRsop(force, commandOnly: false);
         }
@@ -466,14 +482,12 @@ public sealed partial class WindowsAuditApi : IWindowsAuditApi
         if (ReadDword(@"SYSTEM\CurrentControlSet\Control\Lsa", "SCENoApplyLegacyAuditPolicy") != 1) return Ownership();
         try
         {
-            using var root = Machine();
-            using var history = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\" + AuditCse);
-            if (history is null || history.SubKeyCount is 0 or > 1024) return Ownership();
-            return ResolvePolicies(history.GetSubKeyNames(), key =>
+            var policies = ReadAuditHistory();
+            if (policies.Count == 0) return Ownership();
+            return ResolvePolicies(policies.Keys, key =>
             {
-                using var item = history.OpenSubKey(key);
-                if (item?.GetValue("FileSysPath") is not string directory || !directory.StartsWith(@"\\", StringComparison.Ordinal)
-                    || item.GetValue("DisplayName") is not string display) throw new InvalidDataException();
+                var (directory, display) = policies[key];
+                if (display is null) throw new InvalidDataException();
                 var path = Path.Combine(directory, @"Microsoft\Windows NT\Audit\audit.csv");
                 if (new FileInfo(path).Length > 1024 * 1024) throw new InvalidDataException();
                 return (display, new TextFieldParser(path));

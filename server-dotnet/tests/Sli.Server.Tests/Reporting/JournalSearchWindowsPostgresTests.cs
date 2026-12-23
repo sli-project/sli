@@ -22,10 +22,20 @@ public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
     private sealed class RecordingSession(IReportSession db) : IReportSession
     {
         internal readonly List<(string Sql, object?[] Values)> Statements = [];
-        public Task<IReadOnlyList<JsonObject>> QueryAsync(string sql, IReadOnlyList<object?> values, CancellationToken ct)
+        internal readonly List<(string Phase, DateTimeOffset? From, DateTimeOffset? To, TimeSpan Elapsed)> Calls = [];
+        public async Task<IReadOnlyList<JsonObject>> QueryAsync(string sql, IReadOnlyList<object?> values, CancellationToken ct)
         {
             Statements.Add((sql, values.ToArray()));
-            return db.QueryAsync(sql, values, ct);
+            var range = Regex.Match(sql, @"h\.time_created_utc>=@p(\d+) and h\.time_created_utc<@p(\d+)");
+            DateTimeOffset? Bound(int group) => range.Success
+                ? (DateTimeOffset?)values[int.Parse(range.Groups[group].Value, CultureInfo.InvariantCulture)] : null;
+            string phase = sql.Contains("short_events", StringComparison.Ordinal) ? "window"
+                : sql.Contains("count(*) as matches", StringComparison.Ordinal) ? "count"
+                : range.Success ? "probe" : "setup";
+            var clock = Stopwatch.StartNew();
+            var result = await db.QueryAsync(sql, values, ct);
+            Calls.Add((phase, Bound(1), Bound(2), clock.Elapsed));
+            return result;
         }
 
         public Task CommitAsync(CancellationToken ct) => db.CommitAsync(ct);
@@ -68,13 +78,14 @@ public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
 
     private static Task<JsonObject> ReadAsync(IReportSession db, string term, CancellationToken ct, bool pageOnly = true,
         string? cursor = null, int limit = 50, JournalPart part = JournalPart.Rows, bool collapse = true,
-        Func<ReportQuery, string>? scope = null, int days = 30, int retentionDays = 14, AccessDecision? hide = null)
+        Func<ReportQuery, string>? scope = null, int days = 30, int retentionDays = 14, AccessDecision? hide = null,
+        DateTimeOffset? end = null)
     {
         var sql = new ReportQuery();
         var query = new Dictionary<string, string>
         {
             ["time_from"] = End.AddDays(-days).ToString("O", CultureInfo.InvariantCulture),
-            ["time_to"] = End.ToString("O", CultureInfo.InvariantCulture),
+            ["time_to"] = (end ?? End).ToString("O", CultureInfo.InvariantCulture),
             ["q"] = term,
         };
         if (cursor is not null) query["cursor"] = cursor;
@@ -212,6 +223,116 @@ public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}','{}','{}'
         from generate_series(1,10) n;
         """;
+
+    [Fact]
+    public async Task Word_probe_bounds_the_time_walk_before_a_quiet_flood()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        // Build only the relevant indexes after loading the isolated day.
+        // An earlier burst skews the day's selectivity outside the last hour.
+        await using var fixture = await SeedAsync($$"""
+            create schema flood;
+            create table flood.event_hot (like public.event_hot including defaults)
+                partition by range(time_created_utc);
+            create table flood.hot_day partition of flood.event_hot
+                for values from ('{{End.AddDays(-1):O}}') to ('{{End:O}}');
+            insert into flood.event_hot(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields,journal_search)
+            select n,case when n>302000 then timestamptz '{{End:O}}'-interval '8 hours'
+                        else timestamptz '{{End:O}}'-interval '55 minutes'+n*interval '10 milliseconds' end,
+                   4688,1,case when n between 2001 and 302000 then 'service' else 'Administrator' end,'dc.example.test',
+                   '{"$server_id":900001,"$channel":"Security"}','{}','{}',
+                   case when n between 2001 and 302000 then 'service' else 'administrator' end
+            from generate_series(1,322000) n;
+            alter table flood.event_hot add primary key(time_created_utc,event_id);
+            create index journal_search on flood.hot_day using gin(journal_search public.gin_trgm_ops) where journal_search is not null;
+            create index pending on flood.hot_day(time_created_utc desc) where journal_search is null;
+            grant usage on schema flood to adlog_user;
+            grant select on flood.event_hot to adlog_user;
+            analyze flood.event_hot;
+            """, ct);
+        await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        await session.QueryAsync("set local search_path=flood,public", [], ct);
+        var db = new RecordingSession(session);
+        var page = await ReadAsync(db, "Administrator", ct, scope: _ => "", collapse: false);
+        Assert.Equal(50, page["items"]!.AsArray().Count);
+        static IEnumerable<JsonNode> Nodes(JsonNode root)
+        {
+            yield return root;
+            foreach (var child in root["Plans"]?.AsArray() ?? [])
+                foreach (var node in Nodes(child!)) yield return node;
+        }
+        long blocks = 0;
+        bool bitmap = false, pending = false;
+        for (int i = 0; i < db.Calls.Count; i++)
+        {
+            var call = db.Calls[i];
+            output.WriteLine($"{call.Phase} {call.From:O}..{call.To:O} {call.Elapsed.TotalMilliseconds:F1} ms");
+            if (call.Phase != "probe") continue;
+            var (sql, values) = db.Statements[i];
+            var plan = (await session.QueryAsync("explain (analyze,buffers,format json) " + sql, values, ct))
+                .Single()["QUERY PLAN"]![0]!["Plan"]!;
+            foreach (var node in Nodes(plan))
+            {
+                long Metric(string key) => (long)(node[key]?.GetValue<double>() ?? 0);
+                var index = node.Text("Index Name");
+                if (index.Length == 0) continue;
+                output.WriteLine($"{node.Text("Node Type")} {index} rows={Metric("Actual Rows")} removed={Metric("Rows Removed by Filter")}");
+                bitmap |= node.Text("Node Type") == "Bitmap Index Scan" && index.Contains("journal_search", StringComparison.Ordinal);
+                pending |= node.Text("Node Type") == "Bitmap Index Scan" && index == "pending";
+            }
+            long reads = plan.Number("Shared Hit Blocks") + plan.Number("Shared Read Blocks");
+            output.WriteLine($"blocks={reads}");
+            blocks += reads;
+        }
+        // Count both passes. The day bitmap also visits earlier matching
+        // rows outside the hour, which legitimately fail the time filter.
+        Assert.InRange(blocks, 1, 2000);
+        Assert.True(bitmap);
+        Assert.True(pending);
+    }
+
+    [Fact]
+    public async Task Dense_word_tail_preserves_equal_times_and_deleted_cursor_across_shifted_bounds()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = await SeedAsync($$"""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,computer,method,outcome,fields)
+            select n,timestamptz '{{End:O}}'-(n/4)*interval '1 second',4688,1,'Administrator','dc.example.test',
+                   '{"$server_id":900001,"$channel":"Security"}','{}','{}'
+            from generate_series(4,6003) n;
+            """, ct);
+        async Task<JsonObject> Compare(DateTimeOffset end, string? cursor = null)
+        {
+            await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+            var db = new RecordingSession(session);
+            var page = await ReadAsync(db, "administrator", ct, cursor: cursor, collapse: false, end: end);
+            output.WriteLine($"Dense tail {end:O}: {string.Join(", ", db.Calls.Select(c => $"{c.Phase} {c.Elapsed.TotalMilliseconds:F1} ms"))}");
+            var probe = Assert.Single(db.Calls, call => call.Phase == "probe");
+            var (sql, values) = db.Statements[db.Calls.IndexOf(probe)];
+            var plan = (await session.QueryAsync("explain (analyze,buffers,format json) " + sql, values, ct))
+                .Single()["QUERY PLAN"]![0]!["Plan"]!;
+            static double HotRows(JsonNode node) =>
+                (node.Text("Relation Name").StartsWith("event_hot", StringComparison.Ordinal)
+                    ? node["Actual Rows"]!.GetValue<double>() * node["Actual Loops"]!.GetValue<double>() : 0)
+                + node.Array("Plans").Sum(child => HotRows(child!));
+            Assert.InRange(HotRows(plan), 2001, 4002);
+            await using var oracle = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+            var full = await ReadAsync(oracle, "administrator", ct, pageOnly: false, cursor: cursor, collapse: false, end: end);
+            foreach (string key in new[] { "items", "next_cursor", "has_more" })
+                Assert.True(JsonNode.DeepEquals(full[key], page[key]), key);
+            return page;
+        }
+
+        var first = await Compare(End);
+        await Compare(End);
+        await Compare(End.AddMinutes(-1));
+        string cursor = first["next_cursor"]!.GetValue<string>();
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await using var delete = new NpgsqlCommand("delete from event_hot where event_id=@id", owner);
+        delete.Parameters.AddWithValue("id", first["items"]!.AsArray().Last()!["id"]!.GetValue<long>());
+        Assert.Equal(1, await delete.ExecuteNonQueryAsync(ct));
+        await Compare(End, cursor);
+    }
 
     [Fact]
     public async Task Common_word_page_hydrates_a_bounded_number_of_events_per_statement()

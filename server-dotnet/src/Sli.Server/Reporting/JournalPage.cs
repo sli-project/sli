@@ -52,10 +52,43 @@ internal static partial class JournalPage
         """;
 
     // The range parameters of both sources are set by the caller.
-    private sealed record SearchMatches(int LowIndex, int HighIndex, string Hot, string Cold)
+    private sealed record SearchMatches(int LowIndex, int HighIndex, string HotFilter, string ColdFilter,
+        string? WordBounds, string Retained)
     {
+        private string Hot => "from event_hot h" + HotFilter;
+        private string Cold => "from event_cold_facts h" + ColdFilter;
+
         internal string Count(int limit) =>
             $"select count(*) as matches from (select 1 {Hot} union all select 1 {Cold} limit {limit}) matched";
+
+        // Limit physical rows before testing the word. A dense tail supplies
+        // a safe cut even if more matches exist in the other source.
+        internal string WordProbe(int take)
+        {
+            string Recent(string table, string filter, string extra = "") =>
+                $"from (select * from {table} h where {WordBounds}{extra} order by h.time_created_utc desc limit {2 * take}) h{filter}";
+            // A plain ORDER BY time LIMIT can walk the entire time index
+            // through a quiet flood. Sort the day's hits instead.
+            string Slice(string hot, string cold) => $"""
+                select min(time_created_utc) as time_created_utc,count(*) as found from (
+                    select time_created_utc from (
+                        select h.time_created_utc {hot}
+                        union all
+                        select h.time_created_utc {cold}
+                    ) candidates order by time_created_utc + interval '0' desc limit {take}
+                ) matched
+                """;
+            // Only run the full slice when the sample falls short. The
+            // fallback includes the sampled rows, so use its count alone.
+            string tail = Slice(Recent("event_hot", HotFilter, $" and h.time_created_utc>={Retained}"),
+                Recent("event_cold_facts", ColdFilter));
+            return $"""
+                with tail as materialized ({tail})
+                select * from tail where found={take}
+                union all
+                select * from ({Slice(Hot, Cold)}) hits where (select found from tail)<{take}
+                """;
+        }
 
         // The time of the newest match after skipping the given number of them.
         internal string Newest(int skip) => $"""
@@ -297,13 +330,15 @@ internal static partial class JournalPage
                 {RecorderJoin}
                 {scope} and 
                 """;
-            searched = new(lowIndex, lowIndex + 1,
-                $"from event_hot h{admitted}{period} h.time_created_utc>={retained} and ({hot})",
-                $"""
-                from event_cold_facts h{admitted}{period} ({cold}) and (h.time_created_utc<{retained} or not exists(
+            string hotFilter = $"{admitted}{period} h.time_created_utc>={retained} and ({hot})";
+            string coldFilter = $"""
+                {admitted}{period} ({cold}) and (h.time_created_utc<{retained} or not exists(
                     select 1 from event_hot hot where (hot.time_created_utc,hot.event_id)=(h.time_created_utc,h.event_id)
                         and hot.time_created_utc>={retained} and hot.time_created_utc>={low} and hot.time_created_utc<{high}))
-                """);
+                """;
+            bool word = longSearch && indexedSearch && !IPAddress.TryParse(search, out _);
+            string bounds = $"h.time_created_utc>={low} and h.time_created_utc<{high}";
+            searched = new(lowIndex, lowIndex + 1, hotFilter, coldFilter, word ? bounds : null, retained);
         }
         // Exact totals pair every match of the period. A very common word
         // answers without them, and the tabs show no number.
@@ -1895,14 +1930,39 @@ internal static partial class JournalPage
             var width = TimeSpan.FromHours(1);
             // A busy recorder can fill the page within an hour.
             var bottom = Lower(edge.AddMinutes(-50));
+            // A cursor at midnight includes the first bucket of the new day.
+            // Leave the preceding day to the existing remainder check so a
+            // sparse first window still takes just one probe.
+            if (longSearch.WordBounds is not null && bottom.UtcDateTime.Date < edge.UtcDateTime.Date)
+                bottom = new DateTimeOffset(edge.UtcDateTime.Date, TimeSpan.Zero);
             // Raises the window so it holds about matchLimit matches. Repeats
             // group inside a bucket, so a bucket is read whole.
-            async Task<bool> CutAsync()
+            async Task<JsonObject?> ProbeAsync()
             {
                 Range(bottom);
-                var older = await db.QueryAsync(longSearch.Newest(matchLimit), values, ct);
-                if (older.Count == 0) return false;
-                var stamp = DateTimeOffset.Parse(older[0]["time_created_utc"]!.ToString(), CultureInfo.InvariantCulture);
+                if (longSearch.WordBounds is null)
+                    return (await db.QueryAsync(longSearch.Newest(matchLimit), values, ct)).SingleOrDefault();
+
+                var floor = (DateTimeOffset)values[longSearch.LowIndex]!;
+                int needed = matchLimit + 1;
+                for (var hi = upper; hi > floor;)
+                {
+                    var day = new DateTimeOffset(hi.AddTicks(-1).UtcDateTime.Date, TimeSpan.Zero);
+                    var lo = day < floor ? floor : day;
+                    values[longSearch.LowIndex] = lo;
+                    values[longSearch.HighIndex] = hi;
+                    var hits = (await db.QueryAsync(longSearch.WordProbe(needed), values, ct)).Single();
+                    needed -= (int)hits.Number("found");
+                    if (needed == 0) return hits;
+                    hi = lo;
+                }
+                return null;
+            }
+            async Task<bool> CutAsync()
+            {
+                var older = await ProbeAsync();
+                if (older is null) return false;
+                var stamp = DateTimeOffset.Parse(older["time_created_utc"]!.ToString(), CultureInfo.InvariantCulture);
                 var newest = Bucket(upper.AddTicks(-1));
                 var raised = Bucket(stamp) < newest ? Bucket(stamp) : newest;
                 if (raised <= bottom) return false;

@@ -316,7 +316,14 @@ it("shows shared logon facts on an Important group", async () => {
     expect(within(table).getByRole("cell", { name })).toBeTruthy();
 });
 
+function filterFleetToStation() {
+  const fleet = new URL(window.location.href);
+  fleet.searchParams.set("source_instance_id", source);
+  window.history.replaceState(null, "", fleet);
+}
+
 function mockSoftware(initial: { canReview?: boolean; notCollected?: boolean; extraRows?: number; error?: boolean; profileName?: string } = {}) {
+  filterFleetToStation();
   const fallback = vi.mocked(fetch).getMockImplementation()!;
   const state = { ...initial, reviewed: false };
   const reads: URLSearchParams[] = [], writes: { path: string; reviewed: boolean }[] = [];
@@ -560,7 +567,9 @@ it("shows ordinary developer tools without severity and lists every executable p
 });
 
 it("shows the hardware tab and history independently of journal access, with a model column the operator can enable", async () => {
-  setLocale("en"); withHardware = true; detailMode = "events_denied"; mount();
+  setLocale("en"); withHardware = true; detailMode = "events_denied";
+  filterFleetToStation();
+  mount();
   const fleet = await screen.findByRole("table", { name: t("workstations.overview.stations") });
   expect(within(fleet).queryByRole("columnheader", { name: "Model" })).toBeNull();
   fireEvent.click(screen.getByText(t("table.columns"), { selector: "summary" }));
@@ -663,7 +672,7 @@ it.each(["ru", "en"] as const)("uses the real registry for fleet → full statio
   const fleetRows = () => (screen.getByRole("table", { name: tableName }) as HTMLTableElement).tBodies[0].rows;
   await screen.findByRole("table", { name: tableName });
   fireEvent.click(screen.getByRole("radio", { name: "200" }));
-  await waitFor(() => expect(fleetRows()).toHaveLength(200));
+  await waitFor(() => expect(fleetRows().length).toBe(200));
   expect(requests.filter(url => url.pathname.endsWith("/data")).at(-1)?.searchParams.get("limit")).toBe("200");
   expect(screen.queryByRole("region", { name: t("reports.summaryAria") })).toBeNull();
   expect(screen.queryByText(t("state.partial.title"))).toBeNull();
@@ -672,7 +681,7 @@ it.each(["ru", "en"] as const)("uses the real registry for fleet → full statio
     .toBe(t("workstations.workspace.collection_enabled"));
   const fleet = new URLSearchParams(window.location.search); fleet.set("source_instance_id", source);
   window.history.pushState(null, "", `${window.location.pathname}?${fleet}`); window.dispatchEvent(new PopStateEvent("popstate"));
-  await waitFor(() => expect(fleetRows()).toHaveLength(1));
+  await waitFor(() => expect(fleetRows().length).toBe(1));
   fireEvent.click(screen.getByRole("link", { name: "WS-WORKSPACE-001" }));
   await openAllEvents();
   expect(screen.queryByRole("dialog")).toBeNull();

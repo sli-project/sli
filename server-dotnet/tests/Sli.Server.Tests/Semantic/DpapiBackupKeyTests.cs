@@ -82,10 +82,20 @@ public sealed class DpapiBackupKeyTests
     [InlineData("DC02$", 1002, "192.0.2.3", 20, "11111111-2222-3333-4444-555555555557")]
     [InlineData("DC01$", 0, "fe80::1111:222:3333:4444", 0, "11111111-2222-3333-4444-555555555555")]
     public Task Signed_controller_pair_publishes_one_high_problem(string actor, int rid, string address,
-        int offset, string target) => Publish(actor, rid, address, offset, target, "", Controller);
+        int offset, string target) => Publish(actor, rid, address, offset, target, "", rid == 0 ? Controller : address);
+
+    [Theory]
+    [InlineData("restart-between", Controller)]
+    [InlineData("restart-before", "192.0.2.2")]
+    [InlineData("between-by-record", Controller)]
+    [InlineData("between-by-time", Controller)]
+    [InlineData("other-sid", Controller)]
+    [InlineData("two-logons", Controller)]
+    public Task Client_requires_one_matching_logon_since_startup(string scenario, string expectedSource) =>
+        Publish("Administrator", 500, "192.0.2.2", 0, Key, "", expectedSource, scenario);
 
     private static async Task Publish(string actor, int rid, string address, int offset, string target,
-        string pair, string expectedSource)
+        string pair, string expectedSource, string? scenario = null)
     {
         var ct = TestContext.Current.CancellationToken;
         using var environment = new SemanticProducerPostgresTests.Admission();
@@ -136,6 +146,26 @@ public sealed class DpapiBackupKeyTests
                 .Replace("0x33f831c20", $"0x{0x33f831c20 + offset:x}");
             events[0] = Adapt(events[0], 55720586).Replace(local, address);
             events[1] = Adapt(events[1], 55720589).Replace(Key, target);
+            if (scenario == "other-sid")
+                events[0] = events[0].Replace(prefix + "500", prefix + "501");
+            else if (scenario == "two-logons")
+                events = [events[0], events[0].Replace(">55720586<", ">55720587<").Replace(address, "192.0.2.4"), events[1]];
+            else if (scenario != null)
+            {
+                var startup = System.Xml.Linq.XElement.Parse(events[0]);
+                var ns = startup.Name.Namespace;
+                var system = startup.Element(ns + "System")!;
+                system.Element(ns + "EventID")!.Value = "4608";
+                startup.Element(ns + "EventData")!.RemoveNodes();
+                bool earlierRecord = scenario is "restart-before" or "between-by-time";
+                system.Element(ns + "EventRecordID")!.Value = earlierRecord ? "55720585" : "55720587";
+                var stamp = system.Element(ns + "TimeCreated")!.Attribute("SystemTime")!;
+                // The sample read follows the logon by 32 ms.
+                int delta = scenario is "restart-before" or "between-by-record" ? -10 : 10;
+                stamp.Value = Iso8601.ParseUtc(stamp.Value).AddMilliseconds(delta).UtcDateTime.ToString("O");
+                var xml = startup.ToString(System.Xml.Linq.SaveOptions.DisableFormatting);
+                events = earlierRecord ? [xml, .. events] : [events[0], xml, events[1]];
+            }
         }
         // A changed interface lets the original SYSTEM pair reach the server.
         var sessions = new DcLogonSessions(addresses: () => [IPAddress.Parse(rid == 0 ? "192.0.2.1" : local)]);

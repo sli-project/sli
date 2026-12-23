@@ -93,7 +93,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
             var report = JsonNode.Parse(manager.Reconcile(assignment, now).ToJsonString())!.AsObject();
             var audit = report["windows_audit"]!;
             var saved = AgentWindowsAuditReport.Prepare(agent, report, now).State;
-            bool blocked = local == "ignored" || owner == "insufficient" || !v2 && owner != "none";
+            bool blocked = local == "ignored" || owner == "insufficient" || owner != "none" && (!v2 || local != "enabled");
             Assert.Equal(blocked ? "blocked" : "applied", saved["management_state"]!.ToString());
             Assert.Equal(v2, audit["windows_audit_v2"] is not null);
             var family = saved["families"]!["domain_controller"]!;
@@ -103,19 +103,19 @@ public sealed class AgentDcAuditPlanIntegrationTests
             {
                 var name = api.Policies.GetValueOrDefault(row!["guid"]!.ToString());
                 Assert.Equal(name, row["policy_name"]?.ToString());
-                Assert.Equal(name is null ? "ok" : "managed_by_gpo", row["state"]!.ToString());
+                Assert.Equal(name is null && (owner == "none" || local == "enabled") ? "ok" : "managed_by_gpo", row["state"]!.ToString());
             }
             if (lab)
             {
                 string[] expected = ["detailed_directory_service_replication", "security_state_change", "system_integrity",
                     "process_creation", "process_termination", "pnp_activity", "dpapi_activity", "other_policy_change"];
                 var requirements = DcAuditPlan.Requirements(control.DcAuditGroups!);
-                var written = expected.Select(name => requirements.Single(r => r.Name == name)).ToArray();
-                Assert.Equal(written.Select(r => r.Guid).Order(), api.MaskWrites.Order());
+                var unlisted = expected.Select(name => requirements.Single(r => r.Name == name)).ToArray();
+                Assert.Empty(api.MaskWrites);
                 Assert.Empty(api.MaskWrites.Intersect(api.Policies.Keys));
-                foreach (var item in written)
+                foreach (var item in unlisted)
                 {
-                    Assert.Equal(item.Mask, api.Query([item.Guid])[item.Guid]);
+                    Assert.Equal(0, api.Query([item.Guid])[item.Guid]);
                     Assert.Contains(family["required"]!.AsArray(), row => row!["guid"]!.ToString() == item.Guid);
                 }
                 return;
@@ -1254,6 +1254,7 @@ public sealed class AgentDcAuditPlanIntegrationTests
         public List<string> Writes { get; } = [];
         public bool IsSystem => true;
         public int? CommandLine { get; set; }
+        public bool? DomainAuditPolicy() => Policies.Count > 0 || InheritedAuditGuid is not null;
         public string Ownership() => "ok";
         public string? InheritedAuditGuid { get; set; }
         public Dictionary<string, string> Policies { get; } = [];

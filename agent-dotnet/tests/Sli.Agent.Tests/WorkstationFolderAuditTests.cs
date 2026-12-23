@@ -206,6 +206,16 @@ public sealed class WorkstationFolderAuditTests : IDisposable
     }
 
     [Fact]
+    public void DomainPolicyPreventsFolderMaskWrites()
+    {
+        var audit = new WindowsAuditTests.Api { DomainPolicy = true };
+        audit.Values[WorkstationFolderAudit.FileSystemAuditGuid] = 0;
+        var native = new WindowsAuditManager(_dir, _files, audit);
+        native.Reconcile(WorkstationAgentPolicy(new JsonArray(TargetJson())), Helpers.Now);
+        Assert.Equal(0, audit.Writes);
+    }
+
+    [Fact]
     public void PolicyParsingHandlesEmptyLegacyAndPopulatedTargets()
     {
         var legacy = WorkstationPolicy.Parse(new JsonObject());
