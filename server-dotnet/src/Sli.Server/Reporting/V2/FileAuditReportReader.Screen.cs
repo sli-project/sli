@@ -346,7 +346,7 @@ public sealed partial class FileAuditReportReader
                     row["journal"] = "Security";
                 }
             }
-            await ResolveSubjectsAsync(session, context, rows, ct);
+            if (calendar is null) await ResolveSubjectsAsync(session, context, rows, ct);
             return response;
         }
 
@@ -366,14 +366,15 @@ public sealed partial class FileAuditReportReader
         var start = Text(options, "at") is { } startText ? DateTimeOffset.Parse(startText, CultureInfo.InvariantCulture) : (DateTimeOffset?)null;
         do
         {
+            ct.ThrowIfCancellationRequested();
             var page = await Read(scan, 200);
             if (page["service_filter_version"]?.GetValue<int>() != 1) return page;
+            var eligible = new List<JsonObject>();
             foreach (var row in Array(page["items"]).OfType<JsonObject>())
             {
                 if (changes && Text(row, "operation") is not ("write" or "rename")) continue;
                 if (path is not null
                     && !MatchesPath(Text(row, "path"), path, nested) && !MatchesPath(Text(row, "old_path"), path, nested)) continue;
-                if (account is not null && !Contains(row, "subject_name", account) && !Contains(row, "subject_sid", account)) continue;
                 if (calendar is not null)
                 {
                     if (Text(row, "object_type") != "file" || Text(row, "outcome") != "success"
@@ -381,8 +382,15 @@ public sealed partial class FileAuditReportReader
                         || Text(row, "subject_sid") is not { Length: > 0 } sid
                         || Array(options["excluded_accounts"]).Any(value => string.Equals(value?.GetValue<string>(), sid, StringComparison.OrdinalIgnoreCase))
                         || !WorkingTime.Outside(Text(row, "observed_at")!, sid, calendar, zone!, out var local)) continue;
+                    row.Remove("subject_entity_id");
                     row["details"] = new JsonObject { ["local_time"] = local, ["timezone"] = calendar["timezone"]?.DeepClone() };
                 }
+                eligible.Add(row);
+            }
+            if (calendar is not null && account is not null) await ResolveSubjectsAsync(session, context, eligible, ct);
+            foreach (var row in eligible)
+            {
+                if (account is not null && !Contains(row, "subject_name", account) && !Contains(row, "subject_sid", account)) continue;
                 total++;
                 var at = DateTimeOffset.Parse(Text(row, "observed_at")!, CultureInfo.InvariantCulture);
                 if (start.HasValue && (at > start || at == start && string.CompareOrdinal(Text(row, "id"), Text(options, "id")) >= 0)) continue;
@@ -394,6 +402,7 @@ public sealed partial class FileAuditReportReader
             scan["id"] = next["id"]?.DeepClone();
         } while (true);
 
+        if (calendar is not null && account is null) await ResolveSubjectsAsync(session, context, matched, ct);
         var last = matched.Count == 0 ? null : matched[^1];
         return new JsonObject
         {
@@ -417,7 +426,7 @@ public sealed partial class FileAuditReportReader
             || nested && value.StartsWith(query + "\\", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static async Task ResolveSubjectsAsync(ISemanticSession session, ReportQueryContext context, JsonArray rows, CancellationToken ct)
+    private static async Task ResolveSubjectsAsync(ISemanticSession session, ReportQueryContext context, IEnumerable<JsonNode?> rows, CancellationToken ct)
     {
         bool english = Sli.Server.Domains.DomainHttp.SelectEnglish(context.Language);
         foreach (var row in rows.OfType<JsonObject>())

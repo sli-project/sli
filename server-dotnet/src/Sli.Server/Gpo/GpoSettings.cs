@@ -137,7 +137,7 @@ internal static class GpoSettings
         }
         else if (category == "Account Policy")
         {
-            known = SettingPresentation["account"]![name] ?? known;
+            known = SettingPresentation["account"]![Sli.Agent.Protocol.GpoPasswordPolicy.CanonicalName(name) ?? name] ?? known;
             categoryLabel = LabelKey(kerberos ? "security.kerberos" : "account_policy");
         }
         else if (category == "User Rights Assignment")

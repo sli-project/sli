@@ -432,7 +432,8 @@ public sealed partial class ProblemRepository
             : " where " + string.Join(" and ", admission.Concat(clauses));
         args["limit"] = query.Limit + 1;
         string deferral = query.QueueView is null ? "" : " left join finding_queue_deferrals d on d.finding_id=findings.id";
-        string storedPopulation = "from problem_queue_visible543 findings";
+        const string visibleRows = "from problem_queue_visible543 findings";
+        string storedPopulation = visibleRows;
         // An open tab alone still needs counters for the other tabs. Only restrict
         // the entire population when the predicates above require an open finding.
         bool openOnly = openPopulation || trend || activityFilter || query.Population == "attention";
@@ -456,22 +457,67 @@ public sealed partial class ProblemRepository
                 (!useStoredRows && (query.GroupQueue || groupMembers || query.Domains is not null) ? QueueEvidence : "") + (joinExternalEvidence ? QueueExternal : "")
             : Population + PageRisk + deferral;
         string prefix = "", groupFields = "", summaryPopulation = population, summaryWhere = where;
-        if (query.GroupQueue || reference is not null || groupMembers && useQueueRead) {
+        if (reference is long anchor && !useQueueRead)
+        {
+            args["anchor"] = anchor;
+            args["cohort_zone"] = query.Timezone;
+            string cohort = ProblemCohorts.Sql("queue-cohort", usePasswordProjection);
+            string anchorKey = $"select cohort.key {population}{cohort} where findings.id=@anchor and {string.Join(" and ", admission)}";
+            population += cohort;
+            where += $" and cohort.key=({anchorKey})";
+            if (query.FindingId is not null) where += " and findings.id=@finding";
+            if (activityFilter) where += " and " + ActivityInRange("findings", "findings.last_seen_utc::timestamptz", countedAttempts);
+            summaryPopulation = population;
+            summaryWhere = where;
+        }
+        else if (query.GroupQueue || groupMembers && useQueueRead) {
             args["cohort_zone"] = query.Timezone;
             if (!useQueueRead)
                 population = population.Replace("from findings_active findings", "from queue_findings findings", StringComparison.Ordinal);
-            prefix = ProblemCohorts.Queue(population, where, effectiveStatus, Accepted,
+            string groupingPopulation = population, groupingWhere = where;
+            string anchorSql = "";
+            if (reference is long groupAnchor)
+            {
+                args["anchor"] = groupAnchor;
+                // Resolve the one visible anchor without the stored period prefilter or any view predicates.
+                groupingPopulation = useStoredRows ? visibleRows + QueueRisk + deferral : population;
+                string admitted = string.Join(" and ", admission);
+                string key = useStoredRows ? "findings.ordinary_cohort" : "cohort.key";
+                string join = useStoredRows ? "" : ProblemCohorts.Sql("queue-stored-cohort");
+                anchorSql = $"""
+                    queue_anchor as materialized (
+                        select findings.rule_code,{key} as ordinary_cohort
+                        {groupingPopulation}{join} where findings.id=@anchor and {admitted}
+                    ),
+                    """;
+                // Brute-force episodes depend on other admitted rows. Older readers also project spray keys here.
+                string projected = useStoredRows ? "='semantic.qw.password-brute-force'"
+                    : "in ('semantic.qw.password-brute-force','semantic.qw.password-spray')";
+                groupingWhere = $" where findings.rule_code=(select rule_code from queue_anchor where rule_code {projected}) and {admitted}";
+                population += join;
+                where += $"""
+                     and case when (select rule_code from queue_anchor) {projected}
+                        then findings.id in (select id from queue_group_members where problem_cohort=
+                            (select problem_cohort from queue_group_members where id=@anchor))
+                        else {key}=(select ordinary_cohort from queue_anchor) end
+                    """;
+                summaryPopulation = population;
+            }
+            else if (groupMembers)
+            {
+                // Full episode keys use the same membership as an opaque anchor.
+                groupingPopulation = useStoredRows ? visibleRows + QueueRisk + deferral : population;
+                groupingWhere = " where findings.rule_code='semantic.qw.password-brute-force' and " + string.Join(" and ", admission);
+            }
+            prefix = ProblemCohorts.Queue(groupingPopulation, groupingWhere, effectiveStatus, Accepted,
                 query.QueueView is null ? "" : $", ({queueState}), (({effectiveStatus})='false_positive')" +
                     (query.QueueAssigneesVisible ? ", coalesce(findings.assigned_to,'')" : ""),
                 query.QueueAssigneesVisible, usePasswordProjection, useQueueRead, useStoredRows, trend || activityFilter);
             if (!useQueueRead)
                 prefix = "with queue_findings as materialized (select * from findings_active)," + prefix[5..];
-            if (reference is long anchor)
+            if (reference is not null)
             {
-                // Resolve both sides from the same authorized population, before paging.
-                args["anchor"] = anchor;
-                string members = useQueueRead ? "queue_group_members" : "queue_population";
-                where = $" where findings.id in (select id from {members} where problem_cohort=(select problem_cohort from {members} where id=@anchor))";
+                prefix = "with " + anchorSql + prefix[5..];
                 if (query.FindingId is not null) where += " and findings.id=@finding";
                 if (activityFilter) where += " and " + ActivityInRange("findings", "findings.last_seen_utc::timestamptz", countedAttempts);
                 summaryWhere = where;
@@ -479,7 +525,7 @@ public sealed partial class ProblemRepository
             else if (groupMembers)
             {
                 args["password_cohort"] = ProblemCohorts.Parse(query.Cohort!).ToJsonString();
-                where = " where findings.id in (select id from queue_group_members where problem_cohort::jsonb=@password_cohort::jsonb)";
+                where += " and findings.id in (select id from queue_group_members where problem_cohort::jsonb=@password_cohort::jsonb)";
                 summaryWhere = where;
             }
             else

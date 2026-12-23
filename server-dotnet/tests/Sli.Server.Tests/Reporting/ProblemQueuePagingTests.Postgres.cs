@@ -86,6 +86,57 @@ public sealed partial class ProblemQueuePagingTests
     }
 
     [Fact]
+    public async Task OpaqueGroupFiltersMembersAfterAuthorizingTheAnchor()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await SeedPopulation(db, ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into domains(id,forest_id,fqdn) select 2,forest_id,'other.example.test' from domains where id=1;
+            update finding_event_copies337 set domain_id=2 where finding_id=4;
+            update findings set target='',source='private-host',rule_code='source-test' where id in (1,2,3,4);
+            update findings set severity='medium',status='confirmed',assigned_to='operator',title='matching' where id in (2,3);
+            """, ct);
+        var reader = new SecurityProblemsReader(new ProblemRepository(new ReaderConnections(fixture), TimeProvider.System), new NoEvidence());
+        var access = ProblemLifecycleTests.Access("security.queue", fields: ["security", "identity_basic", "technical"]);
+        var context = Context(new() { ["queue_view"] = "all" }) with { DomainIds = [1], Access = access.Decision,
+            FieldAccess = fields => access.Fields(fields.ToArray()) };
+        async Task<long[]> Pages(JsonArray key, string filter, string value)
+        {
+            var input = context with { Params = new() { ["queue_view"] = "all", ["cohort"] = key.ToJsonString(), [filter] = value },
+                Paging = context.Paging with { Limit = 1 } };
+            if (filter == "time_from") input.Params["time_to"] = HomeWindow.Iso(DateTimeOffset.UtcNow);
+            var first = await reader.QueryAsync(input, ct);
+            Assert.Equal(2, first["filtered_count"]!.GetValue<long>());
+            Assert.Single(Ids(first));
+            var second = await reader.QueryAsync(input with { Paging = input.Paging with { Cursor = first["next_cursor"]!.ToString() } }, ct);
+            Assert.Equal(2, second["filtered_count"]!.GetValue<long>());
+            Assert.Null(second["next_cursor"]);
+            return [.. Ids(first), .. Ids(second)];
+        }
+        var full = new JsonArray("rule-source", "source-test", "private-host");
+        var opaque = new JsonArray("group", 1);
+        foreach (var (filter, value) in new[] { ("severity", "medium"), ("status", "confirmed"),
+            ("queue_assignee", "operator"), ("q", "matching"), ("time_from", HomeWindow.Iso(DateTimeOffset.UtcNow.AddDays(-1))) })
+        {
+            if (filter == "time_from")
+                await PostCollectionPostgres.Sql(db, "update findings set status='closed',last_seen_utc=(now()-interval '5 days')::text where id=1", ct);
+            var expected = await Pages(full, filter, value);
+            Assert.Equal([2L, 3L], expected.Order());
+            Assert.Equal(expected, await Pages(opaque, filter, value));
+        }
+        foreach (long id in new[] { 4L, 999L })
+        {
+            context.Params["cohort"] = new JsonArray("group", id).ToJsonString();
+            var result = await reader.QueryAsync(context, ct);
+            Assert.Empty(Ids(result));
+            Assert.Equal(0, result["filtered_count"]!.GetValue<long>());
+        }
+    }
+
+    [Fact]
     public async Task HiddenSourceGroupOpensOnlyThroughAnAdmittedFinding()
     {
         var ct = TestContext.Current.CancellationToken;

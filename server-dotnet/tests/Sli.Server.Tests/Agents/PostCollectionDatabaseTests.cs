@@ -17,7 +17,8 @@ using Xunit;
 
 namespace Sli.Server.Tests.Agents;
 
-public sealed class PostCollectionDatabaseTests
+[Collection("Agent inbox stderr")]
+public sealed partial class PostCollectionDatabaseTests
 {
     private sealed class PluginEnvironment : IDisposable
     {

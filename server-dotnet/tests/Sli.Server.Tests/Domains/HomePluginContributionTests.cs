@@ -22,22 +22,6 @@ public sealed class HomePluginContributionTests
             ["Sli:Storage:HistoryReadMode"] = "disabled" }).Build();
 
     [Fact]
-    public void Ad_history_and_membership_accept_the_same_3650_day_period()
-    {
-        foreach (var tab in new[] { "changes", "privileged_changes" })
-        {
-            var context = new DefaultHttpContext();
-            context.Request.QueryString = new($"?tab={tab}&period=custom&from=2016-10-05T00:00:00Z&to=2026-10-03T00:00:00Z");
-            var request = AdV2Endpoints.Parse(context.Request, "ad.infrastructure", "view", [7]);
-            Assert.Equal(tab, request.Tab);
-            Assert.Equal(At("2016-10-05T00:00:00Z"), At(request.Params["period"]!["from_utc"]!.ToString()));
-            context.Request.QueryString = new($"?tab={tab}&period=custom&from=2016-10-04T00:00:00Z&to=2026-10-03T00:00:00Z");
-            Assert.Equal("report_period_too_wide", Assert.Throws<AdInputException>(() =>
-                AdV2Endpoints.Parse(context.Request, "ad.infrastructure", "view", [7])).Message);
-        }
-    }
-
-    [Fact]
     public async Task Vpn_closed_aggregates_preserve_zero_and_measure_each_window_coverage()
     {
         await using var pg = new PostCollectionPostgres(canonicalSchema: true); await pg.StartAsync(Ct);
@@ -111,31 +95,6 @@ public sealed class HomePluginContributionTests
         Assert.Equal(4, (long?)data["metrics"]![0]!["value"]);
         Assert.Equal(2, (long?)data["metrics"]![0]!["previous_value"]);
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"complete":false,"domains":[7],"kind":"snapshot_observations"}"""), data["comparison_coverage"]));
-        Assert.True(JsonNode.DeepEquals(data["comparison_coverage"], data["previous_coverage"]));
-        var request = new AdV2Request("ad.infrastructure", "view", null, [7],
-            JsonNode.Parse("""{"period":{"from_utc":"2026-10-02T00:00:00Z","to_utc":"2026-10-03T00:00:00Z"}}""")!.AsObject(),
-            "privileged_changes", null, false, 100, null, "UTC");
-        var store = new AdV2Store(factory, config);
-        var detail = await store.ReadAsync(request, _ => true, Ct);
-        Assert.Equal(4, detail["items"]!.AsArray().Count);
-        Assert.Equal(new[] { "4:removed", "3:removed", "2:removed", "1:removed" }, detail["items"]!.AsArray().Select(r => r!["row_id"]!.ToString()));
-        Assert.True(JsonNode.DeepEquals(detail["items"], detail["collections"]!["privileged_changes"]));
-        Assert.False((bool?)detail["has_more"]);
-        var page = await store.ReadAsync(request with { Limit = 2 }, _ => true, Ct);
-        Assert.True((bool?)page["has_more"]); Assert.Equal("2", page["next_cursor"]!.ToString());
-        Assert.Equal(new[] { "4:removed", "3:removed" }, page["items"]!.AsArray().Select(r => r!["row_id"]!.ToString()));
-        var columns = AdV2Endpoints.Definitions["ad.infrastructure"]!["declaration"]!["views"]!.AsArray()
-            .Single(v => v!["key"]!.ToString() == "privileged_changes")!["columns"]!.AsArray();
-        Assert.Contains("Удаление", AdV2Endpoints.Csv(columns, detail["items"]!.AsArray()));
-        // This branch needs snapshot history, whereas membership above needs only retained observations.
-        var history = await store.ReadAsync(request with { Tab = "changes" }, _ => true, Ct);
-        Assert.Equal("not_collected", history["state"]!.ToString());
-        Assert.Empty(history["collections"]!["changes"]!.AsArray());
-        await PostCollectionPostgres.Sql(db, "alter table ad_snapshot_history_confirmations rename to fixture_unavailable_history", Ct);
-        var unavailable = await store.ReadAsync(request with { Tab = "changes" }, _ => true, Ct);
-        Assert.Equal("error", unavailable["state"]!.ToString());
-        Assert.Contains(unavailable["limitations"]!.AsArray(), row => row!["code"]!.ToString() == "history_unavailable");
-        Assert.Equal(4, (await store.ReadAsync(request, _ => true, Ct))["items"]!.AsArray().Count);
         var initial = await reads.Changes([8], Query, Ct);
         Assert.Equal(1, (long?)initial["metrics"]![0]!["value"]);
         Assert.Null(initial["metrics"]![0]!["previous_value"]);

@@ -19,6 +19,7 @@
       "MinimumPasswordAge": ["reports.gpo.account.minimum_password_age", "day"],
       "MaximumPasswordAge": ["reports.gpo.account.maximum_password_age", "day"],
       "PasswordHistorySize": ["reports.gpo.account.password_history", "passwords"],
+      "ClearTextPassword": ["reports.gpo.account.clear_text_password", "flag"],
       "PasswordComplexity": ["reports.gpo.account.password_complexity", "flag"],
       "LockoutBadCount": ["reports.gpo.account.account_lockout_threshold", "attempts"],
       "LockoutDuration": ["reports.gpo.account.account_lockout_duration", "minute"],

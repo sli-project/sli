@@ -37,8 +37,8 @@ export function followStationLink(event: MouseEvent<HTMLAnchorElement>, update: 
 
 const deviceClasses = {
   audioendpoint: "audio", media: "audio", bluetooth: "bluetooth", diskdrive: "storage", usbstor: "storage",
-  keyboard: "keyboard", mouse: "mouse", hidclass: "input", net: "network", monitor: "monitor", display: "display",
-  usb: "usb", usbdevice: "usb", printer: "printer", camera: "camera",
+  keyboard: "keyboard", mouse: "mouse", hidclass: "input", net: "network", network: "network", monitor: "monitor", display: "display",
+  usb: "usb", usbdevice: "usb", printer: "printer", printqueue: "printer", camera: "camera",
 } as const;
 
 export function deviceClassLabel(value: string | null) {

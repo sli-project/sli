@@ -117,7 +117,7 @@ public static class ProblemPresentation
             rule == "semantic.qw.password-spray" && Match("problems.queue.sprayTitle")).ToArray();
     }
 
-    internal static string? PresentationCode(JsonObject finding) => ProblemJson.Text(finding["rule_code"]) switch {
+    internal static string? PresentationCode(string ruleCode) => ruleCode switch {
         "semantic.security.audit_controls_changed" => "audit_policy_changed",
         "semantic.security.privileged_group_member_added" => "privileged_group",
         "semantic.security.scheduled_task_created" => "scheduled_task",
@@ -238,11 +238,12 @@ public static class ProblemPresentation
             .Any(e => SourceRoles.Contains(e.Text("entity_role")) && Matches(e["display_name"]));
     }
 
-    internal static JsonObject RuleParameters(JsonObject finding, ProblemAccess? access = null, string language = "")
+    internal static JsonObject RuleParameters(JsonObject finding, ProblemAccess? access = null, string language = "") =>
+        RuleParameters(finding, access is null || access.Fields("identity_basic"), access is null || access.Fields("technical"), language);
+
+    private static JsonObject RuleParameters(JsonObject finding, bool identity, bool technical, string language)
     {
         var parameters = new JsonObject();
-        bool identity = access is null || access.Fields("identity_basic");
-        bool technical = access is null || access.Fields("technical");
         string? Name(JsonNode? value) {
             string raw = ProblemJson.Text(value).Trim();
             return raw is "" or "-" or "—" ? null : ProblemJson.Text(finding["identity_context"]?["principals"]?[raw]?["label"]) is { Length: > 0 } label ? label :
@@ -309,12 +310,21 @@ public static class ProblemPresentation
         foreach (string key in parameters.Where(p => p.Value is null).Select(p => p.Key).ToArray()) parameters.Remove(key);
         return parameters;
     }
-    internal static JsonObject RuleMessage(JsonObject finding, string suffix, string language, ProblemAccess? access = null, bool queueTitle = false)
+    internal static JsonObject RuleMessage(JsonObject finding, string suffix, string language, ProblemAccess? access = null, bool queueTitle = false) =>
+        RuleMessage(finding, suffix, language, access is null || access.Fields("identity_basic"),
+            access is null || access.Fields("technical"), access, queueTitle);
+
+    internal static JsonObject RuleMessage(JsonObject finding, string suffix, string language, bool identity, bool technical) =>
+        RuleMessage(finding, suffix, language, identity, technical, null, false);
+
+    private static JsonObject RuleMessage(JsonObject finding, string suffix, string language, bool identity, bool technical,
+        ProblemAccess? access, bool queueTitle)
     {
+        bool Combined() => access?.Fields("identity_basic", "technical") ?? (identity && technical);
         string rule = ProblemJson.Text(finding["rule_code"]);
         if (rule == "semantic.qw.dc-adws-client" && suffix is "title" or "what" or "next")
         {
-            if (access is not null && !access.Fields("identity_basic", "technical"))
+            if (!Combined())
                 return suffix == "title" ? Message(RuleMessageCode(rule, "rule"), language) : new();
             var facts = finding["presentation_facts"];
             var args = new JsonObject
@@ -334,15 +344,13 @@ public static class ProblemPresentation
         }
         if (suffix == "title" && rule == "semantic.qw.password-brute-force" &&
             finding["presentation_facts"] is { } guess && ProblemJson.Bool(guess["guess_address_group"]) &&
-            (access is null || access.Fields("identity_basic", "technical")) &&
+            Combined() &&
             AttackAddresses(finding, guess, null).FirstOrDefault() is { } address)
             return Message("security.problems.presentation.guess_address_title", language,
                 new() { ["address"] = address.DeepClone(), ["accounts"] = guess["account_count"]?.DeepClone() });
         if (rule == "semantic.qw.file-ransom")
         {
             var facts = finding["file_ransom_facts"];
-            bool identity = access is null || access.Fields("identity_basic");
-            bool technical = access is null || access.Fields("technical");
             const string prefix = "security.problems.presentation.";
             JsonObject fileMessage;
             if (suffix == "title")
@@ -370,8 +378,8 @@ public static class ProblemPresentation
         if (IsSigmaProcessFinding(rule))
         {
             if (suffix is not ("title" or "what" or "next")) return new();
-            var facts = RuleParameters(finding, access, language);
-            if (suffix != "title" && (access is null || access.Fields("technical", "raw_evidence")))
+            var facts = RuleParameters(finding, identity, technical, language);
+            if (suffix != "title" && (access?.Fields("technical", "raw_evidence") ?? (identity && technical)))
             {
                 string command = ProblemJson.Text(finding["sigma_process_command"]);
                 if (command.Length > 0)
@@ -392,7 +400,7 @@ public static class ProblemPresentation
         }
         if (rule.StartsWith("semantic.sigma.", StringComparison.Ordinal) && Guid.TryParseExact(rule[15..], "D", out _))
         {
-            var facts = RuleParameters(finding, access, language);
+            var facts = RuleParameters(finding, identity, technical, language);
             string text = suffix switch
             {
                 "title" => ProblemJson.Text(finding["title"]),
@@ -408,7 +416,7 @@ public static class ProblemPresentation
         bool password = IsPasswordFinding(rule);
         bool threshold = password && finding["presentation_facts"]?["version"] is not null;
         if (password && !threshold && ProblemJson.Bool(finding["presentation_facts"]?["password_success"])) rule = "semantic.qw.password-success";
-        var parameters = RuleParameters(finding, access, language);
+        var parameters = RuleParameters(finding, identity, technical, language);
         if (ProblemJson.Text(finding["rule_code"]) == "semantic.qw.password-success" && suffix is ("title" or "what"))
         {
             string key = suffix == "title" ? parameters["account"] is null ? "title" :
@@ -699,7 +707,7 @@ public static class ProblemPresentation
             fields["why_text"] = RuleMessage(finding, "why", language, access);
             fields["next_text"] = RuleMessage(finding, "next", language, access);
         }
-        row["presentation_code"] = PresentationCode(finding);
+        row["presentation_code"] = PresentationCode(rule);
         foreach (var (field, value) in fields)
         {
             row[field] = value is JsonObject message ? message["text"]?.DeepClone() : value?.DeepClone();

@@ -33,12 +33,14 @@ public static class GpoSnapshotDocument
     private static JsonNode? RedactNode(JsonNode? node,bool sensitive)
     {
         if(node is JsonObject obj) {
-            bool named=obj.Any(p => p.Value is JsonValue v && v.GetValueKind()==JsonValueKind.String
+            bool named=GpoPasswordPolicy.HasEmptyName(obj) || obj.Any(p => p.Value is JsonValue v && v.GetValueKind()==JsonValueKind.String
                 && (Named.Contains(Lower(p.Key)) || Lower(p.Key) is "setting_name" or "path" or "source_xml_path") && IsSensitiveField(v.GetValue<string>()));
+            bool account = named && !sensitive && GpoPasswordPolicy.IsReadable(obj);
             var result=new JsonObject();
             foreach(var (key,value) in obj) {
                 var lower=Lower(key);
-                if(named && !sensitive && lower=="source_state" && value is JsonObject state) {
+                if (account && key is "setting_name" or "value_display") result[key] = value?.DeepClone();
+                else if(named && !sensitive && lower=="source_state" && value is JsonObject state) {
                     var stateResult=new JsonObject();
                     foreach(var (field,data) in state) stateResult[field]=RedactNode(data,Lower(field) is "value" or "detail" or "error");
                     result[key]=stateResult;

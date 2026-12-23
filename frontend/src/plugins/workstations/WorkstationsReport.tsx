@@ -97,6 +97,11 @@ const POSTURE_GLYPHS: Array<{ key: PostureKey; code: string; labelKey: string }>
   { key: "appcontrol", code: "AC", labelKey: "workstations.flagship.noc.appcontrol" },
 ];
 
+function volumeStateLabel(state: string | null) {
+  if (state === "on" || state === "off") return t(`workstations.hardware.${state}`);
+  return state || "—";
+}
+
 export function WorkstationsReport({
   definition,
   initialSearch: providedSearch,
@@ -973,7 +978,7 @@ export function WorkstationsReport({
                             <span className="sli-ws-kv__label">{t("workstations.flagship.fleet.bitlocker_kv")}</span>
                             <span className="sli-ws-kv__val sli-ws-mono">
                               {p.bitlocker_volumes.length
-                                ? p.bitlocker_volumes.map((v) => `${v.mount || "?"} ${v.bitlocker || "?"}`).join(" · ")
+                                ? p.bitlocker_volumes.map((v) => `${v.mount || "?"} ${volumeStateLabel(v.bitlocker)}`).join(" · ")
                                 : "—"}
                             </span>
                           </div>

@@ -3,12 +3,123 @@ using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 using Sli.Server.Gpo;
 using Xunit;
+using Sli.Server.Storage.Lifecycle;
 using static Sli.Server.Gpo.GpoJson;
 
 namespace Sli.Server.Tests.Gpo;
 
 public sealed class GpoReportTests
 {
+    [Fact]
+    public async Task PasswordAccountsSurviveBothCollectorsAndPrivacyLayers()
+    {
+        static string Source([System.Runtime.CompilerServices.CallerFilePath] string file = "") => file;
+        var ct = TestContext.Current.CancellationToken;
+        var start = new System.Diagnostics.ProcessStartInfo("pwsh")
+        {
+            UseShellExecute = false, RedirectStandardOutput = true, StandardOutputEncoding = System.Text.Encoding.UTF8,
+            ArgumentList = { "-NoProfile", "-File", Path.Combine(Path.GetDirectoryName(Source())!, "PasswordAccounts.ps1") }
+        };
+        using var process = System.Diagnostics.Process.Start(start)!;
+        string output = await process.StandardOutput.ReadToEndAsync(ct);
+        await process.WaitForExitAsync(ct);
+        Assert.Equal(0, process.ExitCode);
+        var result = JsonNode.Parse(output)!.AsObject();
+        Assert.Equal("dbc0b09a559dfeab6395a75c1d77e230251cb537aae41678f5e20ac5d4cc8420", result["fact"].Text("sha256"));
+        Assert.Equal("minimumpasswordlength", Assert.Single(result["fact"]!["redacted_fields"]!.AsArray()).Text());
+        const string id = "synthetic-policy";
+        var request = Request(tab: "gpos") with { PolicyId = id, DomainId = 1, VisibleSettings = true };
+        var expected = new Dictionary<string, string>
+        {
+            ["MinimumPasswordLength"]="7", ["PasswordComplexity"]="true", ["PasswordHistorySize"]="24",
+            ["MinimumPasswordAge"]="1", ["mAximumPasswordAge"]="42", ["ClearTextPassword"]="false"
+        };
+        foreach (string collector in new[] { "normal", "export" })
+        {
+            var rows = result[collector]!;
+            Assert.DoesNotContain(rows.AsArray(), r => r.Text("value_display") is "88" or "Qwerty123" or "7;password=x" or "12345678901");
+            foreach (var row in result.Rows(collector).Where(r => expected.ContainsKey(r.Text("setting_name"))))
+                foreach (var field in new[] { "value", "detail", "error" }) row["source_state"]![field] = "private-marker";
+            var privateParent = new JsonObject { ["secret"] = rows.DeepClone() };
+            Assert.DoesNotContain("MinimumPasswordLength", Redact(privateParent).ToJsonString());
+            Assert.DoesNotContain("MinimumPasswordLength", Sli.Agent.Core.SnapshotPrivacy.Mask(privateParent, true)!.ToJsonString());
+            var masked = Sli.Agent.Core.SnapshotPrivacy.Mask(rows, true)!;
+            Assert.DoesNotContain("private-marker", masked.ToJsonString());
+            Assert.DoesNotContain("private-marker", Redact(rows).ToJsonString());
+            var snapshot = ReviewSnapshot();
+            snapshot["settings"] = Redact(masked);
+            var store = new Store { Pair = new JsonObject { ["state"]="available", ["current"]=snapshot, ["domain_id"]=1 } };
+            var card = await GpoReport.QueryAsync(store, [1], request, ct);
+            foreach (var (name, value) in expected)
+            {
+                var row = Assert.Single(card["collections"].Rows("visible_setting_rows"), r => r.Text("setting_name") == name);
+                Assert.Equal(value, row.Text("value_display"));
+                Assert.Equal("Account Policy", row.Text("category"));
+                Assert.Equal("", row.Text("path"));
+            }
+        }
+
+        JsonObject Snapshot(string source)
+        {
+            var snapshot = ReviewSnapshot();
+            snapshot["settings"] = new JsonArray(result.Rows(source).First(r => r.Text("setting_name") == "MinimumPasswordLength").DeepClone());
+            return snapshot;
+        }
+        var seven = Snapshot("normal");
+        var twelve = Snapshot("changed");
+        var old = seven.Copy();
+        old["settings"]![0]!["setting_name"] = "значение скрыто";
+        old["settings"]![0]!["value_display"] = "значение скрыто";
+        old["settings"]![0]!["id"] = "legacy";
+        var empty = seven.Copy();
+        empty["settings"] = new JsonArray();
+        Assert.Empty(SnapshotChanges.Extract("gpo_v2", old, seven));
+        Assert.Empty(SnapshotChanges.Extract("gpo_v2", seven, old));
+        Assert.Equal("value_display", Assert.Single(SnapshotChanges.Extract("gpo_v2", seven, twelve)).Text("field"));
+        Assert.Single(SnapshotChanges.Extract("gpo_v2", empty, seven));
+        var versions = new Store();
+        var hidden = Guid.NewGuid();
+        var first = Guid.NewGuid();
+        var last = Guid.NewGuid();
+        versions.Snapshots.Add((1, id, new(hidden, request.From, old)));
+        versions.Snapshots.Add((1, id, new(first, request.From.AddMinutes(1), seven)));
+        versions.Snapshots.Add((1, id, new(last, request.To, twelve)));
+        var list = await GpoSnapshotComparison.QueryAsync(versions, request, ct);
+        var ids = list["collections"].Rows("snapshots").Select(row => Guid.Parse(row.Text("id"))).ToArray();
+        Assert.Equal(new[] { last, first }, ids);
+        async Task<IEnumerable<JsonObject>> Compare(Guid a, Guid b) =>
+            (await GpoSnapshotComparison.QueryAsync(versions, request with { ComparePolicySnapshots = (a, b) }, ct))["collections"].Rows("snapshot_comparison");
+        Assert.Empty(await Compare(hidden, first));
+        Assert.Equal("changed", Assert.Single(await Compare(ids[1], ids[0])).Text("kind"));
+        versions.Snapshots.Add((1, id, new(Guid.Empty, request.From, empty)));
+        Assert.Equal("added", Assert.Single(await Compare(Guid.Empty, first)).Text("kind"));
+    }
+
+    private static JsonNode Redact(JsonNode node) => JsonNode.Parse(
+        Sli.Gpo.SnapshotModel.GpoSnapshotDocument.Redact(JsonSerializer.SerializeToElement(node)).GetRawText())!;
+
+    [Fact]
+    public void InvalidPasswordAccountsStayMaskedAtBothBoundaries()
+    {
+        foreach (var (name, value, category, path) in new[] {
+            ("", "7", "Account Policy", ""),
+            ("MinimumPasswordLength", "Qwerty123", "Account Policy", ""),
+            ("MinimumPasswordLength", "7;password=x", "Account Policy", ""),
+            ("MinimumPasswordLength", "12345678901", "Account Policy", ""),
+            ("MinimumPasswordLength", "7\n", "Account Policy", ""),
+            ("MinimumPasswordLength2", "7", "Account Policy", ""),
+            ("Password", "7", "Account Policy", ""), ("cpassword", "7", "Account Policy", ""),
+            ("DefaultPassword", "7", "Account Policy", ""), ("MinimumPasswordLength", "7", "Registry", ""),
+            ("MinimumPasswordLength", "7", "Account Policy", @"Registry\Password"),
+            ("MinimumPasswordLength", "7", "Preferences", ""), ("MinimumPasswordLength", "7", "Scheduled Tasks", ""),
+            ("MinimumPasswordLength", "7", "Scripts", ""), ("MinimumPasswordLength", "7", "User Rights Assignment", "") })
+        {
+            var row = new JsonObject { ["setting_name"]=name, ["value_display"]=value, ["category"]=category, ["path"]=path };
+            Assert.Equal("значение скрыто", Sli.Agent.Core.SnapshotPrivacy.Mask(row, true).Text("value_display"));
+            Assert.Equal("значение скрыто", Redact(row).Text("value_display"));
+        }
+    }
+
     internal static JsonObject Vectors([System.Runtime.CompilerServices.CallerFilePath] string file="") => JsonNode.Parse(File.ReadAllText(Path.Combine(Path.GetDirectoryName(file)!,"source-vectors.json")))!.AsObject();
     internal sealed class Store : IGpoReadStore, IGpoSnapshotReadStore
     {

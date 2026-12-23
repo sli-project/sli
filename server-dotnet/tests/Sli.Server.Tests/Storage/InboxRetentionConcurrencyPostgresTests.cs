@@ -95,4 +95,45 @@ public sealed class InboxRetentionConcurrencyPostgresTests
         } finally { release.TrySetResult(); await cleanup; }
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
+    [Fact]
+    public async Task EvidenceAndReceiptFencesSurvive()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await InboxPayloadRetentionPostgresTests.Seed(db, 4, 12, ct);
+        await PostCollectionPostgres.Sql(db, """
+            update sli_agent_receipts set envelope='{}' where sequence=2;
+            update sli_agent_receipts set receipt='{}' where sequence=3;
+            insert into sli_agent_packet_quarantine(packet_id,reason_code,event_ordinal)
+              select packet_id,'source_event_allocation_hash_mismatch',0 from sli_agent_receipts where sequence=4;
+            """, ct);
+        using var state = new StorageLifecycleTests.State();
+        await using var deletion = InboxPayloadRetentionPostgresTests.Deletion(fixture);
+        await using var writer = await db.BeginTransactionAsync(ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into sli_plugin_file_audit.retention_holds(hold_id,packet_id,reason_code)
+              select gen_random_uuid(),packet_id,'synthetic' from sli_agent_receipts where sequence=1
+            """, ct);
+        var prepared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retention = new InboxRetention(deletion, state.Files, waiting => {
+            if (waiting) prepared.TrySetResult();
+        });
+        Task<JsonObject> Run() => retention.RunAsync(DateTime.UtcNow.AddDays(-7), Guid.Empty, 1000, ct);
+        var first = Run();
+        if (await Task.WhenAny(first, prepared.Task) == first) await first;
+        await prepared.Task.WaitAsync(ct);
+        await writer.CommitAsync(ct);
+        var result = await first;
+        Assert.Equal(0, LifecycleJson.Number(result, "deleted_count"));
+        Assert.Equal(0, LifecycleJson.Number(result, "payloads_cleared"));
+        await using var check = new NpgsqlCommand("""
+            select count(*) from sli_agent_packet_inbox where packet ? 'contract' and event_rows='[{"record_id":1}]'
+            """, db);
+        Assert.Equal(4L, await check.ExecuteScalarAsync(ct));
+        await PostCollectionPostgres.Sql(db, "delete from sli_plugin_file_audit.retention_holds", ct);
+        Assert.Equal(1, LifecycleJson.Number(await Run(), "deleted_count"));
+        Assert.Equal(3L, await check.ExecuteScalarAsync(ct));
+    }
 }

@@ -948,6 +948,10 @@
     "config/postgres_migrations/715_file_known_paths.sql": "8dd8760463f09962f6f8d4ac54209dcf8ce7ee40354620508715aafdeb07f66e",
     "config/postgres_migrations/716_ntlm_openings.rollback.sql": "681b0d1ea72e9048d6184a640dab0236b14733d0dc28beadd896c84b5866d099",
     "config/postgres_migrations/716_ntlm_openings.sql": "8f925ed35ea51b8962929741f10efd913e14022a4c3362f6ae71e83e7df48535",
+    "config/postgres_migrations/719_file_inbox_purge.rollback.sql": "cc057a4211ad6f86eb2b6430ac36490ee3691ea1eb6b1ef02fdb3e7337d7c3ce",
+    "config/postgres_migrations/719_file_inbox_purge.sql": "287e6b6a4629c0339de1537a07887cfb245b7c2f07f17d413b23166ebbe40b59",
+    "config/postgres_migrations/720_file_outside_hours.rollback.sql": "00071ecbd753804615960d9bff60d5ca8e65fce2b9270ef671eb7f31a3aea40c",
+    "config/postgres_migrations/720_file_outside_hours.sql": "7e96a3953c60ab6c833a9537e61107ee73f9041e981e48587d229274d841267d",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }
