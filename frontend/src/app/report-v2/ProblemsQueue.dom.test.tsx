@@ -993,7 +993,7 @@ it("T79 return (round 4): keeps attack accounts, addresses, counts and summary o
 });
 
 it("T79 return (round 5): avoids substring hiding on attacks and non-attacks, shows attack summary with duration once", async () => {
-  // 1) Overlapping IPs and counts in campaign header (10.0.0.1 inside 10.0.0.140, 40 inside 140)
+  // 1) Overlapping IPs and counts in campaign header (203.0.113.1 inside 203.0.113.140, 40 inside 140)
   setLocale("ru");
   const overlapCampaign = {
     ...problem, id: 801, rule_code: "semantic.qw.password-spray",
@@ -1003,10 +1003,10 @@ it("T79 return (round 5): avoids substring hiding on attacks and non-attacks, sh
     last_seen_utc: "2026-11-22T11:52:43Z",
     queue_attack: {
       accounts: ["acc1", "acc2", "acc3", "acc4", "acc5"], account_count: 5,
-      addresses: ["10.0.0.140", "10.0.0.1"], address_count: 2,
+      addresses: ["203.0.113.140", "203.0.113.1"], address_count: 2,
       address_counts: [
-        { address: "10.0.0.140", count: 140 },
-        { address: "10.0.0.1", count: 40 },
+        { address: "203.0.113.140", count: 140 },
+        { address: "203.0.113.1", count: 40 },
       ],
       event_count: 180,
       first_seen_utc: "2026-11-22T11:47:43Z",
@@ -1060,8 +1060,8 @@ it("T79 return (round 5): avoids substring hiding on attacks and non-attacks, sh
   };
   // 6) Non-attack: regex metacharacters + trailing period on IP -> matched whole, hidden
   const nonAttackExact = {
-    ...second, id: 806, entity_text: "CORP\\svc$ (a+b)", actor_text: "10.0.0.1",
-    what_happened: "Account CORP\\svc$ (a+b) modified on 10.0.0.1.",
+    ...second, id: 806, entity_text: "CORP\\svc$ (a+b)", actor_text: "203.0.113.1",
+    what_happened: "Account CORP\\svc$ (a+b) modified on 203.0.113.1.",
   };
   const byId = new Map<string, Record<string, unknown>>([
     ["801", overlapCampaign], ["802", proseAccountsCampaign], ["803", bruteThreshold],
@@ -1082,8 +1082,8 @@ it("T79 return (round 5): avoids substring hiding on attacks and non-attacks, sh
   };
 
   const r1 = await renderCard("801", "ru", overlapCampaign.what_happened);
-  expect(within(r1.card).getByText(t("problems.queue.sourceCount", { address: "10.0.0.140", count: "140" }))).toBeTruthy();
-  expect(within(r1.card).getByText(t("problems.queue.sourceCount", { address: "10.0.0.1", count: "40" }))).toBeTruthy();
+  expect(within(r1.card).getByText(t("problems.queue.sourceCount", { address: "203.0.113.140", count: "140" }))).toBeTruthy();
+  expect(within(r1.card).getByText(t("problems.queue.sourceCount", { address: "203.0.113.1", count: "40" }))).toBeTruthy();
   r1.unmount();
 
   const r2 = await renderCard("802", "en", proseAccountsCampaign.what_happened);
