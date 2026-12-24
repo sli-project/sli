@@ -87,7 +87,9 @@ internal static class GpoPolicyCard
 
         bool historyRequested = request.Tab == "changes";
         var linkPaths = historyRequested ? null : GpoEffectiveAccess.LinkedScopes(snapshot, policyId: policyId);
-        var links = linkPaths is null ? new JsonArray() : Links(linkPaths, rawLinks, policy);
+        var winningOrders = linkPaths is null ? null : GpoEffectiveAccess.WinningOrders(snapshot,
+            linkPaths.Rows("items").Where(row => !row.True("inherited")).Select(GpoEffectiveAccess.TargetScopeId).Where(id => id.Length > 0).ToHashSet(StringComparer.Ordinal));
+        var links = linkPaths is null ? new JsonArray() : Links(linkPaths, rawLinks, policy, winningOrders!);
         var data = historyRequested ? new JsonObject() : new JsonObject
         {
             ["settings"] = settings, ["setting_rows"] = Array(settingRows),
@@ -159,7 +161,7 @@ internal static class GpoPolicyCard
             .Select(row => Project(row, ["id", .. fields])));
     }
 
-    static JsonArray Links(JsonObject paths, JsonObject[] rawLinks, JsonObject policy)
+    static JsonArray Links(JsonObject paths, JsonObject[] rawLinks, JsonObject policy, Dictionary<string, int?> winningOrders)
     {
         var rows = paths.Rows("items").ToArray();
         var directIds = rows.Where(row => !row.True("inherited")).Select(row => row.Text("link_id")).ToHashSet();
@@ -168,6 +170,7 @@ internal static class GpoPolicyCard
             var row = Project(link, "id", "scope_name", "scope_type", "scope_dn", "order", "enabled", "enforced");
             row["link_id"] = Bounded(link["id"]);
             row["inherited"] = false;
+            row["winning_order"] = null;
             row["wmi_filter_id"] = Bounded(policy["wmi_filter_id"]);
             row["wmi_state"] = Bounded(policy["source_states"]?["wmi_filter"]?["status"]);
             return row;
@@ -176,6 +179,8 @@ internal static class GpoPolicyCard
         {
             var projected = Project(row, "id", "link_id", "scope_name", "scope_type", "scope_dn", "path", "order", "enabled", "enforced",
                 "inherited", "inheritance_blocked", "outcome", "wmi_filter_id", "wmi_name", "wmi_state");
+            projected["winning_order"] = winningOrders.TryGetValue(row.Text("id"), out var rank) && rank is int value
+                ? JsonValue.Create(value) : null;
             projected["wmi_queries"] = Array((row["wmi_queries"] as JsonArray ?? []).Select(Bounded).OfType<JsonNode>());
             return projected;
         }).Concat(direct));

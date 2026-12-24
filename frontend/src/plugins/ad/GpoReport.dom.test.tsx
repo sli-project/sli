@@ -912,7 +912,7 @@ it.each(["en", "ru"] as const)("shows one template with localized values in sett
   }
 });
 
-it("T47: shows sequential winning order per OU group across pagination, dashes inactive/unknown/truncated, and keeps PolicyCardLinks raw order", async () => {
+it("T47: shows sequential winning order per OU group across pagination, dashes inactive/unknown/truncated, and displays server winning_order in PolicyCardLinks", async () => {
   const user = userEvent.setup();
   const baseOu = { scope_name: "Finance", scope_type: "ou", scope_dn: "OU=Finance,DC=example,DC=test", path: "Finance", inherited: false, enabled: true, enforced: false };
   const unknownOu = { scope_name: "Lab", scope_type: "ou", scope_dn: "OU=Lab,DC=example,DC=test", path: "Lab", inherited: false, enabled: true, enforced: false };
@@ -994,14 +994,16 @@ it("T47: shows sequential winning order per OU group across pagination, dashes i
     expect(cellAt(row, truncCol)).toBe("—");
   }
 
-  // PolicyCardLinks keeps original raw order values (not renumbered 1, 2)
+  // PolicyCardLinks displays server winning_order (1 and —) instead of raw gPLink order (6 and 11)
   cardLinks = [
-    { id: "c1", scope_name: "example.test", scope_type: "domain", path: "example.test", enabled: true, enforced: false, order: 6, inherited: false },
-    { id: "c2", scope_name: "Sales", scope_type: "ou", path: "Sales", enabled: true, enforced: false, order: 11, inherited: false },
+    { id: "c1", scope_name: "example.test", scope_type: "domain", path: "example.test", enabled: true, enforced: false, order: 6, winning_order: 1, inherited: false },
+    { id: "c2", scope_name: "Sales", scope_type: "ou", path: "Sales", enabled: true, enforced: false, order: 11, winning_order: null, inherited: false },
   ];
   openDetails("linked", "links");
   const cardTable = await screen.findByRole("table", { name: "Links" });
   const cardCol = orderCol(cardTable);
-  const cardOrders = dataRows(cardTable).map((r) => cellAt(r, cardCol));
-  expect(cardOrders).toEqual(["11", "6"]);
+  const cardRows = dataRows(cardTable);
+  expect(cellAt(cardRows.find((r) => r.textContent?.includes("example.test"))!, cardCol)).toBe("1");
+  expect(cellAt(cardRows.find((r) => r.textContent?.includes("Sales"))!, cardCol)).toBe("—");
+  expect(cardRows.map((r) => cellAt(r, cardCol))).toEqual(["—", "1"]);
 });

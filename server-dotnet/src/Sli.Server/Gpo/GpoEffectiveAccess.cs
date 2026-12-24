@@ -127,9 +127,10 @@ internal static class GpoEffectiveAccess
         var values=new List<string>{dn};bool escaped=false,quoted=false;
         for(int i=0;i<dn.Length;i++) if(escaped) escaped=false;else if(dn[i]=='\\') escaped=true;else if(dn[i]=='"') quoted=!quoted;else if(dn[i]==','&&!quoted) values.Add(dn[(i+1)..]);return values.ToArray();
     }
-    internal static JsonObject LinkedScopes(JsonObject s,string query="",int maxRows=2000,string? policyId=null)
+    internal static JsonObject LinkedScopes(JsonObject s,string query="",int maxRows=2000,string? policyId=null,ISet<string>? scopeIds=null)
     {
         var scopes=s.Rows("scopes").ToDictionary(x=>x.Text("id"));var byDn=scopes.Values.GroupBy(x=>x.Text("distinguished_name").ToLowerInvariant()).ToDictionary(g=>g.Key,g=>g.Last());
+        var targetScopes=scopeIds is null?scopes.Values.ToArray():scopes.Values.Where(x=>scopeIds.Contains(x.Text("id"))).ToArray();
         var gpos=s.Rows("gpos").ToDictionary(x=>x.Text("id"));var filters=s.Rows("wmi_filters").ToDictionary(x=>x.Text("id"));var rows=new List<JsonObject>();
         bool observed=s["source_states"]?["links"].Text("status")=="observed",partial=!observed,truncated=false;int evaluations=0;
         foreach(var link in s.Rows("links"))
@@ -137,7 +138,7 @@ internal static class GpoEffectiveAccess
             if(policyId is not null && link.Text("gpo_id")!=policyId) continue;
             if(!scopes.TryGetValue(link.Text("scope_id"),out var root)||!gpos.TryGetValue(link.Text("gpo_id"),out var gpo)) { partial=true;continue; }
             string rootDn=root.Text("distinguished_name").ToLowerInvariant();
-            foreach(var scope in scopes.Values)
+            foreach(var scope in targetScopes)
             {
                 if(++evaluations>200000) { truncated=true;break; }string dn=scope.Text("distinguished_name").ToLowerInvariant();bool direct=scope.Text("id")==root.Text("id");
                 bool descendant=root.Text("scope_type") is "domain" or "ou"&&scope.Text("scope_type")=="ou"&&rootDn.Length>0&&dn.EndsWith(","+rootDn,StringComparison.Ordinal);
@@ -157,5 +158,57 @@ internal static class GpoEffectiveAccess
             if(truncated) break;
         }
         return new JsonObject { ["items"]=Array(rows),["state"]=partial||truncated?"partial":rows.Count>0?"ok":"empty",["coverage"]=new JsonObject { ["links_state"]=s["source_states"]?["links"]?.DeepClone(),["truncated"]=truncated } };
+    }
+    internal static string TargetScopeId(JsonObject row)
+    {
+        string id=row.Text("id"),linkId=row.Text("link_id");
+        return id.Length>linkId.Length&&id.StartsWith(linkId,StringComparison.Ordinal)&&id[linkId.Length]==':'?id[(linkId.Length+1)..]:"";
+    }
+    internal static Dictionary<string,int?> WinningOrders(JsonObject snapshot,ISet<string> scopeIds)
+    {
+        var result=new Dictionary<string,int?>(StringComparer.Ordinal);
+        if(scopeIds.Count==0) return result;
+        var linked=LinkedScopes(snapshot,maxRows:int.MaxValue,scopeIds:scopeIds);
+        bool truncated=linked["coverage"].True("truncated");
+        foreach(var group in linked.Rows("items").GroupBy(TargetScopeId,StringComparer.Ordinal))
+        {
+            var rows=group.ToArray();
+            if(truncated||rows.Any(r=>r.Text("outcome")=="unknown"))
+            {
+                foreach(var row in rows) result[row.Text("id")]=null;
+                continue;
+            }
+            int rank=1;
+            foreach(var row in rows.Order(Comparer<JsonObject>.Create(CompareWinningLinks)))
+                result[row.Text("id")]=IsActiveLink(row)?rank++:null;
+        }
+        return result;
+    }
+    static bool IsBlockedLink(JsonObject row)=>row.True("inherited")&&(row.Text("outcome")=="blocked"||row.True("inheritance_blocked")&&!row.True("enforced")&&row.Text("outcome")!="linked");
+    static bool IsActiveLink(JsonObject row)=>row["enabled"]?.GetValueKind()!=System.Text.Json.JsonValueKind.False&&!IsBlockedLink(row)&&row.Text("gpo_status")!="AllSettingsDisabled";
+    static int LinkPathDepth(JsonObject row)=>row.Text("path").Split(" → ",StringSplitOptions.RemoveEmptyEntries).Length;
+    static long LinkOrder(JsonObject row)=>row["order"]?.GetValueKind()==System.Text.Json.JsonValueKind.Number?row.Number("order"):-1;
+    static int CompareWinningLinks(JsonObject a,JsonObject b)
+    {
+        bool aActive=IsActiveLink(a),bActive=IsActiveLink(b);
+        if(aActive!=bActive) return aActive?-1:1;
+        if(aActive)
+        {
+            bool aEnforced=a.True("enforced"),bEnforced=b.True("enforced");
+            if(aEnforced!=bEnforced) return aEnforced?-1:1;
+            if(aEnforced)
+            {
+                int depth=LinkPathDepth(b)-LinkPathDepth(a);
+                if(depth!=0) return depth;
+            }
+            else
+            {
+                bool aDirect=!a.True("inherited"),bDirect=!b.True("inherited");
+                if(aDirect!=bDirect) return aDirect?-1:1;
+                int depth=LinkPathDepth(a)-LinkPathDepth(b);
+                if(depth!=0) return depth;
+            }
+        }
+        return LinkOrder(b).CompareTo(LinkOrder(a));
     }
 }
