@@ -555,6 +555,8 @@ export const ru = {
   "problems.queue.repeatsFailed": "Не удалось загрузить повторы проблемы",
   "problems.queue.usersFailed": "Не удалось загрузить ответственных",
   "problems.queue.saveFailed": "Не удалось сохранить решение по проблеме",
+  "problems.queue.saveFailedAtomic": "Не удалось сохранить решение — ничего не изменено.",
+  "problems.queue.cohortChanged": "Состав свёрнутой группы изменился — обновите список и повторите действие. Ничего не изменено.",
   "operations.disk.title": "Диски",
   "operations.disk.used": "Занимает SLI",
   "operations.disk.free": "Свободно",

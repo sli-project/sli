@@ -42,7 +42,7 @@ export function PluginsPage() {
       showFooter={false} density="compact" columns={[
         { key: "name", label: t("plugins.module"), width: "19%", wrap: true, render: moduleName },
         { key: "status", label: t("systemStatus.state"), width: "22%", wrap: true, render: (item) =>
-          moduleStatusText(item, timeZone, counts?.servers, pluginSilentAgents(item, health)) },
+          moduleStatusText(item, timeZone, counts?.servers, pluginSilentAgents(item, health), health?.checked_at_utc) },
         { key: "sources", label: t("systemStatus.sources"), width: "16%", wrap: true, render: (item) => <span>{moduleSources(item)}</span> },
         { key: "lastData", label: t("plugins.lastData"), width: "17%", kind: "datetime", render: (item) => {
           const time = moduleLastData(item);
