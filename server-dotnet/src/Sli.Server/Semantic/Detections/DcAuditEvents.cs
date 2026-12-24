@@ -80,6 +80,14 @@ internal static class DcAuditEvents
         new Rule(Laps, "LAPS password read", "medium")
     ]).ToDictionary(x => x.Id);
 
+    internal const string Sacl = "qw.dc-sacl-changed";
+    // One operation: the same computer, account and process, events this close (as migration 723).
+    internal const int OperationGapSeconds = 15;
+
+    internal static string SaclEntity(DetectionRow row) => D.Hash(new JsonArray(row.Ref.Scope.Document,
+        row.Host.ToUpperInvariant(), row.Get("SubjectUserSid").ToUpperInvariant(),
+        row.Get("SubjectUserName").ToUpperInvariant(), row.Get("ProcessName").ToLowerInvariant()));
+
     internal static string Severity(string rule) => Rules.GetValueOrDefault(rule)?.Severity ?? "high";
 
     private static string? DirectoryRule(DetectionRow row)
@@ -224,7 +232,8 @@ internal static class DcAuditEvents
             strict["source_ip"] = client;
         else if (Label(row.Host) is { } host) strict["source_host"] = host;
         if (Actor(row) is { } actor) strict["actor"] = actor;
-        if (Target(row) is { } target) strict["target_entity"] = target;
+        // An SACL change is one problem per operation, so its object is not part of the identity.
+        if (document.Text("rule_id") != Sacl && Target(row) is { } target) strict["target_entity"] = target;
     }
 
     private static async Task<string?> BackupKeyClient(ISemanticSession session, DetectionRow read, CancellationToken ct)

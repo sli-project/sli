@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Sli.Server.Semantic.Detections;
 
 namespace Sli.Server.Storage.Direct;
 
@@ -38,9 +39,10 @@ internal sealed record EventStorageMeaning(int Version, EventStorageCommon Commo
                 string.IsNullOrWhiteSpace(e.Provider) || string.IsNullOrWhiteSpace(e.Kind) ||
                 e.Layer is not ("fact" or "summary" or "not_collected") ||
                 e.Fields.Length > (e is { Channel: "Security", Provider: "Microsoft-Windows-Security-Auditing" }
-                    ? e.EventId switch { 4624 => 7, 4660 or 4663 or 4670 => 10, _ => 4 } : 4) ||
+                    ? e.EventId switch { 4624 => 7, 4660 or 4663 or 4670 => 10, 4907 => 5, _ => 4 } : 4) ||
                 e.Fields.Any(f => string.IsNullOrWhiteSpace(f.Name) ||
-                    f.Sources.Length == 0 || f.MaxLength < 1 || f.MaxLength > (e.Operations.Count>0 ? 4096 : 1024)) ||
+                    f.Sources.Length == 0 || f.MaxLength < 1 || f.MaxLength > (e.EventId == 4907 && f.Name is "OldSd" or "NewSd"
+                        ? FolderAuditOwn.DescriptorLimit : e.Operations.Count>0 ? 4096 : 1024)) ||
                 e.Operations.Values.Any(layer=>layer is not ("hot" or "fact" or "summary")) ||
                 e.ReplicationRights.Any(g => !Guid.TryParseExact(g, "D", out _))) ||
             result.Events.DistinctBy(e => (e.EventId, e.Channel.ToUpperInvariant(), e.Provider.ToUpperInvariant())).Count() != result.Events.Length)
