@@ -159,6 +159,8 @@ public static class ProblemPresentation
     }
 
     internal static bool IsDcCatalogFinding(string rule) => rule is "semantic.security.dc_scheduled_task_created" or "semantic.security.dc_service_installed";
+    internal static bool IsCanonicalActionFinding(string rule) => rule is "semantic.security.audit_controls_changed"
+        or "semantic.security.privileged_group_member_added" or "semantic.security.scheduled_task_created";
     internal static bool IsSigmaProcessFinding(string rule) => rule.StartsWith("semantic.sigma.", StringComparison.Ordinal)
         && Semantic.SemanticProduction.IsSigmaProcessRule(rule[15..]);
     internal static bool IsPasswordFinding(string rule) => rule is "semantic.qw.password-brute-force" or "semantic.qw.password-spray";

@@ -960,6 +960,8 @@
     "config/postgres_migrations/723_audit_change.sql": "0337db5bcf4e2c4ae776d9bc04dc366c6036a30178a8c9fd4f7f2bfa4ff82a39",
     "config/postgres_migrations/724_workstation_detection.rollback.sql": "7dbca14cd03428e750dd30be6e8e7c7b5da694d912d2860d4c8e79f137d25f6b",
     "config/postgres_migrations/724_workstation_detection.sql": "2231dd4d053341a084f9d561e603e155d7523152d94c221152fca3707ce6624b",
+    "config/postgres_migrations/752_notify_audit_change.rollback.sql": "29968c3b64c2d4fb001e224e99bd1b52949ef359b4497f3b270a4d5539a155b3",
+    "config/postgres_migrations/752_notify_audit_change.sql": "03d8da02af8d8a5aec8ca06428dc16cd37087a5c4ef436d817eb43cfd04d011c",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

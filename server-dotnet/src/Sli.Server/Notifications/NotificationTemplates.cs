@@ -16,7 +16,7 @@ public sealed partial class NotificationAdministrationRepository
         if (input is null)
             return new()
             {
-                ["catalog"] = catalog, ["subtypes"] = new JsonArray(FailureKinds.Select(x => (JsonNode?)x).ToArray()),
+                ["catalog"] = await OfferedKinds(db, ct), ["subtypes"] = new JsonArray(FailureKinds.Select(x => (JsonNode?)x).ToArray()),
                 ["defaults"] = new JsonObject { ["en"] = NotificationTemplate.BuiltIn("en"), ["ru"] = NotificationTemplate.BuiltIn("ru") },
                 ["items"] = await Rows(db, null, "select kind,language,body from public.notification_templates703", ct)
             };
