@@ -190,17 +190,17 @@ it("opens a row without a cohort directly and shows its exact evidence", async (
   expect(within(panel).getByText("Security")).toBeTruthy();
   expect(within(panel).getByText("120519")).toBeTruthy();
   expect(within(panel).getByRole("link", { name: t("problems.queue.original") }).getAttribute("href")).toBe("/app/events/712");
-  expect(within(panel).getByRole("link", { name: "Open in event journal" }).getAttribute("href"))
+  expect(within(panel).getByRole("link", { name: t("problems.drawer.journal") }).getAttribute("href"))
     .toBe("/app/report/events.journal?finding=41&domain=7&hide_open_problem_evidence=off");
   await user.click(within(panel).getByRole("button", { name: "Next problem" }));
   const audit = await problemPage("Audit policy changed");
-  const journal = await within(audit).findByRole<HTMLAnchorElement>("link", { name: "Open in event journal" });
+  const journal = await within(audit).findByRole<HTMLAnchorElement>("link", { name: t("problems.drawer.journal") });
   expect(Object.fromEntries(new URL(journal.href).searchParams)).toEqual({
     finding: "43", domain: "7", view: "all", hide_open_problem_evidence: "off",
   });
   expect(within(audit).getAllByText("Audit policy changed")).toHaveLength(1);
   expect(within(audit).queryByRole("heading", { name: t("problems.queue.rule") })).toBeNull();
-  await user.click(screen.getByRole("button", { name: "Close problem" }));
+  await user.click(screen.getByRole("button", { name: t("problems.queue.closeDetails") }));
 });
 
 it.each(["array", "string"])("expands a non-address group by row and title with a cohort as %s", async (format) => {
@@ -299,7 +299,7 @@ it("keeps copied observations and the journal available after the original event
   expect(panel.getByText("120519")).toBeTruthy();
   expect(panel.getAllByText("—").length).toBeGreaterThan(0);
   expect(panel.queryByRole("link", { name: t("problems.queue.original") })).toBeNull();
-  expect(panel.getByRole("link", { name: "Open in event journal" }).getAttribute("href")).toContain("finding=41");
+  expect(panel.getByRole("link", { name: t("problems.drawer.journal") }).getAttribute("href")).toContain("finding=41");
 });
 
 it("hides the journal link when access to previously loaded evidence is removed", async () => {
@@ -310,7 +310,7 @@ it("hides the journal link when access to previously loaded evidence is removed"
     <ProblemsQueue definition={report} initialSearch="id=43&domain=7"/>
   </OverlayProvider></QueryClientProvider>;
   const view = render(card(definition));
-  const journal = { name: "Open in event journal" };
+  const journal = { name: t("problems.drawer.journal") };
   expect(await screen.findByRole("link", journal)).toBeTruthy();
   view.rerender(card({ ...definition, detail: "none" }));
   expect(screen.queryByRole("link", journal)).toBeNull();
@@ -384,7 +384,7 @@ it("shows a 14-account spray and a distinct brute-force problem with 38 sources"
   expect(within(panel).queryByRole("button", { name: "Assign" })).toBeNull();
   await within(panel).findByRole("table", { name: "Events" });
   expect(within(panel).getByText("n7e0278")).toBeTruthy();
-  await user.click(screen.getByRole("button", { name: "Close problem" }));
+  await user.click(screen.getByRole("button", { name: t("problems.queue.closeDetails") }));
   const sprayLink = screen.getByRole("link", { name: "Password spray" });
   expect(sprayLink.getAttribute("href")).toContain("problem=1694");
   await user.click(sprayLink);
@@ -421,7 +421,8 @@ it("focuses Events when the count opens a card and hides an entirely missing sou
   await user.click(await screen.findByRole("button", { name: "Attempts: 64" }));
   await screen.findByRole("table", { name: "Events" });
   expect(document.activeElement?.textContent).toBe("Events");
-  expect(screen.queryByRole("columnheader", { name: t("problems.queue.from") })).toBeNull();
+  expect(screen.getByRole("columnheader", { name: t("problems.queue.source") })).toBeTruthy();
+  expect(screen.getByRole("cell", { name: "example-dc" })).toBeTruthy();
 });
 
 it("keeps a loaded card usable when the grouped detail request fails", async () => {
@@ -491,7 +492,7 @@ it("submits a classified decision and shows who changed state", async () => {
     note: 'sli.queue:{"classification":"fixed","comment":"Reset password"}' }] : [] }]) : page([{ ...problem, status }, third]));
   await user.click(await screen.findByRole("link", { name: /Password spray/ }));
   const panel = await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
-  await chooseOption(within(panel).getByLabelText("State", { selector: "button" }), "closed");
+  await user.click(within(panel).getByRole("button", { name: t("problems.drawer.resolve") }));
   const dialog = screen.getByRole("dialog", { name: "Change state" });
   await chooseOption(within(dialog).getByLabelText("Resolution reason", { selector: "button" }), "fixed");
   await user.type(within(dialog).getByRole("textbox"), "Reset password");
@@ -675,14 +676,14 @@ it("hides the empty owner filter, drops the broken toolbar Open button, and avoi
   await user.click(screen.getByRole("link", { name: "Password spray" }));
   const panel = await problemPage("Password spray · 192.0.2.28 · 12 accounts · 64 attempts");
   expect(within(panel).queryByRole("button", { name: "Change state" })).toBeNull();
-  const close = within(panel).getByRole("button", { name: "Close problem" });
   const next = within(panel).getByRole("button", { name: "Next problem" });
-  const journal = await within(panel).findByRole("link", { name: "Open in event journal" });
-  const defer = within(panel).getByRole("button", { name: "Defer…" });
-  const state = within(panel).getByRole("button", { name: /State$/ });
+  const close = within(panel).getByRole("button", { name: t("problems.queue.closeDetails") });
+  const take = within(panel).getByRole("button", { name: t("problems.drawer.take") });
+  const defer = within(panel).getByRole("button", { name: t("problems.drawer.defer") });
+  const resolve = within(panel).getByRole("button", { name: t("problems.drawer.resolve") });
   expect(await within(panel).findByText("Reset the password for operator.one.")).toBeTruthy();
-  close.focus();
-  for (const control of [next, journal, defer, state]) {
+  next.focus();
+  for (const control of [close, take, defer, resolve]) {
     await user.tab();
     expect(document.activeElement).toBe(control);
   }
@@ -717,7 +718,7 @@ const onlyOutsideDomains = (status: string) => (params: URLSearchParams) =>
   page(params.has("domain") ? [] : [{ ...third, status }]);
 const journalQuery = async () => {
   const panel = await problemPage("Audit policy changed");
-  const link = await within(panel).findByRole<HTMLAnchorElement>("link", { name: "Open in event journal" });
+  const link = await within(panel).findByRole<HTMLAnchorElement>("link", { name: t("problems.drawer.journal") });
   return Object.fromEntries(new URL(link.href).searchParams);
 };
 const evidenceDomain = () => vi.mocked(api.reportV2Detail).mock.calls.map(([, , params]) => params.get("domain"));
@@ -813,7 +814,7 @@ it.each(["ru", "en"] as const)("T79: quick view shows ordered explanation sectio
     ...second, id: 791, title_text: "AdminSDHolder permissions changed",
     what_happened: "Administrator changed AdminSDHolder permissions on dc-01.example.test.",
     why_text: "AD copies these permissions to administrator accounts.",
-    review_hint_text: "Verify whether Exchange setup or planned maintenance ran.",
+    own_text: "Verify whether Exchange setup or planned maintenance ran.",
     next_text: "1) Open Users and Computers. 2) Remove the unexpected entry.",
   };
   vi.spyOn(api, "problemsTrend").mockResolvedValue({ from: "2026-11-22T00:00:00Z", to: "2026-11-23T00:00:00Z", bucket: "hour", kinds: [], open_by_severity: { critical: 0, high: 1, medium: 0, low: 0 }, items: [] });
@@ -828,7 +829,7 @@ it.each(["ru", "en"] as const)("T79: quick view shows ordered explanation sectio
   const dialog = await screen.findByRole("dialog");
   const drawer = within(dialog);
   await drawer.findByText(full.what_happened);
-  expect(drawer.queryByText(t("problems.drawer.facts"))).toBeNull();
+  expect(drawer.queryByText(/Problem facts|Паспорт фактов/)).toBeNull();
   const headings = [...dialog.querySelectorAll("h3")].map((node) => node.textContent?.trim());
   const expected = locale === "ru"
     ? ["Что случилось", "Чем опасно", "Своё ли это", "Что сделать", "События"]
@@ -850,7 +851,8 @@ it("T79: omits empty or default headings and renders untrusted text safely witho
     ...second, id: 792, title_text: `Alert ${payload}`,
     what_happened: `Host ${payload}`,
     why_text: "Practical significance is not qualified.",
-    review_hint_text: "",
+    review_hint_text: "Недостаточно фактов",
+    is_own_text: "Учётная запись компьютера",
     next_text: "Open evidence and perform manual check.",
     presentation_messages: {
       why_text: { code: "security.problems.presentation.default_why" },
@@ -870,6 +872,61 @@ it("T79: omits empty or default headings and renders untrusted text safely witho
   expect(headings).not.toContain("Чем опасно");
   expect(headings).not.toContain("Своё ли это");
   expect(headings).not.toContain("Что сделать");
+  expect(card.textContent).not.toContain("Недостаточно фактов");
+  expect(card.textContent).not.toContain("Учётная запись компьютера");
+});
+
+it("T79 return: ignores review_hint_text/is_own_text in quick view, preserves port numbers in steps, and renders full attack card per mockup", async () => {
+  const user = userEvent.setup();
+  setLocale("ru");
+  const attackWithText = {
+    ...problem, id: 795, rule_code: "semantic.qw.password-spray",
+    title_text: "Подбирают пароль Administrator",
+    what_happened: "С 26.11 на LAB-DC01 пытаются войти под Administrator: 64 попытки.",
+    why_text: "Administrator управляет всем доменом.",
+    review_hint_text: "Недостаточно фактов",
+    is_own_text: "Учётная запись компьютера",
+    next_text: "1. Проверьте порт 443. 2. Закройте доступ.",
+    presentation_messages: {},
+  };
+  vi.spyOn(api, "problemsTrend").mockResolvedValue({ from: "2026-11-22T00:00:00Z", to: "2026-11-23T00:00:00Z", bucket: "hour", kinds: [], open_by_severity: { critical: 0, high: 1, medium: 0, low: 0 }, items: [] });
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([{ ...evidence, source: "203.0.113.5", hostname: "LAB-DC01" }]));
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(page([attackWithText]));
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const { unmount } = render(<QueryClientProvider client={client}><OverlayProvider>
+    <ReportRenderer reportKey={key} startScreen initialSearch="domain=7"/>
+  </OverlayProvider></QueryClientProvider>);
+  await user.click(await screen.findByRole("link", { name: "Перебор учётных записей" }));
+  const drawer = within(await screen.findByRole("dialog"));
+  await drawer.findByText(attackWithText.what_happened);
+  expect(drawer.queryByText("Своё ли это")).toBeNull();
+  expect(drawer.queryByText("Недостаточно фактов")).toBeNull();
+  expect(drawer.queryByText("Учётная запись компьютера")).toBeNull();
+  expect([...(await screen.findByRole("dialog")).querySelectorAll("ol li")].map((li) => li.textContent?.trim()))
+    .toEqual(["Проверьте порт 443.", "Закройте доступ."]);
+  unmount();
+
+  const fullClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={fullClient}><OverlayProvider>
+    <ProblemsQueue definition={definition} initialSearch="id=795"/>
+  </OverlayProvider></QueryClientProvider>);
+  const card = (await screen.findByText(attackWithText.what_happened)).closest<HTMLElement>("[data-problem-card]")!;
+  expect(within(card).getByRole("button", { name: "Взять в работу" })).toBeTruthy();
+  expect(within(card).getByRole("button", { name: "Отложить" })).toBeTruthy();
+  expect(within(card).getByRole("button", { name: "Решить" })).toBeTruthy();
+  expect(within(card).getByRole("button", { name: "К списку" })).toBeTruthy();
+  expect(within(card).queryByRole("button", { name: "Закрыть карточку" })).toBeNull();
+  expect(within(card).queryByText("Своё ли это")).toBeNull();
+  expect(card.querySelectorAll("dt")).toHaveLength(0);
+  expect([...card.querySelectorAll("ol li")].map((li) => li.textContent?.trim()))
+    .toEqual(["Проверьте порт 443.", "Закройте доступ."]);
+  const eventsTable = await within(card).findByRole("table", { name: "События" });
+  const headers = within(eventsTable).getAllByRole("columnheader").map((th) => th.textContent?.trim());
+  expect(headers).toContain("Источник");
+  expect(headers).not.toContain("Откуда");
+  expect(within(card).getByRole("link", { name: "Все в Журнале →" })).toBeTruthy();
 });
 
 it("T79+T78: decides collapsed ×4 cohort from new full-page ProblemPanel with group=1", async () => {
@@ -897,7 +954,7 @@ it("T79+T78: decides collapsed ×4 cohort from new full-page ProblemPanel with g
   </OverlayProvider></QueryClientProvider>);
   const card = (await screen.findByText(rep.why_text)).closest<HTMLElement>("[data-problem-card]")!;
   expect(card.querySelectorAll("ol li")).toHaveLength(2);
-  await user.click(within(card).getByRole("button", { name: "Defer…" }));
+  await user.click(within(card).getByRole("button", { name: t("problems.drawer.defer") }));
   const modal = await screen.findByRole("dialog", { name: "Defer…" });
   expect(modal.querySelector("[data-decision-count]")?.textContent).toContain("4");
   const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 16).replace("T", " ");

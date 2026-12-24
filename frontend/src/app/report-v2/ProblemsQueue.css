@@ -519,6 +519,15 @@
 .sli-problem-preview .sli-ds-drawer__footer {
   flex-wrap: wrap;
 }
+.sli-problem-card__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sli-problem-card__status .sli-problem-card__acts {
+  margin-left: auto;
+}
 .sli-problem-card__acts {
   display: flex;
   gap: 6px;
@@ -534,7 +543,7 @@
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: .04em;
-  color: var(--sli-text-muted);
+  color: var(--sli-text-secondary, var(--sli-text-muted));
 }
 .sli-problem-card__section p { margin: 0; }
 .sli-problem-card__section p + p { margin-top: 6px; }
@@ -578,5 +587,24 @@
 .sli-problem-preview .sli-problem-card__ev td:nth-child(2) {
   font-family: inherit;
   width: auto;
+  overflow-wrap: anywhere;
+}
+.sli-problem-card__ev table {
+  width: 100%;
+  table-layout: fixed;
+}
+.sli-problem-card__ev :is(th, td) {
+  white-space: normal;
+  vertical-align: top;
+}
+.sli-problem-card__ev :is(th, td):first-child {
+  width: 150px;
+}
+.sli-problem-card__ev :is(th, td):last-child {
+  width: 170px;
+  text-align: left;
+}
+.sli-problem-card__ev td:nth-child(2) {
+  font-family: inherit;
   overflow-wrap: anywhere;
 }
