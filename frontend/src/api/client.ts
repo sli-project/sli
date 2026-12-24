@@ -1323,6 +1323,7 @@ export type AgentCollectionHealth = {
     dc_dropped_packets?: number;
     file_audit_recovery?: { object_id: string; observed_at_utc: string };
     file_audit_blocked?: boolean;
+    file_rules_blocked_since?: string;
     file_audit_sequence_gap?: { from_sequence: string; to_sequence: string; accepted_at: string };
     completeness?: AgentCollectionCompleteness & { last_accepted_gap_at: string | null };
     state: "current" | "error" | "waiting" | "lagging" | "unknown" | "paused" | "disabled";

@@ -2493,6 +2493,7 @@ export const en: Record<MessageKey, string> = {
   "systemStatus.fileAudit": "File audit",
   "systemStatus.dcDroppedPackets": "DC log packets dropped in total · {count}",
   "systemStatus.skippedPackets": "Skipped packets {from}–{to} · {time}",
+  "systemStatus.fileRulesBlocked": "Mass file change checks are not running",
   "systemStatus.restoreGap": "Events from {from} to {to} were not received. The server was restored from the {backup} backup.",
   "systemStatus.securityLogFull": "The Security log filled up. Some audit events may not have been recorded.",
   "systemStatus.securityLogEvents": "Security log full events",

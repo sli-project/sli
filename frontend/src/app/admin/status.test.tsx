@@ -164,6 +164,17 @@ it.each(["en", "ru"] as const)("shows one File Audit gap row with the agent, exa
   expect(table.getAllByText(fact)).toHaveLength(1);
 });
 
+it.each(["en", "ru"] as const)("names the server whose mass file change checks are not running (%s)", async (locale) => {
+  setLocale(locale);
+  const since = "2026-11-14T01:15:30Z";
+  vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, file_rules_blocked_since: since }]));
+  renderPage();
+  const message = locale === "en" ? "Mass file change checks are not running" : "Проверка массовых изменений файлов не работает";
+  const row = within((await screen.findByText(message)).closest("tr")!);
+  expect(row.getByText(agent.name)).toBeTruthy();
+  expect(row.getByText(formatDateTime(since, "UTC", { seconds: true }))).toBeTruthy();
+});
+
 it.each(["en", "ru"] as const)("shows dropped DC packets once for the affected agent (%s)", async (locale) => {
   setLocale(locale);
   vi.mocked(api.setupStatus).mockResolvedValue(setup([{ ...agent, dc_dropped_packets: 17 },
