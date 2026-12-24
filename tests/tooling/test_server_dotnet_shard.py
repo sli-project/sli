@@ -212,6 +212,7 @@ def test_profiles_keep_security_and_new_cases_required_and_move_only_marked_test
     ("deploy/linux/restore_existing.py", ["recovery"]),
     ("deploy/linux/native_upgrade.py", ["recovery"]),
     ("server-dotnet/src/Sli.Server/Storage/Sample.cs", ["storage"]),
+    ("config/i18n/server.ru.json", ["names"]),
     ("frontend/src/config/postgres_migrations/sample.ts", []),
     ("deploy/linux/native_backup.py.notes", []),
 ])
