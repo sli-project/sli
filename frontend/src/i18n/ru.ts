@@ -2489,6 +2489,7 @@ export const ru = {
   "systemStatus.fileAudit": "Файловый аудит",
   "systemStatus.dcDroppedPackets": "Всего отброшено пакетов журналов контроллера домена · {count}",
   "systemStatus.skippedPackets": "Пропущены пакеты {from}–{to} · {time}",
+  "systemStatus.fileRulesBlocked": "Проверка массовых изменений файлов не работает",
   "systemStatus.restoreGap": "События с {from} по {to} не получены — сервер восстановлен из копии от {backup}",
   "systemStatus.securityLogFull": "Журнал Security заполнился. Часть событий аудита могла не записаться.",
   "systemStatus.securityLogEvents": "Заполнение журнала Security",

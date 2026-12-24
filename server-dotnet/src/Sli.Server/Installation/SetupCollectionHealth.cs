@@ -253,6 +253,9 @@ public static partial class SetupCollectionHealth
             if (agent["file_audit_recovery"] is JsonObject recovery)
                 items[^1]!["file_audit_recovery"] = recovery.DeepClone();
             if (enabled && B(agent["file_audit_blocked"])) items[^1]!["file_audit_blocked"] = true;
+            if (enabled && Time(agent["file_rules_blocked_since"]) is { } rulesBlocked && now - rulesBlocked > TimeSpan.FromHours(1)
+                && assignments.OfType<JsonObject>().Any(a => T(a["module_id"]) == FileAuditPolicy.ModuleId && B(a["enabled"])))
+                items[^1]!["file_rules_blocked_since"] = Iso(rulesBlocked);
             long dropped = N(agent["packet_expiry"]?[AgentAdDcValidator.Live]?["rejected_count"]);
             if (dropped > 0) items[^1]!["dc_dropped_packets"] = dropped;
             if (agent["packet_expiry"]?[FileAuditPolicy.ModuleId]?["sequence_gap"] is JsonObject gap && T(gap["reason"]) != "restore"
