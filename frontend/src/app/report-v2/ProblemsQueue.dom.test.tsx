@@ -806,3 +806,68 @@ it("does not name the selected domain for a problem found outside it", async () 
   await waitFor(() => expect(journal.getAttribute("href")).not.toContain("domain="));
   expect(drawer.queryByText(/\(example\.test\)/)).toBeNull();
 });
+
+it.each(["ru", "en"] as const)("T79: quick view shows ordered explanation sections, omits facts passport, and keeps actions in footer (%s)", async (locale) => {
+  setLocale(locale);
+  const full = {
+    ...second, id: 791, title_text: "AdminSDHolder permissions changed",
+    what_happened: "Administrator changed AdminSDHolder permissions on dc-01.example.test.",
+    why_text: "AD copies these permissions to administrator accounts.",
+    review_hint_text: "Verify whether Exchange setup or planned maintenance ran.",
+    next_text: "1) Open Users and Computers. 2) Remove the unexpected entry.",
+  };
+  vi.spyOn(api, "problemsTrend").mockResolvedValue({ from: "2026-11-22T00:00:00Z", to: "2026-11-23T00:00:00Z", bucket: "hour", kinds: [], open_by_severity: { critical: 0, high: 1, medium: 0, low: 0 }, items: [] });
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(page([full]));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OverlayProvider>
+    <ReportRenderer reportKey={key} startScreen initialSearch="domain=7"/>
+  </OverlayProvider></QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("link", { name: full.title_text }));
+  const dialog = await screen.findByRole("dialog");
+  const drawer = within(dialog);
+  await drawer.findByText(full.what_happened);
+  expect(drawer.queryByText(t("problems.drawer.facts"))).toBeNull();
+  const headings = [...dialog.querySelectorAll("h3")].map((node) => node.textContent?.trim());
+  const expected = locale === "ru"
+    ? ["Что случилось", "Чем опасно", "Своё ли это", "Что сделать", "События"]
+    : ["What happened", "Why it matters", "Is this expected?", "What to do", "Events"];
+  expect(headings).toEqual(expected);
+  const footer = dialog.querySelector("footer");
+  expect(footer).not.toBeNull();
+  expect(within(footer!).getByRole("button", { name: t("problems.drawer.take") })).toBeTruthy();
+  expect(within(footer!).getByRole("button", { name: t("problems.drawer.defer") })).toBeTruthy();
+  expect(within(footer!).getByRole("button", { name: t("problems.drawer.resolve") })).toBeTruthy();
+  expect(within(footer!).getByRole("link", { name: t("problems.drawer.full") })).toBeTruthy();
+  expect(dialog.querySelectorAll("ol li")).toHaveLength(2);
+});
+
+it("T79: omits empty or default headings and renders untrusted text safely without HTML injection", async () => {
+  setLocale("ru");
+  const payload = "<img src=x onerror=alert(1)><script>alert(1)</script><b>bold</b>";
+  const partial = {
+    ...second, id: 792, title_text: `Alert ${payload}`,
+    what_happened: `Host ${payload}`,
+    why_text: "Practical significance is not qualified.",
+    review_hint_text: "",
+    next_text: "Open evidence and perform manual check.",
+    presentation_messages: {
+      why_text: { code: "security.problems.presentation.default_why" },
+      next_text: { code: "security.problems.presentation.default_next" },
+    },
+  };
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(page([partial]));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OverlayProvider>
+    <ProblemsQueue definition={definition} initialSearch="id=792"/>
+  </OverlayProvider></QueryClientProvider>);
+  const card = (await screen.findByText(`Host ${payload}`)).closest<HTMLElement>("[data-problem-card]")!;
+  expect(card.querySelectorAll("img, script, b")).toHaveLength(0);
+  const headings = [...card.querySelectorAll("h3")].map((node) => node.textContent?.trim());
+  expect(headings).toContain("Что случилось");
+  expect(headings).not.toContain("Чем опасно");
+  expect(headings).not.toContain("Своё ли это");
+  expect(headings).not.toContain("Что сделать");
+});
