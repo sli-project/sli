@@ -402,7 +402,7 @@ public sealed class ReportingV2ParityTests
     {
         var columns = JsonNode.Parse("""[{"key":"name","label":"Имя"},{"key":"state","label":"Состояние","labels":{"on":"Включена"}},{"key":"tags","label":"Метки","path":"meta.tags"}]""")!.AsArray().OfType<JsonObject>();
         var rows = JsonNode.Parse("""[{"name":"=SUM(A1)","state":"on","meta":{"tags":["x","y"]}},{"name":null,"state":"off"}]""")!.AsArray().OfType<JsonObject>();
-        Assert.Equal("Имя,Состояние,Метки\r\n'=SUM(A1),Включена,\"x, y\"\r\n,off,\r\n", ReportCsv.FromColumns(columns, rows));
+        Assert.Equal("Имя;Состояние;Метки\r\n'=SUM(A1);Включена;x, y\r\n;off;\r\n", ReportCsv.FromColumns(columns, rows));
     }
 
     [Theory] [InlineData(null, "asc")] [InlineData("settings", "asc")] [InlineData(null, "desc")]

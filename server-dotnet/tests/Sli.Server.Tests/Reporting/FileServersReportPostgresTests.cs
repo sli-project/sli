@@ -594,7 +594,7 @@ public sealed class FileServersReportPostgresTests
             Assert.Equal(HttpStatusCode.OK, csv.StatusCode);
             Assert.Equal("205", csv.Headers.GetValues("X-Sli-Export-Rows").Single());
             Assert.Equal("false", csv.Headers.GetValues("X-Sli-Export-Truncated").Single());
-            Assert.Contains("saved_event_group", await csv.Content.ReadAsStringAsync(ct));
+            Assert.Contains("Сохранённая группа", await csv.Content.ReadAsStringAsync(ct));
         }
         await using (var privileges = new NpgsqlCommand("""
             select has_table_privilege('adlog_user','sli_plugin_file_audit.access_snapshots','SELECT'),

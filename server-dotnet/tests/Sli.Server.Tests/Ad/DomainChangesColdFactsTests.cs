@@ -379,7 +379,8 @@ public sealed partial class DomainChangesColdFactsTests
                 ReportScope.All, [7L], "export", _ => true, [exportGrant]), ct);
         Assert.Equal(500L, export.Rows);
         Assert.True(export.Truncated);
-        Assert.StartsWith("# has_more=true", export.Body);
+        Assert.StartsWith("ID события;Код события;Категория;Время;", export.Body);
+        Assert.DoesNotContain("# has_more=", export.Body);
         Assert.Equal(500, export.Body.Split('\n').Count(row => row.StartsWith('8')));
 
         await PostCollectionPostgres.Sql(db, """
@@ -765,8 +766,8 @@ public sealed partial class DomainChangesColdFactsTests
         Assert.False(revoked!["added"]!.GetValue<bool>());
         var csv = AdSecurity.Csv(await store.ReadAsync(request with { Export = true }, false, ct));
         Assert.Contains(admin, csv);
-        Assert.Contains("servicePrincipalName,added", csv);
-        Assert.Contains("nTSecurityDescriptor,removed", csv);
+        Assert.Contains("servicePrincipalName;Добавлено", csv);
+        Assert.Contains("nTSecurityDescriptor;Удалено", csv);
         Assert.DoesNotContain(original, csv);
     }
 

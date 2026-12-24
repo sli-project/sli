@@ -180,7 +180,14 @@ public sealed class ReportV2PolicyTests
     public void CsvBooleansAndNullListElementsMatchSourceFormatting()
     {
         var column=ReportFixture.O("""{"key":"v","label":"V"}""");
-        Assert.Equal("V\r\nTrue\r\n",ReportCsv.FromColumns([column],[new(){["v"]=true}]));
-        Assert.Equal("V\r\n\"False, None\"\r\n",ReportCsv.FromColumns([column],[new(){["v"]=new JsonArray(false,null)}]));
+        Assert.Equal("V\r\nДа\r\n",ReportCsv.FromColumns([column],[new(){["v"]=true}]));
+        Assert.Equal("V\r\nНет\r\n",ReportCsv.FromColumns([column],[new(){["v"]=new JsonArray(false,null)}]));
+    }
+    [Fact]
+    public void CsvFormatsTimestampsInRequestedTimezone()
+    {
+        var column=ReportFixture.O("""{"key":"at","label":"Время","kind":"datetime"}""");
+        string csv=ReportCsv.FromColumns([column],[new(){["at"]="2026-11-01T12:30:45Z"}],timezone:"Asia/Novosibirsk");
+        Assert.Equal("Время\r\n01.11.2026 19:30:45\r\n",csv);
     }
 }

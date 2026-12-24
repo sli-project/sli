@@ -14,12 +14,123 @@ internal static partial class AdInfrastructure
         if (count > 0) limitations.Add(Obj(new { code = "coverage", @params = new { count }, text = $"Ограничений покрытия источников: {count}. Пустой список не доказывает безопасное состояние." }));
         return limitations;
     }
-    internal static string CsvControls(JsonArray rows, bool english = false)
+    static readonly Dictionary<string, string> CsvEntityTypesRu = new(StringComparer.Ordinal)
     {
-        var output=new System.Text.StringBuilder();void Write(IEnumerable<string> cells)=>output.AppendJoin(';',cells.Select(v=>AdV2Endpoints.CsvCell(v,';'))).Append("\r\n");
-        if (english) Write(["Check","Object","Object type","Context","Fact","Requirement","Result","Rule source","Section","Observed"]);
-        else Write(["Параметр","Объект","Тип объекта","Контекст","Фактическое значение","Ожидаемое условие","Результат","Источник правила","Секция","Наблюдалось"]);
-        foreach(var row in rows)Write(new[]{"label","entity_name","entity_type","object_context","actual_value","expected_condition","qualification","authority","source_section","observed_at_utc"}.Select(key=>row?[key] is JsonObject or JsonArray?AdCursors.PythonSpaced(row[key]!,false):AdV2Endpoints.PythonText(row?[key])));return output.ToString();
+        ["domain"] = "Домен", ["domain_controller"] = "Контроллер домена", ["replication_link"] = "Связь репликации",
+        ["password_policy"] = "Политика паролей", ["domain_trust"] = "Доверие", ["certificate_template"] = "Шаблон сертификата"
+    };
+    static readonly Dictionary<string, string> CsvEntityTypesEn = new(StringComparer.Ordinal)
+    {
+        ["domain"] = "Domain", ["domain_controller"] = "Domain controller", ["replication_link"] = "Replication link",
+        ["password_policy"] = "Password policy", ["domain_trust"] = "Trust", ["certificate_template"] = "Certificate template"
+    };
+    static readonly Dictionary<string, string> CsvQualificationsRu = new(StringComparer.Ordinal)
+    {
+        ["failed"] = "Не пройдено", ["not_evaluated"] = "Не оценено",
+        ["policy_not_defined"] = "Требование не задано", ["passed"] = "Пройдено"
+    };
+    static readonly Dictionary<string, string> CsvQualificationsEn = new(StringComparer.Ordinal)
+    {
+        ["failed"] = "Failed", ["not_evaluated"] = "Not evaluated",
+        ["policy_not_defined"] = "Not defined", ["passed"] = "Passed"
+    };
+    static readonly Dictionary<string, string> CsvAuthoritiesRu = new(StringComparer.Ordinal)
+    {
+        ["collector_diagnostic"] = "Диагностика сборщика", ["directory_policy"] = "Политика домена",
+        ["directory_state"] = "Состояние каталога", ["registry"] = "Реестр", ["service_manager"] = "Службы Windows",
+        ["replication_neighbors"] = "Репликация AD", ["netlogon"] = "Netlogon", ["ldap_root_dse"] = "LDAP",
+        ["smb_shares"] = "SMB", ["sysvol"] = "SYSVOL", ["dns_srv"] = "DNS"
+    };
+    static readonly Dictionary<string, string> CsvSectionsRu = new(StringComparer.Ordinal)
+    {
+        ["domain_health"] = "Состояние домена", ["domain_posture"] = "Настройки домена",
+        ["directory_accounts"] = "Учётные записи", ["replication"] = "Репликация",
+        ["trusts"] = "Доверия", ["dns"] = "DNS"
+    };
+    static string MapCsvCode(Dictionary<string, string> map, JsonNode? node)
+    {
+        string raw = AdV2Endpoints.PythonText(node);
+        return map.TryGetValue(raw, out var label) ? label : raw;
+    }
+    static readonly Dictionary<string, string> CsvContextLabelsEn = new(StringComparer.Ordinal)
+    {
+        ["dns_host_name"] = "DNS", ["site_name"] = "Site", ["is_global_catalog"] = "Global Catalog",
+        ["is_read_only"] = "RODC", ["operation_master_roles"] = "FSMO", ["distinguished_name"] = "DN",
+        ["forest_name"] = "Forest", ["netbios_name"] = "NetBIOS", ["ldap_policy_dc"] = "LDAP controller",
+        ["pdc_emulator"] = "PDC Emulator", ["rid_master"] = "RID Master", ["infrastructure_master"] = "Infrastructure Master",
+        ["schema_master"] = "Schema Master", ["domain_naming_master"] = "Domain Naming Master",
+        ["source_dc"] = "Source", ["destination_dc"] = "Destination", ["naming_context"] = "Naming context",
+        ["last_replication_attempt_utc"] = "Last attempt", ["trust_partner"] = "Partner", ["trust_flat_name"] = "Flat name",
+    };
+    static readonly Dictionary<string, string> CsvEnumLabelsEn = new(StringComparer.Ordinal)
+    {
+        ["passed"] = "Passed", ["unknown"] = "Unknown", ["inactive"] = "Inactive",
+        ["BiDirectional"] = "Bidirectional", ["Uplevel"] = "Active Directory trust",
+        ["Inbound"] = "Inbound", ["Outbound"] = "Outbound", ["Downlevel"] = "Downlevel trust",
+    };
+    static string FormatCsvContextValue(string key, JsonNode? value, bool english, string? timezone)
+    {
+        if (value is JsonValue bv && bv.TryGetValue<bool>(out bool flag))
+            return english ? (flag ? "Yes" : "No") : (flag ? "Да" : "Нет");
+        if (value is JsonArray arr)
+            return string.Join(", ", arr.Where(n => n is not null).Select(n => FormatCsvContextValue(key, n, english, timezone)));
+        string raw = AdV2Endpoints.PythonText(value);
+        if (!english && Metadata["ENUM_LABELS"]?[raw] is { } ruEnum) return ruEnum.ToString();
+        if (english && CsvEnumLabelsEn.TryGetValue(raw, out var enEnum)) return enEnum;
+        if (timezone is not null && key.EndsWith("_utc", StringComparison.Ordinal) && raw.Length > 0)
+            return Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(raw, timezone);
+        return raw;
+    }
+    static string FormatCsvContext(JsonNode? node, bool english = false, string? timezone = null) => node switch
+    {
+        null => "",
+        JsonObject obj when obj.Count == 0 => "",
+        JsonObject obj => string.Join(", ", obj.Select(kv =>
+        {
+            string label = english
+                ? (CsvContextLabelsEn.TryGetValue(kv.Key, out var enLabel) ? enLabel : kv.Key)
+                : (Metadata["CONTEXT_LABELS"]?[kv.Key]?.ToString() ?? kv.Key);
+            return label + ": " + FormatCsvContextValue(kv.Key, kv.Value, english, timezone);
+        })),
+        JsonArray arr when arr.Count == 0 => "",
+        JsonArray arr => string.Join(", ", arr.Where(n => n is not null).Select(n => FormatCsvContextValue("", n, english, timezone))),
+        _ => AdV2Endpoints.PythonText(node)
+    };
+    internal static string CsvControls(JsonArray rows, bool english = false, string? timezone = null)
+    {
+        var output = new System.Text.StringBuilder();
+        void Write(IEnumerable<string> cells) => output.AppendJoin(';', cells.Select(v => AdV2Endpoints.CsvCell(v, ';'))).Append("\r\n");
+        if (english) Write(["Check", "Object", "Object type", "Context", "Fact", "Requirement", "Result", "Rule source", "Section", "Observed"]);
+        else Write(["Параметр", "Объект", "Тип объекта", "Контекст", "Фактическое значение", "Ожидаемое условие", "Результат", "Источник правила", "Секция", "Наблюдалось"]);
+        var entityMap = english ? CsvEntityTypesEn : CsvEntityTypesRu;
+        var qualMap = english ? CsvQualificationsEn : CsvQualificationsRu;
+        foreach (var row in rows)
+        {
+            string actual = row?["actual_value"] is JsonObject or JsonArray
+                ? FormatCsvContext(row["actual_value"], english, timezone)
+                : english ? AdV2Endpoints.PythonText(row?["actual_value"]) : MapCsvCode(CsvQualificationsRu, row?["actual_value"]);
+            string expected = english ? AdV2Endpoints.PythonText(row?["expected_condition"]) : MapCsvCode(CsvQualificationsRu, row?["expected_condition"]);
+            string authority = row?["authority_text"] is not null
+                ? AdV2Endpoints.PythonText(row["authority_text"])
+                : english ? AdV2Endpoints.PythonText(row?["authority"]) : MapCsvCode(CsvAuthoritiesRu, row?["authority"]);
+            string section = english ? AdV2Endpoints.PythonText(row?["source_section"]) : MapCsvCode(CsvSectionsRu, row?["source_section"]);
+            string observed = AdV2Endpoints.PythonText(row?["observed_at_utc"]);
+            if (timezone is not null && observed.Length > 0)
+                observed = Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(observed, timezone);
+            Write([
+                AdV2Endpoints.PythonText(row?["label"]),
+                AdV2Endpoints.PythonText(row?["entity_name"]),
+                MapCsvCode(entityMap, row?["entity_type"]),
+                FormatCsvContext(row?["object_context"], english, timezone),
+                actual,
+                expected,
+                MapCsvCode(qualMap, row?["qualification"]),
+                authority,
+                section,
+                observed
+            ]);
+        }
+        return output.ToString();
     }
     static readonly JsonObject Templates = AdV2Store.Resource("control-templates");
     static readonly JsonObject Metadata=AdV2Store.Resource("control-context");
