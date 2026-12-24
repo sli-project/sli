@@ -11,21 +11,37 @@ internal static class LegacyRender
     static string Escape(string value) => WebUtility.HtmlEncode(value);
     internal static async Task CsvAsync(HttpContext context, JsonObject data, CancellationToken ct)
     {
+        bool english = DomainHttp.SelectEnglish(context.Request.Headers.AcceptLanguage.ToString());
+        string timezone = context.Request.Query["tz"].ToString();
+        string YesNo(bool flag) => english ? (flag ? "Yes" : "No") : (flag ? "Да" : "Нет");
+        string FormatFilters(JsonNode? node) => node is JsonObject obj && obj.Count > 0
+            ? string.Join(", ", obj.Where(kv => kv.Value is not null).Select(kv => $"{kv.Key}: {kv.Value}"))
+            : "";
         var output = new StringBuilder();
         void Row(params string[] fields)
         {
-            output.AppendJoin(',', fields.Select(value =>
-            {
-                // Host strings are untrusted even when a spreadsheet opens the CSV.
-                string safe = value.TrimStart().StartsWith('=') || value.TrimStart().StartsWith('+') || value.TrimStart().StartsWith('-') || value.TrimStart().StartsWith('@') || value.StartsWith('\t') || value.StartsWith('\r') ? "'" + value : value;
-                return safe.IndexOfAny([',', '"', '\r', '\n']) >= 0 ? "\"" + safe.Replace("\"", "\"\"") + "\"" : safe;
-            }));
-            output.Append('\n');
+            output.AppendJoin(';', fields.Select(value =>
+                Sli.Server.Reporting.V2.ReportCsv.QuoteCell(
+                    Sli.Server.Reporting.V2.ReportCsv.FormulaSafe(value ?? ""), ';')));
+            output.Append("\r\n");
         }
-        Row("record_type", "time", "group", "event_id", "event_label", "account", "actor", "target", "source", "server", "risk", "event_record_id", "matched_total", "returned_count", "truncated", "filters_json");
-        Row("metadata", Text(data, "generated_at_utc"), "", "", "", "", "", "", "", "", "", "", Text(data, "matched_total"), Text(data, "returned_count"), Text(data, "truncated").ToLowerInvariant(), data["filters"]?.ToJsonString() ?? "{}");
+        if (english)
+            Row("Record type", "Time", "Group", "Event ID", "Event", "Account", "Initiator", "Target", "Source", "Server", "Severity", "Record ID", "Matched total", "Returned", "Truncated", "Filters");
+        else
+            Row("Тип записи", "Время", "Группа", "Код события", "Событие", "Учётная запись", "Инициатор", "Цель", "Источник", "Сервер", "Важность", "ID записи", "Найдено всего", "Возвращено", "Обрезано", "Фильтры");
+        string generated = Text(data, "generated_at_utc");
+        if (!string.IsNullOrWhiteSpace(timezone) && generated.Length > 0)
+            generated = Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(generated, timezone);
+        bool truncated = string.Equals(Text(data, "truncated"), "true", StringComparison.OrdinalIgnoreCase);
+        Row(english ? "Metadata" : "Метаданные", generated, "", "", "", "", "", "", "", "", "", "", Text(data, "matched_total"), Text(data, "returned_count"), YesNo(truncated), FormatFilters(data["filters"]));
         foreach (var item in data["items"] as JsonArray ?? [])
-            Row("event", LegacySemantics.Display(item?["time_created_utc"]), Text(item, "group_label"), Text(item, "event_id"), "Event ID "+Text(item,"event_id")+(LegacySemantics.Label((int)LegacySemantics.Number(item,"event_id")) is {} label && label!="Событие журнала" ? ": "+label : ""), Text(item, "account"), Text(item, "actor"), Text(item, "target_principal"), Text(item, "source"), Text(item, "server"), Text(item, "severity"), Text(item, "event_record_id"), "", "", "", "");
+        {
+            string time = LegacySemantics.Text(item, "time_created_utc");
+            time = !string.IsNullOrWhiteSpace(timezone) && time.Length > 0
+                ? Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(time, timezone)
+                : LegacySemantics.Display(item?["time_created_utc"]);
+            Row(english ? "Event" : "Событие", time, Text(item, "group_label"), Text(item, "event_id"), "Event ID "+Text(item,"event_id")+(LegacySemantics.Label((int)LegacySemantics.Number(item,"event_id")) is {} label && label!="Событие журнала" ? ": "+label : ""), Text(item, "account"), Text(item, "actor"), Text(item, "target_principal"), Text(item, "source"), Text(item, "server"), Text(item, "severity"), Text(item, "event_record_id"), "", "", "", "");
+        }
         byte[] bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(output.ToString())).ToArray();
         context.Response.Headers.ContentDisposition = "attachment; filename=security-events-monitor.csv";
         context.Response.ContentType = "text/csv; charset=utf-8"; context.Response.ContentLength = bytes.Length;

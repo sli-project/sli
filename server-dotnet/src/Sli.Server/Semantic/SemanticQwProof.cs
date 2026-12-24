@@ -16,6 +16,18 @@ internal sealed partial class SemanticProduction
             || rule == "qw.account-decoy" && document["decoy_context"] is null || rule == "qw.file-decoy" && document["file_decoy_context"] is null || rule == "qw.file-acl-broad-write" && document["acl_context"] is null)
             throw new InvalidDataException("qw_signal_invalid");
         if (mode is not ("test" or "shadow" or "enabled") || revision < 1 || refs.Any(x => !JsonNode.DeepEquals(x!["scope"], scope)) || document.Text("quality") is not ("good" or "degraded" or "unknown") || document.Text("conclusion_state") is not ("observed" or "not_found" or "not_checked")) throw new InvalidDataException("qw_signal_invalid");
+        if (rule == Detections.WorkstationLocalAdmin.Rule || document["workstation_context"] is not null ||
+            scope.Text("plugin_id") == Detections.WorkstationLocalAdmin.Plugin && refs[0].Text("storage_kind") == "core_event")
+        {
+            if (refs.Count != 1 || rule != Detections.WorkstationLocalAdmin.Rule)
+                throw new InvalidDataException("workstation_signal_invalid");
+            var proof = await session.QueryAsync("select public.workstation_proof724($1,$2,$3) as facts", ct,
+                scope, refs[0].Text("native_id")!, refs[0].Text("sha256")!);
+            if (proof.Single()!["facts"] is not JsonObject facts ||
+                !JsonNode.DeepEquals(document, Detections.WorkstationLocalAdmin.Match(scope, facts, SigmaProjection.At(document, "received_at_utc"))))
+                throw new InvalidDataException("workstation_proof_invalid");
+            return;
+        }
         if (document[DisabledAccountContext] is { } disabled)
             VerifyDisabledContext(document, refs, disabled.AsObject());
         if (document["password_threshold_context"] is not null) Detections.PasswordAttacks.Validate(document);

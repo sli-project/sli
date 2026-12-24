@@ -115,7 +115,7 @@ export function journalCsvCell(input: string) {
 }
 
 function csvRow(values: string[]) {
-  return values.map(journalCsvCell).join(",") + "\r\n";
+  return values.map(journalCsvCell).join(";") + "\r\n";
 }
 
 function details(item: ActionItem) {

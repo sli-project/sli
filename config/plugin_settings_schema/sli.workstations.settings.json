@@ -171,6 +171,12 @@
   },
   "rules": [
     {
+      "rule_id": "C02",
+      "name": "plugins.sli.workstations.rules.C02.name",
+      "settings": [],
+      "core_settings": []
+    },
+    {
       "rule_id": "C07",
       "name": "plugins.sli.workstations.rules.C07.name",
       "settings": [

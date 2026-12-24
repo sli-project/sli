@@ -111,6 +111,11 @@ public sealed class WorkstationsV2ControlsPostgresTests
             ["config"] = new JsonObject(),
         };
         var scope = new WorkstationJournalScope(1, 2, "", "", new(), false);
+        var racing = agent.DeepClone().AsObject();
+        racing["last_seen"] = now.AddMilliseconds(20).ToString("O");
+        Assert.Null(WorkstationDefenderControl.EvaluateTarget(racing, id, source, scope, now).Blocker);
+        racing["last_seen"] = now.AddSeconds(age + 1).ToString("O");
+        Assert.Equal("offline", WorkstationDefenderControl.EvaluateTarget(racing, id, source, scope, now).Blocker);
         agent["binding"] = WorkstationDefenderControl.EvaluateTarget(agent, id, source, scope, now).Binding;
         var observation = new JsonObject { ["revision"] = 1L, ["firewall"] = new WorkstationDefender.Firewall(true,true,true,true,false,3).ToJson() };
         var station = new JsonObject

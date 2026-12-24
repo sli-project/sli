@@ -178,7 +178,7 @@ public sealed class HomeDecisionsParityTests
             .Concat(new[] {
                 "qw.password-spray", "qw.password-brute-force", "qw.password-success", "qw.disabled-account-logon",
                 "qw.account-watch", "qw.account-decoy", "qw.file-decoy", "qw.file-ransom", "qw.file-acl-broad-write",
-                "qw.nps-denials", "qw.dc-adws-client", "qw.new-account-admin", "qw.dcsync", "qw.privileged-group-addition",
+                "qw.workstation-local-admin", "qw.nps-denials", "qw.dc-adws-client", "qw.new-account-admin", "qw.dcsync", "qw.privileged-group-addition",
                 "qw.audit-disabled", "qw.security-log-cleared", "security.audit_controls_changed",
                 "security.privileged_group_member_added", "security.scheduled_task_created",
                 "security.dc_scheduled_task_created", "security.dc_service_installed",

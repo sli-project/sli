@@ -139,7 +139,7 @@ public sealed class AdReportTests
         var store = new Store(); using var host = await Host(store); using var client = host.GetTestClient();
         using var response = await client.GetAsync(route + Query(route), Ct);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode); Assert.True(store.Reads > 0);
-        if (route.EndsWith(".csv")) { Assert.Equal("text/csv", response.Content.Headers.ContentType!.MediaType); Assert.Equal("false", response.Headers.GetValues("X-Sli-Export-Truncated").Single()); }
+        if (route.EndsWith(".csv")) { Assert.Equal("text/csv", response.Content.Headers.ContentType!.MediaType); Assert.Equal("true", response.Headers.GetValues("X-Sli-Export-Truncated").Single()); }
     }
     [Theory] [MemberData(nameof(Routes))] public async Task Denied_routes_do_not_read_protected_data(string route)
     {

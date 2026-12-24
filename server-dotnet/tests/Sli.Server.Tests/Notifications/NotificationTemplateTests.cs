@@ -12,6 +12,19 @@ public sealed class NotificationTemplateTests
         Guid.Empty, 1, 1, Guid.Empty, DateTime.UnixEpoch, "high", "live", 0);
 
     [Theory]
+    [InlineData("en")]
+    [InlineData("ru")]
+    public void Offline_time_uses_server_zone(string language)
+    {
+        var details = new JsonObject { ["name"] = "dc.example.test", ["last_seen"] = "2026-12-23T23:03:00Z" };
+        var data = new JsonObject { ["title"] = "agent_offline", ["subject"] = details.ToJsonString(), ["transition"] = "failed" };
+        string result = NotificationMessage.Format(Job with { Kind = "system_status" }, "https://example.test", data,
+            null, language, TimeZoneInfo.FindSystemTimeZoneById("Asia/Krasnoyarsk"));
+        Assert.Contains("24.12 06:03", result);
+        Assert.DoesNotContain("UTC", result);
+    }
+
+    [Theory]
     [InlineData("agent_offline", "Agent offline")]
     [InlineData("collection_failed", "Agent collection failed")]
     [InlineData("disk_full", "Server disk is low on space")]

@@ -50,6 +50,8 @@ public static partial class SetupCollectionHealth
         return gaps;
     }
     internal static long ContactBudgetSeconds(long interval) => Math.Max(300, interval * 3);
+    internal static bool InContact(DateTimeOffset now, DateTimeOffset seen, long budgetSeconds) =>
+        (now - seen).Duration() <= TimeSpan.FromSeconds(budgetSeconds);
     internal static string FreshStreamState(long? pendingAge, bool missingReadEvidence, bool hasImport)
     {
         if (pendingAge is not null) return "current";
@@ -146,8 +148,10 @@ public static partial class SetupCollectionHealth
             bool applied = N(agent["policy_revision"]) == N(agent["applied_policy_revision"]) && T(agent["applied_collection_state"]) == "active";
             long interval = N(policy["interval_seconds"], 60);
             var lastSeen = Time(agent["last_seen"]);
+            // Allow receipts racing the read, but ignore packets more than one reporting interval ahead.
+            var receiptLimit = now.AddSeconds(interval);
             string connection = lastSeen is not { } seen ? "never_seen"
-                : seen <= now && (long)(now - seen).TotalSeconds <= ContactBudgetSeconds(interval) ? "online" : "offline";
+                : InContact(now, seen, ContactBudgetSeconds(interval)) ? "online" : "offline";
             var assignments = Array(agent["assigned_modules"]);
             bool dcAssignment = assignments.Any(a => T(a is JsonObject assignment ? assignment["module_id"] : a)
                 is "sli.windows.ad-dc" or "sli.windows.ad-dc-history");
@@ -188,7 +192,7 @@ public static partial class SetupCollectionHealth
                     else if (moduleEnabled && (applied || connection != "online" && grace > budget))
                     {
                         if (B(stream["read_error"]))
-                        { state = "error"; failure = "read_error"; var receipt = Time(stream["last_packet_at"]); observed = receipt <= now ? receipt : null; }
+                        { state = "error"; failure = "read_error"; var receipt = Time(stream["last_packet_at"]); observed = receipt <= receiptLimit ? receipt : null; }
                         else if (pending > importBudget) { state = "error"; failure = "import_overdue"; since = Time(stream["pending_since"])?.AddSeconds(importBudget); }
                         else if (age is null) { state = grace > budget ? "error" : "waiting"; if (state == "error") { failure = "packet_missing"; since = graceDeadline; } }
                         else if (age > budget)
@@ -234,7 +238,7 @@ public static partial class SetupCollectionHealth
             if (name == T(agent["host_id"]) || name == T(agent["id"])) name = "";
             if(agent["server_id"] is null) name = string.Join(" · ", new[] { name, T(agent["instance_name"]) }.Where(s => s.Length > 0));
             var lastPacket = activeChecks.Select(c => Time(c["last_packet_at"]))
-                .Append(Time(agent["last_packet_at"])).Where(receipt => receipt <= now).DefaultIfEmpty().Max();
+                .Append(Time(agent["last_packet_at"])).Where(receipt => receipt <= receiptLimit).DefaultIfEmpty().Max();
             items.Add(new JsonObject { ["id"] = T(agent["id"]), ["host_id"] = T(agent["host_id"]), ["name"] = name,
                 ["can_restore"]=B(agent["can_restore"]), ["server_id"]=agent["server_id"]?.DeepClone(),["status"]=agent["status"]?.DeepClone(),["agent_version"]=agent["agent_version"]?.DeepClone(),["replaced_by"]=agent["replaced_by"]?.DeepClone(),["identity_conflict"]=B(agent["identity_conflict"]),
                 ["certificate_reissue_required"]=B(agent["certificate_reissue_required"]),

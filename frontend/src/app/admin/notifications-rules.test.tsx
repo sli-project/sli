@@ -31,6 +31,7 @@ function mount(items = [rule], onTemplates?: (kind: string) => void) {
       { time: rule.fired_at, problem_title: "Sign-in", object: "<fixture>" },
     ] });
     return Response.json({ items, catalog: [
+      { category: "endpoints", kind: "qw.workstation-local-admin" },
       { category: "logons", kind: "qw.password-spray" }, { category: "tickets", kind: "qw.kerberoasting" },
     ], subtypes: ["disk_full"] });
   });
@@ -61,6 +62,13 @@ it("localizes migrated names, keeps custom names and opens the selected template
   expect(screen.getByLabelText(t("notify.name"))).toHaveProperty("value", "Проблемы безопасности · Telegram");
   fireEvent.click(screen.getByText(t("notify.templates")));
   expect(onTemplates).toHaveBeenCalledWith("qw.password-spray");
+});
+
+it.each(["en", "ru"] as const)("names local administrator alerts in %s", async locale => {
+  setLocale(locale);
+  mount([{ ...rule, options: { ...rule.options, kinds: ["qw.workstation-local-admin"] } }]);
+  const row = (await screen.findByText("On call")).closest("tr")!;
+  expect(row.textContent).toContain(locale === "en" ? "New local administrator" : "Новый локальный администратор");
 });
 
 it.each(["en", "ru"] as const)("shows saved conditions, destination, last trigger and a named disable confirmation in %s", async locale => {
@@ -227,4 +235,99 @@ it("handles scrollIntoView returning a Promise when editing a field and when clo
     if (original) Object.defineProperty(Element.prototype, "scrollIntoView", original);
     else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
   }
+});
+
+it.each(["en", "ru"] as const)("T67: deletes the last rule with confirmation and handles 409 conflict (%s)", async locale => {
+  setLocale(locale);
+  let items = [rule];
+  let conflict = false;
+  request.mockImplementation(async (url, init) => {
+    if (url.endsWith("/delete")) {
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(String(init.body))).toEqual({ revision: 4 });
+      if (conflict) return Response.json({ error: "notification_rule_revision_conflict" }, { status: 409 });
+      items = [];
+      return Response.json({ status: "deleted" });
+    }
+    return Response.json({ items, catalog: [], subtypes: [] });
+  });
+  render(<QueryClientProvider client={new QueryClient()}><OverlayProvider>
+    <NotificationRules data={data} selfUserId={2} telegram="On-call chat" onRefresh={async () => {}} smtp={{
+      host: "", port: 587, tls_mode: "tls", enabled: true, username: "", sender: "", revision: 1, needs_save: false,
+      secret_set: true, self_user_id: 2, recipients: [{ user_id: 3, mailbox: "ops@example.test" }],
+    }}/>
+  </OverlayProvider></QueryClientProvider>);
+
+  fireEvent.click(await screen.findByText("On call"));
+  const panel = within(screen.getByRole("dialog"));
+  const deleteLabel = locale === "ru" ? "Удалить" : "Delete";
+  conflict = true;
+  fireEvent.click(panel.getByRole("button", { name: deleteLabel }));
+  const confirmTitle = locale === "ru"
+    ? "Удалить правило «On call»? Оповещения по нему больше не придут."
+    : "Delete rule “On call”? Its notifications will stop.";
+  const confirmModal = await screen.findByRole("dialog", { name: confirmTitle });
+  expect(confirmModal.textContent).toContain("Telegram: On-call chat");
+  expect(confirmModal.textContent).toContain("example.test");
+  fireEvent.click(within(confirmModal).getByRole("button", { name: deleteLabel }));
+  expect(await panel.findByRole("alert")).toHaveProperty("textContent", t("notify.conflict"));
+
+  conflict = false;
+  fireEvent.click(panel.getByRole("button", { name: deleteLabel }));
+  const confirmAgain = await screen.findByRole("dialog", { name: confirmTitle });
+  fireEvent.click(within(confirmAgain).getByRole("button", { name: deleteLabel }));
+  expect(await screen.findByText(t("notify.emptyRules"))).toBeTruthy();
+});
+
+it.each(["en", "ru"] as const)("T67: auto-selects sole recipient when SMTP settings load after the form opens (%s)", async locale => {
+  setLocale(locale);
+  request.mockImplementation(async () => Response.json({ items: [], catalog: [], subtypes: [] }));
+  const smtpOnly = { ...data, channels: data.channels.map(c => c.kind === "telegram" ? { ...c, state: "not_configured" as const } : c) };
+  const client = new QueryClient();
+  const { rerender } = render(<QueryClientProvider client={client}><OverlayProvider>
+    <NotificationRules data={smtpOnly} selfUserId={2} telegram="" onRefresh={async () => {}} smtp={undefined}/>
+  </OverlayProvider></QueryClientProvider>);
+
+  fireEvent.click(await screen.findByText(t("notify.addRule")));
+  const panel = within(screen.getByRole("dialog"));
+  expect(panel.getByLabelText(t("notify.destination"), { selector: "button" }).textContent).toContain("—");
+  expect(panel.getByRole("button", { name: t("notify.save") })).toHaveProperty("disabled", true);
+
+  const loadedSmtp = {
+    host: "", port: 587, tls_mode: "tls" as const, enabled: true, username: "", sender: "", revision: 1, needs_save: false,
+    secret_set: true, self_user_id: 2, recipients: [{ user_id: 3, mailbox: "ops@example.test" }],
+  };
+  rerender(<QueryClientProvider client={client}><OverlayProvider>
+    <NotificationRules data={smtpOnly} selfUserId={2} telegram="" onRefresh={async () => {}} smtp={loadedSmtp}/>
+  </OverlayProvider></QueryClientProvider>);
+
+  await waitFor(() =>
+    expect(panel.getByLabelText(t("notify.destination"), { selector: "button" }).textContent).toContain("ops@example.test"));
+
+  // Manual choice to clear recipient must not be overwritten by a subsequent rerender.
+  await chooseOption(panel.getByLabelText(t("notify.destination"), { selector: "button" }), "0");
+  expect(panel.getByLabelText(t("notify.destination"), { selector: "button" }).textContent).toContain("—");
+  rerender(<QueryClientProvider client={client}><OverlayProvider>
+    <NotificationRules data={smtpOnly} selfUserId={2} telegram="" onRefresh={async () => {}} smtp={{ ...loadedSmtp, revision: 2 }}/>
+  </OverlayProvider></QueryClientProvider>);
+  expect(panel.getByLabelText(t("notify.destination"), { selector: "button" }).textContent).toContain("—");
+});
+
+it.each(["en", "ru"] as const)("T67: auto-selects sole recipient and shows inline hints for empty name (%s)", async locale => {
+  setLocale(locale);
+  mount([]);
+  fireEvent.click(await screen.findByText(t("notify.addRule")));
+  const panel = within(screen.getByRole("dialog"));
+  const save = panel.getByRole("button", { name: t("notify.save") });
+  expect(save).toHaveProperty("disabled", true);
+  // Sole telegram recipient should be auto-selected on open.
+  expect(panel.getByLabelText(t("notify.destination"), { selector: "button" }).textContent).toContain("On-call chat");
+  // Inline hint explains why Save/Preview are disabled when name is empty.
+  expect(panel.getByText(locale === "ru" ? /Укажите название/i : /Enter a rule name/i)).toBeTruthy();
+  // Switching channel to smtp with a single mailbox also auto-selects that mailbox.
+  await chooseOption(panel.getByLabelText(t("notify.channel"), { selector: "button" }), "smtp");
+  expect(panel.getByLabelText(t("notify.destination"), { selector: "button" }).textContent).toContain("ops@example.test");
+  fireEvent.change(panel.getByLabelText(t("notify.name")), { target: { value: "Sole target rule" } });
+  expect(panel.queryByText(locale === "ru" ? /Укажите название/i : /Enter a rule name/i)).toBeNull();
+  expect(save).toHaveProperty("disabled", false);
 });

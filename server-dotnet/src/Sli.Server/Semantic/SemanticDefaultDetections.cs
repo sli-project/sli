@@ -38,7 +38,7 @@ internal sealed partial class SemanticProduction
     {
         var s = reference["scope"]!; return new JsonArray(s["installation_id"].Copy(), s["plugin_id"].Copy(), s["source_instance_id"].Copy(), s["source_generation"].Copy(), s["collection_scope_id"].Copy(), reference["storage_kind"].Copy(), reference["native_id"].Copy(), reference["sha256"].Copy());
     }
-    private static JsonObject Reference(JsonNode scope, string storage, string id, string hash) => new() { ["storage_kind"] = storage, ["native_id"] = id, ["sha256"] = hash, ["scope"] = scope.Copy() };
+    internal static JsonObject Reference(JsonNode scope, string storage, string id, string hash) => new() { ["storage_kind"] = storage, ["native_id"] = id, ["sha256"] = hash, ["scope"] = scope.Copy() };
     internal static JsonObject Signal(JsonObject definition, string entity, string episode, DateTimeOffset at, DateTimeOffset now, JsonArray refs, string severity = "high", string? reason = null, string quality = "good", string? contextKey = null, JsonObject? context = null, int total = 0)
     {
         var pin = definition["source_selector"]!["execution"]!; var document = new JsonObject
@@ -155,6 +155,25 @@ internal sealed partial class SemanticProduction
         // family -> policy rows -> source -> checkpoint -> sorted entities.
         if (scope.Text("plugin_id") != "sli.windows.ad-dc")
             await session.QueryAsync("select pg_advisory_xact_lock(hashtextextended($1,0))",ct,Digest(scope));
+        if (scope.Text("plugin_id") == Detections.WorkstationLocalAdmin.Plugin)
+        {
+            int jobs = 0;
+            var admitted = new Dictionary<string, bool>();
+            foreach (var row in await session.QueryAsync("select rule_id, facts from public.workstation_claim724($1)", ct, scope))
+            {
+                if (row!["facts"] is not JsonObject facts) continue;
+                string rule = row.Text("rule_id")!;
+                var signal = rule switch
+                {
+                    Detections.WorkstationLocalAdmin.Rule => Detections.WorkstationLocalAdmin.Match(scope, facts, DateTimeOffset.UtcNow),
+                    _ => throw new InvalidDataException("workstation_rule_unregistered")
+                };
+                if (signal is null) continue;
+                if (!admitted.ContainsKey(rule)) admitted[rule] = await AdmitDefault(session, Definition(rule, scope), ct);
+                if (admitted[rule]) jobs += await EnqueueQW(session, signal, ct);
+            }
+            return new(jobs);
+        }
         int added = 0;
                 if (scope.Text("plugin_id") == "sli.windows.ad-dc")
                 {

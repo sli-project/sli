@@ -3,6 +3,8 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { localeRuntime, setLocale } from "../../i18n";
+import { en } from "../../i18n/en";
+import { ru } from "../../i18n/ru";
 import { buildChartOption, type ChartSpec } from "../../design-system/Chart";
 import { ProblemsTrend } from "./ProblemsTrend";
 
@@ -63,6 +65,28 @@ it("uses a pale tone for ongoing problems and shows total and new counts in both
     expect(tooltip).toContain(`${name} · Активных 3, из них новых 1`);
     expect(formatter([{ dataIndex: 1 }])).toContain(`${name} · Активных 3, из них новых 0`);
   }
+});
+
+it("shows only controller and lag columns without empty rate or issues placeholders", () => {
+  vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+  setLocale("ru");
+  const counts = { critical: 0, high: 1, medium: 0, low: 0 };
+  const from = "2026-11-21T00:00:00Z";
+  render(<QueryClientProvider client={new QueryClient()}><ProblemsTrend data={{ bucket: "hour", from, to: "2026-11-21T02:00:00Z",
+    kinds: [], open_by_severity: counts,
+    items: [{ at: from, kinds: {}, new_by_severity: counts, new_by_kind: {}, ...counts }],
+  }} zone="UTC" hidden={false} onBucket={() => {}} selected={-1}
+    severity="" onSeverity={() => {}} failed={false} retry={() => {}}/></QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "Контроллеры" }));
+  const headers = screen.getAllByRole("columnheader").map((el) => el.textContent);
+  expect(headers).toHaveLength(2);
+});
+
+it("removes unused problems.trend.rate and problems.trend.issues dictionary keys", () => {
+  expect("problems.trend.rate" in ru).toBe(false);
+  expect("problems.trend.issues" in ru).toBe(false);
+  expect("problems.trend.rate" in en).toBe(false);
+  expect("problems.trend.issues" in en).toBe(false);
 });
 
 it("computes controller packet age from setup checked_at_utc under opposite browser clocks", () => {

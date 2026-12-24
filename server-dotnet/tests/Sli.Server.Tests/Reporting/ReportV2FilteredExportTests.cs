@@ -19,7 +19,7 @@ public sealed class ReportV2FilteredExportTests
     const string AdUrl = "/api/v2/reports/ad.infrastructure";
     const string GpoUrl = "/api/v2/reports/ad.gpo.v2";
     static JsonObject O(string json) => JsonNode.Parse(json)!.AsObject();
-    static List<string[]> Csv(string text, string delimiter = ",")
+    static List<string[]> Csv(string text, string delimiter = ";")
     {
         using var parser = new TextFieldParser(new StringReader(text.TrimStart('\uFEFF')));
         parser.SetDelimiters(delimiter); parser.HasFieldsEnclosedInQuotes = true; parser.TrimWhiteSpace = false;

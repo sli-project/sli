@@ -63,7 +63,7 @@ internal static partial class WorkstationSysmonControl
             : controls["state"]?.ToString() != "active" ? "paused"
             : agent["applied_policy_revision"]?.GetValue<long>() != revision || agent["applied_collection_state"]?.ToString() != "active" ? "pending"
             : !DateTimeOffset.TryParse(agent["last_seen"]?.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var seen)
-                || seen > now || now - seen > TimeSpan.FromSeconds(age) ? "offline" : null;
+                || !InstallationSetup.SetupCollectionHealth.InContact(now, seen, age) ? "offline" : null;
         return new(id, source, revision, scope.DomainId, scope.ServerId, profile, binding, age, blocker);
     }
 

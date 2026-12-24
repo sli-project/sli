@@ -15,6 +15,22 @@ namespace Sli.Server.Tests.Notifications;
 
 public sealed class ProblemRepeatNotificationPostgresTests
 {
+    internal static async Task AssertLocalAdminRepeat(NpgsqlConnection owner, CancellationToken ct)
+    {
+        await using var query = new NpgsqlCommand("""
+            select j.delivery_reason from notification_outbox j
+            join semantic_finding_publications p on p.scenario_id=j.object_id
+            join findings f on f.id=p.finding_id
+            where f.rule_code='semantic.qw.workstation-local-admin'
+            order by j.evidence_at
+            """, owner);
+        var reasons = new List<string>();
+        await using var rows = await query.ExecuteReaderAsync(ct);
+        while (await rows.ReadAsync(ct)) reasons.Add(rows.GetString(0));
+        // A new native event is retained but does not restart delivery during the 24-hour quiet period.
+        Assert.Equal(["live"], reasons);
+    }
+
     [Fact]
     public async Task Database_at_573_accepts_repeat_notification_migration_and_rollback()
     {

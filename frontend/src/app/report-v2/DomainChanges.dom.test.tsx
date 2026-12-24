@@ -519,3 +519,94 @@ it("omits stray timezone badge, applies period presets immediately, and keeps De
   expect(closedDetailsButton.getAttribute("aria-pressed")).toBe("false");
   expect(screen.queryByRole("complementary", { name: "Password reset attempt" })).toBeNull();
 });
+
+it("formats decimal userAccountControl transitions in words, hides no-op 512→512, and shows readable 5136 member names", async () => {
+  setLocale("ru");
+  const uacDisabled = {
+    ...groupChange, event_db_id: 90, event_id: 5136, member: null, group: null,
+    affected_account: { name: "example.user" }, change_text: "Изменение объекта каталога",
+    change: {
+      kind: "directory_attribute", attribute: "userAccountControl", attribute_key: "user_account_control",
+      operation: "pair", observed_before: "512", observed_value: "514",
+    },
+  };
+  const uacNoOp = {
+    ...uacDisabled, event_db_id: 91,
+    change: { ...uacDisabled.change, observed_before: "512", observed_value: "512" },
+  };
+  const member5136 = {
+    ...groupChange, event_db_id: 92, event_id: 5136, member: null, group: { name: "Admins" },
+    affected_account: { name: "Admins" }, change_text: "Изменение объекта каталога",
+    change: {
+      kind: "directory_attribute", attribute: "member", attribute_key: "members",
+      operation: "added", observed_value: "CN=example.member,OU=Users,DC=example,DC=test",
+    },
+  };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), window.location.origin);
+    const body = url.pathname.endsWith("/data") ? {
+      contract_id: "sli.report-result.v2", report_key: key, state: "ok",
+      items: [uacDisabled, uacNoOp, member5136],
+      change_counts: { all: 3, accounts: 2, groups: 1, passwords: 0, audit: 0 },
+      has_more: false, next_cursor: null, filtered_count: 3, metrics: [], series: {},
+      filter_options: definition.filter_options, coverage: {}, limitations: [], window: windowBounds,
+    } : definition;
+    return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+  }));
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TimeZoneContext.Provider value={{ timeZone: "UTC", setTimeZone: () => undefined }}>
+      <ReportRenderer reportKey={key}/>
+    </TimeZoneContext.Provider>
+  </QueryClientProvider>);
+  const table = within(await screen.findByRole("table", { name: "Изменения в домене" }));
+  expect(table.getByText("Отключена")).toBeTruthy();
+  expect(table.queryByText(/512\s*→\s*514/)).toBeNull();
+  expect(table.queryByText(/512\s*→\s*512/)).toBeNull();
+  // Defect 5: no-op 512->512 row must not render at all (only uacDisabled + member5136).
+  expect(table.getAllByRole("row")).toHaveLength(3); // 1 header + 2 data rows
+  expect(table.getByText(/example\.member/)).toBeTruthy();
+});
+
+it("does not report a removed lone 5136 userAccountControl value as disabled and decodes password_never_expires", async () => {
+  vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+  setLocale("ru");
+  const loneRemoved = {
+    event_db_id: 9010, domain_id: 7, event_id: 5136, event_record_id: 9010,
+    time_created_utc: "2026-11-21T02:00:00Z", event_family: "directory_change",
+    change_text: "Изменение атрибута", outcome_code: "success",
+    actor: { name: "adm.test" }, affected_account: { name: "svc.demo" },
+    change: {
+      kind: "directory_attribute", attribute: "userAccountControl", attribute_key: "user_account_control",
+      operation: "removed", observed_value: "514",
+    },
+  };
+  const neverExpires = {
+    event_db_id: 9011, domain_id: 7, event_id: 5136, event_record_id: 9011,
+    time_created_utc: "2026-11-21T02:01:00Z", event_family: "directory_change",
+    change_text: "Изменение атрибута", outcome_code: "success",
+    actor: { name: "adm.test" }, affected_account: { name: "svc.demo2" },
+    change: {
+      kind: "directory_attribute", attribute: "userAccountControl", attribute_key: "user_account_control",
+      operation: "pair", observed_before: "514", observed_value: "66050",
+    },
+  };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), window.location.origin);
+    const body = url.pathname.endsWith("/data") ? {
+      contract_id: "sli.report-result.v2", report_key: key, state: "ok",
+      items: [loneRemoved, neverExpires],
+      change_counts: { all: 2, accounts: 2, groups: 0, passwords: 0, audit: 0 },
+      has_more: false, next_cursor: null, filtered_count: 2, metrics: [], series: {},
+      filter_options: definition.filter_options, coverage: {}, limitations: [], window: windowBounds,
+    } : definition;
+    return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+  }));
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TimeZoneContext.Provider value={{ timeZone: "UTC", setTimeZone: () => undefined }}>
+      <ReportRenderer reportKey={key}/>
+    </TimeZoneContext.Provider>
+  </QueryClientProvider>);
+  const table = within(await screen.findByRole("table", { name: "Изменения в домене" }));
+  expect(table.queryByText("Отключена")).toBeNull();
+  expect(table.getByText(/Пароль бессрочный/i)).toBeTruthy();
+});
