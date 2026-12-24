@@ -34,8 +34,10 @@ public static class WindowsFirewallReader
 
     internal static bool ActiveReplacement(int productState, string? productGuid) => productState switch
     {
-        // The built-in firewall is listed without a GUID. Registered products have one.
-        0 => !string.IsNullOrWhiteSpace(productGuid),
+        // Windows 10 lists the built-in firewall with the text "NULL" instead of a GUID.
+        0 when string.IsNullOrWhiteSpace(productGuid) ||
+            string.Equals(productGuid, "NULL", StringComparison.OrdinalIgnoreCase) => false,
+        0 when Guid.TryParse(productGuid, out _) => true,
         1 or 2 or 3 => false, // Off, snoozed, expired
         _ => throw new InvalidOperationException(),
     };
