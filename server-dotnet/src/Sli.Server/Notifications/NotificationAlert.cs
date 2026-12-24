@@ -132,6 +132,16 @@ internal static class NotificationAlert
         if (!rows.IsDBNull(9)) finding["controller"] = rows.GetString(9);
         await rows.DisposeAsync();
         string rule = ProblemJson.Text(finding["rule_code"]);
+        await using var available = new NpgsqlCommand(
+            "select to_regprocedure('public.notification_audit723(uuid,uuid)') is not null", db, tx);
+        if (rule == "semantic.qw.audit-disabled" && await available.ExecuteScalarAsync(ct) is true)
+        {
+            await using var audit = new NpgsqlCommand("select public.notification_audit723(@job,@lease)", db, tx);
+            audit.Parameters.AddWithValue("job", job.Id);
+            audit.Parameters.AddWithValue("lease", job.Lease);
+            if (await audit.ExecuteScalarAsync(ct) is string factsJson)
+                finding["presentation_facts"] = JsonNode.Parse(factsJson);
+        }
         if (ProblemPresentation.IsSigmaProcessFinding(rule))
         {
             if (access is null) throw new UnauthorizedAccessException();

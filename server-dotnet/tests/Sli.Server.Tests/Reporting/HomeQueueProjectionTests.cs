@@ -34,13 +34,22 @@ public sealed class HomeQueueProjectionTests
     public void HomeCardNamesTheRuleIndependentlyOfTheFinding(string code)
     {
         foreach (var locale in new[] { "en", "ru" }) {
-            var card = ProblemPresentation.Finding(Published(code), ProblemLifecycleTests.Access("security.queue"), locale,
+            var finding = Published(code);
+            if (code == "qw.audit-disabled")
+                finding["presentation_facts"] = new JsonObject {
+                    ["audit_settings"] = new JsonArray(new JsonObject { ["guid"] = "0cce9215-69ae-11d9-bed3-505054503030" })
+                };
+            var card = ProblemPresentation.Finding(finding, ProblemLifecycleTests.Access("security.queue"), locale,
                 queue: true, includeDescription: true);
             string name = card["rule_name"]!.GetValue<string>();
             Assert.NotEmpty(name);
             Assert.DoesNotContain("semantic.", name);
             Assert.DoesNotContain("{", name);
             Assert.NotEqual(card["title_text"]?.GetValue<string>(), name);
+            if (code == "qw.audit-disabled") {
+                Assert.Equal(locale == "ru" ? "Отключение аудита" : "Audit deactivation", name);
+                Assert.Contains(locale == "ru" ? "Вход" : "Logon", card["title_text"]!.GetValue<string>());
+            }
             if (code == "qw.privileged-group-addition")
                 Assert.Equal(locale == "ru" ? "Изменение состава привилегированной группы" : "Privileged group membership change", name);
         }
