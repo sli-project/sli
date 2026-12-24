@@ -921,7 +921,7 @@ it("T79 return: ignores review_hint_text/is_own_text in quick view, preserves po
   expect(within(card).queryByText("Своё ли это")).toBeNull();
   expect(within(card).queryByText(t("problems.queue.first"), { selector: "dt" })).toBeNull();
   expect(within(card).queryByText(t("problems.queue.latest"), { selector: "dt" })).toBeNull();
-  expect(within(card).queryByText(t("problems.queue.observations"), { selector: "dt" })).toBeNull();
+  expect(within(card).getByText(t("problems.queue.observations"), { selector: "dt" })).toBeTruthy();
   expect([...card.querySelectorAll("ol li")].map((li) => li.textContent?.trim()))
     .toEqual(["Проверьте порт 443.", "Закройте доступ."]);
   const eventsTable = await within(card).findByRole("table", { name: "События" });
@@ -931,7 +931,7 @@ it("T79 return: ignores review_hint_text/is_own_text in quick view, preserves po
   expect(within(card).getByRole("link", { name: "Все в Журнале →" })).toBeTruthy();
 });
 
-it("T79 return (round 4): keeps missing attack accounts, addresses and counts on full page with generic text, omits when already named", async () => {
+it("T79 return (round 4): keeps attack accounts, addresses, counts and summary on full page with generic or naming text", async () => {
   setLocale("ru");
   const multiAttack = {
     ...problem, id: 796, rule_code: "semantic.qw.password-spray",
@@ -948,7 +948,7 @@ it("T79 return (round 4): keeps missing attack accounts, addresses and counts on
       event_count: 64,
     },
     presentation_messages: {
-      what_happened: { code: "security.problems.presentation.spray_threshold_what", rendered: true },
+      what_happened: { code: "security.problems.presentation.spray_campaign_what", rendered: true },
     },
   };
   const namedSingle = {
@@ -977,7 +977,7 @@ it("T79 return (round 4): keeps missing attack accounts, addresses and counts on
   expect(within(multiCard).getByText(t("problems.queue.sourceCount", { address: "192.0.2.99", count: "9" }))).toBeTruthy();
   expect(within(multiCard).queryByText(t("problems.queue.first"), { selector: "dt" })).toBeNull();
   expect(within(multiCard).queryByText(t("problems.queue.latest"), { selector: "dt" })).toBeNull();
-  expect(within(multiCard).queryByText(t("problems.queue.observations"), { selector: "dt" })).toBeNull();
+  expect(within(multiCard).getAllByText(t("problems.queue.observations"), { selector: "dt" })).toHaveLength(1);
   unmount();
 
   const c2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -985,7 +985,133 @@ it("T79 return (round 4): keeps missing attack accounts, addresses and counts on
     <ProblemsQueue definition={definition} initialSearch="id=797"/>
   </OverlayProvider></QueryClientProvider>);
   const singleCard = (await screen.findByText(namedSingle.what_happened)).closest<HTMLElement>("[data-problem-card]")!;
-  expect(singleCard.querySelectorAll("dt")).toHaveLength(0);
+  expect(within(singleCard).getByText(t("problems.queue.accounts"), { selector: "dt" }).nextElementSibling?.textContent).toBe("alice");
+  expect(within(singleCard).getByText(t("problems.queue.sources"), { selector: "dt" }).nextElementSibling?.textContent).toContain("203.0.113.5");
+  expect(within(singleCard).getAllByText(t("problems.queue.observations"), { selector: "dt" })).toHaveLength(1);
+  expect(within(singleCard).queryByText(t("problems.queue.first"), { selector: "dt" })).toBeNull();
+  expect(within(singleCard).queryByText(t("problems.queue.latest"), { selector: "dt" })).toBeNull();
+});
+
+it("T79 return (round 5): avoids substring hiding on attacks and non-attacks, shows attack summary with duration once", async () => {
+  // 1) Overlapping IPs and counts in campaign header (10.0.0.1 inside 10.0.0.140, 40 inside 140)
+  setLocale("ru");
+  const overlapCampaign = {
+    ...problem, id: 801, rule_code: "semantic.qw.password-spray",
+    title_text: "Подбор паролей",
+    what_happened: "С нескольких адресов пытались войти в разные учётные записи.",
+    first_seen_utc: "2026-11-22T11:47:43Z",
+    last_seen_utc: "2026-11-22T11:52:43Z",
+    queue_attack: {
+      accounts: ["acc1", "acc2", "acc3", "acc4", "acc5"], account_count: 5,
+      addresses: ["10.0.0.140", "10.0.0.1"], address_count: 2,
+      address_counts: [
+        { address: "10.0.0.140", count: 140 },
+        { address: "10.0.0.1", count: 40 },
+      ],
+      event_count: 180,
+      first_seen_utc: "2026-11-22T11:47:43Z",
+      last_seen_utc: "2026-11-22T11:52:43Z",
+    },
+    presentation_messages: {
+      what_happened: { code: "security.problems.presentation.spray_campaign_what", rendered: true },
+    },
+  };
+  // 2) English campaign where all 5 account names occur inside prose words
+  const proseAccountsCampaign = {
+    ...problem, id: 802, rule_code: "semantic.qw.password-spray",
+    title_text: "Password spray",
+    what_happened: "Several addresses attempted to sign in to multiple accounts.",
+    queue_attack: {
+      accounts: ["sev", "addr", "temp", "sign", "multi"], account_count: 5,
+      addresses: ["198.51.100.7"], address_count: 1,
+      event_count: 25,
+    },
+    presentation_messages: {
+      what_happened: { code: "security.problems.presentation.spray_campaign_what", rendered: true },
+    },
+  };
+  // 3) Brute force with brute_threshold_what and duration (5 min)
+  const bruteThreshold = {
+    ...problem, id: 803, rule_code: "semantic.qw.password-brute-force",
+    title_text: "Подбор пароля",
+    what_happened: "На учётную запись многократно пытались подобрать пароль.",
+    first_seen_utc: "2026-11-22T11:47:43Z",
+    last_seen_utc: "2026-11-22T11:52:43Z",
+    queue_attack: {
+      accounts: ["alice"], account_count: 1,
+      addresses: ["203.0.113.5"], address_count: 1,
+      event_count: 64,
+      first_seen_utc: "2026-11-22T11:47:43Z",
+      last_seen_utc: "2026-11-22T11:52:43Z",
+    },
+    presentation_messages: {
+      what_happened: { code: "security.problems.presentation.brute_threshold_what", rendered: true },
+    },
+  };
+  // 4) Non-attack: "adm" inside "admin" -> must stay
+  const nonAttackAdm = {
+    ...second, id: 804, entity_text: "adm", actor_text: "",
+    what_happened: "admin changed policy.",
+  };
+  // 5) Non-attack: "dc1" inside "dc1.example.test" -> must stay
+  const nonAttackDc = {
+    ...second, id: 805, entity_text: "dc1", actor_text: "",
+    what_happened: "Change on dc1.example.test.",
+  };
+  // 6) Non-attack: regex metacharacters + trailing period on IP -> matched whole, hidden
+  const nonAttackExact = {
+    ...second, id: 806, entity_text: "CORP\\svc$ (a+b)", actor_text: "10.0.0.1",
+    what_happened: "Account CORP\\svc$ (a+b) modified on 10.0.0.1.",
+  };
+  const byId = new Map<string, Record<string, unknown>>([
+    ["801", overlapCampaign], ["802", proseAccountsCampaign], ["803", bruteThreshold],
+    ["804", nonAttackAdm], ["805", nonAttackDc], ["806", nonAttackExact],
+  ]);
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) =>
+    page([byId.get(params.get("id") ?? "") ?? overlapCampaign]));
+
+  const renderCard = async (id: string, locale: "ru" | "en", expectedText: string) => {
+    setLocale(locale);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const rendered = render(<QueryClientProvider client={client}><OverlayProvider>
+      <ProblemsQueue definition={definition} initialSearch={`id=${id}`}/>
+    </OverlayProvider></QueryClientProvider>);
+    const card = (await screen.findByText(expectedText)).closest<HTMLElement>("[data-problem-card]")!;
+    return { card, unmount: rendered.unmount };
+  };
+
+  const r1 = await renderCard("801", "ru", overlapCampaign.what_happened);
+  expect(within(r1.card).getByText(t("problems.queue.sourceCount", { address: "10.0.0.140", count: "140" }))).toBeTruthy();
+  expect(within(r1.card).getByText(t("problems.queue.sourceCount", { address: "10.0.0.1", count: "40" }))).toBeTruthy();
+  r1.unmount();
+
+  const r2 = await renderCard("802", "en", proseAccountsCampaign.what_happened);
+  const accText = within(r2.card).getByText(t("problems.queue.accounts"), { selector: "dt" }).nextElementSibling?.textContent ?? "";
+  for (const name of ["sev", "addr", "temp", "sign", "multi"]) expect(accText).toContain(name);
+  r2.unmount();
+
+  const r3 = await renderCard("803", "ru", bruteThreshold.what_happened);
+  const obsLabels = within(r3.card).getAllByText(t("problems.queue.observations"), { selector: "dt" });
+  expect(obsLabels).toHaveLength(1);
+  const obsText = obsLabels[0].nextElementSibling?.textContent ?? "";
+  expect(obsText).toContain("64");
+  expect(obsText).toContain(t("problems.queue.duration", { time: t("problems.queue.minutes", { m: 5 }) }));
+  expect(within(r3.card).queryByText(t("problems.queue.first"), { selector: "dt" })).toBeNull();
+  expect(within(r3.card).queryByText(t("problems.queue.latest"), { selector: "dt" })).toBeNull();
+  r3.unmount();
+
+  const r4 = await renderCard("804", "en", nonAttackAdm.what_happened);
+  expect(within(r4.card).getByText(t("problems.queue.object"), { selector: "dt" }).nextElementSibling?.textContent).toBe("adm");
+  r4.unmount();
+
+  const r5 = await renderCard("805", "en", nonAttackDc.what_happened);
+  expect(within(r5.card).getByText(t("problems.queue.object"), { selector: "dt" }).nextElementSibling?.textContent).toBe("dc1");
+  r5.unmount();
+
+  const r6 = await renderCard("806", "en", nonAttackExact.what_happened);
+  expect(r6.card.querySelectorAll("dt")).toHaveLength(0);
+  r6.unmount();
 });
 
 it("T79+T78: decides collapsed ×4 cohort from new full-page ProblemPanel with group=1", async () => {

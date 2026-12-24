@@ -1419,8 +1419,12 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
   const firstAt = row.attack?.first || row.first;
   const first = timeLabel(firstAt, zone, true);
   const last = timeLabel(row.attack?.last || row.last, zone, true);
+  const elapsed = duration(row);
   const observations = row.attack && passwordAttackSummary({ ...row.attack, first: firstAt }, firstAt, row.last,
     { showAddressCount: false, omitUnknown: true });
+  const attackSummary = observations
+    ? (elapsed !== EMPTY_VALUE && !observations.includes(elapsed) ? `${observations} · ${elapsed}` : observations)
+    : (elapsed !== EMPTY_VALUE ? elapsed : "");
   const sourceLabel = (address: string) => {
     const count = row.sourceCounts.get(address);
     const label = count == null ? address : t("problems.queue.sourceCount", { address, count: formatNumber(count) });
@@ -1440,19 +1444,21 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
   </>;
   const description = row.description && row.description !== row.title ? formatDescription(row.description, zone) : "";
   const mentioned = `${description}\n${row.cardTitle}`.toLowerCase();
-  const hasUnmentioned = (values: string[]) => values.some((value) => value && !mentioned.includes(value.toLowerCase()));
-  const showAccountsOrObject = !description || (row.isAttack
-    ? hasUnmentioned(row.accounts) || (row.accountCount != null && row.accountCount > row.accounts.length)
-    : hasUnmentioned(row.objects));
-  const showSourcesOrActor = !description || (row.isAttack
-    ? hasUnmentioned(row.actors)
-      || (row.addressCount != null && row.addressCount > row.actors.length)
-      || row.actors.some((address) => {
-        const count = row.sourceCounts.get(address);
-        return count != null && !mentioned.includes(formatNumber(count).toLowerCase());
-      })
-    : hasUnmentioned(row.actors));
+  const mentionsWholeValue = (value: string) => {
+    const trimmed = value.trim().toLowerCase();
+    if (!trimmed) return true;
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![\\p{L}\\p{N}_-])(?<![\\p{L}\\p{N}]\\.)${escaped}(?![\\p{L}\\p{N}_-])(?!\\.[\\p{L}\\p{N}])`, "u").test(mentioned);
+  };
+  const hasUnmentioned = (values: string[]) => values.some((value) => value.trim() && !mentionsWholeValue(value));
+  const showAccountsOrObject = row.isAttack
+    ? row.accounts.length > 0 || (row.accountCount ?? 0) > 0
+    : !description || hasUnmentioned(row.objects);
+  const showSourcesOrActor = row.isAttack
+    ? row.actors.length > 0 || (row.addressCount ?? 0) > 0
+    : !description || hasUnmentioned(row.actors);
   const showRelated = row.related.length > 0 && (!description || hasUnmentioned(row.related));
+  const summaryValue = row.isAttack ? attackSummary : observations;
   const facts = [
     ...(showAccountsOrObject ? [{ label: t(row.isAttack ? "problems.queue.accounts" : "problems.queue.object"),
       value: row.isAttack ? cardValues(row, row.accounts, row.accountCount) : cardValues(row, row.objects) }] : []),
@@ -1462,8 +1468,10 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
     ...(!description ? [
       { label: t("problems.queue.first"), value: first },
       { label: t("problems.queue.latest"), value: last },
-      ...(observations ? [{ label: t("problems.queue.observations"), value: observations }] : []),
     ] : []),
+    ...((row.isAttack || !description) && summaryValue
+      ? [{ label: t("problems.queue.observations"), value: summaryValue }]
+      : []),
   ];
   const hasWhat = Boolean(description || row.isAttack || row.objects.length || row.actors.length || row.related.length);
   const actions = [
