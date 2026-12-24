@@ -559,6 +559,8 @@ export const en: Record<MessageKey, string> = {
   "problems.queue.repeatsFailed": "Could not load repeat problems",
   "problems.queue.usersFailed": "Could not load assignees",
   "problems.queue.saveFailed": "Could not save the problem decision",
+  "problems.queue.saveFailedAtomic": "Could not save the decision — nothing was changed.",
+  "problems.queue.cohortChanged": "Collapsed group members changed — refresh the list and try again. Nothing was changed.",
   "operations.disk.title": "Disks",
   "operations.disk.used": "Used by SLI",
   "operations.disk.free": "Free",
