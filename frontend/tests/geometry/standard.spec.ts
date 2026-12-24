@@ -980,7 +980,7 @@ for (const locale of ['ru', 'en']) {
       await page.setViewportSize({ width, height: width === 1440 ? 900 : 1080 });
       const { unexpected } = await installStandardFixtures(page, 0, 1, { locale, theme: 'dark' });
       const russian = locale === 'ru';
-      const title = 'DNS';
+      const title = russian ? 'Регистрация контроллера в DNS' : 'Controller registration in DNS';
       const host = 'dc01.example.test';
       const value = russian ? 'Нет записи в DNS' : 'Not in DNS';
       const condition = russian ? 'Контроллер зарегистрирован в DNS' : 'Controller is registered in DNS';
