@@ -78,7 +78,7 @@ public sealed class AdminGroupLogAuditTests
         foreach (string language in new[] {"ru","en"}) {
             bool en = language=="en";
             string title = id is 4728 or 4732 or 4756 ? en ? "An account was added to an administrators group" : "Учётную запись добавили в группу администраторов"
-                : id==4719 ? en ? "Auditing was turned off on a computer" : "На компьютере отключили аудит" : en ? "Security log cleared" : "Журнал безопасности очищен";
+                : id==4719 ? en ? "Auditing of Logon was turned off" : "Аудит «Вход» отключён" : en ? "Security log cleared" : "Журнал безопасности очищен";
             string what = id is 4728 or 4732 or 4756 ? en ? $"example.test\\admin added member to Domain Admins at {At}." : $"example.test\\admin добавил member в группу Domain Admins в {At}."
                 : id==4719 ? en ? $"example.test\\admin turned off auditing of Logon on dc.example.test at {At}." : $"example.test\\admin отключил аудит «Вход» на dc.example.test в {At}."
                 : en ? $"example.test\\admin cleared the security log on dc.example.test at {At}." : $"example.test\\admin очистил журнал безопасности на dc.example.test в {At}.";
