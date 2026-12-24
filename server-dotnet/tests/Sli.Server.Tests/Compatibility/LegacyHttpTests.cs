@@ -58,9 +58,11 @@ public sealed class LegacyHttpTests
     {
         public int Calls;
         public Exception? Error;
+        public JsonObject? Override;
         public Task<JsonObject> ReadAsync(string path, LegacyQuery query, CancellationToken ct)
         {
             Calls++; if (Error is {} error) throw error;
+            if (Override is {} custom) return Task.FromResult((JsonObject)custom.DeepClone());
             return Task.FromResult(new JsonObject { ["route"] = path, ["filters"] = query.Filters.DeepClone(), ["items"] = new JsonArray(), ["run"] = null, ["matched_total"] = 0, ["returned_count"] = 0, ["truncated"] = false,
                 ["model"] = "gpt-5.5", ["prompt_text"] = "<script>fixture</script>", ["response_schema"] = AiPreviewRedaction.Resource["schema"]!.DeepClone() });
         }
@@ -194,5 +196,74 @@ public sealed class LegacyHttpTests
         reader.Error = null;
         using var next = await client.GetAsync("/reports/security-events-monitor.csv", TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.OK, next.StatusCode); Assert.Equal(2, reader.Calls);
+    }
+
+    [Theory]
+    [InlineData("en", "Record type", "No", "Event")]
+    [InlineData("ru", "Тип записи", "Нет", "Событие")]
+    public async Task Legacy_csv_quotes_semicolons_neutralizes_formulas_localizes_time_and_headers(string lang, string header, string no, string eventType)
+    {
+        var reader = new Reader
+        {
+            Override = new JsonObject
+            {
+                ["generated_at_utc"] = "2026-09-01T10:00:00Z",
+                ["matched_total"] = 1,
+                ["returned_count"] = 1,
+                ["truncated"] = false,
+                ["filters"] = new JsonObject { ["q"] = "host;=1+1;end" },
+                ["items"] = new JsonArray(new JsonObject
+                {
+                    ["time_created_utc"] = "2026-09-01T10:00:00Z",
+                    ["group_label"] = "Logon",
+                    ["event_id"] = 4624,
+                    ["account"] = "alice",
+                    ["actor"] = "operator",
+                    ["target_principal"] = "target",
+                    ["source"] = "192.0.2.1",
+                    ["server"] = "host;=1+1;end",
+                    ["severity"] = "low",
+                    ["event_record_id"] = 77
+                })
+            }
+        };
+        using var host = await Host(reader); using var client = host.GetTestClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/reports/security-events-monitor.csv?tz=Asia%2FBangkok");
+        request.Headers.Add("Accept-Language", lang);
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        string csv = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        Assert.StartsWith(header + ";", csv);
+        Assert.Contains("01.09.2026 17:00:00", csv);
+        Assert.DoesNotContain("2026-09-01T10:00:00Z", csv);
+        Assert.Contains("\"host;=1+1;end\"", csv);
+        Assert.Contains($";{no};", csv);
+        Assert.Contains($"{eventType};", csv);
+        string[] lines = csv.TrimEnd('\r', '\n').Split("\r\n");
+        Assert.Equal(3, lines.Length);
+        Assert.Equal(16, SplitSemicolonCsv(lines[0]).Count);
+        Assert.Equal(16, SplitSemicolonCsv(lines[2]).Count);
+    }
+
+    private static List<string> SplitSemicolonCsv(string line)
+    {
+        var cells = new List<string>();
+        var current = new System.Text.StringBuilder();
+        bool quoted = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            char ch = line[i];
+            if (quoted)
+            {
+                if (ch == '"' && i + 1 < line.Length && line[i + 1] == '"') { current.Append('"'); i++; }
+                else if (ch == '"') quoted = false;
+                else current.Append(ch);
+            }
+            else if (ch == '"') quoted = true;
+            else if (ch == ';') { cells.Add(current.ToString()); current.Clear(); }
+            else current.Append(ch);
+        }
+        cells.Add(current.ToString());
+        return cells;
     }
 }

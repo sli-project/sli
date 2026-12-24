@@ -13,6 +13,7 @@ it.each(['ru', 'en'] as const)('resolves rule labels without rewriting identity 
     ['semantic.security.audit_controls_changed', 'audit_controls_changed'],
     ['semantic.security.privileged_group_member_added', 'privileged_group_member_added'],
     ['semantic.security.scheduled_task_created', 'scheduled_task_created'],
+    ['semantic.qw.workstation-local-admin', 'workstation_local_admin'],
     ['semantic.synthetic-one', 'unknown'],
     ['semantic.synthetic-two', 'unknown'],
   ] as const;

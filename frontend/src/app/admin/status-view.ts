@@ -148,6 +148,7 @@ const detectionNames: Record<string, MessageKey> = {
   "qw.asrep-roasting": "security.problems.presentation.asrep_title",
   "qw.dcsync": "security.problems.presentation.dcsync_title",
   "qw.new-account-admin": "security.problems.presentation.new_admin_title",
+  "qw.workstation-local-admin": "security.problems.presentation.qw.workstation-local-admin.title",
   "qw.privileged-group-addition": "security.problems.presentation.privilege_title",
 };
 

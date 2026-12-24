@@ -55,7 +55,7 @@ internal static class ReportFixture
         public string ReportKey { get; init; } = Key;
         public JsonObject Options = new();
         public Task<JsonObject> OptionsAsync(ReportDefinition definition, AccessDecision access, CancellationToken ct) => Task.FromResult(Options);
-        public string Csv = "ID,Private\r\n1,private-value\r\n";
+        public string Csv = "ID;Private\r\n1;private-value\r\n";
         public bool Handles(string key) => key == ReportKey;
         public int Calls; public ReportQueryContext? Last; public string? Row;
         public Func<ReportQueryContext,JsonObject>? Query;

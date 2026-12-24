@@ -6,9 +6,9 @@ import { Button } from "./Primitives";
 export type SearchOption = { value: string; label: string; important?: boolean };
 
 /** One searchable control with removable selections and bounded suggestions. */
-export function SearchMultiSelect({ label, options, values, onChange, onSearchChange, disabled, showSelections = true }: {
+export function SearchMultiSelect({ label, options, values, onChange, onSearchChange, disabled, showSelections = true, emptyMessage }: {
   label: string; options: SearchOption[]; values: string[]; onChange: (values: string[]) => void;
-  onSearchChange?: (search: string) => void; disabled?: boolean; showSelections?: boolean;
+  onSearchChange?: (search: string) => void; disabled?: boolean; showSelections?: boolean; emptyMessage?: string;
 }) {
   const [search, setSearch] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -38,7 +38,7 @@ export function SearchMultiSelect({ label, options, values, onChange, onSearchCh
       <Label>{label}</Label>
       <Input type="search" placeholder={t("filters.search")} autoFocus={!showSelections}/>
       <Popover className="sli-ds-suggestions" isNonModal>
-        <ListBox className="sli-ds-suggestions__list" renderEmptyState={() => t("filters.no_matches")}>
+        <ListBox className="sli-ds-suggestions__list" renderEmptyState={() => emptyMessage ?? t("filters.no_matches")}>
           {(option: SearchOption) => <ListBoxItem id={option.value} textValue={option.label} className="sli-ds-suggestions__item">
             {option.important ? <span aria-label={t("filters.important")}>★ </span> : null}{option.label}
           </ListBoxItem>}

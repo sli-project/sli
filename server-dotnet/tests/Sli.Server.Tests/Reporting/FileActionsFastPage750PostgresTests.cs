@@ -25,11 +25,11 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     }
 
     [Fact]
-    public async Task Migration_750_applies_from_723_rolls_back_and_reapplies()
+    public async Task Migration_750_applies_from_724_rolls_back_and_reapplies()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 723);
+        await fixture.StartAsync(ct, throughVersion: 724);
         await using var owner = await fixture.Pg.OpenAsync(ct);
 
         await fixture.Pg.ApplyFileAsync(MigrationPath(750), null, ct);
@@ -64,7 +64,7 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 723);
+        await fixture.StartAsync(ct, throughVersion: 724);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
@@ -145,7 +145,7 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 723);
+        await fixture.StartAsync(ct, throughVersion: 724);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
@@ -335,7 +335,7 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 723);
+        await fixture.StartAsync(ct, throughVersion: 724);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
@@ -501,7 +501,7 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 723);
+        await fixture.StartAsync(ct, throughVersion: 724);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
@@ -620,7 +620,7 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 723);
+        await fixture.StartAsync(ct, throughVersion: 724);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
@@ -690,7 +690,7 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 723);
+        await fixture.StartAsync(ct, throughVersion: 724);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;

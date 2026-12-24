@@ -159,8 +159,24 @@ public sealed partial class SecurityEventReportingTests
         Equal("""{"state":"partial","reason":"archive_unavailable"}""",Item(page,1)["archive_fields"]);
         Equal("""{"state":"observed","kind":"member_added"}""",Item(page,2)["change"]);
         Equal("""{"state":"observed","kind":"group_created"}""",Item(page,3)["change"]);
-        var csv = AdSecurity.Csv(page); Assert.Contains("caller_computer,change_state,change_kind",csv); Assert.Contains("'=CLIENT",csv);
-        Assert.Contains("# category_coverage=",csv); Assert.Contains("account_lock",csv);
+        var csv = AdSecurity.Csv(page, timezone: "Asia/Novosibirsk"); Assert.Contains("Компьютер-инициатор;Состояние изменения;Тип изменения",csv); Assert.Contains("'=CLIENT",csv);
+        Assert.DoesNotContain("# category_coverage=",csv);
+        Assert.DoesNotContain(";observed;", csv);
+        Assert.DoesNotContain(";directory_attribute;", csv);
+        Assert.Contains("Покрытие категорий", csv);
+        Assert.Contains("обработка не завершена", csv);
+
+        var enCsv = AdSecurity.Csv(page, timezone: "UTC", english: true);
+        Assert.StartsWith("Event ID;Code;Category;", enCsv);
+        Assert.Contains("processing unfinished", enCsv);
+
+        var emptyPartial = new JsonObject {
+            ["items"] = new JsonArray(), ["has_more"] = false, ["state"] = "partial",
+            ["category_coverage"] = O("""{"account_lock":{"state":"processing_unfinished"}}""")
+        };
+        var emptyPartialCsv = AdSecurity.Csv(emptyPartial, timezone: "UTC");
+        Assert.Contains("Частично", emptyPartialCsv);
+        Assert.Contains("обработка не завершена", emptyPartialCsv);
     }
 
     [Fact]

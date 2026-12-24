@@ -205,7 +205,7 @@ public sealed class GpoEndpointTests
         var declaration = Metadata["declaration"];
         var view = declaration.Rows("views").Single(view => view.Text("key") == "gpos");
         var columns = (view["columns"] ?? declaration?["columns"]).Rows().ToArray();
-        Assert.Equal(expected.ToString(), csv[1].Split(',')[System.Array.FindIndex(columns, column => column.Text("path") == "setting_count")]);
+        Assert.Equal(expected.ToString(), csv[1].Split(';')[System.Array.FindIndex(columns, column => column.Text("path") == "setting_count")]);
     }
     [Fact] public async Task Unsupported_scope_never_becomes_all_domains()
     {
@@ -415,4 +415,22 @@ public sealed class GpoEndpointTests
         var store=new GpoReportTests.Store();using var host=await Host(store);using var client=host.GetTestClient();client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en");
         using var response=await client.GetAsync(Prefix+"/data?view=all",TestContext.Current.CancellationToken);var body=JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
         Assert.Equal("reports.state."+body.Text("state"),body["state_message"].Text("code"));Assert.Equal(Metadata["messages"]!["en"]![body["state_message"].Text("code")]!.ToJsonString(),body["state_message"]!.ToJsonString());
-    }}
+    }
+
+    [Fact]
+    public async Task Filtering_csv_export_uses_english_column_headers_when_requested()
+    {
+        var store = new GpoReportTests.Store();
+        using var host = await Host(store);
+        using var client = host.GetTestClient();
+        client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en");
+        using var response = await client.GetAsync(Prefix + "/export.csv?tab=filtering", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        string body = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        string header = body.Split("\r\n", 2)[0];
+        Assert.Contains("Policy", header);
+        Assert.Contains("Effective principal", header);
+        Assert.Contains("Type", header);
+        Assert.DoesNotContain("Политика", header);
+    }
+}

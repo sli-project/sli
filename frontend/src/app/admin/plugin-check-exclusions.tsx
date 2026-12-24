@@ -79,9 +79,11 @@ export function PluginCheckExclusions({ label, value, disabled, fileAudit, maxIt
       {selected.length > visibleLimit ? <span>{t("pluginPage.checks.more", { count: selected.length - visibleLimit })}</span> : null}
       <Button aria-expanded={open && !disabled} disabled={disabled || selected.length >= maxItems}
         onClick={() => { setOpen(!open); setSearch(""); setNeedle(""); }}>{t("pluginPage.checks.addAccount")}</Button>
+      {selected.length >= maxItems ? <span className="sli-ds-muted">{t("pluginPage.checks.limitReached", { max: maxItems })}</span> : null}
     </div>
     {open && !disabled && selected.length < maxItems ? <SearchMultiSelect label={t("pluginPage.checks.searchAccounts")}
       values={selected} showSelections={false}
+      emptyMessage={needle.length < 2 ? t("pluginPage.checks.typeToSearch") : (directory.isFetching || file.isFetching) ? t("state.loading") : t("filters.no_matches")}
       options={[...labels].map(([value, label]) => ({ value, label }))}
       onSearchChange={setSearch} onChange={next => {
         const sid = next.at(-1);

@@ -125,6 +125,7 @@ public sealed partial class InstallationService
         ("sli.file-audit", "file-audit.out-of-hours" or "file-audit.acl-review" or "file-audit.direct-user-rights"
             or "file-audit.disabled-account-rights" or "file-audit.mass-read") => null,
         ("sli.ad", "password_age" or "inactivity" or "distributed_password_spray") => null,
+        ("sli.workstations", "C02") => new("semantic.qw.workstation-local-admin"),
         ("sli.workstations", "C07") or ("sli.remote-access", "qw.nps-denials") => null,
         _ => requireKnown ? throw new ArgumentOutOfRangeException(nameof(rule)) : null
     };
