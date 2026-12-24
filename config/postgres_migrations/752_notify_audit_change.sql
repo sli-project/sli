@@ -74,7 +74,7 @@ returns table(event_id bigint,event_at timestamptz,reason text,domain_id bigint)
 language sql stable security definer set search_path=pg_catalog,pg_temp as $$
     with subject as materialized (
         select f.id as finding_id,s.strict_keys_json as strict,pin.policy_id,pin.policy_version,pin.action_kind,
-               pin.evidence_type,pin.definition_sha256,job.canonical_action_id
+               pin.evidence_type,pin.definition_sha256,job.canonical_action_id,admission.updated_at as switched_on_at
         from public.semantic_risk_evaluation_jobs job
         join public.canonical_policies752 pin on pin.policy_id=job.policy_id and pin.policy_version=job.policy_version
         join public.semantic_risk_policies policy on policy.policy_id=pin.policy_id
@@ -149,7 +149,7 @@ language sql stable security definer set search_path=pg_catalog,pg_temp as $$
                       nullif(btrim(native.data->>'TaskNamePath',E' \t\r\n'),''))
               else false end
     ), complete as materialized (
-        select subject.finding_id,subject.canonical_action_id,(select min(p.domain_id) from proven p) as domain_id
+        select subject.finding_id,subject.canonical_action_id,subject.switched_on_at,(select min(p.domain_id) from proven p) as domain_id
         from subject
         where exists(select 1 from proven p where p.canonical_action_id=subject.canonical_action_id)
           and (select count(distinct p.domain_id) from proven p)=1
@@ -166,7 +166,8 @@ language sql stable security definer set search_path=pg_catalog,pg_temp as $$
                   or c.policy_sha256<>subject.definition_sha256))
     )
     select t.event_id,t.time_created_utc,
-           case when origin.module_id='sli.windows.ad-dc' and exists(
+           -- What happened before the check was switched on is shown, not sent.
+           case when origin.module_id='sli.windows.ad-dc' and t.time_created_utc>=complete.switched_on_at and exists(
                     select 1 from public.semantic_processing_outbox normal
                     where normal.source_event_id=t.event_id and normal.job_kind='normalize_event'
                       and normal.status='completed' and normal.processor_version=t.normalizer_version)
@@ -199,8 +200,8 @@ grant execute on function public.notification_canonical_domain752(uuid,uuid,bigi
 
 -- One operation is the 723 chain (gaps of at most 15 seconds) of audit records
 -- of one server, across the weakening check and the audit change problem. Each
--- recipient gets one message per channel: a sent one stays, otherwise the
--- weakening check wins.
+-- recipient gets one message per channel: a sent one stays, otherwise an
+-- immediate one goes before a digest, and then the weakening check wins.
 create function public.audit_dedupe752(fid bigint,stamp timestamptz) returns void
 language plpgsql set search_path=pg_catalog,pg_temp as $$
 declare server text; peers bigint[]; lo timestamptz:=stamp; hi timestamptz:=stamp; edge timestamptz; moved boolean;
@@ -251,9 +252,10 @@ begin
             partition by i.channel,case when i.channel in ('syslog','webhook') then 0 else i.recipient_user_id end,
                 case when i.rule_stage in ('reminder','escalation') then i.rule_stage else 'initial' end
             order by case when i.state in ('accepted','sending','delivery_unknown') then 0
-                          when i.state in ('pending','retry') and f.rule_code='semantic.qw.audit-disabled' then 1
-                          when i.state in ('pending','retry') then 2
-                          else 3 end,i.created_at,i.id) as position
+                          when i.state in ('pending','retry') then 1
+                          else 2 end,
+                i.rule_stage is not distinct from 'digest',
+                f.rule_code<>'semantic.qw.audit-disabled',i.created_at,i.id) as position
         from intents i join public.findings f on f.id=i.finding_id
     ), duplicates as (select id from ranked where position>1),
     parked as (delete from public.notification_deferred560 where id in(select id from duplicates))

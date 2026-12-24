@@ -24,6 +24,8 @@ public sealed class CanonicalProblemNotificationPostgresTests
     internal static async Task PolicyAsync(NpgsqlConnection owner, string id, CancellationToken ct,
         bool enabled = true, string rationale = "Bounded Stage-8 L1 SHADOW policy match")
     {
+        // The scenes use changes of the last minutes: the check was switched on a day earlier.
+        string switched = DateTimeOffset.UtcNow.AddDays(-1).ToString("O");
         var (action, scenario, roles, title, explanation, points) = id switch
         {
             "l1-audit-policy-changed" => ("audit.policy.changed", "security.audit_controls_changed",
@@ -53,8 +55,8 @@ public sealed class CanonicalProblemNotificationPostgresTests
             select policy_id,policy_version,source_kind,'{action}',definition_sha256 from semantic_risk_policies
             where policy_id='{id}' and policy_version=2;
             update semantic_risk_policies set lifecycle_status='shadow' where policy_id='{id}' and policy_version=2;
-            insert into semantic_policy_admission(policy_id,policy_version,enabled,updated_by)
-            values('{id}',2,{(enabled ? "true" : "false")},'fixture');
+            insert into semantic_policy_admission(policy_id,policy_version,enabled,updated_by,updated_at)
+            values('{id}',2,{(enabled ? "true" : "false")},'fixture','{switched}');
             """, owner);
         insert.Parameters.AddWithValue("doc", definition.ToJsonString());
         insert.Parameters.AddWithValue("hash", Convert.FromHexString(SemanticJson.Hash(definition)));
@@ -147,12 +149,12 @@ public sealed class CanonicalProblemNotificationPostgresTests
         }
     }
 
-    private static Task<JsonObject> Rules(SqlPostgresFixture fixture, string action = "", JsonObject? body = null) =>
+    internal static Task<JsonObject> Rules(SqlPostgresFixture fixture, string action = "", JsonObject? body = null) =>
         new NotificationAdministrationRepository(new Factory(fixture), new NotificationRecipientsStub()).RulesAsync(
             new Principal("session", 1, "admin", "platform-owner"), action, body?.DeepClone().AsObject(),
             ProblemLifecycleTests.Access("security.queue"), true, "en", TestContext.Current.CancellationToken);
 
-    private static JsonObject Rule(string name, string channel, params string[] kinds) => new()
+    internal static JsonObject Rule(string name, string channel, params string[] kinds) => new()
     {
         ["name"] = name, ["enabled"] = true, ["object_kind"] = "semantic_finding", ["minimum_severity"] = "low",
         ["kinds"] = new JsonArray(kinds.Select(x => (JsonNode?)x).ToArray()),
@@ -267,13 +269,85 @@ public sealed class CanonicalProblemNotificationPostgresTests
         Assert.Equal(0, await scene.Messages(ct));
         Assert.Equal(variant == "disabled" ? 0 : 1, await scene.Count("select count(*) from findings", ct));
         if (variant != "disabled") return;
-        // Enabling the installed policy is enough for the next change.
-        await PostCollectionPostgres.Sql(scene.Owner, "update semantic_policy_admission set enabled=true", ct);
+        // Switched on after the change: it is published, only the next one is sent.
+        await PostCollectionPostgres.Sql(scene.Owner,
+            $"update semantic_policy_admission set enabled=true,updated_at='{scene.At.AddSeconds(30):O}'", ct);
+        await scene.Publish(ct);
+        Assert.Equal(1, await scene.Count("select count(*) from findings", ct));
+        Assert.Equal(0, await scene.Messages(ct));
         await scene.Audit(scene.At.AddSeconds(60), ct, 1);
         await scene.Publish(ct);
-        // The change collected while the policy was off is published now too.
+        Assert.Equal(1, await scene.Messages(ct));
+    }
+
+    [Fact]
+    public async Task Saving_the_same_value_keeps_the_time_of_switching_on()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var scene = await Scene.StartAsync(ct);
+        await PolicyAsync(scene.Owner, "l1-audit-policy-changed", ct, enabled: false);
+        await Rules(scene.Fixture, "", Rule("All", "telegram"));
+        await Switch(scene, true, ct);
+        await scene.Audit(DateTimeOffset.UtcNow, ct);
+        await Switch(scene, true, ct);
+        await scene.Publish(ct);
+        Assert.Equal(1, await scene.Messages(ct));
+
+        // Past the 15 seconds that would join the next change to the sent one.
+        await Task.Delay(TimeSpan.FromSeconds(16), ct);
+        await Switch(scene, false, ct);
+        await scene.Audit(DateTimeOffset.UtcNow, ct, 1);
+        await Switch(scene, true, ct);
+        await scene.Publish(ct);
+        Assert.Equal(1, await scene.Messages(ct));
+        await scene.Audit(DateTimeOffset.UtcNow, ct, 2);
+        await scene.Publish(ct);
         Assert.Equal(2, await scene.Messages(ct));
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Upgrade_sends_nothing_about_earlier_changes(bool switchedOnBefore)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var scene = await Scene.StartAsync(ct, throughVersion: 751);
+        await PolicyAsync(scene.Owner, "l1-audit-policy-changed", ct, enabled: switchedOnBefore);
+        await Rules(scene.Fixture, "", Rule("All", "telegram"));
+        await scene.Audit(scene.At.AddHours(-20), ct);
+        await scene.Audit(scene.At, ct, 1);
+        await scene.Audit(scene.At.AddSeconds(60), ct, 2);
+        await scene.Publish(ct);
+        // Collected before the upgrade and not processed yet.
+        await scene.Audit(scene.At.AddSeconds(120), ct, 3);
+        const string rows = """
+            select (select count(*) from notification_outbox)+(select count(*) from notification_deferred560)
+            """;
+        Assert.Equal(0, await scene.Count(rows, ct));
+
+        await scene.Fixture.Pg.ApplyFileAsync(MigrationDirectory.Read(752).First(m => m.Version == 752).Path, null, ct);
+        await scene.Publish(ct);
+        if (!switchedOnBefore)
+        {
+            Assert.Equal(0, await scene.Count(rows, ct));
+            await Switch(scene, true, ct);
+            await scene.Publish(ct);
+        }
+        await scene.Publish(ct);
+        Assert.True(await scene.Count("select count(*) from findings", ct) > 0);
+        Assert.Equal(0, await scene.Messages(ct));
+        Assert.Equal(0, await scene.Count("select count(*) from notification_deferred560", ct));
+        await scene.Audit(DateTimeOffset.UtcNow, ct, 4);
+        await scene.Publish(ct);
+        Assert.Equal(1, await scene.Messages(ct));
+    }
+
+    private static Task Switch(Scene scene, bool enabled, CancellationToken ct) =>
+        new SemanticGovernance(new SemanticDatabase(new Factory(scene.Fixture))).ChangeAsync(new JsonObject
+        {
+            ["action"] = "policy_admission", ["policy_id"] = "l1-audit-policy-changed", ["policy_version"] = 2,
+            ["enabled"] = enabled, ["reason"] = "fixture decision"
+        }, new Principal("session", 1, "admin", "platform-owner"), "192.0.2.1", ct);
 
     [Theory]
     [InlineData("delete from finding_event_copies337")]
@@ -328,10 +402,52 @@ public sealed class CanonicalProblemNotificationPostgresTests
         await scene.Publish(ct);
         Assert.Equal(1, await scene.Messages(ct));
 
+        // Three queued messages of the new kind (waiting, being sent, deferred) and one of another kind.
+        await scene.Audit(scene.At.AddSeconds(80), ct, 4);
+        await scene.Audit(scene.At.AddSeconds(100), ct, 5);
+        await scene.Publish(ct);
+        Assert.Equal(3, await scene.Messages(ct));
+        await LeaseAsync(scene, ct);
+        await PostCollectionPostgres.Sql(scene.Owner, """
+            with moved as (delete from notification_outbox where id=(
+                select id from notification_outbox where state='pending' order by evidence_at desc limit 1) returning *)
+            insert into notification_deferred560(id,object_kind,object_id,recipient_user_id,channel,change_key,created_at,row_json)
+            select id,object_kind,object_id,recipient_user_id,channel,change_key,created_at,to_jsonb(moved) from moved;
+            insert into notification_outbox
+            select (jsonb_populate_record(null::notification_outbox,to_jsonb(j)||jsonb_build_object(
+                'id',gen_random_uuid(),'object_id',gen_random_uuid(),'object_kind','test_problem',
+                'publication_scenario_id',null,'change_key','initial','evidence_at',j.evidence_at+interval '1 day'))).*
+            from notification_outbox j where j.state='pending' limit 1
+            """, ct);
+
         await scene.Fixture.Pg.ApplyFileAsync(Path.ChangeExtension(path, ".rollback.sql"), null, ct);
+        const string queued = """
+            select (select count(*) from notification_outbox
+                    where object_kind='semantic_finding' and state in ('pending','retry','sending'))
+                 + (select count(*) from notification_deferred560)
+            """;
+        Assert.Equal(0, await scene.Count(queued, ct));
+        Assert.Equal(1, await scene.Count(
+            "select count(*) from notification_outbox where object_kind='test_problem' and state='pending'", ct));
         await scene.Audit(scene.At.AddSeconds(120), ct, 2);
         await scene.Publish(ct);
-        Assert.Equal(1, await scene.Count("select count(*) from notification_outbox", ct));
+        Assert.Equal(0, await scene.Count(queued, ct));
+
+        // A server that does not find the domain check refuses such a message.
+        await PostCollectionPostgres.Sql(scene.Owner,
+            "update notification_outbox set state='pending' where object_kind='semantic_finding'", ct);
+        var job = await LeaseAsync(scene, ct);
+        await using (var delivery = new NotificationDatabase(scene.Fixture.Dsn("sli_notification_login")))
+        {
+            await using var sender = await delivery.OpenAsync(ct);
+            await using var tx = await sender.BeginTransactionAsync(ct);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => NotificationAlert.FormatAsync(sender, tx, job,
+                "https://sli.example.test", ProblemLifecycleTests.Access("security.queue"), null, ct));
+        }
+        await PostCollectionPostgres.Sql(scene.Owner, """
+            update notification_outbox set state='cancelled',lease_token=null,lease_until=null
+            where object_kind='semantic_finding'
+            """, ct);
         await scene.Fixture.Pg.ApplyFileAsync(path, null, ct);
         await scene.Audit(scene.At.AddSeconds(180), ct, 3);
         await scene.Publish(ct);

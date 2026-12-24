@@ -267,6 +267,8 @@ public sealed class AuditChangePostgresTests
     [InlineData(true, false, false, "delivery_unknown")]
     [InlineData(true, false, false, "retry")]
     [InlineData(true, false, false, "deferred")]
+    [InlineData(true, false, false, "digest")]
+    [InlineData(false, false, false, "digest")]
     public async Task Mixed_flags_still_disable_and_a_separate_enable_is_not_hidden(bool canonicalFirst, bool reset = false, bool rollback = false,
         string canonicalState = "pending")
     {
@@ -321,10 +323,24 @@ public sealed class AuditChangePostgresTests
                     : i == 0 ? enabledAt : at.AddSeconds(i));
             await ShortEventAdmissionPostgresTests.WriteAsync(fixture, input, ct);
         }
-        await PostCollectionPostgres.Sql(owner, """
-            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
-            values(gen_random_uuid(),1,1,'telegram',true)
-            """, ct);
+        if (canonicalState != "digest")
+            await PostCollectionPostgres.Sql(owner, """
+                insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'telegram',true)
+                """, ct);
+        else
+        {
+            // Today is a day off, so the rule for the weakening waits for the morning digest.
+            await PostCollectionPostgres.Sql(owner, $$"""
+                insert into platform_settings(key,value,updated_by) values('security.working_time',
+                    '{"timezone":"UTC","weekdays":[0,1,2,3,4,5,6],"start":"00:00","end":"23:59","excluded_dates":["{{now.UtcDateTime:yyyy-MM-dd}}"],"exceptions":[]}','test')
+                """, ct);
+            await CanonicalProblemNotificationPostgresTests.Rules(fixture, "",
+                CanonicalProblemNotificationPostgresTests.Rule("Now", "telegram", "security.audit_controls_changed"));
+            var morning = CanonicalProblemNotificationPostgresTests.Rule("Morning", "telegram", "qw.audit-disabled");
+            morning["schedule"] = "working_hours";
+            await CanonicalProblemNotificationPostgresTests.Rules(fixture, "", morning);
+        }
         await using var runtime = PasswordProducerRuntime.Create(
             key => key == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
             _ => throw new InvalidOperationException());
@@ -344,7 +360,7 @@ public sealed class AuditChangePostgresTests
                 insert into notification_deferred560(id,object_kind,object_id,recipient_user_id,channel,change_key,created_at,row_json)
                 select id,object_kind,object_id,recipient_user_id,channel,change_key,created_at,to_jsonb(moved) from moved
                 """, ct);
-        else if (canonicalState != "pending")
+        else if (canonicalState is not ("pending" or "digest"))
             await PostCollectionPostgres.Sql(owner, $"update notification_outbox set state='{canonicalState}'" + (canonicalState switch
             {
                 "accepted" => ",result_code='accepted'",
@@ -401,7 +417,8 @@ public sealed class AuditChangePostgresTests
             where j.state<>'cancelled'
             """;
         Assert.Equal(new[] { "semantic.security.audit_controls_changed",
-            sent && !reset ? "semantic.security.audit_controls_changed" : "semantic.qw.audit-disabled" },
+            sent && !reset || canonicalState == "digest"
+                ? "semantic.security.audit_controls_changed" : "semantic.qw.audit-disabled" },
             Assert.IsType<string[]>(await query.ExecuteScalarAsync(ct)));
     }
 

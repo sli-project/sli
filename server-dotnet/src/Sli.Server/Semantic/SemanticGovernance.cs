@@ -82,7 +82,7 @@ public sealed class SemanticGovernance(ISemanticDatabase database)
             var stored = await PasswordPolicyLock.LockRowAsync(session, policy, version, ct);
             if (stored is null) throw new SemanticInputException("policy_not_found");
             if (enabled && stored.Text("lifecycle_status") is not ("shadow" or "enabled")) throw new SemanticInputException("policy_not_ready");
-            await session.QueryAsync("with changed as(insert into semantic_policy_admission(policy_id,policy_version,enabled,updated_by) values($1,$2,$3,$4) on conflict(policy_id,policy_version) do update set enabled=excluded.enabled,updated_by=excluded.updated_by,updated_at=now() returning policy_id) select * from changed", ct, policy, version, enabled, actor);
+            await session.QueryAsync("with changed as(insert into semantic_policy_admission(policy_id,policy_version,enabled,updated_by) values($1,$2,$3,$4) on conflict(policy_id,policy_version) do update set enabled=excluded.enabled,updated_by=excluded.updated_by,updated_at=case when semantic_policy_admission.enabled is distinct from excluded.enabled then now() else semantic_policy_admission.updated_at end returning policy_id) select * from changed", ct, policy, version, enabled, actor);
             auditAction = "semantic_policy_admission"; target = policy + ":" + version; details = new() { ["enabled"] = enabled, ["actor"] = actor, ["reason"] = reason };
         }
         await session.QueryAsync("with audit as(insert into access_audit_v4(actor_type,actor_id,action,subject_type,subject_id,target_type,target_key,reason,outcome,details_json,remote_address) values($1,$2,$3,null,null,'semantic_control',$4,$5,'ok',$6,$7) returning id) select * from audit", ct,

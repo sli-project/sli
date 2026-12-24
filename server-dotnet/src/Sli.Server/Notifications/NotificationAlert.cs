@@ -177,18 +177,16 @@ internal static class NotificationAlert
         {
             await using var installed = new NpgsqlCommand(
                 "select to_regprocedure('public.notification_canonical_domain752(uuid,uuid,bigint[])') is not null", db, tx);
-            if (await installed.ExecuteScalarAsync(ct) is true)
-            {
-                if (access is null) throw new UnauthorizedAccessException();
-                long[]? domains;
-                try { domains = access.Scope("security.queue").Domains(); }
-                catch (ProblemException error) { throw new UnauthorizedAccessException("notification_domain_denied", error); }
-                await using var domain = new NpgsqlCommand("select public.notification_canonical_domain752(@job,@lease,@domains)", db, tx);
-                domain.Parameters.AddWithValue("job", job.Id);
-                domain.Parameters.AddWithValue("lease", job.Lease);
-                domain.Parameters.AddWithValue("domains", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint, (object?)domains ?? DBNull.Value);
-                if (await domain.ExecuteScalarAsync(ct) is not true) throw new UnauthorizedAccessException();
-            }
+            // Without the 752 check the domain of these problems cannot be verified.
+            if (await installed.ExecuteScalarAsync(ct) is not true || access is null) throw new UnauthorizedAccessException();
+            long[]? domains;
+            try { domains = access.Scope("security.queue").Domains(); }
+            catch (ProblemException error) { throw new UnauthorizedAccessException("notification_domain_denied", error); }
+            await using var domain = new NpgsqlCommand("select public.notification_canonical_domain752(@job,@lease,@domains)", db, tx);
+            domain.Parameters.AddWithValue("job", job.Id);
+            domain.Parameters.AddWithValue("lease", job.Lease);
+            domain.Parameters.AddWithValue("domains", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint, (object?)domains ?? DBNull.Value);
+            if (await domain.ExecuteScalarAsync(ct) is not true) throw new UnauthorizedAccessException();
         }
         // Only names are added here: a problem without them goes with the general text, never blocked.
         if (rule == "semantic.qw.file-ransom" && access is not null)
