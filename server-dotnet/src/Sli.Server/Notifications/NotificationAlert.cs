@@ -147,10 +147,10 @@ internal static class NotificationAlert
         if (rule == "semantic.qw.dc-sacl-changed")
         {
             await using var present = new NpgsqlCommand(
-                "select to_regprocedure('public.notification_sacl753(uuid,uuid)') is not null", db, tx);
+                "select to_regprocedure('public.notification_sacl752(uuid,uuid)') is not null", db, tx);
             if (await present.ExecuteScalarAsync(ct) is true)
             {
-                await using var objects = new NpgsqlCommand("select public.notification_sacl753(@job,@lease)", db, tx);
+                await using var objects = new NpgsqlCommand("select public.notification_sacl752(@job,@lease)", db, tx);
                 objects.Parameters.AddWithValue("job", job.Id);
                 objects.Parameters.AddWithValue("lease", job.Lease);
                 if (await objects.ExecuteScalarAsync(ct) is string counted)

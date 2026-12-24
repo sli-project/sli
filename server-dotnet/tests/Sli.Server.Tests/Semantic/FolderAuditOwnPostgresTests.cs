@@ -167,6 +167,64 @@ public sealed class FolderAuditOwnPostgresTests
     }
 
     [Fact]
+    public async Task An_unconfirmed_restore_ends_when_the_folder_is_applied_again()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var lab = await Lab.Start(ct);
+        var now = DateTimeOffset.UtcNow;
+        foreach (string root in new[] { @"C:\Again", @"C:\Stuck" })
+        {
+            await lab.Command("apply", now.AddMinutes(-60), root);
+            await lab.Command("restore", now.AddMinutes(-50), root);
+        }
+        await lab.Command("apply", now.AddMinutes(-30), @"C:\Again");
+        await lab.Write([
+            new(@"C:\Again\soon", now.AddMinutes(-28), Set, Empty),
+            new(@"C:\Again\removed", now.AddMinutes(-20), Set, Empty),
+            new(@"C:\Again\added", now.AddMinutes(-20), Empty, Set),
+            new(@"C:\Stuck\removed", now.AddMinutes(-20), Set, Empty),
+        ]);
+        Assert.Equal(1, await lab.Run());
+        await lab.Publish();
+        Assert.Equal(1L, await lab.Scalar("select count(*) from findings"));
+        Assert.Equal(@"C:\Again\removed", await lab.Text("select fields->>'ObjectName' from finding_event_copies337"));
+    }
+
+    [Fact]
+    public async Task Upgrade_keeps_a_problem_that_gets_a_foreign_event_while_it_waits()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var lab = await Lab.Start(ct, 751);
+        var now = DateTimeOffset.UtcNow;
+        await lab.Command("apply", now.AddHours(-3), @"C:\Data");
+        await lab.Write([new(@"C:\Data\a", now.AddMinutes(-100), "", ""), new(@"C:\Outside\d", now.AddMinutes(-60), "", "")]);
+        Assert.Equal(2, await lab.Run());
+        await lab.Publish();
+        Assert.Equal(2L, await lab.Scalar("select count(*) from findings where status='new'"));
+        const string own = @"(select finding_id from finding_event_copies337 where fields->>'ObjectName'='C:\Data\a')";
+        await using var publisher = await lab.Connect();
+        await using var tx = await publisher.BeginTransactionAsync(ct);
+        // What a publication writes when it adds evidence to an open problem.
+        await using (var add = new NpgsqlCommand($"""
+            update findings set evidence_count=evidence_count+1 where id={own};
+            insert into finding_event_copies337
+            select {own},event_id,time_created_utc,event_kind,domain_id,actor,target,source,computer,method,outcome,
+                fields,source_sha256,evidence_role,note,event_record_id
+            from finding_event_copies337 where fields->>'ObjectName'='C:\Outside\d'
+            """, publisher, tx))
+            await add.ExecuteNonQueryAsync(ct);
+        var upgrade = lab.Apply(MigrationDirectory.Read(752).Single(m => m.Version == 752).Path);
+        while (0L.Equals(await lab.Scalar("select count(*) from pg_stat_activity where wait_event_type='Lock'")))
+        {
+            Assert.False(upgrade.IsCompleted);
+            await Task.Delay(100, ct);
+        }
+        await tx.CommitAsync(ct);
+        await upgrade;
+        Assert.Equal(2L, await lab.Scalar("select count(*) from findings where status='new'"));
+    }
+
+    [Fact]
     public async Task A_persons_change_of_many_folders_is_one_problem_with_one_message()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -225,14 +283,14 @@ public sealed class FolderAuditOwnPostgresTests
         Assert.Equal(4, await lab.Run());
         await lab.Publish();
         Assert.Equal(2L, await lab.Scalar("select count(*) from findings where status='new'"));
-        var path = MigrationDirectory.Read(753).Single(m => m.Version == 753).Path;
+        var path = MigrationDirectory.Read(752).Single(m => m.Version == 752).Path;
         async Task Check()
         {
             await lab.Apply(path);
             Assert.Equal(1L, await lab.Scalar("""
                 select count(*) from findings f where status='closed' and status_reason='Действие SLI' and not exists(select from finding_event_copies337 e
                     where e.finding_id=f.id and e.fields->>'ObjectName' not like 'C:\\Data\\%')
-                  and exists(select from finding_status_history h where h.finding_id=f.id and h.changed_by='migration:753')
+                  and exists(select from finding_status_history h where h.finding_id=f.id and h.changed_by='migration:752')
                 """));
             Assert.Equal(1L, await lab.Scalar("select count(*) from findings where status='new'"));
             Assert.Equal(0L, await lab.Scalar("""
@@ -286,6 +344,7 @@ public sealed class FolderAuditOwnPostgresTests
         }
         internal async Task<string> Text(string sql) => (string)(await Scalar(sql))!;
         internal Task Apply(string path) => fixture.Pg.ApplyFileAsync(path, null, ct);
+        internal Task<NpgsqlConnection> Connect() => fixture.Pg.OpenAsync(ct);
 
         internal Task<string> Command(string action, DateTimeOffset at, string root) => Command(Dc, action, at, root);
         internal Task<string> OtherComputerCommand(string action, DateTimeOffset at, string root) => Command(Second, action, at, root);

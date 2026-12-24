@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace Sli.Server.Semantic.Detections;
 
 // The content half of "SLI changed this audit list itself" (who, where and when
-// are decided by folder_audit_own753). The server runs on Linux, so the SACL text
+// are decided by folder_audit_own752). The server runs on Linux, so the SACL text
 // of 4907 is parsed here. Anything that cannot be read in full is not ours.
 internal static class FolderAuditOwn
 {

@@ -1,18 +1,18 @@
 begin;
 set local lock_timeout='5s';
-select pg_advisory_xact_lock(hashtext('sli_own_folder_audit753'));
+select pg_advisory_xact_lock(hashtext('sli_own_folder_audit752'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
        or not pg_has_role(session_user,'adlog_user','MEMBER')
        or not exists(select 1 from public.schema_migrations where version=751 and name='file_rules_after_module_off')
-       or exists(select 1 from public.schema_migrations where version>=753) then
-        raise exception 'own_folder_audit753_preflight' using errcode='55000';
+       or exists(select 1 from public.schema_migrations where version>=752) then
+        raise exception 'own_folder_audit752_preflight' using errcode='55000';
     end if;
 end $$;
 set local role adlog_storage_owner;
 
 -- Component-wise containment. Anything that is not plainly inside is not ours.
-create function public.folder_audit_inside753(p_object text,p_root text)
+create function public.folder_audit_inside752(p_object text,p_root text)
 returns boolean language sql immutable set search_path=pg_catalog,pg_temp as $$
     select coalesce(
         length(p_object)<512
@@ -22,13 +22,14 @@ returns boolean language sql immutable set search_path=pg_catalog,pg_temp as $$
         and (rtrim(lower(p_object),'\')=rtrim(lower(p_root),'\')
              or starts_with(lower(p_object),rtrim(lower(p_root),'\')||'\')),false)
 $$;
-revoke all on function public.folder_audit_inside753(text,text) from public;
+revoke all on function public.folder_audit_inside752(text,text) from public;
 
 -- Folder audit commands that can explain a 4907: everything but the content of
 -- the two descriptors, which the detector compares. A command stays in force
--- until a restore of its folder, requested no earlier, is confirmed. The event
+-- until a restore of its folder, requested no earlier, is confirmed; a restore
+-- also ends when a later apply of the folder exists, confirmed or not. The event
 -- time is the controller's clock: allow Kerberos' five minutes.
-create function public.folder_audit_own753(p_events bigint[])
+create function public.folder_audit_own752(p_events bigint[])
 returns table(event_id bigint,action text,sacl jsonb,important boolean)
 language sql stable security definer set search_path=pg_catalog,pg_temp as $$
     select e.id,c.action,root->'sacl',(root->>'important')::boolean
@@ -50,7 +51,13 @@ language sql stable security definer set search_path=pg_catalog,pg_temp as $$
             select path from public.sli_maintenance_catalog421 m cross join lateral unnest(m.binary_paths) path
             where m.event_kind=4697 and m.object_name='sliagentnet')
         and root->>'collection_scope_id'=any(c.collection_scope_ids)
-        and public.folder_audit_inside753(e.event_data_json->>'ObjectName',root->>'path')
+        and public.folder_audit_inside752(e.event_data_json->>'ObjectName',root->>'path')
+        and not (c.action='restore' and exists(
+            select 1 from sli_plugin_file_audit.audit_commands later
+            where later.agent_id=c.agent_id and later.source_instance_id=c.source_instance_id
+              and later.action='apply' and root->>'collection_scope_id'=any(later.collection_scope_ids)
+              and later.requested_at>c.requested_at
+              and later.requested_at+interval '5 minutes'<e.time_created_utc))
         and not exists(
             select 1 from sli_plugin_file_audit.audit_commands r
             join sli_plugin_file_audit.audit_receipts done on done.command_id=r.command_id
@@ -60,13 +67,13 @@ language sql stable security definer set search_path=pg_catalog,pg_temp as $$
               and done.collection_scope_id=root->>'collection_scope_id' and done.state='verified'
               and done.observed_at+interval '5 minutes'<e.time_created_utc)
 $$;
-revoke all on function public.folder_audit_own753(bigint[]) from public;
-grant execute on function public.folder_audit_own753(bigint[]) to adlog_semantic_worker;
+revoke all on function public.folder_audit_own752(bigint[]) from public;
+grant execute on function public.folder_audit_own752(bigint[]) to adlog_semantic_worker;
 
 -- Objects named by one operation's problem: how many, and which to name. Windows
 -- propagation reports nested folders first, so the folder that holds all the
 -- others is named when it is among them; otherwise the first changed object.
-create function public.folder_audit_objects753(fid bigint)
+create function public.folder_audit_objects752(fid bigint)
 returns jsonb language sql stable security definer set search_path=pg_catalog,pg_temp as $$
     with o as materialized (
         select fields->>'ObjectName' as name,time_created_utc as at,event_id
@@ -81,17 +88,17 @@ returns jsonb language sql stable security definer set search_path=pg_catalog,pg
             then min(top.name) else (array_agg(o.name order by o.at,o.event_id))[1] end)
     from o cross join top
 $$;
-revoke all on function public.folder_audit_objects753(bigint) from public;
-grant execute on function public.folder_audit_objects753(bigint) to adlog_user,adlog_semantic_worker;
+revoke all on function public.folder_audit_objects752(bigint) from public;
+grant execute on function public.folder_audit_objects752(bigint) to adlog_user,adlog_semantic_worker;
 
-create function public.notification_sacl753(job uuid,lease uuid)
+create function public.notification_sacl752(job uuid,lease uuid)
 returns jsonb language sql stable security definer set search_path=pg_catalog,pg_temp as $$
-    select public.folder_audit_objects753((brief->>'id')::bigint)
+    select public.folder_audit_objects752((brief->>'id')::bigint)
     from public.notification_alert_finding(job,lease) brief
     where brief->>'rule_code'='semantic.qw.dc-sacl-changed'
 $$;
-revoke all on function public.notification_sacl753(uuid,uuid) from public;
-grant execute on function public.notification_sacl753(uuid,uuid) to adlog_notification_worker;
+revoke all on function public.notification_sacl752(uuid,uuid) from public;
+grant execute on function public.notification_sacl752(uuid,uuid) to adlog_notification_worker;
 
 -- The kit and peer upgrade both connect as postgres. Restore that role for
 -- the status_reason backfill and history write.
@@ -100,6 +107,14 @@ reset role;
 -- Old events carry no descriptors: every other condition must hold for the whole
 -- evidence of a problem. Reads only the open problems of this rule, their
 -- evidence copies and those events by identifier.
+-- A publication attaching evidence updates the problem and its copies reference
+-- it, so it cannot pass this lock; the next statement then sees what it wrote.
+do $$ begin
+    perform 1 from public.findings
+    where rule_code='semantic.qw.dc-sacl-changed' and status in('new','confirmed','repeated','active','review')
+    order by id for update;
+end $$;
+
 with candidates as materialized (
     select id,status,evidence_count from public.findings
     where rule_code='semantic.qw.dc-sacl-changed' and status in('new','confirmed','repeated','active','review')
@@ -107,7 +122,7 @@ with candidates as materialized (
     select c.finding_id,c.event_id from public.finding_event_copies337 c join candidates on candidates.id=c.finding_id
     where c.evidence_role='semantic_scenario' and c.time_created_utc<transaction_timestamp()
 ), own as materialized (
-    select distinct event_id from public.folder_audit_own753(array(select event_id from evidence))
+    select distinct event_id from public.folder_audit_own752(array(select event_id from evidence))
 ), eligible as (
     select f.id,f.status from candidates f join evidence e on e.finding_id=f.id left join own on own.event_id=e.event_id
     group by f.id,f.status,f.evidence_count
@@ -128,7 +143,7 @@ with candidates as materialized (
     where id in(select id from unsent)
 )
 insert into public.finding_status_history(finding_id,old_status,new_status,changed_by,note)
-select id,old_status,'closed','migration:753',status_reason from closed;
+select id,old_status,'closed','migration:752',status_reason from closed;
 
-insert into public.schema_migrations(version,name) values(753,'own_folder_audit');
+insert into public.schema_migrations(version,name) values(752,'own_folder_audit');
 commit;

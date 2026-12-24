@@ -324,7 +324,7 @@ internal sealed partial class SemanticProduction
             await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding10, ct, id, type, pair.Value!.ToString(), pair.Key, id, type, pair.Value.ToString(), pair.Key);
         }
         if (saclOperation && (await session.QueryAsync(
-            "select to_regprocedure('public.folder_audit_objects753(bigint)') is not null as available", ct)).Single().Flag("available"))
+            "select to_regprocedure('public.folder_audit_objects752(bigint)') is not null as available", ct)).Single().Flag("available"))
             await NameOperationTarget(session, id, ct);
         var evidence = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding11, ct, id, id)).Single()!;
         if (evidence.Number("count") <= 0) throw new InvalidOperationException("finding_without_exact_evidence");
@@ -397,7 +397,7 @@ internal sealed partial class SemanticProduction
     // The problem of an SACL operation is named after one of its objects, whatever job came first.
     private static async Task NameOperationTarget(ISemanticSession session, long finding, CancellationToken ct)
     {
-        var first = (await session.QueryAsync("select public.folder_audit_objects753($1)->>'first' as first", ct, finding))
+        var first = (await session.QueryAsync("select public.folder_audit_objects752($1)->>'first' as first", ct, finding))
             .Single().Text("first");
         if (first is null) return;
         await session.QueryAsync("update public.findings set target=$2 where id=$1 and target is distinct from $2", ct, finding, first);
