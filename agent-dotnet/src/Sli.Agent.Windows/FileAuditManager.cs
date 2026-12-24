@@ -9,6 +9,7 @@ namespace Sli.Agent.Windows;
 
 public interface IFileAuditObject : IDisposable
 {
+    long? LastWriteTime => null;
     JsonObject Describe();
     string Plan(JsonArray aces);
     string ExpectedSacl(string value);
@@ -34,6 +35,21 @@ public sealed record FileAuditReconcileResult(JsonObject? Audit, JsonObject? Rep
 public sealed class FileAuditManager(string directory, IDurableFiles files, IFileAuditApi api, Func<TimeSpan>? clock = null)
 {
     public string? GlobalSaclState { get; private set; }
+    private const int MaxCachedNames = 2_000_000;
+    private readonly Dictionary<(string Scope,string Path),(int Depth,long? WriteTime,TimeSpan ReadAt,string[] Names)> _directories = new();
+    private int _cachedNames;
+
+    private void ForgetDirectory((string Scope,string Path) key)
+    {
+        if (_directories.Remove(key,out var entry)) _cachedNames -= entry.Names.Length;
+    }
+
+    private void ForgetWalk(string? scope = null)
+    {
+        foreach (var key in _directories.Keys.Where(k => scope is null || k.Scope == scope).ToArray())
+            ForgetDirectory(key);
+    }
+
     private string StatePath => Path.Combine(directory,"state.json");
     private static string Hash(JsonNode value) => Convert.ToHexStringLower(SHA256.HashData(CanonicalJson.ToBytes(value)));
     private static string Text(JsonNode node,string name) => node[name]!.GetValue<string>();
@@ -108,7 +124,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         Dictionary<string,int> OwnedMasks() => state["masks"]!.AsObject().ToDictionary(x => x.Key,x => x.Value!.GetValue<int>());
         JsonObject? Shared(bool manage = false, Dictionary<string,int>? masks = null, Dictionary<string,int>? baseline = null) =>
             audit?.Reconcile(policy with { FileAuditMasks=masks ?? OwnedMasks(),FileAuditManage=manage,FileAuditRebaseMasks=baseline },now);
-        if (parsed is null) { GlobalSaclState = null; return new(Shared(),null); }
+        if (parsed is null) { ForgetWalk(); GlobalSaclState = null; return new(Shared(),null); }
         var config = FileAuditPolicy.Parse(parsed["config"]!.AsObject()); var cmd = parsed["command"]!.AsObject();
         var key = Text(cmd,"command_id"); var action = Text(cmd,"action");
         var walks = state["walks"]!.AsObject();
@@ -139,7 +155,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         commands[key]=digest;
         if (sameCommand && terminalVersion == agentVersion) return new(Shared(), null);
         if (!sameCommand || retryCheck || retryApply || !retryRecorded && state["completed_at"] is not null && now - Iso8601.ParseUtc(state["completed_at"]!.ToString()) >= TimeSpan.FromDays(1))
-        { state["scan_command"]=key; state["walks"]=new JsonObject(); state["completed_at"]=null; }
+        { ForgetWalk(); state["scan_command"]=key; state["walks"]=new JsonObject(); state["completed_at"]=null; }
         if (state["completed_at"] is not null) return new(Shared(),null);
         Save(state);
         var selected = new JsonArray(config.Roots.Where(r => cmd["collection_scope_ids"]!.AsArray().Any(id => JsonNode.DeepEquals(id,r!["collection_scope_id"]))).Select(r => r!.DeepClone()).ToArray());
@@ -344,6 +360,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
+                    ForgetWalk(scopeId);
                     scope = Failed(root["collection_scope_id"]!, FileAuditNativeReadException.Reason(stage, e));
                     if (describeReads) scope["read_error"] = FileAuditNativeReadException.Describe(stage, e).ToJson();
                     if (action == "check") state["walks"]![scopeId]!["done"] = true;
@@ -395,7 +412,11 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         if (pagedApplyRetry)
             foreach (var walk in state["walks"]!.AsObject())
                 walk.Value!["paged_apply_retried"] = true;
-        if (scopeIds.All(id => state["walks"]![id!.ToString()]?["done"]?.GetValue<bool>() == true)) state["completed_at"]=Iso8601.Format(now);
+        if (scopeIds.All(id => state["walks"]![id!.ToString()]?["done"]?.GetValue<bool>() == true))
+        {
+            ForgetWalk();
+            state["completed_at"]=Iso8601.Format(now);
+        }
         Save(state); return new(auditReport,report);
     }
 
@@ -403,8 +424,9 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         report["action"]?.ToString() == "check" && report["scopes"] is JsonArray { Count: > 0 } scopes
         && scopes.All(scope => scope?["state"]?.ToString() == "failed" && scope["reason_code"]?.ToString() == "native_unavailable");
 
-    private static void ResetWalk(JsonObject state,JsonObject root)
+    private void ResetWalk(JsonObject state,JsonObject root)
     {
+        ForgetWalk(Text(root,"collection_scope_id"));
         var walk = state["walks"]![Text(root,"collection_scope_id")]!;
         walk["done"]=false; walk["stack"]=new JsonArray(new JsonArray(Text(root,"path"),0));
     }
@@ -457,8 +479,17 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var children = new Dictionary<JsonArray,(string[] Names,int Next)>();
         bool Expired() => seen > 0 && (Clock() >= deadline || budgetExpired?.Invoke() == true);
 
-        string[]? OrderedNames(IFileAuditObject directory)
+        string[]? OrderedNames(IFileAuditObject directory,string path,int depth,bool continuing)
         {
+            var key = (scopeId,path);
+            var writeTime = directory.LastWriteTime;
+            // The page stopwatch restarts on every call. Use the reconciliation time across pages.
+            var readAt = clock?.Invoke() ?? now - DateTimeOffset.UnixEpoch;
+            if (continuing && _directories.TryGetValue(key,out var cached)
+                && (writeTime.HasValue && writeTime == cached.WriteTime
+                    || readAt >= cached.ReadAt && readAt - cached.ReadAt < TimeSpan.FromSeconds(60)))
+                return cached.Names;
+            ForgetDirectory(key);
             var names = new List<string>();
             foreach (var name in directory.Children())
             {
@@ -468,6 +499,13 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             }
             var ordered = names.ToArray();
             Array.Sort(ordered,NameOrder);
+            if (ordered.Length > 0 && ordered.Length <= MaxCachedNames)
+            {
+                _directories.Add(key,(depth,writeTime,readAt,ordered));
+                _cachedNames += ordered.Length;
+                while (_cachedNames > MaxCachedNames)
+                    ForgetDirectory(_directories.MinBy(pair => pair.Value.Depth).Key);
+            }
             return ordered;
         }
 
@@ -488,7 +526,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     if (!children.TryGetValue(item,out var cursor))
                     {
                         using var parent = api.Open(path,rootPath);
-                        var names = OrderedNames(parent);
+                        var names = OrderedNames(parent,path,depth,true);
                         if (names is null) break;
                         var index = Array.BinarySearch(names,item[2]!.ToString(),NameOrder);
                         cursor = (names,index < 0 ? ~index : index+1);
@@ -496,6 +534,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     if (cursor.Next == cursor.Names.Length)
                     {
                         children.Remove(item);
+                        ForgetDirectory((scopeId,path));
                         stack.RemoveAt(stack.Count-1);
                         continue;
                     }
@@ -570,13 +609,14 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                 if (Text(row,"object_type") == "directory" && !protectedChild && !conflict)
                 {
                     item.Add("");
-                    if (Expired() || OrderedNames(obj) is not { } names) break;
+                    if (Expired() || OrderedNames(obj,path,depth,false) is not { } names) break;
                     children[item] = (names,0);
                 }
                 else stack.RemoveAt(stack.Count-1);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
+                ForgetDirectory((scopeId,path));
                 if (item.Count == 2 && depth == 0 && rows.Count == 0 && !apply) throw;
                 inventoryFailure ??= FileAuditNativeReadException.Reason(objectStage, e);
                 if (objects[objectKey]?["phase"]?.ToString() == "pending") break;

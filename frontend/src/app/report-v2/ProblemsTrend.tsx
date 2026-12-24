@@ -3,7 +3,7 @@ import type { ProblemsTrendData, TrendSeverity } from "../../api/home-period";
 import { Button, Chart, Select } from "../../design-system";
 import { agentAvailability, agentObservations, parseAgentTime, useAgentSetup } from "../admin/agent-state";
 import { useEffectiveAccess } from "../App";
-import { t } from "../../i18n";
+import { pluralKey, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 
@@ -83,6 +83,7 @@ export function ProblemsTrend({ data, zone, hidden, counts, onView, domain, onOb
     active: formatNumber(active), new: formatNumber(added),
   });
   const open = data.open_by_severity;
+  const maxOpen = Math.max(1, ...trendSeverities.map((key) => open[key]));
   const maxObjects = Math.max(1, ...(data.top_objects?.map(row => row.count) ?? []));
   return <section data-problems-trend className="sli-ds-analytics-grid" aria-label={title}>
     <div className="sli-ds-analytics-widget">
@@ -96,7 +97,7 @@ export function ProblemsTrend({ data, zone, hidden, counts, onView, domain, onOb
           aria-pressed={severity === key} data-zero={open[key] === 0} onClick={() => onSeverity(key)}>
           <span className={`sli-ds-shape sli-ds-shape--${key}`}/>
           <span className="sli-ds-sev-row__label">{key === "critical" ? t("problems.trend.critical") : t(`shell.severity.${key}`)}</span>
-          <span className="sli-ds-sev-row__bar-track"/>
+          <span className="sli-ds-sev-row__bar-track"><span style={{ width: `${open[key] / maxOpen * 100}%` }}/></span>
           <span className="sli-ds-sev-row__count">{formatNumber(open[key])}</span>
         </button>)}
         <div className="sli-ds-sev-matrix__foot">
@@ -138,7 +139,7 @@ export function ProblemsTrend({ data, zone, hidden, counts, onView, domain, onOb
       {controllers ? <Controllers domain={domain} onObject={onObject}/> :
         <div className="sli-ds-top-list">{!data.top_objects ? "—" : !data.top_objects.length ? t("problems.trend.empty") :
           data.top_objects.map(row => {
-            const events = row.events == null ? "—" : t("problems.trend.events", { count: formatNumber(row.events) });
+            const events = row.events == null ? "—" : pluralKey("problems.queue.eventCount", row.events, { count: formatNumber(row.events) });
             const severity = (row.severity === "critical" ? t("problems.trend.critical") : t(`shell.severity.${row.severity}`)).toLowerCase();
             const summary = `${events} · ${severity}`;
             return <button key={row.name} className="sli-ds-top-row" aria-pressed={row.name === search} onClick={() => onObject?.(row.name)}>

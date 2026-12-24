@@ -1357,3 +1357,37 @@ it("T78: hides checkboxes and decision controls when user lacks manage permissio
     access.canManage = orig;
   }
 });
+
+it.each(["ru", "en"] as const)("omits zero duration on start screen while keeping a 4-minute duration (%s)", async (locale) => {
+  setLocale(locale);
+  const oneTime = {
+    ...second, id: 901, title_text: "One-time event",
+    first_seen_utc: "2026-11-22T11:52:43Z",
+    last_seen_utc: "2026-11-22T11:52:43Z",
+  };
+  const fourMinutes = {
+    ...second, id: 902, title_text: "Four-minute event",
+    first_seen_utc: "2026-11-22T11:48:43Z",
+    last_seen_utc: "2026-11-22T11:52:43Z",
+  };
+  vi.spyOn(api, "problemsTrend").mockResolvedValue({
+    from: "2026-11-22T00:00:00Z", to: "2026-11-23T00:00:00Z", bucket: "hour", kinds: [],
+    open_by_severity: { critical: 0, high: 2, medium: 0, low: 0 }, items: [],
+  });
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(page([oneTime, fourMinutes]));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OverlayProvider>
+    <ReportRenderer reportKey={key} startScreen initialSearch="domain=7"/>
+  </OverlayProvider></QueryClientProvider>);
+
+  const oneTimeRow = (await screen.findByRole("link", { name: oneTime.title_text })).closest("tr")!;
+  expect(oneTimeRow.querySelector("[data-queue-time] small")).toBeNull();
+  expect(oneTimeRow.textContent).not.toContain("длится");
+  expect(oneTimeRow.textContent).not.toContain("lasting");
+
+  const fourMinRow = screen.getByRole("link", { name: fourMinutes.title_text }).closest("tr")!;
+  const durationEl = fourMinRow.querySelector("[data-queue-time] small");
+  expect(durationEl).not.toBeNull();
+  expect(durationEl!.textContent).toBe(t("problems.queue.duration", { time: t("problems.queue.minutes", { m: 4 }) }));
+});

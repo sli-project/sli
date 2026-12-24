@@ -137,7 +137,7 @@ function QueueOptions({ comfortable, visible, toggle }: ReturnType<typeof useQue
 
 function duration(row: Problem) {
   const s = Math.floor((Date.parse(row.attack?.last || row.last) - Date.parse(row.attack?.first || row.first)) / 1000);
-  if (!Number.isFinite(s) || s < 0) return EMPTY_VALUE;
+  if (!Number.isFinite(s) || s <= 0) return EMPTY_VALUE;
   const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
   const time = h ? t("problems.queue.hoursMinutes", { h, m }) : m ? t("problems.queue.minutes", { m }) : t("problems.queue.seconds", { s });
   return t("problems.queue.duration", { time });
@@ -875,11 +875,13 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
           <span className="sli-ds-sr-only">{word}</span>
         </span>;
       } },
-    { key: "last_seen_utc", label: t("problems.queue.latest"), sortable: true, width: "var(--sli-home-time-width, clamp(104px, 9cqw, 124px))", render: (row) =>
-      <div data-queue-time title={timeLabel(row.last, timeZone)}>
+    { key: "last_seen_utc", label: t("problems.queue.latest"), sortable: true, width: "var(--sli-home-time-width, clamp(104px, 9cqw, 124px))", render: (row) => {
+      const elapsed = preferences.visible("duration") ? duration(row) : EMPTY_VALUE;
+      return <div data-queue-time title={timeLabel(row.last, timeZone)}>
         <span>{formatDateTime(row.last, timeZone, { withYear: false })}</span>
-        {preferences.visible("duration") && <small>{duration(row)}</small>}
-      </div> },
+        {elapsed !== EMPTY_VALUE && <small>{elapsed}</small>}
+      </div>;
+    } },
     { key: "entities", label: t("problems.queue.object"), width: "var(--sli-home-object-width, clamp(94px, 12cqw, 190px))", render: (row) => row.objects.length
       ? <button className="sli-ds-link" type="button" title={row.objects.join(", ")} onClick={(event) => {
         event.stopPropagation();
@@ -910,7 +912,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     { key: "rule", label: t("problems.queue.category"), width: "var(--sli-home-category-width, clamp(84px, 10cqw, 162px))", render: (row) => <small title={row.category}>{row.category}</small> },
     { key: "actor", label: actorLabel, width: "var(--sli-home-source-width, clamp(98px, 10.5cqw, 176px))", render: actorCell },
     { ...evidenceColumn, label: t("problems.queue.attempts"), width: "var(--sli-home-attempts-width, clamp(75px, 6.7cqw, 94px))", wrap: false },
-    { key: "state", label: t("problems.queue.status"), width: "var(--sli-home-state-width, clamp(82px, 7.4cqw, 104px))", render: (row) => {
+    { key: "state", label: t("problems.queue.status"), width: "var(--sli-home-state-width, clamp(100px, 8.4cqw, 104px))", render: (row) => {
       const label = stateName(row.state);
       return <span data-queue-state={row.state} title={label}>{label}</span>;
     } },
