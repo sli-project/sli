@@ -4,6 +4,7 @@ import { api } from "../../api/client";
 import { Button, DetailDrawer } from "../../design-system";
 import { t } from "../../i18n";
 import { fetchWorkstationControls } from "../../plugins/workstations/controls-api";
+import { browserTimeZone } from "../../shared/date-time";
 import { EMPTY_VALUE } from "../../shared/format";
 import { scheduleLabel, workstationLogonPolicy } from "./plugin-settings-model";
 import { effectiveWorkingTime, weekdays, workingTimeHref } from "./working-time";
@@ -84,7 +85,6 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
 
   const sharedReady = platform.isSuccess;
   const shared = sharedReady ? effectiveWorkingTime(platform.data?.items) : null;
-  const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
   const scopeData = useMemo(
     () => buildScopeOptions(controls.data?.fleet_posture ?? []),
@@ -255,7 +255,7 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
       scope: null,
       label: "",
       fromSaved: false,
-      timezone: shared?.timezone || browserTimezone,
+      timezone: shared?.timezone || browserTimeZone() || "UTC",
       weekdays: shared ? [...shared.weekdays].sort((a, b) => a - b) : [],
       start: shared?.start ?? "",
       end: shared?.end ?? "",
