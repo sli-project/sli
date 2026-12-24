@@ -35,13 +35,15 @@ beforeEach(() => {
 afterEach(() => { cleanup(); setLocale("ru"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 function journal({
-  state = "ok", items = [exact, group], failure, pages = false, overview = false, serviceRows = false, recorders = 1, facetSummary,
-}: { state?: ReportResultDto["state"]; items?: Record<string, unknown>[]; failure?: "definition" | "data"; pages?: boolean; overview?: boolean; serviceRows?: boolean; recorders?: number; facetSummary?: Promise<Response> } = {}) {
+  payloadFor, state = "ok", items = [exact, group], failure, pages = false, overview = false, serviceRows = false, recorders = 1, facetSummary,
+}: { payloadFor?: (params: URLSearchParams, data: ReportResultDto) => Response | Promise<Response>; state?: ReportResultDto["state"]; items?: Record<string, unknown>[]; failure?: "definition" | "data"; pages?: boolean; overview?: boolean; serviceRows?: boolean; recorders?: number; facetSummary?: Promise<Response> } = {}) {
   const requests: URL[] = [];
   const data: ReportResultDto = {
     contract_id: "sli.report-result.v2", report_key: "events.journal", state, items,
     has_more: pages, next_cursor: pages ? "next" : null, filtered_count: pages ? 51 : items.length,
-    journal_event_count: 19, journal_counts: { all: 19, authentication: 19, failures: 18, service: 0 },
+    journal_event_count: items.length ? 19 : 0,
+    journal_counts: items.length ? { all: 19, authentication: 19, failures: 18, service: 0 }
+      : { all: 0, authentication: 0, failures: 0, service: 0 },
     metrics: [], series: {}, filter_options: {}, coverage: { completeness: "not_proven" },
     state_details: { reason: "freshness_exceeded" }, limitations: [{ code: "synthetic", text: "Synthetic methodology" }],
     window: windowBounds,
@@ -62,6 +64,7 @@ function journal({
       ] });
     const params = url.searchParams;
     const isData = url.pathname.endsWith("/data");
+    if (isData && payloadFor) return payloadFor(params, data);
     if (facetSummary && isData) {
       switch (params.get("journal_part")) {
         case "rows": return Response.json({ ...data, journal_summary_pending: true });
@@ -224,7 +227,7 @@ it("shows the overview page before its chart and requests totals for the same wi
 it("keeps the tabs and omits the histogram for an empty journal", async () => {
   journal({ state: "empty", items: [] });
   await screen.findByText("No events in this period");
-  expect(screen.getByRole("tab", { name: "All 19" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "All 0" })).toBeTruthy();
   expect(screen.queryByRole("img", { name: /Events by hour/ })).toBeNull();
 });
 
@@ -730,4 +733,90 @@ it.each(["definition", "data"] as const)("names and retries the failed %s reques
   expect(alert.textContent).toContain("Could not load the event journal");
   fireEvent.click(within(alert).getByRole("button", { name: t("state.retry") }));
   await waitFor(() => expect(requests.filter((url) => url.pathname.endsWith("/data") === (failure === "data"))).toHaveLength(2));
+});
+
+it("opens service matches from an empty computer page with the original UTC range and no extra summary", async () => {
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&period=24h&computer=USER");
+  const requests = journal({ payloadFor: (params, data) => Response.json(params.get("view") === "service"
+    ? data : { ...data, items: [], state: "empty", journal_counts: { all: 0, service: 17 } }) });
+  const tab = await screen.findByRole("tab", { name: "Service events 17" });
+  expect(screen.queryByText("No events in this period")).toBeNull();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(Date.now() + 3600000);
+    fireEvent.click(tab);
+    await screen.findByText("Logon succeeded");
+    const pages = requests.filter(url => url.pathname.endsWith("/data"));
+    expect(pages).toHaveLength(2);
+    expect(Object.fromEntries(pages[1].searchParams)).toMatchObject({ view: "service", computer: "USER",
+      period: "custom", from: windowBounds.from_utc, to: windowBounds.to_utc_exclusive });
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(["abort", "network", "503", "error"])("retries a %s response without showing an empty journal", async failure => {
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&period=24h&source_ip=192.0.2.10");
+  let retried = false;
+  journal({ payloadFor: (_, data) => {
+    if (retried) return Response.json(data);
+    retried = true;
+    if (failure === "abort") throw new DOMException("Aborted", "AbortError");
+    if (failure === "network") throw new TypeError("Network error");
+    if (failure === "503") return new Response(null, { status: 503 });
+    return Response.json({ ...data, items: [], state: "error" });
+  } });
+  const alert = await screen.findByRole("alert");
+  expect(screen.queryByText("No events in this period")).toBeNull();
+  fireEvent.click(within(alert).getByRole("button", { name: t("state.retry") }));
+  await screen.findByText("Logon succeeded");
+});
+
+it.each([true, false])("waits for totals and retries a failed summary with rows present = %s", async present => {
+  window.history.replaceState(null, "", "/app/report/events.journal?domain=7&period=24h&computer=USER");
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { finish = resolve; });
+  let attempts = 0;
+  journal({ payloadFor: (params, data) => {
+    if (params.get("journal_part") === "rows")
+      return Response.json({ ...data, items: present ? [exact] : [], journal_counts: null, journal_summary_pending: true });
+    return ++attempts === 1 ? pending : Response.json({ ...data, items: [], journal_counts: { all: present ? 1 : 0, service: 0 } });
+  } });
+  await waitFor(() => expect(attempts).toBe(1));
+  expect(screen.queryByText("No events in this period")).toBeNull();
+  finish(new Response(null, { status: 503 }));
+  const retry = await screen.findByRole("button", { name: t("state.retry") });
+  expect(screen.queryByText("No events in this period")).toBeNull();
+  if (present) expect(screen.getByText("Logon succeeded")).toBeTruthy();
+  fireEvent.click(retry);
+  await screen.findByRole("tab", { name: "Service events 0" });
+  if (!present) await screen.findByText("No events in this period");
+});
+
+it("ignores a stale computer summary after switching to a completed response without counts", async () => {
+  const calls: URLSearchParams[] = [];
+  let finish!: (value: Response) => void;
+  const pending = new Promise<Response>(resolve => { finish = resolve; });
+  const empty = { contract_id: "sli.report-result.v2", report_key: "events.journal", state: "empty", items: [],
+    window: windowBounds, has_more: false, metrics: [], series: {}, filter_options: {}, coverage: {}, limitations: [] };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), window.location.origin);
+    if (!url.pathname.endsWith("/data")) return Response.json(definition);
+    const params = url.searchParams;
+    calls.push(params);
+    if (params.get("journal_part") === "summary") return pending;
+    return Response.json({ ...empty, journal_summary_pending: params.get("computer") === "old" });
+  }));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const route = (computer: string) => <QueryClientProvider client={client}>
+    <ReportRenderer reportKey="events.journal" initialSearch={`?domain=7&period=24h&computer=${computer}`}/>
+  </QueryClientProvider>;
+  const view = render(route("old"));
+  await waitFor(() => expect(calls.some(params => params.get("journal_part") === "summary")).toBe(true));
+  expect(screen.queryByText("No events in this period")).toBeNull();
+  view.rerender(route("new"));
+  await screen.findByText("No events in this period");
+  finish(Response.json({ ...empty, journal_counts: { service: 99 } }));
+  await pending;
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(screen.getByRole("tab", { name: "Service events" })).toBeTruthy();
+  expect(calls.filter(params => params.get("computer") === "new")).toHaveLength(1);
 });

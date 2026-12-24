@@ -79,7 +79,7 @@ public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
     private static Task<JsonObject> ReadAsync(IReportSession db, string term, CancellationToken ct, bool pageOnly = true,
         string? cursor = null, int limit = 50, JournalPart part = JournalPart.Rows, bool collapse = true,
         Func<ReportQuery, string>? scope = null, int days = 30, int retentionDays = 14, AccessDecision? hide = null,
-        DateTimeOffset? end = null)
+        DateTimeOffset? end = null, string? ip = null, string? computer = null, string view = "all")
     {
         var sql = new ReportQuery();
         var query = new Dictionary<string, string>
@@ -93,8 +93,87 @@ public sealed class JournalSearchWindowsPostgresTests(ITestOutputHelper output)
         string admitted = scope?.Invoke(sql) ?? " where event.domain_id=" + sql.Parameter(1L);
         return JournalPage.ReadAsync(db, sql, admitted, new JsonObject(),
             ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"], query,
-            new JournalOptions(collapse, null, null, "all", "", "", null)
-                { PageOnly = pageOnly, Part = part, IncludePeriodMetadata = true, HideOpenEvidenceFor = hide }, limit, End.AddDays(-retentionDays), ct);
+            new JournalOptions(collapse, null, null, view, "", "", null)
+                { SourceIp = ip, Computer = computer, PageOnly = pageOnly, Part = part, IncludePeriodMetadata = true, HideOpenEvidenceFor = hide }, limit, End.AddDays(-retentionDays), ct);
+    }
+
+    [Fact]
+    public async Task Address_includes_service_logons_and_empty_computer_rows_supply_scoped_totals()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = await SeedAsync($$"""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select n,timestamptz '{{End:O}}'-n*interval '11 minutes',4624,1,'SYSTEM','::ffff:192.0.2.104','USER-ПК',
+                jsonb_build_object('$server_id',case when n=3 then 900002 else 900001 end,
+                    '$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                    '$principals',jsonb_build_object('TargetUserName','SYSTEM','TargetUserSid','S-1-5-18',
+                        'WorkstationName','CLIENT_%\test','IpAddress','::ffff:192.0.2.104')),
+                '{"Status":"0x0"}','{"LogonType":"3"}' from generate_series(1,3) n;
+            insert into event_cold_facts select * from event_hot where event_id=2;
+            update event_hot set journal_search=null where event_id=2;
+            """, ct);
+        await using var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        const string address = "192.0.2.104";
+        Task<JsonObject> Page(string? ip = null, string? computer = null, string term = "", string view = "all",
+            string? cursor = null, JournalPart part = JournalPart.Rows) =>
+            ReadAsync(db, term, ct, pageOnly: part == JournalPart.Rows, part: part, days: 1, ip: ip, computer: computer,
+                view: view, limit: 1, cursor: cursor, scope: sql => " where server.id=" + sql.Parameter(900001L));
+        foreach (string view in new[] { "all", "authentication", "failures", "service" })
+        {
+            var page = await Page(address, view: view);
+            var search = await Page(term: address, view: view);
+            Assert.Equal(search["items"]!.ToJsonString(), page["items"]!.ToJsonString());
+            var totals = await Page(address, view: view, part: JournalPart.Summary);
+            Assert.Equal("2", totals["journal_counts"]!["all"]!.ToString());
+            Assert.Equal("2", totals["journal_counts"]!["service"]!.ToString());
+        }
+        foreach (string name in new[] { "USER", "user", "USER-ПК", "пк", "U", "US", "%", "_", @"\", "client" })
+        {
+            var empty = await Page(computer: name);
+            Assert.Empty(empty.Array("items"));
+            Assert.Null(empty["journal_summary_pending"]);
+            Assert.Equal("2", empty["journal_counts"]!["service"]!.ToString());
+            Assert.Equal("0", empty["journal_event_count"]!.ToString());
+        }
+        Assert.Equal("0", (await Page(computer: "SYSTEM"))["journal_counts"]!["service"]!.ToString());
+        Assert.Empty((await Page(address, "absent")).Array("items"));
+        var first = await Page(address, "пк");
+        Assert.True(first.Flag("journal_summary_pending"));
+        Assert.Equal("1", Assert.Single(first.Array("items"))!["id"]!.ToString());
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        await PostCollectionPostgres.Sql(owner, "delete from event_hot where event_id=1", ct);
+        var second = await Page(address, "пк", cursor: first["next_cursor"]!.ToString());
+        Assert.Equal("2", Assert.Single(second.Array("items"))!["id"]!.ToString());
+    }
+
+    [Fact]
+    public async Task Address_precedence_and_current_recorder_keep_only_resolved_fields()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = await SeedAsync($$"""
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select n,timestamptz '{{End:O}}'-n*interval '1 minute',kind,1,'account',source,host,
+                jsonb_build_object('$server_id',900001,'$channel','Security','$provider','Microsoft-Windows-Security-Auditing',
+                    '$principals',principals::jsonb),'{}',payload::jsonb
+            from (values
+              (1,5156,'192.0.2.3','dc01','{"SourceNetworkAddress":"192.0.2.3"}','{"SourceAddress":"192.0.2.8"}'),
+              (2,4776,'192.0.2.8','dc01','{}','{}'),
+              (3,4624,'192.0.2.8','dc01','{"IpAddress":"192.0.2.4","ClientAddress":"192.0.2.8"}','{}'),
+              (4,4624,'RAW-STATION','','{}','{}'),
+              (5,4624,'2001:0db8:0:0:0:0:0:8','dc01','{}','{}'),
+              (6,4624,'::1','dc01','{}','{}')
+            ) e(n,kind,source,host,principals,payload);
+            update servers set hostname='renamed' where id=900001;
+            """, ct);
+        await using var db = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
+        foreach (var (id, ip, computer) in new (int, string?, string?)[]
+            { (1, "192.0.2.8", null), (3, "192.0.2.4", null), (4, null, "raw-st"), (4, null, "NAMED"),
+              (5, "2001:db8::8", null), (6, "::1", null) })
+        {
+            var page = await ReadAsync(db, "", ct, days: 1, ip: ip, computer: computer);
+            Assert.Equal(id, Assert.Single(page.Array("items"))!["id"]!.GetValue<long>());
+        }
+        Assert.Empty((await ReadAsync(db, "", ct, days: 1, ip: "192.0.2.3")).Array("items"));
     }
 
     [Fact]

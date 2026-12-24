@@ -669,7 +669,11 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
     {typeof periodSummary?.journal_event_count === "number" ? <span>{journalText("event_count", { count: formatNumber(periodSummary.journal_event_count) })}</span> : null}</>;
   let content: ReactNode;
   if (!rows.length) content = firstAdSource ? <FirstAdSource/>
-    : <p role="status">{journalText(first?.state === "not_collected" ? "not_loaded" : "empty")}</p>;
+    : first?.state === "not_collected" ? <p role="status">{journalText("not_loaded")}</p>
+    : summaryFailed || data.isError || result?.state === "error" ? null
+    : needsSummary && summary.isPending ? <p role="status">{t("state.loading")}</p>
+    : active === "all" && Object.values(counts ?? {}).some(count => typeof count === "number" && count > 0) ? null
+    : <p role="status">{journalText("empty")}</p>;
   else content = <DataTable compact showEmptyColumns caption={definition.title} rows={rows} rowKey={(row) => row.key}
     preferenceKey={definition.key} densityOptions={["compact", "comfortable"]}
     columns={columns.map((column) => ({ ...column, hiddenByDefault: column.key === "title" ? undefined : false }))}
@@ -698,9 +702,12 @@ export function EventJournal({ definition, initialSearch }: { definition: Report
       } : undefined,
     }}/>;
   const loadFailure = journalText(values.q ? "search_failed" : "load_failed");
-  const failed = data.isError && !data.isFetchNextPageError || first?.state === "error";
+  const failed = data.isError && !data.isFetchNextPageError || first?.state === "error" || result?.state === "error";
   const histogram = overview && first?.state !== "empty" && first?.items.length ? periodSummary?.histogram : undefined;
-  return <Tabs items={tabs} active={active} onChange={(key) => change({ ...values, view: key })}>
+  return <Tabs items={tabs} active={active} onChange={(key) => {
+    const keepWindow = active === "all" && !rows.length && key === "service" && windowBounds;
+    change({ ...values, view: key, period: keepWindow ? { preset: "custom", ...keepWindow } : values.period });
+  }}>
     <ReportLayout title={definition.title} domain={typeof values.domain === "string" ? values.domain : undefined}
       controls={{
         period: finding ? undefined : {

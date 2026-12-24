@@ -103,7 +103,7 @@ internal static partial class JournalPage
     // An exact code of a system event (7045, 7040) must find it. Computer and service logons
     // keep their own view, so an authentication code still counts them separately.
     private static bool ShowsService(JournalOptions options) =>
-        options.EventCode is { } code && !Views["authentication"].Contains(code);
+        options.SourceIp is not null || options.EventCode is { } code && !Views["authentication"].Contains(code);
     private static readonly long[] GroupChanges = [4727, 4728, 4729, 4730, 4731, 4732, 4733, 4734, 4735, 4737, 4754, 4755, 4756, 4757, 4758, 4764, 4704, 4705];
     private static readonly long[] Audit = [1100, 1102, 4616, 4719, 4902, 4904, 4905, 4906, 4907, 4912];
 
@@ -145,6 +145,14 @@ internal static partial class JournalPage
         var start = DateTimeOffset.Parse(query["time_from"], CultureInfo.InvariantCulture).ToUniversalTime();
         var end = DateTimeOffset.Parse(query["time_to"], CultureInfo.InvariantCulture).ToUniversalTime();
         bool validationCode = options.EventCode == 4776 && search.Length == 0;
+        bool filtered = options.SourceIp is not null || options.Computer is not null;
+        ReportQuery? original = null;
+        if (filtered && options.Part == JournalPart.Rows && options.PageOnly && !query.ContainsKey("cursor"))
+        {
+            original = new ReportQuery();
+            original.Values.AddRange(sql.Values);
+            original.Predicates.AddRange(sql.Predicates);
+        }
         // A filtered overview needs both a cursor page and period totals. Keep
         // the original scope parameters for both reads in the same session.
         if (options.Part == JournalPart.Overview && options.Overview is null && validationCode && pairActions
@@ -209,8 +217,15 @@ internal static partial class JournalPage
         if (options.ServerId is { } station) sql.Add("event.server_id=", station);
         if (options.EventCode is { } eventCode)
             sql.Predicates.Add(security ? "event.event_id=" + sql.Parameter(eventCode) : "false");
+        string workstationName = accounts ? "coalesce(source_fields.workstation,case when address.value is null then left(nullif(nullif(nullif(btrim(event.source),''),'-'),'—'),256) end)" : "null::text";
         if (options.Computer is { } computer)
-            sql.Predicates.Add(technical ? Fold("origin.computer") + "=" + Fold(sql.Parameter(computer) + "::text") : "false");
+        {
+            string pattern = sql.Parameter(EscapeLike(computer));
+            var names = new List<string>();
+            if (technical) names.Add(Like("origin.computer", pattern, false));
+            if (accounts) names.Add(Like(workstationName, pattern, false));
+            sql.Predicates.Add(names.Count == 0 ? "false" : string.Join(" or ", names));
+        }
         if (options.SourceIp is { } sourceIp)
             sql.Predicates.Add(accounts ? "address.value=" + sql.Parameter(sourceIp) : "false");
         if (options.SourceInstanceId is { } sourceInstance)
@@ -299,14 +314,47 @@ internal static partial class JournalPage
         bool stationPage = stationActivity && options.StationPageChannels is not null;
         var overview = security && technical ? options.Overview : null;
         bool deferOverview = overview is not null && options.Part == JournalPart.Overview && end - start > TimeSpan.FromDays(2);
+        // A candidate may overmatch. Only the scoped, resolved predicates above decide membership.
+        long[] recorderIdsForFilter = [];
+        if (technical && options.Computer is { } fragment && options.Finding is null)
+        {
+            var recorders = await db.QueryAsync($"""
+                select id from servers where {Like("hostname", "@p0", false)}
+                    and (@p1::bigint is null or id=@p1::bigint)
+                    and (@p2::bigint is null or domain_id=@p2::bigint or domain_id in
+                        (select id from domains where is_archived and fqdn=@p3))
+                """, [EscapeLike(fragment), options.ServerId, options.Domain, WorkstationJournalAdmission.InstallerDomain], ct);
+            recorderIdsForFilter = recorders.Select(row => row.Number("id")).ToArray();
+        }
+        // An unindexed JSON alternative inside a bitmap OR can turn even an
+        // absent address into a full scan. Probe the domain/kind/time indexes
+        // once before including the native network-event fallback.
+        bool networkEvents = true;
+        if (accounts && options.SourceIp is not null && options.Finding is null && !options.SourceExport)
+        {
+            networkEvents = (await db.QueryAsync("""
+                select exists(select 1 from domains d where
+                    exists(select 1 from event_hot h where h.domain_id=d.id and h.event_kind=5156
+                        and h.time_created_utc>=@p0 and h.time_created_utc<@p1)
+                    or exists(select 1 from event_cold_facts h where h.domain_id=d.id and h.event_kind=5156
+                        and h.time_created_utc>=@p0 and h.time_created_utc<@p1)) as network_events
+                """, [start, end], ct)).Single().Flag("network_events");
+        }
+        var candidates = FilterCandidates(options, technical, accounts, recorderIdsForFilter, networkEvents, sql.Parameter);
         bool plainFeed = options.View == "all" && options.Expand is null && options.Before is null && !workstation && !options.SourceExport
             && options.SourceInstanceId is null && options.ServerId is null && options.SourceIp is null
             && options.Computer is null && options.EventCode is null && !hasDefinitionFilters && filters.Count == 0
             && options.SourcePlugin is null && options.Finding is null && options.Result.Length == 0 && options.Pivot.Length == 0;
         bool searchFeed = plainFeed && options.HideOpenEvidenceFor is null && options.Overview is null
             && (indexedSearch || searchKinds is not null && search.Length > 0)
-            && (start < boundary || end - start > TimeSpan.FromDays(1));
-        bool longSearch = searchFeed && options.PageOnly;
+            && (exactIp is not null && options.PageOnly || start < boundary || end - start > TimeSpan.FromDays(1));
+        bool filterWindows = filtered && options.PageOnly && search.Length == 0 && !workstation
+            && options.Before is null && options.Expand is null && options.Finding is null && options.Overview is null;
+        // Native process creation is always a service action. Do not hydrate
+        // a busy workstation's entire process feed to find the first visible row.
+        bool skipServiceProcesses = filterWindows && security && technical && options.View == "all"
+            && options.HideOpenEvidenceFor is null && !ShowsService(options);
+        bool longSearch = filterWindows || searchFeed && options.PageOnly;
         SearchMatches? searched = null;
         if (longSearch || searchFeed && options.Part == JournalPart.Summary)
         {
@@ -314,12 +362,13 @@ internal static partial class JournalPage
             // hot match and every archived fact without a hot copy.
             int lowIndex = sql.Values.Count;
             string low = sql.Parameter(start), high = sql.Parameter(end), retained = sql.Parameter(boundary);
-            string hot = indexedSearch ? storedSearch : $"h.event_kind=any({sql.Parameter(searchKinds)})";
-            string cold = indexedSearch ? coldSearch : hot;
+            string hot = filterWindows ? candidates.Hot : indexedSearch ? storedSearch : $"h.event_kind=any({sql.Parameter(searchKinds)})";
+            string cold = filterWindows ? candidates.Cold : indexedSearch ? coldSearch : hot;
             string selected = overviewDomain is null ? "" : $$"""
                 (h.domain_id={{overviewDomain}} or (h.method#>>'{$origin,plugin_id}'='sli.workstations'
                     and h.domain_id in {{archivedWorkstationDomains}})) and
                 """;
+            if (skipServiceProcesses) selected += ExcludeProcessCreation + " and ";
             string period = $"h.time_created_utc>={low} and h.time_created_utc<{high} and {selected}";
             // Counts and probes see only what the page statement may show: an
             // event outside the scope must not change what this reader gets.
@@ -336,7 +385,7 @@ internal static partial class JournalPage
                     select 1 from event_hot hot where (hot.time_created_utc,hot.event_id)=(h.time_created_utc,h.event_id)
                         and hot.time_created_utc>={retained} and hot.time_created_utc>={low} and hot.time_created_utc<{high}))
                 """;
-            bool word = longSearch && indexedSearch && !IPAddress.TryParse(search, out _);
+            bool word = filterWindows ? options.SourceIp is null : longSearch && indexedSearch && !IPAddress.TryParse(search, out _);
             string bounds = $"h.time_created_utc>={low} and h.time_created_utc<{high}";
             searched = new(lowIndex, lowIndex + 1, hotFilter, coldFilter, word ? bounds : null, retained);
         }
@@ -371,7 +420,7 @@ internal static partial class JournalPage
         string? findingSource = options.Finding is { } finding
             ? FindingSource(sql.Parameter(finding.Id), sql.Parameter(finding.Origins))
             : null;
-        bool authSummary = summaryOnly && pairActions && options.View == "authentication"
+        bool authSummary = !filtered && summaryOnly && pairActions && options.View == "authentication"
             && security && technical && options.Finding is null && !workstation
             && !hasDefinitionFilters && !options.SourceExport && options.SourceInstanceId is null
             && options.Expand is null && options.Before is null && options.SourceIp is null && search.Length == 0;
@@ -383,11 +432,11 @@ internal static partial class JournalPage
         bool unfilteredPage = (pageOnly || overview is not null) && security && technical && plainFeed && search.Length == 0;
         // Keep the full input for evidence checks and the service facet in totals.
         bool excludeProcesses = unfilteredPage && hideAccess is null;
-        if (excludeProcesses) focus += ExcludeProcessCreation + " and ";
+        if (excludeProcesses || skipServiceProcesses) focus += ExcludeProcessCreation + " and ";
         string countedFocus = "";
-        bool textSummary = summaryOnly && pairActions && indexedSearch && options.View == "all";
+        bool textSummary = !filtered && summaryOnly && pairActions && indexedSearch && options.View == "all";
         bool addressSummary = textSummary && exactIp is not null && plainFeed && options.HideOpenEvidenceFor is null;
-        bool compact = summaryOnly && !addressSummary && ((textSummary && options.Pivot == "" || searchCode is 4624 or 4672)
+        bool compact = !filtered && summaryOnly && !addressSummary && ((textSummary && options.Pivot == "" || searchCode is 4624 or 4672)
                 && groupRepeats && options.View == "all" || authSummary)
             && hideAccess is null && options.Finding is null
             && !workstation && !hasDefinitionFilters && !options.SourceExport && options.SourceInstanceId is null
@@ -453,6 +502,14 @@ internal static partial class JournalPage
         string dailyFocus = stationPage ? StationSourceFilter(options, "d", sql.Parameter, daily: true, pageLogonKinds) + " and "
             : authKinds is not null ? $"{dailyDomainFocus}d.event_kind=any({authKinds}) and " : "";
         if (stationPage) focus += StationSourceFilter(options, "h", sql.Parameter, daily: false) + " and ";
+        string coldFocus = focus;
+        if (filtered && findingSource is null)
+        {
+            coldFocus += $"({candidates.Cold}) and ";
+            focus += $"({candidates.Hot}) and ";
+            dailyFocus += $"({candidates.Daily}) and ";
+        }
+        if (filtered) countedFocus += $" and ({candidates.Counted})";
         string pairWindows = "";
         if (compact)
         {
@@ -520,7 +577,7 @@ internal static partial class JournalPage
             """] : EntityShortSql.Sources(sourceBoundary, daily: start < boundary, journalSearch: indexedSearch)
             .Select(part => part
                 .Replace("from event_hot h where ", $"from event_hot h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}{hotSearch}", StringComparison.Ordinal)
-                .Replace("from event_cold_facts h where ", $"from event_cold_facts h where h.time_created_utc>={from} and h.time_created_utc<{to} and {focus}", StringComparison.Ordinal)
+                .Replace("from event_cold_facts h where ", $"from event_cold_facts h where h.time_created_utc>={from} and h.time_created_utc<{to} and {coldFocus}", StringComparison.Ordinal)
                 .Replace("from event_cold_daily d where ", "from event_cold_daily d where " + dateRange + dailyFocus, StringComparison.Ordinal))
             .ToArray();
         bool countedFailures = security && technical && !workstation && options.Before is null && options.Expand is null
@@ -586,7 +643,7 @@ internal static partial class JournalPage
             source = pairActions ? "select * from address_hits union all " + string.Join("\nunion all\n", neighbors) : hits;
             if (!pairActions) pairWindows = "";
         }
-        bool validation = pairActions && validationCode &&
+        bool validation = !filtered && pairActions && validationCode &&
             options.View == "all" && options.Finding is null && !workstation && hideAccess is null &&
             !hasDefinitionFilters && options.Expand is null && !options.SourceExport &&
             start >= boundary;
@@ -699,7 +756,7 @@ internal static partial class JournalPage
         // Prefer indexed time windows and avoid compiling the per-row expressions.
         if (!options.JitDisabled)
             await db.QueryAsync("set local jit=off", [], ct);
-        if (summaryOnly && options.Finding is not null && options.View == "failures" && search.Length == 0)
+        if (!filtered && summaryOnly && options.Finding is not null && options.View == "failures" && search.Length == 0)
         {
             // These totals count source events. Cursor paging does not need
             // the number of repeat groups or a period-wide pairing pass.
@@ -808,7 +865,6 @@ internal static partial class JournalPage
         // window. Plan that read before joining the journal projections.
         // Fixed service events cannot appear in the overview or pair with its logons.
         string eventWhere = overview is null ? where : where + (where.Length == 0 ? " where " : " and ") + $"not ({fixedService})";
-        string workstationName = accounts ? "coalesce(source_fields.workstation,case when address.value is null then left(nullif(nullif(nullif(btrim(event.source),''),'-'),'—'),256) end)" : "null::text";
         string ScopedRows(string name, string rowFilter, bool resolveLocalAccount = true) => validationSummary ? $"""
                 select event.id,event.event_id,event.domain_id,event.channel,event.provider_name,event.event_count,event.buckets,
                        origin.computer as journal_computer,coalesce(local_account.display_name,subjects.account) as journal_account,
@@ -875,7 +931,7 @@ internal static partial class JournalPage
         // A numeric summary still needs both witnesses, their service classification,
         // the exact ACL, and (when collapsed) the repeat key. Don't materialize the
         // display payload or evaluate unrelated field projections for a whole day.
-        bool numericSummary = validationSummary || authSummary || summaryOnly && pairActions && searchCode is 4624 or 4672 or 4771 &&
+        bool numericSummary = validationSummary || authSummary || !filtered && summaryOnly && pairActions && searchCode is 4624 or 4672 or 4771 &&
             options.View == "all" && options.Finding is null && !stationActivity &&
             options.Expand is null && !options.SourceExport;
         bool keySummary = numericSummary || textSummary;
@@ -1648,7 +1704,8 @@ internal static partial class JournalPage
                 await db.QueryAsync("set local enable_nestloop=off" + (excludeProcesses ? "; set local work_mem='16MB'" : ""), [], ct);
             rows = await ReadWindowsAsync(db, statement, sql.Values, start, end, boundary, cursorTime, options, stationPage, pairActions,
                 pageLogonKinds, scanStartIndex, windowIndex, limitIndex, limit + 1, searchKinds, countedFailures,
-                indexedSearch ? search : "", exactIp, hotIpRows, excludeProcesses, longSearch ? searched : null, ct);
+                indexedSearch ? search : "", exactIp, hotIpRows, excludeProcesses, longSearch ? searched : null,
+                technical, accounts, recorderIdsForFilter, networkEvents, ct);
         }
         else if (overview is not null)
         {
@@ -1664,7 +1721,7 @@ internal static partial class JournalPage
             // selectivity can leave a one-row estimate for thousands of session
             // witnesses, causing repeated full scans of the materialized pairs.
             // Restrict the planner change to this transaction's paired summary.
-            if (textSummary || authSummary || numericSummary && searchCode is 4624 or 4672)
+            if (filtered && pairActions && summaryOnly || textSummary || authSummary || numericSummary && searchCode is 4624 or 4672)
                 await db.QueryAsync("set local enable_nestloop=off", [], ct);
             // Hash repeat inputs instead of sorting a day's JSON payloads on disk.
             // A validation day can also have thousands of distinct principals.
@@ -1882,6 +1939,17 @@ internal static partial class JournalPage
         }
         if (options.Overview is null) response["filtered_count"] = meta["filtered_count"]?.DeepClone();
         if (linksResolved) response["_journal_links_resolved"] = true;
+        if (original is not null && pageOnly && !more && items.Count == 0)
+        {
+            var totals = await ReadAsync(db, original, scope, definition, fields, query,
+                options with { Part = JournalPart.Summary, PageOnly = false, JitDisabled = true }, limit, boundary, ct);
+            response.Remove("journal_summary_pending");
+            foreach (string key in new[] { "filtered_count", "journal_event_count", "journal_counts", "journal_facets" })
+            {
+                response.Remove(key);
+                if (totals.TryGetPropertyValue(key, out var value)) response[key] = value?.DeepClone();
+            }
+        }
         return response;
     }
 
@@ -1889,7 +1957,7 @@ internal static partial class JournalPage
         DateTimeOffset start, DateTimeOffset end, DateTimeOffset boundary, DateTimeOffset? cursor, JournalOptions options,
         bool stationPage, bool grouped, long[]? logonKinds, int scanStartIndex, int windowIndex, int limitIndex, int take,
         long[]? searchKinds, bool countedFailures, string search, string? exactIp, bool probeIpBucket, bool excludeProcesses, SearchMatches? longSearch,
-        CancellationToken ct)
+        bool technical, bool accounts, long[] recorderIds, bool networkEvents, CancellationToken ct)
     {
         // Windows align with repeat_key. A pair can span two seconds. Its
         // mutual ranking can depend on a competing event two seconds farther.
@@ -2071,6 +2139,18 @@ internal static partial class JournalPage
                 coldText = " and " + ColdAddressMatch("h", keys, daily: false);
                 dailyText = " and " + ColdAddressMatch("d", keys, daily: true);
             }
+        }
+        if (options.SourceIp is not null || options.Computer is not null)
+        {
+            var candidates = FilterCandidates(options, technical, accounts, recorderIds, networkEvents, Value);
+            if (options.Finding is null)
+            {
+                eventText += $" and ({candidates.Hot})";
+                coldText += $" and ({candidates.Cold})";
+                dailyText += $" and ({candidates.Daily})";
+                seekText = expand is null;
+            }
+            countedText += $" and ({candidates.Counted})";
         }
         // A window can contain only counted failures. Include them when looking
         // for the next row or for text matches in the remainder of the period.
@@ -2632,6 +2712,65 @@ internal static partial class JournalPage
 
     private static string Like(string column, string pattern, bool folded = true) =>
         $"({(folded ? column : Fold(column))}) collate \"C\" like ('%'||{Fold(pattern)}||'%') collate \"C\" escape chr(92)";
+
+    private static (string Hot, string Cold, string Daily, string Counted) FilterCandidates(
+        JournalOptions options, bool technical, bool accounts, long[] recorders, bool networkEvents, Func<object?, string> parameter)
+    {
+        const string daily = "public.journal_daily_search712(d.actor,d.target,d.source,d.computer,d.method)";
+        string hot = "true", cold = "true", groups = "true", counted = "true";
+        if (options.SourceIp is { } ip)
+        {
+            if (!accounts) return ("false", "false", "false", "false");
+            string pattern = parameter(EscapeLike(ip));
+            string address = parameter(ip);
+            // 5156 resolves SourceAddress instead of the indexed SourceNetworkAddress.
+            // A missing SourceAddress can also expose a different stored fallback.
+            // Both kind indexes start with domain_id. Even an all-domain read can
+            // use them because RecorderJoin requires a registered domain.
+            string pending = " or h.journal_search is null";
+            if (networkEvents) pending += " or (h.event_kind=5156"
+                + " and h.domain_id=any(array(select id from domains))"
+                + $" and ({AddressText(ValidatedAddress("btrim(h.fields->>'SourceAddress')"))}={address}"
+                + $" or {AddressText(ValidatedAddress("btrim(h.source)"))}={address}))";
+            hot = StoredSearch("h", pattern, address) + pending;
+            cold = Like("h.journal_search", pattern) + pending;
+            if (!ip.Contains(':'))
+            {
+                hot += $" or h.source={parameter("::ffff:" + ip)}";
+                if (IPAddress.TryParse(ip, out var parsed) && !IPAddress.IsLoopback(parsed))
+                    cold += " or " + ColdAddressMatch("h", parameter(AddressKeys(ip)), false);
+            }
+            groups = Like(daily, pattern);
+            // Counted samples are searchable but cannot establish the address of the group.
+            counted = $"{StoredSearch("c", pattern, address)} or {AddressText(ValidatedAddress("btrim(c.source)"))}={address}";
+        }
+        if (options.Computer is { } name)
+        {
+            if (!technical && !accounts) return ("false", "false", "false", "false");
+            string pattern = parameter(EscapeLike(name));
+            string? ids = recorders.Length == 0 ? null : parameter(recorders);
+            string Recorder(string id) => ids is null ? "" : $" or {id}=any({ids})";
+            int run = 0;
+            foreach (char letter in name)
+            {
+                run = char.IsLetterOrDigit(letter) ? run + 1 : 0;
+                if (run == 3) break;
+            }
+            // Short literals cannot use trigrams. Search the already folded text
+            // before reading principal JSON, keeping raw workstation fallbacks.
+            string literal = parameter(name);
+            string Contains(string value) => $"strpos(({value}) collate \"C\",{Fold(literal)} collate \"C\")>0";
+            string stored = (run == 3 ? StoredSearch("h", pattern, null) : Contains("h.journal_search"))
+                + " or h.journal_search is null";
+            if (accounts) stored += " or " + Contains(Fold("h.source"));
+            stored += Recorder("(h.method->>'$server_id')::bigint");
+            hot = $"({hot}) and ({stored})";
+            cold = $"({cold}) and ({stored})";
+            groups = $"({groups}) and ({Like(daily, pattern)}{Recorder("(d.method->>'$server_id')::bigint")})";
+            counted = $"({counted}) and ({StoredSearch("c", pattern, null)}{Recorder("c.server_id")})";
+        }
+        return (hot, cold, groups, counted);
+    }
 
     private static string StoredSearch(string alias, string pattern, string? ip) => Like(alias + ".journal_search", pattern)
         + (ip is null ? "" : $" or {alias}.source={ip}");

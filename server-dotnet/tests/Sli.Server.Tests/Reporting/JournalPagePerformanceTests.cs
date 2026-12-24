@@ -648,9 +648,9 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         return ReportFixture.Start(facts, new ReportDefinitionRegistry().Get("events.journal")!, nativeReader: reader, clock: clock);
     }
 
-    private static string OverviewPath(DateTimeOffset end, string part = "overview", string collapse = "on", int limit = 50)
+    private static string OverviewPath(DateTimeOffset end, string part = "overview", string collapse = "on", int limit = 50, int days = 1)
     {
-        string from = Uri.EscapeDataString(end.AddDays(-1).ToString("O", CultureInfo.InvariantCulture));
+        string from = Uri.EscapeDataString(end.AddDays(-days).ToString("O", CultureInfo.InvariantCulture));
         string to = Uri.EscapeDataString(end.ToString("O", CultureInfo.InvariantCulture));
         return $"/api/v2/reports/events.journal/data?domain=1&period=custom&from={from}&to={to}&view=all&collapse={collapse}&limit={limit}&journal_part={part}";
     }
@@ -1266,6 +1266,95 @@ public sealed class JournalPagePerformanceTests(ITestOutputHelper output, Journa
         var text = await Read("q=search-user", "summary", "on");
         Assert.Equal(5, text.Number("journal_event_count"));
         Assert.Equal(3, text.Number("filtered_count"));
+    }
+
+    [Fact(Explicit = true)]
+    public async Task Address_and_computer_filters_at_week_volume()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+        await fixture.StartAsync(ct);
+        await SeedAsync(fixture, end, ct, bulkEvents: 0);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using var seed = new NpgsqlCommand("""
+            select create_event_storage_partitions((@end at time zone 'UTC')::date-30,(@end at time zone 'UTC')::date);
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 10000000+n,@end-case when n<=460000 then interval '1 day'*n/460000
+                        else interval '1 day'+interval '6 days'*(n-460000)/1390000 end,
+                case when n<=300000 then 4688 else 4624 end,1,'actor-'||(n%113),
+                case when n%80000=0 then '192.0.2.104' else '192.0.2.10' end,
+                case when n%80000=0 then 'USER-ПК' else 'LAB-DC01' end,
+                '{"$server_id":900001,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                '{"Status":"0x0"}','{"LogonType":"3"}'
+            from generate_series(1,1850000) n;
+            analyze event_hot;
+            """, db) { CommandTimeout = 0 };
+        seed.Parameters.AddWithValue("end", end);
+        await seed.ExecuteNonQueryAsync(ct);
+        await using var host = await StartOverviewHost(SearchConnections(fixture));
+        foreach (var filter in new[] { "source_ip=192.0.2.104", "source_ip=192.0.2.99", "q=192.0.2.104",
+            "computer=USER", "computer=US", "computer=ZZ", "computer=absent", "computer=LAB-DC01" })
+        foreach (int days in filter.StartsWith("source_ip", StringComparison.Ordinal) ? new[] { 1, 30 } : new[] { 1 })
+        foreach (string part in new[] { "rows", "summary" })
+        {
+            var path = OverviewPath(end, part, days: days) + "&" + filter;
+            var timer = Stopwatch.StartNew();
+            using var response = await host.Client.GetAsync(path, ct);
+            var body = await ReportFixture.Body(response);
+            timer.Stop();
+            output.WriteLine(FormattableString.Invariant($"{days}d {filter} {part} {timer.Elapsed.TotalMilliseconds:F1} ms"));
+            Assert.True(response.IsSuccessStatusCode, body.ToJsonString());
+            bool absent = filter is "computer=ZZ" or "computer=absent" or "source_ip=192.0.2.99";
+            if (part == "rows") Assert.Equal(absent, body.Array("items").Count == 0);
+            else Assert.Equal(absent, body.Number("journal_event_count") == 0);
+        }
+
+        async Task<JsonObject> Scoped(bool forbidden, JournalPart part)
+        {
+            var plans = new PlannedConnections(fixture);
+            await using var session = await new ReportDatabase(plans).OpenAsync(false, ct);
+            var sql = new ReportQuery();
+            var query = new Dictionary<string, string>
+            {
+                ["time_from"] = end.AddDays(-1).ToString("O", CultureInfo.InvariantCulture),
+                ["time_to"] = end.ToString("O", CultureInfo.InvariantCulture),
+            };
+            var timer = Stopwatch.StartNew();
+            var result = await JournalPage.ReadAsync(session, sql,
+                $" where event.server_id={sql.Parameter(900001L)} and channel.value='Security'", new JsonObject(),
+                ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"], query,
+                Options with { SourceIp = "192.0.2.104", PageOnly = part == JournalPart.Rows, Part = part,
+                    IncludePeriodMetadata = true }, 50, end.AddDays(-14), ct);
+            timer.Stop();
+            // Npgsql delivers the last auto_explain notice with the next command.
+            await session.QueryAsync("select 1", [], ct);
+            var scans = plans.Statements.SelectMany(plan => PlanNodes(plan["Plan"]!))
+                .Where(node => node["Alias"]?.ToString()?.StartsWith("h", StringComparison.Ordinal) == true
+                    && node["Relation Name"] is not null && Number(node, "Actual Loops") > 0).ToArray();
+            double blocks = plans.Statements.Sum(plan => Number(plan["Plan"]!, "Shared Hit Blocks") + Number(plan["Plan"]!, "Shared Read Blocks"));
+            double hits = scans.Sum(node => Number(node, "Actual Rows") * Number(node, "Actual Loops"));
+            string paths = string.Join(",", scans.Select(node => node["Node Type"]!.ToString()).Distinct());
+            output.WriteLine(FormattableString.Invariant($"Forbidden={forbidden} {part}: {timer.Elapsed.TotalMilliseconds:F1} ms, {blocks} blocks, {hits} scan rows, {paths}"));
+            Assert.NotEmpty(scans);
+            return result;
+        }
+        var rows = await Scoped(false, JournalPart.Rows);
+        var totals = await Scoped(false, JournalPart.Summary);
+        await using var denied = new NpgsqlCommand("""
+            insert into servers(id,domain_id,hostname,fqdn,role)
+            values(900002,1,'restricted','restricted.example.test','domain_controller');
+            insert into event_hot(event_id,time_created_utc,event_kind,domain_id,actor,source,computer,method,outcome,fields)
+            select 20000000+n,@end-n*interval '1 second',4624,1,'hidden','192.0.2.104','USER-ПК',
+                '{"$server_id":900002,"$channel":"Security","$provider":"Microsoft-Windows-Security-Auditing"}',
+                '{"Status":"0x0"}','{"LogonType":"3"}'
+            from generate_series(1,50000) n;
+            analyze event_hot;
+            """, db) { CommandTimeout = 0 };
+        denied.Parameters.AddWithValue("end", end);
+        await denied.ExecuteNonQueryAsync(ct);
+        Assert.True(JsonNode.DeepEquals(rows, await Scoped(true, JournalPart.Rows)));
+        Assert.True(JsonNode.DeepEquals(totals, await Scoped(true, JournalPart.Summary)));
     }
 
     [Fact]

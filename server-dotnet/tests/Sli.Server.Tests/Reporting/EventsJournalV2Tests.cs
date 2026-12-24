@@ -152,6 +152,37 @@ public sealed class EventsJournalV2Tests
     }
 
     [Theory]
+    [InlineData("192.0.2.104", "192.0.2.104")]
+    [InlineData("::ffff:192.0.2.104", "192.0.2.104")]
+    [InlineData("2001:db8:0:0:0:0:0:8", "2001:db8::8")]
+    [InlineData("[2001:db8::8]", "2001:db8::8")]
+    [InlineData("::1", "::1")]
+    [InlineData("192.0.2.104:443", null)]
+    [InlineData("192.0.2.010", null)]
+    [InlineData("2001:db8::8%1", null)]
+    public void Address_uses_the_reader_normalization_for_queries_and_exports(string literal, string? expected)
+    {
+        var fixture = new Fixture();
+        foreach (string action in new[] { "view", "export" })
+        {
+            var context = fixture.Context(action: action);
+            context.Params["source_ip"] = literal;
+            if (expected is null) Assert.Throws<ReportRequestException>(() => EventsJournalReader.Options(context));
+            else Assert.Equal(expected, EventsJournalReader.Options(context)!.SourceIp);
+        }
+    }
+
+    [Fact]
+    public async Task Filtered_csv_uses_the_normalized_address_and_preserves_the_source_rows()
+    {
+        var f = new Fixture();
+        f.Db.Rows = [Row(31)];
+        var csv = await f.Reader.ExportAsync(f.Context(new() { ["source_ip"] = "::ffff:192.0.2.104" }, action: "export"), Ct);
+        Assert.Contains("31;4728;admin;ivanov;Security;", csv.Body);
+        Assert.Contains("192.0.2.104", f.Db.Page.Values);
+    }
+
+    [Theory]
     [InlineData(3, false)] [InlineData(201, true)]
     public async Task Export_uses_published_columns_and_metadata_without_page_cursor(int rows, bool truncated)
     {

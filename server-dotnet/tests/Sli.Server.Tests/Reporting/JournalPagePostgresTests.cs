@@ -96,7 +96,8 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
         var end = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
         await using var session = await new ReportDatabase(new Connections(fixture)).OpenAsync(false, ct);
         var db = new CountingSession(session);
-        async Task<JsonObject> Read(string term, bool collapse, bool pageOnly, string? cursor = null, long domain = 1, int days = 30)
+        async Task<JsonObject> Read(string term, bool collapse, bool pageOnly, string? cursor = null, long domain = 1, int days = 30,
+            string? ip = null, string? computer = null, JournalPart part = JournalPart.Rows)
         {
             var sql = new ReportQuery();
             var query = new Dictionary<string, string>
@@ -110,7 +111,7 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
             return await JournalPage.ReadAsync(db, sql, " where event.domain_id=" + sql.Parameter(domain), new JsonObject(),
                 ["id", "event_id", "time_created_utc", "channel", "subject_user_name", "target_user_name"],
                 query, new JournalOptions(collapse, null, null, "all", "", "", null)
-                    { PageOnly = pageOnly, Part = JournalPart.Rows }, 50, end.AddDays(-14), ct);
+                    { SourceIp = ip, Computer = computer, PageOnly = pageOnly, Part = part }, 50, end.AddDays(-14), ct);
         }
 
         foreach (bool collapse in new[] { true, false })
@@ -130,6 +131,22 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
             } while (cursor is not null);
             Assert.Equal(term switch { "absent" => 0, @"LOCALPREFIX\needle" => 61, "recorder" => collapse ? 63 : 64, _ => 62 }, count);
         }
+        // The unwindowed account search selects exactly these 60 distinct facts,
+        // one retained daily group and one counted group, independently of the filters.
+        string? next = null;
+        do
+        {
+            var expected = await Read("needle", true, false, next);
+            var filtered = await Read("", true, true, next, ip: "192.0.2.8", computer: "LiEn");
+            Assert.Equal(expected["items"]!.ToJsonString(), filtered["items"]!.ToJsonString());
+            Assert.Equal(expected["next_cursor"]?.ToString(), filtered["next_cursor"]?.ToString());
+            next = filtered["next_cursor"]?.ToString();
+        } while (next is not null);
+        var totals = await Read("", true, false, ip: "192.0.2.8", computer: "LiEn", part: JournalPart.Summary);
+        Assert.Equal("66", totals["journal_event_count"]!.ToString());
+        Assert.Equal("62", totals["filtered_count"]!.ToString());
+        Assert.Empty((await Read("", true, true, computer: "needle"))["items"]!.AsArray());
+        Assert.Single((await Read("", true, true, ip: "2001:db8::8"))["items"]!.AsArray());
         // An address outside IPv4 reaches the archive through its entity key.
         var address = await Read("2001:db8::8", true, true);
         Assert.Single(address["items"]!.AsArray());
@@ -652,7 +669,11 @@ public sealed class JournalPagePostgresTests(ITestOutputHelper output)
         var slice = options with { SourceIp = "192.0.2.10", Computer = "dc02.example.test", EventCode = 4625 };
         var start = from.AddHours(1).AddMinutes(3);
         var end = start.AddMinutes(14);
+        var fragment = await Read(slice with { Computer = "c02.EX" }, start: start, end: end, limit: 1);
+        var denied = await Read(slice, start: start, end: end, fields: ["id", "event_id", "time_created_utc", "channel"]);
+        Assert.Empty(denied.Array("items"));
         var firstBucket = await Read(slice, start: start, end: end, limit: 1);
+        Assert.Equal(firstBucket["items"]!.ToJsonString(), fragment["items"]!.ToJsonString());
         var secondBucket = await Read(slice, start: start, end: end, limit: 1, cursor: firstBucket["next_cursor"]!.GetValue<string>());
         var later = Assert.Single(firstBucket["items"]!.AsArray())!;
         var earlier = Assert.Single(secondBucket["items"]!.AsArray())!;
