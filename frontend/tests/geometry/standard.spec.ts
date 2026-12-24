@@ -527,7 +527,7 @@ for (const screen of screens) {
       const scroll = page.locator('.sli-ds-table__scroll').filter({ has: list });
       // The 1440px start screen fits all columns and gives spare width to the primary fact.
       const headers = list.getByRole('columnheader');
-      expect(Math.round((await headers.nth(4).boundingBox())!.width)).toBe(386);
+      expect(Math.round((await headers.nth(4).boundingBox())!.width)).toBe(374);
       expect(await list.evaluate(table => table.clientWidth)).toBe(1182);
       expect(await scroll.evaluate(box => box.scrollWidth - box.clientWidth)).toBeLessThanOrEqual(1);
       expect(await scroll.evaluate(box => box.scrollWidth - box.querySelector('table')!.clientWidth)).toBeLessThanOrEqual(1);
