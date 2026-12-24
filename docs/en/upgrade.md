@@ -4,19 +4,26 @@
 
 ## Upgrade
 
-Public beta kits start a separate migration checksum lineage. Use a clean
-installation for a database from the private lineage. For an installed public
-beta,
-[download and verify the new kit](install.md#download-and-verify-the-archive).
-Run the installer from the unpacked directory containing the `.deb` files,
-`SHA256SUMS` and `install-beta-kit`.
+Upgrade SLI from the [signed APT repository](../install/SERVER_INSTALL.en.md).
+
+```sh
+sudo apt update && sudo apt upgrade
+```
+
+The **Update** button on **Administration → System status** does the same. An
+administrator sees it when the repository has a new version.
+
+On a [server without internet access](../install/SERVER_INSTALL.en.md#offline-server),
+download and verify the new kit, then run the installer from the unpacked directory
+containing the `.deb` files, `SHA256SUMS` and `install-beta-kit`. It starts `sli-setup`
+after APT. Wait for both to finish. The kit does not add an SLI APT source.
 
 ```sh
 bash ./install-beta-kit
 ```
 
-The archive helper runs `sli-setup` after APT. Wait for both to succeed. The archive
-installation does not add an SLI APT source.
+Use a clean installation for a database from a build made before the public beta.
+
 The package hooks run preflight checks, create a complete recovery checkpoint and
 verify its manifests, hashes and consistency before migrations, then migrate,
 start the services and check their health. New transactions record the integrity
@@ -148,15 +155,17 @@ for that set.
 
 ### Restore a backup
 
-Use `sudo sli-restore <backup-directory>` to restore data and settings with the
-exact Debian kit that created the set. Keep the set and every entry owned by
+Use `sudo sli-restore <backup-directory>` to restore data and settings on the
+SLI version that created the set. Keep the set and every entry owned by
 root and inaccessible to other users. Use regular files with no additional hard
 links and directories with no symlinks. Retry an unfinished restore with the
 same set.
 
 Events between the backup capture and the restore are not received.
 
-On a clean replacement server, [verify and unpack the exact archive](install.md#download-and-verify-the-archive).
+If the APT repository has that version, install it on a clean replacement server with
+`sudo apt install sli` and run `sli-restore` instead of `sli-setup`. For another
+version, [verify and unpack the exact archive](../install/SERVER_INSTALL.en.md#offline-server).
 From the unpacked kit directory, stage the packages for `sli-restore`.
 
 ```sh

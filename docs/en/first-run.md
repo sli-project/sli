@@ -19,8 +19,8 @@ Use the MSI provided by the server from the kit you chose. Check the release and
 
 ## Confirm the first processed data
 
-1. Download the archive and `SHA256SUMS` from the same release, verify them, and follow the installation guide. Wait for setup to succeed, open the printed HTTPS address using the trusted CA, and complete the initial password change. Check the installed build in **System status**. [Installation and first sign-in](install.md)
-2. As the platform owner or a user with `access.manage`, create a command for one agent. Use an HTTPS address the controller can reach and the MSI from this kit. For a first pass with Windows auditing already configured, leave automatic Windows changes off. Run the command on the controller in elevated 64-bit PowerShell. Record only the elapsed time. [Agent registration](agents.md#register-the-agent)
+1. Install the server [from the signed APT repository](../install/SERVER_INSTALL.en.md). Wait for setup to succeed, open the printed HTTPS address using the trusted CA, and complete the initial password change. Check the installed build in **System status**. [Installation and first sign-in](install.md)
+2. As the platform owner or a user with `access.manage`, open **Agents → Add agent**, download the agent and run the installer on the controller as administrator. [Agent registration](agents.md#register-the-agent)
 3. Find the new registration in **Agents** and check **Last contact**. Open **System status**. While the **First run** section is visible, check for **Completed** and a timestamp on the **First data** row. In **Sources**, check **Latest data** for that specific source, even after the first-run section disappears. If contact is recent and data is still missing, check the applied policy revision, channel diagnostics, and packet processing. [Agent checks](troubleshooting.md#agent-checks)
 4. Open **Event journal**, select the domain, controller, and a period that includes the check. Find an ordinary record that Windows wrote after enrollment and that the collection assignment permits. Compare the time, channel, and event ID. If the record is absent, check your access scope, the Windows log, and the permitted event IDs. AD and GPO snapshots have separate assignments. [Event journal](screens/event-journal.md)
 5. If the check includes Telegram, use an approved test chat. Open **Notifications → Channels**, select **Send test**, and compare the delivery entry with the message in the chat. Record it separately from event ingestion and delivery of real findings. [Telegram notifications](admin.md#telegram-notifications)
@@ -47,7 +47,7 @@ Use one copy for each independent run. Record run number 1, 2, or 3, the release
 
 | Step | Minutes | Result | Where you got stuck and what helped |
 | --- | --- | --- | --- |
-| Archive verification and first sign-in | | | |
+| Installation and first sign-in | | | |
 | Agent enrollment and first contact | | | |
 | First data for the source and a journal record | | | |
 | Compatibility check and audit preview, if available | | | |

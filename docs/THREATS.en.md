@@ -13,7 +13,7 @@ Verification applies only to the scenario shown. Journal and report entries can 
 
 | Threat | How SLI sees it | Data needed | Status | Gap |
 | --- | --- | --- | --- | --- |
-| Internet password guessing<br>T1110.001 | Password guessing against an account<br>`qw.password-brute-force`<br>Events 4625 | DC Security | Verified in the lab<br>2026-12-18<br>Seen daily on LAB-DC01. | — |
+| Internet password guessing<br>T1110.001 | Password guessing against an account<br>`qw.password-brute-force`<br>Events 4625 | DC Security | Verified in the lab<br>2026-12-18<br>Seen daily on a lab domain controller. | — |
 | Kerberos password guessing<br>T1110.001 | Password guessing against an account<br>`qw.password-brute-force`<br>Events 4771, 4625<br>4771 with status 0x18. | DC Security | In product, unverified | — |
 | NTLM password guessing without a client IP<br>T1110.001 | Password guessing against an account<br>`qw.password-brute-force`<br>Events 4776 | DC Security | Verified in the lab<br>2026-12-17<br>Stand, 4776 without IP. | — |
 | Kerberos password spraying<br>T1110.003 | Sign-in attempts across multiple accounts<br>`qw.password-spray`<br>Events 4771, 4625<br>Many accounts from one address. | DC Security | In product, unverified | — |

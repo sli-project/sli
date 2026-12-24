@@ -2,24 +2,62 @@
 
 [Русская версия](README.ru.md)
 
-SLI turns Windows security events and Active Directory snapshots into a queue of problems for domain administrators. It surfaces password attacks, privileged group changes and gaps in auditing, with the evidence behind each finding.
+SLI helps Windows domain administrators who have no security team. It collects Windows event logs and Active Directory data and shows what needs attention: password attacks, new members of privileged groups, risky domain settings and mass file changes.
 
-![SLI problems queue on a synthetic domain](docs/images/problem-queue.png)
+SLI runs on your own Debian server. The events it collects are stored there.
 
-## Install the beta on Debian
+![SLI problems queue with invented data](docs/images/problem-queue-en.png)
 
-[Install and upgrade SLI from the signed APT repository](docs/install/SERVER_INSTALL.en.md) on Debian 13 amd64.
+> This is a beta. Do not make it the only protection of your network.
 
-Open the HTTPS URL printed by setup and enroll the Windows agent. [Installation and first sign-in](docs/en/install.md) · [Connect an agent](docs/en/agents.md)
+## What the beta includes
 
-## What the agent collects
+- **Problems.** One queue with severity, object and time. Take a problem, postpone it or close it.
+- **Domain changes and event journal.** Who changed what and when. Search by person, computer or address.
+- **AD state.** Domain settings that attackers use, controller replication and certificate templates.
+- **Users, computers and Group Policy.** Object cards with sign-ins, groups and changes.
+- **File servers.** File actions in the folders you choose, mass operations, access rights and changes to them.
+- **Workstations.** Sign-ins, started programs, installed software, USB devices and the state of Windows protection.
+- **Notifications.** Email, Telegram, Syslog and webhook. Rules decide what is sent and to whom.
 
-On a domain controller, the Windows agent reads the event channels and collects the directory and Group Policy snapshots assigned to it. It sends batches to the SLI server over mutual TLS. The administrator can separately authorize the module that manages Windows audit settings. [Agent setup and permissions](docs/en/agents.md)
+[Threats SLI detects](docs/THREATS.en.md). Each entry says whether it was tested in our lab and what is missing.
 
-The detection catalog describes the evidence each rule needs and what the administrator can check next. [Detection catalog](docs/en/detections.md)
+## Requirements
 
-Threat coverage and gaps · [English](docs/THREATS.en.md) · [Русский](docs/THREATS.ru.md)
+- Server: clean Debian 13 amd64, 4 cores, 8 GB of memory, 20 GiB free on a local ext4 or XFS disk, sudo rights.
+- Agent: 64-bit Windows 10, Windows Server 2016 or later, administrator rights during installation.
+- HTTPS access from the computers to the SLI server.
 
-[Guides](docs/en/README.md) · [Rollback](docs/en/upgrade.md#restore-and-rollback) · [Administration](docs/en/admin.md) · [Troubleshooting](docs/en/troubleshooting.md) · [Security policy](SECURITY.md)
+## Installation
+
+1. Add the key and the signed repository once, following the [guide](docs/install/SERVER_INSTALL.en.md). It lists the checksum and the key fingerprint.
+2. Install SLI and run the setup:
+
+   ```sh
+   sudo apt update && sudo apt install sli
+   sudo sli-setup
+   ```
+
+3. Open the address printed by the setup and [sign in for the first time](docs/en/install.md#first-sign-in).
+
+To upgrade, run `sudo apt update && sudo apt upgrade` or use **Administration → System status → Update**. SLI backs up the database first.
+
+## Connecting an agent
+
+1. Open **Agents → Add agent** and download the agent for Windows. It already contains your server address.
+2. Run the installer on a domain controller as administrator.
+3. Wait until the computer appears in the list.
+
+Start with one domain controller, then add the others, file servers and workstations. The beta installer has no publisher signature, so Windows may show a warning. The checksum is shown next to the download. [More about the agent](docs/en/agents.md)
+
+A new agent turns on the Windows auditing that the checks need. You can switch this off in the agent card. If Group Policy controls auditing, SLI leaves it unchanged.
+
+The downloaded installer contains a registration key. Give the file only to people who install agents.
+
+## Beta limitations
+
+[Known limitations](CHANGELOG.md#known-limitations) · [What is new](CHANGELOG.md#what-is-new)
+
+[Guides](docs/en/README.md) · [Administration](docs/en/admin.md) · [Troubleshooting](docs/en/troubleshooting.md) · [Report a vulnerability](SECURITY.md)
 
 [Apache-2.0 license](LICENSE) · [Third-party notices](NOTICE)
