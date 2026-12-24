@@ -28,9 +28,39 @@ public sealed class WorkstationsV2ControlsPostgresTests
     private const string ExceptionsRoute = "/api/v2/reports/workstations.overview/unwanted-software/exceptions";
     private const string FolderAuditsRoute = "/api/v2/reports/workstations.overview/folder-audits";
 
-    private sealed class Connections(SqlPostgresFixture fixture) : IPostgresConnectionFactory
+    private sealed class Connections : IPostgresConnectionFactory, IAsyncDisposable
     {
-        public Task<NpgsqlConnection> OpenAsync(CancellationToken ct) => fixture.Pg.OpenAsync(ct, "adlog_user");
+        private readonly NpgsqlDataSource pool;
+        private readonly Guid ownerId;
+
+        private Connections(NpgsqlDataSource pool, Guid ownerId)
+        {
+            this.pool = pool;
+            this.ownerId = ownerId;
+        }
+
+        public static async Task<Connections> CreateAsync(SqlPostgresFixture fixture, NpgsqlConnection owner, CancellationToken ct)
+        {
+            var id = Assert.IsType<Guid>(await Ws.Scalar(owner, "select id from sli_p04_test_owner", ct));
+            var pool = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(fixture.Pg.ConnectionString)
+                { Pooling = true, NoResetOnClose = true }.ConnectionString);
+            return new Connections(pool, id);
+        }
+
+        public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
+        {
+            var db = await pool.OpenConnectionAsync(ct);
+            try
+            {
+                await Ws.Exec(db, "reset role", ct);
+                Assert.Equal(ownerId, await Ws.Scalar(db, "select id from sli_p04_test_owner", ct));
+                await Ws.Exec(db, "set role adlog_user", ct);
+                return db;
+            }
+            catch { await db.DisposeAsync(); throw; }
+        }
+
+        public ValueTask DisposeAsync() => pool.DisposeAsync();
     }
 
     private static AccessFacts AdminFacts(string role = "admin")
@@ -200,7 +230,8 @@ public sealed class WorkstationsV2ControlsPostgresTests
         var first = await Station("first.example.test", "a");
         var second = await Station("second.example.test", "b");
         var facts = AdminFacts("viewer");
-        await using var host = await ReportFixture.Start(facts, workstationRoutes: true, connections: new Connections(fixture));
+        await using var connections = await Connections.CreateAsync(fixture, db, ct);
+        await using var host = await ReportFixture.Start(facts, workstationRoutes: true, connections: connections);
         async Task<JsonObject> Read(int count, int stations)
         {
             using var response = await host.Client.GetAsync($"{ControlsRoute}?domain={domain}&period=24h", ct);
@@ -558,7 +589,8 @@ public sealed class WorkstationsV2ControlsPostgresTests
             await insertEvents.ExecuteNonQueryAsync(ct);
         }
 
-        await using var host = await ReportFixture.Start(AdminFacts("viewer"), workstationRoutes: true, connections: new Connections(fixture));
+        await using var connections = await Connections.CreateAsync(fixture, owner, ct);
+        await using var host = await ReportFixture.Start(AdminFacts("viewer"), workstationRoutes: true, connections: connections);
         string stationKey = agentId.ToString("D");
 
         // 1. Reader (viewer) gets 403 on all mutations
@@ -731,8 +763,9 @@ public sealed class WorkstationsV2ControlsPostgresTests
         async Task<JsonObject> ReadControls()
         {
             using var response = await host.Client.GetAsync($"{ControlsRoute}?domain={domainId}&period=24h", ct);
-            response.EnsureSuccessStatusCode();
-            return await ReportFixture.Body(response);
+            string raw = await response.Content.ReadAsStringAsync(ct);
+            Assert.True(response.IsSuccessStatusCode, $"HTTP {(int)response.StatusCode}: {raw}");
+            return JsonNode.Parse(raw)!.AsObject();
         }
 
         // A report reader without Defender access must see the same posture as before collection.
@@ -919,7 +952,8 @@ public sealed class WorkstationsV2ControlsPostgresTests
             await seed.ExecuteNonQueryAsync(ct);
         }
 
-        await using var host = await ReportFixture.Start(AdminFacts() with { IsOwner = true }, workstationRoutes: true, connections: new Connections(fixture));
+        await using var connections = await Connections.CreateAsync(fixture, owner, ct);
+        await using var host = await ReportFixture.Start(AdminFacts() with { IsOwner = true }, workstationRoutes: true, connections: connections);
 
         await using (var db = await fixture.Pg.OpenAsync(ct, "adlog_user"))
         await using (var tx = await db.BeginTransactionAsync(ct))
