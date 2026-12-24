@@ -39,6 +39,7 @@ RISKS = {
             "Sli.Server.Tests.Storage.DbLoadIndexesPostgresTests",
         ),
     ),
+    "names": (("config/i18n/",), ("Sli.Server.Tests.Reporting.RuleQualityTests",)),
 }
 
 

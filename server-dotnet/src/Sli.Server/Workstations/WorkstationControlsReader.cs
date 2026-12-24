@@ -413,33 +413,65 @@ internal static class WorkstationControlsReader
     {
         const string unknown = "unknown";
         if (principal is null || station["fw_context"] is not JsonObject agent
-            || agent["config"] is not JsonObject config || agent["collection_policy"] is not JsonObject
-            || station["df_observation"] is not JsonObject observation
-            || observation["firewall"] is not JsonObject fw || !WorkstationDefender.ValidFirewall(fw)
-            || fw["third_party"]?.GetValue<bool>() != false
-            || !Iso8601.TryParseUtc(observation["observed_at"]?.ToString(), out var at)
-            || !Guid.TryParse(station["transport_agent_id"]?.ToString(), out var id)
-            || station["source_instance_id"]?.ToString() is not string source)
+            || agent["config"] is not JsonObject config || agent["collection_policy"] is not JsonObject controls
+            || !JsonRead.TryInteger(station["server_id"], out var serverId)
+            || !JsonRead.TryInteger(station["domain_id"], out var domainId))
             return (unknown, null, null, null);
 
-        var scope = new WorkstationJournalScope(station["server_id"]!.GetValue<long>(), station["domain_id"]!.GetValue<long>(),
+        var scope = new WorkstationJournalScope((long)serverId, (long)domainId,
             "", "", WorkstationFolderAuditControl.WithFolderTargets(config, agent["targets"] as JsonArray), false);
         if (!WorkstationDefenderControl.CanRead(access, principal, scope))
             return (unknown, null, null, null);
-        WorkstationDefenderControl.Target target;
-        try { target = WorkstationDefenderControl.EvaluateTarget(agent, id, source, scope, now); }
-        catch (AgentException) { return (unknown, null, null, null); }
-        if (target.Blocker != null || target.Binding != agent["binding"]?.ToString()
-            || !JsonRead.TryInteger(observation["revision"], out var revision) || revision != target.Revision
-            || at > now || now - at >= TimeSpan.FromSeconds(target.MaxAge))
-            return (unknown, null, null, null);
+
+        JsonObject fw;
+        if (agent["firewall"] is JsonNode reportedNode)
+        {
+            if (reportedNode is not JsonObject reported
+                || reported["state"] is not JsonObject state || !WorkstationDefender.ValidFirewall(state)
+                || state["third_party"]?.GetValue<bool>() != false
+                || !Iso8601.TryParseUtc(reported["reported_at"]?.ToString(), out var reportedAt)
+                || reportedAt > now || now - reportedAt >= TimeSpan.FromSeconds(WorkstationDefenderControl.MaxAge(controls))
+                || !JsonRead.TryInteger(reported["revision"], out var reportedRevision)
+                || !JsonRead.TryInteger(agent["policy_revision"], out var policyRevision)
+                || !JsonRead.TryInteger(agent["applied_policy_revision"], out var appliedRevision)
+                || reportedRevision != policyRevision || reportedRevision != appliedRevision
+                || controls["state"]?.ToString() != "active"
+                || agent["rights_probe"]?["windows_product_type"]?.ToString() != "WinNT")
+                return (unknown, null, null, null);
+            try
+            {
+                if (!WorkstationPolicy.Parse(config).FamilyEnabled("protection"))
+                    return (unknown, null, null, null);
+            }
+            catch (AgentException) { return (unknown, null, null, null); }
+            fw = state;
+        }
+        else
+        {
+            if (station["df_observation"] is not JsonObject observation
+                || observation["firewall"] is not JsonObject observedFw || !WorkstationDefender.ValidFirewall(observedFw)
+                || observedFw["third_party"]?.GetValue<bool>() != false
+                || !Iso8601.TryParseUtc(observation["observed_at"]?.ToString(), out var at)
+                || !Guid.TryParse(station["transport_agent_id"]?.ToString(), out var id)
+                || station["source_instance_id"]?.ToString() is not string source)
+                return (unknown, null, null, null);
+
+            WorkstationDefenderControl.Target target;
+            try { target = WorkstationDefenderControl.EvaluateTarget(agent, id, source, scope, now); }
+            catch (AgentException) { return (unknown, null, null, null); }
+            if (target.Blocker != null || target.Binding != agent["binding"]?.ToString()
+                || !JsonRead.TryInteger(observation["revision"], out var revision) || revision != target.Revision
+                || at > now || now - at >= TimeSpan.FromSeconds(target.MaxAge))
+                return (unknown, null, null, null);
+            fw = observedFw;
+        }
 
         bool? running = fw["service_running"]?.GetValue<bool>();
         var profiles = new JsonObject();
         foreach (string name in new[] { "domain", "private", "public" }) profiles[name] = fw[name]?.DeepClone();
-        string state = running == false || profiles.Any(p => p.Value?.GetValue<bool>() == false) ? "off"
+        string resultState = running == false || profiles.Any(p => p.Value?.GetValue<bool>() == false) ? "off"
             : running == true && profiles.All(p => p.Value?.GetValue<bool>() == true) ? "ok" : unknown;
-        return (state, profiles, running, fw["active_profiles"]?.GetValue<int>());
+        return (resultState, profiles, running, fw["active_profiles"]?.GetValue<int>());
     }
 
     private static async Task<bool> TableExistsAsync(NpgsqlConnection db, NpgsqlTransaction tx, string regclass, CancellationToken ct)
@@ -559,27 +591,29 @@ internal static class WorkstationControlsReader
         string hwJoin = hasHardware
             ? "left join public.workstation_hardware_latest465 hw on hw.server_id=a.server_id and hw.domain_id=a.domain_id and hw.source_id::text=a.source_instance_id"
             : "";
-        bool hasTargets = hasDefender && await WorkstationFolderAuditControl.TableAvailableAsync(db, tx, ct);
+        bool hasTargets = await WorkstationFolderAuditControl.TableAvailableAsync(db, tx, ct);
         string targetScope = hasTargets ? FolderTargetScope : "";
         string targets = hasTargets ? FolderTargets : "null::jsonb";
         string targetJoin = hasTargets ? FolderTargetJoin : "";
-        string dfSelect = hasDefender ? $"""
-            df.enabled as df_enabled, df.received_at as df_received_at, df.observation as df_observation,
-            case when df.enabled and df.observation ? 'firewall' and sa.machine_role='workstation' and sa.status='active'
+        string dfBinding = hasDefender ? "case when df.enabled then df.binding_sha256 end" : "null::text";
+        string dfSelect = (hasDefender
+            ? "df.enabled as df_enabled, df.received_at as df_received_at, df.observation as df_observation,"
+            : "false as df_enabled, null::timestamptz as df_received_at, null::jsonb as df_observation,") + $"""
+
+            case when sa.machine_role='workstation' and sa.status='active'
                       and a.collection_state='enabled' and sa.applied_collection_state='active'
-                 then jsonb_build_object('binding',df.binding_sha256,'config',fa.module->'config','targets',{targets},
+                 then jsonb_build_object('binding',{dfBinding},'config',fa.module->'config','targets',{targets},
+                     'firewall',sa.rights_probe->'workstation_firewall',
                      'rights_probe',jsonb_build_object('windows_product_type',sa.rights_probe->'windows_product_type',
                          'workstation_defender_v1',sa.rights_probe->'workstation_defender_v1'),
                      'policy_revision',sa.policy_revision,'applied_policy_revision',sa.applied_policy_revision,
                      'last_seen',sa.last_seen,'collection_policy',sa.collection_policy) end as fw_context
-            """ : "false as df_enabled, null::timestamptz as df_received_at, null::jsonb as df_observation";
-        string dfJoin = hasDefender
-            ? """
-              left join public.sli_workstation_defender597 df on df.agent_id=sa.id
+            """;
+        string dfJoin = (hasDefender ? "left join public.sli_workstation_defender597 df on df.agent_id=sa.id\n" : "")
+            + """
               left join agents fa on fa.transport_agent_id=a.transport_agent_id
                   and fa.server_id=a.server_id and fa.domain_id=a.domain_id
-              """
-            : "";
+              """;
         string adIpSelect = hasAdVersions ? "coalesce(ev.attributes_json#>>'{attributes,ipv4s,0}', ev.attributes_json#>>'{ipv4s,0}') as ip_address" : "null::text as ip_address";
         string adIpJoin = hasAdVersions
             ? "left join public.ad_context_entity_versions ev on ev.entity_id=a.entity_id and ev.source_section='directory_accounts' and ev.valid_to_utc is null"

@@ -60,6 +60,106 @@ public sealed class AgentRuntimeTests : IDisposable
         public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now) => new();
     }
 
+    private sealed class FirewallPolicyServer(bool requestFirewall, bool includeDcModule = false) : HttpMessageHandler
+    {
+        public string? FirewallReportHeader { get; private set; }
+        public JsonObject? PolicyReport { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = new JsonObject();
+            if (request.RequestUri!.AbsolutePath == "/api/v1/agent/identity")
+            {
+                FirewallReportHeader = request.Headers.TryGetValues(WorkstationDefender.FirewallReportHeader, out var values)
+                    ? values.Single() : null;
+                body["agent_id"] = Helpers.AgentId;
+                body["policy_revision"] = 1;
+                body["collection_policy"] = new JsonObject { ["state"] = "paused" };
+                var modules = new JsonArray();
+                if (includeDcModule)
+                {
+                    modules.Add(new JsonObject
+                    {
+                        ["module_id"] = AdDcModule.ModuleId,
+                        ["enabled"] = true,
+                        ["config"] = new JsonObject
+                        {
+                            ["source_name"] = "dc.example.test",
+                            ["connect_address"] = "localhost",
+                            ["channels"] = new JsonObject(DcCursor.Channels.Take(3)
+                                .Select(name => KeyValuePair.Create(name, (JsonNode?)JsonValue.Create(name == "Security")))),
+                        },
+                    });
+                }
+                body["assigned_modules"] = modules;
+                if (requestFirewall) body[WorkstationDefender.FirewallRequest] = true;
+            }
+            else if (request.RequestUri.AbsolutePath == "/api/v1/agent/policy-report")
+            {
+                PolicyReport = JsonNode.Parse(await request.Content!.ReadAsStringAsync(cancellationToken))!.AsObject();
+            }
+            else Assert.Equal("/api/v1/agent/windows-audit-report", request.RequestUri.AbsolutePath);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(body) };
+        }
+    }
+
+    [Fact]
+    public async Task WorkstationFirewallPolicyReportHonorsServerRequestAndReaderFailures()
+    {
+        var expected = new WorkstationDefender.Firewall(true, true, false, true, false, 5);
+        async Task<(CycleStatus Status, string? Header, JsonObject? Report, int Reads)> RunAsync(
+            bool requestFirewall, Func<WorkstationDefender.Firewall> reader, bool includeDcModule = false)
+        {
+            var dir = Path.Combine(_directory, Guid.NewGuid().ToString("N"));
+            var options = new AgentOptions
+            {
+                ServerUrl = "https://synthetic.example.test/",
+                CaBundle = Path.Combine(dir, "server-ca.pem"),
+                StateDir = Path.Combine(dir, "state"),
+                TokenFile = Path.Combine(dir, "bootstrap-token"),
+            };
+            var store = AgentRuntime.CreateIdentityStore(options);
+            store.Prepare();
+            using var authority = new TestAuthority();
+            using (store.Accept(authority.Issue(store), Helpers.Now)) { }
+            int reads = 0;
+            using var server = new FirewallPolicyServer(requestFirewall, includeDcModule);
+            using var runtime = new AgentRuntime(Microsoft.Extensions.Options.Options.Create(options), new TestClock(), _ =>
+                new AgentHttpClient(new HttpClient(server, disposeHandler: false) { BaseAddress = new Uri(options.ServerUrl) }),
+                audit: new InactiveAudit(),
+                firewallReader: () => { reads++; return reader(); });
+            var status = await runtime.RunCycleAsync(CancellationToken.None);
+            return (status, server.FirewallReportHeader, server.PolicyReport, reads);
+        }
+
+        var (askedStatus, askedHeader, askedReport, askedReads) = await RunAsync(true, () => expected);
+        Assert.Null(askedStatus.ErrorCode);
+        Assert.False(askedStatus.DeliveryFailed);
+        Assert.Equal(1, askedReads);
+        Assert.Equal(OperatingSystem.IsWindows() ? "1" : null, askedHeader);
+        Assert.NotNull(askedReport);
+        Assert.True(JsonNode.DeepEquals(expected.ToJson(), askedReport[WorkstationDefender.FirewallState]));
+
+        var (notAskedStatus, _, notAskedReport, notAskedReads) = await RunAsync(false, () => expected);
+        Assert.Null(notAskedStatus.ErrorCode);
+        Assert.Equal(0, notAskedReads);
+        Assert.NotNull(notAskedReport);
+        Assert.False(notAskedReport.ContainsKey(WorkstationDefender.FirewallState));
+
+        var (failedStatus, _, failedReport, failedReads) = await RunAsync(true, () => throw new InvalidOperationException("firewall reader unavailable"));
+        Assert.Null(failedStatus.ErrorCode);
+        Assert.False(failedStatus.DeliveryFailed);
+        Assert.Equal(1, failedReads);
+        Assert.NotNull(failedReport);
+        Assert.False(failedReport.ContainsKey(WorkstationDefender.FirewallState));
+
+        var (dcStatus, _, dcReport, dcReads) = await RunAsync(true, () => expected, includeDcModule: true);
+        Assert.Null(dcStatus.ErrorCode);
+        Assert.Equal(0, dcReads);
+        Assert.NotNull(dcReport);
+        Assert.False(dcReport.ContainsKey(WorkstationDefender.FirewallState));
+    }
+
     private readonly string _directory = Helpers.TempDirectory();
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
