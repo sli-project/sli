@@ -53,6 +53,9 @@ Since the release of 18 December 2026.
 - На рабочей станции с очень частыми событиями часть журнала Security может потеряться.
 - О части проблем оповещение не приходит, они видны только в очереди.
 - На файловых серверах записываются изменение, удаление и смена прав. Успешное чтение файлов не записывается.
+- На файловом сервере включение аудита на папке с десятками тысяч файлов идёт долго: 100 тысяч файлов занимают несколько часов. Пока оно идёт, остальные папки этого сервера ждут, отменить включение нельзя. Начинайте с небольших папок.
+- Если папку переименовали после включения аудита, после выключения на ней остаётся аудит SLI.
+- Если человек изменил права в самой записи аудита SLI, выключение не завершится, пока он не удалит эту запись в Windows. До этого включить аудит других папок на том же сервере нельзя.
 - Правила Sigma по умолчанию выключены.
 
 ## Known limitations
@@ -65,6 +68,9 @@ Since the release of 18 December 2026.
 - A workstation with very frequent events may lose part of its Security log.
 - Some problems do not send a notification and appear only in the queue.
 - File servers record changes, deletions and changes of rights. Successful file reads are not recorded.
+- On a file server, turning on auditing for a folder with tens of thousands of files takes a long time: 100,000 files take several hours. Until it finishes, the other folders on that server wait, and it cannot be cancelled. Start with small folders.
+- If a folder is renamed after auditing was turned on, SLI auditing stays on it after auditing is turned off.
+- If someone changes the rights in the SLI audit entry itself, turning auditing off does not finish until they delete that entry in Windows. Until then, auditing cannot be turned on for other folders on the same server.
 - Sigma rules are off by default.
 
 ## До беты
