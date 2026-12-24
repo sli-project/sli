@@ -25,12 +25,20 @@ public sealed record FileAuditPolicy(JsonObject Value)
     public bool IsServerFileEvent(int id) => ServerFileEvents.Contains(id) || id == 1102 || id == 4658 && OptionalEvents;
     public const string Provider = "Microsoft-Windows-Security-Auditing";
 
+    private static bool ReservedName(string component)
+    {
+        var dot = component.IndexOf('.');
+        var name = (dot < 0 ? component : component[..dot]).TrimEnd(' ').ToUpperInvariant();
+        return name is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$"
+            || name.Length == 4 && name[..3] is "COM" or "LPT" && "123456789\u00b9\u00b2\u00b3".Contains(name[3]);
+    }
+
     public static string LocalPath(string value)
     {
-        if (value.Length is < 3 or > 4096 || !char.IsAsciiLetter(value[0]) || value[1] != ':' || value[2] is not ('\\' or '/')
+        if (value.Length is < 3 or > 32767 || !char.IsAsciiLetter(value[0]) || value[1] != ':' || value[2] is not ('\\' or '/')
             || value.Any(c => c < 32 || "*?\"<>|".Contains(c)) || value[2..].Contains(':')) throw new AgentException("file_audit_path_invalid");
         var parts = value[3..].Replace('/', '\\').Split('\\');
-        if (parts.Any(p => p is "." or ".." || p.TrimEnd(' ', '.') != p)) throw new AgentException("file_audit_path_invalid");
+        if (parts.Any(p => p is "." or ".." || p.TrimEnd(' ', '.') != p || ReservedName(p))) throw new AgentException("file_audit_path_invalid");
         return value[..2] + "\\" + string.Join('\\', parts.Where(p => p.Length > 0));
     }
 

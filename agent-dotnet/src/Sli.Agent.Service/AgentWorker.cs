@@ -63,7 +63,9 @@ public sealed class AgentWorker(AgentRuntime runtime, ILogger<AgentWorker> logge
             if (runtime.ContinueImmediately) continue;
             try
             {
-                await DelayAsync(Backoff.Delay(runtime.IntervalSeconds, failures, errorCode: status.ErrorCode), stoppingToken).ConfigureAwait(false);
+                var delay = Backoff.Delay(runtime.IntervalSeconds, failures, errorCode: status.ErrorCode);
+                if (failures == 0 && status.ErrorCode is null) delay -= runtime.FileAuditCycleTime;
+                if (delay > TimeSpan.Zero) await DelayAsync(delay, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

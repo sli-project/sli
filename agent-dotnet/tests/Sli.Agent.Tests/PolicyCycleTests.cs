@@ -965,6 +965,46 @@ public sealed class PolicyCycleTests : IDisposable
         };
     }
 
+    [Theory]
+    [InlineData("accepted")]
+    [InlineData("refused")]
+    [InlineData("budget")]
+    [InlineData("cancel")]
+    public async Task FileAuditPagesShareOneCycleAndStopAtTheFirstBarrier(string mode)
+    {
+        using var stop = new CancellationTokenSource();
+        var config = FileAuditManagerTests.Config();
+        config["inventory_objects"] = 1;
+        config["wall_seconds"] = 5;
+        _assignment["assigned_modules"] = new JsonArray();
+        _assignment["file_audit"] = FileAuditManagerTests.Request("check",config:config);
+        _fileApi = new FileAuditManagerTests.FakeFileApi(Path.Combine(_options.StateDir,"file-audit"))
+            { ChildNames = ["a","b"] };
+        var sent = new List<JsonNode>();
+        _fileAuditReport = (body,_) =>
+        {
+            sent.Add(body);
+            if (sent.Count == 2)
+            {
+                if (mode == "refused") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+                if (mode == "budget") _clock.Now = _clock.Now.AddSeconds(5);
+                if (mode == "cancel") stop.Cancel();
+            }
+            return Task.FromResult(AcceptedFileAuditReport());
+        };
+        if (mode == "cancel")
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Runtime().RunCycleAsync(stop.Token));
+        else Assert.Null((await Runtime().RunCycleAsync(stop.Token)).ErrorCode);
+        int[] Pages() => sent.Select(body => body["snapshots"]![0]!["page_number"]!.GetValue<int>()).ToArray();
+        Assert.Equal(mode == "accepted" ? new[] {0,1,2} : [0,1],Pages());
+        if (mode != "refused") return;
+        Assert.True(JsonNode.DeepEquals(sent[1],PendingFileAuditReport()));
+        _clock.Now = _clock.Now.AddMinutes(1);
+        Assert.Null((await Runtime().RunCycleAsync(stop.Token)).ErrorCode);
+        Assert.Equal(new[] {0,1,1,2},Pages());
+        Assert.True(JsonNode.DeepEquals(sent[1],sent[2]));
+    }
+
     private JsonNode? PendingFileAuditReport()
     {
         var path = Path.Combine(_options.StateDir, "file-audit", "state.json");

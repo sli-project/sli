@@ -82,12 +82,12 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
             foreach (var (_,node) in walks)
             {
                 var w = node!.AsObject();
-                if (w["stack"] is not JsonArray stack || stack.Count > 100000 || !JsonRead.TryInteger(w["page"],out var page) || page < 0
+                if (w["stack"] is not JsonArray stack || !JsonRead.TryInteger(w["page"],out var page) || page < 0
                     || !JsonRead.TryInteger(w["gaps"],out var gaps) || gaps < 0 || w["done"] is not JsonValue done || !done.TryGetValue<bool>(out _)) throw new FormatException();
                 if (!w.ContainsKey("sacl_missing")) w["sacl_missing"]=null;
                 foreach (var item in stack)
                 {
-                    if (item is not JsonArray a || a.Count != 2 || !JsonRead.TryString(a[0],out var path) || !JsonRead.TryInteger(a[1],out var depth) || depth < 0 || depth > 64) throw new FormatException();
+                    if (item is not JsonArray a || a.Count is not (2 or 3) || a.Count == 3 && !JsonRead.TryString(a[2],out _) || !JsonRead.TryString(a[0],out var path) || !JsonRead.TryInteger(a[1],out var depth) || depth < 0) throw new FormatException();
                     FileAuditPolicy.LocalPath(path);
                 }
             }
@@ -101,7 +101,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var state = Load();
         if (JsonNode.DeepEquals(state["pending_report"],report)) { state["pending_report"]=null; Save(state); }
     }
-    public FileAuditReconcileResult Reconcile(AgentPolicy policy, IWindowsAudit? audit, DateTimeOffset now, bool readDiagnostics = false)
+    public FileAuditReconcileResult Reconcile(AgentPolicy policy, IWindowsAudit? audit, DateTimeOffset now, bool readDiagnostics = false, CancellationToken stopping = default, Func<bool>? budgetExpired = null)
     {
         var state = Load(); // Invalid ownership must also block shared policy writes.
         var parsed = policy.FileAuditRequest is null ? null : FileAuditPolicy.ParseRequest(policy.FileAuditRequest);
@@ -340,7 +340,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                 try
                 {
                     (scope,snapshot) = Inventory(state,root,config,cmd,now,writable && action == "apply" && policyOk,
-                        value => stage = value, applyLocalGroups);
+                        value => stage = value, applyLocalGroups, stopping, budgetExpired);
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
@@ -410,7 +410,13 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
     }
     private JsonObject InventoryShare(JsonObject root) => Text(root,"share_name") == "" ? new JsonObject { ["name"]="",["path"]=root["path"]!.DeepClone(),["dacl"]="",["complete"]=true } : api.Share(Text(root,"share_name"),Text(root,"path"));
     private static string ObjectKey(JsonObject objects,string path) => objects.Select(x => x.Key).FirstOrDefault(k => k.Equals(path,StringComparison.OrdinalIgnoreCase)) ?? path;
-    private (JsonObject Scope,JsonObject Snapshot) Inventory(JsonObject state,JsonObject root,FileAuditPolicy config,JsonObject cmd,DateTimeOffset now,bool apply,Action<string> setReadStage,JsonObject? cachedLocalGroups)
+    private static readonly IComparer<string> NameOrder = Comparer<string>.Create((left,right) =>
+    {
+        var result = StringComparer.OrdinalIgnoreCase.Compare(left,right);
+        return result != 0 ? result : StringComparer.Ordinal.Compare(left,right);
+    });
+
+    private (JsonObject Scope,JsonObject Snapshot) Inventory(JsonObject state,JsonObject root,FileAuditPolicy config,JsonObject cmd,DateTimeOffset now,bool apply,Action<string> setReadStage,JsonObject? cachedLocalGroups, CancellationToken stopping, Func<bool>? budgetExpired)
     {
         var timer = System.Diagnostics.Stopwatch.StartNew(); TimeSpan Clock() => clock?.Invoke() ?? timer.Elapsed;
         var deadline = Clock() + TimeSpan.FromSeconds(config.Number("wall_seconds"));
@@ -434,16 +440,71 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         setReadStage("inventory");
         var metadataIncomplete = !share["complete"]!.GetValue<bool>() || !groups["complete"]!.GetValue<bool>();
         var objects = state["objects"]!.AsObject();
+        if (stack.Any(frame => !FileAuditPolicy.InRoot(frame![0]!.ToString(),rootPath)))
+            throw new AgentException("file_audit_scope_escape");
+        var keys = objects.ToDictionary(pair => pair.Key, pair => pair.Key, StringComparer.OrdinalIgnoreCase);
+        var rowBytes = 2; // Array brackets, then one comma between adjacent rows.
+        var pageLimit = Math.Min(config.Number("max_bytes"),48*1024-16384);
+        var pageObjects = config.Number("inventory_objects");
+        var children = new Dictionary<JsonArray,(string[] Names,int Next)>();
+        bool Expired() => Clock() >= deadline || budgetExpired?.Invoke() == true;
+
+        string[]? OrderedNames(IFileAuditObject directory)
+        {
+            var names = new List<string>();
+            foreach (var name in directory.Children())
+            {
+                stopping.ThrowIfCancellationRequested();
+                if (Expired()) return null;
+                names.Add(name);
+            }
+            var ordered = names.ToArray();
+            Array.Sort(ordered,NameOrder);
+            return ordered;
+        }
+
         while (stack.Count > 0)
         {
-            if (seen >= config.Number("inventory_objects") || Clock() >= deadline) { gaps++; break; }
-            var item = stack[^1]!.AsArray(); var path = item[0]!.ToString(); var depth = item[1]!.GetValue<int>(); stack.RemoveAt(stack.Count-1); seen++;
-            var objectKey = ObjectKey(objects,path);
+            stopping.ThrowIfCancellationRequested();
+            if (Expired()) break;
+            var item = stack[^1]!.AsArray();
+            var path = item[0]!.ToString();
+            var depth = item[1]!.GetValue<int>();
             var objectStage = "directory";
+            var objectKey = path;
             try
             {
-                if (!FileAuditPolicy.InRoot(path,rootPath)) throw new AgentException("file_audit_scope_escape");
                 setReadStage(objectStage);
+                if (item.Count == 3)
+                {
+                    if (!children.TryGetValue(item,out var cursor))
+                    {
+                        using var parent = api.Open(path,rootPath);
+                        var names = OrderedNames(parent);
+                        if (names is null) break;
+                        var index = Array.BinarySearch(names,item[2]!.ToString(),NameOrder);
+                        cursor = (names,index < 0 ? ~index : index+1);
+                    }
+                    if (cursor.Next == cursor.Names.Length)
+                    {
+                        children.Remove(item);
+                        stack.RemoveAt(stack.Count-1);
+                        continue;
+                    }
+                    if (seen >= pageObjects || Expired()) break;
+                    var name = cursor.Names[cursor.Next];
+                    children[item] = (cursor.Names,cursor.Next+1);
+                    item[2] = name;
+                    if (name.Length == 0 || name.IndexOfAny(['\\','/',':']) >= 0) { gaps++; continue; }
+                    string child;
+                    try { child = FileAuditPolicy.LocalPath(path.TrimEnd('\\')+"\\"+name); }
+                    catch (AgentException) { gaps++; continue; }
+                    stack.Add(new JsonArray(child,depth+1));
+                    continue;
+                }
+                if (seen >= pageObjects) break;
+                seen++;
+                objectKey = keys.GetValueOrDefault(path,path);
                 using var obj = api.Open(path,rootPath);
                 objectStage = "acl";
                 setReadStage(objectStage);
@@ -452,7 +513,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                 var protectedChild = path != rootPath && row["sacl_protected"]!.GetValue<bool>();
                 var eligible = path == rootPath || root["sacl"]![Text(row,"object_type") == "directory" ? "inherit_directories" : "inherit_files"]!.GetValue<bool>();
                 var aces = FileAuditPolicy.DesiredAces(root); var plan = eligible && !protectedChild ? obj.Plan(aces) : Text(row,"sacl");
-                if (protectedChild) gaps++;
+
                 var conflict=false;
                 if (apply && eligible && !protectedChild)
                 {
@@ -464,11 +525,12 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                         var allowed = Text(saved,"phase") == "pending" ? new[] {Text(saved,"previous"),Text(saved,"applied")} : [Text(saved,"applied")];
                         if (Text(saved,"phase") is "conflict" or "restoring" || Text(row,"object_id") != Text(saved,"object_id") || !allowed.Contains(Text(row,"sacl"))
                             || saved["security_hash"] is not null && Text(saved,"previous") == Text(saved,"applied") && Text(saved,"security_hash") != SecurityHash(row))
-                        { saved["phase"]="conflict"; Save(state); gaps++; conflict=true; plan=Text(row,"sacl"); }
+                        { saved["phase"]="conflict"; Save(state); conflict=true; plan=Text(row,"sacl"); }
                     }
                     if (plan != Text(row,"sacl"))
                     {
                         if (objects.Count >= 100000 && saved is null) throw new AgentException("file_audit_state_limit");
+                        keys[path]=objectKey;
                         objects[objectKey]=new JsonObject { ["root"]=saved?["root"]?.DeepClone() ?? JsonValue.Create(rootPath),["object_id"]=row["object_id"]!.DeepClone(),
                             ["previous"]=saved?["previous"]?.DeepClone() ?? row["sacl"]!.DeepClone(),["applied"]=plan,["phase"]="pending" };
                         if (!config.Workstation && (saved is null || saved["security_hash"] is not null))
@@ -482,28 +544,35 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                 }
                 var missing = eligible && !protectedChild && obj.Plan(aces) != Text(row,"sacl");
                 var candidate = (JsonObject)row.DeepClone(); candidate["path"]=path; candidate["sacl_missing"]=missing;
-                if (CanonicalJson.ToBytes(new JsonArray(rows.Select(r => r!.DeepClone()).Append(candidate.DeepClone()).ToArray())).Length > Math.Min(config.Number("max_bytes"),48*1024-16384))
-                { if (rows.Count > 0) stack.Add(new JsonArray(path,depth)); else gaps++; break; }
-                rows.Add(candidate); if (walk["sacl_missing"] is not null) walk["sacl_missing"]=walk["sacl_missing"]!.GetValue<int>() + (missing ? 1 : 0);
+                var length = CanonicalJson.ToBytes(candidate).Length + (rows.Count == 0 ? 0 : 1);
+                if (rowBytes + length > pageLimit)
+                {
+                    if (rows.Count > 0) break;
+                    gaps++; // An individually oversized row must not hide its descendants.
+                }
+                else
+                {
+                    rowBytes += length;
+                    rows.Add(candidate);
+                    if (walk["sacl_missing"] is not null) walk["sacl_missing"]=walk["sacl_missing"]!.GetValue<int>() + (missing ? 1 : 0);
+                }
+                if (protectedChild || conflict) gaps++;
                 objectStage = "directory";
                 setReadStage(objectStage);
                 if (Text(row,"object_type") == "directory" && !protectedChild && !conflict)
-                    foreach (var name in obj.Children())
-                    {
-                        if (depth >= config.Number("inventory_depth") || stack.Count+seen >= config.Number("inventory_objects") || Clock() >= deadline) { gaps++; break; }
-                        if (name.Length == 0 || name.IndexOfAny(['\\','/',':']) >= 0) throw new AgentException("file_audit_scope_escape");
-                        var child = FileAuditPolicy.LocalPath(path.TrimEnd('\\')+"\\"+name); stack.Add(new JsonArray(child,depth+1));
-                    }
+                {
+                    item.Add("");
+                    if (Expired() || OrderedNames(obj) is not { } names) break;
+                    children[item] = (names,0);
+                }
+                else stack.RemoveAt(stack.Count-1);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                if (depth == 0 && rows.Count == 0 && !apply)
-                {
-                    stack.Add(new JsonArray(path, depth));
-                    throw;
-                }
+                if (item.Count == 2 && depth == 0 && rows.Count == 0 && !apply) throw;
                 inventoryFailure ??= FileAuditNativeReadException.Reason(objectStage, e);
-                if (objects[objectKey]?["phase"]?.ToString() == "pending") { stack.Add(new JsonArray(path,depth)); break; }
+                if (objects[objectKey]?["phase"]?.ToString() == "pending") break;
+                stack.RemoveAt(stack.Count-1);
                 gaps++;
             }
         }

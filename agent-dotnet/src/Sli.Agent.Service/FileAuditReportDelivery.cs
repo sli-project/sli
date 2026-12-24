@@ -37,6 +37,28 @@ internal sealed class FileAuditReportDelivery(TimeProvider clock) : IDisposable
         _retryAt = error is null ? default : clock.GetUtcNow().AddSeconds(5);
     }
 
+    // Only the cycle owns the manager. The transport task never advances the cursor.
+    internal async Task ContinueAsync(FileAuditManager manager, AgentHttpClient transport, bool diagnostics,
+        Func<TimeSpan> remaining, Func<JsonObject?> next, CancellationToken stopping)
+    {
+        while (_attempt is { Cancellation: null } attempt)
+        {
+            var left = remaining();
+            if (left <= TimeSpan.Zero) return;
+            try { await attempt.Send.WaitAsync(left, stopping).ConfigureAwait(false); }
+            catch (TimeoutException) { return; }
+            stopping.ThrowIfCancellationRequested();
+            Observe(manager);
+            if (Error is not null || remaining() <= TimeSpan.Zero ||
+                attempt.Receipt["snapshots"] is not JsonArray { Count: > 0 } pages ||
+                pages[0]?["has_more"]?.GetValue<bool>() != true ||
+                attempt.Receipt["scopes"]?[0]?["state"]?.ToString() == "blocked" ||
+                attempt.Receipt["scopes"]?[0]?["reason_code"]?.ToString() == "restore_incomplete") return;
+            if (next() is not { } report || remaining() <= TimeSpan.Zero) return;
+            Start(report,transport,diagnostics,stopping);
+        }
+    }
+
     internal void Start(JsonObject report, AgentHttpClient transport, bool readDiagnostics, CancellationToken stopping)
     {
         if (_attempt is not null || clock.GetUtcNow() < _retryAt || stopping.IsCancellationRequested) return;
