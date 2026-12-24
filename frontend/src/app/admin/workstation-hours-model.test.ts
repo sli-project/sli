@@ -25,8 +25,8 @@ describe("workstation-hours-model", () => {
   it("parses OU hierarchy with escaped commas and includes parents up to DC=", () => {
     const nodes = parseOuHierarchy("OU=R\\,D,OU=Warehouse,DC=example,DC=test");
     expect(nodes).toEqual([
-      { ou_path: "OU=R\\,D,OU=Warehouse,DC=example,DC=test", leaf: "R,D", segments: ["Warehouse", "R,D"] },
-      { ou_path: "OU=Warehouse,DC=example,DC=test", leaf: "Warehouse", segments: ["Warehouse"] },
+      { ou_path: "OU=R\\,D,OU=Warehouse,DC=example,DC=test", leaf: "R,D", segments: ["Warehouse", "R,D"], domain: "example.test" },
+      { ou_path: "OU=Warehouse,DC=example,DC=test", leaf: "Warehouse", segments: ["Warehouse"], domain: "example.test" },
     ]);
   });
 
@@ -107,5 +107,29 @@ describe("workstation-hours-model", () => {
     expect(countHourChanges([e1, e2], [{ ...d1, end: "19:00" }, d2], savedById)).toBe(1);
     expect(countHourChanges([e1, e2], [d1, d2, blank], savedById)).toBe(1);
     expect(countHourChanges([e1, e2], [d1], savedById)).toBe(1);
+  });
+
+  it("T36 return (Bug 3): disambiguates OUs across deeper parent paths and different domains", () => {
+    setLocale("ru");
+    const built = buildScopeOptions([
+      { station_id: "s-1", display_name: "A1", host_name: null, domain_id: 1, ou_dn: "OU=Склад,DC=a,DC=example,DC=test" },
+      { station_id: "s-2", display_name: "B1", host_name: null, domain_id: 2, ou_dn: "OU=Склад,DC=b,DC=example,DC=test" },
+      { station_id: "s-3", display_name: "A2", host_name: null, domain_id: 1, ou_dn: "OU=Отправка,OU=Логистика,DC=a,DC=example,DC=test" },
+      { station_id: "s-4", display_name: "B2", host_name: null, domain_id: 2, ou_dn: "OU=Отправка,OU=Логистика,DC=b,DC=example,DC=test" },
+      { station_id: "s-5", display_name: "A3", host_name: null, domain_id: 1, ou_dn: "OU=Выгрузка,OU=Цех,OU=Север,DC=a,DC=example,DC=test" },
+      { station_id: "s-6", display_name: "A4", host_name: null, domain_id: 1, ou_dn: "OU=Выгрузка,OU=Цех,OU=Юг,DC=a,DC=example,DC=test" },
+    ]);
+    const labelsByDn = new Map(built.ous.map((o) => [o.scope.kind === "ou" ? `${o.scope.domain_id}:${o.scope.ou_path}` : "", o.optionLabel]));
+    expect(labelsByDn.get("1:OU=Склад,DC=a,DC=example,DC=test")).toBe("Склад (a.example.test)");
+    expect(labelsByDn.get("2:OU=Склад,DC=b,DC=example,DC=test")).toBe("Склад (b.example.test)");
+    expect(labelsByDn.get("1:OU=Отправка,OU=Логистика,DC=a,DC=example,DC=test")).toBe("Логистика / Отправка (a.example.test)");
+    expect(labelsByDn.get("2:OU=Отправка,OU=Логистика,DC=b,DC=example,DC=test")).toBe("Логистика / Отправка (b.example.test)");
+    expect(labelsByDn.get("1:OU=Выгрузка,OU=Цех,OU=Север,DC=a,DC=example,DC=test")).toBe("Север / Цех / Выгрузка");
+    expect(labelsByDn.get("1:OU=Выгрузка,OU=Цех,OU=Юг,DC=a,DC=example,DC=test")).toBe("Юг / Цех / Выгрузка");
+
+    const dupScope = { kind: "ou" as const, domain_id: 2, ou_path: "OU=Склад,DC=b,DC=example,DC=test" };
+    const r1: DraftHourRow = { uid: "r1", savedId: "r1", scope: dupScope, label: "Подразделение «Склад (b.example.test)»", fromSaved: true, timezone: "UTC", weekdays: [0], start: "09:00", end: "18:00", include_cached_interactive: false };
+    const r2: DraftHourRow = { uid: "r2", savedId: null, scope: dupScope, label: "Подразделение «Склад (b.example.test)»", fromSaved: false, timezone: "UTC", weekdays: [0], start: "09:00", end: "18:00", include_cached_interactive: false };
+    expect(validateHourRows([r1, r2], built.byKey).errors.get("r2")?.who).toBe("Для Подразделение «Склад (b.example.test)» время уже задано");
   });
 });

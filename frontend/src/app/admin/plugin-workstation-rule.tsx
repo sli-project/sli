@@ -82,32 +82,37 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
     retry: false,
   });
 
-  const shared = effectiveWorkingTime(platform.data?.items);
-  const defaultTimezone = shared?.timezone || "UTC";
-  const defaultWeekdays = shared?.weekdays?.length ? [...shared.weekdays].sort((a, b) => a - b) : [0, 1, 2, 3, 4];
-  const defaultStart = shared?.start || "09:00";
-  const defaultEnd = shared?.end || "18:00";
+  const sharedReady = platform.isSuccess;
+  const shared = sharedReady ? effectiveWorkingTime(platform.data?.items) : null;
+  const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
   const scopeData = useMemo(
     () => buildScopeOptions(controls.data?.fleet_posture ?? []),
     [controls.data],
   );
 
-  const savedPolicy = useMemo(() => parseEntries(value), [value]);
-  const [savedSnapshot, setSavedSnapshot] = useState<{
+  type SavedSnapshot = {
+    version: number;
+    enabled: boolean | undefined;
     entries: WorkstationLogonEntry[];
     byId: Map<string, WorkstationLogonEntry>;
     rows: DraftHourRow[];
-  }>(() => {
-    const entries = savedPolicy?.policies ?? [];
+  };
+  const createSnapshot = (policy: WorkstationLogonPolicy | null, byKey: Map<string, ScopeOption>): SavedSnapshot => {
+    const entries = policy?.policies ?? [];
     const byId = new Map<string, WorkstationLogonEntry>();
     const rows = entries.map((entry) => {
       const uid = nextUid();
       byId.set(uid, entry);
-      return entryToDraft(entry, uid, scopeData.byKey);
+      return entryToDraft(entry, uid, byKey);
     });
-    return { entries, byId, rows: sortHourRows(rows) };
-  });
+    return { version: policy?.version ?? 0, enabled: policy?.enabled, entries, byId, rows: sortHourRows(rows) };
+  };
+
+  const savedPolicy = useMemo(() => parseEntries(value), [value]);
+  const savedSignature = useMemo(() => JSON.stringify(savedPolicy), [savedPolicy]);
+  const lastSyncedSigRef = useRef(savedSignature);
+  const [savedSnapshot, setSavedSnapshot] = useState<SavedSnapshot>(() => createSnapshot(savedPolicy, scopeData.byKey));
 
   const [draft, setDraft] = useState<DraftHourRow[]>(savedSnapshot.rows);
   const [errors, setErrors] = useState<Map<string, HourRowErrors>>(new Map());
@@ -124,9 +129,38 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
   const fieldRefs = useRef<Map<string, HTMLElement>>(new Map());
   const addBtnRef = useRef<HTMLButtonElement>(null);
 
-  // Refresh untouched saved labels once controls arrive without overwriting user edits.
+  const diffCount = useMemo(
+    () => countHourChanges(savedSnapshot.entries, draft, savedSnapshot.byId),
+    [savedSnapshot, draft],
+  );
+
+  // Sync background setting updates only when the drawer has no unsaved edits.
+  // When dirty, keep the original snapshot and its version so the server rejects stale writes.
+  useEffect(() => {
+    if (savedSignature === lastSyncedSigRef.current) return;
+    if (diffCount > 0 || saving) return;
+    lastSyncedSigRef.current = savedSignature;
+    const next = createSnapshot(savedPolicy, scopeData.byKey);
+    setSavedSnapshot(next);
+    setDraft(next.rows);
+    setErrors(new Map());
+    setSaveError("");
+  }, [savedSignature, savedPolicy, diffCount, saving, scopeData.byKey]);
+
+  // Refresh saved snapshot and untouched draft labels once controls arrive without overwriting user edits.
   useEffect(() => {
     if (!controls.data) return;
+    setSavedSnapshot((prev) => {
+      let changed = false;
+      const rows = prev.rows.map((row) => {
+        if (!row.scope) return row;
+        const nextLabel = labelForScope(row.scope, scopeData.byKey);
+        if (nextLabel === row.label) return row;
+        changed = true;
+        return { ...row, label: nextLabel };
+      });
+      return changed ? { ...prev, rows } : prev;
+    });
     setDraft((prev) => prev.map((row) => {
       if (!row.fromSaved || !row.scope) return row;
       const nextLabel = labelForScope(row.scope, scopeData.byKey);
@@ -140,11 +174,6 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
     target?.focus();
     setPendingFocusUid(null);
   }, [pendingFocusUid, draft]);
-
-  const diffCount = useMemo(
-    () => countHourChanges(savedSnapshot.entries, draft, savedSnapshot.byId),
-    [savedSnapshot, draft],
-  );
 
   const closeList = () => {
     setOpenListUid(null);
@@ -217,6 +246,7 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
   }
 
   function addRow() {
+    if (!sharedReady) return;
     closeList();
     const uid = nextUid();
     const newRow: DraftHourRow = {
@@ -225,10 +255,10 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
       scope: null,
       label: "",
       fromSaved: false,
-      timezone: defaultTimezone,
-      weekdays: [...defaultWeekdays],
-      start: defaultStart,
-      end: defaultEnd,
+      timezone: shared?.timezone || browserTimezone,
+      weekdays: shared ? [...shared.weekdays].sort((a, b) => a - b) : [],
+      start: shared?.start ?? "",
+      end: shared?.end ?? "",
       include_cached_interactive: false,
     };
     setDraft((prev) => [newRow, ...prev]);
@@ -260,7 +290,11 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
 
   function handleUndo() {
     closeList();
-    setDraft(savedSnapshot.rows.map((row) => ({ ...row, weekdays: [...row.weekdays] })));
+    setDraft(savedSnapshot.rows.map((row) => ({
+      ...row,
+      label: row.scope ? labelForScope(row.scope, scopeData.byKey) : row.label,
+      weekdays: [...row.weekdays],
+    })));
     setErrors(new Map());
     setSaveError("");
     setSavedText("");
@@ -281,10 +315,10 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
     setSaving(true);
     setSaveError("");
     const orderedEntries = sortHourRows(draft).map(draftToEntry);
-    const keepEnabled = orderedEntries.length === 0 && (savedSnapshot.entries.length > 0 || savedPolicy?.enabled === true) && savedPolicy?.enabled !== false;
+    const keepEnabled = orderedEntries.length === 0 && (savedSnapshot.entries.length > 0 || savedSnapshot.enabled === true) && savedSnapshot.enabled !== false;
     const nextPolicy: WorkstationLogonPolicy = {
-      version: (savedPolicy?.version ?? 0) + 1,
-      ...(savedPolicy?.enabled !== undefined ? { enabled: savedPolicy.enabled } : keepEnabled ? { enabled: true } : {}),
+      version: savedSnapshot.version + 1,
+      ...(savedSnapshot.enabled !== undefined ? { enabled: savedSnapshot.enabled } : keepEnabled ? { enabled: true } : {}),
       policies: orderedEntries,
     };
     const result = await onSave(nextPolicy);
@@ -293,13 +327,14 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
       setSaveError(result.error);
       return;
     }
+    lastSyncedSigRef.current = JSON.stringify(nextPolicy);
     const nextById = new Map<string, WorkstationLogonEntry>();
     const nextRows = orderedEntries.map((entry) => {
       const uid = nextUid();
       nextById.set(uid, entry);
       return entryToDraft(entry, uid, scopeData.byKey);
     });
-    setSavedSnapshot({ entries: orderedEntries, byId: nextById, rows: nextRows });
+    setSavedSnapshot({ version: nextPolicy.version, enabled: nextPolicy.enabled, entries: orderedEntries, byId: nextById, rows: nextRows });
     setDraft(nextRows);
     setSavedText(result.savedText);
   }
@@ -472,15 +507,22 @@ function StationHoursDrawer({ value, title, onSave, onClose }: {
           })}
           <tr className="sli-station-hours__base">
             <td>{t("stationHours.allOther")}</td>
-            <td>{formatDaySummary(defaultWeekdays)}</td>
-            <td>{defaultStart}</td>
-            <td>{defaultEnd}</td>
+            {!sharedReady ? <>
+              <td>{EMPTY_VALUE}</td>
+              <td>{EMPTY_VALUE}</td>
+              <td>{EMPTY_VALUE}</td>
+            </> : !shared ? <td colSpan={3}>{t("pluginPage.checks.noWorkingTime")}</td> : <>
+              <td>{formatDaySummary(shared.weekdays)}</td>
+              <td>{shared.start || EMPTY_VALUE}</td>
+              <td>{shared.end || EMPTY_VALUE}</td>
+            </>}
             <td><a href={workingTimeHref}>{t("stationHours.sharedLink")}</a></td>
           </tr>
         </tbody>
       </table>
     </div>
-    <button type="button" ref={addBtnRef} className="sli-ds-button sli-station-hours__add" onClick={addRow}>{t("stationHours.addException")}</button>
+    {platform.isError ? <div role="alert" className="sli-station-hours__save-error">{t("pluginPage.hoursFailed")}</div> : null}
+    <button type="button" ref={addBtnRef} className="sli-ds-button sli-station-hours__add" disabled={!sharedReady} onClick={addRow}>{t("stationHours.addException")}</button>
     {openListUid && listRect && flatOptions.length > 0 ? <div
       id={listboxId}
       role="listbox"

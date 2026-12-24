@@ -102,6 +102,8 @@ export type OuNode = {
   leaf: string;
   /** Path segments from top-most OU (closest to DC=) down to this OU. */
   segments: string[];
+  /** Domain FQDN joined from DC= components (empty if absent). */
+  domain: string;
 };
 
 /**
@@ -115,6 +117,11 @@ export function parseOuHierarchy(ouDn: string): OuNode[] {
   const dcIndex = parts.findIndex((part) => /^DC=/i.test(part));
   const prefix = dcIndex >= 0 ? parts.slice(0, dcIndex) : parts;
   const suffix = dcIndex >= 0 ? parts.slice(dcIndex) : [];
+  const domain = suffix
+    .filter((part) => /^DC=/i.test(part))
+    .map((part) => unescapeDnValue(part.slice(3).trim()))
+    .filter(Boolean)
+    .join(".");
 
   const ouEntries: Array<{ index: number; name: string }> = [];
   for (let i = 0; i < prefix.length; i++) {
@@ -133,6 +140,7 @@ export function parseOuHierarchy(ouDn: string): OuNode[] {
       ou_path: ouPath,
       leaf: entry.name,
       segments,
+      domain,
     });
   }
   return nodes;
@@ -178,19 +186,47 @@ export function buildScopeOptions(rows: Pick<FleetPostureRow, "station_id" | "di
     }
   }
 
-  // Disambiguate OUs that share the same leaf name (case-insensitive) using "Parent / Child".
-  const leafCounts = new Map<string, number>();
-  for (const { node } of ouRawMap.values()) {
-    const folded = node.leaf.toLowerCase();
-    leafCounts.set(folded, (leafCounts.get(folded) ?? 0) + 1);
+  // Iteratively add parent OU segments on the left, then append domain from DC= when full path collides.
+  const ouItems = [...ouRawMap.entries()].map(([key, { domain_id, node }]) => ({
+    key,
+    domain_id,
+    node,
+    depth: 1,
+    withDomain: false,
+  }));
+  const formatOuItem = (item: typeof ouItems[number]) => {
+    const base = item.node.segments.slice(-item.depth).join(" / ");
+    return item.withDomain && item.node.domain ? `${base} (${item.node.domain})` : base;
+  };
+  const maxDepth = ouItems.reduce((max, item) => Math.max(max, item.node.segments.length), 1);
+  for (let step = 0; step < maxDepth + 2; step++) {
+    const groups = new Map<string, typeof ouItems>();
+    for (const item of ouItems) {
+      const folded = formatOuItem(item).toLowerCase();
+      const group = groups.get(folded);
+      if (group) group.push(item);
+      else groups.set(folded, [item]);
+    }
+    let changed = false;
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      for (const item of group) {
+        if (item.depth < item.node.segments.length) {
+          item.depth += 1;
+          changed = true;
+        } else if (!item.withDomain && item.node.domain) {
+          item.withDomain = true;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
   }
 
-  const ous: ScopeOption[] = [...ouRawMap.entries()]
-    .map(([key, { domain_id, node }]) => {
-      const duplicateLeaf = (leafCounts.get(node.leaf.toLowerCase()) ?? 0) > 1;
-      const optionLabel = duplicateLeaf && node.segments.length > 1
-        ? node.segments.slice(-2).join(" / ")
-        : node.leaf;
+  const ous: ScopeOption[] = ouItems
+    .map((item) => {
+      const { key, domain_id, node } = item;
+      const optionLabel = formatOuItem(item);
       const displayLabel = formatOuDisplay(optionLabel);
       const fullPath = node.segments.join(" / ");
       return {
@@ -198,7 +234,7 @@ export function buildScopeOptions(rows: Pick<FleetPostureRow, "station_id" | "di
         scope: { kind: "ou" as const, domain_id, ou_path: node.ou_path },
         optionLabel,
         displayLabel,
-        searchText: `${optionLabel} ${fullPath} ${node.ou_path}`.toLowerCase(),
+        searchText: `${optionLabel} ${fullPath} ${node.domain} ${node.ou_path}`.toLowerCase(),
       };
     })
     .sort((a, b) => a.optionLabel.localeCompare(b.optionLabel));

@@ -49,6 +49,9 @@ let agentCollection: AgentCollectionHealth | undefined;
 let setupDomains: Array<{ fqdn: string; is_archived?: boolean }>;
 let workingTimeSet: boolean;
 let controlsFailed: boolean;
+let controlsWait: Promise<void> | null;
+let platformFailed: boolean;
+let platformWait: Promise<void> | null;
 let controlsFleet: Array<{ station_id: string; display_name: string | null; host_name: string | null; domain_id: number | null; ou_dn: string | null }>;
 let setupSources: Array<{ pack_id: string; enabled: boolean; data_state: string;
   instances?: Array<{ source_instance_id: string; last_data_utc: string | null; data_state: string }> }>;
@@ -64,6 +67,9 @@ beforeEach(() => {
   pluginStates = {}; setupSources = []; agentCollection = undefined;
   setupDomains = [{ fqdn: "example.test" }]; workingTimeSet = true;
   controlsFailed = false;
+  controlsWait = null;
+  platformFailed = false;
+  platformWait = null;
   controlsFleet = [
     { station_id: "fixture-station", display_name: "Desk 01", host_name: "desk-01.example.test", domain_id: 1, ou_dn: "OU=Sales,DC=example,DC=test" },
     { station_id: "ws-014", display_name: "WS-014", host_name: "ws-014.example.test", domain_id: 1, ou_dn: "OU=Dispatch,OU=Warehouse,DC=example,DC=test" },
@@ -113,6 +119,7 @@ beforeEach(() => {
       return json({ state: count ? "ok" : "empty", filtered_count: count });
     }
     if (path.startsWith("/api/v2/reports/workstations.overview/controls?")) {
+      if (controlsWait) await controlsWait;
       if (controlsFailed) return json({ error: "controls_unavailable" }, 500);
       return json({
         state: "ok",
@@ -129,8 +136,12 @@ beforeEach(() => {
     if (path.startsWith("/api/v2/reports/workstations.overview/data?")) return json({
       items: [{ station_id: "fixture-station", display_name: "Desk 01" }],
     });
-    if (path === "/api/v1/platform-settings") return json({ items: workingTimeSet ? [{ key: "security.working_time",
-      value: JSON.stringify({ weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00", timezone: "UTC" }) }] : [] });
+    if (path === "/api/v1/platform-settings") {
+      if (platformWait) await platformWait;
+      if (platformFailed) return json({ error: "platform_unavailable" }, 500);
+      return json({ items: workingTimeSet ? [{ key: "security.working_time",
+        value: JSON.stringify({ weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00", timezone: "UTC" }) }] : [] });
+    }
     if (path.startsWith("/api/v2/reports/file-audit.audit-state/data?")) return json({
       state: "ok", coverage: { audit_resources: { servers: 1, audited: 1, shares: 6 } },
       items: [{ id: "fixture-share", source_name: "fixture-server", share_label: "Finance", audit_state: "enabled",
@@ -857,6 +868,130 @@ it("T36: reports duplicate target error verbatim, clears on fix, and closes list
   await user.clear(who);
   await user.click(await screen.findByRole("option", { name: "Desk 01" }));
   expect(within(drawer).queryByText("Для WS-014 время уже задано")).toBeNull();
+});
+
+it("T36 return (Bug 1): syncs clean drawer on background update and sends snapshot version + 1 when dirty", async () => {
+  const user = userEvent.setup();
+  const ws1 = { scope: { kind: "station", station_id: "fixture-station" }, timezone: "UTC", weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00", include_cached_interactive: false };
+  const ws2 = { scope: { kind: "station", station_id: "ws-014" }, timezone: "UTC", weekdays: [0, 1, 2, 3, 4], start: "08:00", end: "20:00", include_cached_interactive: false };
+  settings = { plugin_id: "sli.workstations", schema: workstations.settings as unknown as SettingsSchema,
+    rules: workstations.rules, sources: {}, values: { "workstations.logon_policy": { version: 3, policies: [ws1] } } };
+  mount("sli.workstations");
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  await user.click(await screen.findByRole("button", { name: "Вход вне разрешённого времени" }));
+  const drawer = await screen.findByRole("dialog", { name: "Вход вне разрешённого времени" });
+  expect(within(drawer).getAllByRole("combobox", { name: "Для кого" })).toHaveLength(1);
+
+  // Clean drawer: another admin saves version 4 with ws2 -> background refetch picks up ws2.
+  settings = { ...settings, values: { ...settings.values, "workstations.logon_policy": { version: 4, policies: [ws1, ws2] } } };
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["plugin-settings", "sli.workstations"], exact: true });
+  });
+  await waitFor(() => {
+    expect(within(drawer).getAllByRole("combobox", { name: "Для кого" })).toHaveLength(2);
+  });
+
+  // Dirty drawer: edit ws1 end time, then another admin saves version 5 -> Save must send version 5 (snapshot 4 + 1), NOT 6!
+  const endInput = within(drawer).getAllByRole("textbox", { name: "До" })[0];
+  fireEvent.change(endInput, { target: { value: "19:30" } });
+  settings = { ...settings, values: { ...settings.values, "workstations.logon_policy": { version: 5, policies: [ws1, ws2] } } };
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["plugin-settings", "sli.workstations"], exact: true });
+  });
+  await waitFor(() => {
+    expect(requests.filter((r) => r.method === "GET" && r.path === "/api/plugins/sli.workstations/settings").length).toBeGreaterThanOrEqual(3);
+  });
+  rejectKey = "workstations.logon_policy";
+  await user.click(within(drawer).getByRole("button", { name: "Сохранить" }));
+  await within(drawer).findByRole("alert");
+  expect((writes().at(-1)?.body?.value as { version: number }).version).toBe(5);
+  expect((within(drawer).getAllByRole("textbox", { name: "До" })[0] as HTMLInputElement).value).toBe("19:30");
+  rejectKey = "";
+});
+
+it("T36 return (Bug 2): never invents shared working hours while loading, failed, or unset", async () => {
+  const user = userEvent.setup();
+  let releasePlatform!: () => void;
+  platformWait = new Promise<void>((resolve) => { releasePlatform = resolve; });
+  settings = { plugin_id: "sli.workstations", schema: workstations.settings as unknown as SettingsSchema,
+    rules: workstations.rules, sources: {}, values: { "workstations.logon_policy": null } };
+  const first = mount("sli.workstations");
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  await user.click(await screen.findByRole("button", { name: "Вход вне разрешённого времени" }));
+  const drawer1 = await screen.findByRole("dialog", { name: "Вход вне разрешённого времени" });
+  expect(drawer1.textContent).not.toContain("09:00");
+  expect(drawer1.textContent).not.toContain("18:00");
+  expect((within(drawer1).getByRole("button", { name: "Добавить исключение" }) as HTMLButtonElement).disabled).toBe(true);
+  await act(async () => { releasePlatform(); });
+  await waitFor(() => {
+    expect((within(drawer1).getByRole("button", { name: "Добавить исключение" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+  first.unmount();
+  client.clear();
+
+  // Failed platform settings request -> dashes, disabled Add, shows pluginPage.hoursFailed
+  platformWait = null;
+  platformFailed = true;
+  const second = mount("sli.workstations");
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  await user.click(await screen.findByRole("button", { name: "Вход вне разрешённого времени" }));
+  const drawer2 = await screen.findByRole("dialog", { name: "Вход вне разрешённого времени" });
+  expect(await within(drawer2).findByText(t("pluginPage.hoursFailed"))).toBeTruthy();
+  expect(drawer2.textContent).not.toContain("09:00");
+  expect((within(drawer2).getByRole("button", { name: "Добавить исключение" }) as HTMLButtonElement).disabled).toBe(true);
+  second.unmount();
+  client.clear();
+
+  // Succeeded but effectiveWorkingTime === null -> noWorkingTime, empty row, browser timezone
+  platformFailed = false;
+  workingTimeSet = false;
+  mount("sli.workstations");
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  await user.click(await screen.findByRole("button", { name: "Вход вне разрешённого времени" }));
+  const drawer3 = await screen.findByRole("dialog", { name: "Вход вне разрешённого времени" });
+  expect(await within(drawer3).findByText(t("pluginPage.checks.noWorkingTime"))).toBeTruthy();
+  const addBtn = within(drawer3).getByRole("button", { name: "Добавить исключение" }) as HTMLButtonElement;
+  expect(addBtn.disabled).toBe(false);
+  await user.click(addBtn);
+  const who = within(drawer3).getByRole("combobox", { name: "Для кого" });
+  const dayBtns = within(drawer3).getAllByRole("button").filter((b) => ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].includes(b.textContent ?? ""));
+  expect(dayBtns.every((b) => b.getAttribute("aria-pressed") === "false")).toBe(true);
+  expect((within(drawer3).getByRole("textbox", { name: "С" }) as HTMLInputElement).value).toBe("");
+  expect((within(drawer3).getByRole("textbox", { name: "До" }) as HTMLInputElement).value).toBe("");
+  await user.click(who);
+  await user.click(await screen.findByRole("option", { name: "WS-014" }));
+  await user.click(dayBtns[0]);
+  fireEvent.change(within(drawer3).getByRole("textbox", { name: "С" }), { target: { value: "07:00" } });
+  fireEvent.change(within(drawer3).getByRole("textbox", { name: "До" }), { target: { value: "16:00" } });
+  await user.click(within(drawer3).getByRole("button", { name: "Сохранить" }));
+  await within(drawer3).findByText(/Сохранено в/);
+  const savedEntry = (writes().at(-1)?.body?.value as { policies: Array<{ timezone: string; weekdays: number[]; start: string; end: string }> }).policies[0];
+  expect(savedEntry.timezone).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+  expect(savedEntry.weekdays).toEqual([0]);
+  expect(savedEntry.start).toBe("07:00");
+  expect(savedEntry.end).toBe("16:00");
+});
+
+it("T36 return (Bug 4): keeps late-loaded station label after clicking Cancel", async () => {
+  const user = userEvent.setup();
+  let releaseControls!: () => void;
+  controlsWait = new Promise<void>((resolve) => { releaseControls = resolve; });
+  const ws = { scope: { kind: "station", station_id: "ws-014" }, timezone: "UTC", weekdays: [0, 1, 2, 3, 4], start: "09:00", end: "18:00", include_cached_interactive: false };
+  settings = { plugin_id: "sli.workstations", schema: workstations.settings as unknown as SettingsSchema,
+    rules: workstations.rules, sources: {}, values: { "workstations.logon_policy": { version: 2, policies: [ws] } } };
+  mount("sli.workstations");
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  await user.click(await screen.findByRole("button", { name: "Вход вне разрешённого времени" }));
+  const drawer = await screen.findByRole("dialog", { name: "Вход вне разрешённого времени" });
+  expect((within(drawer).getByRole("combobox", { name: "Для кого" }) as HTMLInputElement).value).toBe("—");
+
+  await act(async () => { releaseControls(); });
+  await waitFor(() => {
+    expect((within(drawer).getByRole("combobox", { name: "Для кого" }) as HTMLInputElement).value).toBe("WS-014");
+  });
+  fireEvent.change(within(drawer).getByRole("textbox", { name: "До" }), { target: { value: "21:00" } });
+  await user.click(within(drawer).getByRole("button", { name: "Отмена" }));
+  expect((within(drawer).getByRole("combobox", { name: "Для кого" }) as HTMLInputElement).value).toBe("WS-014");
 });
 
 it("disables and re-enables the workstation rule without removing its configured hours", async () => {
