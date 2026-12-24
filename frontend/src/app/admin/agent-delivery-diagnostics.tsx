@@ -7,7 +7,7 @@ import { deliveryReason, deliveryView } from "./agent-delivery-diagnostics-model
 export function AgentDeliveryDiagnostics({ agent, timeZone = "UTC", recoveryAvailable = false }: {
   agent: AgentItem; timeZone?: string; recoveryAvailable?: boolean;
 }) {
-  const view = deliveryView(agent.delivery_diagnostics, agent.collection_policy?.interval_seconds);
+  const view = deliveryView(agent.delivery_diagnostics, agent.collection_policy?.interval_seconds, agent.checked_at_utc);
   const date = (value: string | null) => formatDateTime(value, timeZone);
   if (agent.delivery_diagnostics == null) return null;
   return <details><summary>{t("agents.delivery.title")}</summary>

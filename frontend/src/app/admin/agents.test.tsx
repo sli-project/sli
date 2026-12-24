@@ -382,8 +382,9 @@ it.each(["2026-11-20T00:00:00Z", null])("shows packet arrival as the last data i
 });
 
 it("links a connected workstation with no assigned collection to its plugin", async () => {
+  const now = new Date().toISOString();
   state.list.mockResolvedValue({ items: [{ ...agent, machine_role: "workstation",
-    last_seen: new Date().toISOString(), assigned_modules: [] }] });
+    last_seen: now, checked_at_utc: now, assigned_modules: [] }] });
   mount();
   const row = within((await screen.findByText("fixture-host")).closest("tr")!);
   expect(row.getByRole("cell", { name: "Рабочая станция" })).toBeTruthy();
@@ -393,16 +394,18 @@ it("links a connected workstation with no assigned collection to its plugin", as
 });
 
 it("links a connected computer with unknown role and no collection to /app/plugins", async () => {
+  const now = new Date().toISOString();
   state.list.mockResolvedValue({ items: [{ ...agent, machine_role: null,
-    last_seen: new Date().toISOString(), assigned_modules: [] }] });
+    last_seen: now, checked_at_utc: now, assigned_modules: [] }] });
   mount();
   const row = within((await screen.findByText("fixture-host")).closest("tr")!);
   expect(row.getByRole("link", { name: "Включить сбор" }).getAttribute("href")).toBe("/app/plugins");
 });
 
 it("shows no connection when the only agent contact is in the future", async () => {
-  const future = new Date(Date.now() + 60_000).toISOString();
-  state.list.mockResolvedValue({ items: [{ ...agent, last_seen: future }] });
+  const now = Date.now();
+  const future = new Date(now + 60_000).toISOString();
+  state.list.mockResolvedValue({ items: [{ ...agent, last_seen: future, checked_at_utc: new Date(now).toISOString() }] });
   mount();
   const row = within((await screen.findByText("fixture-host")).closest("tr")!);
   expect(row.getByRole("cell", { name: t("agents.notConnected") })).toBeTruthy();
@@ -441,8 +444,9 @@ it.each([
   [5, "Нет доступа к журналу Security", "Проверьте права службы SLIAgentNet"],
   [1502, "Журнал Security переполнен", "Увеличьте размер журнала Windows"],
 ])("shows the reported journal failure with its time and action (%s)", async (winerror, reason, action) => {
-  const time = new Date(Date.now() - 1000).toISOString();
-  state.list.mockResolvedValue({ items: [{ ...agent, last_seen: time, applied_policy_revision: 2,
+  const now = Date.now();
+  const time = new Date(now - 1000).toISOString();
+  state.list.mockResolvedValue({ items: [{ ...agent, last_seen: time, checked_at_utc: new Date(now).toISOString(), applied_policy_revision: 2,
     eventlog_diagnostics: { reported_at: time, items: [{ channel: "Security", observed_at_utc: time, policy_revision: 2,
       error: { exception_class: "EventLogException", winerror } }] },
   }] });
@@ -568,7 +572,8 @@ it("shows the reissue fact without an owner action to a reader", async () => {
 
 it.each(["ru", "en"] as const)("keeps the list compact and opens existing controls in a drawer in %s", async (locale) => {
   setLocale(locale);
-  state.list.mockResolvedValue({ items: [{ ...agent, last_seen: new Date().toISOString(),
+  const now = new Date().toISOString();
+  state.list.mockResolvedValue({ items: [{ ...agent, last_seen: now, checked_at_utc: now,
     collection_policy: { state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864 },
     windows_audit: { policy_revision: 2, reported_at: "2026-11-13T00:00:00Z", management_state: "applied", command_line_enabled: true, families: {
       logons: { state: "ok", required: [{ guid: "fixture-logon", subcategory: "logon", success: true, failure: true, actual_success: true, actual_failure: true }], non_security_channels: [] } } },
@@ -655,8 +660,9 @@ it("counts an agent with recent contact but stopped delivery in the silent filte
 });
 
 it("filters silent computers and disabled audit requirements from received observations", async () => {
-  state.list.mockResolvedValue({ items: [{ ...agent, last_seen: new Date().toISOString() }, { ...agent,
-    id: "silent-agent", host_id: "silent-host", host_name: "silent.example.test", last_seen: "2026-01-01T00:00:00Z",
+  const now = new Date().toISOString();
+  state.list.mockResolvedValue({ items: [{ ...agent, last_seen: now, checked_at_utc: now }, { ...agent,
+    id: "silent-agent", host_id: "silent-host", host_name: "silent.example.test", last_seen: "2026-01-01T00:00:00Z", checked_at_utc: now,
     windows_audit: { policy_revision: 2, reported_at: "2026-11-13T00:00:00Z", management_state: "applied", command_line_enabled: false, families: {
       logons: { state: "missing", required: [{ guid: "fixture-logon", subcategory: "logon", success: true, failure: true, actual_success: false, actual_failure: true }], non_security_channels: [] } } },
   }] });
@@ -1240,5 +1246,232 @@ it("same-owner access evaluation change discards pending registration issuance",
   expect(state.deploymentIssue).toHaveBeenCalledOnce();
   expect(screen.queryByText(secret)).toBeNull();
   expect(screen.queryByRole("button", { name: t("agents.deployment.registrationDownload", { computer: "fixture-enrollment-computer" }) })).toBeNull();
+});
+
+it("shows online in both list and card under lagging browser clocks and transitions on open-card polling", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const serverTime = "2026-12-23T08:19:00.000Z";
+  const serverMs = Date.parse(serverTime);
+  const liveAgent: AgentItem = {
+    ...agent,
+    host_name: "USER-PC-TEST",
+    last_seen: serverTime,
+    checked_at_utc: serverTime,
+    applied_policy_revision: agent.policy_revision,
+    collection_policy: {
+      state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864, manage_windows_audit: false,
+    },
+  };
+  let current = liveAgent;
+  state.list.mockImplementation(async () => ({ items: [current] }));
+  state.setupStatus.mockResolvedValue({ state: "unavailable", items: [] });
+
+  for (const offsetMs of [-5_000, -600_000]) {
+    cleanup();
+    vi.setSystemTime(serverMs + offsetMs);
+    const view = mount();
+    const row = (await screen.findByText("USER-PC-TEST")).closest("tr")!;
+    expect(row.textContent).toContain(t("agents.working"));
+    fireEvent.click(row);
+    const drawer = within(await screen.findByRole("dialog", { name: "USER-PC-TEST" }));
+    expect(drawer.getByText(t("agents.online"))).toBeTruthy();
+    if (offsetMs === -600_000) {
+      // Transition open card online -> offline -> online without remounting or browser clock.
+      current = { ...liveAgent, checked_at_utc: "2026-12-23T08:25:00.000Z" };
+      await act(async () => { await view.client.invalidateQueries({ queryKey: ["admin-agents"] }); });
+      await waitFor(() => expect(drawer.getByText(t("agents.offline"))).toBeTruthy());
+      const table = screen.getByRole("table", { name: t("agents.title") });
+      expect(within(table).getByText("USER-PC-TEST").closest("tr")!.textContent).toContain("08:19");
+
+      current = { ...liveAgent, last_seen: "2026-12-23T08:25:00.000Z", checked_at_utc: "2026-12-23T08:25:05.000Z" };
+      await act(async () => { await view.client.invalidateQueries({ queryKey: ["admin-agents"] }); });
+      await waitFor(() => expect(drawer.getByText(t("agents.online"))).toBeTruthy());
+    }
+  }
+});
+
+it("renders EMPTY_VALUE for unknown contact in list and card and excludes it from silent filter", async () => {
+  const unknownAgent: AgentItem = {
+    ...agent,
+    host_name: "UNKNOWN-CLOCK-PC",
+    last_seen: "2026-12-23T08:19:00.000Z",
+    checked_at_utc: undefined,
+    applied_policy_revision: agent.policy_revision,
+  };
+  state.list.mockResolvedValue({ items: [unknownAgent] });
+  state.setupStatus.mockResolvedValue({});
+  mount();
+  const row = (await screen.findByText("UNKNOWN-CLOCK-PC")).closest("tr")!;
+  expect(row.textContent).not.toContain(t("agents.online"));
+  expect(row.textContent).not.toContain(t("agents.offline"));
+  expect(row.textContent).not.toContain(t("agents.working"));
+  expect(screen.getByRole("button", { name: new RegExp(t("agents.quick.silent")) }).textContent).toContain("0");
+  fireEvent.click(row);
+  const drawer = within(await screen.findByRole("dialog", { name: "UNKNOWN-CLOCK-PC" }));
+  const connLabel = drawer.getByText(t("agents.connection"));
+  expect(connLabel.parentElement?.textContent).toContain("—");
+  expect(connLabel.parentElement?.textContent).not.toContain(t("agents.online"));
+  expect(connLabel.parentElement?.textContent).not.toContain(t("agents.offline"));
+});
+
+it("adjusts silent count using pendingFromOlderRead when inventory is newer than stale offline setup", async () => {
+  const setupTime = "2026-12-23T08:19:00.000Z";
+  const pendingAgent: AgentItem = {
+    ...agent,
+    host_name: "PENDING-PC",
+    last_seen: "2026-12-23T08:19:10.000Z",
+    checked_at_utc: "2026-12-23T08:19:15.000Z",
+    policy_revision: 3,
+    applied_policy_revision: 2,
+    collection_policy: {
+      state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864, manage_windows_audit: false,
+    },
+  };
+  const health: AgentCollectionHealth = {
+    state: "partial",
+    checked_at_utc: setupTime,
+    active_agents: 1,
+    current_agents: 0,
+    completeness: { state: "not_assessed" },
+    items: [{
+      id: pendingAgent.id, host_id: pendingAgent.host_id, name: "PENDING-PC", domains: [], state: "error",
+      connection: "offline", last_seen: "2026-12-23T08:10:00.000Z", last_packet_at: null, href: "/app/agents/" + pendingAgent.id,
+      policy_revision: 2, applied_policy_revision: 2, collection_interval_seconds: 60, modules: [],
+    }],
+  };
+  state.list.mockResolvedValue({ items: [pendingAgent] });
+  state.setupStatus.mockResolvedValue({ agent_collection: health });
+  mount();
+  const row = (await screen.findByText("PENDING-PC")).closest("tr")!;
+  expect(row.textContent).toContain(t("agents.collectionApplying"));
+  expect(screen.getByRole("button", { name: new RegExp(t("agents.quick.silent")) }).textContent).toContain("0");
+  fireEvent.click(row);
+  const drawer = within(await screen.findByRole("dialog", { name: "PENDING-PC" }));
+  expect(drawer.getByText(t("agents.online"))).toBeTruthy();
+  expect(drawer.getByText(t("agents.collectionApplying"))).toBeTruthy();
+});
+
+it("keeps list, card, top counter and silent filter consistent when agent recovers after stale offline setup with applied policy", async () => {
+  const setupTime = "2026-12-23T08:19:00.000Z";
+  const recoveredAgent: AgentItem = {
+    ...agent,
+    host_name: "RECOVERED-PC",
+    last_seen: "2026-12-23T08:19:10.000Z",
+    last_packet_at: "2026-12-23T08:19:10.000Z",
+    checked_at_utc: "2026-12-23T08:19:15.000Z",
+    policy_revision: 2,
+    applied_policy_revision: 2,
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],
+    collection_policy: {
+      state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864, manage_windows_audit: false,
+    },
+  };
+  const health: AgentCollectionHealth = {
+    state: "partial",
+    checked_at_utc: setupTime,
+    active_agents: 1,
+    current_agents: 0,
+    completeness: { state: "not_assessed" },
+    items: [{
+      id: recoveredAgent.id, host_id: recoveredAgent.host_id, name: "RECOVERED-PC", domains: ["example.test"], state: "error",
+      connection: "offline", last_seen: "2026-12-23T08:10:00.000Z", last_packet_at: "2026-12-23T08:10:00.000Z", href: "/app/agents/" + recoveredAgent.id,
+      policy_revision: 2, applied_policy_revision: 2, collection_interval_seconds: 60,
+      modules: [{ module_id: "sli.windows.ad-dc", channels: [{ channel: "Security", state: "current", last_packet_at: "2026-12-23T08:10:00.000Z", last_import_at: "2026-12-23T08:10:00.000Z", import_lag_seconds: null, budget_seconds: 300, failure_reason: null, issue_since_utc: null }] }],
+    }],
+  };
+  state.list.mockResolvedValue({ items: [recoveredAgent] });
+  state.setupStatus.mockResolvedValue({ agent_collection: health });
+  mount();
+  const row = (await screen.findByText("RECOVERED-PC")).closest("tr")!;
+  expect(row.textContent).toContain(t("agents.working"));
+  expect(row.textContent).not.toContain("не выходит на связь");
+  expect(screen.getByRole("button", { name: new RegExp(t("agents.quick.silent")) }).textContent).toContain("0");
+  const nocStrip = screen.getByText(t("flagship.agents.availability")).closest("article, section, div")!;
+  expect(nocStrip.textContent).toContain("1/1");
+
+  // Silent filter result must match the 0 counter.
+  fireEvent.click(screen.getByRole("button", { name: new RegExp(t("agents.quick.silent")) }));
+  expect(await screen.findByRole("button", { name: new RegExp(t("agents.quick.silent")), pressed: true })).toBeTruthy();
+  expect(screen.queryByText("RECOVERED-PC")).toBeNull();
+
+  // Switch back to all and open card — card must not show stale offline message below online.
+  fireEvent.click(screen.getByRole("button", { name: new RegExp(t("agents.quick.all")) }));
+  fireEvent.click((await screen.findByText("RECOVERED-PC")).closest("tr")!);
+  const drawer = within(await screen.findByRole("dialog", { name: "RECOVERED-PC" }));
+  expect(drawer.getByText(t("agents.online"))).toBeTruthy();
+  expect(drawer.queryByText(/не выходит на связь|not responding|offline/i)).toBeNull();
+});
+
+it("transitions an open card automatically via 15s polling without manual invalidateQueries", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const baseTime = "2026-12-23T08:19:00.000Z";
+  vi.setSystemTime(Date.parse(baseTime) - 600_000);
+  const liveAgent: AgentItem = {
+    ...agent,
+    host_name: "AUTO-POLL-PC",
+    last_seen: baseTime,
+    checked_at_utc: baseTime,
+    applied_policy_revision: agent.policy_revision,
+    collection_policy: {
+      state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864, manage_windows_audit: false,
+    },
+  };
+  let current = liveAgent;
+  state.list.mockImplementation(async () => ({ items: [current] }));
+  state.setupStatus.mockResolvedValue({ state: "unavailable", items: [] });
+
+  mount();
+  const row = (await screen.findByText("AUTO-POLL-PC")).closest("tr")!;
+  fireEvent.click(row);
+  const drawer = within(await screen.findByRole("dialog", { name: "AUTO-POLL-PC" }));
+  expect(drawer.getByText(t("agents.online"))).toBeTruthy();
+
+  current = { ...liveAgent, checked_at_utc: "2026-12-23T08:25:00.000Z" };
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_500); });
+  await waitFor(() => expect(drawer.getByText(t("agents.offline"))).toBeTruthy());
+
+  current = { ...liveAgent, last_seen: "2026-12-23T08:25:00.000Z", checked_at_utc: "2026-12-23T08:25:05.000Z" };
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_500); });
+  await waitFor(() => expect(drawer.getByText(t("agents.online"))).toBeTruthy());
+});
+
+it("keeps active import_overdue error visible on list and card even when inventory heartbeat is newer than setup", async () => {
+  const setupTime = "2026-12-23T08:19:00.000Z";
+  const overdueAgent: AgentItem = {
+    ...agent,
+    host_name: "OVERDUE-PC",
+    last_seen: "2026-12-23T08:19:10.000Z",
+    last_packet_at: "2026-12-23T08:19:10.000Z",
+    checked_at_utc: "2026-12-23T08:19:15.000Z",
+    policy_revision: 2,
+    applied_policy_revision: 2,
+    assigned_modules: [{ module_id: "sli.windows.ad-dc", enabled: true, config: {} }],
+    collection_policy: {
+      state: "active", interval_seconds: 60, batch_size: 32, rate_limit_per_minute: 120, spool_max_bytes: 67108864, manage_windows_audit: false,
+    },
+  };
+  const health: AgentCollectionHealth = {
+    state: "partial",
+    checked_at_utc: setupTime,
+    active_agents: 1,
+    current_agents: 0,
+    completeness: { state: "not_assessed" },
+    items: [{
+      id: overdueAgent.id, host_id: overdueAgent.host_id, name: "OVERDUE-PC", domains: ["example.test"], state: "error",
+      connection: "online", last_seen: "2026-12-23T08:18:50.000Z", last_packet_at: "2026-12-23T08:18:50.000Z", href: "/app/agents/" + overdueAgent.id,
+      policy_revision: 2, applied_policy_revision: 2, collection_interval_seconds: 60,
+      modules: [{ module_id: "sli.windows.ad-dc", channels: [{ channel: "Security", state: "error", last_packet_at: "2026-12-23T08:18:50.000Z", last_import_at: "2026-12-23T08:00:00.000Z", import_lag_seconds: 1130, budget_seconds: 300, failure_reason: "import_overdue", issue_since_utc: "2026-12-23T08:05:00.000Z" }] }],
+    }],
+  };
+  state.list.mockResolvedValue({ items: [overdueAgent] });
+  state.setupStatus.mockResolvedValue({ agent_collection: health });
+  mount();
+  const row = (await screen.findByText("OVERDUE-PC")).closest("tr")!;
+  expect(row.textContent).not.toContain(t("agents.working"));
+  expect(row.textContent).toContain(t("systemStatus.source.importError", { name: "OVERDUE-PC" }));
+  fireEvent.click(row);
+  const drawer = await screen.findByRole("dialog", { name: "OVERDUE-PC" });
+  expect(drawer.textContent).toContain(t("systemStatus.source.importError", { name: "OVERDUE-PC" }));
+  expect([...drawer.querySelectorAll("p")].some((el) => el.textContent?.includes(t("agents.working")))).toBe(false);
 });
 

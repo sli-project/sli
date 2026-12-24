@@ -156,4 +156,44 @@ public sealed class AgentCollectionWalkPostgresTests(ITestOutputHelper output)
         Assert.Equal(revision + 2, saved["policy_revision"]!.GetValue<long>());
         Assert.Equal(0, saved["assigned_modules"]![0]!["config"]!["initial_read_hours"]!.GetValue<int>());
     }
+
+    [Fact]
+    public async Task ListAgentsReturnsOneServerUtcCheckTimeAcrossListDetailAndSubsequentPage()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var db = await fixture.Pg.OpenAsync(ct);
+        await using (var seed = new NpgsqlCommand("""
+            insert into sli_agents(id,host_id,key_fingerprint,registration_host_name,last_seen,created_at)
+            select md5('clock-agent-'||n)::uuid, md5('clock-host-'||n)::uuid, repeat(md5('fp-'||n),2),
+                'host-'||n||'.example.test', clock_timestamp(), timestamptz '2026-12-20 00:00:00+00' + (n || ' seconds')::interval
+            from generate_series(1,101) n
+            """, db))
+        {
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        var service = new AgentManagementService(new AgentControlAudit());
+        await using var tx = await db.BeginTransactionAsync(ct);
+        var page1 = await service.ListAgentsAsync(db, tx, null, "synthetic", ct);
+        var items1 = page1.GetProperty("items").EnumerateArray().ToArray();
+        Assert.Equal(100, items1.Length);
+        var checkedTexts = items1.Select(item => item.GetProperty("checked_at_utc").GetString()).Distinct().ToArray();
+        var page1Text = Assert.Single(checkedTexts)!;
+        Assert.True(DateTimeOffset.TryParse(page1Text, out var page1Checked) && page1Checked.Offset == TimeSpan.Zero);
+        var cursor = page1.GetProperty("next_cursor").GetString();
+        Assert.False(string.IsNullOrEmpty(cursor));
+
+        var page2 = await service.ListAgentsAsync(db, tx, null, "synthetic", ct, after: cursor);
+        var item2 = Assert.Single(page2.GetProperty("items").EnumerateArray());
+        Assert.True(DateTimeOffset.TryParse(item2.GetProperty("checked_at_utc").GetString(), out var page2Checked) && page2Checked.Offset == TimeSpan.Zero);
+        Assert.True(page2Checked >= page1Checked);
+
+        var detailId = items1[0].GetProperty("id").GetString()!;
+        var detail = await service.ListAgentsAsync(db, tx, detailId, "synthetic", ct);
+        var detailItem = Assert.Single(detail.GetProperty("items").EnumerateArray());
+        Assert.True(DateTimeOffset.TryParse(detailItem.GetProperty("checked_at_utc").GetString(), out var detailChecked) && detailChecked.Offset == TimeSpan.Zero);
+        Assert.True(detailChecked >= page2Checked);
+    }
 }

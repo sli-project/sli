@@ -1,6 +1,7 @@
 import type { AgentItem } from "../../api/client";
 import { t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
+import { parseAgentTime } from "./agent-state";
 
 type CollectionReadback = Pick<AgentItem, "eventlog_diagnostics" | "policy_revision" | "applied_policy_revision"> & {
   windows_audit?: AgentItem["windows_audit"] | null;
@@ -19,17 +20,20 @@ export function disabledDcSettings(agent: Pick<CollectionReadback, "windows_audi
     row.subcategory !== "domain_root_sacl" && missingAuditSetting(row)) ?? [] : [];
 }
 
-export function collectionDiagnosis(agent: CollectionReadback, timeZone: string, intervalSeconds = 60) {
+export function collectionDiagnosis(agent: CollectionReadback, timeZone: string, intervalSeconds = 60, checkedAtUtc?: string | null) {
   const date = (value: string) => formatDateTime(value, timeZone, { withYear: false });
+  const nowMs = parseAgentTime(checkedAtUtc);
   const freshness = (intervalSeconds * 6 + 120) * 1000;
-  const error = agent.eventlog_diagnostics?.items
+  const error = nowMs === null ? undefined : agent.eventlog_diagnostics?.items
     .filter((item) => {
-      const age = Date.now() - Date.parse(item.observed_at_utc);
+      const observedMs = parseAgentTime(item.observed_at_utc);
+      if (observedMs === null) return false;
+      const age = nowMs - observedMs;
       return item.error && item.policy_revision === agent.applied_policy_revision
         && item.policy_revision === agent.policy_revision && age >= 0 && age <= freshness;
     })
     .sort((a, b) => Number(b.channel === "Security") - Number(a.channel === "Security")
-      || Date.parse(b.observed_at_utc) - Date.parse(a.observed_at_utc))[0];
+      || (parseAgentTime(b.observed_at_utc) ?? 0) - (parseAgentTime(a.observed_at_utc) ?? 0))[0];
   if (error?.error) {
     const hresult = (error.error.hresult ?? 0) >>> 0;
     const code = error.error.winerror ?? (hresult >>> 16 === 0x8007 ? hresult & 0xffff : null);
