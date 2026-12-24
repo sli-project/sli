@@ -5989,6 +5989,13 @@
             "param2"
           ],
           "max_length": 256
+        },
+        {
+          "name": "WindowsShutdown",
+          "sources": [
+            "WindowsShutdown"
+          ],
+          "max_length": 8
         }
       ]
     },

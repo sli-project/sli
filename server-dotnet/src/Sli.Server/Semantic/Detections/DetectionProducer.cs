@@ -728,7 +728,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             string instance=D.Text(source["instance_name"]);var services=AttackPrecursors.AgentServices.Concat(new[]{instance==""?"sliagent":"sli-agent-"+instance.ToLowerInvariant(),instance==""?"sli agent":"sli agent ("+instance+")"});
             var healthRows=await sql.Rows("select public.read_t109_agent_health(@scope::jsonb) as context",ct,("scope",scope.Document));var context=healthRows.Single()["context"];
             var events = DetectionNative.ParseEvents(scope, rows).Where(row => !WindowsOwnTasks.Match(row)).ToArray();
-            var native = await ExcludeAgentUpdateStops(sql, scope, events,
+            var native = await ExcludeExpectedAgentStops(sql, scope, events,
                 now, policy, context?["agent"]?["collection_policy"], pendingStops, ct);
             var detected = AttackPrecursors.DetectEvents(native,now,policy,services).ToList();
             foreach (var row in native.Where(r => r.EventId == 5156 && r.At <= now && scope.PluginId == "sli.windows.ad-dc"))
@@ -768,7 +768,7 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
         foreach(var id in rows.Select(r=>D.Text(r["native_id"])).Distinct().Where(id=>!pendingStops.Contains(id)).Order(StringComparer.Ordinal))await sql.Execute("insert into public.semantic_t109_seen(source_key,native_id,scope_json,storage_kind) values(@key,@native,@scope::jsonb,@kind) on conflict do nothing",ct,("key",D.Hash(scope.Document)),("native",id),("scope",scope.Document),("kind",kind));return jobs;
     }
 
-    private static async Task<IReadOnlyList<DetectionRow>> ExcludeAgentUpdateStops(IDetectionSql sql, PasswordScope scope,
+    internal static async Task<IReadOnlyList<DetectionRow>> ExcludeExpectedAgentStops(IDetectionSql sql, PasswordScope scope,
         IReadOnlyList<DetectionRow> rows, DateTimeOffset now, PrecursorPolicy policy, JsonNode? collection,
         HashSet<string> pending, CancellationToken ct)
     {
@@ -780,12 +780,23 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             AttackPrecursors.EventReason(row, policy, msiServices)?.Rule == "qw.agent-tamper").ToArray();
         if (stops.Length == 0) return rows;
 
-        var outcomes = (await sql.Rows("select * from public.read_t109_agent_update_stops581(@scope::jsonb,@stops)",
-            ct, ("scope", scope.Document), ("stops", stops.Select(row => row.At).Distinct().ToArray())))
-            .ToDictionary(row => D.Time(row["stop_at"]));
         var excluded = new HashSet<string>(StringComparer.Ordinal);
-        var grace = TimeSpan.FromSeconds(DetectionHealth.ContactGraceSeconds(collection));
+        var updateStops = new List<DetectionRow>(stops.Length);
         foreach (var stop in stops)
+        {
+            if (stop.Get("WindowsShutdown") == "true")
+                excluded.Add(stop.Ref.NativeId);
+            else
+                updateStops.Add(stop);
+        }
+        if (updateStops.Count == 0)
+            return rows.Where(row => !excluded.Contains(row.Ref.NativeId)).ToArray();
+
+        var outcomes = (await sql.Rows("select * from public.read_t109_agent_update_stops581(@scope::jsonb,@stops)",
+            ct, ("scope", scope.Document), ("stops", updateStops.Select(row => row.At).Distinct().ToArray())))
+            .ToDictionary(row => D.Time(row["stop_at"]));
+        var grace = TimeSpan.FromSeconds(DetectionHealth.ContactGraceSeconds(collection));
+        foreach (var stop in updateStops)
         {
             var outcome = outcomes.GetValueOrDefault(stop.At);
             if (outcome?["installed"]?.GetValue<bool>() == true)
