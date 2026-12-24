@@ -271,11 +271,11 @@ public sealed class CanonicalProblemNotificationPostgresTests
         if (variant != "disabled") return;
         // Switched on after the change: it is published, only the next one is sent.
         await PostCollectionPostgres.Sql(scene.Owner,
-            $"update semantic_policy_admission set enabled=true,updated_at='{scene.At.AddSeconds(30):O}'", ct);
+            $"update semantic_policy_admission set enabled=true,updated_at='{scene.At.AddSeconds(600):O}'", ct);
         await scene.Publish(ct);
         Assert.Equal(1, await scene.Count("select count(*) from findings", ct));
         Assert.Equal(0, await scene.Messages(ct));
-        await scene.Audit(scene.At.AddSeconds(60), ct, 1);
+        await scene.Audit(scene.At.AddSeconds(400), ct, 1);
         await scene.Publish(ct);
         Assert.Equal(1, await scene.Messages(ct));
     }
@@ -288,21 +288,39 @@ public sealed class CanonicalProblemNotificationPostgresTests
         await PolicyAsync(scene.Owner, "l1-audit-policy-changed", ct, enabled: false);
         await Rules(scene.Fixture, "", Rule("All", "telegram"));
         await Switch(scene, true, ct);
-        await scene.Audit(DateTimeOffset.UtcNow, ct);
+        // Switched on an hour ago; a later change is still waiting when the same value is saved.
+        await PostCollectionPostgres.Sql(scene.Owner,
+            "update semantic_policy_admission set updated_at=now()-interval '1 hour'", ct);
+        await scene.Audit(DateTimeOffset.UtcNow.AddMinutes(-30), ct);
         await Switch(scene, true, ct);
         await scene.Publish(ct);
         Assert.Equal(1, await scene.Messages(ct));
 
-        // Past the 15 seconds that would join the next change to the sent one.
-        await Task.Delay(TimeSpan.FromSeconds(16), ct);
         await Switch(scene, false, ct);
-        await scene.Audit(DateTimeOffset.UtcNow, ct, 1);
+        await scene.Audit(DateTimeOffset.UtcNow.AddHours(-1), ct, 1);
         await Switch(scene, true, ct);
         await scene.Publish(ct);
         Assert.Equal(1, await scene.Messages(ct));
         await scene.Audit(DateTimeOffset.UtcNow, ct, 2);
         await scene.Publish(ct);
         Assert.Equal(2, await scene.Messages(ct));
+    }
+
+    [Theory]
+    [InlineData(30, 1)]
+    [InlineData(3600, 0)]
+    public async Task Change_stamped_before_switching_on_is_sent_only_within_the_clock_tolerance(int seconds, int messages)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var scene = await Scene.StartAsync(ct);
+        await PolicyAsync(scene.Owner, "l1-audit-policy-changed", ct, enabled: false);
+        await Rules(scene.Fixture, "", Rule("All", "telegram"));
+        var switching = DateTimeOffset.UtcNow;
+        await Switch(scene, true, ct);
+        await scene.Audit(switching.AddSeconds(-seconds), ct);
+        await scene.Publish(ct);
+        Assert.Equal(1, await scene.Count("select count(*) from findings", ct));
+        Assert.Equal(messages, await scene.Messages(ct));
     }
 
     [Theory]

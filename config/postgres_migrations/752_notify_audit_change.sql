@@ -167,7 +167,8 @@ language sql stable security definer set search_path=pg_catalog,pg_temp as $$
     )
     select t.event_id,t.time_created_utc,
            -- What happened before the check was switched on is shown, not sent.
-           case when origin.module_id='sli.windows.ad-dc' and t.time_created_utc>=complete.switched_on_at and exists(
+           -- The controller's clock may differ by the Kerberos tolerance.
+           case when origin.module_id='sli.windows.ad-dc' and t.time_created_utc>=complete.switched_on_at-interval '5 minutes' and exists(
                     select 1 from public.semantic_processing_outbox normal
                     where normal.source_event_id=t.event_id and normal.job_kind='normalize_event'
                       and normal.status='completed' and normal.processor_version=t.normalizer_version)
