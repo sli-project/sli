@@ -7,7 +7,7 @@ internal static class ProblemNotification
     internal const string RepeatAvailable = "to_regprocedure('public.enqueue_problem_repeat575(uuid,uuid,bigint[],timestamptz)') is not null";
 
     internal static bool IsDiscreteEventRule(string rule) => rule is
-        "qw.audit-disabled" or "qw.security-log-cleared" or "qw.agent-tamper" or "qw.ransom-precursor" or
+        "qw.workstation-local-admin" or "qw.audit-disabled" or "qw.security-log-cleared" or "qw.agent-tamper" or "qw.ransom-precursor" or
         "qw.privileged-group-addition" or "qw.kerberoasting" or "qw.asrep-roasting";
 
     internal static bool IsTransition(bool created, bool reopened, string status, string previousSeverity, string severity) =>
