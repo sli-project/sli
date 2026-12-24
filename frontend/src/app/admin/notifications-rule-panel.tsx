@@ -7,7 +7,7 @@ import { Checkbox } from "../../design-system/Checkbox";
 import { pluralKey, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
-import { catalogLabel, channelLabel, choices, deleteRule, recipientLabel, requestRules, ruleError, ruleName, saveRule,
+import { catalogLabel, channelLabel, choices, deleteRule, recipientLabel, requestRules, ruleConditions, ruleError, ruleName, saveRule,
   type Catalog, type Directory, type Options, type Preview, type Recipient, type Rule } from "./notifications-rule-model";
 
 const gap = "var(--sli-space-2)";
@@ -122,9 +122,39 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
   item: Rule | null; directory: Directory; catalog: Catalog; inline: boolean; onClose: () => void; onSave: () => Promise<void>;
 }) {
   const overlays = useOverlays();
+  const recipientTouched = useRef(false);
   const [draft, setDraft] = useState(() => item ? { ...item.options, name: ruleName(item) } : initialRule(directory));
   const [objects, setObjects] = useState(() => draft.objects.join("; "));
   const { recipients, escalation, reminder_hours } = draft;
+  const soleChannel = recipients.length === 1 ? recipients[0].channel : null;
+  const soleCurrentChoices = soleChannel ? choices(directory, soleChannel) : [];
+  const soleCandidate = !item && recipients.length === 1 && recipients[0].recipient_user_id === 0
+    ? soleCurrentChoices.length === 1
+      ? { channel: soleChannel!, recipient_user_id: soleCurrentChoices[0].value }
+      : soleCurrentChoices.length === 0
+        ? directory.data.channels
+          .filter(c => c.state === "configured")
+          .map(c => ({ channel: c.kind, list: choices(directory, c.kind) }))
+          .find(entry => entry.list.length === 1)
+          ? (() => {
+            const match = directory.data.channels
+              .filter(c => c.state === "configured")
+              .map(c => ({ channel: c.kind, list: choices(directory, c.kind) }))
+              .find(entry => entry.list.length === 1)!;
+            return { channel: match.channel, recipient_user_id: match.list[0].value };
+          })()
+          : null
+        : null
+    : null;
+  const soleCandidateChannel = soleCandidate?.channel ?? null;
+  const soleCandidateUserId = soleCandidate?.recipient_user_id ?? 0;
+  useEffect(() => {
+    if (item || recipientTouched.current || !soleCandidateChannel || soleCandidateUserId <= 0) return;
+    setDraft(previous => {
+      if (previous.recipients.length !== 1 || previous.recipients[0].recipient_user_id !== 0) return previous;
+      return { ...previous, recipients: [{ channel: soleCandidateChannel, recipient_user_id: soleCandidateUserId }] };
+    });
+  }, [item, soleCandidateChannel, soleCandidateUserId]);
   const domains = useQuery({ queryKey: ["notification-domains"], queryFn: api.domains, retry: false });
   const available = domains.data?.items.filter(d => !d.is_archived).map(d => d.display_name) ?? [];
   const options = { ...draft, name: item && draft.name === ruleName(item) ? item.options.name : draft.name.trim(),
@@ -147,7 +177,11 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
   const confirmRemove = () => {
     if (!item) return;
     overlays.openModal({
-      title: t("notify.confirmDelete", { name: ruleName(item) }), body: null,
+      title: t("notify.confirmDelete", { name: ruleName(item) }),
+      body: <div style={stack}>
+        <div><span className="sli-ds-muted">{t("notify.conditions")}: </span>{ruleConditions(item.options)}</div>
+        <div><span className="sli-ds-muted">{t("notify.who")}: </span>{item.options.recipients.map(r => recipientLabel(directory, r)).join(", ") || "—"}</div>
+      </div>,
       footer: <>
         <Button onClick={overlays.closeModal}>{t("notify.cancel")}</Button>
         <Button variant="primary" data-danger="true" onClick={() => { overlays.closeModal(); remove.mutate(); }}>{t("notify.deleteRule")}</Button>
@@ -231,20 +265,24 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
           <Select label={t("notify.channel")} options={channels} value={r.channel} disabled={disabled}
             onChange={channel => {
               if (channel !== r.channel) {
+                recipientTouched.current = true;
                 const nextUsers = choices(directory, channel as NotificationKind);
                 update(index, { channel: channel as NotificationKind, recipient_user_id: nextUsers.length === 1 ? nextUsers[0].value : 0 });
               }
             }}/>
           <Select label={t("notify.destination")} value={r.recipient_user_id} disabled={disabled}
-            options={[{ value: 0, label: "—" }, ...users]} onChange={value => update(index, { ...r, recipient_user_id: Number(value) })}/>
+            options={[{ value: 0, label: "—" }, ...users]} onChange={value => {
+              recipientTouched.current = true;
+              update(index, { ...r, recipient_user_id: Number(value) });
+            }}/>
           <Button variant="ghost" aria-label={t("filters.remove", { label: recipientLabel(directory, r) })} disabled={disabled}
-            onClick={() => edit({ recipients: recipients.filter((_, i) => i !== index) })}>×</Button>
+            onClick={() => { recipientTouched.current = true; edit({ recipients: recipients.filter((_, i) => i !== index) }); }}>×</Button>
         </div>;
       })}
       {duplicate && <span role="alert">{t("notify.duplicate")}</span>}
       {missingRecipient && <span className="sli-ds-muted">{t("notify.recipientRequired")}</span>}
       <div><Button disabled={disabled || recipients.length >= 64}
-        onClick={() => edit({ recipients: [...recipients, ...initialRule(directory).recipients] })}>{t("notify.addRecipient")}</Button></div>
+        onClick={() => { recipientTouched.current = true; edit({ recipients: [...recipients, ...initialRule(directory).recipients] }); }}>{t("notify.addRecipient")}</Button></div>
     </section>
     <section style={stack}>
       <h3 style={heading}>{t("notify.time")}</h3>

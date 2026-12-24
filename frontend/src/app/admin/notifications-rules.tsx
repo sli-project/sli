@@ -1,13 +1,13 @@
 import { smtpFailure } from "./channel-test";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { Button, DataTable, SeverityBadge, StateView, useOverlays, type TableColumn } from "../../design-system";
+import { Button, DataTable, StateView, useOverlays, type TableColumn } from "../../design-system";
 import { Switch } from "../../design-system/Switch";
 import { getLocale, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
 import { RulePanel } from "./notifications-rule-panel";
-import { catalogLabel, recipientLabel, requestRules, ruleError, ruleName, saveRule, type Catalog, type Directory, type Options, type Rule } from "./notifications-rule-model";
+import { recipientLabel, requestRules, ruleConditions, ruleError, ruleName, saveRule, type Catalog, type Directory, type Options, type Rule } from "./notifications-rule-model";
 
 function repeats(options: Options, directory: Directory) {
   const { reminder_hours, escalation } = options;
@@ -20,18 +20,6 @@ function ruleSmtpFailure(item: Rule) {
   return item.fired_at && item.problem_title && item.smtp_failure_code && item.smtp_failure_at
     ? <div><strong>{t("reports.v2.notifications.deliveries.columns.channel.labels.smtp")} · {smtpFailure(item.smtp_failure_code)}</strong></div>
     : null;
-}
-
-function conditions(o: Options) {
-  const kinds = [...o.categories.map(key => catalogLabel(key, true)), ...o.kinds.map(key => catalogLabel(key)),
-    ...o.subtypes.map(key => catalogLabel(key))];
-  return <>
-    {o.object_kind === "system_status" && <>{t("notify.failures")} · </>}
-    <SeverityBadge severity={o.minimum_severity} label={`≥ ${t(`shell.severity.${o.minimum_severity}`)}`}/>
-    {" · "}{kinds.join(", ") || t("notify.allKinds").toLocaleLowerCase()}
-    {" · "}{o.domains.join(", ") || t("notify.allDomains").toLocaleLowerCase()}
-    {o.objects.length > 0 && " · " + o.objects.join(", ")}
-  </>;
 }
 
 function useNarrowContainer(limit: number) {
@@ -83,7 +71,7 @@ export function NotificationRules({ onRefresh, onTemplates, ...directory }: Dire
     </span> },
     { key: "rule", label: t("notify.rule"), minWidth: "130px", render: item =>
       <><strong>{ruleName(item)}</strong>{compact && ruleSmtpFailure(item)}</> },
-    { key: "conditions", label: t("notify.conditions"), render: ({ options }) => conditions(options) },
+    { key: "conditions", label: t("notify.conditions"), render: ({ options }) => ruleConditions(options) },
     { key: "who", label: t("notify.who"), minWidth: "120px", render: ({ options }) =>
       options.recipients.map((recipient, index) => <div key={index} className={index ? "sli-ds-muted" : undefined}>
         {recipientLabel(directory, recipient)}</div>) },

@@ -10629,7 +10629,7 @@ export const en: Record<MessageKey, string> = {
   "notify.problemColumn": "Problem",
   "notify.result": "Result",
   "notify.confirmDisable": "Disable “{name}”?",
-  "notify.confirmDelete": "Delete rule “{name}”?",
+  "notify.confirmDelete": "Delete rule “{name}”? Its notifications will stop.",
   "notify.deleteRule": "Delete",
   "notify.confirm": "Disable",
   "notify.title": "Notifications",

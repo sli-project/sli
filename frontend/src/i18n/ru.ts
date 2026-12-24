@@ -10625,7 +10625,7 @@ export const ru = {
   "notify.problemColumn": "Проблема",
   "notify.result": "Итог",
   "notify.confirmDisable": "Отключить «{name}»?",
-  "notify.confirmDelete": "Удалить правило «{name}»?",
+  "notify.confirmDelete": "Удалить правило «{name}»? Оповещения по нему больше не придут.",
   "notify.deleteRule": "Удалить",
   "notify.confirm": "Отключить",
   "notify.title": "Оповещения",
