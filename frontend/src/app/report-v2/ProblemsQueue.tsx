@@ -1382,7 +1382,7 @@ function ProblemPreview({ row, domain, domainName, zone, openEntity, canManage, 
       <div>
         {description && <p>{description}</p>}
         {row.isAttack && <>
-          {observations ? <p>{observations}{elapsed !== EMPTY_VALUE && !observations.includes(elapsed) ? ` · ${elapsed}` : ""}</p> : elapsed !== EMPTY_VALUE ? <p>{elapsed}</p> : null}
+          {observations ? <p>{observations}</p> : elapsed !== EMPTY_VALUE ? <p>{elapsed}</p> : null}
           {(row.accounts.length > 0 || (row.accountCount ?? 0) > 0) && <p>{cardValues(row, row.accounts, row.accountCount)}</p>}
           {row.objects.length > 0 && <p>{cardValues(row, row.objects.slice(0, 2), row.objectCount)}{domainName ? " (" + domainName + ")" : ""}</p>}
         </>}
@@ -1423,9 +1423,7 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
   const elapsed = duration(row);
   const observations = row.attack && passwordAttackSummary({ ...row.attack, first: firstAt }, firstAt, row.last,
     { showAddressCount: false, omitUnknown: true });
-  const attackSummary = observations
-    ? (elapsed !== EMPTY_VALUE && !observations.includes(elapsed) ? `${observations} · ${elapsed}` : observations)
-    : (elapsed !== EMPTY_VALUE ? elapsed : "");
+  const attackSummary = observations || (elapsed !== EMPTY_VALUE ? elapsed : "");
   const sourceLabel = (address: string) => {
     const count = row.sourceCounts.get(address);
     const label = count == null ? address : t("problems.queue.sourceCount", { address, count: formatNumber(count) });

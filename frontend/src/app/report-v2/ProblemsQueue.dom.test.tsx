@@ -10,6 +10,7 @@ import type { ReportDefinitionDto, ReportResultDto } from "../../api/report-v2-t
 import definitions from "../../../../server-dotnet/src/Sli.Server/Reporting/V2/report-definitions.json";
 import { OverlayProvider } from "../../design-system";
 import { localeRuntime, setLocale, t } from "../../i18n";
+import { formatNumber } from "../../shared/format";
 import { WorkspacePeriodContext } from "../workspace-period";
 import { category, ProblemsQueue } from "./ProblemsQueue";
 import { ReportRenderer } from "./ReportRenderer";
@@ -1096,7 +1097,10 @@ it("T79 return (round 5): avoids substring hiding on attacks and non-attacks, sh
   expect(obsLabels).toHaveLength(1);
   const obsText = obsLabels[0].nextElementSibling?.textContent ?? "";
   expect(obsText).toContain("64");
-  expect(obsText).toContain(t("problems.queue.duration", { time: t("problems.queue.minutes", { m: 5 }) }));
+  const fiveMinutes = formatNumber(5, { style: "unit", unit: "minute" });
+  expect(obsText.split(fiveMinutes)).toHaveLength(2);
+  expect(obsText).not.toContain("длится");
+  expect(obsText).not.toContain(t("problems.queue.duration", { time: t("problems.queue.minutes", { m: 5 }) }));
   expect(within(r3.card).queryByText(t("problems.queue.first"), { selector: "dt" })).toBeNull();
   expect(within(r3.card).queryByText(t("problems.queue.latest"), { selector: "dt" })).toBeNull();
   r3.unmount();
@@ -1112,6 +1116,64 @@ it("T79 return (round 5): avoids substring hiding on attacks and non-attacks, sh
   const r6 = await renderCard("806", "en", nonAttackExact.what_happened);
   expect(r6.card.querySelectorAll("dt")).toHaveLength(0);
   r6.unmount();
+});
+
+it.each(["ru", "en"] as const)("shows password attack duration once in quick view and on full page (%s)", async (locale) => {
+  setLocale(locale);
+  const attack = {
+    ...problem, id: 810, rule_code: "semantic.qw.password-spray",
+    title_text: locale === "ru" ? "Перебор учётных записей" : "Password spray",
+    first_seen_utc: "2026-11-22T11:47:43Z",
+    last_seen_utc: "2026-11-22T11:52:43Z",
+    queue_attack: {
+      accounts: ["alice", "bob"], account_count: 2,
+      addresses: ["203.0.113.5"], address_count: 1,
+      event_count: 64,
+      first: "2026-11-22T11:47:43Z",
+      last: "2026-11-22T11:52:43Z",
+    },
+  };
+  const attemptLabel = t("problems.queue.attemptTotal", { count: formatNumber(64) });
+  const fiveMinutes = formatNumber(5, { style: "unit", unit: "minute" });
+  const durationParts = t("problems.queue.duration", { time: "\u0000" })
+    .split("\u0000")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  expect(durationParts.length).toBeGreaterThan(0);
+
+  const checkSummary = (summary: string) => {
+    expect(summary).toContain(attemptLabel);
+    expect(summary.split(fiveMinutes)).toHaveLength(2);
+    expect(summary.match(/(?<!\d)5\s*(?:мин|min|м|m)(?!\p{L})/giu)).toHaveLength(1);
+    if (locale === "ru") expect(summary).not.toContain("длится");
+    for (const part of durationParts) expect(summary).not.toContain(part);
+  };
+
+  vi.spyOn(api, "problemsTrend").mockResolvedValue({
+    from: "2026-11-22T00:00:00Z", to: "2026-11-23T00:00:00Z", bucket: "hour", kinds: [],
+    open_by_severity: { critical: 0, high: 1, medium: 0, low: 0 }, items: [],
+  });
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue(definition);
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  vi.spyOn(api, "reportV2Data").mockResolvedValue(page([attack]));
+
+  const previewClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const preview = render(<QueryClientProvider client={previewClient}><OverlayProvider>
+    <ReportRenderer reportKey={key} startScreen initialSearch="domain=7"/>
+  </OverlayProvider></QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("link", { name: attack.title_text }));
+  const drawer = within(await screen.findByRole("dialog"));
+  const previewSummary = (await drawer.findByText(attemptLabel, { exact: false })).textContent ?? "";
+  checkSummary(previewSummary);
+  preview.unmount();
+
+  const fullClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={fullClient}><OverlayProvider>
+    <ProblemsQueue definition={definition} initialSearch="id=810"/>
+  </OverlayProvider></QueryClientProvider>);
+  const obsLabel = await screen.findByText(t("problems.queue.observations"), { selector: "dt" });
+  const fullSummary = obsLabel.nextElementSibling?.textContent ?? "";
+  checkSummary(fullSummary);
 });
 
 it("T79+T78: decides collapsed ×4 cohort from new full-page ProblemPanel with group=1", async () => {
