@@ -397,47 +397,134 @@ public sealed class NativeFileAuditApi : IFileAuditApi
             return RemoveInherited(current,previous,applied,ExpectedSacl(current),
                 Describe()["object_type"]!.ToString() == "directory");
         }
+        public string WithoutOwned(string current,string previous,string applied) =>
+            string.IsNullOrEmpty(current) ? current : RemoveOwned(current,previous,applied,ExpectedSacl,
+                Describe()["object_type"]!.ToString() == "directory");
+        public bool MergedIntoOther(string current,string previous,string applied) =>
+            HoldsMergedRights(current,previous,applied,Describe()["object_type"]!.ToString() == "directory");
         public void Dispose() => _pin.Dispose();
     }
-    // ExpectedSacl can also recalculate unrelated inheritance. Only subtract
-    // exact inherited copies of audit ACEs added by the journaled operation.
-    internal static string RemoveInherited(string current,string previous,string applied,string expected,bool directory)
-    {
-        static List<GenericAce> Entries(string value) =>
-            string.IsNullOrEmpty(value) || new RawSecurityDescriptor(value).SystemAcl is not { } acl
-                ? [] : acl.Cast<GenericAce>().ToList();
 
+    private const AceFlags Outcomes = AceFlags.SuccessfulAccess | AceFlags.FailedAccess;
+    private const AceFlags Inheritance = AceFlags.ContainerInherit | AceFlags.ObjectInherit | AceFlags.InheritOnly;
+
+    // One entry per audit outcome: Windows merges an SA and an FA entry of one mask into one SAFA entry.
+    private static List<GenericAce> Entries(string value) =>
+        string.IsNullOrEmpty(value) || new RawSecurityDescriptor(value).SystemAcl is not { } acl
+            ? [] : acl.Cast<GenericAce>().SelectMany(ace => ace is CommonAce a && (a.AceFlags & Outcomes) == Outcomes
+                ? new[] { AceFlags.SuccessfulAccess, AceFlags.FailedAccess }.Select(outcome => (GenericAce)new CommonAce(
+                    a.AceFlags & ~Outcomes | outcome,a.AceQualifier,a.AccessMask,a.SecurityIdentifier,a.IsCallback,a.GetOpaque()))
+                : [ace]).ToList();
+
+    private static List<CommonAce> AuditEntries(IEnumerable<GenericAce> entries) => entries.OfType<CommonAce>()
+        .Where(ace => ace.AceType == AceType.SystemAudit && !ace.IsCallback).ToList();
+
+    // The audit entries the journaled operation added: applied minus previous.
+    private static List<CommonAce> AddedEntries(string previous,string applied)
+    {
         var original = Entries(previous);
-        var added = Entries(applied).Where(ace => !original.Remove(ace)).OfType<CommonAce>()
-            .Where(ace => ace.AceType == AceType.SystemAudit && !ace.IsCallback).ToList();
-        var retained = Entries(expected);
+        return AuditEntries(Entries(applied).Where(ace => !original.Remove(ace)));
+    }
+
+    // The flags an inherited copy of the entry has on a child, or null when the child gets none.
+    private static AceFlags? Copy(CommonAce source,bool directory)
+    {
+        var flags = source.AceFlags;
+        if (directory && (flags & AceFlags.ContainerInherit) == 0)
+        {
+            if ((flags & AceFlags.ObjectInherit) == 0) return null;
+            flags |= AceFlags.InheritOnly;
+        }
+        if (!directory)
+        {
+            if ((flags & AceFlags.ContainerInherit) != 0 && (flags & AceFlags.ObjectInherit) == 0) return null;
+            flags &= ~Inheritance;
+        }
+        return flags | AceFlags.Inherited;
+    }
+
+    // Uses up one entry for each wanted outcome of the ACE and returns the outcomes found.
+    // shape gives the flags an entry would have in this place.
+    private static AceFlags Take(List<CommonAce> entries,CommonAce ace,AceFlags wanted,Func<CommonAce,AceFlags?> shape)
+    {
+        var found = AceFlags.None;
+        foreach (var outcome in new[] { AceFlags.SuccessfulAccess, AceFlags.FailedAccess })
+        {
+            if ((wanted & outcome) == 0) continue;
+            var match = entries.FindIndex(source => shape(source) == (ace.AceFlags & ~Outcomes | outcome)
+                && source.AccessMask == ace.AccessMask && source.SecurityIdentifier.Equals(ace.SecurityIdentifier));
+            if (match < 0) continue;
+            entries.RemoveAt(match);
+            found |= outcome;
+        }
+        return found;
+    }
+
+    // Takes the outcomes off the entry, and the whole entry when none is left.
+    private static void Strip(RawAcl acl,int index,AceFlags found)
+    {
+        if ((acl[index].AceFlags & Outcomes & ~found) == 0) acl.RemoveAce(index);
+        else acl[index].AceFlags &= ~found;
+    }
+
+    // The current list without SLI's explicit entries and their inherited copies.
+    // Everything else, its order and the protected flag stay.
+    internal static string RemoveOwned(string current,string previous,string applied,Func<string,string> expected,bool directory)
+    {
+        var added = AddedEntries(previous,applied).Where(ace => !ace.IsInherited).ToList();
         var descriptor = new RawSecurityDescriptor(current);
         var acl = descriptor.SystemAcl;
         if (acl is null) return current;
         var changed = false;
         for (int i=acl.Count-1;i>=0;i--)
         {
-            if (acl[i] is not CommonAce ace || ace.AceType != AceType.SystemAudit || !ace.IsInherited
-                || ace.IsCallback || retained.Remove(ace)) continue;
-            var match = added.FindIndex(source =>
-            {
-                var flags = source.AceFlags;
-                if (directory && (flags & AceFlags.ContainerInherit) == 0)
-                {
-                    if ((flags & AceFlags.ObjectInherit) == 0) return false;
-                    flags |= AceFlags.InheritOnly;
-                }
-                if (!directory)
-                {
-                    if ((flags & AceFlags.ContainerInherit) != 0 && (flags & AceFlags.ObjectInherit) == 0) return false;
-                    flags &= ~(AceFlags.ContainerInherit | AceFlags.ObjectInherit | AceFlags.InheritOnly);
-                }
-                return ace.AceFlags == (flags | AceFlags.Inherited) && ace.AccessMask == source.AccessMask
-                    && ace.SecurityIdentifier.Equals(source.SecurityIdentifier);
-            });
-            if (match < 0) continue;
-            added.RemoveAt(match);
-            acl.RemoveAce(i);
+            if (acl[i] is not CommonAce ace || ace.AceType != AceType.SystemAudit || ace.IsInherited || ace.IsCallback) continue;
+            var found = Take(added,ace,ace.AceFlags & Outcomes,
+                source => directory ? source.AceFlags : source.AceFlags & ~Inheritance);
+            if (found == AceFlags.None) continue;
+            Strip(acl,i,found);
+            changed = true;
+        }
+        var cleaned = changed ? Format(Binary(descriptor),8) : current;
+        return cleaned.Contains("ID",StringComparison.Ordinal)
+            ? RemoveInherited(cleaned,previous,applied,expected(cleaned),directory) : cleaned;
+    }
+    // True when an entry SLI added is no longer there as written and a wider one of the same
+    // trustee, outcome and inheritance holds its rights: a person's rights were merged into it.
+    internal static bool HoldsMergedRights(string current,string previous,string applied,bool directory)
+    {
+        var now = AuditEntries(Entries(current));
+        var before = AuditEntries(Entries(previous));
+        var merged = false;
+        foreach (var ours in AddedEntries(previous,applied))
+        {
+            var place = ours.IsInherited ? Copy(ours,directory)
+                : directory ? ours.AceFlags : ours.AceFlags & ~Inheritance;
+            bool Same(CommonAce entry) => entry.AceFlags == place && entry.SecurityIdentifier.Equals(ours.SecurityIdentifier);
+            var exact = now.FindIndex(entry => Same(entry) && entry.AccessMask == ours.AccessMask);
+            if (exact >= 0) { now.RemoveAt(exact); continue; }
+            merged |= now.Any(entry => Same(entry) && (entry.AccessMask & ours.AccessMask) == ours.AccessMask
+                && !before.Any(old => Same(old) && old.AccessMask == entry.AccessMask));
+        }
+        return merged;
+    }
+    // ExpectedSacl can also recalculate unrelated inheritance. Only subtract
+    // inherited copies of audit ACEs added by the journaled operation.
+    internal static string RemoveInherited(string current,string previous,string applied,string expected,bool directory)
+    {
+        var added = AddedEntries(previous,applied);
+        var retained = AuditEntries(Entries(expected));
+        var descriptor = new RawSecurityDescriptor(current);
+        var acl = descriptor.SystemAcl;
+        if (acl is null) return current;
+        var changed = false;
+        for (int i=acl.Count-1;i>=0;i--)
+        {
+            if (acl[i] is not CommonAce ace || ace.AceType != AceType.SystemAudit || !ace.IsInherited || ace.IsCallback) continue;
+            var kept = Take(retained,ace,ace.AceFlags & Outcomes,source => source.AceFlags);
+            var found = Take(added,ace,ace.AceFlags & Outcomes & ~kept,source => Copy(source,directory));
+            if (found == AceFlags.None) continue;
+            Strip(acl,i,found);
             changed = true;
         }
         return changed ? Format(Binary(descriptor),8) : current;
