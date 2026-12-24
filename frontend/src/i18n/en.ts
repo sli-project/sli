@@ -479,7 +479,6 @@ export const en: Record<MessageKey, string> = {
   "problems.trend.lag": "Collection",
   "problems.trend.one": "{count} problem",
   "problems.trend.many": "{count} problems",
-  "problems.trend.events": "{count} events",
   "problems.trend.empty": "No open problems by object",
   "problems.trend.fresh": "Awaiting review",
   "problems.trend.work": "In progress",

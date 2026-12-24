@@ -475,7 +475,6 @@ export const ru = {
   "problems.trend.lag": "Сбор",
   "problems.trend.one": "{count} проблема",
   "problems.trend.many": "{count} пробл.",
-  "problems.trend.events": "{count} событий",
   "problems.trend.empty": "Открытых проблем по объектам нет",
   "problems.trend.fresh": "К разбору",
   "problems.trend.work": "В работе",
