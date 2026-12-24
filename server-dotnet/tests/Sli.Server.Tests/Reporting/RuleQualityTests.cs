@@ -246,7 +246,7 @@ public sealed class RuleQualityTests
 
     static readonly string[] TechnicalKeys = ["rule_code", "policies", "admitted_policies", "managed_policies", "closed", "accepted_risk", "suppressed", "classified", "median_decision_seconds", "decided", "repeat_rate"];
     [Theory]
-    [InlineData("semantic.qw.file-ransom", "Признаки шифровальщика: массовые изменения файлов", "Ransomware indicators: mass file changes")]
+    [InlineData("semantic.qw.file-ransom", "Массовое изменение файлов", "Mass file changes")]
     [InlineData("semantic.security.audit_controls_changed", "Изменения контроля аудита", "Audit control changes")]
     [InlineData("semantic.security.privileged_group_member_added", "Добавление участника в привилегированную группу", "Member added to a privileged group")]
     [InlineData("semantic.security.scheduled_task_created", "Создание задачи планировщика", "Scheduled task creation")]
