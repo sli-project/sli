@@ -5,7 +5,7 @@ set local lock_timeout='5s';
 select pg_advisory_xact_lock(hashtext('sli_file_rules_after_module_off751'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
-       or not exists(select 1 from public.schema_migrations where version=723 and name='audit_change')
+       or not exists(select 1 from public.schema_migrations where version=750 and name='file_actions_fast_page')
        or exists(select 1 from public.schema_migrations where version>=751)
        or not pg_has_role(session_user,'adlog_file_audit_owner','MEMBER') then
         raise exception 'file_rules_after_module_off751_preflight' using errcode='55000';

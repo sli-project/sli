@@ -962,8 +962,10 @@
     "config/postgres_migrations/724_workstation_detection.sql": "2231dd4d053341a084f9d561e603e155d7523152d94c221152fca3707ce6624b",
     "config/postgres_migrations/729_ad_snapshot_family_coverage.rollback.sql": "59408a338a2d3bfb5a11223aae2f629aec0764fa8bb26593dee1069b8a9954bd",
     "config/postgres_migrations/729_ad_snapshot_family_coverage.sql": "c55b976811fb80620e3fce4e3d295a58c40b7ad634276e8bdc3c2722b720bec0",
+    "config/postgres_migrations/750_file_actions_fast_page.rollback.sql": "b9fe1ca091ddb7b1da9fec1187db8ea1338579dab7922ec2fc7bdbaa0fc9c373",
+    "config/postgres_migrations/750_file_actions_fast_page.sql": "831e37645c5f87c535c38674b66627d847cfdf3c01d2baec9f69306c8b57bc90",
     "config/postgres_migrations/751_file_rules_after_module_off.rollback.sql": "7fa929d1413b2356598c2b9276e50823661dbfe02615e7f53566b8acfc5d98ad",
-    "config/postgres_migrations/751_file_rules_after_module_off.sql": "69c4ed999ba104d9859ef28fc69dbd5432f0cd1a509fa8a437d41728ced7f9dc",
+    "config/postgres_migrations/751_file_rules_after_module_off.sql": "795f137203f43e42e0e2b8efd5eb4957a341d4d96487cc4d3b01f9261ad59887",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

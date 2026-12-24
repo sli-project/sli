@@ -327,10 +327,12 @@ public partial class FileAuditConsumerDatabaseTests
     }
 
     [Fact]
-    public async Task Upgrade_alone_restores_counting_and_rollback_restores_the_previous_functions()
+    public async Task Migration_751_applies_from_750_rolls_back_and_reapplies()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var stream = await FileServer.Start(ct, throughVersion: 723);
+        await using var stream = await FileServer.Start(ct, throughVersion: 750);
+        const string latest = "select max(version) from schema_migrations";
+        Assert.Equal(750, await stream.Count(latest, ct));
         await stream.ThreeWaiting(ct);
         await stream.SwitchOffAndOn(ct, 3);
         const string functions = """
@@ -346,6 +348,7 @@ public partial class FileAuditConsumerDatabaseTests
         string before = (await stream.Text(functions, ct))!, rightsBefore = (await stream.Text(rights, ct))!;
         string migration = Path.Combine(PostCollectionPostgres.Repository(), "config/postgres_migrations/751_file_rules_after_module_off.sql");
         await stream.Fixture.Pg.ApplyFileAsync(migration, null, ct);
+        Assert.Equal(751, await stream.Count(latest, ct));
         string after = (await stream.Text(functions, ct))!;
         Assert.NotEqual(before, after);
         await stream.Write(0, 120, ct);
@@ -357,6 +360,7 @@ public partial class FileAuditConsumerDatabaseTests
         Assert.Equal(0, await stream.Count("select count(*) from schema_migrations where version=751", ct));
         await stream.Fixture.Pg.ApplyFileAsync(migration, null, ct);
         Assert.Equal(after, await stream.Text(functions, ct));
+        Assert.Equal(751, await stream.Count(latest, ct));
     }
 
     [Fact]
