@@ -3,6 +3,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
+using NpgsqlTypes;
 using Sli.Agent.Core;
 using Sli.Server.Agents;
 using Sli.Server.Agents.Certificates;
@@ -82,5 +83,214 @@ public sealed class AgentClientControlDatabaseTests
         var request=new CertificateRequest(name,key,HashAlgorithmName.SHA256);request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true,true,path,true));
         request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign|X509KeyUsageFlags.CrlSign,true));
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.2") },false));return request;
+    }
+
+    [Fact]
+    public async Task Firewall_report_is_requested_only_for_ready_workstations_with_header()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+
+        var wsId = Guid.NewGuid();
+        var wsSource = Guid.NewGuid();
+        var dcId = Guid.NewGuid();
+        var dcSource = Guid.NewGuid();
+        var wsPolicy = AgentModuleAssignmentRules.NormalizeWorkstation(new JsonObject { ["policy_revision"] = "1" }, true);
+        var dcPolicy = new JsonObject
+        {
+            ["source_name"] = "dc-fw-req.example.test",
+            ["connect_address"] = "localhost",
+            ["channels"] = new JsonObject(DcCursor.Channels.Take(3)
+                .Select(name => KeyValuePair.Create(name, (JsonNode?)JsonValue.Create(name == "Security")))),
+        };
+
+        await using (var seed = new NpgsqlCommand("""
+            update public.plugin_installations_v1
+            set desired_activation='enabled_manual', component_runtime='running'
+            where plugin_id='sli.workstations';
+
+            insert into public.servers(domain_id, hostname, fqdn, role)
+            select d.id, v.host, v.host, v.role
+            from public.domains d
+            cross join (values
+                ('ws-fw-req.example.test', 'workstation'),
+                ('dc-fw-req.example.test', 'domain_controller')
+            ) v(host, role)
+            where d.fqdn = 'example.test';
+
+            insert into public.sli_agents(id, host_id, key_fingerprint, registration_host_name, machine_role, status,
+                policy_revision, applied_policy_revision, applied_collection_state, assigned_modules, last_seen, rights_probe)
+            values
+                (@ws, @ws_source, repeat('1',64), 'ws-fw-req.example.test', 'workstation', 'active',
+                 1, 1, 'active',
+                 jsonb_build_array(jsonb_build_object('module_id','sli.workstations','enabled',true,'config',@ws_policy)),
+                 now(), '{"windows_product_type":"WinNT"}'::jsonb),
+                (@dc, @dc_source, repeat('2',64), 'dc-fw-req.example.test', 'domain_controller', 'active',
+                 1, 1, 'active',
+                 jsonb_build_array(jsonb_build_object('module_id','sli.windows.ad-dc','enabled',true,'config',@dc_policy)),
+                 now(), '{"windows_product_type":"LanmanNT"}'::jsonb);
+
+            select public.set_workstation_journal_grant412(@ws, true);
+            """, owner))
+        {
+            seed.Parameters.AddWithValue("ws", wsId);
+            seed.Parameters.AddWithValue("ws_source", wsSource);
+            seed.Parameters.AddWithValue("ws_policy", NpgsqlDbType.Jsonb, wsPolicy.ToJsonString());
+            seed.Parameters.AddWithValue("dc", dcId);
+            seed.Parameters.AddWithValue("dc_source", dcSource);
+            seed.Parameters.AddWithValue("dc_policy", NpgsqlDbType.Jsonb, dcPolicy.ToJsonString());
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        async Task<JsonObject> CheckInAsync(Guid id, Guid source, string fp, bool firewallReport, bool dcClient = false)
+        {
+            await using var db = await fixture.Pg.OpenAsync(ct, "adlog_user");
+            await using var tx = await db.BeginTransactionAsync(ct);
+            var service = new AgentClientControlService(new AgentControlAudit(), TimeProvider.System);
+            var wire = await service.CheckInAsync(db, tx, new Sli.Server.Agents.AgentIdentity(id, source, fp, "active"), ct,
+                dcAuditClientV1: dcClient, workstationAuditClientV1: true, firewallReport: firewallReport);
+            await tx.CommitAsync(ct);
+            return wire;
+        }
+
+        var asked = await CheckInAsync(wsId, wsSource, new string('1', 64), firewallReport: true);
+        Assert.True(asked[WorkstationDefender.FirewallRequest]?.GetValue<bool>());
+
+        var withoutHeader = await CheckInAsync(wsId, wsSource, new string('1', 64), firewallReport: false);
+        Assert.False(withoutHeader.ContainsKey(WorkstationDefender.FirewallRequest));
+
+        var dcWire = await CheckInAsync(dcId, dcSource, new string('2', 64), firewallReport: true, dcClient: true);
+        Assert.False(dcWire.ContainsKey(WorkstationDefender.FirewallRequest));
+
+        await using (var disable = new NpgsqlCommand("""
+            update public.sli_agents
+            set assigned_modules = jsonb_set(assigned_modules, '{0,enabled}', 'false'::jsonb)
+            where id = @ws
+            """, owner))
+        {
+            disable.Parameters.AddWithValue("ws", wsId);
+            await disable.ExecuteNonQueryAsync(ct);
+        }
+
+        var moduleOff = await CheckInAsync(wsId, wsSource, new string('1', 64), firewallReport: true);
+        Assert.False(moduleOff.ContainsKey(WorkstationDefender.FirewallRequest));
+
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
+    public async Task Firewall_state_is_stored_and_leaves_only_with_the_workstation_report()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+
+        var wsId = Guid.NewGuid();
+        var wsSource = Guid.NewGuid();
+        var wsFp = new string('3', 64);
+        var wsPolicy = AgentModuleAssignmentRules.NormalizeWorkstation(new JsonObject { ["policy_revision"] = "1" }, true);
+
+        await using (var seed = new NpgsqlCommand("""
+            update public.plugin_installations_v1
+            set desired_activation='enabled_manual', component_runtime='running'
+            where plugin_id='sli.workstations';
+
+            insert into public.servers(domain_id, hostname, fqdn, role)
+            select d.id, 'ws-fw-redact.example.test', 'ws-fw-redact.example.test', 'workstation'
+            from public.domains d
+            where d.fqdn = 'example.test';
+
+            insert into public.sli_agents(id, host_id, key_fingerprint, registration_host_name, machine_role, status,
+                policy_revision, applied_policy_revision, applied_collection_state, assigned_modules, last_seen, rights_probe)
+            values
+                (@ws, @ws_source, @fp, 'ws-fw-redact.example.test', 'workstation', 'active',
+                 1, 1, 'active',
+                 jsonb_build_array(jsonb_build_object('module_id','sli.workstations','enabled',true,'config',@ws_policy)),
+                 now(), '{"windows_product_type":"WinNT"}'::jsonb);
+
+            select public.set_workstation_journal_grant412(@ws, true);
+            """, owner))
+        {
+            seed.Parameters.AddWithValue("ws", wsId);
+            seed.Parameters.AddWithValue("ws_source", wsSource);
+            seed.Parameters.AddWithValue("fp", wsFp);
+            seed.Parameters.AddWithValue("ws_policy", NpgsqlDbType.Jsonb, wsPolicy.ToJsonString());
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        async Task<JsonObject> ReadProbeAsync()
+        {
+            await using var read = new NpgsqlCommand("select rights_probe::text from public.sli_agents where id=@ws", owner);
+            read.Parameters.AddWithValue("ws", wsId);
+            return JsonNode.Parse((string)(await read.ExecuteScalarAsync(ct))!)!.AsObject();
+        }
+
+        var audit = new AgentControlAudit();
+        var management = new AgentManagementService(audit);
+        var lifecycle = new AgentLifecycleService(management, audit);
+        var service = new AgentClientControlService(audit, TimeProvider.System);
+        var identity = new Sli.Server.Agents.AgentIdentity(wsId, wsSource, wsFp, "active");
+        var valid = new WorkstationDefender.Firewall(true, true, false, true, false, 5).ToJson();
+
+        JsonObject firstOutput;
+        await using (var db = await fixture.Pg.OpenAsync(ct, "adlog_user"))
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            firstOutput = await service.ReportAsync(db, tx, identity, new JsonObject
+            {
+                ["applied_policy_revision"] = 1,
+                ["collection_state"] = "active",
+                [WorkstationDefender.FirewallState] = valid.DeepClone(),
+            }, ct);
+            await tx.CommitAsync(ct);
+        }
+
+        Assert.DoesNotContain(WorkstationDefender.FirewallState, firstOutput.ToJsonString(), StringComparison.Ordinal);
+        var firstProbe = await ReadProbeAsync();
+        Assert.True(JsonNode.DeepEquals(valid, firstProbe[WorkstationDefender.FirewallState]?["state"]));
+
+        JsonObject secondOutput;
+        await using (var db = await fixture.Pg.OpenAsync(ct, "adlog_user"))
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            secondOutput = await service.ReportAsync(db, tx, identity, new JsonObject
+            {
+                ["applied_policy_revision"] = 1,
+                ["collection_state"] = "active",
+            }, ct);
+            await tx.CommitAsync(ct);
+        }
+
+        Assert.DoesNotContain(WorkstationDefender.FirewallState, secondOutput.ToJsonString(), StringComparison.Ordinal);
+        Assert.True((await ReadProbeAsync()).ContainsKey(WorkstationDefender.FirewallState));
+
+        JsonElement probeResponse;
+        await using (var db = await fixture.Pg.OpenAsync(ct, "adlog_user"))
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            probeResponse = await lifecycle.RequestProbeAsync(db, tx, Json(new { agent_id = wsId }), "session:101", ct);
+            await tx.CommitAsync(ct);
+        }
+
+        Assert.DoesNotContain(WorkstationDefender.FirewallState, probeResponse.GetRawText(), StringComparison.Ordinal);
+        Assert.True((await ReadProbeAsync()).ContainsKey(WorkstationDefender.FirewallState));
+
+        JsonElement listResponse;
+        await using (var db = await fixture.Pg.OpenAsync(ct, "adlog_user"))
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            listResponse = await management.ListAgentsAsync(db, tx, wsId.ToString("D"), "session:101", ct);
+            await tx.CommitAsync(ct);
+        }
+
+        var items = listResponse.GetProperty("items");
+        Assert.Equal(1, items.GetArrayLength());
+        Assert.Equal(wsId.ToString("D"), items[0].GetProperty("id").GetString());
+        Assert.DoesNotContain(WorkstationDefender.FirewallState, listResponse.GetRawText(), StringComparison.Ordinal);
+
+        await fixture.AssertNoSqlErrorsAsync(ct);
     }
 }

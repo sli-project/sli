@@ -5,6 +5,15 @@ namespace Sli.Server.Tests.Agents;
 public class FileAuditResultTests
 {
     [Fact]
+    public void InventoryPathsUseTheWindowsLengthLimit()
+    {
+        var path = @"C:\" + string.Join('\\', Enumerable.Repeat(new string('a', 100), 324)) + @"\end";
+        path = path.PadRight(32767, 'z');
+        Assert.Equal(path, Sli.Server.Agents.Ingress.AgentFileAuditPolicy.NormalizePath(path));
+        Assert.Throws<Sli.Agent.Core.AgentException>(() => Sli.Server.Agents.Ingress.AgentFileAuditPolicy.NormalizePath(path + "x"));
+    }
+
+    [Fact]
     public void FailedScopeAllowsNoInventedMasksAndRejectsStaleCommand()
     {
         var config=JsonNode.Parse("""{"policy_revision":"2","source_kind":"workstation","roots":[{"collection_scope_id":"scope","path":"C:\\data","share_name":"","important":false,"sacl":{"trustee_sids":["S-1-1-0"],"inherit_files":true,"inherit_directories":true}}]}""")!.AsObject();

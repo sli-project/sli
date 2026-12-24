@@ -27,7 +27,7 @@ public sealed record FileAuditPolicy(JsonObject Value)
 
     public static string LocalPath(string value)
     {
-        if (value.Length is < 3 or > 4096 || !char.IsAsciiLetter(value[0]) || value[1] != ':' || value[2] is not ('\\' or '/')
+        if (value.Length is < 3 or > 32767 || !char.IsAsciiLetter(value[0]) || value[1] != ':' || value[2] is not ('\\' or '/')
             || value.Any(c => c < 32 || "*?\"<>|".Contains(c)) || value[2..].Contains(':')) throw new AgentException("file_audit_path_invalid");
         var parts = value[3..].Replace('/', '\\').Split('\\');
         if (parts.Any(p => p is "." or ".." || p.TrimEnd(' ', '.') != p)) throw new AgentException("file_audit_path_invalid");

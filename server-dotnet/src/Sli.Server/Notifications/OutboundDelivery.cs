@@ -108,8 +108,8 @@ internal sealed class OutboundDelivery(HttpMessageInvoker http, Func<TcpClient, 
             TimeZoneInfo? zone = null;
             if (job.Kind == "system_status")
             {
-                finding = await NotificationAlert.StatusAsync(db, tx, job, ct);
-                string text = NotificationMessage.Format(job, baseUrl, finding, null, language);
+                (finding, zone, _) = await NotificationAlert.StatusAsync(db, tx, job, ct);
+                string text = NotificationMessage.Format(job, baseUrl, finding, null, language, zone);
                 problem = new(job.ObjectId.ToString(), job.Kind, NotificationMessage.Line(text.Split('\n')[0], 384),
                     job.Severity!, "SLI", job.Created, job.Created, text.Split('\n')[^1]);
             }

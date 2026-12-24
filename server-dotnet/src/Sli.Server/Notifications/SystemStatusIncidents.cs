@@ -14,6 +14,7 @@ internal sealed class SystemStatusIncidents
 
     private Dictionary<string, Incident> open = new(StringComparer.Ordinal);
 
+    internal bool IsOpen(string key) => open.ContainsKey(key);
     internal JsonNode? Snapshot() => JsonSerializer.SerializeToNode(open);
     internal void Restore(JsonNode? snapshot) => open = snapshot?.Deserialize<Dictionary<string, Incident>>() ?? new(StringComparer.Ordinal);
 

@@ -105,7 +105,7 @@ public sealed partial class NotificationAdministrationRepository
                 )
                 select r.id,r.revision,r.position,r.options,r.legacy,
                     f.result_code as smtp_failure_code,f.finished_at as smtp_failure_at,
-                    exists(select 1 from notification_subscriptions s where s.id=r.id) as migrated,l.fired_at,l.finding_id,l.system_status
+                    exists(select 1 from notification_subscriptions s where s.id=r.id) as migrated,l.fired_at,l.finding_id,l.system_status,(select value from public.platform_settings where key='server.timezone') as server_zone
                 from notification_rule_list681 r left join notification_last681 l on l.rule_id=r.id
                 left join failures f on f.rule_id=r.id
                 order by r.position,r.id
@@ -113,8 +113,9 @@ public sealed partial class NotificationAdministrationRepository
             if (problems is not null) await AttachProblemTitles(db, rules, problems, language, ct);
             foreach (var item in rules.OfType<JsonObject>())
             {
+                var zone = StatusZone(item);
                 if (operations && item["system_status"] is JsonObject status)
-                    item["problem_title"] = NotificationMessage.SystemHeadline(status, language);
+                    item["problem_title"] = NotificationMessage.SystemHeadline(status, language, zone);
                 item.Remove("system_status");
                 item.Remove("finding_id");
                 if (item["problem_title"] is null) item.Remove("fired_at");
@@ -238,7 +239,7 @@ public sealed partial class NotificationAdministrationRepository
         var rows = await Rows(db, null, "with problems as (" + (system ? failures : security) + """
             )
             select p.finding_id,p.payload,p.object,p.severity as object_severity,plan.due as time,
-                plan.channel,plan.recipient as recipient_user_id,plan.stage
+                plan.channel,plan.recipient as recipient_user_id,plan.stage,(select value from public.platform_settings where key='server.timezone') as server_zone
             from problems p
             cross join lateral public.notification_facts681(p.finding_id,p.payload) facts
             cross join lateral public.notification_plan681(@rule::jsonb,p.severity,p.occurred_at,p.accepted) plan
@@ -249,8 +250,9 @@ public sealed partial class NotificationAdministrationRepository
         if (!system) await AttachProblemTitles(db, rows, access!, language, ct);
         foreach (var row in rows.OfType<JsonObject>())
         {
+            var zone = StatusZone(row);
             if (row["payload"] is JsonObject status)
-                row["problem_title"] = NotificationMessage.SystemHeadline(status, language);
+                row["problem_title"] = NotificationMessage.SystemHeadline(status, language, zone);
             row.Remove("payload");
             row.Remove("finding_id");
         }

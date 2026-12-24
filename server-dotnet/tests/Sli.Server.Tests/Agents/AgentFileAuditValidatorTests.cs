@@ -256,7 +256,9 @@ public sealed class AgentFileAuditValidatorTests
     public void SourcePolicyCountsAstralPathInCodePoints()
     {
         var fixture=Vectors().OfType<JsonObject>().Single(x=>x["name"]!.GetValue<string>()=="events-restart-filter");
-        var config=(JsonObject)fixture["config"]!.DeepClone(); string path="C:\\"+string.Concat(Enumerable.Repeat("😀",2050));
+        var config=(JsonObject)fixture["config"]!.DeepClone();
+        // 32,769 UTF-16 units exceed the agent limit, but the source counts 16,386 code points.
+        string path="C:\\"+string.Concat(Enumerable.Repeat("😀",16383));
         config["roots"]![0]!["path"]=path;
         Assert.Throws<AgentException>(()=>FileAuditPolicy.Parse(config));
         var helper=typeof(AgentFileAuditValidator).Assembly.GetType("Sli.Server.Agents.Ingress.AgentFileAuditPolicy")!;
