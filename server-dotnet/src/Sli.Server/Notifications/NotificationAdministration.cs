@@ -6,6 +6,48 @@ namespace Sli.Server.Notifications;
 
 public sealed class NotificationAdministration(INotificationAdministrationRepository repository, INotificationSetupClient setup, INotificationRecipientAccess recipients)
 {
+    public async Task<JsonObject> TestAsync(Principal actor, string kind, JsonObject body, CancellationToken ct)
+    {
+        if (actor.Type != "session" || actor.Id <= 0) throw new NotificationException("notification_channels_access_denied", 403);
+        NotificationException Invalid() => kind == "smtp" ? NotificationException.Setup("smtp_setup_invalid")
+            : new NotificationException("invalid_notification_channel_metadata");
+        if (body.Count != 0) throw Invalid();
+        await repository.AuditSetupAsync(actor, kind, "test", "requested", ct);
+        var channel = (await repository.ChannelsAsync(ct)).OfType<JsonObject>().SingleOrDefault(c => c["kind"]?.ToString() == kind);
+        if (channel is null || !NotificationInput.Boolean(channel, "enabled")) throw Invalid();
+        long revision = NotificationInput.Positive(channel, "revision", long.MaxValue);
+        if (kind == "telegram")
+        {
+            var status = await setup.RequestAsync("status", actor.Id, new(), ct);
+            NotificationSetupClient.ValidateStatus(status);
+            if (!NotificationInput.Boolean(status, "secret_set") || !NotificationInput.Boolean(status, "chat_bound")) throw Invalid();
+        }
+        else if (kind == "smtp")
+        {
+            var status = await setup.RequestAsync("smtp_status", actor.Id, new() { ["revision"] = revision }, ct);
+            if (NotificationInput.Boolean(status, "needs_save")) throw NotificationException.Setup("smtp_setup_needs_save");
+            if (!NotificationInput.Boolean(status, "secret_set")) throw Invalid();
+            try
+            {
+                var address = status["recipients"]?[actor.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)];
+                SetupSmtpSnapshot.ValidateMailbox(address?.GetValue<string>() ?? "");
+                status.Remove("secret_set");
+                status.Remove("needs_save");
+                status["base_url"] = "https://validation.invalid/app";
+                SetupSmtpSnapshot.ValidateConfig(status);
+            }
+            catch (Exception ex) when (ex is FormatException or InvalidOperationException or NotificationException) { throw Invalid(); }
+        }
+        else
+        {
+            var status = await setup.RequestAsync("outbound_status", actor.Id, new() { ["kind"] = kind, ["revision"] = revision }, ct);
+            if (kind == "webhook") OutboundSetup.Https(NotificationInput.Text(status, "url"));
+            else if (kind == "syslog") OutboundSetup.ValidateSyslog(status);
+            else throw Invalid();
+        }
+        return await repository.EnqueueTestAsync(actor, kind, revision, ct);
+    }
+
     public async Task<JsonObject> TelegramAsync(Principal actor, string action, JsonObject body, CancellationToken ct)
     {
         if (actor.Type != "session" || actor.Id <= 0) throw new NotificationException("notification_channels_access_denied", 403);
@@ -30,7 +72,7 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
                         body.Remove("enabled");
                     }
                     break;
-                case "status" or "chats" or "test": NotificationInput.Keys(body); break;
+                case "status" or "chats": NotificationInput.Keys(body); break;
                 default: throw new NotificationException("invalid_notification_request");
             }
         }
@@ -41,14 +83,6 @@ public sealed class NotificationAdministration(INotificationAdministrationReposi
         {
             await setup.RequestAsync("verify", actor.Id, body, ct);
             await repository.TelegramChannelAsync(actor, false, action, "verified", ct, changes);
-        }
-        if (action == "test")
-        {
-            await setup.RequestAsync("status", actor.Id, new(), ct);
-            var own = (await repository.SetupSubscriptionsAsync("telegram", ct)).OfType<JsonObject>().FirstOrDefault(s => Self(s, actor.Id, "telegram") && s["enabled"]!.GetValue<bool>())
-                ?? throw new NotificationException("invalid_notification_channel_metadata");
-            var job = await repository.EnqueueAsync(actor, own["id"]!.GetValue<string>(), Guid.NewGuid(), ct, channelAudit: true);
-            return new JsonObject { ["job_id"] = job["id"]!.DeepClone(), ["state"] = job["state"]!.DeepClone() };
         }
         if (action == "chats")
         {

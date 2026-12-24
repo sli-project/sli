@@ -17,16 +17,21 @@ internal static class OutboundSetup
         return uri;
     }
 
+    internal static void ValidateSyslog(JsonObject body)
+    {
+        string host = NotificationInput.Text(body, "host");
+        if (host.Length > 253 || Uri.CheckHostName(host) == UriHostNameType.Unknown ||
+            host.Any(c => char.IsControl(c) || char.IsWhiteSpace(c))) throw Invalid();
+        NotificationInput.Positive(body, "port", 65535);
+    }
+
     private static void Validate(string kind, JsonObject body)
     {
         if (kind == "syslog")
         {
             NotificationInput.Keys(body, "revision", "enabled", "minimum_severity", "tls_mode", "host", "port");
-            string host = NotificationInput.Text(body, "host");
-            if (host.Length > 253 || Uri.CheckHostName(host) == UriHostNameType.Unknown ||
-                host.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)) ||
-                NotificationInput.Text(body, "tls_mode") is not ("tls" or "udp")) throw Invalid();
-            NotificationInput.Positive(body, "port", 65535);
+            ValidateSyslog(body);
+            if (NotificationInput.Text(body, "tls_mode") is not ("tls" or "udp")) throw Invalid();
         }
         else if (kind == "webhook")
         {

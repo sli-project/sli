@@ -105,6 +105,7 @@ export type AgentItem = {
     reason: "agent_removal_requires_admin" | "agent_removal_unmanaged" | "agent_removal_cleanup_failed" | null;
     connection: "online" | "offline" | "never_seen"; requested_at: string; reported_at: string | null } | null;
   id: string; host_id: string; status: "active" | "disabled" | "replaced"; last_seen: string | null;
+  checked_at_utc?: string;
   last_packet_at?: string | null;
   workstation_foreign_machine_count?: number | null;
   machine_role?: AgentMachineRole | null;
@@ -2622,7 +2623,7 @@ export const api = {
     requestMutation<{ revision: number }>('/api/v1/notification-channels/' + kind + '/setup/save', "POST", body),
   smtpSetupStatus: () => requestMutation<import("./notification-types").SmtpSetup>("/api/v1/notification-channels/smtp/setup/status", "POST", {}),
   smtpSetupSave: (body: import("./notification-types").SmtpSetupSave) => requestMutation<import("./notification-types").SmtpSetupResult>("/api/v1/notification-channels/smtp/setup/save", "POST", body),
-  telegramSetup: (action: "status" | "token" | "proxy" | "chats" | "bind" | "test", body: Record<string, string | boolean> = {}) => requestMutation<import("./notification-types").TelegramSetup>(`/api/v1/notification-channels/telegram/setup/${action}`, "POST", body),
+  telegramSetup: (action: "status" | "token" | "proxy" | "chats" | "bind", body: Record<string, string | boolean> = {}) => requestMutation<import("./notification-types").TelegramSetup>(`/api/v1/notification-channels/telegram/setup/${action}`, "POST", body),
   updateNotificationChannel: (kind: string, body: { enabled: boolean; tls_mode: string; secret_ref: string; revision: number }) => requestMutation<{ item: import("./notification-types").NotificationChannel }>(`/api/v1/notification-channels/${encodeURIComponent(kind)}`, "POST", body),
   saveNotificationSubscription: (id: string | null, body: import("./notification-types").NotificationSubscriptionSave) => requestMutation<{ item: import("./notification-types").NotificationSubscription }>(`/api/v1/notification-subscriptions${id ? `/${encodeURIComponent(id)}` : ""}`, "POST", body),
   notificationSchedules: () => request<{ items: import("./notification-types").NotificationSchedule[] }>("/api/v1/notification-subscriptions/schedules"),
@@ -2630,7 +2631,7 @@ export const api = {
   weeklyTelegramAction: (action: "enable" | "disable" | "begin" | "confirm" | "revoke",
     body: Record<string, unknown>) => requestMutation<{ state: string }>(`/api/v1/notification-subscriptions/weekly-telegram/${action}`, "POST", body),
   saveNotificationSchedule: (id: string | null, body: import("./notification-types").NotificationScheduleInput & { revision?: number }) => requestMutation<{ item: import("./notification-types").NotificationSchedule }>(`/api/v1/notification-subscriptions/schedules${id ? `/${encodeURIComponent(id)}` : ""}`, "POST", body),
-  testNotificationChannel: (id: string, problemId: string) => requestMutation<{ item: import("./notification-types").NotificationDelivery }>(`/api/v1/notification-subscriptions/${encodeURIComponent(id)}/test`, "POST", { problem_id: problemId }),
+  testNotificationChannel: (kind: import("./notification-types").NotificationKind) => requestMutation<{ job_id: string; state: string }>(`/api/v1/notification-channels/${kind}/setup/test`, "POST", {}),
   platformSettings: () => request<{ items: PlatformSetting[] }>("/api/v1/platform-settings"),
   backupSettings: (signal?: AbortSignal) => request<BackupSettingsResponse>("/api/v1/admin/backup-settings", signal),
   readStorageBackupSettings: (signal?: AbortSignal) => request<BackupSettingsResponse>("/api/v1/operations/backup-settings", signal),
@@ -2733,7 +2734,7 @@ export const api = {
   createApiKey: (body: { label: string; role: string }) => requestMutation<CreatedApiKey>("/api/auth/api-keys", "POST", body),
   revokeApiKey: (id: number) => requestMutation<{ status: "revoked" }>(`/api/auth/api-keys/${id}/revoke`, "POST"),
   updateFinding: (id: number, body: { status: string; assigned_to?: string | null; note?: string | null; status_reason?: string | null }) => requestMutation<{ status: "ok"; changed: boolean; finding: FindingItem }>(`/api/findings/${id}/status`, "POST", body),
-  decideProblems: (body: { ids: number[]; password_guess_groups?: Record<string, number[]>; state?: "new" | "active" | "deferred" | "closed" | "false_positive"; assignee_id?: number | null;
+  decideProblems: (body: { ids: number[]; password_guess_groups?: Record<string, number[]>; cohort_groups?: Record<string, number[]>; state?: "new" | "active" | "deferred" | "closed" | "false_positive"; assignee_id?: number | null;
     until?: string; classification?: "fixed" | "expected" | "false_positive"; comment?: string }) =>
     requestMutation<{ status: "ok"; changed: number }>("/api/findings/queue-decisions", "POST", body),
   riskResponsibles: () => request<{ items: Array<{ id: number; username: string }> }>("/api/findings/risk-responsibles"),

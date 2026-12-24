@@ -56,7 +56,7 @@ internal static class GpoSettings
         return rows.Where(row => !IsBinary(row))
             .Select(row => securityOptions.GetValueOrDefault(row, row))
             .OfType<JsonObject>()
-            .Where(row => !Hidden(Value(row)))
+            .Where(row => !Hidden(Value(row)) && !Hidden(row.Text("setting_name")))
             .Select(NormalizeEfsPurpose)
             .DistinctBy(VisibleIdentity);
     }
@@ -126,7 +126,22 @@ internal static class GpoSettings
         bool kerberos = category.Contains("kerberos", StringComparison.OrdinalIgnoreCase)
             || key is "maxclockskew" or "maxrenewage" or "maxserviceage" or "maxticketage" or "ticketvalidateclient";
         string principals = "";
-        if (category == "Registry" || isKeyName)
+        string normalizedXmlPath = path.Trim('/').ToLowerInvariant();
+        string? firewallKey = normalizedXmlPath switch
+        {
+            "domainprofile/enablefirewall/value" or "domainprofile/enablefirewall" => "reports.gpo.registry.domain_firewall",
+            "privateprofile/enablefirewall/value" or "privateprofile/enablefirewall" => "reports.gpo.registry.private_firewall",
+            "publicprofile/enablefirewall/value" or "publicprofile/enablefirewall" => "reports.gpo.registry.public_firewall",
+            _ => null,
+        };
+        if (firewallKey is not null)
+        {
+            categoryLabel = LabelKey("firewall_section");
+            nameLabel = "\0" + firewallKey;
+            path = "";
+            known = new System.Text.Json.Nodes.JsonArray(firewallKey, "flag");
+        }
+        else if (category == "Registry" || isKeyName)
         {
             if (isKeyName) (path, value) = (value, "");
             known = SettingPresentation["registry"]![RegistryHive.Replace(path, "").ToLowerInvariant()];
@@ -143,9 +158,12 @@ internal static class GpoSettings
         else if (category == "User Rights Assignment")
         {
             categoryLabel = LabelKey("user_rights");
+            nameLabel = Sli.Agent.Protocol.GpoUserRights.CanonicalName(name) ?? nameLabel;
             path = "";
             principals = string.Join('\n', rawValue.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Distinct());
         }
+        else if (category.Equals("Root Certificate Settings", StringComparison.OrdinalIgnoreCase))
+            categoryLabel = LabelKey("root_certificate_settings");
         else if (context.Contains("efs") || context.Contains("encryptingfilesystem")) categoryLabel = LabelKey("security.efs");
         else if (kerberos) categoryLabel = LabelKey("security.kerberos");
         else if (securityOption)
@@ -170,6 +188,21 @@ internal static class GpoSettings
 
     private static string FormatValueKey(string value, string format)
     {
+        if (format == "ldap_server")
+            return value switch
+            {
+                "0" or "1" => LabelKey("ldap.none"),
+                "2" => LabelKey("ldap.require_signing"),
+                _ => value,
+            };
+        if (format == "ldap_client")
+            return value switch
+            {
+                "0" => LabelKey("ldap.none"),
+                "1" => LabelKey("ldap.negotiate_signing"),
+                "2" => LabelKey("ldap.require_signing"),
+                _ => value,
+            };
         if (format is "flag" or "inverted")
             return value.ToLowerInvariant() switch
             {

@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
-import type { NotificationChannel, NotificationSeverity, NotificationSubscription, OutboundKind, OutboundStatus } from "../../api/notification-types";
+import type { NotificationChannel, NotificationSeverity, OutboundKind, OutboundStatus } from "../../api/notification-types";
 import { Button, DetailDrawer, StateView, useOverlays } from "../../design-system";
 import { Checkbox } from "../../design-system/Checkbox";
 import { Select } from "../../design-system/Select";
@@ -9,7 +9,7 @@ import { t } from "../../i18n";
 import { ChannelTest, useNotificationTime } from "./channel-test";
 
 type Props = {
-  item: NotificationChannel; kind: OutboundKind; subscriptions: NotificationSubscription[];
+  item: NotificationChannel; kind: OutboundKind; focusTest?: boolean;
   onClose: () => void; onRefresh: () => Promise<void>;
 };
 
@@ -26,7 +26,7 @@ export function OutboundPanel(props: Props) {
   return <Form key={item.revision} {...props} title={title} initial={query.data} saved={saved} onSaved={setSaved}/>;
 }
 
-function Form({ kind, item, title, initial, subscriptions, saved, onSaved, onClose, onRefresh }: Props & {
+function Form({ kind, item, title, initial, focusTest, saved, onSaved, onClose, onRefresh }: Props & {
   title: string; initial: OutboundStatus; saved: string; onSaved: (time: string) => void;
 }) {
   const overlays = useOverlays();
@@ -103,6 +103,6 @@ function Form({ kind, item, title, initial, subscriptions, saved, onSaved, onClo
         options={(["low", "medium", "high", "critical"] as const).map(value => ({ value, label: t(`shell.severity.${value}`) }))}/></div>
     <Checkbox checked={enabled} disabled={busy} onChange={event => setEnabled(event.target.checked)}>{t("notify.enabled")}</Checkbox>
     {failure ? <div role="alert">{failure}</div> : saved && !dirty && <span role="status">{t("notify.savedAt", { time: time(saved) })}</span>}
-    <ChannelTest channel={kind} subscriptions={subscriptions} enabled={!busy && !dirty && item.enabled} onRefresh={onRefresh}/>
+    <ChannelTest channel={kind} focusTest={focusTest} enabled={!busy && !dirty && item.enabled && valid} onRefresh={onRefresh}/>
   </DetailDrawer>;
 }

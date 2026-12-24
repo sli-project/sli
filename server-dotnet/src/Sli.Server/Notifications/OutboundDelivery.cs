@@ -85,7 +85,8 @@ internal sealed class OutboundDelivery(HttpMessageInvoker http, Func<TcpClient, 
 
     internal static async Task<(string State, string Code)> DispatchAsync(NpgsqlConnection db, NpgsqlTransaction tx,
         NotificationJob job, ProblemAccess access, CancellationToken ct,
-        Func<string, long, JsonObject>? read = null, OutboundDelivery? transport = null)
+        Func<string, long, JsonObject>? read = null, OutboundDelivery? transport = null,
+        Func<OutboundProblem, string, string, JsonObject, CancellationToken, Task<string>>? send = null)
     {
         try
         {
@@ -126,7 +127,7 @@ internal sealed class OutboundDelivery(HttpMessageInvoker http, Func<TcpClient, 
             }
             if (job.Kind != "test_problem" && await NotificationTemplate.ReadAsync(db, tx, finding, language, ct) is { } template)
                 problem = problem with { Message = NotificationMessage.Format(job, baseUrl, finding, access, language, zone, template) };
-            string state = await (transport ?? Default).SendAsync(problem, job.Channel!, mode, settings, ct);
+            string state = await (send ?? (transport ?? Default).SendAsync)(problem, job.Channel!, mode, settings, ct);
             return (state, state == "accepted" ? "accepted" : "transport_unavailable");
         }
         catch (UnauthorizedAccessException) { return ("blocked", "recipient_denied"); }

@@ -150,3 +150,65 @@ def test_powershell_sensitive_name_rule_covers_server_cases(name):
     function = source.split("function Test-SLIGpoSensitiveFieldName", 1)[1].split("function ", 1)[0]
     pattern = re.search(r"-match '([^']+)'", function).group(1)
     assert re.search(pattern, re.sub("[^a-z0-9]", "", name.lower()))
+
+
+def test_user_rights_closed_list_matches_between_powershell_and_csharp():
+    ps_source = MODULE.read_text(encoding="utf-8-sig")
+    ps_block = ps_source.split("$script:SLIUserRightNames =", 1)[1].split("function Test-SLIUserRightNode", 1)[0]
+    ps_names = set(re.findall(r"'(Se[A-Za-z]+(?:Privilege|Right))'", ps_block))
+    cs_source = (ROOT / "agent-dotnet/src/Sli.Agent.Protocol/GpoUserRights.cs").read_text(encoding="utf-8")
+    cs_block = cs_source.split("Names =", 1)[1].split("];", 1)[0]
+    cs_names = set(re.findall(r'"(Se[A-Za-z]+(?:Privilege|Right))"', cs_block))
+    assert len(cs_names) >= 45
+    assert ps_names == cs_names
+
+
+def test_user_rights_exemption_is_node_only_and_preserves_secret_masking(tmp_path):
+    powershell = shutil.which("powershell") or shutil.which("pwsh")
+    if powershell is None:
+        pytest.skip("PowerShell is unavailable")
+    module = tmp_path / MODULE.name
+    module.write_text(MODULE.read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
+    runner = tmp_path / "user-rights.ps1"
+    runner.write_text(r'''
+param($ModulePath)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Import-Module $ModulePath -Force
+[xml]$xml = @'
+<GPO><Computer><ExtensionData><Extension><Name>Security</Name>
+<UserRightsAssignment><Name>SeAssignPrimaryTokenPrivilege</Name><Member><Name>NT AUTHORITY\LOCAL SERVICE</Name></Member></UserRightsAssignment>
+<UserRightsAssignment><Name>SeCreateTokenPrivilege</Name><Member><Name>BUILTIN\Administrators</Name></Member></UserRightsAssignment>
+<UserRightsAssignment><Name>SeTrustedCredManAccessPrivilege</Name><Member><Name>EXAMPLE\SvcAccount</Name></Member></UserRightsAssignment>
+<UserRightsAssignment><Name>SeMyTokenPrivilege</Name><Member><Name>EXAMPLE\UnknownRightHolder</Name></Member></UserRightsAssignment>
+<UserRightsAssignment><Name>SeAssignPrimaryTokenPrivilege</Name><Member><Name>password=synthetic-secret-marker</Name></Member></UserRightsAssignment>
+<SecurityOptions><KeyName>MACHINE\Software\Synthetic\SeAssignPrimaryTokenPrivilege</KeyName><SettingString>synthetic-registry-secret</SettingString></SecurityOptions>
+<SecurityOptions><KeyName>MACHINE\System\CurrentControlSet\Services\Netlogon\Parameters\DisablePasswordChange</KeyName><SettingNumber>1</SettingNumber></SecurityOptions>
+<SecurityOptions><KeyName>MACHINE\System\CurrentControlSet\Services\Netlogon\Parameters\MaximumPasswordAge</KeyName><SettingNumber>30</SettingNumber></SecurityOptions>
+</Extension></ExtensionData></Computer></GPO>
+'@
+ConvertTo-SLIGpoV2Settings -Xml $xml -GpoId 'gpo-test' -GpoName 'Default Domain Controllers Policy' -Side computer -Maximum 100 -ObservedAt '2026-12-23T18:00:00Z' |
+    ConvertTo-Json -Depth 15 -Compress
+''', encoding="utf-8-sig")
+    completed = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-File", str(runner), str(module)],
+        capture_output=True, timeout=30, check=True,
+    )
+    raw = completed.stdout.decode("utf-8-sig")
+    assert "synthetic-secret-marker" not in raw
+    assert "synthetic-registry-secret" not in raw
+    rows = json.loads(raw)["rows"]
+    rights = [r for r in rows if r["category"] == "User Rights Assignment"]
+    by_name = {}
+    for row in rights:
+        by_name.setdefault(row["setting_name"], []).append(row["value_display"])
+    assert "NT AUTHORITY\\LOCAL SERVICE" in by_name["SeAssignPrimaryTokenPrivilege"]
+    assert "BUILTIN\\Administrators" in by_name["SeCreateTokenPrivilege"]
+    assert "EXAMPLE\\SvcAccount" in by_name["SeTrustedCredManAccessPrivilege"]
+    assert "значение скрыто" in by_name["SeAssignPrimaryTokenPrivilege"]
+    assert "SeMyTokenPrivilege" not in by_name
+    assert "значение скрыто" in by_name
+    reg = [r for r in rows if r["category"] == "Registry"]
+    assert all(r["value_display"] == "значение скрыто" for r in reg if "SeAssignPrimaryTokenPrivilege" in r["path"])
+    assert all(r["value_display"] == "значение скрыто" for r in reg if "DisablePasswordChange" in r["path"] or "MaximumPasswordAge" in r["path"])
+

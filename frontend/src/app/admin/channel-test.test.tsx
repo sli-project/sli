@@ -9,7 +9,7 @@ import { ChannelTest } from "./channel-test";
 const mock = vi.hoisted(() => ({ send: vi.fn(), workspace: vi.fn() }));
 vi.mock("../../api/client", async (original) => {
   const actual = await original<typeof import("../../api/client")>();
-  return { ...actual, api: { ...actual.api, telegramSetup: () => mock.send(), notificationWorkspace: (params: URLSearchParams) => mock.workspace(params) } };
+  return { ...actual, api: { ...actual.api, testNotificationChannel: () => mock.send(), notificationWorkspace: (params: URLSearchParams) => mock.workspace(params) } };
 });
 const job = { id: "fixture-test", channel: "telegram", state: "pending", updated_at: "2026-11-14T15:41:00Z", result_code: null };
 function mount() {

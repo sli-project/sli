@@ -46,14 +46,50 @@ public sealed class NotificationAdministrationEndpointTests
         { "POST", C + "/telegram/setup/chats", "{}" }, { "POST", C + "/telegram/setup/bind", "{\"choice\":\"replace\"}" }, { "POST", C + "/telegram/setup/test", "{}" },
         { "GET", S, null }, { "POST", S, "{\"recipient_user_id\":7,\"channel\":\"telegram\",\"enabled\":true}" },
         { "POST", S + "/" + NotificationRepositoryStub.SubscriptionId, "{\"recipient_user_id\":7,\"channel\":\"telegram\",\"enabled\":false,\"revision\":1}" },
-        { "POST", S + "/" + NotificationRepositoryStub.SubscriptionId + "/test", "{\"problem_id\":\"00000000-0000-0000-0000-000000000009\"}" }
+        { "POST", C + "/smtp/setup/test", "{}" },
+        { "POST", C + "/syslog/setup/test", "{}" },
+        { "POST", C + "/webhook/setup/test", "{}" }
     };
+    [Theory]
+    [InlineData("smtp", "disabled")]
+    [InlineData("smtp", "secret_set")]
+    [InlineData("smtp", "recipients")]
+    [InlineData("telegram", "chat_bound")]
+    [InlineData("telegram", "secret_set")]
+    [InlineData("syslog", "host")]
+    [InlineData("webhook", "url")]
+    public async Task TestRequiresCompleteEnabledChannel(string kind, string missing)
+    {
+        await using var h = new NotificationHarness();
+        h.Client.Status = NotificationSetupStub.Configured(kind, missing == "recipients" ? 8 : h.Principal.Id);
+        if (missing == "disabled") h.Repository.Enabled = false;
+        if (missing is "secret_set" or "chat_bound") h.Client.Status[missing] = false;
+        if (missing is "host" or "url") h.Client.Status[missing] = "";
+        using var response = await h.Request("POST", C + "/" + kind + "/setup/test", "{}");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.DoesNotContain("channel:test:enqueue", h.Repository.Operations);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TestsRequireConfigurationRightsAndSameOrigin(bool reader)
+    {
+        await using var h = new NotificationHarness { Configure = !reader };
+        using var response = reader ? await h.Request("POST", C + "/smtp/setup/test", "{}")
+            : await h.Request("POST", C + "/smtp/setup/test", "{}", "https://foreign.example.test");
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Empty(h.Repository.Operations);
+    }
+
     private static async Task<JsonObject> Json(HttpResponseMessage response) => JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!.AsObject();
 
     [Theory] [MemberData(nameof(Routes))]
     public async Task EachRouteSucceedsWithReferenceShape(string method, string path, string? body)
     {
         await using var h = new NotificationHarness();
+        if (path.EndsWith("/setup/test", StringComparison.Ordinal))
+            h.Client.Status = NotificationSetupStub.Configured(path.Split('/')[^3], h.Principal.Id);
         if (path.EndsWith("/bind", StringComparison.Ordinal))
         {
             using var discovery = await h.Request("POST", C + "/telegram/setup/chats", "{}");
@@ -77,7 +113,7 @@ public sealed class NotificationAdministrationEndpointTests
             Assert.Null(result["password"]); Assert.Single(result["recipients"]!.AsArray()); Assert.False(result["secret_set"]!.GetValue<bool>());
         }
         else if (path.EndsWith("/telegram/setup/status", StringComparison.Ordinal)) Assert.True(result.ContainsKey("test_state"));
-        else if (path.EndsWith("/telegram/setup/test", StringComparison.Ordinal)) Assert.Equal("pending", result["state"]!.GetValue<string>());
+        else if (path.EndsWith("/setup/test", StringComparison.Ordinal)) Assert.Equal("pending", result["state"]!.GetValue<string>());
         else if (!path.Contains("/setup/", StringComparison.Ordinal)) Assert.IsType<JsonObject>(result["item"]);
         Assert.DoesNotContain("synthetic-password", result.ToJsonString());
     }

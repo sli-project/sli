@@ -268,6 +268,8 @@ public sealed partial class WorkerSqlPostgresTests(ITestOutputHelper output)
                 eventId = Assert.Single(accepted).EventId;
                 await ShortEventAdmissionPostgresTests.WriteAsync(fixture, accepted, ct);
                 await using var state = new NpgsqlCommand("""
+                    insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled,object_kind)
+                    values(gen_random_uuid(),1,1,'smtp',false,'system_status'),(gen_random_uuid(),1,1,'telegram',false,'system_status');
                     insert into storage_v2_entity_type(value) values('ad_user') on conflict(value) do nothing;
                     insert into entities_v2(id,entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
                     select 101,t.id,'synthetic-worker-user','Synthetic worker user',d.id,sha256('worker-user'::bytea) from storage_v2_entity_type t cross join domains d where t.value='ad_user' and d.fqdn='example.test';
@@ -281,21 +283,28 @@ public sealed partial class WorkerSqlPostgresTests(ITestOutputHelper output)
             }
             foreach (string command in commands)
             foreach (string? profile in command == "core-job-executor" ? new string?[] { "light", "heavy", "long" } : [null])
+            // Each --once invocation claims at most one delivery.
+            foreach (string? notificationKind in populated && command is "smtp-delivery-worker" or "telegram-delivery-worker" or "notification-delivery-worker"
+                ? new string?[] { "system_status", "test_problem" } : [null])
             {
                 // Detector commands register policies in this same disposable DB.
                 // Admit the synthetic enabled set as an owner before production,
                 // just as an installation must do before switching worker modes.
                 if (command == "semantic-production-worker") await PostCollectionPostgres.Sql(admin, "insert into semantic_policy_admission(policy_id,policy_version,enabled,updated_by) select policy_id,policy_version,lifecycle_status='enabled','synthetic-test' from semantic_risk_policies on conflict(policy_id,policy_version) do nothing", ct);
                 Guid? notificationJob = null;
-                if (populated && command is "smtp-delivery-worker" or "telegram-delivery-worker" or "notification-delivery-worker") {
+                string channel = command == "telegram-delivery-worker" ? "telegram" : "smtp";
+                if (notificationKind is not null) {
                     notificationJob = Guid.NewGuid();
                     await using var notification = new NpgsqlCommand("""
-                        insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled) values(@id,1,1,@channel,false);
-                        insert into notification_outbox(id,subscription_id,subscription_revision,object_kind,object_id,recipient_user_id,channel)
-                        values(@id,@id,1,'test_problem',@id,1,@channel);
+                        insert into notification_outbox(id,subscription_id,subscription_revision,object_kind,object_id,recipient_user_id,channel,system_status)
+                        select @id,id,revision,@kind,@id,recipient_user_id,channel,
+                            case when @kind='system_status' then '{"title":"Worker","subject":"Synthetic","transition":"failed"}'::jsonb end
+                        from notification_subscriptions
+                        where recipient_user_id=1 and channel=@channel and object_kind='system_status' and rule_id is null;
                         """, admin);
                     notification.Parameters.AddWithValue("id", notificationJob.Value);
-                    notification.Parameters.AddWithValue("channel", command == "telegram-delivery-worker" ? "telegram" : "smtp");
+                    notification.Parameters.AddWithValue("channel", channel);
+                    notification.Parameters.AddWithValue("kind", notificationKind);
                     await notification.ExecuteNonQueryAsync(ct);
                 }
                 var args = new List<string> { command, "--once" };
@@ -362,8 +371,12 @@ public sealed partial class WorkerSqlPostgresTests(ITestOutputHelper output)
                 }
                 else if (process.ExitCode != 0) failures.Add(label + ": " + result);
                 if (notificationJob is {} job && process.ExitCode == 0) {
-                    await using var state = new NpgsqlCommand("select state from notification_outbox where id=@id", admin); state.Parameters.AddWithValue("id", job);
-                    if (await state.ExecuteScalarAsync(ct) as string != "cancelled") failures.Add(label + ": claimed synthetic job did not reach cancelled state");
+                    string expected = notificationKind == "test_problem"
+                        ? $"blocked/{channel}_not_configured" : "cancelled/subscription_changed";
+                    await using var state = new NpgsqlCommand("select state || '/' || result_code from notification_outbox where id=@id", admin);
+                    state.Parameters.AddWithValue("id", job);
+                    var actual = await state.ExecuteScalarAsync(ct) as string;
+                    if (actual != expected) failures.Add($"{label} {notificationKind}: expected {expected}, got {actual ?? "missing result"}");
                 }
                 if (populated && command == "entity-state-worker" && process.ExitCode == 0) {
                     await using var projected = new NpgsqlCommand("select status='completed' and exists(select 1 from entity_state_current where entity_id=101 and status='enabled') from entity_state_projection_jobs where source_event_db_id=@event", admin);

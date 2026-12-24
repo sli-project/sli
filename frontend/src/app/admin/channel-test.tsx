@@ -1,8 +1,7 @@
-import { Select } from "../../design-system/Select";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
-import type { NotificationChannel, NotificationDelivery, NotificationKind, NotificationSubscription } from "../../api/notification-types";
+import type { NotificationChannel, NotificationKind } from "../../api/notification-types";
 import { Button } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
 import { utcToLocalDateTimeInput } from "../../shared/date-time";
@@ -44,29 +43,31 @@ export function useNotificationTime() {
   };
 }
 
-/** The existing channel test, shared by both setup panels. */
-export function ChannelTest({ channel, enabled, subscriptions = [], destination, onRefresh }: {
-  channel: NotificationKind; enabled: boolean; subscriptions?: NotificationSubscription[];
-  destination?: (item: NotificationSubscription) => string; onRefresh: () => void;
+export function ChannelTest({ channel, enabled, focusTest, onRefresh }: {
+  channel: NotificationKind; enabled: boolean; focusTest?: boolean; onRefresh: () => void;
 }) {
   const time = useNotificationTime();
-  const bindings = subscriptions.filter((item) => item.enabled && item.channel === channel);
-  const [selected, setSelected] = useState("");
-  const recipient = selected || bindings[0]?.id || "";
-  const [problemId, setProblemId] = useState(() => crypto.randomUUID());
-  const [job, setJob] = useState<{ id: string; item?: NotificationDelivery }>();
+  const section = useRef<HTMLElement>(null);
+  const focused = useRef(false);
+  useEffect(() => {
+    if (!focusTest || !enabled || focused.current) return;
+    const frame = requestAnimationFrame(() => {
+      const button = section.current?.querySelector("button");
+      button?.scrollIntoView?.({ block: "nearest" });
+      button?.focus();
+      focused.current = true;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusTest, enabled]);
+  const [job, setJob] = useState<string>();
   const submitting = useRef(false);
   const mutation = useMutation({ mutationFn: async () => {
-    if (channel === "telegram") {
-      const result = await api.telegramSetup("test");
-      if (!result.job_id) throw new Error("invalid_notification_response");
-      return { id: result.job_id };
-    }
-    const result = await api.testNotificationChannel(recipient, problemId);
-    return { id: result.item.id, item: result.item };
-  }, onSuccess: (result) => { setJob(result); setProblemId(crypto.randomUUID()); onRefresh(); },
+    const result = await api.testNotificationChannel(channel);
+    if (!result.job_id) throw new Error("invalid_notification_response");
+    return result.job_id;
+  }, onSuccess: (id) => { setJob(id); onRefresh(); },
   onSettled: () => { submitting.current = false; } });
-  const result = useQuery({ queryKey: ["notification-test", channel, job?.id], enabled: !!job,
+  const result = useQuery({ queryKey: ["notification-test", channel, job], enabled: !!job,
     queryFn: async () => {
       // Find this job across the server's pages; never substitute another delivery.
       let cursor: string | null = null;
@@ -75,7 +76,7 @@ export function ChannelTest({ channel, enabled, subscriptions = [], destination,
         const params = new URLSearchParams({ days: "1", channel });
         if (cursor) params.set("cursor", cursor);
         const page = await api.notificationWorkspace(params);
-        const found = page.items.find((item) => item.id === job?.id && item.channel === channel);
+        const found = page.items.find((item) => item.id === job && item.channel === channel);
         if (found) return found;
         cursor = page.has_more ? page.next_cursor : null;
         if (cursor && seen.has(cursor)) break;
@@ -83,9 +84,9 @@ export function ChannelTest({ channel, enabled, subscriptions = [], destination,
       } while (cursor);
       return null;
     }, retry: false,
-    refetchInterval: (query) => deliveryFinished(query.state.data?.state ?? job?.item?.state ?? "") ? false : 2000,
+    refetchInterval: (query) => deliveryFinished(query.state.data?.state ?? "") ? false : 2000,
   });
-  const item = result.data ?? job?.item;
+  const item = result.data;
   const refresh = useRef(onRefresh);
   refresh.current = onRefresh;
   useEffect(() => {
@@ -96,18 +97,13 @@ export function ChannelTest({ channel, enabled, subscriptions = [], destination,
   const error = mutation.error instanceof ApiResponseError && mutation.error.status === 403 ? t("notify.denied")
     : mutation.error instanceof ApiResponseError && mutation.error.status === 409 ? t("notify.conflict") : t("notify.testFailed", { channel: channelLabel });
   const send = () => {
-    if (!enabled || submitting.current || mutation.isPending || pending || (channel !== "telegram" && !recipient)) return;
+    if (!enabled || submitting.current || mutation.isPending || pending) return;
     submitting.current = true;
     if (job && deliveryFinished(item?.state ?? "")) setJob(undefined);
     mutation.mutate();
   };
-  return <section>
-    {channel === "smtp" && bindings.length > 1 ? <div className="sli-ds-field">
-      <label htmlFor="notify-test-recipient">{t("notify.destination")}</label>
-      <Select label={t("notify.destination")} id="notify-test-recipient" value={recipient} disabled={!enabled || mutation.isPending || pending} onChange={(selectedValue) => { setSelected(selectedValue); setProblemId(crypto.randomUUID()); }}
-        options={bindings.map((binding) => ({ value: binding.id, label: destination?.(binding) || "—" }))}/>
-    </div> : null}
-    <Button disabled={!enabled || mutation.isPending || pending || (channel !== "telegram" && !recipient)} onClick={send}>{t("notify.sendTest")}</Button>
+  return <section ref={section}>
+    <Button disabled={!enabled || mutation.isPending || pending} onClick={send}>{t("notify.sendTest")}</Button>
     {mutation.isError ? <p role="alert">{error}</p> : null}
     {job ? result.isError ? <p role="alert">{t("notify.testResultFailed", { channel: channelLabel })} <Button onClick={() => void result.refetch()}>{t("notify.smtp.retry")}</Button></p>
       : <p role="status">{!item || !deliveryFinished(item.state) ? t("notify.telegram.waiting")

@@ -83,8 +83,9 @@ export function PluginPage({ pluginId, title }: { pluginId: string; title: strin
   const domainPlugin = pluginId === "sli.ad" || pluginId === "sli.gpo";
   const pluginStatus = item ? t(item.enabled ? "plugins.enabled" : "plugins.status.disabled") : undefined;
   const silent = item && !setup.isError ? pluginSilentAgents(item, setup.data?.agent_collection) : [];
-  const statusText = fileAudit ? silent.length && item ? moduleStatusText(item, timeZone, undefined, silent) : pluginStatus
-    : item ? moduleStatusText(item, timeZone, undefined, silent) : undefined;
+  const checkedAtUtc = setup.isError ? undefined : setup.data?.agent_collection?.checked_at_utc;
+  const statusText = fileAudit ? silent.length && item ? moduleStatusText(item, timeZone, undefined, silent, checkedAtUtc) : pluginStatus
+    : item ? moduleStatusText(item, timeZone, undefined, silent, checkedAtUtc) : undefined;
   const installStation = workstationPlugin && item?.status?.next_action === "install_workstation_agent";
   const toggleLabel = t(radiusPlugin ? "pluginPage.radius.toggle" : checkModule ? "pluginPage.checks.moduleEnabled" : "plugins.toggle");
   return <section className="sli-ds-report">

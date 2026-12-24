@@ -1,12 +1,20 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { localeRuntime, setLocale } from "../../i18n";
 import { en } from "../../i18n/en";
 import { ru } from "../../i18n/ru";
 import { buildChartOption, type ChartSpec } from "../../design-system/Chart";
 import { ProblemsTrend } from "./ProblemsTrend";
+
+const accessMock = vi.hoisted(() => ({ platform_owner: true, capabilities: ["access.manage"] }));
+const setupMock = vi.hoisted(() => ({ data: undefined as unknown, isError: false }));
+vi.mock("../App", () => ({ useEffectiveAccess: () => accessMock }));
+vi.mock("../admin/agent-state", async (orig) => ({
+  ...await orig<typeof import("../admin/agent-state")>(),
+  useAgentSetup: () => setupMock,
+}));
 
 const chart = vi.hoisted(() => vi.fn());
 vi.mock("../../design-system/Chart", async (importOriginal) => ({
@@ -79,4 +87,50 @@ it("removes unused problems.trend.rate and problems.trend.issues dictionary keys
   expect("problems.trend.issues" in ru).toBe(false);
   expect("problems.trend.rate" in en).toBe(false);
   expect("problems.trend.issues" in en).toBe(false);
+});
+
+it("computes controller packet age from setup checked_at_utc under opposite browser clocks", () => {
+  vi.spyOn(localeRuntime, "reload").mockImplementation(() => undefined);
+  setLocale("ru");
+  const counts = { critical: 0, high: 1, medium: 0, low: 0 };
+  const from = "2026-11-21T00:00:00Z";
+  setupMock.data = {
+    agent_collection: {
+      state: "current",
+      checked_at_utc: "2026-12-23T08:19:00Z",
+      active_agents: 1,
+      current_agents: 1,
+      completeness: { state: "not_assessed" },
+      items: [{
+        id: "dc-1", host_id: "host-dc-1", name: "DC-01", domains: [], state: "current",
+        connection: "online", last_seen: "2026-12-23T08:19:00Z", last_packet_at: "2026-12-23T08:18:40Z",
+        policy_revision: 1, applied_policy_revision: 1, collection_interval_seconds: 60,
+        modules: [{ module_id: "sli.windows.ad-dc", state: "ok", channels: [] }],
+      }],
+    },
+  };
+  vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-23T08:09:00Z"));
+  const { rerender } = render(<QueryClientProvider client={new QueryClient()}>
+    <ProblemsTrend data={{ bucket: "hour", from, to: "2026-11-21T01:00:00Z",
+      kinds: [], open_by_severity: counts, items: [{ at: from, kinds: {}, new_by_severity: counts, new_by_kind: {}, ...counts }],
+    }} zone="UTC" hidden={false} onBucket={() => {}} selected={-1}
+      severity="" onSeverity={() => {}} failed={false} retry={() => {}}/>
+  </QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "Контроллеры" }));
+  expect(screen.getByText("DC-01").closest("tr")!.textContent).toContain("20");
+
+  setupMock.data = {
+    agent_collection: {
+      ...(setupMock.data as { agent_collection: Record<string, unknown> }).agent_collection,
+      checked_at_utc: undefined,
+    },
+  };
+  vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-23T08:19:00Z"));
+  rerender(<QueryClientProvider client={new QueryClient()}>
+    <ProblemsTrend data={{ bucket: "hour", from, to: "2026-11-21T01:00:00Z",
+      kinds: [], open_by_severity: counts, items: [{ at: from, kinds: {}, new_by_severity: counts, new_by_kind: {}, ...counts }],
+    }} zone="UTC" hidden={false} onBucket={() => {}} selected={-1}
+      severity="" onSeverity={() => {}} failed={false} retry={() => {}}/>
+  </QueryClientProvider>);
+  expect(screen.getByText("DC-01").closest("tr")!.textContent).toContain("—");
 });
