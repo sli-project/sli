@@ -27,7 +27,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     INpsEventSource? npsEventSource = null, IRadiusTailSource? radiusSource = null, Func<JsonObject>? protectionReader = null,
     Func<CancellationToken, LocalSmbCatalog>? localShareReader = null,
     Func<CancellationToken, Task<JsonObject?>>? hardwareReader = null,
-    Func<CancellationToken, Task<JsonArray>>? softwareReader = null, ILogger<AgentRuntime>? logger = null) : IDisposable
+    Func<CancellationToken, Task<JsonArray>>? softwareReader = null, ILogger<AgentRuntime>? logger = null,
+    Func<WorkstationDefender.Firewall>? firewallReader = null) : IDisposable
 {
     private readonly DcLogonSessions _dcLogons = OperatingSystem.IsWindows()
         ? new(EventLogBookmarkSource.FindLogon) : new();
@@ -333,6 +334,19 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     report["windows_product"] = product;
                 if (assignment["dc_identity_required"] is JsonValue required && required.TryGetValue<bool>(out bool requested) && requested)
                     report["dc_identity"] = enrolled.ReadDcIdentity();
+                if (assignment[WorkstationDefender.FirewallRequest] is JsonValue firewallRequested
+                    && firewallRequested.TryGetValue<bool>(out bool requestedFirewall) && requestedFirewall
+                    && policy.AdDc is null
+                    && (firewallReader is not null || OperatingSystem.IsWindows() && enrolled.ReadWindowsProductType() == "WinNT"))
+                {
+                    try
+                    {
+                        var firewall = firewallReader is not null ? firewallReader()
+                            : OperatingSystem.IsWindows() ? WindowsFirewallReader.Read() : null;
+                        if (firewall is not null) report[WorkstationDefender.FirewallState] = firewall.ToJson();
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { }
+                }
                 await http.PostAsync("/api/v1/agent/policy-report", report, cancellationToken).ConfigureAwait(false);
             }
             if (state == "active" && policy is { FileAuditActivity: true, FileAudit.Workstation: false }
