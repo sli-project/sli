@@ -86,6 +86,8 @@ public sealed partial class AgentManagementService
         const int pageSize = 100;
         string? nextCursor = agents.Length > pageSize ? agents[pageSize - 1]["id"]!.GetValue<string>() : null;
         if (nextCursor is not null) agents = agents[..pageSize];
+        var checkedAt = AgentControlJson.Now();
+        string checkedAtUtc = checkedAt.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.ffffffzzz", CultureInfo.InvariantCulture);
         var lastRejections = new Dictionary<Guid, AgentCertificateRejections.Rejection>();
         if (agents.Length > 0 && rejections?.Snapshot() is { Count: > 0 } observed)
         {
@@ -139,6 +141,7 @@ public sealed partial class AgentManagementService
         }
         foreach (var agent in agents)
         {
+            agent["checked_at_utc"] = checkedAtUtc;
             Guid id = Guid.Parse(agent["id"]!.GetValue<string>()); var name = names.GetValueOrDefault(id, (null, "unknown"));
             if (lastRejections.TryGetValue(id, out var rejection)) agent["certificate_rejection_reason"] = rejection.Reason;
             agent["host_name"] = name.Item1; agent["host_name_source"] = name.Item2;
@@ -187,7 +190,7 @@ public sealed partial class AgentManagementService
                 agent["audit_plan_ready"] = agent["dc_collection_suspended"] is null && probe["dc_audit_client_v1"]?.GetValue<bool>() == true
                     && AgentDcAuditPlanService.HasCurrentObservation(auditReport, agent["policy_revision"]!.GetValue<long>(),
                         agent["applied_policy_revision"]?.GetValue<long>(), agent["collection_policy"]?["interval_seconds"]?.GetValue<int>() ?? 60,
-                        AgentControlJson.Now());
+                        checkedAt);
             if (probe[WorkstationAuditPlan.AdminCapability]?.GetValue<bool>() == true) agent[WorkstationAuditPlan.AdminCapability] = true;
             if (probe[HostIntegrityAudit.CapabilityKey]?.GetValue<bool>() == true) agent[HostIntegrityAudit.CapabilityKey] = true;
             if (WorkstationSessions.Supported(agent)) agent[WorkstationSessions.Capability] = true;
@@ -232,11 +235,11 @@ public sealed partial class AgentManagementService
             agent["certificate_reissue_required"] = probe["certificate_reissue_required"]?.DeepClone();
             agent["delivery_diagnostics"] = probe["delivery_diagnostics"]?.DeepClone(); probe.Remove("delivery_diagnostics");
             var removal = (await RowsAsync(db, tx, "select operation_id,command_id,state,reason,requested_at,reported_at from sli_agent_removals where agent_id=@id", ct, new NpgsqlParameter("id", id))).FirstOrDefault();
-            if (removal is not null) removal["connection"] = agent["last_seen"] is null ? "never_seen" : DateTimeOffset.Parse(agent["last_seen"]!.GetValue<string>(), CultureInfo.InvariantCulture) < AgentControlJson.Now().AddMinutes(-5) ? "offline" : "online";
+            if (removal is not null) removal["connection"] = agent["last_seen"] is null ? "never_seen" : DateTimeOffset.Parse(agent["last_seen"]!.GetValue<string>(), CultureInfo.InvariantCulture) < checkedAt.AddMinutes(-5) ? "offline" : "online";
             agent["removal"] = removal;
             var retired = (await RowsAsync(db, tx, "select details->>'reason' as reason from sli_agent_audit where target=@id and action='disable' order by id desc limit 1", ct, new NpgsqlParameter("id", id.ToString()))).FirstOrDefault();
             agent["inventory_hidden_reason"] = removal is not null ? "administrator_removed" : agent["status"]?.GetValue<string>() is "active" or "replaced" ? null : retired?["reason"]?.GetValue<string>() == "registration_replaced" ? "registration_replaced"
-                : agent["last_seen"] is null && DateTimeOffset.Parse(agent["created_at"]!.GetValue<string>(), CultureInfo.InvariantCulture) <= AgentControlJson.Now().AddHours(-24) ? "never_seen_expired" : null;
+                : agent["last_seen"] is null && DateTimeOffset.Parse(agent["created_at"]!.GetValue<string>(), CultureInfo.InvariantCulture) <= checkedAt.AddHours(-24) ? "never_seen_expired" : null;
             agent["certificates"] = JsonSerializer.SerializeToNode(await RowsAsync(db, tx, "select serial,not_after,revoked_at from sli_agent_certificates where agent_id=@id order by id desc limit 100", ct, new NpgsqlParameter("id", id)));
             var (history, cursor) = await ReadPolicyHistoryAsync(db, tx, id, ct);
             agent["policy_audit"] = JsonSerializer.SerializeToNode(history);

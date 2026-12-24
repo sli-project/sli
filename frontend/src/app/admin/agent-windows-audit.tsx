@@ -67,9 +67,9 @@ function auditMatch(row: AuditRow) {
     : (!row.success || row.actual_success) && (!row.failure || row.actual_failure);
 }
 
-export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone = "browser", savedAt, diagnosticsOnly = false }: {
+export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone = "browser", savedAt, diagnosticsOnly = false, applying }: {
   agent: AgentItem; change?: (kind: "policy", body: Record<string, unknown>) => void; busy?: boolean; timeZone?: string; savedAt?: string;
-  diagnosticsOnly?: boolean;
+  diagnosticsOnly?: boolean; applying?: boolean;
 }) {
   const [confirmRestore, setConfirmRestore] = useState(false);
   const [confirmDomain, setConfirmDomain] = useState(false);
@@ -167,7 +167,7 @@ export function AgentWindowsAuditStatus({ agent, change, busy = false, timeZone 
       <ControlButton disabled={disabled} onClick={() => setConfirmRestore(true)}>{t("agents.auditRestoreSettings")}</ControlButton>
     </div>)}
     {dc && savedAt && !busy ? <p role="status">{t("agents.auditSavedAt", { time: auditTime(savedAt) })}</p> : null}
-    {isApplyingCollectionPolicy(agent) ? <p role="status">{t("agents.collectionApplying")}</p> : null}
+    {(applying ?? isApplyingCollectionPolicy(agent)) ? <p role="status">{t("agents.collectionApplying")}</p> : null}
     {policyManaged ? <p>{policyNames.length ? t("agents.auditPolicyNamed", { name: policyNames.join(", ") }) : t("agents.auditPolicyOwner")}</p> : null}
     {rows.length && !auditCurrent ? <p>{t("agents.auditWhy.staleRows")}</p> : null}
     {rows.length ? <DataTable columns={columns} rows={[...mismatches, ...unknown, ...matches]} rowKey={(row) => row.guid}
