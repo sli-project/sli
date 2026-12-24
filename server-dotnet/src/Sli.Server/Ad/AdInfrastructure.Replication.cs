@@ -120,7 +120,7 @@ internal static partial class AdInfrastructure
         var failed = parts.Where(p => p.failed).ToArray();
         bool unconfirmed = incomplete || identity != null || source == "" || parts.Any(p => !p.known);
         string qualification = failed.Length > 0 || empty || off && unconfirmed ? "failed" : unconfirmed ? "not_evaluated" : "passed";
-        var success = failed.Length > 0 ? failed[0].success : parts.FirstOrDefault(p => p.success != null)?.success;
+        var success = failed.Length > 0 ? failed.FirstOrDefault(p => p.success != null)?.success : parts.FirstOrDefault(p => p.success != null)?.success;
         var error = failed.FirstOrDefault(p => p.result == 8614) ?? failed.FirstOrDefault(p => p.result is not (null or 0));
         int? code = error?.result;
         var fact = empty ? "empty" : off && parts.Length == 0 ? "offline" : success != null ?

@@ -75,7 +75,7 @@ it("opens the failed population and counts every visible qualification", async (
   const failed = await screen.findByRole("button", { name: /^(Deviations|Failed) 6$/ });
   expect(failed.getAttribute("aria-pressed")).toBe("true");
   expect(screen.getByRole("button", { name: "All 24" })).toBeTruthy();
-  expect(screen.getAllByRole("button", { name: "DNS" })).toHaveLength(6);
+  expect(screen.getAllByRole("button", { name: "Controller registration in DNS" })).toHaveLength(6);
 });
 
 it("keeps an unknown DC build neutral and filters patch failures by controller", async () => {
@@ -205,7 +205,7 @@ it("classifies every parameter and combines object and result filters", async ()
   expect(new URL(exportLink.getAttribute("href")!, window.location.origin).searchParams.get("qualification")).toBe("failed");
   fireEvent.click(screen.getByRole("button", { name: "Passed 2" }));
   await chooseOption(screen.getByLabelText("Object type", { selector: "button" }), "password_policy");
-  expect(screen.queryByText("DNS")).toBeNull();
+  expect(screen.queryByText("Controller registration in DNS")).toBeNull();
   fireEvent.change(screen.getByRole("searchbox", { name: "Parameter or object" }), { target: { value: "no match" } });
   expect(screen.queryByText("Minimum password length")).toBeNull();
 });
@@ -216,13 +216,13 @@ it("opens the DNS panel beside the four-column table and keeps the selected chec
     ...controls[2], ...dnsFailure, context: [{ code: "distinguished_name", label: "DN", value: "DC=example,DC=test" }],
   }] : []));
   renderReport();
-  const toggle = await screen.findByRole("button", { name: "DNS" });
+  const toggle = await screen.findByRole("button", { name: "Регистрация контроллера в DNS" });
   const table = screen.getByRole("table", { name: "Параметры" });
   expect(within(table).getAllByRole("columnheader").map((header) => header.textContent)).toEqual(
     ["Проверка", "Объект", "Факт", "Требование"]);
   expect(within(table).getByText("Нет записи в DNS")).toBeTruthy();
   fireEvent.click(within(table).getByRole("cell", { name: "Нет записи в DNS" }));
-  const panel = await screen.findByRole("dialog", { name: "DNS · dc01.example.test" });
+  const panel = await screen.findByRole("dialog", { name: "Регистрация контроллера в DNS · dc01.example.test" });
   expect(panel.getAttribute("aria-modal")).toBe("true");
   expect(table.closest(".sli-ds-report__side")).toBeNull();
   expect(panel.textContent).not.toContain(dnsBasis.excerpt);
@@ -270,8 +270,8 @@ it("shows only the fact without a requirement and suppresses an unsafe source UR
   let panel = await screen.findByRole("dialog");
   expect(within(panel).getByText("16 characters")).toBeTruthy();
   expect(within(panel).queryByText("Requirement")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "DNS" }));
-  panel = await screen.findByRole("dialog", { name: "DNS · dc01.example.test" });
+  fireEvent.click(screen.getByRole("button", { name: "Controller registration in DNS" }));
+  panel = await screen.findByRole("dialog", { name: "Controller registration in DNS · dc01.example.test" });
   expect(within(panel).queryByRole("link", { name: dnsBasis.title })).toBeNull();
 });
 
@@ -349,7 +349,7 @@ it("shows the previous service value in report time and clears the last unknown 
   const at = await screen.findByText(/16:05/);
   expect(at.closest(".sli-ds-muted")?.textContent).toMatch(/running/i);
   fireEvent.click(screen.getByRole("button", { name: /refresh/i }));
-  await screen.findByRole("button", { name: "DNS" });
+  await screen.findByRole("button", { name: "Controller registration in DNS" });
   await waitFor(() => expect(location.search).not.toContain("qualification"));
   expect(screen.queryByRole("button", { name: /Not assessed/ })).toBeNull();
   expect(api.reportV2Data).toHaveBeenCalledTimes(2);
@@ -438,4 +438,21 @@ it("keeps loading separate from the empty result", async () => {
   expect(screen.queryByRole("table")).toBeNull();
   finish(result([]));
   await waitFor(() => expect(container.querySelector('[data-state="loading"]')).toBeNull());
+});
+
+it.each([
+  ["en", "Controller registration in DNS", "Accessible"],
+  ["ru", "Регистрация контроллера в DNS", "Доступна"],
+] as const)("shows localized DNS label and SYSVOL accessibility in %s", async (locale, dnsLabel, accessible) => {
+  setLocale(locale);
+  vi.mocked(api.reportV2Data).mockResolvedValue(result([
+    { ...controls[2], label: "DNS" },
+    { row_id: "8:dc.sysvol", control_id: "dc.sysvol", label: "SYSVOL", entity_id: 8, entity_type: "domain_controller",
+      entity_name: "dc01.example.test", actual_value: "passed", qualification: "passed", observed_at_utc: observed },
+  ]));
+  renderReport();
+  expect(await screen.findByRole("button", { name: dnsLabel })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "DNS" })).toBeNull();
+  const sysvol = screen.getByRole("button", { name: locale === "ru" ? "Общая папка групповых политик" : "Group Policy share" });
+  expect(within(sysvol.closest("tr")!).getByText(accessible)).toBeTruthy();
 });
