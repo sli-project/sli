@@ -12,7 +12,6 @@ set local role adlog_storage_owner;
 
 -- Decisions recorded on existing problems are retained.
 drop function public.notification_sacl753(uuid,uuid);
-drop function public.folder_audit_target753(bigint);
 drop function public.folder_audit_objects753(bigint);
 drop function public.folder_audit_own753(bigint[]);
 drop function public.folder_audit_inside753(text,text);

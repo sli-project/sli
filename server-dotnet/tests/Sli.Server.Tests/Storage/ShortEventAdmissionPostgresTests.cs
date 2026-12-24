@@ -59,7 +59,8 @@ public sealed class ShortEventAdmissionPostgresTests
         DateTimeOffset[]? allocatedAt = null, string[]? nativeTargetSids = null, bool history = false, string[]? nativeWorkstations = null, int? nativeVersion = null,
         string[]? nativeDomains = null, string nativeFailureSubStatus = "0xc000006a", string nativeCredentialStatus = "0xc000006a",
         string? nativeKerberosStatus = null, string? ldapEndpoint = null, ulong dpapiFlags = 0, IReadOnlySet<Guid>? backupKeys = null,
-        IReadOnlySet<Guid>? lapsAttributes = null, bool includeDefaultFields = true)
+        IReadOnlySet<Guid>? lapsAttributes = null, bool includeDefaultFields = true,
+        IReadOnlyDictionary<string, string>[]? perEventFields = null)
     {
         var agent = registered?.Agent ?? Agent; var host = registered?.Host ?? hostId ?? Agent;
         var packet = packetId ?? Packet;
@@ -106,6 +107,9 @@ public sealed class ShortEventAdmissionPostgresTests
                 foreach (var (key, value) in nativeFields.OrderBy(pair => pair.Key, StringComparer.Ordinal))
                     fields += new XElement("Data", new XAttribute("Name", key), value).ToString(SaveOptions.DisableFormatting);
             }
+            if (perEventFields is not null)
+                foreach (var (key, value) in perEventFields[natives.Count])
+                    fields += new XElement("Data", new XAttribute("Name", key), value).ToString(SaveOptions.DisableFormatting);
             XNamespace log = "http://manifests.microsoft.com/win/2004/08/windows/eventlog";
             string payload = kind == 104
                 ? $"<UserData>{new XElement(log + "LogFileCleared", new XElement(log + "Channel", nativeFields?["Channel"]))}</UserData>"

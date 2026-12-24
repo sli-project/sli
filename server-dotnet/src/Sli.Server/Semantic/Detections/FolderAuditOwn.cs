@@ -36,7 +36,7 @@ internal static class FolderAuditOwn
         ["SY"] = "S-1-5-18", ["AN"] = "S-1-5-7", ["IU"] = "S-1-5-4", ["NU"] = "S-1-5-2", ["SU"] = "S-1-5-6"
     };
     private static readonly Regex Shape = new(@"\AS:(?<flags>(?:P|AR|AI|NO_ACCESS_CONTROL)*)(?<ace>\([^()]*\))*\z",
-        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+        RegexOptions.CultureInvariant);
 
     private static (bool Protected, HashSet<Entry> Entries)? Read(string value)
     {
@@ -99,7 +99,9 @@ internal static class FolderAuditOwn
     // apply and the daily re-check only add SLI's entries; restore only removes them.
     internal static bool Ours(string action, string oldSd, string newSd, JsonNode? sacl, bool important)
     {
-        if (sacl is null || Read(oldSd) is not { } before || Read(newSd) is not { } after
+        // Windows writes an empty OldSd when the object had no audit list. An event
+        // stored without the descriptors has no NewSd either.
+        if (sacl is null || Read(oldSd == "" ? "S:" : oldSd) is not { } before || Read(newSd) is not { } after
             || before.Protected != after.Protected) return false;
         var added = after.Entries.Except(before.Entries).ToArray();
         var removed = before.Entries.Except(after.Entries).ToArray();

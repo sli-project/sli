@@ -748,10 +748,11 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
         }
         int jobs = 0;
         // Operations are chained in event order, whatever the order of the rows.
+        var chains = SaclChains(signals);
         foreach (var original in signals.OrderBy(s => s.Text("rule_id") == DcAuditEvents.Sacl
             ? D.Time(s["occurred_at_utc"]) : DateTimeOffset.MinValue))
         {
-            var item = await BindEpisode(sql, original, ct);
+            var item = await BindEpisode(sql, original, ct, chains.GetValueOrDefault(original));
             if (!await Admit(sql, AttackPrecursors.PolicyDefinition(item), ct)) continue;
             await VerifyPrecursors(sql, item, source, now, ct);
             if (item.Text("rule_id") is DcAuditEvents.BackupKey or DcAuditEvents.Laps)
@@ -826,9 +827,9 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             .Select(command => command.Number("event_id").ToString(CultureInfo.InvariantCulture)).ToHashSet(StringComparer.Ordinal);
         return rows.Where(row => !own.Contains(row.Ref.NativeId)).ToArray();
     }
-    internal static async Task<JsonObject> BindEpisode(IDetectionSql sql,JsonObject original,CancellationToken ct)
+    internal static async Task<JsonObject> BindEpisode(IDetectionSql sql,JsonObject original,CancellationToken ct,(DateTimeOffset First,DateTimeOffset Last)? chain=null)
     {
-        string rule=D.Text(original["rule_id"]);if(rule==DcAuditEvents.Sacl)return await BindSaclOperation(sql,original,ct);if(rule is not ("qw.mass-file-read" or "qw.file-ransom-fast" or "qw.agent-silenced"))return original;
+        string rule=D.Text(original["rule_id"]);if(rule==DcAuditEvents.Sacl)return await BindSaclOperation(sql,original,chain,ct);if(rule is not ("qw.mass-file-read" or "qw.file-ransom-fast" or "qw.agent-silenced"))return original;
         var item=(JsonObject)original.DeepClone();var context=item["attack_context"]!;var policy=PrecursorPolicy.Read(context["policy"]);var execution=DetectionSignal.Execution(item);if(rule=="qw.mass-file-read")execution["scope"]!["collection_scope_id"]="";string key=D.Hash(new JsonArray(execution,JsonValue.Create(D.Text(item["entity_key"]))));var first=D.Time(context["first"]);var last=D.Time(context["last"]);int seconds=rule=="qw.file-ransom-fast"?policy.FastSeconds:policy.ReadSeconds;
         await sql.Execute("select pg_advisory_xact_lock(hashtextextended(@key,0))",ct,("key",key));var rows=await sql.Rows("select episode_key,anchor_ref from public.semantic_t109_episodes where execution_key=@key and first_seen<=@end and last_seen>=@start order by first_seen,episode_key for update",ct,("key",key),("end",last.AddSeconds(seconds)),("start",first.AddSeconds(-seconds)));D.Require(rows.Count<=1,"t109_late_episode_bridge");
         var anchor=rows.Count==0?item["evidence_refs"]![0]!.DeepClone():rows[0]["anchor_ref"]!.DeepClone();string episode=rows.Count==0?D.Text(item["episode_key"]):D.Text(rows[0]["episode_key"]);
@@ -838,7 +839,34 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
         var reference=DetectionRef.Read(item["evidence_refs"]![0]);await sql.Execute("insert into public.semantic_t109_episodes(execution_key,episode_key,scope_json,storage_kind,first_seen,last_seen,anchor_ref) values(@key,@episode,@scope::jsonb,@kind,@first,@last,@anchor::jsonb) on conflict(execution_key,episode_key) do update set first_seen=least(semantic_t109_episodes.first_seen,excluded.first_seen),last_seen=greatest(semantic_t109_episodes.last_seen,excluded.last_seen)",ct,("key",key),("episode",episode),("scope",reference.Scope.Document),("kind",reference.Kind),("first",first),("last",last),("anchor",anchor));item["episode_key"]=episode;return item;
     }
     // An event joins the operation it is within the gap of, also from a later batch.
-    private static async Task<JsonObject> BindSaclOperation(IDetectionSql sql, JsonObject original, CancellationToken ct)
+    // The span of the operation each SACL signal of this batch belongs to, so that a
+    // batch read before the events that link it to a known operation still joins it.
+    private static Dictionary<JsonObject, (DateTimeOffset First, DateTimeOffset Last)?> SaclChains(IEnumerable<JsonObject> signals)
+    {
+        var spans = new Dictionary<JsonObject, (DateTimeOffset First, DateTimeOffset Last)?>(ReferenceEqualityComparer.Instance);
+        foreach (var account in signals.Where(s => s.Text("rule_id") == DcAuditEvents.Sacl).GroupBy(s => s.Text("entity_key")))
+        {
+            var chain = new List<JsonObject>();
+            DateTimeOffset first = default, last = default;
+            foreach (var signal in account.OrderBy(s => D.Time(s["occurred_at_utc"])))
+            {
+                var at = D.Time(signal["occurred_at_utc"]);
+                if (chain.Count > 0 && (at - last).TotalSeconds > DcAuditEvents.OperationGapSeconds)
+                {
+                    foreach (var item in chain) spans[item] = (first, last);
+                    chain.Clear();
+                }
+                if (chain.Count == 0) first = at;
+                last = at;
+                chain.Add(signal);
+            }
+            foreach (var item in chain) spans[item] = (first, last);
+        }
+        return spans;
+    }
+
+    private static async Task<JsonObject> BindSaclOperation(IDetectionSql sql, JsonObject original,
+        (DateTimeOffset First, DateTimeOffset Last)? chain, CancellationToken ct)
     {
         var item = (JsonObject)original.DeepClone();
         var at = D.Time(item["occurred_at_utc"]);
@@ -849,8 +877,8 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             select episode_key,anchor_ref from public.semantic_t109_episodes
             where execution_key=@key and first_seen<=@end and last_seen>=@start
             order by first_seen,episode_key limit 1 for update
-            """, ct, ("key", key), ("end", at.AddSeconds(DcAuditEvents.OperationGapSeconds)),
-            ("start", at.AddSeconds(-DcAuditEvents.OperationGapSeconds)));
+            """, ct, ("key", key), ("end", (chain?.Last ?? at).AddSeconds(DcAuditEvents.OperationGapSeconds)),
+            ("start", (chain?.First ?? at).AddSeconds(-DcAuditEvents.OperationGapSeconds)));
         if (near.Count == 1) item["episode_key"] = D.Text(near[0]["episode_key"]);
         await sql.Execute("""
             insert into public.semantic_t109_episodes(execution_key,episode_key,scope_json,storage_kind,first_seen,last_seen,anchor_ref)

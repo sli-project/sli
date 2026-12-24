@@ -63,34 +63,26 @@ $$;
 revoke all on function public.folder_audit_own753(bigint[]) from public;
 grant execute on function public.folder_audit_own753(bigint[]) to adlog_semantic_worker;
 
--- Objects named by one operation's problem: how many and which came first.
+-- Objects named by one operation's problem: how many, and which to name. Windows
+-- propagation reports nested folders first, so the folder that holds all the
+-- others is named when it is among them; otherwise the first changed object.
 create function public.folder_audit_objects753(fid bigint)
-returns jsonb language sql stable set search_path=pg_catalog,pg_temp as $$
-    select jsonb_build_object('objects',count(distinct lower(fields->>'ObjectName')),
-        'first',(array_agg(fields->>'ObjectName' order by time_created_utc,event_id))[1])
-    from public.finding_event_copies337
-    where finding_id=fid and event_kind=4907 and evidence_role='semantic_scenario'
-      and nullif(fields->>'ObjectName','') is not null
+returns jsonb language sql stable security definer set search_path=pg_catalog,pg_temp as $$
+    with o as materialized (
+        select fields->>'ObjectName' as name,time_created_utc as at,event_id
+        from public.finding_event_copies337
+        where finding_id=fid and event_kind=4907 and evidence_role='semantic_scenario'
+          and nullif(fields->>'ObjectName','') is not null
+    ), top as (
+        select rtrim(name,'\') as name from o order by length(rtrim(name,'\')),at,event_id limit 1
+    )
+    select jsonb_build_object('objects',count(distinct lower(o.name)),'first',
+        case when bool_and(rtrim(lower(o.name),'\')=lower(top.name) or starts_with(lower(o.name),lower(top.name)||'\'))
+            then min(top.name) else (array_agg(o.name order by o.at,o.event_id))[1] end)
+    from o cross join top
 $$;
 revoke all on function public.folder_audit_objects753(bigint) from public;
-grant execute on function public.folder_audit_objects753(bigint) to adlog_user;
-
-create function public.folder_audit_target753(fid bigint)
-returns void language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
-declare first_object text;
-begin
-    if not exists(select 1 from public.findings where id=fid and rule_code='semantic.qw.dc-sacl-changed') then return; end if;
-    first_object:=public.folder_audit_objects753(fid)->>'first';
-    if first_object is null then return; end if;
-    update public.findings set target=first_object where id=fid and target is distinct from first_object;
-    update public.finding_entities set display_name=first_object
-        where finding_id=fid and entity_role='target_entity' and display_name is distinct from first_object;
-    insert into public.finding_entities(finding_id,entity_type,display_name,entity_role)
-    select fid,'object',first_object,'target_entity'
-    where not exists(select 1 from public.finding_entities where finding_id=fid and entity_role='target_entity');
-end $$;
-revoke all on function public.folder_audit_target753(bigint) from public;
-grant execute on function public.folder_audit_target753(bigint) to adlog_semantic_worker;
+grant execute on function public.folder_audit_objects753(bigint) to adlog_user,adlog_semantic_worker;
 
 create function public.notification_sacl753(job uuid,lease uuid)
 returns jsonb language sql stable security definer set search_path=pg_catalog,pg_temp as $$

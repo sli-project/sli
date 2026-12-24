@@ -218,6 +218,10 @@ internal static class DcAuditEvents
             return;
         }
         var verified = AttackPrecursors.DetectEvents([row], received, policy);
+        // The producer replaces the episode of an SACL signal with that of its operation,
+        // which one event cannot reproduce; everything else must match the event.
+        if (verified.Count == 1 && document.Text("rule_id") == Sacl)
+            verified[0]!["episode_key"] = document.Text("episode_key");
         if (verified.Count != 1 || !JsonNode.DeepEquals(verified[0], document))
             throw new InvalidDataException("dc_audit_evidence_mismatch");
         if (kind == 4624)
