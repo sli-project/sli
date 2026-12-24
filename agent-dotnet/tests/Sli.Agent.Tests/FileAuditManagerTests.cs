@@ -988,6 +988,72 @@ public sealed class FileAuditManagerTests : IDisposable
         Assert.Equal(0,gaps);
     }
 
+    private bool ReadInventoryPage(FileAuditManager manager, AgentPolicy policy, DateTimeOffset now, List<string> paths)
+    {
+        var report = manager.Reconcile(policy,new FakeAudit(),now).Report!;
+        var page = report["snapshots"]![0]!;
+        paths.AddRange(page["objects"]!.AsArray().Select(row => row!["path"]!.ToString()));
+        manager.Acknowledge(report);
+        return page["has_more"]!.GetValue<bool>();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LargeDirectoryResumesInOrderAcrossPages(bool restart)
+    {
+        var names = Enumerable.Range(0,1000).Select(i => $"file{i:D4}").ToArray();
+        var api = new FakeFileApi(_dir) { ChildNames = names.Reverse().ToArray() };
+        api.Object.LastWriteTime = 1;
+        var manager = new FileAuditManager(_dir,_files,api);
+        var policy = Policy(Request("check"));
+        var paths = new List<string>();
+        Assert.True(ReadInventoryPage(manager,policy,Helpers.Now,paths));
+        if (restart) manager = new FileAuditManager(_dir,_files,api);
+        while (ReadInventoryPage(manager,policy,Helpers.Now.AddMinutes(2),paths))
+            Assert.InRange(paths.Count,1,names.Length+1);
+        Assert.Equal(names.Select(name => @"C:\synthetic\"+name).Prepend(@"C:\synthetic"),paths);
+        Assert.Equal(restart ? 2 : 1,api.Object.Enumerations);
+    }
+
+    [Theory]
+    [InlineData(61,true)]
+    [InlineData(59,false)]
+    public void ChangedDirectoryRefreshesAfterGracePeriod(int seconds,bool refresh)
+    {
+        var api = new FakeFileApi(_dir) { ChildNames = ["a","b","c"] };
+        api.Object.LastWriteTime = 1;
+        var config = Config();
+        config["inventory_objects"] = 2;
+        var manager = new FileAuditManager(_dir,_files,api);
+        var policy = Policy(Request("check",config:config));
+        var paths = new List<string>();
+        Assert.True(ReadInventoryPage(manager,policy,Helpers.Now,paths));
+        api.ChildNames = ["a","b","d"];
+        api.DeniedName = "c";
+        api.Object.LastWriteTime = 2;
+        Assert.False(ReadInventoryPage(manager,policy,Helpers.Now.AddSeconds(seconds),paths));
+        Assert.Equal(refresh ? 2 : 1,api.Object.Enumerations);
+        Assert.Equal(refresh
+            ? new[] { @"C:\synthetic", @"C:\synthetic\a", @"C:\synthetic\b", @"C:\synthetic\d" }
+            : new[] { @"C:\synthetic", @"C:\synthetic\a", @"C:\synthetic\b" },paths);
+    }
+
+    [Fact]
+    public void NewCommandReadsDirectoryAgainEvenWithinGracePeriod()
+    {
+        var api = new FakeFileApi(_dir) { ChildNames = ["a","b"] };
+        var config = Config();
+        config["inventory_objects"] = 2;
+        var manager = new FileAuditManager(_dir,_files,api);
+        Assert.True(ReadInventoryPage(manager,Policy(Request("check",config:config)),Helpers.Now,[]));
+        api.ChildNames = ["new"];
+        var paths = new List<string>();
+        Assert.False(ReadInventoryPage(manager,Policy(Request("check","two")),Helpers.Now,paths));
+        Assert.Equal(new[] { @"C:\synthetic", @"C:\synthetic\new" },paths);
+        Assert.Equal(2,api.Object.Enumerations);
+    }
+
     [Fact]
     public void ResumeUsesNamesAcrossInsertionsAndDeletionsAndSkipsInvalidChildren()
     {
@@ -1265,7 +1331,13 @@ public sealed class FileAuditManagerTests : IDisposable
                 if (api.ChangeDacl) Row["dacl"]="D:foreign";
                 if (api.FailAfterWrite) { api.FailAfterWrite=false; throw new IOException("private-native-error"); }
             }
-            public IEnumerable<string> Children() => Row["object_type"]!.ToString() == "directory" ? api.Tree?.Invoke(auditPath) ?? api.ChildNames : [];
+            public long? LastWriteTime { get; set; }
+            public int Enumerations { get; private set; }
+            public IEnumerable<string> Children()
+            {
+                Enumerations++;
+                return Row["object_type"]!.ToString() == "directory" ? api.Tree?.Invoke(auditPath) ?? api.ChildNames : [];
+            }
             public bool InheritedFrom(string previous,string applied) => false;
             public void Dispose() { }
         }
