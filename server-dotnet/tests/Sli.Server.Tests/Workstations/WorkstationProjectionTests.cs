@@ -77,6 +77,113 @@ public sealed class WorkstationProjectionTests
         return WorkstationEvaluators.EvaluateLogon(row, new() { ["station_id"] = station }, config)!;
     }
 
+    internal const string Warehouse = "ou=warehouse,dc=example,dc=test";
+    internal const string Dispatch = "ou=dispatch," + Warehouse;
+    internal const string WarehouseRule = """
+        {"scope":{"kind":"ou","domain_id":11,"ou_path":"OU=Warehouse, DC=example, DC=test"},
+         "timezone":"UTC","weekdays":[0],"start":"20:00","end":"23:00","include_cached_interactive":false}
+        """;
+    internal const string DispatchRule = """
+        {"scope":{"kind":"ou","domain_id":11,"ou_path":"OU=Dispatch,OU=Warehouse,DC=example,DC=test"},
+         "timezone":"UTC","weekdays":[0],"start":"08:00","end":"17:00","include_cached_interactive":true}
+        """;
+    internal const string StationRule = """
+        {"scope":{"kind":"station","station_id":"ws:A"},"timezone":"UTC","weekdays":[0],
+         "start":"21:00","end":"23:00","include_cached_interactive":false}
+        """;
+
+    internal static string ScopedHours(params string[] rules) =>
+        "{\"version\":7,\"enabled\":true,\"policies\":[" + string.Join(',', rules) + "]}";
+
+    static JsonObject OuHours(params string[] rules)
+    {
+        var config = WorkstationEvaluators.ValidatePolicy(ScopedHours(rules));
+        config["working_time"] = JsonNode.Parse(InstallationSettings.ResolveWorkingTime("""
+            {"timezone":"UTC","weekdays":[0],"start":"09:00","end":"18:00","excluded_dates":[],"exceptions":[]}
+            """, "UTC"));
+        return config;
+    }
+
+    static JsonObject EvaluateOu(JsonObject config, string? path, int hour, int domain = 11,
+        int type = 2, string station = "ws:B", string? instant = null)
+    {
+        var row = Logon(station, hour)["payload"]!.AsObject();
+        row["observation"]!["facts"]!["logon_type"] = type;
+        if (instant is not null) row["observed_at"] = instant;
+        return WorkstationEvaluators.EvaluateLogon(row, new()
+        {
+            ["station_id"] = station, ["domain_id"] = domain, ["metadata"] = new JsonObject { ["ou_path"] = path }
+        }, config)!;
+    }
+
+    [Theory]
+    [InlineData(Warehouse)]
+    [InlineData(Dispatch)]
+    [InlineData(" OU=Dispatch , Ou=WareHouse , DC=Example , DC=TEST ")]
+    [InlineData(@"OU=Dispatch\, North," + Warehouse)]
+    [InlineData(@"OU=Dispatch\\," + Warehouse)]
+    public void Warehouse_hours_apply_to_complete_descendant_names(string path)
+    {
+        var config = OuHours(WarehouseRule, StationRule);
+        Assert.False(EvaluateOu(config, path, 22)["outside"]!.GetValue<bool>());
+        var day = EvaluateOu(config, path, 10);
+        Assert.True(day["outside"]!.GetValue<bool>());
+        Assert.Equal(Warehouse, day["params"].Text("scope_id"));
+        Assert.False(EvaluateOu(config, path, 10, type: 11)["outside"]!.GetValue<bool>());
+        config["enabled"] = false;
+        Assert.Null(EvaluateOu(config, path, 10)["outside"]);
+    }
+
+    [Theory]
+    [InlineData(null, 11)]
+    [InlineData(Dispatch, 22)]
+    [InlineData(Dispatch, 0)]
+    [InlineData("OU=Sales,DC=example,DC=test", 11)]
+    [InlineData("OU=NewOU=Warehouse,DC=example,DC=test", 11)]
+    [InlineData(@"OU=Dispatch\,OU=Warehouse,DC=example,DC=test", 11)]
+    [InlineData(Dispatch + ",", 11)]
+    [InlineData("OU=Child,=value," + Warehouse, 11)]
+    [InlineData("OU=Child,," + Warehouse, 11)]
+    [InlineData("OU=Child,broken," + Warehouse, 11)]
+    public void Unrelated_or_invalid_inventory_uses_general_hours(string? path, int domain)
+    {
+        var config = OuHours(WarehouseRule);
+        var result = EvaluateOu(config, path, 22, domain);
+        Assert.True(result["outside"]!.GetValue<bool>());
+        Assert.Equal("platform", result["params"].Text("scope_kind"));
+        Assert.False(EvaluateOu(config, path, 10, domain)["outside"]!.GetValue<bool>());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Closest_ou_supplies_hours_and_cached_flag_unless_station_overrides(bool parentFirst)
+    {
+        const string path = "OU=Loading," + Dispatch;
+        var config = parentFirst ? OuHours(WarehouseRule, DispatchRule, StationRule)
+            : OuHours(DispatchRule, WarehouseRule, StationRule);
+        foreach (int type in new[] { 2, 11 })
+        {
+            var result = EvaluateOu(config, path, 22, type: type);
+            Assert.True(result["outside"]!.GetValue<bool>());
+            Assert.Equal(Dispatch, result["params"].Text("scope_id"));
+            Assert.Equal("08:00", result["params"].Text("window_start"));
+        }
+        Assert.False(EvaluateOu(config, path, 22, station: "ws:A")["outside"]!.GetValue<bool>());
+        var day = EvaluateOu(config, path, 10, station: "ws:A");
+        Assert.True(day["outside"]!.GetValue<bool>());
+        Assert.Equal("ws:A", day["params"].Text("scope_id"));
+    }
+
+    [Fact]
+    public void Inherited_overnight_hours_end_exclusively_on_Tuesday()
+    {
+        var config = OuHours(WarehouseRule.Replace("23:00", "08:00"));
+        Assert.False(EvaluateOu(config, Dispatch, 20)["outside"]!.GetValue<bool>());
+        Assert.False(EvaluateOu(config, Dispatch, 7, instant: "2026-12-22T07:59:59Z")["outside"]!.GetValue<bool>());
+        Assert.True(EvaluateOu(config, Dispatch, 8, instant: "2026-12-22T08:00:00Z")["outside"]!.GetValue<bool>());
+    }
+
     static JsonObject MixedHours(string calendar)
     {
         var config = WorkstationEvaluators.ValidatePolicy("""

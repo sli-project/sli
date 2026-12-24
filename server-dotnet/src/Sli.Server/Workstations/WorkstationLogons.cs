@@ -8,14 +8,20 @@ using Sli.Server.InstallationSetup;
 namespace Sli.Server.Workstations;
 internal static partial class WorkstationEvaluators
 {
-    static string? Ou(string? value)
+    static string? Ou(string? value) =>
+        OuParts(value) is { } parts ? string.Join(',', parts) : null;
+
+    static List<string>? OuParts(string? value, bool inventory = false)
     {
         if(value is not {Length:>=1 and <=512}||value.EndsWith('\\'))return null;
         var parts=new List<string>();var current=new System.Text.StringBuilder();bool escaped=false;
         foreach(char c in value){if(c==','&&!escaped){parts.Add(current.ToString().Trim());current.Clear();continue;}current.Append(c);escaped=c=='\\'&&!escaped;}
-        if(current.Length>0)parts.Add(current.ToString().Trim());
+        // Keep legacy settings normalization, but never infer ancestry from a broken inventory DN.
+        if(current.Length>0 || inventory)parts.Add(current.ToString().Trim());
+        if (inventory && parts.Any(p => p.StartsWith('='))) return null;
         if(parts.Count==0||!parts[0].StartsWith("ou=",StringComparison.OrdinalIgnoreCase)||!parts[^1].StartsWith("dc=",StringComparison.OrdinalIgnoreCase)||parts.Any(p=>!p.Contains('=')||p[(p.IndexOf('=')+1)..].Length==0))return null;
-        return string.Join(',',parts).ToLowerInvariant();
+        for (int i = 0; i < parts.Count; i++) parts[i] = parts[i].ToLowerInvariant();
+        return parts;
     }
     internal static JsonObject ValidatePolicy(string raw)
     {
@@ -61,9 +67,27 @@ internal static partial class WorkstationEvaluators
     {
         if (config?["enabled"]?.GetValueKind() == JsonValueKind.False) return null;
         var policies=config?["policies"]?.AsArray().OfType<JsonObject>().ToArray()??[];
-        return policies.FirstOrDefault(p=>p["scope"].Text("kind")=="station"&&p["scope"].Text("station_id")==station.Text("station_id"))
-            ?? policies.FirstOrDefault(p=>p["scope"].Text("kind")=="ou"&&p["scope"].Number("domain_id")==station.Number("domain_id")&&Ou(p["scope"].Text("ou_path"))==Ou(station["metadata"].Text("ou_path")))
-            ?? config?["working_time"] as JsonObject;
+        var direct = policies.FirstOrDefault(p => p["scope"].Text("kind") == "station"
+            && p["scope"].Text("station_id") == station.Text("station_id"));
+        if (direct is not null) return direct;
+
+        var selected = config?["working_time"] as JsonObject;
+        long domain = station.Number("domain_id");
+        if (domain <= 0 || station["metadata"] is not JsonObject metadata
+            || OuParts(metadata.Text("ou_path"), inventory: true) is not { } path) return selected;
+
+        int depth = 0;
+        foreach (var policy in policies)
+        {
+            var scope = policy["scope"];
+            if (scope.Text("kind") != "ou" || scope.Number("domain_id") != domain
+                || OuParts(scope.Text("ou_path")) is not { } ancestor
+                || ancestor.Count <= depth || ancestor.Count > path.Count) continue;
+            if (!path.Skip(path.Count - ancestor.Count).SequenceEqual(ancestor)) continue;
+            selected = policy;
+            depth = ancestor.Count;
+        }
+        return selected;
     }
     internal static JsonObject? EvaluateLogon(JsonObject row,JsonObject station,JsonObject? config)
     {
