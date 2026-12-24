@@ -25,11 +25,11 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     }
 
     [Fact]
-    public async Task Migration_750_applies_from_721_rolls_back_and_reapplies()
+    public async Task Migration_750_applies_from_723_rolls_back_and_reapplies()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 721);
+        await fixture.StartAsync(ct, throughVersion: 723);
         await using var owner = await fixture.Pg.OpenAsync(ct);
 
         await fixture.Pg.ApplyFileAsync(MigrationPath(750), null, ct);
@@ -64,7 +64,7 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 720);
+        await fixture.StartAsync(ct, throughVersion: 723);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
@@ -145,7 +145,7 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 721);
+        await fixture.StartAsync(ct, throughVersion: 723);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
@@ -335,7 +335,7 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
-        await fixture.StartAsync(ct, throughVersion: 721);
+        await fixture.StartAsync(ct, throughVersion: 723);
         await using var owner = await fixture.Pg.OpenAsync(ct);
         var sample = await FileServersReportFixture.SeedAsync(owner, ct);
         var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
@@ -494,6 +494,276 @@ public sealed class FileActionsFastPage750PostgresTests(ITestOutputHelper output
         var changeItems = changesPage["items"]!.AsArray().OfType<JsonObject>().ToArray();
         Assert.Single(changeItems, r => r["record_unit"]?.ToString() == "file_burst");
         Assert.DoesNotContain(changeItems, r => r["path"]?.ToString()?.Contains(@"\Mass\f") == true && r["record_unit"]?.ToString() != "file_burst");
+    }
+
+    [Fact]
+    public async Task Regression_actions_cursor_does_not_skip_regular_row_with_older_bursts()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 723);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await FileServersReportFixture.SeedAsync(owner, ct);
+        var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
+        var from = to.AddDays(-1);
+
+        // 1 newest 100-file burst (to-1m .. to-1m-99s), 1 regular read (to-3m),
+        // and 50 older 100-file bursts in distinct folders (to-4m .. to-8m, inside the 10-minute candidate window).
+        await using (var seed = new NpgsqlCommand("""
+            with burst_spec as (
+                select 0 as idx, 'BurstTop' as folder, @to - interval '1 minute' - interval '99 seconds' as base_at
+                union all
+                select g, 'BurstOld' || lpad(g::text, 2, '0'), @to - interval '8 minutes' + ((g - 1) * interval '4 seconds')
+                from generate_series(1, 50) g
+            ),
+            rows_to_insert as (
+                select
+                    lpad(to_hex(5000000 + b.idx * 100 + f), 64, '0') as action_id,
+                    b.base_at + (f * interval '1 second') * (case when b.idx = 0 then 1 else 0.01 end) as at,
+                    @path || chr(92) || b.folder || chr(92) || 'f' || f || '.txt' as full_path,
+                    'b-logon-' || b.idx as logon_id,
+                    5000 + b.idx as pid,
+                    500000 + b.idx * 100 + f as rec_id
+                from burst_spec b
+                cross join generate_series(0, 99) f
+            )
+            insert into sli_plugin_file_audit.actions
+                (action_id,contract_version,agent_id,source_instance_id,collection_scope_id,observed_at,subject_sid,
+                 path,share_name,object_type,operation,outcome,projection_version,correlation_state,logon_id,server_process_id)
+            select action_id, 1, @agent, @source, @scope, at, @subject,
+                full_path, 'Finance', 'file', 'write', 'success', 1, 'complete', logon_id, pid
+            from rows_to_insert;
+
+            insert into sli_plugin_file_audit.observations
+                (evidence_key,agent_id,source_instance_id,collection_scope_id,channel,provider,generation,record_id,event_id,
+                 event_version,observed_at,policy_revision,core_evidence_ref,payload_sha256,normalized)
+            select
+                encode(sha256(convert_to('mb-ev:' || a.action_id, 'UTF8')), 'hex'),
+                a.agent_id, a.source_instance_id, a.collection_scope_id, 'Security', 'Microsoft-Windows-Security-Auditing',
+                'mb-gen', row_number() over (order by a.action_id) + 500000, 4663, 0,
+                a.observed_at, 2, 'mb-ref:' || a.action_id, repeat('e', 64),
+                jsonb_build_object('path', a.path)
+            from sli_plugin_file_audit.actions a
+            where a.logon_id like 'b-logon-%';
+
+            insert into sli_plugin_file_audit.action_evidence(action_id,core_evidence_ref,evidence_key,role)
+            select a.action_id, 'mb-ref:' || a.action_id,
+                encode(sha256(convert_to('mb-ev:' || a.action_id, 'UTF8')), 'hex'), 'primary'
+            from sli_plugin_file_audit.actions a
+            where a.logon_id like 'b-logon-%';
+
+            insert into sli_plugin_file_audit.actions
+                (action_id,contract_version,agent_id,source_instance_id,collection_scope_id,observed_at,subject_sid,
+                 path,share_name,object_type,operation,outcome,projection_version,correlation_state,logon_id,server_process_id)
+            values (
+                lpad(to_hex(5999999), 64, '0'), 1, @agent, @source, @scope,
+                @to - interval '3 minutes', @subject,
+                @path || chr(92) || 'Solo' || chr(92) || 'must-not-skip.txt',
+                'Finance', 'file', 'read', 'success', 1, 'complete', 'solo-logon', 901);
+
+            insert into sli_plugin_file_audit.observations
+                (evidence_key,agent_id,source_instance_id,collection_scope_id,channel,provider,generation,record_id,event_id,
+                 event_version,observed_at,policy_revision,core_evidence_ref,payload_sha256,normalized)
+            values (
+                encode(sha256(convert_to('solo-ev:1', 'UTF8')), 'hex'),
+                @agent, @source, @scope, 'Security', 'Microsoft-Windows-Security-Auditing',
+                'mb-gen', 599999, 4663, 0, @to - interval '3 minutes', 2, 'solo-ref:1', repeat('f', 64),
+                jsonb_build_object('path', @path || chr(92) || 'Solo' || chr(92) || 'must-not-skip.txt'));
+
+            insert into sli_plugin_file_audit.action_evidence(action_id,core_evidence_ref,evidence_key,role)
+            values (lpad(to_hex(5999999), 64, '0'), 'solo-ref:1',
+                encode(sha256(convert_to('solo-ev:1', 'UTF8')), 'hex'), 'primary');
+            """, owner) { CommandTimeout = 120 })
+        {
+            seed.Parameters.AddWithValue("to", to);
+            seed.Parameters.AddWithValue("agent", FileServersReportFixture.Agent);
+            seed.Parameters.AddWithValue("source", FileServersReportFixture.Source.ToString("D"));
+            seed.Parameters.AddWithValue("scope", FileServersReportFixture.Scope);
+            seed.Parameters.AddWithValue("path", FileServersReportFixture.RootPath);
+            seed.Parameters.AddWithValue("subject", FileServersReportFixture.Subject);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        await fixture.Pg.ApplyFileAsync(MigrationPath(750), null, ct);
+
+        var reader = new FileAuditReportReader(new SemanticDatabase(new Connections(fixture)));
+        await using var host = await ReportFixture.Start(FileAuditReportTests.Facts("actions"),
+            new ReportDefinitionRegistry().Get("file-audit.actions"), nativeReader: reader);
+
+        var allItems = new List<JsonObject>();
+        string? cursor = null;
+        for (int pageNo = 0; pageNo < 10; pageNo++)
+        {
+            string url = "/api/v2/reports/file-audit.actions/data?source_kind=server&period=custom"
+                + $"&from={Uri.EscapeDataString(from.ToString("O"))}&to={Uri.EscapeDataString(to.ToString("O"))}"
+                + $"&share={Uri.EscapeDataString(sample["share_key"]!.ToString())}&limit=50"
+                + (cursor is null ? "" : "&cursor=" + Uri.EscapeDataString(cursor));
+            using var response = await host.Client.GetAsync(url, ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var body = await ReportFixture.Body(response);
+            var items = body["items"]!.AsArray().OfType<JsonObject>().ToArray();
+            allItems.AddRange(items);
+            if (body["has_more"]?.GetValue<bool>() != true) break;
+            Assert.NotEmpty(items);
+            cursor = body["next_cursor"]?.ToString();
+            Assert.False(string.IsNullOrEmpty(cursor));
+        }
+
+        var ids = allItems.Select(r => r["id"]!.ToString()).ToList();
+        Assert.Equal(ids.Distinct(StringComparer.Ordinal).Count(), ids.Count);
+        Assert.Equal(51, allItems.Count(r => r["record_unit"]?.ToString() == "file_burst"));
+        Assert.Contains(allItems, r => r["path"]?.ToString()?.EndsWith(@"Solo\must-not-skip.txt", StringComparison.OrdinalIgnoreCase) == true);
+    }
+
+    [Fact]
+    public async Task Regression_mass_operations_filter_paginates_published_rows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 723);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await FileServersReportFixture.SeedAsync(owner, ct);
+        var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
+        var from = to.AddDays(-2);
+
+        // 50 newer published mass-read rows + 1 older published mass-delete row.
+        await using (var seed = new NpgsqlCommand("""
+            with spec as (
+                select n,
+                    case when n <= 50 then 'file-audit.mass-read' else 'file-audit.mass-delete' end as rule_code,
+                    @to - (n * interval '1 minute') as ts,
+                    encode(sha256(convert_to('pub-mass:' || n, 'UTF8')), 'hex') as result_id
+                from generate_series(1, 51) n
+            )
+            insert into public.findings(fingerprint,rule_code,title,severity,confidence,status,first_seen_utc,last_seen_utc,
+                actor,source,summary,why_it_matters,recommended_action,evidence_count,status_reason)
+            select 'file-audit:' || result_id, rule_code, 'Mass op ' || n, 'medium', 0.9, 'new',
+                ts::text, ts::text, @subject, @source, 'Fixture', 'Fixture', 'Review', 100, 'fixture'
+            from spec;
+
+            with spec as (
+                select n,
+                    case when n <= 50 then 'file-audit.mass-read' else 'file-audit.mass-delete' end as rule_code,
+                    @to - (n * interval '1 minute') as ts,
+                    encode(sha256(convert_to('pub-mass:' || n, 'UTF8')), 'hex') as result_id
+                from generate_series(1, 51) n
+            )
+            insert into sli_plugin_file_audit.rule_results
+                (result_id,finding_id,agent_id,source_instance_id,collection_scope_id,rule_code,rule_version,
+                 conclusion_state,observed_at,result,result_sha256)
+            select s.result_id, f.id, @agent, @source, @scope, s.rule_code, 1, 'observed', s.ts,
+                jsonb_build_object('result_id', s.result_id, 'agent_id', @agent::text, 'source_instance_id', @source,
+                    'collection_scope_id', @scope, 'rule_code', s.rule_code, 'subject_sid', @subject,
+                    'observed_at', s.ts, 'details', jsonb_build_object('window_start', s.ts - interval '30 seconds',
+                        'window_end', s.ts, 'distinct_files', 100, 'threshold', 100, 'window_seconds', 300)),
+                repeat('a', 64)
+            from spec s join public.findings f on f.fingerprint = 'file-audit:' || s.result_id;
+            """, owner) { CommandTimeout = 60 })
+        {
+            seed.Parameters.AddWithValue("to", to);
+            seed.Parameters.AddWithValue("agent", FileServersReportFixture.Agent);
+            seed.Parameters.AddWithValue("source", FileServersReportFixture.Source.ToString("D"));
+            seed.Parameters.AddWithValue("scope", FileServersReportFixture.Scope);
+            seed.Parameters.AddWithValue("subject", FileServersReportFixture.Subject);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        await fixture.Pg.ApplyFileAsync(MigrationPath(750), null, ct);
+
+        var reader = new FileAuditReportReader(new SemanticDatabase(new Connections(fixture)));
+        await using var host = await ReportFixture.Start(FileAuditReportTests.Facts("mass-operations"),
+            new ReportDefinitionRegistry().Get("file-audit.mass-operations"), nativeReader: reader);
+
+        using var response = await host.Client.GetAsync("/api/v2/reports/file-audit.mass-operations/data?source_kind=server&period=custom"
+            + $"&from={Uri.EscapeDataString(from.ToString("O"))}&to={Uri.EscapeDataString(to.ToString("O"))}"
+            + $"&share={Uri.EscapeDataString(sample["share_key"]!.ToString())}&operation=delete&limit=50", ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await ReportFixture.Body(response);
+        var items = body["items"]!.AsArray().OfType<JsonObject>().ToArray();
+        var item = Assert.Single(items);
+        Assert.Equal("file-audit.mass-delete", item["rule_code"]?.ToString());
+        Assert.False(body["has_more"]?.GetValue<bool>() == true);
+    }
+
+    [Fact]
+    public async Task Regression_mass_candidates_equal_timestamp_exceeds_batch_limit()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct, throughVersion: 723);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        var sample = await FileServersReportFixture.SeedAsync(owner, ct);
+        var to = DateTimeOffset.Parse(sample["to_utc"]!.ToString(), CultureInfo.InvariantCulture).UtcDateTime;
+        var from = to.AddDays(-1);
+        var sameAt = to.AddMinutes(-10);
+
+        // 250 distinct files sharing the exact same timestamp T0 (exceeds p_limit=100 in direct SQL pagination)
+        await using (var seed = new NpgsqlCommand("""
+            insert into sli_plugin_file_audit.actions
+                (action_id,contract_version,agent_id,source_instance_id,collection_scope_id,observed_at,subject_sid,
+                 path,share_name,object_type,operation,outcome,projection_version,correlation_state,logon_id,server_process_id)
+            select
+                lpad(to_hex(6000000 + n), 64, '0'), 1, @agent, @source, @scope,
+                @sameAt, @subject,
+                @path || chr(92) || 'SameTs' || chr(92) || 'f' || n || '.txt',
+                'Finance', 'file', 'write', 'success', 1, 'complete', 'samets-logon', 777
+            from generate_series(1, 250) n;
+
+            insert into sli_plugin_file_audit.observations
+                (evidence_key,agent_id,source_instance_id,collection_scope_id,channel,provider,generation,record_id,event_id,
+                 event_version,observed_at,policy_revision,core_evidence_ref,payload_sha256,normalized)
+            select
+                encode(sha256(convert_to('st-ev:' || n, 'UTF8')), 'hex'),
+                @agent, @source, @scope, 'Security', 'Microsoft-Windows-Security-Auditing',
+                'st-gen', 600000 + n, 4663, 0, @sameAt, 2, 'st-ref:' || n, repeat('a', 64),
+                jsonb_build_object('path', @path || chr(92) || 'SameTs' || chr(92) || 'f' || n || '.txt')
+            from generate_series(1, 250) n;
+
+            insert into sli_plugin_file_audit.action_evidence(action_id,core_evidence_ref,evidence_key,role)
+            select lpad(to_hex(6000000 + n), 64, '0'), 'st-ref:' || n,
+                encode(sha256(convert_to('st-ev:' || n, 'UTF8')), 'hex'), 'primary'
+            from generate_series(1, 250) n;
+            """, owner) { CommandTimeout = 60 })
+        {
+            seed.Parameters.AddWithValue("sameAt", sameAt);
+            seed.Parameters.AddWithValue("agent", FileServersReportFixture.Agent);
+            seed.Parameters.AddWithValue("source", FileServersReportFixture.Source.ToString("D"));
+            seed.Parameters.AddWithValue("scope", FileServersReportFixture.Scope);
+            seed.Parameters.AddWithValue("path", FileServersReportFixture.RootPath);
+            seed.Parameters.AddWithValue("subject", FileServersReportFixture.Subject);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        await fixture.Pg.ApplyFileAsync(MigrationPath(750), null, ct);
+
+        var roots = new JsonArray(new JsonObject
+        {
+            ["agent_id"] = sample["agent_id"]!.DeepClone(),
+            ["source_instance_id"] = sample["source_instance_id"]!.DeepClone(),
+            ["collection_scope_id"] = sample["collection_scope_id"]!.DeepClone(),
+        }).ToJsonString();
+
+        await using var app = await fixture.Pg.OpenAsync(ct, "adlog_user");
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        var cursor = new JsonObject();
+        for (int iter = 0; iter < 10; iter++)
+        {
+            await using var cmd = new NpgsqlCommand(FileAuditReportReader.MassCandidatesSql, app);
+            cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = roots });
+            cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = from });
+            cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.TimestampTz, Value = to });
+            cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = cursor.ToJsonString() });
+            cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Integer, Value = 100 });
+            var data = JsonNode.Parse((string)(await cmd.ExecuteScalarAsync(ct))!)!.AsObject();
+            foreach (var item in data["items"]!.AsArray().OfType<JsonObject>())
+                seenIds.Add(item["id"]!.ToString());
+            if (data["has_more"]?.GetValue<bool>() != true) break;
+            var after = data["after"]!.AsObject();
+            cursor["at"] = after["at"]!.DeepClone();
+            cursor["id"] = after["id"]!.DeepClone();
+        }
+        Assert.Equal(250, seenIds.Count);
     }
 
     private static async Task SeedRowsAsync(NpgsqlConnection owner, JsonObject sample, DateTime from, DateTime to, int totalRows, CancellationToken ct)

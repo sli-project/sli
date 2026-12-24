@@ -441,6 +441,7 @@ declare
     v_cursor_at timestamptz := (p_after->>'at')::timestamptz;
     v_cursor_id text := p_after->>'id';
     v_hi timestamptz;
+    v_hi_inclusive boolean := (v_cursor_at is not null);
     v_lo timestamptz;
     v_read_hi timestamptz;
     v_step interval := interval '1 day';
@@ -461,7 +462,7 @@ begin
 
     v_hi := least(p_end, coalesce(v_cursor_at, p_end));
 
-    while v_total < p_limit + 1 and v_hi > p_start loop
+    while v_total < p_limit + 1 and (v_hi > p_start or v_hi_inclusive) loop
         v_lo := greatest(p_start, v_hi - v_step);
         v_read_hi := least(p_end, v_hi + interval '10 minutes');
 
@@ -553,7 +554,8 @@ begin
                 operation, object_key, lower(old_path), event_id, outcome, denial_layer
         ), bounded as materialized (
             select * from groups
-            where last_seen >= v_lo and last_seen < v_hi
+            where last_seen >= v_lo
+              and (last_seen < v_hi or (v_hi_inclusive and last_seen = v_hi))
               and (v_cursor_at is null or (last_seen, id) < (v_cursor_at, v_cursor_id))
             order by last_seen desc, id desc
             limit (p_limit + 1 - v_total)
@@ -585,6 +587,7 @@ begin
         end if;
 
         v_hi := v_lo;
+        v_hi_inclusive := false;
         if v_hi <= p_start then
             v_scanned_full := true;
             exit;

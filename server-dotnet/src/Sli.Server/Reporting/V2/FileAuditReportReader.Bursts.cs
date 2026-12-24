@@ -184,36 +184,101 @@ public sealed partial class FileAuditReportReader
 
         if (tab == "mass-operations")
         {
-            var publishedData = await Query(scopedMassRows ? ScopedMassRowsSql : MassRowsSql, tab, from, to, null, null, options, limit);
-            var published = Array(publishedData["items"]).OfType<JsonObject>().Select(row => row.Copy()).ToList();
+            var pubCursor = options.Copy();
+            var published = new List<JsonObject>();
+            var pubSeen = new HashSet<string>(StringComparer.Ordinal);
+            bool pubHasMore = true;
+            DateTimeOffset? pubCutAt = null;
+            string? pubCutId = null;
+
             var candCursor = options.Copy();
             var denseActions = new List<JsonObject>();
             var denseSeen = new HashSet<string>(StringComparer.Ordinal);
-            bool candHasMore = false;
+            bool candHasMore = true;
+            DateTimeOffset? candCutAt = null;
+            string? candCutId = null;
+
+            bool WithinMassHorizon(JsonObject row) =>
+                (!pubHasMore || pubCutAt is null || LastSeen(row) > pubCutAt
+                    || (LastSeen(row) == pubCutAt && string.CompareOrdinal(Text(row, "id"), pubCutId) >= 0))
+                && (!candHasMore || candCutAt is null || LastSeen(row) > candCutAt
+                    || (LastSeen(row) == candCutAt && string.CompareOrdinal(Text(row, "id"), candCutId) >= 0));
+
             JsonObject[] massFiltered = [];
-            for (int iteration = 0; iteration < 32; iteration++)
+            for (int iteration = 0; iteration < 200; iteration++)
             {
-                var response = (await session.QueryAsync(MassCandidatesSql, ct, roots, from, to,
-                    employee, candCursor, 4096))[0]!["data"]!.AsObject();
-                if (response["service_filter_version"]?.GetValue<int>() != 1)
-                    throw new InvalidDataException("file_audit_report_version_invalid");
-                foreach (var item in Array(response["items"]).OfType<JsonObject>())
-                    if (Text(item, "id") is { } id && denseSeen.Add(id))
-                        denseActions.Add(item.Copy());
+                bool readPub = pubHasMore && (iteration == 0 || !candHasMore || pubCutAt is null || candCutAt is null || pubCutAt >= candCutAt);
+                bool readCand = candHasMore && (iteration == 0 || !pubHasMore || candCutAt is null || pubCutAt is null || candCutAt >= pubCutAt);
+
+                if (readPub)
+                {
+                    int pubBatch = iteration == 0 ? limit : Math.Min(200, Math.Max(limit, 200));
+                    var pubData = await Query(scopedMassRows ? ScopedMassRowsSql : MassRowsSql, tab, from, to, null, null, pubCursor, pubBatch);
+                    foreach (var item in Array(pubData["items"]).OfType<JsonObject>())
+                        if (Text(item, "id") is { } id && pubSeen.Add(id))
+                            published.Add(item.Copy());
+                    pubHasMore = pubData.Flag("has_more");
+                    if (pubData["after"] is JsonObject pubNext && Text(pubNext, "at") is { } nextAt)
+                    {
+                        string? nextId = Text(pubNext, "id");
+                        if (nextAt == Text(pubCursor, "at") && nextId == Text(pubCursor, "id"))
+                        {
+                            pubHasMore = false;
+                        }
+                        else
+                        {
+                            pubCutAt = ParseTime(nextAt);
+                            pubCutId = nextId;
+                            pubCursor["at"] = nextAt;
+                            pubCursor["id"] = nextId;
+                        }
+                    }
+                    else
+                    {
+                        pubHasMore = false;
+                    }
+                }
+
+                if (readCand)
+                {
+                    var response = (await session.QueryAsync(MassCandidatesSql, ct, roots, from, to,
+                        employee, candCursor, 4096))[0]!["data"]!.AsObject();
+                    if (response["service_filter_version"]?.GetValue<int>() != 1)
+                        throw new InvalidDataException("file_audit_report_version_invalid");
+                    foreach (var item in Array(response["items"]).OfType<JsonObject>())
+                        if (Text(item, "id") is { } id && denseSeen.Add(id))
+                            denseActions.Add(item.Copy());
+                    candHasMore = response.Flag("has_more");
+                    if (response["after"] is JsonObject candNext && Text(candNext, "at") is { } nextAt)
+                    {
+                        string? nextId = Text(candNext, "id");
+                        if (nextAt == Text(candCursor, "at") && nextId == Text(candCursor, "id"))
+                        {
+                            candHasMore = false;
+                        }
+                        else
+                        {
+                            candCutAt = ParseTime(nextAt);
+                            candCutId = nextId;
+                            candCursor["at"] = nextAt;
+                            candCursor["id"] = nextId;
+                        }
+                    }
+                    else
+                    {
+                        candHasMore = false;
+                    }
+                }
+
                 var candidateRows = BuildBurstRows(denseActions, rootPaths);
-                massFiltered = MassRows(candidateRows, published, denseActions)
+                massFiltered = MassRows(candidateRows, published.Select(r => r.Copy()).ToList(), denseActions)
                     .Where(row => MatchesActivity(row, operation, changes, exactPath, nested)).ToArray();
-                candHasMore = response.Flag("has_more");
-                if (massFiltered.Count(AfterOuter) >= limit + 1 || !candHasMore) break;
-                if (response["after"] is not JsonObject next) break;
-                string? nextAt = Text(next, "at");
-                string? nextId = Text(next, "id");
-                if (nextAt is null || (nextAt == Text(candCursor, "at") && nextId == Text(candCursor, "id"))) break;
-                candCursor["at"] = nextAt;
-                candCursor["id"] = nextId;
+
+                if (massFiltered.Count(row => AfterOuter(row) && WithinMassHorizon(row)) >= limit + 1 || (!pubHasMore && !candHasMore))
+                    break;
             }
-            var massPage = BurstPage(massFiltered, options, limit);
-            bool massHasMore = massPage.Flag("has_more") || candHasMore || publishedData.Flag("has_more");
+            var massPage = BurstPage(massFiltered.Where(WithinMassHorizon), options, limit);
+            bool massHasMore = massPage.Flag("has_more") || candHasMore || pubHasMore;
             if (Array(massPage["items"]).Count == 0)
             {
                 massHasMore = false;
@@ -225,7 +290,8 @@ public sealed partial class FileAuditReportReader
         }
 
         // Refill loop: bursting can strip all rows from a single regular batch (e.g. a 120-file burst with limit=50).
-        // Advance an internal regular cursor until limit+1 visible rows (regular + bursts) are assembled or regular ends.
+        // Advance an internal regular cursor until limit+1 visible rows (regular + bursts within regular horizon)
+        // are assembled or regular ends, so older bursts never jump the cursor past unread regular rows.
         var regularCursor = options.Copy();
         regularCursor["mode"] = "regular";
         regularCursor["include_mutations"] = true;
@@ -235,11 +301,20 @@ public sealed partial class FileAuditReportReader
         var burstActionIds = new HashSet<string>(StringComparer.Ordinal);
         bool regularHasMore = false;
         bool regularScannedFull = true;
+        DateTimeOffset? regularCutAt = null;
+        string? regularCutId = null;
+        DateTime? coveredBurstFrom = null;
+        DateTime? coveredBurstTo = null;
         JsonObject? lastRegularData = null;
+
+        bool WithinRegularHorizon(JsonObject row) => !regularHasMore || regularCutAt is null
+            || LastSeen(row) > regularCutAt
+            || (LastSeen(row) == regularCutAt && string.CompareOrdinal(Text(row, "id"), regularCutId) >= 0);
 
         for (int iteration = 0; iteration < 200; iteration++)
         {
-            var regularData = await Query(FastActionPageSql, "actions", from, to, exactPath, operation, regularCursor, limit);
+            int batchLimit = iteration == 0 ? limit : Math.Min(200, Math.Max(limit, 200));
+            var regularData = await Query(FastActionPageSql, "actions", from, to, exactPath, operation, regularCursor, batchLimit);
             lastRegularData = regularData;
             if (!regularData.Flag("scanned_full_window")) regularScannedFull = false;
             var batch = Array(regularData["items"]).OfType<JsonObject>().Select(r => r.Copy()).ToList();
@@ -251,22 +326,33 @@ public sealed partial class FileAuditReportReader
                 var winTo = ParseTime(maxStr).UtcDateTime.AddMinutes(10);
                 if (winFrom < from) winFrom = from;
                 if (winTo > to) winTo = to;
-                if (winTo > winFrom)
+                if (winTo > winFrom && (coveredBurstFrom is null || winFrom < coveredBurstFrom || winTo > coveredBurstTo))
                 {
-                    var burstOptions = options.Copy();
-                    burstOptions.Remove("at");
-                    burstOptions.Remove("id");
-                    var burstCandidates = await ReadMassCandidates(winFrom, winTo, burstOptions, 4096);
-                    foreach (var row in BuildBurstRows(burstCandidates, rootPaths)
-                        .Where(row => Text(row, "record_unit") == FileBurstUnit))
+                    var qFrom = coveredBurstFrom is not null && winFrom >= coveredBurstFrom
+                        ? (coveredBurstTo!.Value.AddMinutes(-10) > from ? coveredBurstTo.Value.AddMinutes(-10) : from)
+                        : winFrom;
+                    var qTo = coveredBurstTo is not null && winTo <= coveredBurstTo
+                        ? (coveredBurstFrom!.Value.AddMinutes(10) < to ? coveredBurstFrom.Value.AddMinutes(10) : to)
+                        : winTo;
+                    if (qTo > qFrom)
                     {
-                        // Always record every member action ID (even if the burst itself is above the outer cursor)
-                        // so subsequent pages never re-emit raw members of an already-shown burst.
-                        foreach (var member in Array(row["member_actions"]))
-                            if (member?.GetValue<string>() is { } mid) burstActionIds.Add(mid);
-                        if (MatchesActivity(row, operation, changes, exactPath, nested)
-                            && AfterOuter(row) && Text(row, "id") is { } bid)
-                            burstRowsById[bid] = row;
+                        var burstOptions = options.Copy();
+                        burstOptions.Remove("at");
+                        burstOptions.Remove("id");
+                        var burstCandidates = await ReadMassCandidates(qFrom, qTo, burstOptions, 4096);
+                        foreach (var row in BuildBurstRows(burstCandidates, rootPaths)
+                            .Where(row => Text(row, "record_unit") == FileBurstUnit))
+                        {
+                            // Always record every member action ID (even if the burst itself is above the outer cursor)
+                            // so subsequent pages never re-emit raw members of an already-shown burst.
+                            foreach (var member in Array(row["member_actions"]))
+                                if (member?.GetValue<string>() is { } mid) burstActionIds.Add(mid);
+                            if (MatchesActivity(row, operation, changes, exactPath, nested)
+                                && AfterOuter(row) && Text(row, "id") is { } bid)
+                                burstRowsById[bid] = row;
+                        }
+                        coveredBurstFrom = coveredBurstFrom is null || winFrom < coveredBurstFrom ? winFrom : coveredBurstFrom;
+                        coveredBurstTo = coveredBurstTo is null || winTo > coveredBurstTo ? winTo : coveredBurstTo;
                     }
                 }
             }
@@ -283,8 +369,14 @@ public sealed partial class FileAuditReportReader
             }
 
             regularHasMore = regularData.Flag("has_more");
+            if (regularData["after"] is JsonObject cutObj && Text(cutObj, "at") is { } cutStamp)
+            {
+                regularCutAt = ParseTime(cutStamp);
+                regularCutId = Text(cutObj, "id");
+            }
             int eligibleRegular = regularItems.Count(AfterOuter);
-            if (eligibleRegular + burstRowsById.Count >= limit + 1 || !regularHasMore) break;
+            int eligibleBursts = burstRowsById.Values.Count(WithinRegularHorizon);
+            if (eligibleRegular + eligibleBursts >= limit + 1 || !regularHasMore) break;
             if (regularData["after"] is not JsonObject next) break;
             string? nextAt = Text(next, "at");
             string? nextId = Text(next, "id");
@@ -292,7 +384,7 @@ public sealed partial class FileAuditReportReader
             regularCursor["at"] = nextAt;
             regularCursor["id"] = nextId;
         }
-        var burstRows = burstRowsById.Values.ToList();
+        var burstRows = burstRowsById.Values.Where(WithinRegularHorizon).ToList();
 
         JsonObject? checksData = null;
         if (accessChecks && !changes && operation is null or "access_check")
