@@ -474,8 +474,6 @@ export const ru = {
   "problems.trend.dcTab": "Контроллеры",
   "problems.trend.controller": "Контроллер",
   "problems.trend.lag": "Сбор",
-  "problems.trend.rate": "Событий/ч",
-  "problems.trend.issues": "Отклонения",
   "problems.trend.one": "{count} проблема",
   "problems.trend.many": "{count} пробл.",
   "problems.trend.events": "{count} событий",
