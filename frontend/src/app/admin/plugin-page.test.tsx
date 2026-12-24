@@ -2,7 +2,7 @@
 import { chooseOption } from "../../../tests/select-option";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import ad from "../../../../config/plugin_settings_schema/sli.ad.settings.json";
@@ -12,7 +12,7 @@ import remoteAccess from "../../../../config/plugin_settings_schema/sli.remote-a
 import sigma from "../../../../config/plugin_settings_schema/sli.sigma.settings.json";
 import workstations from "../../../../config/plugin_settings_schema/sli.workstations.settings.json";
 import workspaceDeclarations from "../../../../server-dotnet/src/Sli.Server/Workspace/declarations.json";
-import type { AgentCollectionHealth, PluginState } from "../../api/client";
+import { api, type AgentCollectionHealth, type PluginState } from "../../api/client";
 import type { PluginSettings, SettingsSchema } from "../../api/plugin-settings-types";
 import type { SigmaLiveRule } from "../../api/sigma-types";
 import { OverlayProvider } from "../../design-system";
@@ -26,7 +26,11 @@ import { validSetting } from "./plugin-settings-model";
 const access = vi.hoisted(() => ({ subject: { coarse_role: "admin" }, platform_owner: true, capabilities: ["access.manage", "operations.view"], reports: [] }));
 vi.mock("../App", () => ({ useEffectiveAccess: () => access, useTimeZone: () => ({ timeZone: "UTC" }) }));
 
-const original = () => ({ plugin_id: ad.plugin_id, schema: ad.settings, rules: ad.rules, sources: {},
+const original = () => ({ plugin_id: ad.plugin_id, schema: ad.settings, rules: [
+    { rule_id: "live_spray", name: "pluginPage.checks.liveSprayLabel", settings: [], core_settings: [], problem: { rule_code: "semantic.qw.password-spray" } },
+    { rule_id: "live_brute", name: "pluginPage.checks.liveBruteLabel", settings: [], core_settings: [], problem: { rule_code: "semantic.qw.password-brute-force" } },
+    ...ad.rules,
+  ], sources: {},
   values: Object.fromEntries(Object.entries(ad.settings.properties).map(([key, node]) => [key, node.default])) }) as PluginSettings;
 let settings: PluginSettings;
 let requests: Array<{ path: string; method: string; body?: { key: string; value: unknown } }>;
@@ -75,7 +79,12 @@ beforeEach(() => {
       }
       if (path === `/api/plugins/${settings.plugin_id}/settings`) return json(settings);
       const declaration = [gpo, workstations, fileAudit, remoteAccess, sigma].find((item) => path === `/api/plugins/${item.plugin_id}/settings`);
-      return declaration ? json({ plugin_id: declaration.plugin_id, schema: declaration.settings, rules: declaration.rules, values: {}, sources: {} })
+      return declaration ? json({ plugin_id: declaration.plugin_id, schema: declaration.settings, rules: declaration.rules.map(rule => ({
+        ...rule, problem: rule.rule_id === "file-audit.broad-write" ? { rule_code: "semantic.qw.file-acl-broad-write" }
+          : rule.rule_id === "file-audit.mass-write" ? { rule_code: "semantic.qw.file-ransom", file_check: "write" }
+          : rule.rule_id === "file-audit.mass-delete" ? { rule_code: "semantic.qw.file-ransom", file_check: "delete" }
+          : rule.rule_id === "C02" ? { rule_code: "semantic.qw.workstation-local-admin" } : null,
+      })), values: {}, sources: {} })
         : json({ error: "plugin_not_found" }, 404);
     }
     if (path === "/api/v1/plugins") return json({ items: ["sli.ad", "sli.gpo", "sli.workstations", "sli.file-audit", "sli.remote-access", "sli.sigma"].map(plugin), can_manage: true });
@@ -92,7 +101,8 @@ beforeEach(() => {
     });
     if (path.startsWith("/api/v2/reports/security.problems/data?")) {
       const code = new URL(path, "https://example.test").searchParams.get("rule_code");
-      const count = code === "semantic.qw.workstation-local-admin" ? 3 : code === "semantic.qw.password-spray" ? 2 : code === "semantic.qw.password-brute-force" ? 9 : 0;
+      const count = code === "semantic.qw.workstation-local-admin" ? 3 : code === "semantic.qw.file-acl-broad-write" ? 4 : path.includes("file_check=write") ? 1
+        : code === "semantic.qw.password-spray" ? 2 : code === "semantic.qw.password-brute-force" ? 9 : 0;
       return json({ state: count ? "ok" : "empty", filtered_count: count });
     }
     if (path.startsWith("/api/v2/reports/workstations.overview/data?")) return json({
@@ -467,29 +477,32 @@ it.each(["sli.file-audit", "sli.workstations"].flatMap(id => [true, false].map(s
   expect(panel.textContent).not.toMatch(/На этой вкладке нет настроек|Откройте «Подключение»/);
 });
 
-it.each(["sli.ad", "sli.file-audit", "sli.workstations"])("%s shows a queue count in every check row", async id => {
+it.each(["sli.ad", "sli.file-audit", "sli.workstations"])("%s only counts checks with a problem selector", async id => {
   mount(id);
   fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
   const checks = await screen.findByRole("list", { name: "Проверки" });
   const rows = within(checks).getAllByRole("listitem");
-  for (const row of rows) {
-    const count = await within(row).findByText(/Открытых проблем: \d+/);
-    if (count.textContent?.endsWith(": 0")) expect(count.closest("a")).toBeNull();
-  }
   if (id === "sli.ad") {
     expect(rows.find(row => /Перебор паролей.*5.*10 мин/.test(row.textContent ?? ""))).toBeTruthy();
-    const brute = within(checks).getByRole("link", { name: "Открытых проблем: 9" });
+    expect(requests.some(item => item.path.includes("rule_code=password_age"))).toBe(false);
+    const brute = await within(checks).findByRole("link", { name: "Открытых проблем: 9" });
     expect(brute.closest('[role="listitem"]')?.textContent).toMatch(/10.*10 мин/);
     expect(brute.getAttribute("href")).toContain("rule_code=semantic.qw.password-brute-force");
     expect(within(checks).getByRole("spinbutton", { name: "Максимальный возраст пароля, дней" })).toHaveProperty("value", "180");
     expect(within(checks).getByRole("spinbutton", { name: "Порог неактивности, дней" })).toHaveProperty("value", "90");
   }
   if (id === "sli.workstations") {
-    const link = within(checks).getByRole("link", { name: "Открытых проблем: 3" });
+    const link = await within(checks).findByRole("link", { name: "Открытых проблем: 3" });
     expect(link.closest('[role="listitem"]')?.textContent).toContain("Новый локальный администратор");
     expect(link.getAttribute("href")).toContain("rule_code=semantic.qw.workstation-local-admin");
   }
   if (id === "sli.file-audit") {
+    const acl = await within(checks).findByRole("link", { name: "Открытых проблем: 4" });
+    expect(acl.getAttribute("href")).toContain("rule_code=semantic.qw.file-acl-broad-write");
+    expect((await within(checks).findByRole("link", { name: "Открытых проблем: 1" })).getAttribute("href")).toContain("file_check=write");
+    expect((await within(checks).findByText("Открытых проблем: 0")).closest("a")).toBeNull();
+    expect(rows.find(row => row.textContent?.includes("Прочитано"))?.textContent).not.toMatch(/Открытых проблем/);
+    expect(requests.filter(item => item.path.includes("/security.problems/data?"))).toHaveLength(3);
     for (const operation of ["Прочитано", "Изменено", "Удалено"])
       expect(within(checks).getByText(new RegExp(`${operation}.*100.*файлов за 5 мин`))).toBeTruthy();
   }
@@ -570,6 +583,20 @@ it("resets a value to the declared default", async () => {
   expect(writes()[0].body?.value).toBe(90);
 });
 
+it("requests nothing on Overview and leaves loading and failed checks blank", async () => {
+  const read = vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => {
+    if (params.get("rule_code") === "semantic.qw.password-spray") throw new Error("unavailable");
+    return new Promise<never>(() => {});
+  });
+  mount("sli.ad", "?tab=overview");
+  await screen.findByRole("tab", { name: t("pluginPage.tab.overview"), selected: true });
+  expect(read).not.toHaveBeenCalled();
+  await openSettings();
+  await waitFor(() => expect(client.getQueryCache().findAll({ queryKey: ["report-v2", "check-open-problems"] })
+    .map(query => query.state.status).sort()).toEqual(["error", "pending"]));
+  expect(screen.queryByText(/Открытых проблем/)).toBeNull();
+});
+
 it("hides the problem count and disables edits when the module is off", async () => {
   pluginStates["sli.ad"] = { enabled: false, component_runtime: "stopped" };
   mount();
@@ -578,6 +605,47 @@ it("hides the problem count and disables edits when the module is off", async ()
   expect(screen.queryByText(/Открытых проблем/)).toBeNull();
   expect(screen.queryByRole("button", { name: "Сохранить" })).toBeNull();
   expect(requests.some(request => request.path.includes("/security.problems/data?"))).toBe(false);
+});
+
+it("renews the count and its exact window once per interval and on window return", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  try {
+    const start = Date.parse("2026-12-23T10:00:00Z");
+    vi.setSystemTime(start);
+    const reads: URLSearchParams[] = [];
+    let answer!: () => void;
+    const pending = new Promise<void>(resolve => { answer = resolve; });
+    vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => {
+      if (params.get("rule_code") !== "semantic.qw.password-spray") return new Promise<never>(() => {});
+      reads.push(params);
+      if (reads.length === 2) await pending;
+      if (reads.length === 3) throw new Error("Refresh failed");
+      return { state: "ok", filtered_count: reads.length } as Awaited<ReturnType<typeof api.reportV2Data>>;
+    });
+    mount();
+    await openSettings();
+    const originalLink = await screen.findByRole("link", { name: "Открытых проблем: 1" });
+    const originalHref = originalLink.getAttribute("href");
+    expect(reads).toHaveLength(1);
+    expect(Date.parse(reads[0].get("time_to")!)).toBe(start);
+    vi.setSystemTime(start + 5 * 60_000);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(reads).toHaveLength(2);
+    expect(screen.getByRole("link", { name: "Открытых проблем: 1" })).toBe(originalLink);
+    expect(originalLink.getAttribute("href")).toBe(originalHref);
+    answer();
+    const link = await screen.findByRole("link", { name: "Открытых проблем: 2" });
+    const params = new URL((link as HTMLAnchorElement).href).searchParams;
+    expect(Date.parse(params.get("time_to")!)).toBe(Date.now());
+    for (const key of ["time_from", "time_to"]) expect(params.get(key)).toBe(reads[1].get(key));
+    vi.setSystemTime(start + 6 * 60_000);
+    await act(async () => { fireEvent(document, new Event("visibilitychange", { bubbles: true })); });
+    await waitFor(() => expect(screen.queryByText(/Открытых проблем:/)).toBeNull());
+    expect(reads).toHaveLength(3);
+    expect(link.isConnected).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each(["", "2"])("links the live spray count to the same filtered queue for domain %s", async domain => {
@@ -592,7 +660,10 @@ it.each(["", "2"])("links the live spray count to the same filtered queue for do
   expect(params.get("scope")).toBe(domain ? null : "all");
   const request = requests.find(item => item.path.includes("/security.problems/data?") && item.path.includes("rule_code=semantic.qw.password-spray"));
   const query = new URL(request!.path, "https://example.test").searchParams;
+  expect(Date.parse(params.get("time_to")!) - Date.parse(params.get("time_from")!)).toBe(86_400_000);
+  expect(params.get("tz")).toBe("UTC");
   expect(Object.fromEntries(query)).toEqual({
+    time_from: params.get("time_from"), time_to: params.get("time_to"),
     queue_view: "open", rule_code: "semantic.qw.password-spray", ...(domain ? { domain } : {}), limit: "1", tz: "UTC",
   });
 });

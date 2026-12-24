@@ -44,12 +44,15 @@ public static class SnapshotPrivacy
         var script = HasPath("scripts?") || JsonRead.TryString(obj["kind"], out var kind) && Regex.IsMatch(kind, "(?:^|/)scripts?(?:/|$)", RegexOptions.IgnoreCase);
         var registryFact = HasPath("registry") || string.Equals(obj["kind"]?.ToString(), "registry", StringComparison.OrdinalIgnoreCase);
         var account = named && !script && !registryFact && GpoPasswordPolicy.IsReadable(obj);
+        var userRight = named && !script && !registryFact && GpoUserRights.IsKnownRightNode(obj);
         var result = new JsonObject();
         foreach (var (key, value) in obj)
         {
             var normalized = Normalize(key); var lower = key.ToLowerInvariant();
             if (Raw.Contains(normalized) || normalized.StartsWith("rawsysvol", StringComparison.Ordinal) || normalized.StartsWith("rawxml", StringComparison.Ordinal)) continue;
             if (account && key is "setting_name" or "value_display") result[key] = value?.DeepClone();
+            else if (userRight && key == "setting_name") result[key] = value?.DeepClone();
+            else if (userRight && key == "value_display") result[key] = Mask(value, true);
             else if (key is "redacted_fields" or "sensitive_value_present" or "truncated_fields") result[key] = value?.DeepClone();
             else if (Sensitive(key) || normalized == "key" && !registry && JsonRead.TryString(value, out var path) && !Regex.IsMatch(path, @"\A(?:HKEY_[A-Z_]+|HKLM|HKCU|HKCR|HKU|Software|System)(?:\\|$)", RegexOptions.IgnoreCase)
                 || named && Values.Contains(lower) || script && (Values.Contains(lower) || lower is "command" or "arguments" or "parameters") && !ScriptValue(value))

@@ -119,8 +119,10 @@ public sealed class NotificationRulePostgresTests
             ["enabled"] = !smtp["enabled"]!.GetValue<bool>(), ["tls_mode"] = "tls",
             ["revision"] = smtp["revision"]!.DeepClone(), ["secret_ref"] = "SLI_NOTIFY_SMTP_PASSWORD"
         }.ToJsonString());
-        await Post($"{NotificationAdministrationEndpoints.Subscriptions}/{job.Subscription}/test",
-            new JsonObject { ["problem_id"] = Guid.NewGuid().ToString() }.ToJsonString());
+        notifications.Client.Status = NotificationSetupStub.Configured("telegram", 1);
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(owner, "update notification_channels set enabled=true where kind='telegram'", ct);
+        await Post(NotificationAdministrationEndpoints.Channels + "/telegram/setup/test", "{}");
         await Post(NotificationAdministrationEndpoints.Rules, Rule().ToJsonString());
         await using var db = await factory.OpenAsync(ct);
         await using var command = new NpgsqlCommand("select action from action_journal673 where ip=@ip order by id", db);
@@ -196,9 +198,10 @@ public sealed class NotificationRulePostgresTests
                 await notifications.SmtpSaveAsync(actor, metadata, () => Task.CompletedTask, _ => Task.CompletedTask, ct);
                 break;
             case "test":
-                var problem = Guid.NewGuid();
-                await notifications.EnqueueAsync(actor, job.Subscription.ToString(), problem, ct, channelAudit: true);
-                await notifications.EnqueueAsync(actor, job.Subscription.ToString(), problem, ct, channelAudit: true);
+                await using (var owner = await fixture.Pg.OpenAsync(ct))
+                    await PostCollectionPostgres.Sql(owner, "update notification_channels set enabled=true where kind='telegram'", ct);
+                var telegram = (await notifications.ChannelsAsync(ct)).OfType<JsonObject>().Single(x => x["kind"]!.ToString() == "telegram");
+                await notifications.EnqueueTestAsync(actor, "telegram", telegram["revision"]!.GetValue<long>(), ct);
                 break;
         }
         var changes = await Single(action);

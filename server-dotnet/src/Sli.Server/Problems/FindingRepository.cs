@@ -370,8 +370,8 @@ public sealed partial class ProblemRepository
         var period = new List<string>();
         if (!string.IsNullOrEmpty(query.From)) { args["from"] = query.From; period.Add("findings.last_seen_utc::timestamptz>=@from::timestamptz"); }
         if (!string.IsNullOrEmpty(query.To)) { args["to"] = query.To; period.Add("findings.last_seen_utc::timestamptz<@to::timestamptz"); }
-        // In the queue the period limits resolved problems only: nobody has closed the others yet.
-        if (query.QueueView is not null && period.Count > 0)
+        // The ordinary queue retains older open problems. File check links select a bounded set.
+        if (query.QueueView is not null && query.FileCheck is null && period.Count > 0)
             clauses.Add($"(({queueState})<>'resolved' or ({string.Join(" and ", period)}))");
         else clauses.AddRange(period);
         if (!string.IsNullOrEmpty(query.Search)) {
@@ -403,6 +403,12 @@ public sealed partial class ProblemRepository
         if (query.FindingId is {} finding) {
             args["finding"] = finding;
             if (!query.GroupQueue && reference is null) clauses.Add("findings.id=@finding");
+        }
+        if (query.FileCheck is { } check)
+        {
+            args["file_check"] = check;
+            args["check_domains"] = query.Domains is null ? null : query.Domains.Concat(query.WorkgroupDomains ?? []).Distinct().ToArray();
+            clauses.Add("public.file_ransom_check722(findings.id,@check_domains::bigint[],@file_check)");
         }
         if (query.RuleCode is {} rule) { args["rule"] = rule; clauses.Add("findings.rule_code=@rule"); }
         if (query.CreatedFrom is {} createdFrom) { args["created_from"] = createdFrom; clauses.Add("findings.created_at>=@created_from::timestamptz"); }
@@ -851,8 +857,15 @@ public sealed partial class ProblemRepository
         if (!query.Compact) {
             await AttachDetails(tx, rows, ct, query.QueueList && query.FindingId is null, useStoredRows && query.FindingId is null);
             var detectionIds = rows.OfType<JsonObject>().Where(r => HasDetectionFacts(ProblemJson.Text(r["rule_code"]))).Select(r => ProblemJson.Long(r["id"])).ToArray();
-            if (detectionIds.Length > 0) AttachDetectionPresentation(rows.OfType<JsonObject>(), (await Rows(tx,
-                DetectionPresentationSql, new() { ["ids"] = detectionIds }, ct)).OfType<JsonObject>());
+            if (detectionIds.Length > 0) {
+                bool auditChanges = rows.OfType<JsonObject>().Any(r => ProblemJson.Text(r["rule_code"]) == "semantic.qw.audit-disabled")
+                    && ProblemJson.Bool((await One(tx,
+                        "select to_regprocedure('public.audit_change723(bigint,timestamptz)') is not null as available",
+                        null, ct))?["available"]);
+                AttachDetectionPresentation(rows.OfType<JsonObject>(), (await Rows(tx,
+                    auditChanges ? DetectionChangePresentationSql : DetectionPresentationSql,
+                    new() { ["ids"] = detectionIds }, ct)).OfType<JsonObject>());
+            }
             if (query.PageQueue) await AttachQueueNames(rows, async (family, domains, token) => {
                 // A missing optional snapshot table must not abort the remaining finding reads.
                 await tx.SaveAsync("queue_names", token);

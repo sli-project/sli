@@ -1,16 +1,17 @@
-import { Fragment, useEffect, useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiResponseError } from "../../api/client";
-import type { PluginSettings, SettingsSchema } from "../../api/plugin-settings-types";
+import type { PluginSettings, ProblemSelector, SettingsSchema } from "../../api/plugin-settings-types";
 import { Button, useOverlays } from "../../design-system";
 import { Switch } from "../../design-system/Switch";
 import { t, type MessageKey } from "../../i18n";
 import { browserTimeZone, formatDateTime } from "../../shared/date-time";
 import { formatNumber } from "../../shared/format";
 import { useTimeZone } from "../App";
+import { defaultWorkspacePeriod, workspacePeriodSearch } from "../workspace-period";
 import { selectedDomain } from "../domain-navigation";
 import { PluginCheckExclusions } from "./plugin-check-exclusions";
-import { adExceptionsKey, checkSentences, fileExceptionsKey, livePasswordChecks, problemRuleCode, scheduleLabel, validSetting,
+import { adExceptionsKey, checkSentences, fileExceptionsKey, scheduleLabel, validSetting,
   workstationLogonPolicy, workstationLogonPolicyKey } from "./plugin-settings-model";
 import { WorkstationRule } from "./plugin-workstation-rule";
 import { effectiveWorkingTime, workingTimeHref, workingTimeKey } from "./working-time";
@@ -35,6 +36,7 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
   const fileAudit = data.plugin_id === "sli.file-audit";
   const workstation = data.plugin_id === "sli.workstations";
   const rules = data.rules ?? [];
+  const zone = timeZone === "browser" ? browserTimeZone() : timeZone;
   const exceptionKey = fileAudit ? fileExceptionsKey : adExceptionsKey;
   const exception = properties[exceptionKey];
   const exceptionLabel = t(fileAudit ? "pluginPage.checks.fileExclusions" : "pluginPage.checks.adExclusions");
@@ -140,15 +142,8 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
           const ruleEnabled = enabled && (!scoped || (policy?.enabled ?? configured));
           const ruleFields = Object.values(sentence?.fields ?? {})
             .filter(key => rule.settings.includes(key) && properties[key] && !properties[key]["x-secret"]);
-          return <Fragment key={rule.rule_id}>
-            {ad && rule.rule_id === "distributed_password_spray" ? livePasswordChecks.map(check =>
-              <div key={check.code} role="listitem" aria-label={t(check.label)} className="sli-ds-form__check">
-                <span>{t(check.sentence)}</span>
-                <span/>
-                <span>{enabled && active ? <OpenProblems ruleCode={check.code} timeZone={timeZone}/> : null}</span>
-                <span/>
-              </div>) : null}
-            <div role="listitem" className="sli-ds-form__check">
+          return <div key={rule.rule_id} role="listitem" className="sli-ds-form__check"
+              aria-label={rule.rule_id === "live_spray" || rule.rule_id === "live_brute" ? name : undefined}>
               <div>
                 {scoped ? <WorkstationRule node={properties[workstationLogonPolicyKey]} value={current(workstationLogonPolicyKey)}
                   disabled={disabled} onChange={value => {
@@ -162,8 +157,8 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
                 {rule.core_settings.includes(workingTimeKey) || scoped && !configured ? <WorkingHours active={active}/> : null}
               </div>
               <div className="sli-ds-form__resets">{resetFields(ruleFields)}</div>
-              <span>{enabled && active && (ad || fileAudit || workstation)
-                ? <OpenProblems ruleCode={workstation && rule.rule_id === "C02" ? "semantic.qw.workstation-local-admin" : problemRuleCode(rule.rule_id)} timeZone={timeZone}/> : null}</span>
+              <span>{active && enabled && rule.problem && (ad || fileAudit || workstation)
+                ? <OpenProblems selector={rule.problem} timeZone={zone}/> : null}</span>
               {scoped ? <Switch label={name} checked={ruleEnabled} disabled={disabled}
                 onChange={next => {
                   const applyToggle = () => {
@@ -185,8 +180,7 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
                     </>,
                   });
                 }}/> : <span/>}
-            </div>
-          </Fragment>;
+            </div>;
         })}
       </div> : null}
       {exception && (ad || fileAudit) ? <PluginCheckExclusions label={exceptionLabel} disabled={disabled} fileAudit={fileAudit}
@@ -209,17 +203,26 @@ export function PluginSettingsForm({ data, enabled, canEdit, active, focusSettin
   </form>;
 }
 
-function OpenProblems({ ruleCode, timeZone }: { ruleCode: string; timeZone: string }) {
+function OpenProblems({ selector, timeZone }: { selector: ProblemSelector; timeZone: string }) {
   const domain = selectedDomain(location.search);
-  const filters = { queue_view: "open", rule_code: ruleCode, ...(domain ? { domain } : {}) };
-  const route = new URLSearchParams({ ...filters, period: "24h", ...(domain ? {} : { scope: "all" }) });
-  const params = new URLSearchParams({ ...filters, limit: "1", tz: timeZone === "browser" ? browserTimeZone() : timeZone });
+  const filters = { queue_view: "open", rule_code: selector.rule_code, tz: timeZone,
+    ...(selector.file_check ? { file_check: selector.file_check } : {}), ...(domain ? { domain } : {}) };
   const query = useQuery({
-    queryKey: ["report-v2", "check-open-problems", params.toString()], retry: false, staleTime: 30_000,
-    queryFn: ({ signal }) => api.reportV2Data("security.problems", params, signal),
+    queryKey: ["report-v2", "check-open-problems", filters], retry: false, staleTime: 30_000,
+    refetchInterval: 30_000, refetchOnWindowFocus: "always",
+    queryFn: async ({ signal }) => {
+      const bounds = workspacePeriodSearch("/report/security.problems", defaultWorkspacePeriod, timeZone,
+        new Date(Math.floor(Date.now() / 1000) * 1000));
+      if (!bounds?.time_from || !bounds.time_to) return null;
+      const windowFilters = { ...filters, time_from: bounds.time_from, time_to: bounds.time_to };
+      const data = await api.reportV2Data("security.problems", new URLSearchParams({ ...windowFilters, limit: "1" }), signal);
+      const route = new URLSearchParams({ ...windowFilters, period: "custom", ...(domain ? {} : { scope: "all" }) });
+      return { data, route };
+    },
   });
-  const data = query.data;
-  if (!data || (data.state !== "ok" && data.state !== "empty") || typeof data.filtered_count !== "number") return null;
+  if (query.isError || !query.data) return null;
+  const { data, route } = query.data;
+  if ((data.state !== "ok" && data.state !== "empty") || typeof data.filtered_count !== "number") return null;
   const label = t("pluginPage.checks.openProblems", { count: formatNumber(data.filtered_count) });
   return data.filtered_count === 0 ? <span className="sli-ds-muted">{label}</span>
     : <a href={`/app/report/security.problems?${route}`}>{label}</a>;

@@ -239,6 +239,27 @@ public static class ProblemPresentation
             .Any(e => SourceRoles.Contains(e.Text("entity_role")) && Matches(e["display_name"]));
     }
 
+    private static string AuditSettings(JsonArray settings, string language)
+    {
+        const string prefix = "security.problems.presentation.";
+        var catalog = DomainHttp.SelectEnglish(language) ? En.Value : Ru.Value;
+        var names = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var item in settings) {
+            string guid = ProblemJson.Text(item?["guid"]).Trim('{', '}', ' ').ToLowerInvariant();
+            string key = ProblemJson.Text(item?["category"]).TrimStart('%');
+            if (guid.Length == 36 && guid.StartsWith("0cce", StringComparison.Ordinal)
+                && guid.EndsWith("-69ae-11d9-bed3-505054503030", StringComparison.Ordinal)) {
+                string suffix = guid[4..8] == "9215" ? "logon" : guid[4..8];
+                if (catalog.ContainsKey(prefix + "audit_category." + suffix)) key = suffix;
+            }
+            if (catalog.TryGetValue(prefix + "audit_category." + key, out string? name))
+                names.TryAdd(guid.Length == 0 ? key : guid, name);
+        }
+        string list = string.Join(", ", names.Values.Take(5));
+        return names.Count <= 5 ? list : list + " " + Message(prefix + "t109.audit-disabled.more",
+            language, new() { ["count"] = names.Count - 5 })["text"];
+    }
+
     internal static JsonObject RuleParameters(JsonObject finding, ProblemAccess? access = null, string language = "") =>
         RuleParameters(finding, access is null || access.Fields("identity_basic"), access is null || access.Fields("technical"), language);
 
@@ -296,6 +317,8 @@ public static class ProblemPresentation
                 string categoryCode = "security.problems.presentation.audit_category." + category;
                 if ((DomainHttp.SelectEnglish(language) ? En.Value : Ru.Value).ContainsKey(categoryCode))
                     parameters["category"] = Message(categoryCode, language)["text"]?.DeepClone();
+                if (facts?["audit_settings"] is JsonArray settings && AuditSettings(settings, language) is { Length: > 0 } list)
+                    parameters["category"] = list;
                 parameters["account"] = null;
                 if (Name(facts?["computer"]) is { } catalogComputer)
                     parameters["computer"] = technical || !IsSourceComputer(finding, catalogComputer) ? catalogComputer : null;
@@ -486,6 +509,8 @@ public static class ProblemPresentation
             };
             parameters["quantity"] = PasswordQuantity(noun, count, language);
         }
+        if (rule == "semantic.qw.audit-disabled" && suffix == "title" && parameters["category"] is null)
+            return Message(RuleMessageCode(rule, "rule"), language);
         var message = Message(code, language, parameters);
         if (queueTitle && threshold && suffix == "title" && parameters["attempts"] is { } total)
             message["text"] = $"{message["text"]} · {PasswordQuantity("attempt", total, language, groupDigits: true)}";
@@ -597,7 +622,8 @@ public static class ProblemPresentation
             long count = ProblemJson.Long(value);
             if (count > 0) Add(key, count.ToString(CultureInfo.InvariantCulture));
         }
-        string? actor = Name(parameters["actor"]) ?? Name(facts?["actor"]) ?? Name(finding["actor"]);
+        string? actor = rule == "semantic.qw.audit-disabled" && facts?["audit_settings"] is JsonArray
+            ? Name(parameters["actor"]) : Name(parameters["actor"]) ?? Name(facts?["actor"]) ?? Name(finding["actor"]);
         string? computer = Name(parameters["computer"]);
         string? source = technical ? Name(parameters["source"]) ?? computer : null;
         if (technical && parameters["workstation"] is not null)
@@ -718,6 +744,11 @@ public static class ProblemPresentation
             ["rule_name"] = KnownRuleName(rule, language),
             ["actor_text"] = actor is not null ? M("security.problems.identity.name", new() { ["name"] = actor["label"]?.DeepClone() }) : Principal(actorRaw, hideSid: true) ?? RuleParameters(finding, access)["actor"]?.DeepClone(),
             ["wording_limitation"] = null };
+        if (rule == "semantic.qw.audit-disabled" && finding["presentation_facts"]?["audit_settings"] is JsonArray)
+        {
+            fields["actor_text"] = RuleParameters(finding, access, language)["actor"]?.DeepClone();
+            row["actor"] = fields["actor_text"]?.DeepClone();
+        }
         if (rule == "semantic.qw.file-ransom" && access.Fields("identity_basic") &&
             finding["file_ransom_facts"]?["actor"] is { } fileActor)
             fields["actor_text"] = fileActor.DeepClone();

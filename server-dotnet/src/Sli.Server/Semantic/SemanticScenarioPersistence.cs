@@ -341,11 +341,13 @@ internal sealed partial class SemanticProduction
         var updated = campaign is not null && rule == "semantic.qw.audit-disabled" && created.Count == 0
             ? await session.QueryAsync("""
                 -- The findings columns store text. Compare instants first, then write ISO UTC.
-                update public.findings set last_seen_utc=
+                update public.findings set severity=$3,evidence_count=$4,last_evidence_event_id=$5,
+                    first_seen_utc=(to_jsonb(least(first_seen_utc::timestamptz,$1::timestamptz) at time zone 'UTC') #>> '{}') || '+00:00',
+                    last_seen_utc=
                     (to_jsonb(greatest(last_seen_utc::timestamptz,$1::timestamptz) at time zone 'UTC') #>> '{}') || '+00:00',
                     updated_at=now() where id=$2
                 returning status
-                """, ct, SigmaProjection.At(scenario, "last_seen_utc"), id)
+                """, ct, SigmaProjection.At(scenario, "last_seen_utc"), id, severity, findingEvidenceCount, evidence.Number("max_event_id"))
             : await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", findingEvidenceCount, lastEventId, id, repeats, replaceFacts);
         bool reopened = previousStatus == "closed" && updated.SingleOrDefault().Text("status") == "repeated";
         await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding13, ct, sid, id, job, fingerprint, findingEvidenceCount);

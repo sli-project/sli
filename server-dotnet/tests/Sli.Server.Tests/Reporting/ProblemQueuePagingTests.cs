@@ -88,7 +88,7 @@ public sealed partial class ProblemQueuePagingTests
         Assert.False(input.GroupQueue); Assert.True(input.Compact); Assert.Equal(1, input.Limit);
     }
 
-    sealed class NoEvidence : ISecurityProblemEvidence
+    internal sealed class NoEvidence : ISecurityProblemEvidence
     {
         public Task<JsonObject> PageAsync(ReportQueryContext c, long finding, JsonObject? cursor, CancellationToken ct) => throw new InvalidOperationException("Evidence must not be read before queue membership is confirmed");
     }

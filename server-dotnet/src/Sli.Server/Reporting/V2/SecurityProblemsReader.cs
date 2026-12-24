@@ -32,6 +32,8 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
                 !c.FieldAccess(["identity_basic", "technical"]))
                 throw new ReportRequestException("report_field_categories_not_allowed", 403);
         }
+        if (S("file_check") is { } check && (check is not ("write" or "delete") || S("rule_code") != "semantic.qw.file-ransom"))
+            throw new ReportRequestException("report_parameter_invalid:file_check");
         string? queueView = S("queue_view");
         DateTimeOffset? activityFrom = null, activityTo = null;
         if (S("activity_from") is not null || S("activity_to") is not null)
@@ -69,7 +71,7 @@ public sealed class SecurityProblemsReader(IProblemRepository repository, ISecur
         bool entityOpen = S("entity_id") is not null && S("population") == "open";
         return new(S("status"), S("severity"), S("q"), S("time_from"), S("time_to"), S("risk"), Id("entity_id"), domains, c.Paging.Limit, S("show_suppressed") == "true") {
             FindingId = rowId is null ? Id("id") : long.TryParse(rowId, out long finding) && finding > 0 ? finding : throw new ReportRequestException("report_row_not_found", 404),
-            RuleCode = S("rule_code"), CreatedFrom = S("created_from"), CreatedTo = S("created_to"), Cohort = S("cohort"),
+            RuleCode = S("rule_code"), FileCheck = S("file_check"), CreatedFrom = S("created_from"), CreatedTo = S("created_to"), Cohort = S("cohort"),
             ActivityFrom = activityFrom, ActivityTo = activityTo,
             ClosedFrom = S("closed_from"), ClosedTo = S("closed_to"),
             Population = entityOpen ? "open" : queueView is null ? population : null, BeforeId = before, BeforeSeen = beforeSeen,

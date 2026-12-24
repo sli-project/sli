@@ -29,6 +29,16 @@ internal sealed class NotificationMemoryFiles : INotificationSetupFiles
 internal sealed class NotificationBotStub : INotificationSetupBot
 {
     public List<string> Calls = new(); public string? Error;
+    public JsonObject? Status;
+    internal static JsonObject Configured(string kind, long user) => kind switch
+    {
+        "smtp" => new() { ["host"] = "mail.example.test", ["port"] = 587, ["username"] = "fixture",
+            ["sender"] = "alerts@example.test", ["secret_set"] = true, ["needs_save"] = false,
+            ["recipients"] = new JsonObject { [user.ToString()] = "admin@example.test" } },
+        "telegram" => new() { ["secret_set"] = true, ["chat_bound"] = true },
+        "syslog" => new() { ["host"] = "logs.example.test", ["port"] = 6514 },
+        _ => new() { ["url"] = "https://example.test/hook", ["secret_set"] = false }
+    };
     public Task<JsonNode> RequestAsync(string token, string method, JsonObject values, string proxy, CancellationToken ct)
     {
         Calls.Add(method); if (Error is not null) throw NotificationException.Setup(Error);
@@ -39,9 +49,20 @@ internal sealed class NotificationBotStub : INotificationSetupBot
 internal sealed class NotificationSetupStub(NotificationSetupService service) : INotificationSetupClient
 {
     public List<string> Calls = new(); public string? Error;
+    public JsonObject? Status;
+    internal static JsonObject Configured(string kind, long user) => kind switch
+    {
+        "smtp" => new() { ["host"] = "mail.example.test", ["port"] = 587, ["username"] = "fixture",
+            ["sender"] = "alerts@example.test", ["secret_set"] = true, ["needs_save"] = false,
+            ["recipients"] = new JsonObject { [user.ToString()] = "admin@example.test" } },
+        "telegram" => new() { ["secret_set"] = true, ["chat_bound"] = true },
+        "syslog" => new() { ["host"] = "logs.example.test", ["port"] = 6514 },
+        _ => new() { ["url"] = "https://example.test/hook", ["secret_set"] = false }
+    };
     public async Task<JsonObject> RequestAsync(string action, long user, JsonObject values, CancellationToken ct)
     {
         Calls.Add(action); if (Error is not null) throw NotificationException.Setup(Error);
+        if (Status is not null && action is "status" or "smtp_status" or "outbound_status") return Status.DeepClone().AsObject();
         var body = values.DeepClone().AsObject(); body["action"] = action; body["user_id"] = user;
         return await service.HandleAsync(body, ct);
     }
@@ -88,10 +109,10 @@ internal sealed class NotificationRepositoryStub : INotificationAdministrationRe
         var item = body.DeepClone().AsObject(); item["owner_user_id"] = actor.Id; item["id"] = id ?? Guid.NewGuid().ToString(); item["revision"] = 2L; item["updated_at"] = "2026-01-01T00:00:00Z";
         return Task.FromResult(item);
     }
-    public Task<JsonObject> EnqueueAsync(Principal actor, string id, Guid problem, CancellationToken ct, bool channelAudit = false)
+    public Task<JsonObject> EnqueueTestAsync(Principal actor, string channel, long revision, CancellationToken ct)
     {
-        Read(channelAudit ? "channel:test:enqueue" : "test:enqueue"); return Task.FromResult(new JsonObject { ["id"] = JobId, ["state"] = "pending", ["subscription_id"] = id, ["object_id"] = problem.ToString(),
-            ["channel"] = "telegram", ["attempts"] = 0, ["result_code"] = null, ["created_at"] = "2026-01-01T00:00:00Z", ["updated_at"] = "2026-01-01T00:00:00Z", ["delivery_reason"] = "live", ["delay_minutes"] = 0 });
+        Read("channel:test:enqueue");
+        return Task.FromResult(new JsonObject { ["job_id"] = JobId, ["state"] = "pending" });
     }
     public Task AuditSetupAsync(Principal actor, string kind, string op, string phase, CancellationToken ct, JsonArray? changes = null) { Read(kind + ":" + op + ":" + phase); return Task.CompletedTask; }
     public Task TelegramChannelAsync(Principal actor, bool enabled, string op, string phase, CancellationToken ct, JsonArray? connectionChanges = null) { Read("telegram:" + op + ":" + phase); Enabled = enabled; Revision++; return Task.CompletedTask; }

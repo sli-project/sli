@@ -4,6 +4,9 @@ using Sli.Server.Problems;
 namespace Sli.Server.Notifications;
 public sealed class SmtpWorker(NotificationDatabase database,SmtpSender sender,ILogger<SmtpWorker> logger)
 {
+    internal Func<long, long, SmtpSettings> ReadSettings { get; init; } =
+        (user, revision) => SmtpSettingsReader.Read(user, revision, Environment.GetEnvironmentVariable, ReadBounded);
+
     public const string ClaimSql="""
         with candidate as (
           select id,state from notification_outbox where
@@ -46,7 +49,14 @@ public sealed class SmtpWorker(NotificationDatabase database,SmtpSender sender,I
             long owner=0;bool valid=false;
             await using(var cmd=new NpgsqlCommand("select owner_user_id,recipient_user_id,revision,enabled,channel from notification_subscriptions where id=@id for share",db,tx)) {
                 cmd.Parameters.AddWithValue("id",job.Subscription);await using var r=await cmd.ExecuteReaderAsync(ct);
-                if(await r.ReadAsync(ct)){owner=r.GetInt64(0);valid=r.GetInt64(1)==job.Recipient && r.GetInt64(2)==job.Revision && r.GetBoolean(3) && r.GetString(4)=="smtp";}
+                if (await r.ReadAsync(ct))
+                {
+                    // A test borrows the binding only for the outbox foreign key.
+                    bool test = job.Kind == "test_problem";
+                    owner = test ? job.Recipient : r.GetInt64(0);
+                    valid = r.GetInt64(1) == job.Recipient && r.GetString(4) == job.Channel
+                        && (test || r.GetInt64(2) == job.Revision && r.GetBoolean(3));
+                }
             }
             await using(var cmd=new NpgsqlCommand("select id from notification_outbox where id=@id and state='sending' and lease_token=@token and lease_until>clock_timestamp() for update",db,tx)) {
                 cmd.Parameters.AddWithValue("id",job.Id);cmd.Parameters.AddWithValue("token",job.Lease);
@@ -84,7 +94,7 @@ public sealed class SmtpWorker(NotificationDatabase database,SmtpSender sender,I
                         if(!enabled || tls is not ("tls" or "starttls") || secret!="SLI_NOTIFY_SMTP_PASSWORD")code="smtp_not_configured";
                         else {
                             SmtpSettings? settings=null;string? text=null;
-                            try {settings=SmtpSettingsReader.Read(job.Recipient,channelRevision,Environment.GetEnvironmentVariable,ReadBounded);}
+                            try {settings=ReadSettings(job.Recipient, channelRevision);}
                             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or FormatException or JsonException or InvalidOperationException or System.Text.DecoderFallbackException){}
                             if(settings is not null) text=await NotificationAlert.FormatAsync(db,tx,job,settings.BaseUrl,recipientAccess,null,ct);
                             if(settings is null || text is null)code="smtp_not_configured";
