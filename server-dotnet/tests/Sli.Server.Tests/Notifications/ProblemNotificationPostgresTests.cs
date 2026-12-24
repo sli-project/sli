@@ -435,12 +435,16 @@ public sealed class ProblemNotificationPostgresTests(ITestOutputHelper output)
             insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled,object_kind)
               values(gen_random_uuid(),1,1,'smtp',true,'system_status');
             """, ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into platform_settings(key,value,updated_by) values('server.timezone','Asia/Krasnoyarsk','synthetic')
+            on conflict(key) do update set value=excluded.value
+            """, ct);
         var incidents = new SystemStatusIncidents();
         var start = DateTimeOffset.UtcNow.AddDays(-3);
         var minute = TimeSpan.FromMinutes(1);
         var health = JsonNode.Parse("""
             {"items":[{"id":"00000000-0000-0000-0000-000000000001","name":"dc.example.test",
-              "connection":"offline","last_seen":"2026-12-17T01:15:00Z"}]}
+              "connection":"offline","last_seen":"2026-12-23T23:03:00Z"}]}
             """)!.AsObject();
         var failure = SystemStatusNotifications.AgentIncidents([], health)!;
         async Task<int> Publish(JsonArray problems, DateTimeOffset at)
@@ -470,9 +474,41 @@ public sealed class ProblemNotificationPostgresTests(ITestOutputHelper output)
         Assert.All(visible["items"]!.AsArray(), item =>
         {
             Assert.Contains("dc.example.test", item!["problem_title"]!.ToString());
-            Assert.Contains("17.12 01:15 UTC", item["problem_title"]!.ToString());
+            Assert.Contains("24.12 06:03", item["problem_title"]!.ToString());
+            Assert.DoesNotContain("UTC", item["problem_title"]!.ToString());
             Assert.Null(item["system_status"]);
         });
+
+        await PostCollectionPostgres.Sql(db, "update notification_channels set enabled=true where kind='webhook'", ct);
+        await using var delivery = new NotificationDatabase(fixture.Dsn("sli_notification_login"));
+        await using var worker = await delivery.OpenAsync(ct);
+        NotificationJob job;
+        await using (var claim = new NpgsqlCommand(NotificationDeliveryWorker.ClaimSql, worker))
+        await using (var row = await claim.ExecuteReaderAsync(ct))
+        {
+            Assert.True(await row.ReadAsync(ct));
+            job = new(row.GetGuid(0), row.GetGuid(1), row.GetInt64(2), row.GetString(3), row.GetGuid(4),
+                row.GetInt64(5), row.GetInt32(6), row.GetGuid(7), row.GetDateTime(8), "high", "live", 0)
+                { Channel = "webhook", RuleStage = "initial" };
+        }
+        foreach (string language in new[] { "en", "ru" })
+        {
+            await using var preference = new NpgsqlCommand("""
+                insert into user_interface_languages(user_id,language) values(1,$1)
+                on conflict(user_id) do update set language=excluded.language
+                """, db);
+            preference.Parameters.AddWithValue(language);
+            await preference.ExecuteNonQueryAsync(ct);
+            await using var tx = await worker.BeginTransactionAsync(ct);
+            string? title = null;
+            var outcome = await OutboundDelivery.DispatchAsync(worker, tx, job, ProblemLifecycleTests.Access("security.queue"), ct,
+                (_, _) => new JsonObject { ["base_url"] = "https://example.test" },
+                send: (problem, _, _, _, _) => { title = problem.Title; return Task.FromResult("accepted"); });
+            Assert.Equal("accepted", outcome.State);
+            Assert.Contains("24.12 06:03", title);
+            Assert.DoesNotContain("UTC", title);
+            await tx.CommitAsync(ct);
+        }
     }
 
     [Fact]

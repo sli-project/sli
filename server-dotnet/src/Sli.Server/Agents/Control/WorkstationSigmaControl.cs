@@ -74,7 +74,7 @@ internal static class WorkstationSigmaControl
             : controls["state"]?.ToString() != "active" ? "paused"
             : agent["applied_policy_revision"]?.GetValue<long>() != revision || agent["applied_collection_state"]?.ToString() != "active" ? "pending"
             : !DateTimeOffset.TryParse(agent["last_seen"]?.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var seen)
-                || seen > now || now - seen > TimeSpan.FromSeconds(age) ? "offline"
+                || !InstallationSetup.SetupCollectionHealth.InContact(now, seen, age) ? "offline"
             : rules == 0 ? "rules" : null;
         return new(id, source, revision, scope.ServerId, scope.DomainId, binding, blocker, rules);
     }

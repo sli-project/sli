@@ -50,7 +50,12 @@ internal sealed class EntityStateHostedService(EntityStateRunner runner,EntitySt
         try {ExitCode=await runner(options,value=>streams.Output.WriteLine(CanonicalJson.Serialize(value,ensureAscii:false)),stoppingToken);}
         catch(OperationCanceledException) when(stoppingToken.IsCancellationRequested){ExitCode=0;}
         catch(InvalidOperationException e) when(e.Message=="server_configuration_invalid") {await streams.Error.WriteLineAsync("server_configuration_invalid");}
-        catch(Exception) {await streams.Error.WriteLineAsync("entity_state_worker_unavailable");}
+        catch(Exception e)
+        {
+            await streams.Error.WriteLineAsync("entity_state_worker_unavailable");
+            var detail = e is Npgsql.PostgresException pg ? $" {pg.SqlState} {pg.Routine}" : "";
+            await streams.Error.WriteLineAsync(e.GetType().Name + detail);
+        }
         finally {lifetime.StopApplication();}
     }
 }

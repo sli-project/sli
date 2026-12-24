@@ -4,6 +4,7 @@ using Npgsql;
 using NpgsqlTypes;
 using Sli.Server.Access;
 using Sli.Server.Access.Administration;
+using Sli.Server.Agents.SnapshotPublication;
 using Sli.Server.Auth;
 using Sli.Server.Infrastructure;
 using Sli.Server.Problems;
@@ -476,6 +477,13 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         finally { await Execute(db, null, "select pg_advisory_unlock(hashtext('sli_smtp_setup'))", CancellationToken.None); }
     }
 
+    private static TimeZoneInfo? StatusZone(JsonObject row)
+    {
+        var zone = row["server_zone"]?.ToString();
+        row.Remove("server_zone");
+        return zone is null ? null : AdSnapshotSchedule.FindIanaZone(zone);
+    }
+
     public async Task<JsonObject> WorkspaceAsync(Principal actor, NotificationWorkspaceQuery query, ProblemAccess? problems, bool configure, string language, CancellationToken ct)
     {
         await using var db = await database.OpenAsync(ct);
@@ -509,7 +517,7 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         fields += $",to_jsonb({source})->>'rule_name' as rule_name,to_jsonb({source})->>'rule_stage' as rule_stage";
         fields += $",exists(select 1 from notification_subscriptions s where s.id=(to_jsonb({source})->>'rule_id')::uuid) as migrated";
         fields += $",(select a.finished_at from notification_attempts a where a.job_id={source}.id and a.state not in ('cancelled','dry_run') order by a.attempt desc limit 1) as last_attempt_at";
-        if (query.ShowSystemStatus) fields += $",to_jsonb({source})->'system_status' as system_status";
+        if (query.ShowSystemStatus) fields += $",to_jsonb({source})->'system_status' as system_status,(select value from public.platform_settings where key='server.timezone') as server_zone";
         string pageSql = "select " + fields + "," + finding + " as finding_id from notification_outbox where " + where + before;
         if (query.Collapse || query.GroupId is not null)
         {
@@ -547,9 +555,10 @@ public sealed partial class NotificationAdministrationRepository(IPostgresConnec
         bool more = items.Count > 100; if (more) items.RemoveAt(100);
         foreach (var item in items.OfType<JsonObject>())
         {
+            var zone = StatusZone(item);
             if (item["system_status"] is JsonObject status)
             {
-                try { item["problem_title"] = NotificationMessage.SystemHeadline(status, language); }
+                try { item["problem_title"] = NotificationMessage.SystemHeadline(status, language, zone); }
                 catch (Exception error) when (error is FormatException or JsonException or InvalidOperationException)
                 {
                     // An unrecognized historical payload keeps its rule label.
