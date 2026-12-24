@@ -383,6 +383,8 @@ public sealed class NativeFileAuditApi : IFileAuditApi
             uint status = SetSecurityInfo(Handle,1,8,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,bytes);
             if (status != 0) throw new FileAuditNativeReadException("file_audit_sacl_write_failed", status);
         }
+        public long? LastWriteTime => GetFileInformationByHandle(Handle,out var info)
+            ? ((long)info.WriteHigh << 32) | info.WriteLow : null;
         public IEnumerable<string> Children() => ChildNames(_path);
         public bool InheritedFrom(string previous,string applied)
         {
