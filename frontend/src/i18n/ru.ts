@@ -1078,6 +1078,7 @@ export const ru = {
   "security.problems.presentation.t109.dc-sacl-changed.rule": "Изменение SACL объекта (4907)",
   "security.problems.presentation.t109.dc-sacl-changed.title": "Изменён аудит объекта",
   "security.problems.presentation.t109.dc-sacl-changed.what": "Изменён список аудита SACL. Объект — {target}. Контроллер — {source}.",
+  "security.problems.presentation.t109.dc-sacl-changed.what_many": "Изменён список аудита SACL у нескольких объектов: {count}. Первый: {target}. Контроллер — {source}.",
   "security.problems.presentation.t109.dc-sacl-changed.why": "После изменения часть обращений может не попадать в журнал.",
   "security.problems.presentation.t109.dc-sacl-changed.next": "Сравните прежний и новый списки аудита объекта.",
   "security.problems.presentation.t109.dc-user-audit-changed.rule": "Изменение аудита пользователя (4912)",
