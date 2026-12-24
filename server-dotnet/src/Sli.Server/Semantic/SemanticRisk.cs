@@ -199,15 +199,7 @@ internal sealed partial class SemanticProduction
                         throw new InvalidOperationException("dc_catalog_host_not_eligible");
                 }
                 if (policy.Source == "canonical_action" && policy.Selector == "audit.policy.changed"
-                    && (await session.QueryAsync("""
-                        select to_regprocedure('public.sli_audit_apply421(bigint,timestamptz)') is not null as available
-                        """, ct)).Single().Flag("available")
-                    && (await session.QueryAsync("""
-                        select count(*)>0 and bool_and(event.semantic_type='audit.policy.changed'
-                            and public.sli_audit_apply421(event.source_event_id,event.occurred_at_utc) is not null) as maintenance
-                        from public.canonical_action_evidence link join public.normalized_events event using(normalized_event_id)
-                        where link.canonical_action_id=$1
-                        """, ct, Guid.Parse(sourceId))).Single().Flag("maintenance"))
+                    && await SkipAuditChange(session, Guid.Parse(sourceId), ct))
                 {
                     await Complete(session, "semantic_risk_evaluation_jobs", "evaluation_status", job, ct);
                     await tx.CommitAsync(ct);
@@ -242,6 +234,20 @@ internal sealed partial class SemanticProduction
     {
         if (mode is not ("test" or "shadow")) throw new InvalidOperationException("semantic_development_scope_required");
     }
+    private static async Task<bool> SkipAuditChange(ISemanticSession session, Guid action, CancellationToken ct)
+    {
+        bool available = (await session.QueryAsync("""
+            select to_regprocedure('public.audit_removed723(bigint,timestamptz)') is not null as available
+            """, ct)).Single().Flag("available");
+        string removed = available ? "or public.audit_removed723(event.source_event_id,event.occurred_at_utc)" : "";
+        return (await session.QueryAsync($"""
+            select count(*)>0 and bool_and(event.semantic_type='audit.policy.changed'
+                and (public.sli_audit_apply421(event.source_event_id,event.occurred_at_utc) is not null {removed})) as maintenance
+            from public.canonical_action_evidence link join public.normalized_events event using(normalized_event_id)
+            where link.canonical_action_id=$1
+            """, ct, action)).Single().Flag("maintenance");
+    }
+
     internal static async Task<int> EnqueueRiskSource(ISemanticSession session, string kind, string id, CancellationToken ct, bool development = false)
     {
         string sql = kind switch

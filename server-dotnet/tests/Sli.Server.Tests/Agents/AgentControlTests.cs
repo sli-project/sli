@@ -32,10 +32,13 @@ public sealed class AgentControlTests
         // Source _owner uses owner OR access.manage, with only coarse viewer:
         // a viewer granted access.manage is authorized without an invented admin gate.
         var list = await f.Send(client, "GET", Agents + "?ignored=value", cookie: f.ManagerCookie); Assert.Equal(HttpStatusCode.OK, list.Status);
-        Assert.Contains(list.Body.GetProperty("items").EnumerateArray(), a => a.GetProperty("id").GetGuid() == f.Agent);
+        var listedAgent = Assert.Single(list.Body.GetProperty("items").EnumerateArray(), a => a.GetProperty("id").GetGuid() == f.Agent);
+        Assert.True(DateTimeOffset.TryParse(listedAgent.GetProperty("checked_at_utc").GetString(), out var listChecked) && listChecked.Offset == TimeSpan.Zero);
         Assert.DoesNotContain(list.Body.GetProperty("items").EnumerateArray(), a => a.GetProperty("id").GetGuid() == f.ExpiredAgent || a.GetProperty("id").GetGuid() == f.RetiredAgent);
         var detail = await f.Send(client, "GET", Agents + "?agent_id=&agent_id=" + f.Agent + "&agent_id=invalid", cookie: f.AdminCookie);
         Assert.Equal(HttpStatusCode.OK, detail.Status); var agent = Assert.Single(detail.Body.GetProperty("items").EnumerateArray());
+        Assert.True(DateTimeOffset.TryParse(agent.GetProperty("checked_at_utc").GetString(), out var detailChecked) && detailChecked.Offset == TimeSpan.Zero);
+        Assert.True(detailChecked >= listChecked);
         Assert.Equal("owned-control.example", agent.GetProperty("host_name").GetString()); Assert.Equal("agent_reported", agent.GetProperty("host_name_source").GetString());
         Assert.True(agent.TryGetProperty("eventlog_diagnostics", out _)); Assert.False(agent.GetProperty("rights_probe").TryGetProperty("eventlog_diagnostics", out _));
         Assert.Equal(2, agent.GetProperty("certificates").GetArrayLength()); Assert.Equal("unconfigured", agent.GetProperty("password_detection_domain").GetProperty("status").GetString());
