@@ -11,6 +11,9 @@ public static class WorkstationDefender
 {
     public const string FirewallHeader = "X-SLI-Workstation-Firewall-State";
     public const string FirewallOffer = "firewall_state_v1";
+    public const string FirewallReportHeader = "X-SLI-Workstation-Firewall-Report";
+    public const string FirewallRequest = "workstation_firewall_requested";
+    public const string FirewallState = "workstation_firewall";
     public sealed record Firewall(bool? Domain = null, bool? Private = null, bool? Public = null,
         bool? ServiceRunning = null, bool? ThirdParty = null, int? ActiveProfiles = null)
     {

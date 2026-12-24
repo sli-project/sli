@@ -279,6 +279,12 @@ public sealed class NativeFileAuditApi : IFileAuditApi
         finally { LsaClose(policy); }
     }
 
+    // Only pass normalized local paths after validating the scope and pinning ancestors.
+    private static string ExtendedPath(string path) => @"\\?\" + path;
+
+    internal static IEnumerable<string> ChildNames(string pinnedPath) =>
+        Directory.EnumerateFileSystemEntries(ExtendedPath(pinnedPath)).Select(p => Path.GetFileName(p));
+
     private sealed class PinnedPath : IDisposable
     {
         public List<SafeFileHandle> Handles { get; } = [];
@@ -297,7 +303,7 @@ public sealed class NativeFileAuditApi : IFileAuditApi
                 foreach (var component in components)
                 {
                     var access=component == path && !attributesOnly ? 0x03000000u : 0x80u;
-                    var handle=CreateFile(component,access,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+                    var handle=CreateFile(ExtendedPath(component),access,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
                     if (handle.IsInvalid)
                     {
                         var error=Marshal.GetLastPInvokeError(); handle.Dispose();
@@ -357,7 +363,7 @@ public sealed class NativeFileAuditApi : IFileAuditApi
             if ((current.ControlFlags&ControlFlags.SystemAclProtected) != (proposed.ControlFlags&ControlFlags.SystemAclProtected)) throw new AgentException("file_audit_sacl_plan_failed");
             current.SystemAcl=proposed.SystemAcl; current.SetFlags(current.ControlFlags|ControlFlags.SystemAclPresent);
             var parentPath=Path.GetDirectoryName(_path) ?? _path;
-            uint status = GetNamedSecurityInfo(parentPath,1,8,out _,out _,out _,out _,out var parentSd);
+            uint status = GetNamedSecurityInfo(ExtendedPath(parentPath),1,8,out _,out _,out _,out _,out var parentSd);
             if (status != 0) throw new FileAuditNativeReadException("file_audit_sacl_plan_failed", status);
             byte[] parent;
             try { var size=GetSecurityDescriptorLength(parentSd); if (size is < 20 or > 1048576) throw new AgentException("file_audit_sacl_plan_failed"); parent=new byte[size]; Marshal.Copy(parentSd,parent,0,(int)size); }
@@ -377,7 +383,7 @@ public sealed class NativeFileAuditApi : IFileAuditApi
             uint status = SetSecurityInfo(Handle,1,8,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,bytes);
             if (status != 0) throw new FileAuditNativeReadException("file_audit_sacl_write_failed", status);
         }
-        public IEnumerable<string> Children() => Directory.EnumerateFileSystemEntries(_path).Select(p => Path.GetFileName(p));
+        public IEnumerable<string> Children() => ChildNames(_path);
         public bool InheritedFrom(string previous,string applied)
         {
             static CommonAce[] Aces(string s) { var a=string.IsNullOrEmpty(s) ? null : new RawSecurityDescriptor(s).SystemAcl; return a is null ? [] : Enumerable.Range(0,a.Count).Select(i => a[i]).OfType<CommonAce>().ToArray(); }
