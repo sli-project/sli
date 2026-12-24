@@ -12,6 +12,10 @@ describe("delivery diagnostics", () => {
     expect(result.stale).toBe(false); expect(result.items[0].sequence).toBe(item.sequence);
     expect(result.items[0].observed_at_utc).toBe(item.observed_at_utc);
   });
+  it("marks missing server check time stale instead of using browser time", () => {
+    expect(deliveryView({ reported_at: new Date(now).toISOString(), items: [item] }, 60, undefined).stale).toBe(true);
+    expect(deliveryView({ reported_at: new Date(now).toISOString(), items: [item] }, 60, "invalid").stale).toBe(true);
+  });
   it("flags old, missing and future server report timestamps", () => {
     for (const reported_at of ["invalid", new Date(now - 3600000).toISOString(), new Date(now + 3600000).toISOString()]) {
       expect(deliveryView({ reported_at, items: [item] }, 60, now).stale).toBe(true);

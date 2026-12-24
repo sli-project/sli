@@ -325,12 +325,22 @@ describe("AppShell", () => {
     expect(within(nav).getAllByRole("link").filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.getAttribute("href"))).toEqual([path.startsWith("/admin/plugins/") ? path : "/settings"]);
   });
 
-  it.each(["en", "ru"] as const)("offers a way back to Problems on an unknown admin page (%s)", async locale => {
+  it.each((["en", "ru"] as const).flatMap((locale) => (["/admin/updates", "/admin/zzz", "/zzz", "/zzz/extra"] as const).map((path) => [locale, path] as const)))("offers a way back to Problems on an unknown page (%s, %s)", async (locale, path) => {
     setLocaleQuiet(locale);
-    await renderShell("/admin/updates");
+    await renderShell(path);
     const main = within(screen.getByRole("main"));
-    expect(main.getByRole("heading", { name: locale === "ru" ? "404 · Страница не найдена" : "404 · Page not found" })).toBeTruthy();
+    expect(main.getByRole("heading", { name: locale === "ru" ? "Страница не найдена" : "Page not found" })).toBeTruthy();
     expect(main.getByRole("link", { name: locale === "ru" ? "Проблемы" : "Problems" }).getAttribute("href")).toBe("/");
+    expect(screen.getByRole("navigation", { name: locale === "ru" ? "Разделы" : "Sections" })).toBeTruthy();
+  });
+
+  it.each(["/reports", "/admin/status"] as const)("keeps %s on its own page instead of the unknown page", async (path) => {
+    state.access = adminAccess;
+    await renderShell(path);
+    const main = within(screen.getByRole("main"));
+    expect(main.queryByRole("heading", { name: "Страница не найдена" })).toBeNull();
+    expect(main.queryByRole("heading", { name: "Page not found" })).toBeNull();
+    expect(main.getByRole("heading", { name: path === "/reports" ? "Главная страница" : "Состояние системы" })).toBeTruthy();
   });
 
   it.each([...placeholderPages, ["/admin/status"], ["/plugins"]])("keeps a direct visit to %s denied without admin grants", async (path) => {
@@ -515,6 +525,24 @@ describe("AppShell", () => {
     expect(header.queryByRole("status")).toBeNull();
     expect(header.queryByRole("button", { name: /fixture-host/ })).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("computes header agent age from setup checked_at_utc rather than browser clock", async () => {
+    state.access = adminAccess;
+    for (const skew of [-600_000, 600_000]) {
+      cleanup();
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-13T00:05:00Z") + skew);
+      vi.mocked(api.setupStatus).mockResolvedValueOnce({ api_version: "v1", read_only: true,
+        generated_at_utc: "2026-10-13T00:05:00Z", steps: [], sources: [], domains: [], domain_controllers: [],
+        domain_controller_source: null, report_domain: null, collection: null,
+        agent_collection: { state: "current", checked_at_utc: "2026-10-13T00:05:00Z",
+          items: [{ ...fixtureAgent, connection: "online", last_seen: "2026-10-13T00:02:00Z" }], active_agents: 1, current_agents: 1 },
+      });
+      await renderShell();
+      const header = within(screen.getByRole("banner"));
+      const pill = await header.findByRole("button", { name: "Агенты 1/1" });
+      expect(pill.textContent).toContain("3 мин");
+    }
   });
 
   it("exposes the search icon as a visible keyboard submit action", async () => {

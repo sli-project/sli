@@ -29,10 +29,10 @@ public static class NotificationAdministrationEndpoints
     {
         routes.MapGet(Channels, HandleAsync); routes.MapGet(Channels + "/workspace", HandleAsync);
         routes.MapPost(Channels + "/{kind}", HandleAsync);
-        foreach (var action in new[] { "status", "save" }) routes.MapPost(Channels + "/smtp/setup/" + action, HandleAsync);
+        foreach (var action in new[] { "status", "save", "test" }) routes.MapPost(Channels + "/smtp/setup/" + action, HandleAsync);
         foreach (var action in new[] { "status", "token", "proxy", "chats", "bind", "test" }) routes.MapPost(Channels + "/telegram/setup/" + action, HandleAsync);
         foreach (var kind in new[] { "syslog", "webhook" })
-            foreach (var action in new[] { "status", "save" }) routes.MapPost($"{Channels}/{kind}/setup/{action}", HandleAsync);
+            foreach (var action in new[] { "status", "save", "test" }) routes.MapPost($"{Channels}/{kind}/setup/{action}", HandleAsync);
         routes.MapGet(Subscriptions, HandleAsync); routes.MapPost(Subscriptions, HandleAsync);
         routes.MapGet(Rules, HandleAsync);
         routes.MapPost(Rules, HandleAsync);
@@ -41,7 +41,6 @@ public static class NotificationAdministrationEndpoints
         routes.MapPost(Rules + "/templates/preview", HandleAsync);
         foreach (string action in new[] { "/{id:guid}", "/{id:guid}/delete", "/preview", "/reorder" })
             routes.MapPost(Rules + action, HandleAsync);
-        routes.MapPost(Subscriptions + "/{id}/test", HandleAsync);
         // A malformed subscription UUID has the same 400 as the reference, while
         // schedules belongs to the separately registered report scheduling routes.
         routes.MapPost(Subscriptions + "/{id:regex(^(?!schedules$).+)}", HandleAsync);
@@ -126,11 +125,13 @@ public static class NotificationAdministrationEndpoints
                 bool outbound = path.StartsWith(Channels + "/syslog/setup/", StringComparison.Ordinal) ||
                     path.StartsWith(Channels + "/webhook/setup/", StringComparison.Ordinal);
                 bool setupRoute = outbound || path.StartsWith(Channels + "/smtp/setup/", StringComparison.Ordinal) || path.StartsWith(Channels + "/telegram/setup/", StringComparison.Ordinal);
-                if (setupRoute && (principal.Type != "session" || principal.Id <= 0) || !channel && !path.EndsWith("/test", StringComparison.Ordinal) && principal.Type != "session")
+                if (setupRoute && (principal.Type != "session" || principal.Id <= 0) || !channel && principal.Type != "session")
                     throw new NotificationException(denied, 403);
                 using var document = await AuthJsonBody.ReadAsync(context, ct);
                 var body = PythonJson.FromElement(document.RootElement)!.AsObject();
-                if (outbound) result = await OutboundSetup.AdminAsync(repository, services.GetRequiredService<INotificationSetupClient>(),
+                if (setupRoute && path.EndsWith("/test", StringComparison.Ordinal))
+                    result = await services.GetRequiredService<NotificationAdministration>().TestAsync(principal, path.Split('/')[^3], body, ct);
+                else if (outbound) result = await OutboundSetup.AdminAsync(repository, services.GetRequiredService<INotificationSetupClient>(),
                     principal, path.Split('/')[^3], path.Split('/')[^1], body, ct);
                 else if (path.StartsWith(Channels + "/smtp/setup/", StringComparison.Ordinal)) result = await services.GetRequiredService<NotificationAdministration>().SmtpAsync(principal, path.Split('/')[^1], body, ct);
                 else if (path.StartsWith(Channels + "/telegram/setup/", StringComparison.Ordinal)) result = await services.GetRequiredService<NotificationAdministration>().TelegramAsync(principal, path.Split('/')[^1], body, ct);
@@ -138,11 +139,6 @@ public static class NotificationAdministrationEndpoints
                 {
                     string kind = path[(Channels.Length + 1)..]; NotificationInput.Channel(kind, body);
                     result = new JsonObject { ["item"] = await repository.UpdateChannelAsync(principal, kind, body, ct) };
-                }
-                else if (path.EndsWith("/test", StringComparison.Ordinal))
-                {
-                    string id = path[(Subscriptions.Length + 1)..^5]; NotificationInput.Id(id); NotificationInput.Keys(body, "problem_id");
-                    result = new JsonObject { ["item"] = await repository.EnqueueAsync(principal, id, NotificationInput.Id(NotificationInput.Text(body, "problem_id")), ct) };
                 }
                 else
                 {

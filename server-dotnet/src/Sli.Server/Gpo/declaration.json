@@ -5,6 +5,16 @@
       "system\\currentcontrolset\\control\\lsa\\scenoapplylegacyauditpolicy": ["reports.gpo.registry.use_audit_subcategories", "flag"],
       "software\\microsoft\\windows\\currentversion\\policies\\system\\inactivitytimeoutsecs": ["reports.gpo.registry.inactivity_timeout", "seconds", "reports.gpo.registry.inactivity_timeout_description"],
       "software\\policies\\microsoft\\windowsfirewall\\domainprofile\\enablefirewall": ["reports.gpo.registry.domain_firewall", "flag"],
+      "software\\policies\\microsoft\\windowsfirewall\\privateprofile\\enablefirewall": ["reports.gpo.registry.private_firewall", "flag"],
+      "software\\policies\\microsoft\\windowsfirewall\\publicprofile\\enablefirewall": ["reports.gpo.registry.public_firewall", "flag"],
+      "system\\currentcontrolset\\services\\ntds\\parameters\\ldapserverintegrity": ["reports.gpo.registry.ldap_server_integrity", "ldap_server"],
+      "system\\currentcontrolset\\services\\ldap\\ldapclientintegrity": ["reports.gpo.registry.ldap_client_integrity", "ldap_client"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\requiresignorseal": ["reports.gpo.registry.require_sign_or_seal", "flag"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\sealsecurechannel": ["reports.gpo.registry.seal_secure_channel", "flag"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\signsecurechannel": ["reports.gpo.registry.sign_secure_channel", "flag"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\requirestrongkey": ["reports.gpo.registry.require_strong_key", "flag"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\disablepasswordchange": ["reports.gpo.registry.disable_password_change", "flag"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\maximumpasswordage": ["reports.gpo.registry.netlogon_max_password_age", "day"],
       "software\\policies\\microsoft\\windows nt\\terminal services\\fdenytsconnections": ["reports.gpo.registry.remote_desktop", "inverted"],
       "software\\policies\\microsoft\\windows\\personalization\\nolockscreencamera": ["reports.gpo.registry.lock_screen_camera", "flag"],
       "software\\policies\\microsoft\\windows\\windowsupdate\\au\\noautorebootwithloggedonusers": ["reports.gpo.registry.suppress_restart", "flag"],
@@ -15,25 +25,76 @@
       "system\\currentcontrolset\\services\\lanmanworkstation\\parameters\\requiresecuritysignature": ["reports.gpo.registry.client_sign_always", "flag"]
     },
     "account": {
-      "MinimumPasswordLength": ["reports.gpo.account.minimum_password_length", "characters"],
-      "MinimumPasswordAge": ["reports.gpo.account.minimum_password_age", "day"],
-      "MaximumPasswordAge": ["reports.gpo.account.maximum_password_age", "day"],
-      "PasswordHistorySize": ["reports.gpo.account.password_history", "passwords"],
-      "ClearTextPassword": ["reports.gpo.account.clear_text_password", "flag"],
-      "PasswordComplexity": ["reports.gpo.account.password_complexity", "flag"],
-      "LockoutBadCount": ["reports.gpo.account.account_lockout_threshold", "attempts"],
-      "LockoutDuration": ["reports.gpo.account.account_lockout_duration", "minute"],
-      "ResetLockoutCount": ["reports.gpo.account.reset_lockout_counter", "minute"]
+      "MinimumPasswordLength": [
+        "reports.gpo.account.minimum_password_length",
+        "characters"
+      ],
+      "MinimumPasswordAge": [
+        "reports.gpo.account.minimum_password_age",
+        "day"
+      ],
+      "MaximumPasswordAge": [
+        "reports.gpo.account.maximum_password_age",
+        "day"
+      ],
+      "PasswordHistorySize": [
+        "reports.gpo.account.password_history",
+        "passwords"
+      ],
+      "ClearTextPassword": [
+        "reports.gpo.account.clear_text_password",
+        "flag"
+      ],
+      "PasswordComplexity": [
+        "reports.gpo.account.password_complexity",
+        "flag"
+      ],
+      "LockoutBadCount": [
+        "reports.gpo.account.account_lockout_threshold",
+        "attempts"
+      ],
+      "LockoutDuration": [
+        "reports.gpo.account.account_lockout_duration",
+        "minute"
+      ],
+      "ResetLockoutCount": [
+        "reports.gpo.account.reset_lockout_counter",
+        "minute"
+      ]
     },
     "security": {
-      "forcelogoffwhenhourexpire": ["reports.gpo.security.logoff", "flag"],
-      "lsaanonymousnamelookup": ["reports.gpo.security.anonymous_lookup", "flag"],
-      "maxclockskew": ["reports.gpo.security.clock_skew", "minute"],
-      "maxrenewage": ["reports.gpo.security.renew_age", "day"],
-      "maxserviceage": ["reports.gpo.security.service_age", "minute"],
-      "maxticketage": ["reports.gpo.security.ticket_age", "hour"],
-      "ticketvalidateclient": ["reports.gpo.security.validate_client", "flag"],
-      "allowefs": ["reports.gpo.security.allow_efs", "flag"]
+      "forcelogoffwhenhourexpire": [
+        "reports.gpo.security.logoff",
+        "flag"
+      ],
+      "lsaanonymousnamelookup": [
+        "reports.gpo.security.anonymous_lookup",
+        "flag"
+      ],
+      "maxclockskew": [
+        "reports.gpo.security.clock_skew",
+        "minute"
+      ],
+      "maxrenewage": [
+        "reports.gpo.security.renew_age",
+        "day"
+      ],
+      "maxserviceage": [
+        "reports.gpo.security.service_age",
+        "minute"
+      ],
+      "maxticketage": [
+        "reports.gpo.security.ticket_age",
+        "hour"
+      ],
+      "ticketvalidateclient": [
+        "reports.gpo.security.validate_client",
+        "flag"
+      ],
+      "allowefs": [
+        "reports.gpo.security.allow_efs",
+        "flag"
+      ]
     },
     "certificate": {
       "purpose": "reports.gpo.security.certificate_purpose",
@@ -48,66 +109,246 @@
     }
   },
   "audit_subcategories": {
-    "9210": { "key": "security_state_change", "name": "Security State Change" },
-    "9211": { "key": "security_system_extension", "name": "Security System Extension" },
-    "9212": { "key": "system_integrity", "name": "System Integrity" },
-    "9213": { "key": "ipsec_driver", "name": "IPsec Driver" },
-    "9214": { "key": "other_system_events", "name": "Other System Events" },
-    "9215": { "key": "logon", "name": "Logon" },
-    "9216": { "key": "logoff", "name": "Logoff" },
-    "9217": { "key": "account_lockout", "name": "Account Lockout" },
-    "9218": { "key": "ipsec_main_mode", "name": "IPsec Main Mode" },
-    "9219": { "key": "ipsec_quick_mode", "name": "IPsec Quick Mode" },
-    "921a": { "key": "ipsec_extended_mode", "name": "IPsec Extended Mode" },
-    "921b": { "key": "special_logon", "name": "Special Logon" },
-    "921c": { "key": "other_logon", "name": "Other Logon/Logoff Events" },
-    "921d": { "key": "file_system", "name": "File System" },
-    "921e": { "key": "registry", "name": "Registry" },
-    "921f": { "key": "kernel_object", "name": "Kernel Object" },
-    "9220": { "key": "sam", "name": "Security Accounts Manager" },
-    "9221": { "key": "certification_services", "name": "Certification Services" },
-    "9222": { "key": "application_generated", "name": "Application Generated" },
-    "9223": { "key": "handle_manipulation", "name": "Handle Manipulation" },
-    "9224": { "key": "file_share", "name": "File Share" },
-    "9225": { "key": "filtering_platform_packet_drop", "name": "Filtering Platform Packet Drop" },
-    "9226": { "key": "filtering_platform_connection", "name": "Filtering Platform Connection" },
-    "9227": { "key": "other_object_access", "name": "Other Object Access Events" },
-    "9228": { "key": "sensitive_privilege_use", "name": "Sensitive Privilege Use" },
-    "9229": { "key": "non_sensitive_privilege_use", "name": "Non Sensitive Privilege Use" },
-    "922a": { "key": "other_privilege_use", "name": "Other Privilege Use Events" },
-    "922b": { "key": "process_creation", "name": "Process Creation" },
-    "922c": { "key": "process_termination", "name": "Process Termination" },
-    "922d": { "key": "dpapi_activity", "name": "DPAPI Activity" },
-    "922e": { "key": "rpc_events", "name": "RPC Events" },
-    "922f": { "key": "audit_policy_change", "name": "Audit Policy Change" },
-    "9230": { "key": "authentication_policy_change", "name": "Authentication Policy Change" },
-    "9231": { "key": "authorization_policy_change", "name": "Authorization Policy Change" },
-    "9232": { "key": "firewall_policy_change", "name": "Firewall Rule Policy Change" },
-    "9233": { "key": "filtering_platform_policy_change", "name": "Filtering Platform Policy Change" },
-    "9234": { "key": "other_policy_change", "name": "Other Policy Change Events" },
-    "9235": { "key": "user_account_management", "name": "User Account Management" },
-    "9236": { "key": "computer_account_management", "name": "Computer Account Management" },
-    "9237": { "key": "security_group_management", "name": "Security Group Management" },
-    "9238": { "key": "distribution_group_management", "name": "Distribution Group Management" },
-    "9239": { "key": "application_group_management", "name": "Application Group Management" },
-    "923a": { "key": "other_account_management", "name": "Other Account Management Events" },
-    "923b": { "key": "directory_service_access", "name": "Directory Service Access" },
-    "923c": { "key": "directory_service_changes", "name": "Directory Service Changes" },
-    "923d": { "key": "directory_service_replication", "name": "Directory Service Replication" },
-    "923e": { "key": "detailed_directory_service_replication", "name": "Detailed Directory Service Replication" },
-    "923f": { "key": "credential_validation", "name": "Credential Validation" },
-    "9240": { "key": "kerberos_service_ticket_operations", "name": "Kerberos Service Ticket Operations" },
-    "9241": { "key": "other_account_logon_events", "name": "Other Account Logon Events" },
-    "9242": { "key": "kerberos_authentication_service", "name": "Kerberos Authentication Service" },
-    "9243": { "key": "network_policy_server", "name": "Network Policy Server" },
-    "9244": { "key": "detailed_file_share", "name": "Detailed File Share" },
-    "9245": { "key": "removable_storage", "name": "Removable Storage" },
-    "9246": { "key": "central_policy_staging", "name": "Central Policy Staging" },
-    "9247": { "key": "user_device_claims", "name": "User / Device Claims" },
-    "9248": { "key": "pnp_activity", "name": "PnP Activity" },
-    "9249": { "key": "group_membership", "name": "Group Membership" },
-    "924a": { "key": "token_right_adjusted", "name": "Token Right Adjusted Events" },
-    "924b": { "key": "access_rights", "name": "Access Rights" }
+    "9210": {
+      "key": "security_state_change",
+      "name": "Security State Change"
+    },
+    "9211": {
+      "key": "security_system_extension",
+      "name": "Security System Extension"
+    },
+    "9212": {
+      "key": "system_integrity",
+      "name": "System Integrity"
+    },
+    "9213": {
+      "key": "ipsec_driver",
+      "name": "IPsec Driver"
+    },
+    "9214": {
+      "key": "other_system_events",
+      "name": "Other System Events"
+    },
+    "9215": {
+      "key": "logon",
+      "name": "Logon"
+    },
+    "9216": {
+      "key": "logoff",
+      "name": "Logoff"
+    },
+    "9217": {
+      "key": "account_lockout",
+      "name": "Account Lockout"
+    },
+    "9218": {
+      "key": "ipsec_main_mode",
+      "name": "IPsec Main Mode"
+    },
+    "9219": {
+      "key": "ipsec_quick_mode",
+      "name": "IPsec Quick Mode"
+    },
+    "921a": {
+      "key": "ipsec_extended_mode",
+      "name": "IPsec Extended Mode"
+    },
+    "921b": {
+      "key": "special_logon",
+      "name": "Special Logon"
+    },
+    "921c": {
+      "key": "other_logon",
+      "name": "Other Logon/Logoff Events"
+    },
+    "921d": {
+      "key": "file_system",
+      "name": "File System"
+    },
+    "921e": {
+      "key": "registry",
+      "name": "Registry"
+    },
+    "921f": {
+      "key": "kernel_object",
+      "name": "Kernel Object"
+    },
+    "9220": {
+      "key": "sam",
+      "name": "Security Accounts Manager"
+    },
+    "9221": {
+      "key": "certification_services",
+      "name": "Certification Services"
+    },
+    "9222": {
+      "key": "application_generated",
+      "name": "Application Generated"
+    },
+    "9223": {
+      "key": "handle_manipulation",
+      "name": "Handle Manipulation"
+    },
+    "9224": {
+      "key": "file_share",
+      "name": "File Share"
+    },
+    "9225": {
+      "key": "filtering_platform_packet_drop",
+      "name": "Filtering Platform Packet Drop"
+    },
+    "9226": {
+      "key": "filtering_platform_connection",
+      "name": "Filtering Platform Connection"
+    },
+    "9227": {
+      "key": "other_object_access",
+      "name": "Other Object Access Events"
+    },
+    "9228": {
+      "key": "sensitive_privilege_use",
+      "name": "Sensitive Privilege Use"
+    },
+    "9229": {
+      "key": "non_sensitive_privilege_use",
+      "name": "Non Sensitive Privilege Use"
+    },
+    "922a": {
+      "key": "other_privilege_use",
+      "name": "Other Privilege Use Events"
+    },
+    "922b": {
+      "key": "process_creation",
+      "name": "Process Creation"
+    },
+    "922c": {
+      "key": "process_termination",
+      "name": "Process Termination"
+    },
+    "922d": {
+      "key": "dpapi_activity",
+      "name": "DPAPI Activity"
+    },
+    "922e": {
+      "key": "rpc_events",
+      "name": "RPC Events"
+    },
+    "922f": {
+      "key": "audit_policy_change",
+      "name": "Audit Policy Change"
+    },
+    "9230": {
+      "key": "authentication_policy_change",
+      "name": "Authentication Policy Change"
+    },
+    "9231": {
+      "key": "authorization_policy_change",
+      "name": "Authorization Policy Change"
+    },
+    "9232": {
+      "key": "firewall_policy_change",
+      "name": "Firewall Rule Policy Change"
+    },
+    "9233": {
+      "key": "filtering_platform_policy_change",
+      "name": "Filtering Platform Policy Change"
+    },
+    "9234": {
+      "key": "other_policy_change",
+      "name": "Other Policy Change Events"
+    },
+    "9235": {
+      "key": "user_account_management",
+      "name": "User Account Management"
+    },
+    "9236": {
+      "key": "computer_account_management",
+      "name": "Computer Account Management"
+    },
+    "9237": {
+      "key": "security_group_management",
+      "name": "Security Group Management"
+    },
+    "9238": {
+      "key": "distribution_group_management",
+      "name": "Distribution Group Management"
+    },
+    "9239": {
+      "key": "application_group_management",
+      "name": "Application Group Management"
+    },
+    "923a": {
+      "key": "other_account_management",
+      "name": "Other Account Management Events"
+    },
+    "923b": {
+      "key": "directory_service_access",
+      "name": "Directory Service Access"
+    },
+    "923c": {
+      "key": "directory_service_changes",
+      "name": "Directory Service Changes"
+    },
+    "923d": {
+      "key": "directory_service_replication",
+      "name": "Directory Service Replication"
+    },
+    "923e": {
+      "key": "detailed_directory_service_replication",
+      "name": "Detailed Directory Service Replication"
+    },
+    "923f": {
+      "key": "credential_validation",
+      "name": "Credential Validation"
+    },
+    "9240": {
+      "key": "kerberos_service_ticket_operations",
+      "name": "Kerberos Service Ticket Operations"
+    },
+    "9241": {
+      "key": "other_account_logon_events",
+      "name": "Other Account Logon Events"
+    },
+    "9242": {
+      "key": "kerberos_authentication_service",
+      "name": "Kerberos Authentication Service"
+    },
+    "9243": {
+      "key": "network_policy_server",
+      "name": "Network Policy Server"
+    },
+    "9244": {
+      "key": "detailed_file_share",
+      "name": "Detailed File Share"
+    },
+    "9245": {
+      "key": "removable_storage",
+      "name": "Removable Storage"
+    },
+    "9246": {
+      "key": "central_policy_staging",
+      "name": "Central Policy Staging"
+    },
+    "9247": {
+      "key": "user_device_claims",
+      "name": "User / Device Claims"
+    },
+    "9248": {
+      "key": "pnp_activity",
+      "name": "PnP Activity"
+    },
+    "9249": {
+      "key": "group_membership",
+      "name": "Group Membership"
+    },
+    "924a": {
+      "key": "token_right_adjusted",
+      "name": "Token Right Adjusted Events"
+    },
+    "924b": {
+      "key": "access_rights",
+      "name": "Access Rights"
+    }
   },
   "declaration": {
     "key": "ad.gpo.v2",
@@ -236,7 +477,8 @@
         "label": "Политика",
         "kind": "text",
         "path": "display_name",
-        "sortable": true
+        "sortable": true,
+        "label_en": "Name"
       },
       {
         "key": "status",
@@ -248,25 +490,30 @@
           "AllSettingsDisabled": "Отключена полностью",
           "UserSettingsDisabled": "Пользовательская часть отключена",
           "ComputerSettingsDisabled": "Компьютерная часть отключена"
-        }
+        },
+        "label_en": "Status",
+        "labels_en": {}
       },
       {
         "key": "reasons",
         "label": "Требует внимания",
         "kind": "text",
-        "path": "reason_titles"
+        "path": "reason_titles",
+        "label_en": "Attention"
       },
       {
         "key": "unverified",
         "label": "Непроверенные сведения",
         "kind": "text",
-        "path": "unverified_titles"
+        "path": "unverified_titles",
+        "label_en": "Unverified details"
       },
       {
         "key": "assignment",
         "label": "Вопросы назначения",
         "kind": "text",
-        "path": "assignment_titles"
+        "path": "assignment_titles",
+        "label_en": "Assignment issues"
       },
       {
         "key": "priority",
@@ -278,62 +525,71 @@
           "medium": "Проверить сведения",
           "low": "Уточнить назначение",
           "none": "Нет оснований проверки"
-        }
+        },
+        "label_en": "Review priority"
       },
       {
         "key": "next_step",
         "label": "Следующий шаг",
         "kind": "text",
-        "path": "next_step"
+        "path": "next_step",
+        "label_en": "Next step"
       },
       {
         "key": "links",
         "label": "Связей",
         "kind": "number",
         "path": "link_count",
-        "sortable": true
+        "sortable": true,
+        "label_en": "Links"
       },
       {
         "key": "settings",
         "label": "Настроек",
         "kind": "number",
         "path": "setting_count",
-        "sortable": true
+        "sortable": true,
+        "label_en": "Settings"
       },
       {
         "key": "modified",
         "label": "Изменена",
         "kind": "datetime",
         "path": "modification_time",
-        "sortable": true
+        "sortable": true,
+        "label_en": "Modified"
       },
       {
         "key": "owner",
         "label": "Владелец",
         "kind": "text",
         "path": "owner",
-        "hidden_by_default": true
+        "hidden_by_default": true,
+        "label_en": "Owner"
       },
       {
         "key": "permissions",
         "label": "Прав",
         "kind": "number",
         "path": "permission_count",
-        "hidden_by_default": true
+        "hidden_by_default": true,
+        "label_en": "Permissions"
       },
       {
         "key": "created",
         "label": "Создана",
         "kind": "datetime",
         "path": "creation_time",
-        "hidden_by_default": true
+        "hidden_by_default": true,
+        "label_en": "Created"
       },
       {
         "key": "guid",
         "label": "GUID",
         "kind": "code",
         "path": "guid",
-        "hidden_by_default": true
+        "hidden_by_default": true,
+        "label_en": "GUID"
       }
     ],
     "views": [
@@ -355,13 +611,15 @@
             "key": "gpo",
             "label": "Политика",
             "kind": "text",
-            "path": "gpo_name"
+            "path": "gpo_name",
+            "label_en": "Policy"
           },
           {
             "key": "principal",
             "label": "Эффективный субъект",
             "kind": "text",
-            "path": "principal"
+            "path": "principal",
+            "label_en": "Effective principal"
           },
           {
             "key": "type",
@@ -371,6 +629,11 @@
             "labels": {
               "ad_user": "Пользователь",
               "ad_computer": "Компьютер"
+            },
+            "label_en": "Type",
+            "labels_en": {
+              "ad_user": "User",
+              "ad_computer": "Computer"
             }
           },
           {
@@ -383,6 +646,13 @@
               "edit": "Изменение настроек",
               "modify_permissions": "Изменение разрешений",
               "modify_owner": "Изменение владельца"
+            },
+            "label_en": "Right",
+            "labels_en": {
+              "apply": "Apply",
+              "edit": "Edit",
+              "modify_permissions": "Modify permissions",
+              "modify_owner": "Modify owner"
             }
           },
           {
@@ -395,44 +665,57 @@
               "denied": "Не разрешено DACL",
               "unknown": "Не определено",
               "not_collected": "Не собиралось"
+            },
+            "label_en": "Result",
+            "labels_en": {
+              "allowed": "Allowed",
+              "denied": "Denied",
+              "unknown": "Unknown",
+              "not_collected": "Not collected"
             }
           },
           {
             "key": "path",
             "label": "Путь членства → GPO ACE",
             "kind": "text",
-            "path": "path"
+            "path": "path",
+            "label_en": "Path"
           },
           {
             "key": "trustee",
             "label": "SID доверителя",
             "kind": "code",
-            "path": "trustee_sid"
+            "path": "trustee_sid",
+            "label_en": "Trustee SID"
           },
           {
             "key": "inherited",
             "label": "ACE унаследован",
             "kind": "boolean",
-            "path": "inherited"
+            "path": "inherited",
+            "label_en": "Inherited"
           },
           {
             "key": "graph_time",
             "label": "Снимок членства",
             "kind": "datetime",
-            "path": "graph_observed_at"
+            "path": "graph_observed_at",
+            "label_en": "Membership snapshot"
           },
           {
             "key": "wmi",
             "label": "WMI-фильтр",
             "kind": "code",
-            "path": "wmi_filter_id"
+            "path": "wmi_filter_id",
+            "label_en": "WMI filter"
           },
           {
             "key": "read_aces",
             "label": "ACE чтения",
             "kind": "list",
             "path": "read_ace_ids",
-            "hidden_by_default": true
+            "hidden_by_default": true,
+            "label_en": "Read ACEs"
           }
         ]
       },
@@ -447,13 +730,15 @@
             "key": "gpo",
             "label": "Политика",
             "kind": "text",
-            "path": "gpo_name"
+            "path": "gpo_name",
+            "label_en": "Policy"
           },
           {
             "key": "principal",
             "label": "Эффективный субъект",
             "kind": "text",
-            "path": "principal"
+            "path": "principal",
+            "label_en": "Effective principal"
           },
           {
             "key": "type",
@@ -463,6 +748,11 @@
             "labels": {
               "ad_user": "Пользователь",
               "ad_computer": "Компьютер"
+            },
+            "label_en": "Type",
+            "labels_en": {
+              "ad_user": "User",
+              "ad_computer": "Computer"
             }
           },
           {
@@ -475,6 +765,13 @@
               "edit": "Изменение настроек",
               "modify_permissions": "Изменение разрешений",
               "modify_owner": "Изменение владельца"
+            },
+            "label_en": "Right",
+            "labels_en": {
+              "apply": "Apply",
+              "edit": "Edit",
+              "modify_permissions": "Modify permissions",
+              "modify_owner": "Modify owner"
             }
           },
           {
@@ -487,37 +784,49 @@
               "denied": "Не разрешено DACL",
               "unknown": "Не определено",
               "not_collected": "Не собиралось"
+            },
+            "label_en": "Result",
+            "labels_en": {
+              "allowed": "Allowed",
+              "denied": "Denied",
+              "unknown": "Unknown",
+              "not_collected": "Not collected"
             }
           },
           {
             "key": "path",
             "label": "Путь членства → GPO ACE",
             "kind": "text",
-            "path": "path"
+            "path": "path",
+            "label_en": "Path"
           },
           {
             "key": "trustee",
             "label": "SID доверителя",
             "kind": "code",
-            "path": "trustee_sid"
+            "path": "trustee_sid",
+            "label_en": "Trustee SID"
           },
           {
             "key": "inherited",
             "label": "ACE унаследован",
             "kind": "boolean",
-            "path": "inherited"
+            "path": "inherited",
+            "label_en": "Inherited"
           },
           {
             "key": "graph_time",
             "label": "Снимок членства",
             "kind": "datetime",
-            "path": "graph_observed_at"
+            "path": "graph_observed_at",
+            "label_en": "Membership snapshot"
           },
           {
             "key": "wmi",
             "label": "WMI-фильтр",
             "kind": "code",
-            "path": "wmi_filter_id"
+            "path": "wmi_filter_id",
+            "label_en": "WMI filter"
           },
           {
             "key": "risk",
@@ -531,6 +840,15 @@
               "unknown_trustee_edit": "Проверить: неизвестный доверитель",
               "admin_edit": "Административный доверитель",
               "none": "Нет правила риска"
+            },
+            "label_en": "Delegation check",
+            "labels_en": {
+              "broad_edit": "Broad edit",
+              "non_admin_group_edit": "Non-admin group edit",
+              "direct_principal_edit": "Direct principal edit",
+              "unknown_trustee_edit": "Unknown trustee edit",
+              "admin_edit": "Admin edit",
+              "none": "None"
             }
           }
         ]
@@ -545,13 +863,15 @@
             "key": "gpo",
             "label": "Политика",
             "kind": "text",
-            "path": "gpo_name"
+            "path": "gpo_name",
+            "label_en": "Policy"
           },
           {
             "key": "scope",
             "label": "Область",
             "kind": "text",
-            "path": "scope_name"
+            "path": "scope_name",
+            "label_en": "Scope"
           },
           {
             "key": "type",
@@ -562,31 +882,41 @@
               "domain": "Домен",
               "ou": "OU",
               "site": "Сайт"
+            },
+            "label_en": "Type",
+            "labels_en": {
+              "domain": "Domain",
+              "ou": "OU",
+              "site": "Site"
             }
           },
           {
             "key": "enabled",
             "label": "Связь включена",
             "kind": "boolean",
-            "path": "enabled"
+            "path": "enabled",
+            "label_en": "Link enabled"
           },
           {
             "key": "enforced",
             "label": "Принудительная",
             "kind": "boolean",
-            "path": "enforced"
+            "path": "enforced",
+            "label_en": "Enforced"
           },
           {
             "key": "inherited",
             "label": "Унаследованная связь",
             "kind": "boolean",
-            "path": "inherited"
+            "path": "inherited",
+            "label_en": "Inherited link"
           },
           {
             "key": "blocked",
             "label": "Наследование заблокировано",
             "kind": "boolean",
-            "path": "inheritance_blocked"
+            "path": "inheritance_blocked",
+            "label_en": "Inheritance blocked"
           },
           {
             "key": "outcome",
@@ -598,37 +928,49 @@
               "blocked": "Заблокирована",
               "disabled": "Отключена",
               "unknown": "Не определено"
+            },
+            "label_en": "Result",
+            "labels_en": {
+              "linked": "Linked",
+              "blocked": "Blocked",
+              "disabled": "Disabled",
+              "unknown": "Unknown"
             }
           },
           {
             "key": "path",
             "label": "Путь наследования",
             "kind": "text",
-            "path": "path"
+            "path": "path",
+            "label_en": "Path"
           },
           {
             "key": "order",
             "label": "Порядок",
             "kind": "number",
-            "path": "order"
+            "path": "order",
+            "label_en": "Order"
           },
           {
             "key": "wmi",
             "label": "WMI-фильтр",
             "kind": "text",
-            "path": "wmi_name"
+            "path": "wmi_name",
+            "label_en": "WMI filter"
           },
           {
             "key": "wmi_id",
             "label": "ID WMI",
             "kind": "code",
-            "path": "wmi_filter_id"
+            "path": "wmi_filter_id",
+            "label_en": "WMI ID"
           },
           {
             "key": "wmi_queries",
             "label": "Запросы WMI",
             "kind": "list",
-            "path": "wmi_queries"
+            "path": "wmi_queries",
+            "label_en": "WMI queries"
           },
           {
             "key": "wmi_state",
@@ -645,6 +987,18 @@
               "not_collected": "Не собиралось",
               "not_applicable": "Не задан",
               "no_record": "Не найден"
+            },
+            "label_en": "WMI state",
+            "labels_en": {
+              "observed": "Observed",
+              "partial": "Partial",
+              "failed": "Failed",
+              "access_denied": "Access denied",
+              "parse_error": "Parse error",
+              "not_evaluated": "Not evaluated",
+              "not_collected": "Not collected",
+              "not_applicable": "Not applicable",
+              "no_record": "No record"
             }
           }
         ]
@@ -660,25 +1014,29 @@
             "key": "observed_at",
             "label": "Снимок",
             "kind": "datetime",
-            "path": "observed_at"
+            "path": "observed_at",
+            "label_en": "Snapshot"
           },
           {
             "key": "object_type",
             "label": "Тип объекта",
             "kind": "code",
-            "path": "object_type"
+            "path": "object_type",
+            "label_en": "Object type"
           },
           {
             "key": "object_id",
             "label": "Объект",
             "kind": "code",
-            "path": "object_id"
+            "path": "object_id",
+            "label_en": "Object"
           },
           {
             "key": "related_object_id",
             "label": "Связанный объект",
             "kind": "code",
-            "path": "related_object_id"
+            "path": "related_object_id",
+            "label_en": "Related object"
           },
           {
             "key": "kind",
@@ -691,25 +1049,36 @@
               "attribute_changed": "Атрибут изменён",
               "membership_added": "Членство добавлено",
               "membership_removed": "Членство удалено"
+            },
+            "label_en": "Change",
+            "labels_en": {
+              "object_added": "Added",
+              "object_removed": "Removed",
+              "attribute_changed": "Attribute changed",
+              "membership_added": "Member added",
+              "membership_removed": "Member removed"
             }
           },
           {
             "key": "field",
             "label": "Поле",
             "kind": "code",
-            "path": "field"
+            "path": "field",
+            "label_en": "Field"
           },
           {
             "key": "before_sha256",
             "label": "Прежний отпечаток",
             "kind": "code",
-            "path": "before_sha256"
+            "path": "before_sha256",
+            "label_en": "Previous hash"
           },
           {
             "key": "after_sha256",
             "label": "Новый отпечаток",
             "kind": "code",
-            "path": "after_sha256"
+            "path": "after_sha256",
+            "label_en": "New hash"
           }
         ]
       },
@@ -723,7 +1092,8 @@
             "key": "name",
             "label": "Контейнер",
             "kind": "text",
-            "path": "name"
+            "path": "name",
+            "label_en": "Name"
           },
           {
             "key": "type",
@@ -734,25 +1104,34 @@
               "domain": "Домен",
               "ou": "OU",
               "site": "Сайт"
+            },
+            "label_en": "Type",
+            "labels_en": {
+              "domain": "Domain",
+              "ou": "OU",
+              "site": "Site"
             }
           },
           {
             "key": "links",
             "label": "Связей",
             "kind": "number",
-            "path": "link_count"
+            "path": "link_count",
+            "label_en": "Links"
           },
           {
             "key": "blocked",
             "label": "Наследование заблокировано",
             "kind": "boolean",
-            "path": "gpo_inheritance_blocked"
+            "path": "gpo_inheritance_blocked",
+            "label_en": "Inheritance blocked"
           },
           {
             "key": "path",
             "label": "Путь",
             "kind": "text",
-            "path": "canonical_path"
+            "path": "canonical_path",
+            "label_en": "Path"
           }
         ]
       },
@@ -766,7 +1145,8 @@
             "key": "gpo",
             "label": "Политика",
             "kind": "text",
-            "path": "gpo_name"
+            "path": "gpo_name",
+            "label_en": "Policy"
           },
           {
             "key": "side",
@@ -776,31 +1156,40 @@
             "labels": {
               "computer": "Компьютер",
               "user": "Пользователь"
+            },
+            "label_en": "Scope",
+            "labels_en": {
+              "computer": "Computer",
+              "user": "User"
             }
           },
           {
             "key": "category",
             "label": "Категория",
             "kind": "text",
-            "path": "category"
+            "path": "category",
+            "label_en": "Category"
           },
           {
             "key": "name",
             "label": "Настройка",
             "kind": "text",
-            "path": "setting_name"
+            "path": "setting_name",
+            "label_en": "Name"
           },
           {
             "key": "value",
             "label": "Значение",
             "kind": "text",
-            "path": "value_display"
+            "path": "value_display",
+            "label_en": "Value"
           },
           {
             "key": "path",
             "label": "Путь",
             "kind": "text",
-            "path": "path"
+            "path": "path",
+            "label_en": "Path"
           }
         ]
       },
@@ -814,25 +1203,29 @@
             "key": "gpo",
             "label": "Политика",
             "kind": "text",
-            "path": "gpo_name"
+            "path": "gpo_name",
+            "label_en": "Policy"
           },
           {
             "key": "trustee",
             "label": "Кому",
             "kind": "text",
-            "path": "trustee"
+            "path": "trustee",
+            "label_en": "Trustee SID"
           },
           {
             "key": "permission",
             "label": "Право",
             "kind": "text",
-            "path": "permission"
+            "path": "permission",
+            "label_en": "Permission"
           },
           {
             "key": "inherited",
             "label": "Унаследовано",
             "kind": "boolean",
-            "path": "inherited"
+            "path": "inherited",
+            "label_en": "Inherited"
           }
         ]
       },
@@ -846,25 +1239,29 @@
             "key": "name",
             "label": "Фильтр",
             "kind": "text",
-            "path": "name"
+            "path": "name",
+            "label_en": "Name"
           },
           {
             "key": "used",
             "label": "Используют политик",
             "kind": "number",
-            "path": "used_by"
+            "path": "used_by",
+            "label_en": "Policies using"
           },
           {
             "key": "author",
             "label": "Автор",
             "kind": "text",
-            "path": "author"
+            "path": "author",
+            "label_en": "Author"
           },
           {
             "key": "modified",
             "label": "Изменён",
             "kind": "datetime",
-            "path": "modification_time"
+            "path": "modification_time",
+            "label_en": "Modified"
           }
         ]
       },
@@ -879,7 +1276,8 @@
             "key": "entity",
             "label": "Объект",
             "kind": "text",
-            "path": "entity_name"
+            "path": "entity_name",
+            "label_en": "Object"
           },
           {
             "key": "source",
@@ -888,6 +1286,10 @@
             "path": "source",
             "labels": {
               "sysvol_gpt": "SYSVOL / GPT.INI"
+            },
+            "label_en": "Source",
+            "labels_en": {
+              "sysvol_gpt": "SYSVOL GPT"
             }
           },
           {
@@ -902,13 +1304,23 @@
               "access_denied": "Нет доступа",
               "parse_error": "Ошибка разбора",
               "not_evaluated": "Не оценивалось"
+            },
+            "label_en": "Status",
+            "labels_en": {
+              "observed": "Observed",
+              "partial": "Partial",
+              "failed": "Failed",
+              "access_denied": "Access denied",
+              "parse_error": "Parse error",
+              "not_evaluated": "Not evaluated"
             }
           },
           {
             "key": "detail",
             "label": "Подробности",
             "kind": "text",
-            "path": "detail"
+            "path": "detail",
+            "label_en": "Details"
           }
         ]
       }

@@ -317,15 +317,16 @@ internal sealed class AdSecurityQuery
                    and min(coalesce(audit_keywords,''))=max(coalesce(audit_keywords,'')))
             """;
         string directoryPairs = request.Export || request.Filters.Text("repeat_mode") != "collapsed" || !selected.Contains(5136)
-            ? "select null::bigint as side_id,null::bigint as main_id,null::text as old_value where false"
+            ? "select null::bigint as side_id,null::bigint as main_id,null::text as old_value,null::text as new_value where false"
             : $"""
-            select side_id,main_id,old_value from (
+            select side_id,main_id,old_value,new_value from (
                 select min(event_db_id) filter(where op_type='%%14675') as side_id,
                     min(event_db_id) filter(where op_type='%%14674') as main_id,
                     min(btrim(operation_values->>'AttributeValue',{attributeWhitespace})) filter(where op_type='%%14675') as old_value,
                     min(btrim(operation_values->>'AttributeValue',{attributeWhitespace})) filter(where op_type='%%14674') as new_value
                 from candidates
                 where event_id=5136 and op_correlation is not null and op_object_guid is not null and object_field is not null
+                  and object_field <> 'member'
                 group by domain_id,server_id,op_correlation,op_object_guid,object_field
                 having count(*)=2 and bool_and(matches_filter is true and template_marker is null and initiator_key is not null)
                     and count(distinct initiator_key)=1
@@ -333,6 +334,67 @@ internal sealed class AdSecurityQuery
             ) pairs where {NativeValue("old_value")} and {NativeValue("new_value")}
                 and old_value !~ '^%%[0-9]+$' and new_value !~ '^%%[0-9]+$'
             {CertificateTemplateChange.Pairs}
+            """;
+        string directorySamPairs = request.Export || request.Filters.Text("repeat_mode") != "collapsed" || !selected.Contains(5136)
+            ? "select null::bigint as side_id,null::bigint as main_id where false"
+            : $"""
+            select side.event_db_id as side_id, min(primary_event.event_db_id) as main_id
+            from candidates side
+            join ad_context_entity_aliases guid_alias
+                on guid_alias.domain_id=side.domain_id
+                and guid_alias.alias_type='object_guid'
+                and guid_alias.normalized_value=lower(btrim(side.op_object_guid::text,chr(123)||chr(125)))
+            join ad_context_entity_aliases sid_alias
+                on sid_alias.domain_id=guid_alias.domain_id
+                and sid_alias.entity_id=guid_alias.entity_id
+                and sid_alias.alias_type='object_sid'
+            left join directory_pairs dp
+                on dp.main_id=side.event_db_id
+            join candidates primary_event
+                on primary_event.domain_id=side.domain_id
+                and primary_event.server_id=side.server_id
+                and primary_event.initiator_key=side.initiator_key
+                and primary_event.object_key=upper(sid_alias.normalized_value)
+                and primary_event.time_created_utc between side.time_created_utc - interval '2 seconds'
+                    and side.time_created_utc + interval '2 seconds'
+                and (
+                    (side.object_field='member' and (
+                        side.op_type='%%14674' and primary_event.event_id in (4728,4732,4756)
+                        or side.op_type='%%14675' and primary_event.event_id in (4729,4733,4757)
+                    )
+                    and nullif(lower(btrim(side.operation_values->>'AttributeValue',{attributeWhitespace})),'') not in ('','-')
+                    and (
+                        lower(btrim(coalesce(primary_event.membership_member_name,''),{attributeWhitespace}))
+                            = lower(btrim(side.operation_values->>'AttributeValue',{attributeWhitespace}))
+                        or lower(btrim(coalesce(primary_event.membership_member_sid,''),{attributeWhitespace}))
+                            = lower(btrim(side.operation_values->>'AttributeValue',{attributeWhitespace}))
+                        or exists (
+                            select 1 from ad_context_entity_aliases ma1
+                            join ad_context_entity_aliases ma2
+                                on ma2.domain_id=ma1.domain_id and ma2.entity_id=ma1.entity_id
+                            where ma1.domain_id=side.domain_id
+                              and ma1.normalized_value=lower(btrim(side.operation_values->>'AttributeValue',{attributeWhitespace}))
+                              and ma2.normalized_value in (
+                                  lower(btrim(coalesce(primary_event.membership_member_sid,''),{attributeWhitespace})),
+                                  lower(btrim(coalesce(primary_event.membership_member_name,''),{attributeWhitespace}))
+                              )
+                        )
+                    ))
+                    or (side.object_field='useraccountcontrol'
+                        and primary_event.event_id in (4722,4725)
+                        and dp.old_value ~ '^[0-9]+$' and length(dp.old_value)<=10
+                        and dp.new_value ~ '^[0-9]+$' and length(dp.new_value)<=10
+                        and (dp.old_value::bigint # dp.new_value::bigint) = 2
+                        and (dp.new_value::bigint & 2) = case primary_event.event_id when 4722 then 0 when 4725 then 2 end
+                    )
+                )
+            where side.event_id=5136
+              and side.op_object_guid is not null
+              and side.object_field in ('member','useraccountcontrol')
+              and side.initiator_key is not null
+              and side.template_marker is null
+            group by side.event_db_id
+            having count(distinct primary_event.event_db_id)=1
             """;
         string problemColumns = "", problemJoin = "", auditJoin = "";
         string auditProblem = "null::bigint";
@@ -435,6 +497,11 @@ internal sealed class AdSecurityQuery
                     case when event.event_id=5136 then event.fields->>'OperationType' end as op_type
                 {joins} {auditJoin} {scope} and {sourceFilter} and event.day is null and event.id>0
             ), directory_pairs as materialized ({directoryPairs}
+            ), noop_directory_pairs as materialized (
+                select side_id, main_id from directory_pairs
+                where old_value is not null and new_value is not null
+                  and btrim(old_value) = btrim(new_value)
+            ), directory_sam_pairs as materialized ({directorySamPairs}
             ), membership_groups as materialized ({membershipGroups}
             ), membership_pairs as materialized (
                 select ids[1] as side_id,ids[2] as main_id from membership_groups where cardinality(ids)=2
@@ -442,13 +509,21 @@ internal sealed class AdSecurityQuery
             ), side_links as materialized (
                 select companion.side_id,coalesce(pair.main_id,companion.main_id) as main_id
                 from companion_records companion left join membership_pairs pair on pair.side_id=companion.main_id
-                union all select side_id,main_id from directory_pairs
+                union all select dp.side_id,coalesce(pair.main_id,sam.main_id,dp.main_id) as main_id
+                from directory_pairs dp
+                left join directory_sam_pairs sam on sam.side_id=dp.main_id
+                left join membership_pairs pair on pair.side_id=sam.main_id
+                union all select sam.side_id,coalesce(pair.main_id,sam.main_id) as main_id
+                from directory_sam_pairs sam
+                left join membership_pairs pair on pair.side_id=sam.main_id
                 union all select side_id,main_id from membership_pairs
             ), matched_side_ids as materialized (
                 select side_links.side_id
                 from side_links
                 join candidates main on main.event_db_id=side_links.main_id
                 where main.matches_filter
+                union all select side_id from noop_directory_pairs
+                union all select main_id from noop_directory_pairs
             ), grouped as materialized (
                 select candidates.*,tabs.tab,first_value(event_db_id) over batch as group_anchor,
                     count(*) over batch as repeat_count,min(time_created_utc) over batch as first_seen_utc,
@@ -487,7 +562,7 @@ internal sealed class AdSecurityQuery
                         when 4781 then {NativeValue("account_name_after")}
                         when 4719 then audit_has_value
                         when 4739 then {NativeValue("fields->>'MinPasswordLength'")} or {NativeValue("fields->>'PasswordHistoryLength'")} or {NativeValue("fields->>'LockoutThreshold'")}
-                        when 5136 then template_origin is not null or op_type in ('%%14674','%%14675') or lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber','samaccountname','grouptype','gpoptions','useraccountcontrol')
+                        when 5136 then template_origin is not null or op_type in ('%%14674','%%14675') or lower(fields->>'AttributeLDAPDisplayName') in ('description','displayname','userprincipalname','versionnumber','samaccountname','grouptype','gpoptions','useraccountcontrol','member')
                             and {NativeValue("fields->>'AttributeValue'")}
                         else event_id in ({stableOperation},5137,5139,5141)
                             or event_id in (4723,4724)
@@ -518,6 +593,10 @@ internal sealed class AdSecurityQuery
             select page.*,counts.*,columns.*{problemColumns},previous.old_value as directory_previous_value,
                 previous.main_id is not null as directory_pair,
                 audit_deltas.observed_values as audit_delta_values,
+                (select min(btrim(side.operation_values->>'AttributeValue',{attributeWhitespace}))
+                 from side_links join candidates side on side.event_db_id=side_id
+                 where side_links.main_id=page.event_db_id and side.event_id=5136 and side.object_field='member'
+                   and nullif(btrim(side.operation_values->>'AttributeValue',{attributeWhitespace}),'') is not null) as side_member_name,
                 (select jsonb_agg(jsonb_build_object('event_db_id',side_id,'event_id',side.event_id,
                     'event_record_id',side.event_record_id,'time_created_utc',side.time_created_utc) order by side.time_created_utc,side_id)
                  from side_links join candidates side on side.event_db_id=side_id where main_id=page.event_db_id) as side_events

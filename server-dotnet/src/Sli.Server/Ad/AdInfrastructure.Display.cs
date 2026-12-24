@@ -81,7 +81,7 @@ internal static partial class AdInfrastructure
             row["entity_name"] = cells[1];
             row["actual_value"] = cells[2];
         }
-        return (CsvControls(rows, request.English), rows);
+        return (CsvControls(rows, request.English, request.Timezone), rows);
     }
 
     internal static string CsvSpn(JsonArray owners, bool english)

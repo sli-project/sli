@@ -30,7 +30,8 @@ internal sealed class HomeDecisionSummary(HomeSummaryReaders reads)
         var identity = report.Fields(populationIds, "identity_basic");
         // Cohort drilldown validates fields on the full issued scope, before selection.
         var full = report.Grant;
-        var cohortsAllowed = report.Fields(full.Kind == DomainGrantKind.All ? null : full.DomainIds.Order().ToArray(), "identity_basic");
+        var queueDomains = full.Kind == DomainGrantKind.All ? null : full.DomainIds.Order().ToArray();
+        var cohortsAllowed = report.Fields(queueDomains, "identity_basic");
         var exact = report.Fields(populationIds, "identity_basic", "raw_evidence");
         DateTimeOffset? since = null;
         IReadOnlyList<JsonObject> rows;
@@ -57,7 +58,7 @@ internal sealed class HomeDecisionSummary(HomeSummaryReaders reads)
             var view = HomePresentation.Finding(row, query.Language, identity, report.Fields(populationIds, "technical"));
             var cohort = identity && cohortsAllowed && row["cohort"] is JsonArray groupKey
                 ? Sli.Agent.Protocol.CanonicalJson.Serialize(ProblemCohorts.PublicKey(groupKey, row.Number("id"),
-                    report.Fields(populationIds, "identity_basic", "technical")), ensureAscii: false) : null;
+                    report.Fields(queueDomains, "identity_basic", "technical")), ensureAscii: false) : null;
             var objects = new JsonArray();
             if (identity)
             {

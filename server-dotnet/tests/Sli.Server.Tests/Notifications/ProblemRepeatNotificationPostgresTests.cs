@@ -15,6 +15,22 @@ namespace Sli.Server.Tests.Notifications;
 
 public sealed class ProblemRepeatNotificationPostgresTests
 {
+    internal static async Task AssertLocalAdminRepeat(NpgsqlConnection owner, CancellationToken ct)
+    {
+        await using var query = new NpgsqlCommand("""
+            select j.delivery_reason from notification_outbox j
+            join semantic_finding_publications p on p.scenario_id=j.object_id
+            join findings f on f.id=p.finding_id
+            where f.rule_code='semantic.qw.workstation-local-admin'
+            order by j.evidence_at
+            """, owner);
+        var reasons = new List<string>();
+        await using var rows = await query.ExecuteReaderAsync(ct);
+        while (await rows.ReadAsync(ct)) reasons.Add(rows.GetString(0));
+        // A new native event is retained but does not restart delivery during the 24-hour quiet period.
+        Assert.Equal(["live"], reasons);
+    }
+
     [Fact]
     public async Task Database_at_573_accepts_repeat_notification_migration_and_rollback()
     {
@@ -87,12 +103,15 @@ public sealed class ProblemRepeatNotificationPostgresTests
     }
 
     [Theory]
-    [InlineData(4719, false, false)]
+    [InlineData(4719, false, false, 1)]
+    [InlineData(4719, false, false, 25)]
+    [InlineData(4719, false, false, 1, 23)]
+    [InlineData(4719, false, false, 1, 25)]
     [InlineData(4719, true, false)]
     [InlineData(4719, false, true)]
     [InlineData(7036, false, false)]
-    public async Task New_evidence_updates_the_open_problem_without_another_delivery(
-        int eventKind, bool threshold, bool historical)
+    public async Task Only_a_new_live_audit_change_repeats_the_open_problem(
+        int eventKind, bool threshold, bool historical, int hours = 1, int deliveredHoursAgo = 0)
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new SqlPostgresFixture();
@@ -115,7 +134,8 @@ public sealed class ProblemRepeatNotificationPostgresTests
             : new Dictionary<string, string> { ["param1"] = "SLIAgentNet", ["param2"] = "stopped" };
         var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         var repeatAt = historical ? now.AddHours(-25) : now.AddMinutes(-1);
-        var firstAt = repeatAt.AddMinutes(-1);
+        bool bridge = audit && !threshold && !historical && hours == 1 && deliveredHoursAgo == 0;
+        var firstAt = bridge ? repeatAt.AddSeconds(-30) : repeatAt.AddHours(-hours);
         var rows = await ShortEventAdmissionPostgresTests.SeedAsync(owner, ct, eventKinds: [eventKind, eventKind],
             nativeTimestamps: [SemanticJson.Stamp(firstAt), SemanticJson.Stamp(repeatAt)], eventChannel: channel,
             nativeFields: fields);
@@ -141,6 +161,16 @@ public sealed class ProblemRepeatNotificationPostgresTests
             await tx.CommitAsync(ct);
         }
         Assert.Equal(1, (await production.ProcessRisk(worker, ct)).Number("published"));
+        if (deliveredHoursAgo > 0)
+        {
+            await using var sent = new NpgsqlCommand("""
+                update notification_outbox set state='accepted',result_code='accepted' where state='pending' and evidence_at=@stamp;
+                update notification_problem667 set notified_at=now()-@age
+                """, owner);
+            sent.Parameters.AddWithValue("stamp", firstAt);
+            sent.Parameters.AddWithValue("age", TimeSpan.FromHours(deliveredHoursAgo));
+            Assert.Equal(3, await sent.ExecuteNonQueryAsync(ct));
+        }
         if (threshold)
             await PostCollectionPostgres.Sql(owner, "update notification_channels set minimum_severity='critical' where kind='smtp'", ct);
 
@@ -187,7 +217,62 @@ public sealed class ProblemRepeatNotificationPostgresTests
         deliveries.Parameters.AddWithValue(rule);
         deliveries.Parameters.AddWithValue(repeatAt);
         await using var read = await deliveries.ExecuteReaderAsync(ct);
+        if (audit && !historical && deliveredHoursAgo != 23)
+        {
+            foreach (string destination in threshold ? new[] { "telegram" } : new[] { "smtp", "telegram" })
+            {
+                Assert.True(await read.ReadAsync(ct));
+                Assert.Equal(destination, read.GetString(0));
+                Assert.Equal("pending", read.GetString(1));
+                // The 25-hour-old input is outside the live delivery horizon.
+                Assert.Equal(hours == 25 ? "live" : "repeat", read.GetString(2));
+            }
+        }
         Assert.False(await read.ReadAsync(ct));
+        await read.DisposeAsync();
+        if (bridge) await CheckLateBridge(owner, firstAt, ct);
+    }
+
+    private static async Task CheckLateBridge(NpgsqlConnection owner, DateTimeOffset firstAt, CancellationToken ct)
+    {
+        foreach (var (first, second, keepBoth) in new[] {
+            ("retry", "retry", false), ("accepted", "retry", false), ("pending", "retry", false),
+            ("sending", "retry", false), ("failed", "retry", true), ("blocked", "pending", true),
+            ("failed", "failed", true)
+        })
+        {
+            await using var tx = await owner.BeginTransactionAsync(ct);
+            await using var setup = new NpgsqlCommand("""
+                update notification_outbox set state=case when evidence_at=@stamp then @state else @second end,
+                    result_code=case when evidence_at=@stamp and @state='accepted' then 'accepted' end,
+                    lease_token=case when evidence_at=@stamp and @state='sending' then gen_random_uuid() end,
+                    lease_until=case when evidence_at=@stamp and @state='sending' then now()+interval '5 minutes' end;
+                insert into finding_event_copies337(finding_id,event_id,time_created_utc,event_kind,domain_id,
+                    computer,method,outcome,fields,source_sha256,evidence_role)
+                select finding_id,900003,@stamp+interval '15 seconds',event_kind,domain_id,
+                    computer,method,outcome,fields,source_sha256,evidence_role
+                from finding_event_copies337 where time_created_utc=@stamp and event_kind=4719;
+                """, owner, tx);
+            setup.Parameters.AddWithValue("stamp", firstAt);
+            setup.Parameters.AddWithValue("state", first);
+            setup.Parameters.AddWithValue("second", second);
+            Assert.Equal(5, await setup.ExecuteNonQueryAsync(ct));
+            await using var join = new NpgsqlCommand("""
+                select audit_join723(id,$1) from findings where rule_code='semantic.qw.audit-disabled'
+                """, owner, tx);
+            join.Parameters.AddWithValue(firstAt.AddSeconds(15));
+            Assert.Equal(true, await join.ExecuteScalarAsync(ct));
+            await using var jobs = new NpgsqlCommand("""
+                select array_agg(channel||':'||state order by channel,evidence_at) from notification_outbox
+                where state<>'cancelled' and (state<>'sending' or lease_token is not null and lease_until>now())
+                """, owner, tx);
+            string[] expected = keepBoth
+                ? [$"smtp:{first}", $"smtp:{second}", $"telegram:{first}", $"telegram:{second}"]
+                : [$"smtp:{first}", $"telegram:{first}"];
+            Assert.Equal(expected,
+                Assert.IsType<string[]>(await jobs.ExecuteScalarAsync(ct)));
+            await tx.RollbackAsync(ct);
+        }
     }
 
     [Fact]

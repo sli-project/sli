@@ -10,6 +10,7 @@ namespace Sli.Server.Semantic;
 
 internal sealed record SemanticProposal(SemanticPolicy Policy, string SourceId, DateTimeOffset At, string Partition, JsonObject Strict, JsonObject Factors, Guid[] Evidence, JsonArray Native, JsonArray Coverage, string Conclusion = "observed")
 {
+    internal JsonObject? WorkstationFacts { get; init; }
     internal JsonObject? DcCatalogEvidence { get; init; }
     internal PendingTaskProof? TaskProof { get; init; }
     internal JsonObject? PasswordThresholdFacts { get; init; }
@@ -199,15 +200,7 @@ internal sealed partial class SemanticProduction
                         throw new InvalidOperationException("dc_catalog_host_not_eligible");
                 }
                 if (policy.Source == "canonical_action" && policy.Selector == "audit.policy.changed"
-                    && (await session.QueryAsync("""
-                        select to_regprocedure('public.sli_audit_apply421(bigint,timestamptz)') is not null as available
-                        """, ct)).Single().Flag("available")
-                    && (await session.QueryAsync("""
-                        select count(*)>0 and bool_and(event.semantic_type='audit.policy.changed'
-                            and public.sli_audit_apply421(event.source_event_id,event.occurred_at_utc) is not null) as maintenance
-                        from public.canonical_action_evidence link join public.normalized_events event using(normalized_event_id)
-                        where link.canonical_action_id=$1
-                        """, ct, Guid.Parse(sourceId))).Single().Flag("maintenance"))
+                    && await SkipAuditChange(session, Guid.Parse(sourceId), ct))
                 {
                     await Complete(session, "semantic_risk_evaluation_jobs", "evaluation_status", job, ct);
                     await tx.CommitAsync(ct);
@@ -242,6 +235,20 @@ internal sealed partial class SemanticProduction
     {
         if (mode is not ("test" or "shadow")) throw new InvalidOperationException("semantic_development_scope_required");
     }
+    private static async Task<bool> SkipAuditChange(ISemanticSession session, Guid action, CancellationToken ct)
+    {
+        bool available = (await session.QueryAsync("""
+            select to_regprocedure('public.audit_removed723(bigint,timestamptz)') is not null as available
+            """, ct)).Single().Flag("available");
+        string removed = available ? "or public.audit_removed723(event.source_event_id,event.occurred_at_utc)" : "";
+        return (await session.QueryAsync($"""
+            select count(*)>0 and bool_and(event.semantic_type='audit.policy.changed'
+                and (public.sli_audit_apply421(event.source_event_id,event.occurred_at_utc) is not null {removed})) as maintenance
+            from public.canonical_action_evidence link join public.normalized_events event using(normalized_event_id)
+            where link.canonical_action_id=$1
+            """, ct, action)).Single().Flag("maintenance");
+    }
+
     internal static async Task<int> EnqueueRiskSource(ISemanticSession session, string kind, string id, CancellationToken ct, bool development = false)
     {
         string sql = kind switch
@@ -283,6 +290,7 @@ internal sealed partial class SemanticProduction
     }
     internal static async Task<SemanticProposal> Proposal(ISemanticSession session, SemanticPolicy policy, string id, string mode, CancellationToken ct, JsonObject? dcEvidence = null, JsonNode? lease = null)
     {
+        JsonObject? workstationFacts = null;
         JsonArray evidence = new(), native = new(), coverage = new(); var strict = new JsonObject(); DateTimeOffset at; string partition, identity = "exact"; bool confirmed = false; int completeness = 100; string parser = "good", timeQuality = "good", conclusion = "observed";
         JsonObject? passwordFacts = null, passwordSuccess = null;
         PendingTaskProof? taskProof = null;
@@ -365,6 +373,13 @@ internal sealed partial class SemanticProduction
                     taskProof = await PendingTaskProof.Read(session, lease, id, document, ct);
                 }
                 native = (JsonArray)document["evidence_refs"]!.DeepClone(); strict["kind"] = document["kind"].Copy(); strict["entity"] = document["entity_key"].Copy(); strict["episode"] = document["episode_key"].Copy(); conclusion = document.Text("conclusion_state")!;
+                if (policy.Selector == Detections.WorkstationLocalAdmin.Rule)
+                {
+                    if (policy.Kind != policy.Selector || policy.Risk != "high" || policy.Expected != 1 ||
+                        policy.Window != 1 || policy.Hard || policy.Raw != 60 || policy.Points != 60)
+                        throw new InvalidDataException("workstation_policy_invalid");
+                    workstationFacts = document["workstation_context"]!.AsObject();
+                }
                 if (document["password_threshold_context"]?["facts"] is JsonObject facts)
                 {
                     if (policy.Risk != "high" || policy.Kind != policy.Selector || policy.Window != Detections.PasswordAttacks.QuietSeconds)
@@ -431,7 +446,7 @@ internal sealed partial class SemanticProduction
         }
         var factors = new JsonObject { ["identity_resolution"] = identity, ["state_confirmed"] = confirmed, ["multi_source_confirmed"] = false, ["sequence_completeness"] = completeness, ["time_quality"] = timeQuality, ["parser_quality"] = parser };
         return new(policy, id, at, partition, strict, factors, evidence.Select(x => Guid.Parse(x.Text("normalized_event_id")!)).ToArray(), native, coverage, conclusion)
-            { TaskProof = taskProof, DcCatalogEvidence = dcEvidence, PasswordThresholdFacts = passwordFacts, PasswordSuccess = passwordSuccess };
+            { WorkstationFacts = workstationFacts, TaskProof = taskProof, DcCatalogEvidence = dcEvidence, PasswordThresholdFacts = passwordFacts, PasswordSuccess = passwordSuccess };
     }
     internal static string CandidateIdentityResolution(JsonArray evidence, string[] strictRoles)
     {

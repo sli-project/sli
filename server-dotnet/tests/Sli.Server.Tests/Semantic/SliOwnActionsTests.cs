@@ -119,9 +119,9 @@ public sealed class SliOwnActionsTests
         Assert.Equal(new[] { "ExampleService", @"\ExampleTask" }.Order(StringComparer.Ordinal), targets.Order(StringComparer.Ordinal));
 
         Dictionary<string, string> Audit(Guid guid) => new() { ["SubcategoryGuid"] = guid.ToString("B"),
-            ["AuditPolicyChanges"] = "%%8449", ["SubjectUserSid"] = "S-1-5-18", ["SubjectUserName"] = "DC$", ["SubjectLogonId"] = "0x3e7" };
+            ["AuditPolicyChanges"] = "%%8449, %%8451", ["SubjectUserSid"] = "S-1-5-18", ["SubjectUserName"] = "DC$", ["SubjectLogonId"] = "0x3e7" };
         JsonObject Observation(Guid guid) => new() { ["guid"] = guid.ToString(), ["enabled_at"] = at.ToString("O"),
-            ["state"] = "ok", ["actual_success"] = true };
+            ["state"] = "ok", ["actual_success"] = true, ["actual_failure"] = true };
     }
 
     [Fact]

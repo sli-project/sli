@@ -11,6 +11,7 @@ vi.mock("../../api/client", async (original) => {
   const actual = await original<typeof import("../../api/client")>();
   return { ...actual, api: { ...actual.api, notificationWorkspace: (...args: unknown[]) => mock.workspace(...args),
     platformSettings: async () => ({ items: [] }),
+    testNotificationChannel: async () => ({ job_id: "fixture-test", state: "pending" }),
     telegramSetup: (...args: unknown[]) => mock.telegram(...args), smtpSetupStatus: async () => ({
       host: "mail.example.test", port: 587, username: "fixture", sender: "sender@example.test", secret_set: true,
       self_user_id: 2, needs_save: false, recipients: [{ user_id: 2, mailbox: "recipient@example.test" }],
@@ -62,8 +63,7 @@ it("separates channel configuration from recorded attempts and deliveries", asyn
 });
 
 it("sends a Telegram test in the panel and shows the actual delivery time", async () => {
-  mock.telegram.mockImplementation(async (action: string) => action === "test" ? { job_id: "fixture-test", state: "pending" }
-    : { secret_set: true, chat_bound: true, chat_name: "Fixture chat" });
+  mock.telegram.mockResolvedValue({ secret_set: true, chat_bound: true, chat_name: "Fixture chat" });
   const data = workspace(); data.items[0] = { ...data.items[0], state: "accepted", result_code: "accepted" };
   mock.workspace.mockResolvedValue(data);
   mount();

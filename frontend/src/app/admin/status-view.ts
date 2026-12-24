@@ -148,6 +148,7 @@ const detectionNames: Record<string, MessageKey> = {
   "qw.asrep-roasting": "security.problems.presentation.asrep_title",
   "qw.dcsync": "security.problems.presentation.dcsync_title",
   "qw.new-account-admin": "security.problems.presentation.new_admin_title",
+  "qw.workstation-local-admin": "security.problems.presentation.qw.workstation-local-admin.title",
   "qw.privileged-group-addition": "security.problems.presentation.privilege_title",
 };
 
@@ -306,7 +307,7 @@ export function statusSources(health: AgentCollectionHealth | null | undefined, 
       const lastData = newestAgentTime((availability.state === "silent" ? active : channels).map((channel) => channel.last_packet_at));
       const name = agent.name.trim().slice(0, 200) || t("agents.enrollmentReason.unknownComputer");
       const diagnosis = availability.state === "online" && active.length
-        ? collectionDiagnosis(agent, timeZone, agent.collection_interval_seconds)
+        ? collectionDiagnosis(agent, timeZone, agent.collection_interval_seconds, health?.checked_at_utc)
         : null;
       const time = formatDateTime(lastData, timeZone, { withYear: false });
       // A stream the server expects but that never reported: the deadline time is its own, not another channel's packet.

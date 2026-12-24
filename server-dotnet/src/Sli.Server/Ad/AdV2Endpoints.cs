@@ -170,7 +170,7 @@ public static class AdV2Endpoints
                 {
                     (csv, exportRows) = AdInfrastructure.Export(result, request);
                 }
-                else csv = key=="ad.computers.v6"&&request.Tab=="computers"?AdInventoryRows.ComputerCsv(exportRows):key=="ad.infrastructure"?AdInfrastructure.CsvControls(exportRows):Csv(exportColumns,exportRows);
+                else csv = key=="ad.computers.v6"&&request.Tab=="computers"?AdInventoryRows.ComputerCsv(exportRows,request.Timezone,request.English):key=="ad.infrastructure"?AdInfrastructure.CsvControls(exportRows,request.English,request.Timezone):Csv(exportColumns,exportRows,request.Timezone,request.English);
                 byte[] body = [0xef, 0xbb, 0xbf, .. Encoding.UTF8.GetBytes(csv)]; c.Response.ContentType = "text/csv; charset=utf-8"; c.Response.ContentLength = body.Length;
                 c.Response.Headers.ContentDisposition = $"attachment; filename=\"sli-{key}.csv\""; c.Response.Headers["X-Sli-Export-Truncated"] = result["has_more"]!.GetValue<bool>() ? "true" : "false";
                 c.Response.Headers["X-Sli-Export-Rows"] = exportRows.Count.ToString(CultureInfo.InvariantCulture); await c.Response.Body.WriteAsync(body, ct); return;
@@ -343,16 +343,27 @@ public static class AdV2Endpoints
                 return copy;
             }));
     }
-    internal static string CsvCell(string value,char delimiter=',')
+    internal static string CsvCell(string value,char delimiter=';')
     {
         if(value.StartsWith('\t')||value.StartsWith('\r')||value.StartsWith('\n')||value.TrimStart().Length>0&&"=+-@".Contains(value.TrimStart()[0]))value="'"+value;
         return value.IndexOfAny([delimiter,'"','\r','\n'])>=0?"\""+value.Replace("\"","\"\"")+"\"":value;
     }
-    internal static string Csv(JsonArray columns, JsonArray rows)
+    internal static string Csv(JsonArray columns, JsonArray rows, string? timezone = null, bool english = false)
     {
         string Cell(JsonNode column,JsonNode? row)
-        {var node=(column.Text("path")??column.Text("key")!).Split('.').Aggregate(row,(value,part)=>value?[part]);string value=PythonText(node);if(column["labels"] is JsonObject labels&&labels[value] is {} label)value=label.ToString();return CsvCell(value);}
-        var b = new StringBuilder(); b.AppendJoin(',', columns.Select(c => CsvCell(c!.Text("label")??""))).Append("\r\n");
-        foreach (var row in rows) b.AppendJoin(',', columns.Select(c=>Cell(c!,row))).Append("\r\n");return b.ToString();
+        {
+            string path = column.Text("path")??column.Text("key")!;
+            var node=path.Split('.').Aggregate(row,(value,part)=>value?[part]);
+            string value=node is JsonValue v && v.TryGetValue<bool>(out bool flag)
+                ? english ? (flag ? "Yes" : "No") : (flag ? "Да" : "Нет")
+                : node is JsonArray a ? string.Join(", ", a.Where(n => n is not null).Select(PythonText))
+                : PythonText(node);
+            if(column["labels"] is JsonObject labels&&labels[value] is {} label)value=label.ToString();
+            else if(timezone is not null && Sli.Server.Reporting.V2.ReportCsv.IsTimestampColumn(column.AsObject(), path) && value.Length > 0)
+                value=Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(value, timezone);
+            return CsvCell(value, ';');
+        }
+        var b = new StringBuilder(); b.AppendJoin(';', columns.Select(c => CsvCell(c!.Text("label")??"", ';'))).Append("\r\n");
+        foreach (var row in rows) b.AppendJoin(';', columns.Select(c=>Cell(c!,row))).Append("\r\n");return b.ToString();
     }
 }

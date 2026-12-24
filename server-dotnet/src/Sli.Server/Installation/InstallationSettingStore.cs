@@ -111,8 +111,51 @@ public sealed partial class InstallationService
             values[entry.Key] = Typed(Text(resolved["stored_value"] ?? resolved["value"]), entry.Value!.AsObject());
             sources[entry.Key] = resolved["source"]!.DeepClone();
         }
-        return new() { ["plugin_id"] = id, ["schema"] = metadata["settings"]!.DeepClone(), ["values"] = values, ["sources"] = sources, ["rules"] = metadata["rules"]!.DeepClone() };
+        return new() { ["plugin_id"] = id, ["schema"] = metadata["settings"]!.DeepClone(), ["values"] = values, ["sources"] = sources, ["rules"] = CheckRules(id, metadata["rules"]!.AsArray()) };
     }
+    internal sealed record ProblemSelector(string RuleCode, string? FileCheck = null);
+
+    internal static ProblemSelector? Selector(string plugin, string rule, bool requireKnown = false) => (plugin, rule) switch
+    {
+        ("sli.ad", "live_spray") => new("semantic.qw.password-spray"),
+        ("sli.ad", "live_brute") => new("semantic.qw.password-brute-force"),
+        ("sli.file-audit", "file-audit.broad-write") => new("semantic.qw.file-acl-broad-write"),
+        ("sli.file-audit", "file-audit.mass-write") => new("semantic.qw.file-ransom", "write"),
+        ("sli.file-audit", "file-audit.mass-delete") => new("semantic.qw.file-ransom", "delete"),
+        ("sli.file-audit", "file-audit.out-of-hours" or "file-audit.acl-review" or "file-audit.direct-user-rights"
+            or "file-audit.disabled-account-rights" or "file-audit.mass-read") => null,
+        ("sli.ad", "password_age" or "inactivity" or "distributed_password_spray") => null,
+        ("sli.workstations", "C02") => new("semantic.qw.workstation-local-admin"),
+        ("sli.workstations", "C07") or ("sli.remote-access", "qw.nps-denials") => null,
+        _ => requireKnown ? throw new ArgumentOutOfRangeException(nameof(rule)) : null
+    };
+
+    internal static JsonArray CheckRules(string plugin, JsonArray rules)
+    {
+        var result = rules.DeepClone().AsArray();
+        if (plugin == "sli.ad")
+        {
+            var index = result.ToList().FindIndex(row => Text(row?["rule_id"]) == "distributed_password_spray");
+            if (index >= 0)
+            {
+                result.Insert(index, Live("live_spray", "pluginPage.checks.liveSprayLabel"));
+                result.Insert(index + 1, Live("live_brute", "pluginPage.checks.liveBruteLabel"));
+            }
+        }
+        foreach (var row in result.OfType<JsonObject>())
+        {
+            var selector = Selector(plugin, Text(row["rule_id"]));
+            row["problem"] = selector is null ? null : new JsonObject {
+                ["rule_code"] = selector.RuleCode, ["file_check"] = selector.FileCheck
+            };
+        }
+        return result;
+
+        static JsonObject Live(string id, string name) => new() {
+            ["rule_id"] = id, ["name"] = name, ["settings"] = new JsonArray(), ["core_settings"] = new JsonArray()
+        };
+    }
+
     static JsonNode? Typed(string value, JsonObject node)
     {
         if (value.Length == 0) return null;

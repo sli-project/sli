@@ -203,7 +203,7 @@ public sealed class KerberosDetectionTests
                         await CopyEvidence(session, id, domain, row, asrep, null, ct);
                     int count = (batch + 1) * events.Length;
                     object?[] update = ["Saved title", "high", 1m, "2026-11-13T08:00:00Z", "2026-11-13T08:00:49Z",
-                        null, null, null, "", "", "", count, (long)count, id, null];
+                        null, null, null, "", "", "", count, (long)count, id, null, false];
                     await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, update);
                     await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, update);
                     var stored = (await session.QueryAsync("select repeat_count,evidence_count from findings where id=$1", ct, id))[0]!;

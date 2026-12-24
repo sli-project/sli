@@ -31,6 +31,7 @@ function mount(items = [rule], onTemplates?: (kind: string) => void) {
       { time: rule.fired_at, problem_title: "Sign-in", object: "<fixture>" },
     ] });
     return Response.json({ items, catalog: [
+      { category: "endpoints", kind: "qw.workstation-local-admin" },
       { category: "logons", kind: "qw.password-spray" }, { category: "tickets", kind: "qw.kerberoasting" },
     ], subtypes: ["disk_full"] });
   });
@@ -61,6 +62,13 @@ it("localizes migrated names, keeps custom names and opens the selected template
   expect(screen.getByLabelText(t("notify.name"))).toHaveProperty("value", "Проблемы безопасности · Telegram");
   fireEvent.click(screen.getByText(t("notify.templates")));
   expect(onTemplates).toHaveBeenCalledWith("qw.password-spray");
+});
+
+it.each(["en", "ru"] as const)("names local administrator alerts in %s", async locale => {
+  setLocale(locale);
+  mount([{ ...rule, options: { ...rule.options, kinds: ["qw.workstation-local-admin"] } }]);
+  const row = (await screen.findByText("On call")).closest("tr")!;
+  expect(row.textContent).toContain(locale === "en" ? "New local administrator" : "Новый локальный администратор");
 });
 
 it.each(["en", "ru"] as const)("shows saved conditions, destination, last trigger and a named disable confirmation in %s", async locale => {

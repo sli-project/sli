@@ -444,11 +444,34 @@ public sealed class AdInventoryTests
             ["qualification"]="passed", ["basis"]="removed basis", ["authority"]="collector_diagnostic",
             ["source_section"]="domain_health", ["observed_at_utc"]="2026-11-01T12:00:00Z"
         });
-        var csv=AdInfrastructure.CsvControls(rows);
+        var csv=AdInfrastructure.CsvControls(rows, timezone: "Asia/Novosibirsk");
         Assert.DoesNotContain("Основание",csv);
         Assert.DoesNotContain("removed basis",csv);
         Assert.Equal("Параметр;Объект;Тип объекта;Контекст;Фактическое значение;Ожидаемое условие;Результат;Источник правила;Секция;Наблюдалось\r\n"
-            + "'=1+1;dc.example.test;domain_controller;{};passed;passed;passed;collector_diagnostic;domain_health;2026-11-01T12:00:00Z\r\n",csv);
+            + "'=1+1;dc.example.test;Контроллер домена;;Пройдено;Пройдено;Пройдено;Диагностика сборщика;Состояние домена;01.11.2026 19:00:00\r\n",csv);
+    }
+
+    [Fact] public void Infrastructure_and_computer_csv_localize_context_and_english_headers()
+    {
+        var infraRows = new JsonArray(new JsonObject {
+            ["label"]="GC", ["entity_name"]="dc.example.test", ["entity_type"]="domain_controller",
+            ["object_context"]=new JsonObject { ["is_global_catalog"] = true }, ["actual_value"]="passed",
+            ["expected_condition"]="passed", ["qualification"]="passed", ["authority"]="collector_diagnostic",
+            ["source_section"]="domain_health", ["observed_at_utc"]="2026-11-01T12:00:00Z"
+        });
+        var ruInfra = AdInfrastructure.CsvControls(infraRows, english: false, timezone: "UTC");
+        Assert.Contains("Global Catalog: Да", ruInfra);
+        Assert.DoesNotContain("is_global_catalog", ruInfra);
+        var enInfra = AdInfrastructure.CsvControls(infraRows, english: true, timezone: "UTC");
+        Assert.Contains("Global Catalog: Yes", enInfra);
+        Assert.StartsWith("Check;Object;Object type;Context;", enInfra);
+
+        var enComp = AdInventoryRows.ComputerCsv(new JsonArray(new JsonObject {
+            ["display_name"]="pc1.example.test", ["account_state"]=true
+        }), timezone: "UTC", english: true);
+        Assert.StartsWith("Computer;DNS name;AD state;", enComp);
+        Assert.Contains(";Yes;", enComp);
+        Assert.DoesNotContain(";Да;", enComp);
     }
 
     [Fact] public void Password_parameters_compare_collected_values_with_the_report_conditions()
@@ -582,7 +605,7 @@ public sealed class AdInventoryTests
         Assert.Equal("policy_not_defined", AdJson.Text(quota, "qualification"));
         var csv = AdInfrastructure.CsvControls(new JsonArray(quota.DeepClone()));
         Assert.Contains("10;", csv);
-        Assert.Contains("policy_not_defined", csv);
+        Assert.Contains("Требование не задано", csv);
     }
 
     [Fact] public void Cursor_interoperates_with_python_and_rejects_another_domain_or_filter()
@@ -616,7 +639,7 @@ public sealed class AdInventoryTests
     [Fact] public void Csv_preserves_lists_state_labels_and_neutralizes_formulas()
     {
         var columns=JsonNode.Parse("[{\"key\":\"name\",\"label\":\"Имя\"},{\"key\":\"groups\",\"label\":\"Группы\"},{\"key\":\"state\",\"label\":\"Состояние\",\"labels\":{\"unknown\":\"Нет данных\"}}]")!.AsArray();
-        var rows=JsonNode.Parse("[{\"name\":\"=1+1\",\"groups\":[\"one\",\"two\"],\"state\":\"unknown\"}]")!.AsArray();Assert.Equal("Имя,Группы,Состояние\r\n'=1+1,\"one, two\",Нет данных\r\n",AdV2Endpoints.Csv(columns,rows));
+        var rows=JsonNode.Parse("[{\"name\":\"=1+1\",\"groups\":[\"one\",\"two\"],\"state\":\"unknown\"}]")!.AsArray();Assert.Equal("Имя;Группы;Состояние\r\n'=1+1;one, two;Нет данных\r\n",AdV2Endpoints.Csv(columns,rows));
     }
     [Theory][InlineData("0")][InlineData("01")][InlineData("+1")][InlineData(" 1")][InlineData("9223372036854775808")]
     public void Domain_parser_rejects_noncanonical_ids(string value)

@@ -4881,6 +4881,9 @@
     "title_ru": "Новый локальный администратор",
     "attack": [],
     "how_sli_sees_it": {
+      "detections": [
+        "qw.workstation-local-admin"
+      ],
       "signals": [
         "local_admin_added"
       ],

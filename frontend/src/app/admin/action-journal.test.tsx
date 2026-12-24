@@ -113,6 +113,8 @@ it("quotes every CSV cell, removes line breaks, bounds text and neutralises form
     expect(journalCsvCell("\t  " + symbol + "1")).toMatch(/^"'/);
   expect(journalCsvCell('abc,"\n')).toBe('"abc,"" "');
   expect(journalCsvCell("x".repeat(1200))).toHaveLength(1026);
+  expect(journalCsvCell("192.0.2.1")).toBe('"192.0.2.1"');
+  expect(journalCsvCell("=1+1")).toBe('"\'=1+1"');
 });
 
 it("exports every filtered page using the same period and redaction as the table", async () => {
@@ -143,6 +145,7 @@ it("exports every filtered page using the same period and redaction as the table
   });
   expect(body).toContain("'=1+1");
   expect(body).toContain("second-user");
+  expect(body).toContain('";"');
   expect(body).not.toContain("synthetic-secret");
   await waitFor(() => expect(revoke).toHaveBeenCalled());
 });

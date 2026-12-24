@@ -48,14 +48,21 @@ export const telegramStatusOptions = {
 };
 
 export function useChannelSeverity(item: NotificationChannel) {
-  const [edit, setEdit] = useState<{ previous: NotificationSeverity; next: NotificationSeverity }>();
+  const [edit, setEdit] = useState<{ previous?: NotificationSeverity; next: NotificationSeverity }>();
   const current = item.minimum_severity;
-  const changed = edit !== undefined && edit.previous !== edit.next;
-  const save = async () => {
+  const previous = edit?.previous ?? current;
+  const changed = edit !== undefined && previous !== undefined && previous !== edit.next;
+  const save = async (channel = item) => {
     if (!changed) return;
-    const body = { enabled: item.enabled, tls_mode: item.tls_mode, secret_ref: item.secret_ref, revision: item.revision,
-      minimum_severity: edit.next, previous_minimum_severity: edit.previous };
-    await api.updateNotificationChannel(item.kind, body);
+    const body = { enabled: channel.enabled, tls_mode: channel.tls_mode, secret_ref: channel.secret_ref, revision: channel.revision,
+      minimum_severity: edit.next, previous_minimum_severity: previous };
+    try {
+      await api.updateNotificationChannel(item.kind, body);
+    } catch (error) {
+      // Both dialogs refresh the channel after a conflict. Keep only the draft choice.
+      if (error instanceof ApiResponseError && error.status === 409) setEdit({ next: edit.next });
+      throw error;
+    }
     setEdit(undefined);
   };
   const field = (disabled: boolean) => current && <div className="sli-ds-field" data-width="compact">
@@ -67,8 +74,8 @@ export function useChannelSeverity(item: NotificationChannel) {
   return { field, changed, save };
 }
 
-export function TelegramSetupPanel({ item, canConfigure, onClose, onRefresh }: {
-  item: NotificationChannel; canConfigure: boolean; onClose: () => void; onRefresh: () => void | Promise<void>;
+export function TelegramSetupPanel({ item, focusTest, canConfigure, onClose, onRefresh }: {
+  item: NotificationChannel; focusTest?: boolean; canConfigure: boolean; onClose: () => void; onRefresh: () => void | Promise<void>;
 }) {
   const overlays = useOverlays();
   const time = useNotificationTime();
@@ -191,7 +198,7 @@ export function TelegramSetupPanel({ item, canConfigure, onClose, onRefresh }: {
       </div>
     </div> : chats.isSuccess ? <span role="status">{t("notify.telegram.noChats")}</span> : null}
     {savedAt && !dirty ? <p role="status">{t("notify.savedAt", { time: time(savedAt) })}</p> : null}
-    <ChannelTest key={item.revision} channel="telegram" enabled={canConfigure && !busy && !dirty && !changing && item.enabled && saved && bound} onRefresh={onRefresh}/>
+    <ChannelTest key={item.revision} channel="telegram" focusTest={focusTest} enabled={canConfigure && !busy && !dirty && !changing && item.enabled && saved && bound} onRefresh={onRefresh}/>
     {view.state === "unavailable" || view.state === "denied" ? <p role="alert">{t(status.isError ? telegramSetupErrorKey(status.error) : view.state === "denied" ? "notify.denied" : "notify.telegram.error.unavailable")}</p> : null}
     {actionError && actionError !== "notify.telegram.error.invalidProxy" ? <p role="alert">{t(actionError)}</p> : null}
   </DetailDrawer>;

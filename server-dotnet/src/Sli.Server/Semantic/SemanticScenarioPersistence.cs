@@ -208,6 +208,13 @@ internal sealed partial class SemanticProduction
             await VerifyNative(session, await ScenarioNative(session, sid, ct, p.TaskProof), ct, p.TaskProof);
         }
         string fingerprint = "semantic:" + scenario.Text("scenario_key"), rule = "semantic." + scenario.Text("scenario_kind"); var strict = scenario["strict_keys_json"]!.AsObject(); string? actor = strict.Text("actor") ?? strict.Text("session_principal"), target = strict.Text("target_entity") ?? strict.Text("container_entity"), source = strict.Text("source_host") ?? strict.Text("source_ip");
+        if (p.WorkstationFacts is { } workstation)
+        {
+            fingerprint = "semantic:" + p.Strict.Text("entity");
+            actor = workstation.Text("actor_name") ?? workstation.Text("actor");
+            target = workstation.Text("member_name") ?? workstation.Text("member");
+            source = workstation.Text("station");
+        }
         if (p.DcCatalogEvidence is { } dcEvidence)
         {
             actor = dcEvidence.Text("actor");
@@ -240,7 +247,7 @@ internal sealed partial class SemanticProduction
             previousStatus is ("new" or "confirmed" or "repeated" or "active" or "review") &&
             (p.DcCatalogEvidence is not null || p.Policy.Source == "qw_signal" &&
                 Notifications.ProblemNotification.IsDiscreteEventRule(p.Policy.Selector)) ? [] : null;
-        if (kerberos && created.Count == 0)
+        if ((kerberos || p.WorkstationFacts is not null) && created.Count == 0)
         {
             if (SigmaProjection.At(finding, "first_seen_utc") < SigmaProjection.At(scenario, "first_seen_utc"))
                 findingFirst = finding.Text("first_seen_utc");
@@ -316,19 +323,32 @@ internal sealed partial class SemanticProduction
         var evidence = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding11, ct, id, id)).Single()!;
         if (evidence.Number("count") <= 0) throw new InvalidOperationException("finding_without_exact_evidence");
         int findingEvidenceCount = disabledAttempts ?? (int)evidence.Number("count");
-        int? repeats = dcRepeats ?? (rule == "semantic.qw.agent-tamper"
+        int? repeats = dcRepeats ?? (rule == "semantic.qw.agent-tamper" || p.WorkstationFacts is not null
             ? Math.Max(0, (int)evidence.Number("count") - 1) : (int?)null);
         string? severity = passwordSeverity ??
             (campaign is not null && finding.Text("severity") == "critical" ? "critical" : scenario.Text("risk_class"));
+        long? lastEventId = evidence["max_event_id"] is null ? null : evidence.Number("max_event_id");
+        bool replaceFacts = false;
+        if (p.WorkstationFacts is not null)
+        {
+            // The row is locked. A late import can have a larger ID than the newest occurrence.
+            long incoming = long.Parse(p.Native.Single().Text("native_id")!, System.Globalization.CultureInfo.InvariantCulture);
+            long previous = finding.Number("last_evidence_event_id");
+            replaceFacts = created.Count > 0 || (p.At, incoming).CompareTo((SigmaProjection.At(finding, "last_seen_utc"), previous)) > 0;
+            lastEventId = replaceFacts ? incoming : previous;
+            if (!replaceFacts) actor = target = source = null;
+        }
         var updated = campaign is not null && rule == "semantic.qw.audit-disabled" && created.Count == 0
             ? await session.QueryAsync("""
                 -- The findings columns store text. Compare instants first, then write ISO UTC.
-                update public.findings set last_seen_utc=
+                update public.findings set severity=$3,evidence_count=$4,last_evidence_event_id=$5,
+                    first_seen_utc=(to_jsonb(least(first_seen_utc::timestamptz,$1::timestamptz) at time zone 'UTC') #>> '{}') || '+00:00',
+                    last_seen_utc=
                     (to_jsonb(greatest(last_seen_utc::timestamptz,$1::timestamptz) at time zone 'UTC') #>> '{}') || '+00:00',
                     updated_at=now() where id=$2
                 returning status
-                """, ct, SigmaProjection.At(scenario, "last_seen_utc"), id)
-            : await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", findingEvidenceCount, evidence["max_event_id"] is null ? null : evidence.Number("max_event_id"), id, repeats);
+                """, ct, SigmaProjection.At(scenario, "last_seen_utc"), id, severity, findingEvidenceCount, evidence.Number("max_event_id"))
+            : await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding12, ct, scenario.Text("title"), severity, scenario.Number("confidence_score") / 100.0, findingFirst, findingLast, actor, target, source, scenario.Text("explanation"), scenario.Text("explanation"), "Review the linked evidence and validate the security impact.", findingEvidenceCount, lastEventId, id, repeats, replaceFacts);
         bool reopened = previousStatus == "closed" && updated.SingleOrDefault().Text("status") == "repeated";
         await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding13, ct, sid, id, job, fingerprint, findingEvidenceCount);
         var publication = (await session.QueryAsync(SemanticRiskSql.publish_enabled_scenario_finding14, ct, sid)).Single()!;

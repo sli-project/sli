@@ -26,6 +26,17 @@ public sealed class NotificationRulePostgresTests
             ProblemLifecycleTests.Access("security.queue"), true, "en", TestContext.Current.CancellationToken);
 
     [Fact]
+    public async Task New_local_administrator_is_selectable_as_an_endpoint_problem()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var catalog = (await Call(fixture))["catalog"]!.AsArray();
+        Assert.Contains(catalog, row => row?["category"]?.ToString() == "endpoints" &&
+            row["kind"]?.ToString() == "qw.workstation-local-admin");
+    }
+
+    [Fact]
     public async Task Journal_resolves_one_page_in_the_requested_language_within_the_readers_domains()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -108,8 +119,10 @@ public sealed class NotificationRulePostgresTests
             ["enabled"] = !smtp["enabled"]!.GetValue<bool>(), ["tls_mode"] = "tls",
             ["revision"] = smtp["revision"]!.DeepClone(), ["secret_ref"] = "SLI_NOTIFY_SMTP_PASSWORD"
         }.ToJsonString());
-        await Post($"{NotificationAdministrationEndpoints.Subscriptions}/{job.Subscription}/test",
-            new JsonObject { ["problem_id"] = Guid.NewGuid().ToString() }.ToJsonString());
+        notifications.Client.Status = NotificationSetupStub.Configured("telegram", 1);
+        await using (var owner = await fixture.Pg.OpenAsync(ct))
+            await PostCollectionPostgres.Sql(owner, "update notification_channels set enabled=true where kind='telegram'", ct);
+        await Post(NotificationAdministrationEndpoints.Channels + "/telegram/setup/test", "{}");
         await Post(NotificationAdministrationEndpoints.Rules, Rule().ToJsonString());
         await using var db = await factory.OpenAsync(ct);
         await using var command = new NpgsqlCommand("select action from action_journal673 where ip=@ip order by id", db);
@@ -185,9 +198,10 @@ public sealed class NotificationRulePostgresTests
                 await notifications.SmtpSaveAsync(actor, metadata, () => Task.CompletedTask, _ => Task.CompletedTask, ct);
                 break;
             case "test":
-                var problem = Guid.NewGuid();
-                await notifications.EnqueueAsync(actor, job.Subscription.ToString(), problem, ct, channelAudit: true);
-                await notifications.EnqueueAsync(actor, job.Subscription.ToString(), problem, ct, channelAudit: true);
+                await using (var owner = await fixture.Pg.OpenAsync(ct))
+                    await PostCollectionPostgres.Sql(owner, "update notification_channels set enabled=true where kind='telegram'", ct);
+                var telegram = (await notifications.ChannelsAsync(ct)).OfType<JsonObject>().Single(x => x["kind"]!.ToString() == "telegram");
+                await notifications.EnqueueTestAsync(actor, "telegram", telegram["revision"]!.GetValue<long>(), ct);
                 break;
         }
         var changes = await Single(action);

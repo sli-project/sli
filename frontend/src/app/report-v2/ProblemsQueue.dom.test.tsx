@@ -60,7 +60,7 @@ it("categorizes published Home rules in both languages", () => {
   const groups = [
     ["brute", "qw.password-success", "qw.password-brute-force"],
     ["spray", "qw.password-spray"],
-    ["privilege", "qw.disabled-account-logon", "qw.privileged-group-addition"],
+    ["privilege", "qw.disabled-account-logon", "qw.privileged-group-addition", "qw.workstation-local-admin"],
     ["kerberos", "qw.kerberoasting"],
     ["kerberosAttack", "qw.asrep-roasting"],
     ["agent", "qw.agent-tamper", "qw.agent-silenced"],
@@ -77,14 +77,19 @@ function renderQueue(data = (params: URLSearchParams) => {
   if (params.has("id")) return page([{ ...(params.get("id") === "43" ? third : problem), queue_participant: "operator.one" }]);
   if (params.get("fold") === "false") return page([problem, second]);
   return page(params.get("queue_view") === "active" ? [third] : [problem, third]);
-}, initialSearch = "domain=7") {
+}, initialSearch = "domain=7", otherPeriod = false) {
   const report = definitions.find((report) => report.key === key)!;
   vi.spyOn(api, "reportV2Definition").mockResolvedValue({ ...definition, params: report.params as ReportDefinitionDto["params"] });
   vi.spyOn(api, "riskResponsibles").mockResolvedValue({ items: [{ id: 8, username: "reviewer" }] });
   vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
   const reads = vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => data(params));
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  render(<QueryClientProvider client={client}><OverlayProvider><ReportRenderer reportKey={key} initialSearch={initialSearch}/></OverlayProvider></QueryClientProvider>);
+  const reportView = <ReportRenderer reportKey={key} initialSearch={initialSearch}/>;
+  render(<QueryClientProvider client={client}><OverlayProvider>
+    {otherPeriod ? <WorkspacePeriodContext.Provider value={{ period: { preset: "7d" }, setPeriod: vi.fn() }}>
+      {reportView}
+    </WorkspacePeriodContext.Provider> : reportView}
+  </OverlayProvider></QueryClientProvider>);
   return reads;
 }
 
@@ -522,6 +527,42 @@ it("assigns the selected findings to the chosen user", async () => {
   expect(decide).toHaveBeenLastCalledWith({ ids: [41, 43], assignee_id: 8 });
 });
 
+it.each([["7 days", 7], ["24 hours", 1]] as const)("moves the open queue window on refresh after choosing %s", async (label, days) => {
+  const user = userEvent.setup();
+  const incoming = { ...third, last_seen_utc: new Date(Date.now() + 30_000).toISOString() };
+  const reads = renderQueue(params => page(Date.parse(params.get("time_to")!) >= Date.parse(incoming.last_seen_utc)
+    ? [second, incoming] : [second]), "queue_view=open&period=30d");
+  await user.click(await screen.findByLabelText(/^Period ·/));
+  await user.click(screen.getByRole("radio", { name: label }));
+  await waitFor(() => {
+    const params = reads.mock.lastCall![1];
+    expect(Date.parse(params.get("time_to")!) - Date.parse(params.get("time_from")!)).toBe(days * 86_400_000);
+  });
+  const before = Date.parse(reads.mock.lastCall![1].get("time_to")!);
+  expect(screen.queryByRole("checkbox", { name: "Select problem #43" })).toBeNull();
+  vi.spyOn(Date, "now").mockReturnValue(before + 60_000);
+  await user.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(Date.parse(reads.mock.lastCall![1].get("time_to")!)).toBeGreaterThan(before));
+  await screen.findByRole("checkbox", { name: "Select problem #43" });
+  expect(screen.getByLabelText(`Period · ${label}`)).toBeTruthy();
+});
+
+it("keeps the check, domain and original instants across queue pages and refresh", async () => {
+  const user = userEvent.setup();
+  const bounds = { time_from: "2026-10-24T22:00:00Z", time_to: "2026-10-25T23:00:00Z", tz: "Europe/Berlin" };
+  const filters = { ...bounds, domain: "7", queue_view: "open", rule_code: "semantic.qw.file-ransom", file_check: "write" };
+  const reads = renderQueue(params => params.has("cursor") ? page([{ ...second, id: 51 }], 51)
+    : { ...page([{ ...second, id: 1 }], 51), has_more: true, next_cursor: "second-page" },
+    new URLSearchParams({ ...filters, period: "custom" }).toString(), true);
+  await screen.findByRole("checkbox", { name: "Select problem #1" });
+  await user.click(screen.getByRole("button", { name: "Next" }));
+  await screen.findByRole("checkbox", { name: "Select problem #51" });
+  const before = reads.mock.calls.length;
+  await user.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(reads.mock.calls.length).toBeGreaterThan(before));
+  for (const [, params] of reads.mock.calls) expect(Object.fromEntries(params)).toMatchObject(filters);
+});
+
 it("assigns only the selected row on the first page after refreshing from page two", async () => {
   const user = userEvent.setup();
   const decide = vi.spyOn(api, "decideProblems").mockResolvedValue({ status: "ok", changed: 1 });
@@ -764,4 +805,148 @@ it("does not name the selected domain for a problem found outside it", async () 
   const journal = await drawer.findByRole("link", { name: t("problems.drawer.journal") });
   await waitFor(() => expect(journal.getAttribute("href")).not.toContain("domain="));
   expect(drawer.queryByText(/\(example\.test\)/)).toBeNull();
+});
+
+it("T78: applies card and bulk decisions to all collapsed non-guess cohort members and shows total count", async () => {
+  const user = userEvent.setup();
+  const decide = vi.spyOn(api, "decideProblems").mockResolvedValue({ status: "ok", changed: 4 });
+  const cohort = ["rule-entity", "synthetic", "c".repeat(64)];
+  const rep = { ...second, id: 101, rule_code: "semantic.qw.adminsdholder", title_text: "AdminSDHolder ACL changed", status: "new", problem_cohort: cohort, occurrence_count: 4 };
+  const members = [101, 102, 103, 104].map((id) => ({ ...rep, id, problem_cohort: [], occurrence_count: 1 }));
+  renderQueue((params) => {
+    if (params.has("id")) return page(members.filter((m) => String(m.id) === params.get("id")));
+    if (params.has("cohort")) return page(members, 4);
+    return page([rep]);
+  });
+
+  // Bulk checkbox path: bulk bar shows 4, modal shows 4, payload carries cohort_groups.
+  await user.click(await screen.findByRole("checkbox", { name: "Select problem #101" }));
+  const bulk = screen.getByRole("group", { name: "Selected problems" });
+  expect(bulk.textContent).toContain("Selected 4");
+  await user.click(within(bulk).getByRole("button", { name: "Change state" }));
+  const dialog = await screen.findByRole("dialog", { name: "Change state" });
+  expect(dialog.querySelector("[data-decision-count]")?.textContent).toContain("4");
+  await user.click(within(dialog).getByRole("button", { name: "Save decision" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledWith({
+    ids: [101], state: "active", cohort_groups: { "101": [101, 102, 103, 104] },
+  }));
+});
+
+it("T78: keeps expanded member decision separate without cohort_groups", async () => {
+  const user = userEvent.setup();
+  const decide = vi.spyOn(api, "decideProblems").mockResolvedValue({ status: "ok", changed: 1 });
+  const cohort = ["rule-entity", "synthetic", "d".repeat(64)];
+  const rep = { ...second, id: 201, rule_code: "semantic.qw.adminsdholder", title_text: "AdminSDHolder ACL changed", status: "new", problem_cohort: cohort, occurrence_count: 2 };
+  const m1 = { ...rep, id: 201, problem_cohort: [], occurrence_count: 1 };
+  const m2 = { ...rep, id: 202, problem_cohort: [], occurrence_count: 1, title_text: "AdminSDHolder member two" };
+  renderQueue((params) => {
+    if (params.has("id")) return page([m1, m2].filter((m) => String(m.id) === params.get("id")));
+    if (params.has("cohort")) return page([m1, m2], 2);
+    return page([rep]);
+  });
+
+  await user.click(await screen.findByRole("button", { name: "AdminSDHolder ACL changed" }));
+  await user.click(await screen.findByRole("checkbox", { name: "Select problem #202" }));
+  const bulk = screen.getByRole("group", { name: "Selected problems" });
+  expect(bulk.textContent).toContain("Selected 1");
+  await user.click(within(bulk).getByRole("button", { name: "Change state" }));
+  const dialog = await screen.findByRole("dialog", { name: "Change state" });
+  expect(dialog.querySelector("[data-decision-count]")?.textContent).toContain("1");
+  await user.click(within(dialog).getByRole("button", { name: "Save decision" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledWith({ ids: [202], state: "active" }));
+});
+
+it("T78: paginates 405 cohort members into one atomic request and skips mixed states", async () => {
+  const user = userEvent.setup();
+  const decide = vi.spyOn(api, "decideProblems").mockResolvedValue({ status: "ok", changed: 405 });
+  const cohort = ["rule-entity", "synthetic", "e".repeat(64)];
+  const rep = { ...second, id: 1001, rule_code: "semantic.qw.task-changed", title_text: "Scheduled task changed", status: "new", problem_cohort: cohort, occurrence_count: 405 };
+  const allOpen = Array.from({ length: 405 }, (_, i) => ({ ...rep, id: 1001 + i, problem_cohort: [], occurrence_count: 1 }));
+  const closedExtra = { ...rep, id: 2001, status: "closed", problem_cohort: [], occurrence_count: 1 };
+  renderQueue((params) => {
+    if (params.has("cohort")) {
+      const cursor = params.get("cursor");
+      if (!cursor) return { ...page([...allOpen.slice(0, 200), closedExtra], 405), has_more: true, next_cursor: "p2" };
+      if (cursor === "p2") return { ...page(allOpen.slice(200, 400), 405), has_more: true, next_cursor: "p3" };
+      return page(allOpen.slice(400), 405);
+    }
+    return page([rep]);
+  });
+
+  await user.click(await screen.findByRole("checkbox", { name: "Select problem #1001" }));
+  await user.click(within(screen.getByRole("group", { name: "Selected problems" })).getByRole("button", { name: "Change state" }));
+  const dialog = await screen.findByRole("dialog", { name: "Change state" });
+  expect(dialog.querySelector("[data-decision-count]")?.textContent).toContain("405");
+  await user.click(within(dialog).getByRole("button", { name: "Save decision" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledTimes(1));
+  const payload = decide.mock.calls[0][0];
+  expect(payload.ids).toEqual([1001]);
+  expect(payload.cohort_groups?.["1001"]).toHaveLength(405);
+  expect(payload.cohort_groups?.["1001"]).not.toContain(2001);
+});
+
+it("T78: aborts with atomic message when a new repeat arrives while the modal is open", async () => {
+  const user = userEvent.setup();
+  const decide = vi.spyOn(api, "decideProblems").mockResolvedValue({ status: "ok", changed: 4 });
+  const cohort = ["rule-entity", "synthetic", "f".repeat(64)];
+  const rep = { ...second, id: 301, rule_code: "semantic.qw.adminsdholder", title_text: "AdminSDHolder ACL changed", status: "new", problem_cohort: cohort, occurrence_count: 4 };
+  const fiveMembers = [301, 302, 303, 304, 305].map((id) => ({ ...rep, id, problem_cohort: [], occurrence_count: 1 }));
+  renderQueue((params) => params.has("cohort") ? page(fiveMembers, 5) : page([rep]));
+
+  await user.click(await screen.findByRole("checkbox", { name: "Select problem #301" }));
+  await user.click(within(screen.getByRole("group", { name: "Selected problems" })).getByRole("button", { name: "Change state" }));
+  const dialog = await screen.findByRole("dialog", { name: "Change state" });
+  await user.click(within(dialog).getByRole("button", { name: "Save decision" }));
+  expect((await within(dialog).findByRole("alert")).textContent).toMatch(/nothing was changed/i);
+  expect(decide).not.toHaveBeenCalled();
+});
+
+it("T78: decides collapsed cohort from problem card preview with full count and shows atomic error on 409/500", async () => {
+  const user = userEvent.setup();
+  const decide = vi.spyOn(api, "decideProblems")
+    .mockRejectedValueOnce(new ApiResponseError(409, "cohort_changed"))
+    .mockRejectedValueOnce(new ApiResponseError(500, "internal_error"))
+    .mockResolvedValueOnce({ status: "ok", changed: 4 });
+  const cohort = ["rule-entity", "synthetic", "1".repeat(64)];
+  const rep = { ...second, id: 401, rule_code: "semantic.qw.adminsdholder", title_text: "AdminSDHolder ACL changed", status: "new", problem_cohort: cohort, occurrence_count: 4 };
+  const members = [401, 402, 403, 404].map((id) => ({ ...rep, id, problem_cohort: [], occurrence_count: 1 }));
+  vi.spyOn(api, "problemsTrend").mockRejectedValue(new ApiResponseError(500));
+  vi.spyOn(api, "reportV2Definition").mockResolvedValue({ ...definition, default_domain_id: 7 });
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) => {
+    if (params.has("id") && params.get("fold") === "true") return page([rep]);
+    if (params.has("id")) return page(members.filter((m) => String(m.id) === params.get("id")));
+    if (params.has("cohort")) return page(members, 4);
+    return page([rep]);
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><OverlayProvider>
+    <ReportRenderer reportKey={key} startScreen initialSearch="domain=7"/>
+  </OverlayProvider></QueryClientProvider>);
+  await user.click(await screen.findByRole("link", { name: "AdminSDHolder ACL changed" }));
+  const drawer = await screen.findByRole("dialog");
+  await user.click(within(drawer).getByRole("button", { name: "Start work" }));
+  const modal = await screen.findByRole("dialog", { name: "Change state" });
+  expect(modal.querySelector("[data-decision-count]")?.textContent).toContain("4");
+  await user.click(within(modal).getByRole("button", { name: "Save decision" }));
+  expect((await within(modal).findByRole("alert")).textContent).toMatch(/changed.*nothing was changed/i);
+  await user.click(within(modal).getByRole("button", { name: "Retry" }));
+  expect((await within(modal).findByRole("alert")).textContent).toMatch(/nothing was changed/i);
+  await user.click(within(modal).getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledTimes(3));
+  expect(decide.mock.calls[2][0]).toEqual({ ids: [401], state: "active", cohort_groups: { "401": [401, 402, 403, 404] } });
+});
+
+it("T78: hides checkboxes and decision controls when user lacks manage permission", async () => {
+  const cohort = ["rule-entity", "synthetic", "2".repeat(64)];
+  const rep = { ...second, id: 501, title_text: "AdminSDHolder ACL changed", status: "new", problem_cohort: cohort, occurrence_count: 4 };
+  const orig = access.canManage;
+  access.canManage = false;
+  try {
+    renderQueue(() => page([rep]));
+    await screen.findByRole("button", { name: "AdminSDHolder ACL changed" });
+    expect(screen.queryByRole("checkbox", { name: /Select problem/ })).toBeNull();
+  } finally {
+    access.canManage = orig;
+  }
 });

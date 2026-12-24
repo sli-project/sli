@@ -8,6 +8,8 @@ using Sli.Server.Domains;
 using Sli.Server.Problems;
 using Sli.Server.Reporting.V2;
 using Sli.Server.Semantic.Detections;
+using Sli.Server.Tests.Agents;
+using Sli.Server.Tests.Reporting;
 using Xunit;
 
 namespace Sli.Server.Tests.Domains;
@@ -23,11 +25,12 @@ public sealed class HomeDecisionsParityTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     private static JsonObject Row(object value) => JsonSerializer.SerializeToNode(value)!.AsObject();
 
-    private static HomeReport Queue(bool identity = true, bool exact = false, long[]? ids = null)
+    private static HomeReport Queue(bool identity = true, bool exact = false, long[]? ids = null, bool technical = false)
     {
         var fields = new HashSet<string> { "security" };
         if (identity) fields.Add("identity_basic");
         if (exact) fields.Add("raw_evidence");
+        if (technical) fields.Add("technical");
         var grant = new AtomicReportGrant(JsonSerializer.SerializeToElement(new { kind = "domain", ids = ids ?? [7, 8] }),
             fields, new HashSet<string> { "view" }, 1, 1);
         return new(new("security.problems", "security.queue", "domain", new HashSet<string> { "security" }, new HashSet<string>(), null, false),
@@ -175,7 +178,7 @@ public sealed class HomeDecisionsParityTests
             .Concat(new[] {
                 "qw.password-spray", "qw.password-brute-force", "qw.password-success", "qw.disabled-account-logon",
                 "qw.account-watch", "qw.account-decoy", "qw.file-decoy", "qw.file-ransom", "qw.file-acl-broad-write",
-                "qw.nps-denials", "qw.dc-adws-client", "qw.new-account-admin", "qw.dcsync", "qw.privileged-group-addition",
+                "qw.workstation-local-admin", "qw.nps-denials", "qw.dc-adws-client", "qw.new-account-admin", "qw.dcsync", "qw.privileged-group-addition",
                 "qw.audit-disabled", "qw.security-log-cleared", "security.audit_controls_changed",
                 "security.privileged_group_member_added", "security.scheduled_task_created",
                 "security.dc_scheduled_task_created", "security.dc_service_installed",
@@ -229,11 +232,53 @@ public sealed class HomeDecisionsParityTests
         var rows = new Rows();
         rows.Groups![0]["id"] = 7;
         rows.Groups[0]["cohort"] = new JsonArray("rule-source", "synthetic-0", "private-host");
-        var payload = await Summary(rows, Queue(), "&domain_id=7");
+        var queue = Queue(ids: [7], technical: true);
+        queue = queue with { Decision = queue.Decision with { Grants = queue.Decision.Grants.Concat(Queue(ids: [8]).Decision.Grants).ToArray() } };
+        var payload = await Summary(rows, queue, "&domain_id=7");
         Assert.DoesNotContain("private-host", payload.ToJsonString());
         var group = payload["groups"]![0]!;
         Assert.Equal(group["key"]!.ToString(), Link(group)["cohort"].ToString());
-        Assert.True(JsonNode.DeepEquals(new JsonArray("group", 7), JsonNode.Parse(Link(group)["cohort"].ToString())));
+        var cohort = Link(group)["cohort"].ToString();
+        Assert.True(JsonNode.DeepEquals(new JsonArray("group", 7), JsonNode.Parse(cohort)));
+        var access = Problems.ProblemLifecycleTests.Access("security.queue", grants: queue.Decision.Grants);
+        var context = new ReportQueryContext(new ReportDefinitionRegistry().Get("security.problems")!, access.Decision,
+            new("session", 11, "viewer"), new() { ["cohort"] = cohort, ["queue_view"] = "open" }, new(null, 1, "UTC", null, "desc", null),
+            ReportScope.All, [7], "view", fields => queue.Fields([7, 8], fields.ToArray()), queue.Decision.Grants);
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(Ct);
+        await using var db = await fixture.Pg.OpenAsync(Ct);
+        await ProblemQueuePagingTests.SeedPopulation(db, Ct);
+        await PostCollectionPostgres.Sql(db, """
+            insert into domains(id,forest_id,fqdn)
+                select n,forest_id,n||'.example.test' from domains cross join generate_series(7,8) n where id=1;
+            update finding_event_copies337 set domain_id=finding_id where finding_id in (7,8);
+            update findings set target='',source='private-host',rule_code='synthetic-0' where id in (7,8);
+            """, Ct);
+        var reader = new SecurityProblemsReader(new ProblemRepository(
+            new ProblemQueuePagingTests.ReaderConnections(fixture), TimeProvider.System), new ProblemQueuePagingTests.NoEvidence());
+        var page = await reader.QueryAsync(context, Ct);
+        Assert.Equal(7L, Assert.Single(page["items"]!.AsArray())!["id"]!.GetValue<long>());
+        Assert.Equal(1L, page["filtered_count"]!.GetValue<long>());
+        Assert.Null(page["next_cursor"]);
+        Assert.DoesNotContain("private-host", page.ToJsonString());
+        Assert.DoesNotContain(new JsonArray("group", 8).ToJsonString(), page.ToJsonString());
+
+        context.Params["cohort"] = new JsonArray("group", 8).ToJsonString();
+        var other = await reader.QueryAsync(context with { DomainIds = [8] }, Ct);
+        Assert.Equal(8L, Assert.Single(other["items"]!.AsArray())!["id"]!.GetValue<long>());
+
+        // A guessed anchor must not disclose the other domain, even with no domain filter.
+        var onlyA = Queue(ids: [7]);
+        var restricted = context with {
+            Access = Problems.ProblemLifecycleTests.Access("security.queue", grants: onlyA.Decision.Grants).Decision,
+            DomainIds = null, FieldAccess = fields => onlyA.Fields([7], fields.ToArray()),
+            Grants = onlyA.Decision.Grants
+        };
+        var hidden = await reader.QueryAsync(restricted, Ct);
+        Assert.Empty(hidden["items"]!.AsArray());
+        Assert.Equal(0L, hidden["filtered_count"]!.GetValue<long>());
+        Assert.Null(hidden["next_cursor"]);
+        Assert.DoesNotContain("private-host", hidden.ToJsonString());
     }
 
     [Fact]

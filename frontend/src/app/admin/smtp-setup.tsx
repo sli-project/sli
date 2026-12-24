@@ -1,11 +1,12 @@
 import { Checkbox } from "../../design-system/Checkbox";
 import { Select } from "../../design-system/Select";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { api, ApiResponseError } from "../../api/client";
-import type { NotificationChannel, NotificationSubscription, SmtpSetup, SmtpSetupSave } from "../../api/notification-types";
+import type { NotificationChannel, SmtpSetup, SmtpSetupSave } from "../../api/notification-types";
 import { Button, DetailDrawer, useOverlays } from "../../design-system";
 import { t, type MessageKey } from "../../i18n";
+import { useChannelSeverity } from "./telegram-setup";
 import { ChannelTest, resultLabel, useNotificationTime } from "./channel-test";
 
 function saveErrorKey(error: unknown): MessageKey {
@@ -30,18 +31,28 @@ export function smtpStatusValid(value: SmtpSetup | undefined): value is SmtpSetu
     && value.recipients.some((item) => item.user_id === value.self_user_id);
 }
 
-type Props = { item: NotificationChannel; canConfigure: boolean; subscriptions?: NotificationSubscription[]; focusTest?: boolean; onClose: () => void; onSave: () => void | Promise<void>; onRefresh?: () => void | Promise<void> };
+type Props = { item: NotificationChannel; canConfigure: boolean; focusTest?: boolean; onClose: () => void; onSave: () => void | Promise<void>; onRefresh?: () => void | Promise<void> };
 
 export function SmtpSetupPanel(props: Props) {
+  const severity = useChannelSeverity(props.item);
+  const [severityFailed, setSeverityFailed] = useState(false);
   const [generation, setGeneration] = useState(0);
   const [lastFailure, setLastFailure] = useState<MessageKey | null>(null);
   const [savedAt, setSavedAt] = useState<string>();
   const status = useQuery({ queryKey: ["smtp-setup", props.item.revision], queryFn: () => api.smtpSetupStatus(),
     enabled: props.canConfigure, retry: false, refetchOnWindowFocus: false });
   if (props.canConfigure && status.isSuccess && smtpStatusValid(status.data)) {
-    return <SmtpSetupForm key={`${status.data.revision}:${generation}`} {...props} initial={status.data} initialFailure={lastFailure} savedAt={savedAt}
-      onSave={async () => {
-        setLastFailure(null); setSavedAt(new Date().toISOString());
+    return <SmtpSetupForm key={`${status.data.revision}:${generation}`} {...props} severity={severity} severityFailed={severityFailed} initial={status.data} initialFailure={lastFailure} savedAt={savedAt}
+      onSaved={async (channel) => {
+        setLastFailure(null);
+        try {
+          await severity.save(channel);
+          setSeverityFailed(false);
+          setSavedAt(new Date().toISOString());
+        } catch {
+          setSeverityFailed(true);
+          setSavedAt(undefined);
+        }
         await status.refetch(); setGeneration((value) => value + 1); await props.onSave();
       }}
       onFailure={async (failure) => {
@@ -59,21 +70,12 @@ export function SmtpSetupPanel(props: Props) {
   </DetailDrawer>;
 }
 
-function SmtpSetupForm({ item, initial, canConfigure, subscriptions, focusTest, onClose, onSave, onRefresh, onFailure, initialFailure, savedAt }: Props & {
+function SmtpSetupForm({ item, initial, canConfigure, severity, severityFailed, focusTest, onClose, onSaved, onSave, onRefresh, onFailure, initialFailure, savedAt }: Props & {
+  severity: ReturnType<typeof useChannelSeverity>; severityFailed: boolean; onSaved: (channel: NotificationChannel) => Promise<void>;
   initial: SmtpSetup; initialFailure: MessageKey | null; savedAt?: string; onFailure: (failure: MessageKey) => Promise<boolean>;
 }) {
   const time = useNotificationTime();
   const overlays = useOverlays();
-  const testSectionRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!focusTest) return;
-    const frame = requestAnimationFrame(() => {
-      const target = testSectionRef.current?.querySelector<HTMLElement>("button,select");
-      target?.scrollIntoView?.({ block: "nearest" });
-      target?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [focusTest]);
   const [host, setHost] = useState(initial.host);
   const [port, setPort] = useState(String(initial.port));
   const [tls, setTls] = useState(initial.tls_mode);
@@ -88,9 +90,11 @@ function SmtpSetupForm({ item, initial, canConfigure, subscriptions, focusTest, 
   const [submitted, setSubmitted] = useState(false);
   const submitting = useRef(false);
   const disabled = !canConfigure || busy || uncertain;
-  const dirty = initial.needs_save || host !== initial.host || port !== String(initial.port) || tls !== initial.tls_mode
+  const connectionChanged = host !== initial.host || port !== String(initial.port) || tls !== initial.tls_mode
     || username !== initial.username || !!password || sender !== initial.sender || enabled !== initial.enabled
     || recipients.some((recipient, index) => recipient.mailbox !== initial.recipients[index].mailbox);
+  const saveConnection = connectionChanged || (initial.needs_save && !severity.changed);
+  const dirty = saveConnection || severity.changed;
   const mailbox = (value: string) => /^[^\s@<>]+@[^\s@<>]+$/.test(value);
   const errors: Record<string, MessageKey | undefined> = {
     host: !host.trim() ? "notify.smtp.required" : undefined,
@@ -116,14 +120,17 @@ function SmtpSetupForm({ item, initial, canConfigure, subscriptions, focusTest, 
     return error ? <span id={`smtp-${field}-error`} className="sli-ds-field__error" role="alert">{t(error)}</span> : null;
   };
   const save = async () => {
-    if (disabled || submitting.current || !dirty || !valid) return;
+    if (disabled || submitting.current || !dirty || (saveConnection && !valid)) return;
     submitting.current = true;
     setBusy(true); setFailure(null);
     const body: SmtpSetupSave = { host, port: Number(port), tls_mode: tls, username, password, sender,
       recipients: recipients.map((recipient) => ({ ...recipient })), enabled, revision: initial.revision };
     // Do not put credentials in React Query mutation variables or retained data.
     setPassword("");
-    try { await api.smtpSetupSave(body); await onSave(); }
+    try {
+      const revision = saveConnection ? (await api.smtpSetupSave(body)).revision : initial.revision;
+      await onSaved({ ...item, revision, enabled, tls_mode: tls });
+    }
     catch (error) {
       const key = saveErrorKey(error);
       setFailure(key); setUncertain(true);
@@ -137,7 +144,7 @@ function SmtpSetupForm({ item, initial, canConfigure, subscriptions, focusTest, 
     <Button disabled={busy} onClick={onClose}>{t("notify.cancel")}</Button>
     <Button variant="primary" disabled={disabled || !dirty} onClick={() => {
       setSubmitted(true);
-      if (!valid) return;
+      if (saveConnection && !valid) return;
       if (initial.enabled && !enabled) overlays.openModal({
         title: t("notify.confirmDisable", { name: t("notify.smtp.title") }),
         body: null,
@@ -149,8 +156,12 @@ function SmtpSetupForm({ item, initial, canConfigure, subscriptions, focusTest, 
       else void save();
     }}>{t("notify.save")}</Button>
   </>}>
+    {severity.field(disabled)}
+    {severityFailed && severity.changed ? <span role="alert" className="sli-ds-field__error">
+      {t("pluginPage.saveFailed", { label: t("notify.minimumSeverity") })}
+    </span> : null}
     {!enabled && valid ? <span className="sli-ds-muted">{t("notify.smtp.enable")}</span>
-        : dirty && valid ? <span className="sli-ds-muted">{t("notify.smtp.connect")}</span>
+        : saveConnection && valid ? <span className="sli-ds-muted">{t("notify.smtp.connect")}</span>
           : item.state !== "configured" && !dirty && item.last_result_code ? <span>{resultLabel(item.last_result_code)}</span> : null}
     <div className="sli-ds-field"><label htmlFor="smtp-host">{t("notify.smtp.host")}</label>
       <input id="smtp-host" {...errorProps("host")} value={host} placeholder="smtp.example.test" maxLength={253} disabled={disabled} autoComplete="off" onChange={(event) => setHost(event.target.value)}/>{errorText("host")}</div>
@@ -176,13 +187,8 @@ function SmtpSetupForm({ item, initial, canConfigure, subscriptions, focusTest, 
     </div>)}
     <Checkbox checked={enabled} disabled={disabled} onChange={(event) => setEnabled(event.target.checked)}> {t("notify.enabled")}</Checkbox>
     {savedAt && !dirty ? <p role="status">{t("notify.savedAt", { time: time(savedAt) })}</p> : null}
-    {!disabled && !dirty && initial.enabled && initial.secret_set && valid && !(subscriptions?.some((entry) => entry.enabled && entry.channel === "smtp"))
-      ? <p className="sli-ds-muted">{t("notify.emptyRules")}</p> : null}
-    <div ref={testSectionRef}>
-      <ChannelTest channel="smtp" subscriptions={subscriptions} enabled={!disabled && !dirty && initial.enabled && initial.secret_set && valid}
-        destination={(entry) => initial.recipients.find((recipient) => recipient.user_id === entry.recipient_user_id)?.mailbox || "—"}
-        onRefresh={() => { void (onRefresh ?? onSave)(); }}/>
-    </div>
+    <ChannelTest channel="smtp" focusTest={focusTest} enabled={!disabled && !dirty && initial.enabled && initial.secret_set && valid}
+      onRefresh={() => { void (onRefresh ?? onSave)(); }}/>
     {failure ? <p role="alert">{t(failure)}</p> : null}
   </DetailDrawer>;
 }
