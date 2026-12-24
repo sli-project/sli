@@ -242,7 +242,7 @@ public sealed class VpnAccountsV2Tests
         Assert.Equal(200,Ids(body).Length);Assert.Equal("1",Ids(body)[0]);Assert.True(body["has_more"]!.GetValue<bool>());
         var rows=store.Calls.Single(c=>c.Sql.Contains("select * from vpn_accounts",StringComparison.Ordinal));Assert.Equal(0L,rows.Values[5]);
         Assert.Equal("account",rows.Values[2]);Assert.Equal("active",rows.Values[4]);
-        string csv=VpnReports.Csv(body,null);Assert.StartsWith("\"object_id\",\"display_name\",\"natural_key\",\"enabled\",\"activity_state\",\"password_never_expires\"\r\n",csv);
+        string csv=VpnReports.Csv(body,null);Assert.StartsWith("\"object_id\";\"display_name\";\"natural_key\";\"enabled\";\"activity_state\";\"password_never_expires\"\r\n",csv);
         Assert.DoesNotContain("department",csv);Assert.DoesNotContain("privileged_overlap",csv);
     }
 

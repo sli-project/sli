@@ -8,11 +8,34 @@ namespace Sli.Server.Ad;
 internal static class AdInventoryRows
 {
     static readonly JsonObject ExportContract=AdV2Store.Resource("computer-export");
-    internal static string ComputerCsv(JsonArray rows)
+    static readonly Dictionary<string, string> ComputerExportLabelsEn = new(StringComparer.Ordinal)
+    {
+        ["display_name"] = "Computer", ["dns_host_name"] = "DNS name", ["account_state"] = "AD state",
+        ["computer_type"] = "Type", ["operating_system"] = "OS", ["operating_system_version"] = "OS version",
+        ["ou_path"] = "OU", ["canonical_name"] = "CanonicalName", ["ip_addresses"] = "IP addresses",
+        ["ad_site"] = "AD Site", ["location"] = "Location", ["managed_by"] = "ManagedBy",
+        ["last_logon_utc"] = "Last activity", ["reasons"] = "Attention reasons",
+        ["quality_issues"] = "Data quality", ["observed_at_utc"] = "Observed",
+    };
+    internal static string ComputerCsv(JsonArray rows, string? timezone = null, bool english = false)
     {
         var columns=ExportContract["COMPUTERS_V6_EXPORT_COLUMNS"]!.AsArray().Select(n=>n!.ToString()).ToArray();var output=new System.Text.StringBuilder();void Write(IEnumerable<string> cells)=>output.AppendJoin(';',cells.Select(c=>AdV2Endpoints.CsvCell(c,';'))).Append("\r\n");
-        Write(columns.Select(key=>ExportContract["COMPUTERS_V6_EXPORT_LABELS"]!.Text(key)!));
-        foreach(var row in rows)Write(columns.Select(key=>key switch{"ip_addresses"=>string.Join(" | ",(row?[key] as JsonArray??[]).Select(n=>n!.ToString())),"ad_site"=>row?["network"]?["ad_site"]?.Text("value")??"","reasons" or "quality_issues"=>string.Join(" | ",(row?[key] as JsonArray??[]).Select(n=>n!.Text("code")??"")),_=>AdV2Endpoints.PythonText(row?[key])}));return output.ToString();
+        Write(columns.Select(key => english && ComputerExportLabelsEn.TryGetValue(key, out var enLabel)
+            ? enLabel
+            : ExportContract["COMPUTERS_V6_EXPORT_LABELS"]!.Text(key)!));
+        string Value(JsonObject? row, string key)
+        {
+            if (key == "ip_addresses") return string.Join(" | ", (row?[key] as JsonArray ?? []).Where(n => n is not null).Select(n => n!.ToString()));
+            if (key == "ad_site") return row?["network"]?["ad_site"]?.Text("value") ?? "";
+            if (key is "reasons" or "quality_issues") return string.Join(" | ", (row?[key] as JsonArray ?? []).Select(n => n.Text("label") ?? n.Text("code") ?? ""));
+            var node = row?[key];
+            if (node is JsonValue v && v.TryGetValue<bool>(out bool flag)) return english ? (flag ? "Yes" : "No") : (flag ? "Да" : "Нет");
+            string text = AdV2Endpoints.PythonText(node);
+            if (timezone is not null && key.EndsWith("_utc", StringComparison.Ordinal) && text.Length > 0)
+                text = Sli.Server.Reporting.V2.ReportCsv.FormatLocalTimestamp(text, timezone);
+            return text;
+        }
+        foreach(var row in rows)Write(columns.Select(key=>Value(row?.AsObject(), key)));return output.ToString();
     }
     static readonly JsonObject RawFields = AdV2Store.Resource("user-field-categories");
     internal static bool? Bool(JsonNode? node) => node?.GetValueKind() switch { System.Text.Json.JsonValueKind.True => true, System.Text.Json.JsonValueKind.False => false, _ => null };

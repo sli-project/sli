@@ -233,7 +233,7 @@ function hasPostureIssue(posture: FleetPostureRow): boolean {
 
 export function neutralizeCsvCell(value: unknown): string {
   const raw = value == null ? "" : String(value);
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(raw) ? `'${raw}` : raw;
   if (/[",\r\n;]/.test(safe)) {
     return `"${safe.replace(/"/g, '""')}"`;
   }

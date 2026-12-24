@@ -183,7 +183,7 @@ internal static class SemanticRiskSql
                 returning id
         """;
     internal const string publish_enabled_scenario_finding8 = $"""
-        select id,rule_code,status,severity,first_seen_utc,last_seen_utc,repeat_count,
+        select id,rule_code,status,severity,first_seen_utc,last_seen_utc,repeat_count,last_evidence_event_id,
                {Notifications.ProblemNotification.AdmissionAvailable} as transition_admission,
                {Notifications.ProblemNotification.ResumptionAvailable} as resume_admission,
                {Notifications.ProblemNotification.RepeatAvailable} as repeat_admission from findings
@@ -237,8 +237,10 @@ internal static class SemanticRiskSql
                         when $15::integer is null then repeat_count
                         else greatest(coalesce(repeat_count,0),$15::integer) end,
                     first_seen_utc=$4,last_seen_utc=$5,
-                    actor=coalesce($6,actor),target=coalesce($7,target),
-                      source=coalesce($8,source),summary=$9,why_it_matters=$10,
+                    actor=case when $16 then $6 else coalesce($6,actor) end,
+                    target=case when $16 then $7 else coalesce($7,target) end,
+                    source=case when $16 then $8 else coalesce($8,source) end,
+                    summary=$9,why_it_matters=$10,
                       recommended_action=$11,evidence_count=$12,
                       last_evidence_event_id=$13,updated_at=now()
                 where id=$14

@@ -1,5 +1,6 @@
 import { ApiResponseError } from "../../api/client";
 import type { NotificationKind, NotificationRuleKind, NotificationSeverity, NotificationWorkspace, SmtpSetup } from "../../api/notification-types";
+import { SeverityBadge } from "../../design-system";
 import { getLocale, t, type MessageKey } from "../../i18n";
 
 export type Recipient = { channel: NotificationKind; recipient_user_id: number };
@@ -16,7 +17,7 @@ export type Directory = {
 };
 export type Preview = { count: number; items: { time: string; problem_title: string; object?: string }[] };
 
-export async function requestRules<T>(suffix: string, body?: (Options & { revision?: number }) | Template, signal?: AbortSignal): Promise<T> {
+export async function requestRules<T>(suffix: string, body?: (Options & { revision?: number }) | Template | { revision: number }, signal?: AbortSignal): Promise<T> {
   const response = await fetch("/api/v1/notification-rules" + suffix, {
     method: body ? "POST" : "GET", credentials: "same-origin", signal,
     headers: { Accept: "application/json", "Accept-Language": getLocale(), ...(body && { "Content-Type": "application/json" }) },
@@ -46,6 +47,8 @@ export const ruleName = (rule: Rule) => rule.legacy || rule.migrated ? migratedN
 export const saveRule = (item: Rule | null, options: Options) => item
   ? requestRules("/" + encodeURIComponent(item.id), { ...options, revision: item.revision })
   : requestRules("", options);
+export const deleteRule = (item: Rule) =>
+  requestRules("/" + encodeURIComponent(item.id) + "/delete", { revision: item.revision });
 export const ruleError = (error: Error, fallback: MessageKey = "notify.ruleSaveFailed") =>
   t(error instanceof ApiResponseError && error.status === 409 ? "notify.conflict"
     : error instanceof ApiResponseError && error.status === 403 ? "notify.denied" : fallback);
@@ -67,4 +70,16 @@ export function recipientLabel(directory: Directory, recipient: Recipient) {
   const channel = channelLabel(recipient.channel);
   const destination = choices(directory, recipient.channel).find(row => row.value === recipient.recipient_user_id);
   return destination && destination.label !== channel ? `${channel}: ${destination.label}` : channel;
+}
+
+export function ruleConditions(o: Options) {
+  const kinds = [...o.categories.map(key => catalogLabel(key, true)), ...o.kinds.map(key => catalogLabel(key)),
+    ...o.subtypes.map(key => catalogLabel(key))];
+  return <>
+    {o.object_kind === "system_status" && <>{t("notify.failures")} · </>}
+    <SeverityBadge severity={o.minimum_severity} label={`≥ ${t(`shell.severity.${o.minimum_severity}`)}`}/>
+    {" · "}{kinds.join(", ") || t("notify.allKinds").toLocaleLowerCase()}
+    {" · "}{o.domains.join(", ") || t("notify.allDomains").toLocaleLowerCase()}
+    {o.objects.length > 0 && " · " + o.objects.join(", ")}
+  </>;
 }

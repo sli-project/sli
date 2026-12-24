@@ -79,6 +79,7 @@ public static class ProblemPresentation
         (DomainHttp.SelectEnglish(language) ? En.Value : Ru.Value).ContainsKey(RuleMessageCode(rule, suffix));
 
     private static readonly Dictionary<string, string> RuleNames = new() {
+        [Semantic.Detections.WorkstationLocalAdmin.Finding] = "workstation_local_admin",
         ["semantic.qw.password-spray"] = "password_spray", ["semantic.qw.password-brute-force"] = "password_brute",
         ["semantic.qw.disabled-account-logon"] = "disabled_logon", ["semantic.qw.account-decoy"] = "account_decoy",
         ["semantic.qw.account-watch"] = "account_watch", ["semantic.qw.file-decoy"] = "file_decoy",
@@ -276,6 +277,16 @@ public static class ProblemPresentation
                 parameters["actor"] = Name(finding["presentation_facts"]?["actor"]) ?? parameters["actor"]?.DeepClone();
             parameters["account"] = Name(finding["presentation_facts"]?["account"] ?? finding["account"] ?? finding["target"]);
             parameters["target"] = Name(finding["target"]);
+            if (finding.Text("rule_code") == Semantic.Detections.WorkstationLocalAdmin.Finding)
+            {
+                string actor = ProblemJson.Text(finding["actor"]);
+                if (parameters["actor"] is null && ProblemRepository.Sid(actor) is { } actorSid)
+                    parameters["actor"] = Name(finding["_queue_names"]?[actor]) ?? (technical ? actorSid : "—");
+                string member = ProblemJson.Text(finding["target"]);
+                parameters["member"] = Name(finding["_queue_names"]?[member]) ?? Name(finding["target"]);
+                if (parameters["member"] is null && ProblemRepository.Sid(member) is { } memberSid)
+                    parameters["member"] = technical ? memberSid : "—";
+            }
             if (finding.Text("rule_code") == "semantic.qw.dc-user-audit-changed"
                 && finding["target"]?.ToString() is { } sid && ProblemRepository.Sid(sid) is not null)
                 parameters["target"] ??= Name(finding["_queue_names"]?[sid]);
@@ -286,7 +297,7 @@ public static class ProblemPresentation
             var hosts = ProblemJson.Array(finding["evidence"]).OfType<JsonObject>().Select(e => Name(e["hostname"])).Where(h => h is not null).Distinct().ToArray();
             parameters["computer"] = Name(finding["computer"] ?? finding["hostname"] ?? finding["presentation_facts"]?["computer"]) ?? (hosts.Length == 1 ? hosts[0] : null);
             if (parameters["computer"] is null && ProblemJson.Text(finding["rule_code"]).StartsWith("semantic.qw.agent-", StringComparison.Ordinal)) parameters["computer"] = Name(finding["target"]);
-            if (technical && (IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])) || IsSigmaProcessFinding(ProblemJson.Text(finding["rule_code"]))))
+            if (technical && (finding.Text("rule_code") == Semantic.Detections.WorkstationLocalAdmin.Finding || IsDcCatalogFinding(ProblemJson.Text(finding["rule_code"])) || IsSigmaProcessFinding(ProblemJson.Text(finding["rule_code"]))))
                 parameters["computer"] ??= Name(finding["source"]);
             if (!technical && parameters["computer"] is { } computer && IsSourceComputer(finding, computer.ToString()))
                 parameters["computer"] = null;
@@ -624,6 +635,15 @@ public static class ProblemPresentation
         string? account = Name(parameters["account"]) ?? Name(facts?["account"]) ?? Name(finding["target"]);
         switch (rule)
         {
+            case Semantic.Detections.WorkstationLocalAdmin.Finding:
+                Add("member", parameters["member"]?.ToString());
+                if (actor is null && identity && ProblemRepository.Sid(ProblemJson.Text(finding["actor"])) is { } actorSid)
+                    actor = technical ? actorSid : "—";
+                Add("actor", actor);
+                if (technical) Add("computer", computer);
+                source = null;
+                row["queue_participant"] = parameters["member"]?.DeepClone();
+                break;
             case "semantic.qw.dc-adws-client":
                 if (technical) row["queue_fact"] = RuleMessage(finding, "what", language, access)["text"]?.DeepClone();
                 return;
@@ -708,6 +728,13 @@ public static class ProblemPresentation
         }
         var row = ProblemJson.Pick(finding, FindingFields); var messages = new JsonObject();
         if (MultiAddressSpray(finding)) row["source"] = null;
+        bool hideStationSids = finding.Text("rule_code") == Semantic.Detections.WorkstationLocalAdmin.Finding &&
+            !access.Fields("technical");
+        if (hideStationSids)
+        {
+            if (ProblemRepository.Sid(ProblemJson.Text(row["actor"])) is not null) row.Remove("actor");
+            if (ProblemRepository.Sid(ProblemJson.Text(row["target"])) is not null) row.Remove("target");
+        }
         var identity = ProblemJson.Object(finding["identity_context"]); string actorRaw = ProblemJson.Text(finding["actor"]).Trim();
         var actor = identity["actor"] as JsonObject ?? identity["principals"]?[actorRaw] as JsonObject;
         string rule = ProblemJson.Text(finding["rule_code"]);
@@ -787,21 +814,26 @@ public static class ProblemPresentation
         row["risk_audit"] = new JsonArray(ProblemJson.Array(finding["risk_audit"]).OfType<JsonObject>().Select(r => {
             var item = ProblemJson.Pick(r, "id", "action", "actor", "occurred_at"); item["details"] = new JsonObject { ["rule"] = ProblemJson.Pick(ProblemJson.Object(r["details"]?["rule"]), RiskFields) }; return (JsonNode)item;
         }).ToArray());
-        row["identity_context"] = identity.DeepClone();
-        var observations = ProblemJson.Object(identity["principals"]).Select(p => p.Value).OfType<JsonObject>().ToList(); if (identity["actor"] is JsonObject a) observations.Add(a);
-        var sources = observations.Select(o => $"{ProblemJson.Text(o["label"])} [{(o["sid"] is null ? "—" : ProblemJson.Text(o["sid"]))}] · " +
-            (ProblemJson.Text(o["source"]) == "ad_snapshot" ? "AD / " + ProblemJson.Text(o["source_run_id"]) : o["event_id"] + " / #" + o["event_db_id"]) + " · " + (o["observed_at_utc"]?.ToString() ?? "—")).Distinct().ToArray();
-        bool unavailable = ProblemJson.Text(identity["snapshot_state"]) == "unavailable";
-        if (sources.Length > 0) messages["identity_sources_text"] = M("security.problems.identity." + (unavailable ? "sources_partial" : "sources"), new() { ["details"] = string.Join("; ", sources) });
-        else if (unavailable) messages["identity_sources_text"] = M("security.problems.identity.unavailable");
-        row["identity_sources_text"] = messages["identity_sources_text"]?["text"]?.DeepClone();
+        // Identity provenance includes SID keys and values.
+        if (!hideStationSids)
+        {
+            row["identity_context"] = identity.DeepClone();
+            var observations = ProblemJson.Object(identity["principals"]).Select(p => p.Value).OfType<JsonObject>().ToList(); if (identity["actor"] is JsonObject a) observations.Add(a);
+            var sources = observations.Select(o => $"{ProblemJson.Text(o["label"])} [{(o["sid"] is null ? "—" : ProblemJson.Text(o["sid"]))}] · " +
+                (ProblemJson.Text(o["source"]) == "ad_snapshot" ? "AD / " + ProblemJson.Text(o["source_run_id"]) : o["event_id"] + " / #" + o["event_db_id"]) + " · " + (o["observed_at_utc"]?.ToString() ?? "—")).Distinct().ToArray();
+            bool unavailable = ProblemJson.Text(identity["snapshot_state"]) == "unavailable";
+            if (sources.Length > 0) messages["identity_sources_text"] = M("security.problems.identity." + (unavailable ? "sources_partial" : "sources"), new() { ["details"] = string.Join("; ", sources) });
+            else if (unavailable) messages["identity_sources_text"] = M("security.problems.identity.unavailable");
+            row["identity_sources_text"] = messages["identity_sources_text"]?["text"]?.DeepClone();
+        }
         string assigned = ProblemJson.Text(finding["assigned_to"]).Trim();
         if (assigned.Length == 0) messages["assigned_to_text"] = M("security.problems.assignee.unassigned");
         row["assigned_to_text"] = assigned.Length > 0 ? assigned : ProblemJson.Text(messages["assigned_to_text"]?["text"]);
         var entities = ProblemJson.Array(finding["entities"]).OfType<JsonObject>();
         if (!access.Fields("identity_basic", "technical"))
         {
-            static bool Visible(JsonObject entity) => !SourceRoles.Contains(entity.Text("entity_role"));
+            bool Visible(JsonObject entity) => !SourceRoles.Contains(entity.Text("entity_role")) &&
+                (!hideStationSids || ProblemRepository.Sid(ProblemJson.Text(entity["display_name"])) is null);
             entities = entities.Where(Visible);
             if (row["entities"] is JsonArray details)
                 row["entities"] = new JsonArray(details.OfType<JsonObject>().Where(Visible).Select(e => e.DeepClone()).ToArray());
@@ -898,8 +930,11 @@ public static class ProblemPresentation
                 "entity_messages", "status_message", "severity_message" })
                 if (row.TryGetPropertyValue(field, out var value)) queueRow[field] = value?.DeepClone();
             if (IsPasswordFinding(rule)) queueRow.Remove("actor");
-            if (access.Fields("identity_basic") && finding["queue_links"] is { } links)
-                queueRow["queue_links"] = links.DeepClone();
+            if (access.Fields("identity_basic") && finding["queue_links"] is JsonArray links)
+                queueRow["queue_links"] = hideStationSids
+                    ? new JsonArray(links.OfType<JsonObject>().Where(link => ProblemRepository.Sid(ProblemJson.Text(link["label"])) is null)
+                        .Select(link => link.DeepClone()).ToArray())
+                    : links.DeepClone();
         }
         if (finding.ContainsKey("deferred_until")) {
             if (status == "deferred") queueRow["deferred_until"] = finding["deferred_until"]?.DeepClone();

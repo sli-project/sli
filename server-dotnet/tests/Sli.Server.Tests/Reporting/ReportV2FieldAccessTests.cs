@@ -133,7 +133,7 @@ public sealed class ReportV2FieldAccessTests
     public async Task HiddenRequiredParameterDoesNotCloseReportAndCsvUsesPositionsForDuplicateLabels()
     {
         var d = Definition(); await using var h = await ReportFixture.Start(Facts(d.Key, ["identity_basic"]), d);
-        h.Reader.Csv = "Value,Value\r\nSynthetic account,hidden-marker\r\n";
+        h.Reader.Csv = "Value;Value\r\nSynthetic account;hidden-marker\r\n";
         using var data = await h.Client.GetAsync($"/api/v2/reports/{d.Key}/data", Ct);
         Assert.Equal(HttpStatusCode.OK, data.StatusCode);
         using var csv = await h.Client.GetAsync($"/api/v2/reports/{d.Key}/export.csv", Ct);

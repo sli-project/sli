@@ -23,7 +23,7 @@ namespace Sli.Server.Tests.Workstations;
 [Collection("Semantic producer environment")]
 public sealed class WorkstationControlsPolishPostgresTests
 {
-    private sealed class Connections(string dsn) : IPostgresConnectionFactory
+    internal sealed class Connections(string dsn) : IPostgresConnectionFactory
     {
         public async Task<NpgsqlConnection> OpenAsync(CancellationToken ct)
         {
@@ -33,7 +33,7 @@ public sealed class WorkstationControlsPolishPostgresTests
         }
     }
 
-    private sealed class StaticEventLog(EventRow[] rows) : IEventLogSource
+    internal sealed class StaticEventLog(EventRow[] rows) : IEventLogSource
     {
         public SourceBatch Read(string channel, ChannelProgress progress, int limit) =>
             channel == "Security" ? new(rows) : new([]);
@@ -256,6 +256,7 @@ public sealed class WorkstationControlsPolishPostgresTests
 
         // GAP 4 & 6 & 11: Collect real Security events (4663, 4660, 4670, 4688, 4624, 4634, 4625, 4732, 6416) via WorkstationsModule
         var activePolicy = WorkstationPolicy.Parse(resolvedConfig);
+        var activated = (DateTime)(await Ws.Scalar(owner, "select activated_at from workstation_activation724", ct))!;
         EventRow SecurityEvent(long recordId, int eventId, DateTimeOffset ts, string dataXml, string keywords = "0x8020000000000000") =>
             new($"""
                 <Event xmlns="{EventXml.Namespace}">
@@ -343,7 +344,7 @@ public sealed class WorkstationControlsPolishPostgresTests
                 <Data Name="IpAddress">10.9.8.9</Data>
                 <Data Name="WorkstationName">ATTACKER</Data>
                 """),
-            SecurityEvent(8, 4732, now.AddMinutes(-1), """
+            SecurityEvent(8, 4732, new DateTimeOffset(activated), """
                 <Data Name="SubjectUserSid">S-1-5-21-1-2-3-500</Data>
                 <Data Name="SubjectUserName">admin</Data>
                 <Data Name="SubjectDomainName">CORP</Data>
@@ -387,6 +388,8 @@ public sealed class WorkstationControlsPolishPostgresTests
         var consumer = new AgentWorkstationInboxConsumer(connections, storage);
         var importResult = await consumer.RunOnceAsync(10, ct);
         Assert.Equal(1, importResult.Imported);
+
+        await Semantic.WorkstationDetectionPostgresTests.Publish(fixture, owner, ct);
 
         // Seed enrichment tables (hardware, software, software_changes, sysmon sha256, 4776 signal)
         string expectedSha = new string('a', 64);
@@ -553,6 +556,26 @@ public sealed class WorkstationControlsPolishPostgresTests
         Assert.Contains(usb, u => (u.Text("device_id") ?? "").StartsWith(@"SWD\", StringComparison.Ordinal) && u["is_virtual"]!.GetValue<bool>());
         Assert.Contains(usb, u => (u.Text("device_id") ?? "").StartsWith(@"USB\", StringComparison.Ordinal) && !u["is_virtual"]!.GetValue<bool>());
 
+        // A delayed historical addition and a new addition arrive in the same packet.
+        const string addition = """
+            <Data Name="MemberSid">S-1-5-21-1-2-3-1001</Data>
+            <Data Name="TargetSid">S-1-5-32-544</Data>
+            """;
+        var next = new WorkstationsModule(host.ToString("D"), activePolicy, new StaticEventLog([
+            SecurityEvent(11, 4732, new DateTimeOffset(activated).AddTicks(-10), addition),
+            SecurityEvent(12, 4732, new DateTimeOffset(activated).AddTicks(10), addition)
+        ]));
+        var later = Assert.IsType<Sample>(next.Collect(new(sample.Generation, sample.CursorAfter), now, "Security").Sample);
+        var secondPacket = Packets.Make(new EcdsaPacketSigner(key), agent.ToString("D"), 2, later, now);
+        await using (var tx = await app.BeginTransactionAsync(ct))
+        {
+            var sender = await identityService.AuthenticateAsync(app, tx, peer, false, ct);
+            var receipt = await ingress.ReceiveAsync(app, tx, sender, peer, secondPacket.ToJson(), ct);
+            Assert.Equal("committed", receipt.Text("status"));
+            await tx.CommitAsync(ct);
+        }
+        Assert.Equal(1, (await consumer.RunOnceAsync(10, ct)).Imported);
+        await Semantic.WorkstationDetectionPostgresTests.RepeatAndClose(fixture, owner, connections, ct);
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
 }

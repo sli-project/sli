@@ -814,6 +814,26 @@ it.each(["en", "ru"] as const)("filters retry errors and shows completion in the
   expect(within(drawer.getByRole("table")).getByText(label)).toBeTruthy();
 });
 
+it("T67: keeps collapsed repeat drawer dates on one line and allows result cell wrapping", async () => {
+  setLocale("ru");
+  window.history.replaceState({}, "", "/app/notifications?tab=journal");
+  const data = fixture();
+  data.items[0].last_attempt_at = "2026-10-18T23:17:00Z";
+  const head = { ...data.items[0], occurrence_count: 2 };
+  mock.list.mockImplementation(async (params: URLSearchParams) => ({ ...data,
+    items: params.has("group_id") ? [data.items[0], { ...data.items[0], id: "older", last_attempt_at: null }] : [head],
+  }));
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: t("notify.errors") + " 4" }));
+  const label = t("reports.v2.notifications.deliveries.columns.result_code.labels.smtp_unavailable");
+  const result = await screen.findByText(new RegExp(label + ".*6:17"));
+  fireEvent.click(result.closest("tr")!);
+  const table = await within(screen.getByRole("dialog")).findByRole("table");
+  const timeButton = within(table).getAllByRole("button")[0];
+  expect(timeButton.style.whiteSpace).toBe("nowrap");
+  expect(table.closest(".sli-ds-table")?.getAttribute("data-wrap")).toBe("all");
+});
+
 it("focuses Send test after a delayed mail status loads without subscriptions", async () => {
   const data = fixture();
   data.subscriptions = [];

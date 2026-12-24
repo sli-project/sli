@@ -58,7 +58,7 @@ public sealed class GpoEffectiveAccessV2Tests
         Assert.Equal("1",Assert.Single(response.Headers.GetValues("X-Sli-Export-Rows")));
         Assert.Equal("false",Assert.Single(response.Headers.GetValues("X-Sli-Export-Truncated")));
         using var parser=new TextFieldParser(new StringReader(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))) { HasFieldsEnclosedInQuotes=true };
-        parser.SetDelimiters(",");
+        parser.SetDelimiters(";");
         var headers=parser.ReadFields()!;var row=parser.ReadFields()!;
         Assert.True(parser.EndOfData);
         return headers.Zip(row).ToDictionary(p=>p.First,p=>p.Second);

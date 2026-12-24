@@ -217,6 +217,6 @@ public static partial class VpnReports
         var fields=result["_export_fields"]?.AsArray().OfType<JsonObject>().ToArray()??[];
         string[] keys=fields.Select(f=>f.Text("key")).ToArray(),labels=fields.Select(f=>f.Text("label",f.Text("key"))).ToArray();
         string Cell(string value) {if(value.StartsWith('\t')||value.StartsWith('\r')||value.StartsWith('\n')||value.TrimStart().FirstOrDefault() is '=' or '+' or '-' or '@') value="'"+value;return "\""+value.Replace("\"","\"\"")+"\"";}
-        return string.Join(",",labels.Select(Cell))+"\r\n"+string.Concat(rows.Select(row=>string.Join(",",keys.Select(key=>Cell(row.Text(key))))+"\r\n"));
+        return string.Join(";",labels.Select(Cell))+"\r\n"+string.Concat(rows.Select(row=>string.Join(";",keys.Select(key=>Cell(row.Text(key))))+"\r\n"));
     }
 }
