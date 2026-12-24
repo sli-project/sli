@@ -237,6 +237,41 @@ public sealed partial class SecurityEventReportingTests
     }
 
     [Fact]
+    public async Task Http_csv_translates_password_account_and_group_lifecycle_families()
+    {
+        var payload = Compose(Event(1, 4723), Event(2, 4720), Event(3, 4727));
+        var store = new Store { Payload = payload };
+        using var host = await Host(store);
+        using var client = host.GetTestClient();
+        const string url = "/api/v1/reports/ad.state/security-events.csv?domain_id=7&time_from=2026-09-01T10:00:00Z&time_to=2026-09-01T11:00:00Z";
+
+        async Task<string> Export(string language)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.AcceptLanguage.ParseAdd(language);
+            using var response = await client.SendAsync(request, Ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return await response.Content.ReadAsStringAsync(Ct);
+        }
+
+        string en = await Export("en");
+        Assert.Contains("Password change", en);
+        Assert.Contains("Account lifecycle", en);
+        Assert.Contains("Group change", en);
+        Assert.DoesNotContain("password_operation", en);
+        Assert.DoesNotContain("account_lifecycle", en);
+        Assert.DoesNotContain("group_lifecycle", en);
+
+        string ru = await Export("ru");
+        Assert.Contains("Изменение пароля", ru);
+        Assert.Contains("Жизненный цикл учётной записи", ru);
+        Assert.Contains("Изменение групп", ru);
+        Assert.DoesNotContain("password_operation", ru);
+        Assert.DoesNotContain("account_lifecycle", ru);
+        Assert.DoesNotContain("group_lifecycle", ru);
+    }
+
+    [Fact]
     public async Task Builtin_export_keeps_observed_empty_window_complete_and_not_labeled_uncollected()
     {
         var payload = Compose();

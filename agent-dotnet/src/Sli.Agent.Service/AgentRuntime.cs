@@ -27,7 +27,8 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     INpsEventSource? npsEventSource = null, IRadiusTailSource? radiusSource = null, Func<JsonObject>? protectionReader = null,
     Func<CancellationToken, LocalSmbCatalog>? localShareReader = null,
     Func<CancellationToken, Task<JsonObject?>>? hardwareReader = null,
-    Func<CancellationToken, Task<JsonArray>>? softwareReader = null, ILogger<AgentRuntime>? logger = null) : IDisposable
+    Func<CancellationToken, Task<JsonArray>>? softwareReader = null, ILogger<AgentRuntime>? logger = null,
+    Func<WorkstationDefender.Firewall>? firewallReader = null) : IDisposable
 {
     private readonly DcLogonSessions _dcLogons = OperatingSystem.IsWindows()
         ? new(EventLogBookmarkSource.FindLogon) : new();
@@ -69,6 +70,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
     private NpsWindowsAudit? _npsAudit;
     private SnapshotCapture? _snapshots;
     private FileAuditManager? _fileAudit;
+    internal TimeSpan FileAuditCycleTime { get; private set; }
     private readonly FileAuditReportDelivery _fileAuditReport = new(clock);
     private readonly FileAuditCatalogWorker? _fileAuditCatalog = localShareReader is not null ? new(localShareReader, clock)
         : OperatingSystem.IsWindows() ? new(NativeFileAuditApi.ListLocalShares, clock) : null;
@@ -135,6 +137,7 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
         var captured = 0;
         var failed = false;
         var active = false;
+        FileAuditCycleTime = TimeSpan.Zero;
         var fileAuditDeferred = false;
         JsonObject? moduleErrors = null;
         try
@@ -310,7 +313,15 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                 _fileAudit = new FileAuditManager(fileDirectory,_files,api);
             }
             if (_fileAudit is not null) _fileAuditReport.Observe(_fileAudit);
-            var fileResult = _fileAudit?.Reconcile(policy,_audit,clock.GetUtcNow(),fileAuditReadDiagnostics);
+            var fileStarted = clock.GetTimestamp();
+            var fileBudget = TimeSpan.FromSeconds(Math.Min(Math.Min(60,IntervalSeconds) / 2.0,
+                policy.FileAuditRequest?["config"]?["wall_seconds"]?.GetValue<int>() ?? 30));
+            var fileDeadline = clock.GetUtcNow() + fileBudget;
+            TimeSpan FileRemaining() => clock.GetUtcNow() >= fileDeadline ? TimeSpan.Zero : fileBudget - clock.GetElapsedTime(fileStarted);
+            FileAuditReconcileResult? ReadPage() => _fileAudit?.Reconcile(policy,_audit,clock.GetUtcNow(),
+                fileAuditReadDiagnostics,cancellationToken,() => FileRemaining() <= TimeSpan.Zero);
+            var fileResult = ReadPage();
+            if (fileResult?.Report is not null) FileAuditCycleTime = clock.GetElapsedTime(fileStarted);
             var auditReport = fileResult?.Audit ?? (_fileAudit is null ? _audit?.Reconcile(policy, clock.GetUtcNow()) : null);
             // A previous server rejects additional report fields before packet delivery.
             if (!policy.DcAuditReportV1 && auditReport?["windows_audit"] is JsonObject audit)
@@ -333,6 +344,19 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                     report["windows_product"] = product;
                 if (assignment["dc_identity_required"] is JsonValue required && required.TryGetValue<bool>(out bool requested) && requested)
                     report["dc_identity"] = enrolled.ReadDcIdentity();
+                if (assignment[WorkstationDefender.FirewallRequest] is JsonValue firewallRequested
+                    && firewallRequested.TryGetValue<bool>(out bool requestedFirewall) && requestedFirewall
+                    && policy.AdDc is null
+                    && (firewallReader is not null || OperatingSystem.IsWindows() && enrolled.ReadWindowsProductType() == "WinNT"))
+                {
+                    try
+                    {
+                        var firewall = firewallReader is not null ? firewallReader()
+                            : OperatingSystem.IsWindows() ? WindowsFirewallReader.Read() : null;
+                        if (firewall is not null) report[WorkstationDefender.FirewallState] = firewall.ToJson();
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { }
+                }
                 await http.PostAsync("/api/v1/agent/policy-report", report, cancellationToken).ConfigureAwait(false);
             }
             if (state == "active" && policy is { FileAuditActivity: true, FileAudit.Workstation: false }
@@ -783,6 +807,16 @@ public sealed class AgentRuntime(IOptions<AgentOptions> options, TimeProvider cl
                             && (packet.Envelope.RecordCount > 0 || packet.Envelope.FilteredCount > 0 || packet.Envelope.LostCount > 0)
                             && (packet.Payload["context"] as JsonObject)?["workstations"] is JsonObject);
                 }
+            }
+            // Use only idle time after capture and packet delivery. Never wait on a catch-up cycle.
+            if (!ContinueImmediately && !failed && error is null && IntervalSeconds == policy.Control.IntervalSeconds
+                && fileResult?.Report?["snapshots"] is JsonArray { Count: > 0 } pages
+                && pages[0]?["has_more"]?.GetValue<bool>() == true)
+            {
+                var started = clock.GetTimestamp();
+                await _fileAuditReport.ContinueAsync(_fileAudit!,http,fileAuditReadDiagnostics,FileRemaining,
+                    () => ReadPage()?.Report,cancellationToken).ConfigureAwait(false);
+                FileAuditCycleTime += clock.GetElapsedTime(started);
             }
             _continueDcCatchUp = ContinueImmediately && eventActive && policy.AdDc is not null && DcCatchUpPending;
         }

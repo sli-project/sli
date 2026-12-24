@@ -948,19 +948,27 @@ it("T47: shows sequential winning order per OU group across pagination, dashes i
   const financeTable = await screen.findByRole("table", { name: "Links and inheritance" });
   const col = orderCol(financeTable);
   const firstPageRows = dataRows(financeTable);
-  expect(firstPageRows[0].textContent).toContain("User Half Active");
+  expect(firstPageRows[0].textContent).toContain("Extra Policy 24");
   expect(cellAt(firstPageRows[0], col)).toBe("1");
-  expect(firstPageRows[1].textContent).toContain("Computer Half Active");
+  expect(firstPageRows[1].textContent).toContain("Extra Policy 23");
   expect(cellAt(firstPageRows[1], col)).toBe("2");
-  expect(firstPageRows[2].textContent).toContain("Missing Status Active");
+  expect(firstPageRows[2].textContent).toContain("Extra Policy 22");
   expect(cellAt(firstPageRows[2], col)).toBe("3");
+  expect(firstPageRows[24].textContent).toContain("Missing Status Active");
+  expect(cellAt(firstPageRows[24], col)).toBe("25");
+  expect(firstPageRows.map((row) => cellAt(row, col))).toEqual([
+    ...Array.from({ length: 27 }, (_, i) => String(i + 1)),
+    "—", "—", "—",
+  ]);
 
-  // Go to page 2 -> active row #27 keeps 27, inactive rows (AllSettingsDisabled, Disabled, Blocked) have "—"
+  // Go to page 2 -> active rows #26 and #27 keep their ranks, inactive rows (AllSettingsDisabled, Disabled, Blocked) have "—"
   const nextButtons = screen.getAllByRole("button", { name: /Next|Следующая/ });
   await user.click(nextButtons[0]);
   const page2Rows = dataRows(financeTable);
-  expect(page2Rows.find((r) => r.textContent?.includes("Extra Policy 24"))).toBeTruthy();
-  expect(cellAt(page2Rows.find((r) => r.textContent?.includes("Extra Policy 24"))!, col)).toBe("27");
+  expect(page2Rows.find((r) => r.textContent?.includes("Computer Half Active"))).toBeTruthy();
+  expect(cellAt(page2Rows.find((r) => r.textContent?.includes("Computer Half Active"))!, col)).toBe("26");
+  expect(page2Rows.find((r) => r.textContent?.includes("User Half Active"))).toBeTruthy();
+  expect(cellAt(page2Rows.find((r) => r.textContent?.includes("User Half Active"))!, col)).toBe("27");
   for (const name of ["All Disabled Enforced", "Disabled Link", "Blocked Link"]) {
     const row = page2Rows.find((r) => r.textContent?.includes(name));
     expect(row, name).toBeTruthy();
@@ -995,5 +1003,5 @@ it("T47: shows sequential winning order per OU group across pagination, dashes i
   const cardTable = await screen.findByRole("table", { name: "Links" });
   const cardCol = orderCol(cardTable);
   const cardOrders = dataRows(cardTable).map((r) => cellAt(r, cardCol));
-  expect(cardOrders).toEqual(["6", "11"]);
+  expect(cardOrders).toEqual(["11", "6"]);
 });

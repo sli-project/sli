@@ -161,7 +161,7 @@ internal static class AgentClientPolicy
             return new(new JsonObject { ["delivery_diagnostics"]=diagnostics.DeepClone() },probe,null,null,false,null);
         }
         string[] allowed=["applied_policy_revision","rights_probe","collection_state","eventlog_diagnostics","runtime_handoff_supported","agent_version","windows_product_type","windows_product",
-            "supported_modules","module_errors",AgentNpsAuditPlanService.Observation];
+            "supported_modules","module_errors",AgentNpsAuditPlanService.Observation,WorkstationDefender.FirewallState];
         if(body is not JsonObject report || report.Any(x=>!allowed.Contains(x.Key)) ||
             report.ContainsKey("runtime_handoff_supported") && !IsTrue(report["runtime_handoff_supported"])) throw Error("invalid_agent_policy_report");
         long current=agent["policy_revision"]!.GetValue<long>(),previous=agent["applied_policy_revision"]!.GetValue<long>();
@@ -215,6 +215,18 @@ internal static class AgentClientPolicy
                 || !Version.TryParse(osVersion, out var parsedVersion) || parsedVersion.Build < 0)
                 throw Error("invalid_agent_policy_report");
             probe["windows_product"] = new JsonObject { ["name"] = name.Trim(), ["version"] = parsedVersion.ToString() };
+        }
+        if (report.ContainsKey(WorkstationDefender.FirewallState))
+        {
+            if (agent["machine_role"]?.ToString() != "workstation"
+                || !WorkstationDefender.ValidFirewall(report[WorkstationDefender.FirewallState]))
+                throw Error("invalid_agent_policy_report");
+            probe[WorkstationDefender.FirewallState] = new JsonObject
+            {
+                ["reported_at"] = Timestamp(now),
+                ["revision"] = revision,
+                ["state"] = report[WorkstationDefender.FirewallState]!.DeepClone(),
+            };
         }
         if(report.ContainsKey("eventlog_diagnostics")) {
             AgentClientDiagnostics.ValidateEventLog(report["eventlog_diagnostics"],revision);

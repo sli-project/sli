@@ -877,4 +877,87 @@ public sealed partial class FileAuditReportTests
         var services = new ServiceCollection(); services.AddLogging(); services.AddReportV2Engine();
         Assert.Contains(services, s => s.ServiceType == typeof(IReportV2Reader) && s.ImplementationType?.Name == "FileAuditReportReader");
     }
+
+    [Fact]
+    public void File_audit_definitions_provide_english_column_and_value_labels()
+    {
+        var reports = new ReportDefinitionRegistry().RegisteredReports()
+            .Where(report => report.Key.StartsWith("file-audit.", StringComparison.Ordinal))
+            .ToArray();
+        Assert.NotEmpty(reports);
+        foreach (var report in reports)
+        {
+            var columns = report.Columns
+                .Concat(report.Views.SelectMany(view => (view["columns"] as JsonArray)?.OfType<JsonObject>() ?? []))
+                .Concat((report.Detail?["columns"] as JsonArray)?.OfType<JsonObject>() ?? []);
+            foreach (var column in columns)
+            {
+                string context = $"{report.Key}:{column["key"]}";
+                string? labelEn = column["label_en"]?.GetValue<string>();
+                Assert.True(!string.IsNullOrWhiteSpace(labelEn), $"{context} missing label_en");
+                Assert.False(labelEn!.Any(c => c is >= '\u0400' and <= '\u04FF'), $"{context} label_en has Cyrillic: {labelEn}");
+                if (column["labels"] is JsonObject labels)
+                {
+                    var labelsEn = Assert.IsType<JsonObject>(column["labels_en"]);
+                    Assert.Equal(labels.Select(p => p.Key).Order(StringComparer.Ordinal),
+                        labelsEn.Select(p => p.Key).Order(StringComparer.Ordinal));
+                    foreach (var pair in labelsEn)
+                    {
+                        string? value = pair.Value?.GetValue<string>();
+                        Assert.True(!string.IsNullOrWhiteSpace(value), $"{context}.{pair.Key} missing labels_en value");
+                        Assert.False(value!.Any(c => c is >= '\u0400' and <= '\u04FF'), $"{context}.{pair.Key} labels_en has Cyrillic: {value}");
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Actions_csv_uses_english_headings_and_operations_while_keeping_russian()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var row = Root();
+        row["id"] = "row-en";
+        row["journal"] = "Security";
+        row["event_code"] = 4663;
+        row["outcome"] = "success";
+        row["observed_at"] = "2026-11-28T10:00:00Z";
+        row["employee"] = "fixture-user";
+        row["client_ip"] = "192.0.2.10";
+        row["path"] = @"C:\share\file.txt";
+        row["operation"] = "rename";
+        row["record_unit"] = "normalized_action";
+        row["count"] = 1;
+        row["aggregate"] = new JsonObject { ["boundary"] = "inside", ["count_min"] = 1, ["count_max"] = 1 };
+        var db = new Database
+        {
+            Page = new JsonObject { ["service_filter_version"] = 1, ["items"] = new JsonArray(row), ["filtered_count"] = 1, ["has_more"] = false }
+        };
+        var definition = new ReportDefinitionRegistry().Get("file-audit.actions")!;
+        await using var host = await ReportFixture.Start(Facts("actions"), definition, nativeReader: new FileAuditReportReader(db));
+
+        async Task<string[]> Export(string language)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/api/v2/reports/file-audit.actions/export.csv");
+            request.Headers.AcceptLanguage.ParseAdd(language);
+            using var response = await host.Client.SendAsync(request, ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return (await response.Content.ReadAsStringAsync(ct)).Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        var enLines = await Export("en");
+        Assert.StartsWith("Log;Event ID;Outcome;Time;Employee;Client;Object;Action;", enLines[0]);
+        Assert.False(enLines[0].Any(c => c is >= '\u0400' and <= '\u04FF'), enLines[0]);
+        Assert.Contains(";Success;", enLines[1]);
+        Assert.Contains(";Rename;", enLines[1]);
+        Assert.Contains(";Action;", enLines[1]);
+        Assert.Contains(";In period;", enLines[1]);
+
+        var ruLines = await Export("ru");
+        Assert.StartsWith("Журнал;Код события;Результат;Время;Сотрудник;Клиент;Объект;Действие;", ruLines[0]);
+        Assert.Contains(";Успешно;", ruLines[1]);
+        Assert.Contains(";Переименование;", ruLines[1]);
+        Assert.Contains(";Действие;", ruLines[1]);
+        Assert.Contains(";В периоде;", ruLines[1]);
+    }
 }

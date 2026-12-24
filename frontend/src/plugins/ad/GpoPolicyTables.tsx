@@ -214,7 +214,8 @@ export function sortWinningLinks(rows: LinkRow[]) {
         if (depth !== 0) return depth;
       }
     }
-    return (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER);
+    // The last entry of gPLink has the highest precedence.
+    return (b.order ?? -1) - (a.order ?? -1);
   });
 }
 
