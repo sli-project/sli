@@ -967,7 +967,7 @@
     "config/postgres_migrations/751_file_rules_after_module_off.rollback.sql": "7fa929d1413b2356598c2b9276e50823661dbfe02615e7f53566b8acfc5d98ad",
     "config/postgres_migrations/751_file_rules_after_module_off.sql": "795f137203f43e42e0e2b8efd5eb4957a341d4d96487cc4d3b01f9261ad59887",
     "config/postgres_migrations/752_notify_audit_change.rollback.sql": "29968c3b64c2d4fb001e224e99bd1b52949ef359b4497f3b270a4d5539a155b3",
-    "config/postgres_migrations/752_notify_audit_change.sql": "03d8da02af8d8a5aec8ca06428dc16cd37087a5c4ef436d817eb43cfd04d011c",
+    "config/postgres_migrations/752_notify_audit_change.sql": "42076bfb460b182f076532e22fc63c3b65eeb609db95a4c384738d0240e8157c",
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80"
   }

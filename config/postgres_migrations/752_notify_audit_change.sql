@@ -3,6 +3,7 @@ set local lock_timeout='5s';
 select pg_advisory_xact_lock(hashtext('sli_notify_audit_change752'));
 do $$ begin
     if not pg_has_role(session_user,'adlog_storage_owner','MEMBER')
+       or not exists(select 1 from public.schema_migrations where version=751)
        or exists(select 1 from public.schema_migrations where version>=752)
        or to_regprocedure('public.enqueue_problem_notification530(uuid,uuid,boolean)') is null
        or to_regprocedure('public.enqueue_problem_repeat575(uuid,uuid,bigint[],timestamptz)') is null

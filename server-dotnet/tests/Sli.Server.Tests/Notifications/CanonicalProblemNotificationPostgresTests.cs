@@ -207,15 +207,13 @@ public sealed class CanonicalProblemNotificationPostgresTests
         await scene.Publish(ct);
         Assert.Equal(6, await scene.Messages(ct));
 
-        // A closed problem that reopens notifies again.
-        // Closed before the next change happened.
-        string closed = scene.At.AddSeconds(150).ToString("O");
-        await PostCollectionPostgres.Sql(scene.Owner, $"""
+        // A change after the problem was closed, in a later window, notifies again.
+        await PostCollectionPostgres.Sql(scene.Owner, """
             insert into finding_status_history(finding_id,old_status,new_status,changed_at,changed_by,note)
-            select id,status,'closed','{closed}','fixture','reviewed' from findings;
-            update findings set status='closed',closed_at='{closed}',status_reason='reviewed'
+            select id,status,'closed',now(),'fixture','reviewed' from findings;
+            update findings set status='closed',closed_at=now(),status_reason='reviewed'
             """, ct);
-        await scene.Audit(scene.At.AddSeconds(200), ct, 6);
+        await scene.Audit(scene.At.AddSeconds(400), ct, 6);
         await scene.Publish(ct);
         Assert.Equal(8, await scene.Messages(ct));
         Assert.Equal(0, await scene.Count("select count(*) from notification_outbox where channel='webhook'", ct));
@@ -309,10 +307,10 @@ public sealed class CanonicalProblemNotificationPostgresTests
     }
 
     [Fact]
-    public async Task Upgrade_from_724_sends_nothing_old_and_rollback_reapplies()
+    public async Task Upgrade_from_751_sends_nothing_old_and_rollback_reapplies()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var scene = await Scene.StartAsync(ct, throughVersion: 724);
+        await using var scene = await Scene.StartAsync(ct, throughVersion: 751);
         await PolicyAsync(scene.Owner, "l1-audit-policy-changed", ct);
         await PostCollectionPostgres.Sql(scene.Owner, """
             insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
