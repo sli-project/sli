@@ -1081,6 +1081,7 @@ export const en: Record<MessageKey, string> = {
   "security.problems.presentation.t109.dc-sacl-changed.rule": "Object SACL modification (4907)",
   "security.problems.presentation.t109.dc-sacl-changed.title": "Object audit settings changed",
   "security.problems.presentation.t109.dc-sacl-changed.what": "The audit list (SACL) changed. The object was {target}. Controller — {source}.",
+  "security.problems.presentation.t109.dc-sacl-changed.what_many": "The audit list (SACL) changed on several objects: {count}. The first was {target}. Controller — {source}.",
   "security.problems.presentation.t109.dc-sacl-changed.why": "Some access attempts may no longer appear in the log.",
   "security.problems.presentation.t109.dc-sacl-changed.next": "Compare the previous and new audit lists for the object.",
   "security.problems.presentation.t109.dc-user-audit-changed.rule": "Per-user audit policy modification (4912)",
