@@ -873,4 +873,186 @@ public sealed class WorkstationsV2ControlsPostgresTests
 
         await fixture.AssertNoSqlErrorsAsync(ct);
     }
+
+    [Fact]
+    public async Task Firewall_state_reports_with_defender_check_off_and_keeps_legacy_fallback()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+
+        var agentId = Guid.Parse("63800000-0000-4000-8000-000000000001");
+        var sourceId = Guid.Parse("63800000-0000-4000-8000-000000000002");
+        const string hostName = "ws-fw-always-01.example.test";
+        var now = DateTimeOffset.UtcNow;
+        var wsPolicy = AgentModuleAssignmentRules.NormalizeWorkstation(new JsonObject { ["policy_revision"] = "1" }, true);
+
+        long domainId = (long)(await Ws.Scalar(owner, "select id from public.domains where fqdn='example.test'", ct))!;
+        await Ws.Scalar(owner,
+            "insert into public.servers(domain_id,hostname,fqdn,role) values(@p0,@p1,@p1,'workstation') returning id",
+            ct, domainId, hostName);
+
+        await using (var seed = new NpgsqlCommand("""
+            update public.plugin_installations_v1
+            set desired_activation='enabled_manual', component_runtime='running'
+            where plugin_id='sli.workstations';
+
+            insert into public.sli_agents(id, host_id, key_fingerprint, registration_host_name, machine_role, status,
+                policy_revision, applied_policy_revision, applied_collection_state, collection_policy, assigned_modules, last_seen,
+                rights_probe, windows_audit)
+            values(@agent, @source, repeat('f',64), @host, 'workstation', 'active',
+                2, 2, 'active', '{"state":"active","interval_seconds":60}'::jsonb,
+                jsonb_build_array(jsonb_build_object('module_id','sli.workstations','enabled',true,'config',@ws_policy)),
+                @now,
+                '{"windows_product_type":"WinNT","workstation_audit_client_v1":true}'::jsonb,
+                '{}'::jsonb);
+
+            select public.set_workstation_journal_grant412(@agent, true);
+            """, owner))
+        {
+            seed.Parameters.AddWithValue("agent", agentId);
+            seed.Parameters.AddWithValue("source", sourceId);
+            seed.Parameters.AddWithValue("host", hostName);
+            seed.Parameters.AddWithValue("ws_policy", NpgsqlDbType.Jsonb, wsPolicy.ToJsonString());
+            seed.Parameters.AddWithValue("now", now.UtcDateTime);
+            await seed.ExecuteNonQueryAsync(ct);
+        }
+
+        await using var host = await ReportFixture.Start(AdminFacts() with { IsOwner = true }, workstationRoutes: true, connections: new Connections(fixture));
+
+        await using (var db = await fixture.Pg.OpenAsync(ct, "adlog_user"))
+        await using (var tx = await db.BeginTransactionAsync(ct))
+        {
+            var control = new AgentClientControlService(new AgentControlAudit(), TimeProvider.System);
+            var identity = new AgentIdentity(agentId, sourceId, new string('f', 64), "active");
+            var withHeader = await control.CheckInAsync(db, tx, identity, ct, workstationAuditClientV1: true, firewallReport: true);
+            Assert.True(withHeader[WorkstationDefender.FirewallRequest]?.GetValue<bool>());
+            var withoutHeader = await control.CheckInAsync(db, tx, identity, ct, workstationAuditClientV1: true, firewallReport: false);
+            Assert.False(withoutHeader.ContainsKey(WorkstationDefender.FirewallRequest));
+            await tx.CommitAsync(ct);
+        }
+
+        async Task StoreFirewallAsync(WorkstationDefender.Firewall fw, DateTimeOffset reportedAt, long revision = 2)
+        {
+            var raw = JsonNode.Parse((string)(await Ws.Scalar(owner,
+                "select to_jsonb(a)::text from public.sli_agents a where id=@p0", ct, agentId))!)!.AsObject();
+            var change = AgentClientPolicy.Report(raw, new JsonObject
+            {
+                ["applied_policy_revision"] = revision,
+                ["collection_state"] = "active",
+                [WorkstationDefender.FirewallState] = fw.ToJson(),
+            }, reportedAt);
+            await Ws.Exec(owner, "update public.sli_agents set rights_probe=@p0 where id=@p1", ct, change.Probe, agentId);
+        }
+
+        async Task<(JsonObject Row, JsonObject Summary)> ReadAsync()
+        {
+            using var response = await host.Client.GetAsync($"{ControlsRoute}?domain={domainId}&period=24h", ct);
+            response.EnsureSuccessStatusCode();
+            var body = await ReportFixture.Body(response);
+            var row = Assert.Single(body["fleet_posture"]!.AsArray())!.AsObject();
+            return (row, body["posture_summary"]!.AsObject());
+        }
+
+        // 1. All three profiles on with Defender check OFF (no Defender row) and audit setting missing -> ok.
+        await StoreFirewallAsync(new(true, true, true, true, false, 3), DateTimeOffset.UtcNow.AddSeconds(-5));
+        var (okRow, okSummary) = await ReadAsync();
+        Assert.Equal("ok", okRow.Text("fw"));
+        Assert.True(okRow["firewall_profiles"]!["domain"]!.GetValue<bool>());
+        Assert.True(okRow["firewall_profiles"]!["private"]!.GetValue<bool>());
+        Assert.True(okRow["firewall_profiles"]!["public"]!.GetValue<bool>());
+        Assert.True(okRow["firewall_service_running"]!.GetValue<bool>());
+        Assert.Equal(3, okRow.Number("firewall_active_profiles"));
+        Assert.Equal(1, okSummary.Number("firewall_ok"));
+
+        // 2. Public profile off with Defender check OFF -> off and public profile named.
+        await StoreFirewallAsync(new(true, true, false, true, false, 7), DateTimeOffset.UtcNow.AddSeconds(-5));
+        var (publicOffRow, publicOffSummary) = await ReadAsync();
+        Assert.Equal("off", publicOffRow.Text("fw"));
+        Assert.False(publicOffRow["firewall_profiles"]!["public"]!.GetValue<bool>());
+        Assert.True(publicOffRow["firewall_profiles"]!["domain"]!.GetValue<bool>());
+        Assert.True(publicOffRow["firewall_profiles"]!["private"]!.GetValue<bool>());
+        Assert.Equal(1, publicOffSummary.Number("firewall_off"));
+
+        // 3. Service stopped -> off.
+        await StoreFirewallAsync(new(true, true, true, false, false, 0), DateTimeOffset.UtcNow.AddSeconds(-5));
+        var (stoppedRow, _) = await ReadAsync();
+        Assert.Equal("off", stoppedRow.Text("fw"));
+        Assert.False(stoppedRow["firewall_service_running"]!.GetValue<bool>());
+
+        // 4. Third-party firewall -> unknown.
+        await StoreFirewallAsync(new(false, false, false, false, true, 1), DateTimeOffset.UtcNow.AddSeconds(-5));
+        var (thirdPartyRow, _) = await ReadAsync();
+        Assert.Equal("unknown", thirdPartyRow.Text("fw"));
+        Assert.Null(thirdPartyRow["firewall_profiles"]);
+
+        // 5. Report older than MaxAge (900s for 60s interval) -> unknown.
+        await StoreFirewallAsync(new(true, true, true, true, false, 3), DateTimeOffset.UtcNow.AddSeconds(-905));
+        var (staleRow, _) = await ReadAsync();
+        Assert.Equal("unknown", staleRow.Text("fw"));
+        Assert.Null(staleRow["firewall_profiles"]);
+
+        // 6. Older policy revision -> unknown.
+        await StoreFirewallAsync(new(true, true, true, true, false, 3), DateTimeOffset.UtcNow.AddSeconds(-5), revision: 1);
+        var (oldRevRow, _) = await ReadAsync();
+        Assert.Equal("unknown", oldRevRow.Text("fw"));
+        Assert.Null(oldRevRow["firewall_profiles"]);
+
+        // 7. Reader without the right -> unknown and no profiles.
+        await StoreFirewallAsync(new(true, true, false, true, false, 3), DateTimeOffset.UtcNow.AddSeconds(-5));
+        host.Facts.Value = AdminFacts("viewer");
+        var (deniedRow, deniedSummary) = await ReadAsync();
+        Assert.Equal("unknown", deniedRow.Text("fw"));
+        Assert.Null(deniedRow["firewall_profiles"]);
+        Assert.Null(deniedRow["firewall_service_running"]);
+        Assert.Null(deniedRow["firewall_active_profiles"]);
+        Assert.Equal(1, deniedSummary.Number("firewall_unknown"));
+        host.Facts.Value = AdminFacts() with { IsOwner = true };
+
+        // 8. Audit setting missing with the firewall on (and Defender explicitly disabled) -> still ok.
+        await Ws.Exec(owner, """
+            update public.sli_agents
+            set windows_audit = '{"management_state":"applied","firewall_audit":{"checks":[{"state":"missing"}]}}'::jsonb
+            where id = @p0;
+            insert into public.sli_workstation_defender597(agent_id, binding_sha256, enabled, generation, challenge, changed_at)
+            values(@p0, repeat('d',64), false, 1, gen_random_uuid(), now() - interval '10 minutes');
+            """, ct, agentId);
+        await StoreFirewallAsync(new(true, true, true, true, false, 3), DateTimeOffset.UtcNow.AddSeconds(-5));
+        var (missingAuditRow, _) = await ReadAsync();
+        Assert.Equal("ok", missingAuditRow.Text("fw"));
+
+        // 9. Legacy fallback through Defender observation still works when new state is absent.
+        await Ws.Exec(owner, """
+            update public.sli_agents
+            set rights_probe = (rights_probe - 'workstation_firewall') || '{"workstation_defender_v1":true}'::jsonb,
+                last_seen = now()
+            where id = @p0
+            """, ct, agentId);
+        await using (var tx = await owner.BeginTransactionAsync(ct))
+        {
+            var scope = Assert.IsType<WorkstationJournalScope>(await WorkstationJournalAdmission.ReadAsync(owner, tx, agentId, sourceId.ToString(), null, ct));
+            var raw = JsonNode.Parse((string)(await Ws.Scalar(owner, "select to_jsonb(a)::text from public.sli_agents a where id=@p0", ct, agentId))!)!.AsObject();
+            var target = WorkstationDefenderControl.EvaluateTarget(raw, agentId, sourceId.ToString(), scope, DateTimeOffset.UtcNow);
+            Assert.Null(target.Blocker);
+            var observation = new JsonObject
+            {
+                ["observed_at"] = Iso8601.Format(DateTimeOffset.UtcNow.AddSeconds(-5)),
+                ["revision"] = target.Revision,
+                ["firewall"] = new WorkstationDefender.Firewall(true, true, true, true, false, 3).ToJson(),
+            };
+            await Ws.Exec(owner, """
+                update public.sli_workstation_defender597
+                set enabled = true, binding_sha256 = @p0, received_at = now(), observation = @p1
+                where agent_id = @p2
+                """, ct, target.Binding, observation, agentId);
+            await tx.CommitAsync(ct);
+        }
+        var (legacyRow, _) = await ReadAsync();
+        Assert.Equal("ok", legacyRow.Text("fw"));
+        Assert.True(legacyRow["firewall_profiles"]!["public"]!.GetValue<bool>());
+        Assert.Equal(3, legacyRow.Number("firewall_active_profiles"));
+
+        await fixture.AssertNoSqlErrorsAsync(ct);
+    }
 }
