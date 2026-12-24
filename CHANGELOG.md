@@ -49,6 +49,7 @@ Since the release of 18 December 2026.
 - Установщик агента не подписан издателем. Обновляясь, агент проверяет контрольную сумму, а не подпись издателя.
 - Большинство проверок ещё не испытано на настоящей атаке. Состояние каждой указано в списке угроз. Silver Ticket не выявляется.
 - Восстановить базу из копии можно только командой на сервере. Кнопки на экране нет.
+- На рабочей станции аудит папки не распространяется на вложенные папки, которые уже были в ней при включении. Папки, созданные позже, записываются.
 - На рабочей станции с очень частыми событиями часть журнала Security может потеряться.
 - О части проблем оповещение не приходит, они видны только в очереди.
 - На файловых серверах записываются изменение, удаление и смена прав. Успешное чтение файлов не записывается.
@@ -60,6 +61,7 @@ Since the release of 18 December 2026.
 - The agent installer has no publisher signature. When updating, the agent checks the checksum, not a publisher signature.
 - Most checks have not been tested against a real attack yet. The threat list shows the state of each one. Silver Ticket is not detected.
 - The database can be restored from a backup only with a command on the server. There is no button for it.
+- On a workstation, auditing of a folder does not cover subfolders that already existed when it was turned on. Folders created later are recorded.
 - A workstation with very frequent events may lose part of its Security log.
 - Some problems do not send a notification and appear only in the queue.
 - File servers record changes, deletions and changes of rights. Successful file reads are not recorded.
