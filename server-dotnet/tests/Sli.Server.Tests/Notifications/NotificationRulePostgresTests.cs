@@ -26,6 +26,17 @@ public sealed class NotificationRulePostgresTests
             ProblemLifecycleTests.Access("security.queue"), true, "en", TestContext.Current.CancellationToken);
 
     [Fact]
+    public async Task New_local_administrator_is_selectable_as_an_endpoint_problem()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        var catalog = (await Call(fixture))["catalog"]!.AsArray();
+        Assert.Contains(catalog, row => row?["category"]?.ToString() == "endpoints" &&
+            row["kind"]?.ToString() == "qw.workstation-local-admin");
+    }
+
+    [Fact]
     public async Task Journal_resolves_one_page_in_the_requested_language_within_the_readers_domains()
     {
         var ct = TestContext.Current.CancellationToken;

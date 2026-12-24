@@ -1063,6 +1063,71 @@ public sealed class FileAuditManagerTests : IDisposable
     }
 
     [Fact]
+    public void ReservedNameEventKeepsItsScopedPath()
+    {
+        const string path = @"C:\synthetic\aux.txt";
+        var paths = new List<string>();
+        var module = new FileAuditModule(Helpers.HostId,FileAuditPolicy.Parse(Config()),
+            new FileAuditTests.RowsSource([FileAuditTests.NativeRow(1,4663,path,10)]),
+            (value,_) => paths.Add(value));
+        var record = Assert.Single(module.Collect(null,Helpers.Now).Payload["records"]!.AsArray());
+        Assert.Equal(4663,record!["payload"]!["event_id"]!.GetValue<int>());
+        Assert.Equal(path,Assert.Single(paths));
+    }
+
+    [Fact]
+    public void ReservedNameInSavedOwnershipAllowsCrawlToResume()
+    {
+        var api = new FakeFileApi(_dir) { ChildNames = ["child"] };
+        var config = Config();
+        config["inventory_objects"] = 1;
+        var policy = Policy(Request("check",config:config));
+        var manager = new FileAuditManager(_dir,_files,api);
+        manager.Acknowledge(manager.Reconcile(policy,new FakeAudit(),Helpers.Now).Report!);
+        var file = Path.Combine(_dir,"state.json");
+        var state = JsonNode.Parse(File.ReadAllBytes(file))!;
+        state["objects"]![@"C:\synthetic\aux.txt"] = new JsonObject
+        {
+            ["root"]=@"C:\synthetic", ["object_id"]="1:2:4", ["previous"]="S:old",
+            ["applied"]="S:exact-inheritance", ["phase"]="confirmed"
+        };
+        File.WriteAllBytes(file,CanonicalJson.ToBytes(state));
+        var next = new FileAuditManager(_dir,_files,api).Reconcile(policy,new FakeAudit(),Helpers.Now).Report!;
+        Assert.Equal(@"C:\synthetic\child",Assert.Single(next["snapshots"]![0]!["objects"]!.AsArray())!["path"]!.ToString());
+    }
+
+    [Fact]
+    public void SlowEnumerationMakesProgressOnEveryPage()
+    {
+        const string root = @"C:\synthetic";
+        var expired = false;
+        IEnumerable<string> Names(string path)
+        {
+            if (path != root) yield break;
+            expired = true;
+            foreach (var name in new[] { "e","c","a","b","d" }) yield return name;
+        }
+        var api = new FakeFileApi(_dir) { Tree = Names };
+        var manager = new FileAuditManager(_dir,_files,api);
+        var policy = Policy(Request("check"));
+        var paths = new List<string>();
+        bool more;
+        do
+        {
+            expired = false;
+            var report = manager.Reconcile(policy,new FakeAudit(),Helpers.Now,budgetExpired: () => expired).Report!;
+            var page = report["snapshots"]![0]!;
+            var rows = page["objects"]!.AsArray();
+            more = page["has_more"]!.GetValue<bool>();
+            if (more) Assert.NotEmpty(rows);
+            paths.AddRange(rows.Select(row => row!["path"]!.ToString()));
+            Assert.True(paths.Count <= 6);
+            manager.Acknowledge(report);
+        } while (more);
+        Assert.Equal(new[] { root,root+@"\a",root+@"\b",root+@"\c",root+@"\d",root+@"\e" },paths);
+    }
+
+    [Fact]
     public void UnsafeNamesAreGapsAndDoNotHideTheirSiblings()
     {
         var api = new FakeFileApi(_dir) { ChildNames = ["good.", "good ", "NUL.txt", "com1", "good"] };

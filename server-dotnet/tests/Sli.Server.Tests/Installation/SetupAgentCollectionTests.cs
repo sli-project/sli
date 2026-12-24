@@ -180,6 +180,39 @@ public sealed class SetupAgentCollectionTests
         Assert.Equal("current", T(Source()["state"]));
     }
 
+    [Theory]
+    [InlineData(20, "online")]
+    [InlineData(-300000, "online")]
+    [InlineData(-301000, "offline")]
+    [InlineData(301000, "offline")]
+    public void Contact_handles_session_racing_the_read(int milliseconds, string expected)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var agents = Agents();
+        var seen = now.AddMilliseconds(milliseconds);
+        agents[0]!["last_seen"] = seen.ToString("O");
+        var source = Assert.Single(SetupCollectionHealth.View(agents, Streams(), now)["items"]!.AsArray())!;
+        Assert.Equal(expected, T(source["connection"]));
+        Assert.Equal(expected == "online", SetupCollectionHealth.InContact(now, seen, SetupCollectionHealth.ContactBudgetSeconds(60)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Receipt_racing_the_read_keeps_its_timestamp(bool readError)
+    {
+        var now = DateTimeOffset.Parse(Stamp);
+        var receipt = now.AddMilliseconds(20);
+        var streams = Streams(readError ? "error" : "current");
+        streams[0]!["last_packet_at"] = receipt.ToString("O");
+        streams[0]!["last_import_at"] = receipt.ToString("O");
+        var source = Assert.Single(SetupCollectionHealth.View(Agents(), streams, now)["items"]!.AsArray())!;
+        Assert.Equal(receipt, DateTimeOffset.Parse(T(source["last_packet_at"])));
+        var check = source["modules"]![0]!["channels"]![0]!;
+        Assert.Equal(readError ? "error" : "current", T(check["state"]));
+        if (readError) Assert.Equal(receipt, DateTimeOffset.Parse(T(check["issue_observed_at_utc"])));
+    }
+
     [Fact]
     public void Setup_reports_the_newest_receipt_and_retains_gaps_of_at_least_five_minutes()
     {
@@ -628,7 +661,9 @@ public sealed class SetupAgentCollectionTests
     [Theory]
     [InlineData("sli.windows.ad-dc", "active", 600, 1)]
     [InlineData("sli.windows.ad-dc", "active", 601, 0)]
-    [InlineData("sli.windows.ad-dc", "active", -1, 0)]
+    [InlineData("sli.windows.ad-dc", "active", -1, 1)]
+    [InlineData("sli.windows.ad-dc", "active", -600, 1)]
+    [InlineData("sli.windows.ad-dc", "active", -601, 0)]
     [InlineData("sli.windows.ad-dc", "active", null, 0)]
     [InlineData("sli.windows.ad-dc", "disabled", 0, 0)]
     [InlineData("sli.windows.ad-dc-history", "active", 0, 1)]

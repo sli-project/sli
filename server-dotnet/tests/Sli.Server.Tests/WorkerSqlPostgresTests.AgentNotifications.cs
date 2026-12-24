@@ -96,8 +96,38 @@ public sealed partial class WorkerSqlPostgresTests
                 await insert.ExecuteNonQueryAsync(ct);
             }
         }
+        async Task Report(DateTimeOffset seen)
+        {
+            await using var reply = new NpgsqlCommand("update sli_agents set last_seen=@now where registration_host_name='DC01'", admin);
+            reply.Parameters.AddWithValue("now", seen);
+            await reply.ExecuteNonQueryAsync(ct);
+        }
         using var initial = Observer();
+        if (!invalidSchedule && !malformedWorkstation)
+        {
+            await Report(clock.Now);
+            await initial.ObserveAsync(ct);
+            clock.Now = clock.Now.AddMinutes(12);
+            await initial.ObserveAsync(ct);
+            await Check();
+            for (int minute = 1; minute <= 6; minute++)
+            {
+                clock.Now = clock.Now.AddMinutes(1);
+                if (minute == 2) await Report(clock.Now);
+                await initial.ObserveAsync(ct);
+            }
+            await Check();
+            lastSeen = clock.Now.AddMinutes(-4);
+        }
+        clock.Now = clock.Now.AddMinutes(12);
         await initial.ObserveAsync(ct);
+        await Check();
+        for (int minute = 1; minute <= 6; minute++)
+        {
+            clock.Now = clock.Now.AddMinutes(1);
+            await initial.ObserveAsync(ct);
+            if (minute <= 5) await Check();
+        }
         await Check("failed");
         await using (var read = new NpgsqlCommand("""
             select row_key,title,subject from notification_system_incidents534 where area='agents'
@@ -119,7 +149,8 @@ public sealed partial class WorkerSqlPostgresTests
             clock.Now = clock.Now.AddMinutes(1);
             await (restarted ?? initial).ObserveAsync(ct);
         }
-        await Tick();
+        clock.Now = clock.Now.AddMinutes(12);
+        for (int minute = 0; minute < 4; minute++) await Tick();
         await Check("failed");
         if (invalidSchedule)
         {
@@ -151,11 +182,7 @@ public sealed partial class WorkerSqlPostgresTests
                 where registration_host_name='DC01';
                 """, ct);
         }
-        await using (var reply = new NpgsqlCommand("update sli_agents set last_seen=@now where registration_host_name='DC01'", admin))
-        {
-            reply.Parameters.AddWithValue("now", clock.Now);
-            await reply.ExecuteNonQueryAsync(ct);
-        }
+        await Report(clock.Now);
         for (int i = 0; i < 4; i++) await Tick();
         await Check("failed", "recovered");
     }

@@ -54,7 +54,7 @@ internal static class NotificationAlert
         string language = await NotificationLanguages.ReadAsync(db, tx, job.Recipient, telegram, ct);
         if (job.Kind == "test_problem") return (NotificationMessage.Format(job, baseUrl, null, null, language), false, null);
         var (finding, zone, resumed) = job.Kind == "system_status"
-            ? (await StatusAsync(db, tx, job, ct), null, false)
+            ? await StatusAsync(db, tx, job, ct)
             : await LoadAsync(db, tx, job, access, ct);
         string? template = await NotificationTemplate.ReadAsync(db, tx, finding, language, ct);
         string text = NotificationMessage.Format(job with { Resumed = resumed }, baseUrl, finding, access, language, zone, template);
@@ -63,16 +63,18 @@ internal static class NotificationAlert
         return (NotificationTemplate.Bound(text), template is not null, actions);
     }
 
-    internal static async Task<JsonObject> StatusAsync(NpgsqlConnection db, NpgsqlTransaction tx, NotificationJob job, CancellationToken ct)
+    internal static async Task<(JsonObject Finding, TimeZoneInfo? Zone, bool Resumed)> StatusAsync(NpgsqlConnection db, NpgsqlTransaction tx, NotificationJob job, CancellationToken ct)
     {
         await using var status = new NpgsqlCommand("""
-            select system_status from public.notification_outbox
+            select system_status, public.notification_server_zone() from public.notification_outbox
             where id=@job and lease_token=@lease and object_kind='system_status'
             """, db, tx);
         status.Parameters.AddWithValue("job", job.Id);
         status.Parameters.AddWithValue("lease", job.Lease);
-        if (await status.ExecuteScalarAsync(ct) is not string raw) throw new FormatException();
-        return JsonNode.Parse(raw)!.AsObject();
+        await using var rows = await status.ExecuteReaderAsync(ct);
+        if (!await rows.ReadAsync(ct) || rows.IsDBNull(0)) throw new FormatException();
+        var zone = rows.IsDBNull(1) ? null : AdSnapshotSchedule.FindIanaZone(rows.GetString(1));
+        return (JsonNode.Parse(rows.GetString(0))!.AsObject(), zone, false);
     }
 
     internal static async Task<(JsonObject Finding, TimeZoneInfo? Zone, bool Resumed)> LoadAsync(

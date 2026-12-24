@@ -416,6 +416,14 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         return result != 0 ? result : StringComparer.Ordinal.Compare(left,right);
     });
 
+    private static bool ReservedName(string component)
+    {
+        var dot = component.IndexOf('.');
+        var name = (dot < 0 ? component : component[..dot]).TrimEnd(' ').ToUpperInvariant();
+        return name is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$"
+            || name.Length == 4 && name[..3] is "COM" or "LPT" && "123456789\u00b9\u00b2\u00b3".Contains(name[3]);
+    }
+
     private (JsonObject Scope,JsonObject Snapshot) Inventory(JsonObject state,JsonObject root,FileAuditPolicy config,JsonObject cmd,DateTimeOffset now,bool apply,Action<string> setReadStage,JsonObject? cachedLocalGroups, CancellationToken stopping, Func<bool>? budgetExpired)
     {
         var timer = System.Diagnostics.Stopwatch.StartNew(); TimeSpan Clock() => clock?.Invoke() ?? timer.Elapsed;
@@ -447,7 +455,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var pageLimit = Math.Min(config.Number("max_bytes"),48*1024-16384);
         var pageObjects = config.Number("inventory_objects");
         var children = new Dictionary<JsonArray,(string[] Names,int Next)>();
-        bool Expired() => Clock() >= deadline || budgetExpired?.Invoke() == true;
+        bool Expired() => seen > 0 && (Clock() >= deadline || budgetExpired?.Invoke() == true);
 
         string[]? OrderedNames(IFileAuditObject directory)
         {
@@ -495,7 +503,7 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     var name = cursor.Names[cursor.Next];
                     children[item] = (cursor.Names,cursor.Next+1);
                     item[2] = name;
-                    if (name.Length == 0 || name.IndexOfAny(['\\','/',':']) >= 0) { gaps++; continue; }
+                    if (name.Length == 0 || name.IndexOfAny(['\\','/',':']) >= 0 || ReservedName(name)) { gaps++; continue; }
                     string child;
                     try { child = FileAuditPolicy.LocalPath(path.TrimEnd('\\')+"\\"+name); }
                     catch (AgentException) { gaps++; continue; }

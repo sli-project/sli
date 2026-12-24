@@ -28,6 +28,24 @@ public class EntityStateWorkerCommandTests
         int exit=await EntityStateWorkerCommand.RunCoreAsync(["--load-supervisor-environment"],(_,_,_)=>{called=true;return Task.FromResult(0);},output,error,TestContext.Current.CancellationToken);
         Assert.Equal(1,exit);Assert.False(called);Assert.Contains("entity_state_supervisor_environment_unavailable",error.ToString());
     }
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Worker_failure_reports_only_safe_diagnostics(bool postgres)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Exception failure = postgres
+            ? new Npgsql.PostgresException("private detail", "ERROR", "ERROR", "55P03", routine: "LockError")
+            : new InvalidOperationException("private detail");
+        int exit = await EntityStateWorkerCommand.RunCoreAsync(["--once"], (_, _, _) => throw failure,
+            output, error, TestContext.Current.CancellationToken);
+        Assert.Equal(1, exit);
+        Assert.Equal("entity_state_worker_unavailable" + Environment.NewLine +
+            (postgres ? "PostgresException 55P03 LockError" : "InvalidOperationException") + Environment.NewLine, error.ToString());
+        Assert.Empty(output.ToString());
+    }
+
     [Fact] public async Task Missing_worker_configuration_reports_failure()
     {
         using var output=new StringWriter();using var error=new StringWriter();

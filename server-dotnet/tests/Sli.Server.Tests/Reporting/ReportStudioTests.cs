@@ -433,6 +433,44 @@ public sealed partial class ReportStudioTests
         Assert.Equal("SQL Server select account", result["filters"]![0]!["value"]!.ToString());
     }
 
+    [Theory]
+    [InlineData("en", "Yes")]
+    [InlineData("ru", "Да")]
+    public async Task Export_csv_formats_local_time_plain_objects_arrays_and_booleans(string lang, string yes)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.QueryString = new QueryString("?tz=Asia%2FBangkok");
+        context.Request.Headers.AcceptLanguage = lang;
+        var buffer = new MemoryStream();
+        context.Response.Body = buffer;
+        var data = new JsonObject
+        {
+            ["fields"] = new JsonArray(
+                new JsonObject { ["key"] = "seen_at", ["label"] = "Time" },
+                new JsonObject { ["key"] = "meta", ["label"] = "Meta" },
+                new JsonObject { ["key"] = "tags", ["label"] = "Tags" },
+                new JsonObject { ["key"] = "active", ["label"] = "Active" }),
+            ["items"] = new JsonArray(new JsonObject
+            {
+                ["seen_at"] = "2026-09-01T10:00:00Z",
+                ["meta"] = new JsonObject { ["host"] = "dc01", ["ok"] = true },
+                ["tags"] = new JsonArray("a", "b;c"),
+                ["active"] = true
+            }),
+            ["has_more"] = false
+        };
+        await ReportStudioEndpoints.ExportAsync(context, "studio.test", data, TestContext.Current.CancellationToken);
+        string csv = Encoding.UTF8.GetString(buffer.ToArray()).TrimStart('\uFEFF');
+        Assert.Contains("Time;Meta;Tags;Active\r\n", csv);
+        Assert.Contains("01.09.2026 17:00:00", csv);
+        Assert.DoesNotContain("2026-09-01T10:00:00Z", csv);
+        Assert.Contains($"host: dc01, ok: {yes}", csv);
+        Assert.Contains("\"a, b;c\"", csv);
+        Assert.DoesNotContain("{", csv);
+        Assert.DoesNotContain("[", csv);
+        Assert.EndsWith($";{yes}\r\n", csv);
+    }
+
     private sealed class Authentication(string role) : IPrincipalAuthenticator
     {
         public bool Denied;

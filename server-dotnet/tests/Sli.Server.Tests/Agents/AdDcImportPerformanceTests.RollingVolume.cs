@@ -21,6 +21,96 @@ public sealed partial class AdDcImportPerformanceTests
     private const int RollingDailyInput = RollingCounted + RollingFull + RollingWorkstations;
 
     [Fact(Explicit = true)]
+    public Task Workstation_process_volume_creates_no_local_admin_work() => WorkstationVolume(fullImport: true);
+
+    [Fact(Explicit = true)]
+    public Task Workstation_trigger_volume_ignores_processes_and_discovers_one_addition() => WorkstationVolume(fullImport: false);
+
+    private async Task WorkstationVolume(bool fullImport)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var fixture = new SqlPostgresFixture();
+        await fixture.StartAsync(ct);
+        await using var owner = await fixture.Pg.OpenAsync(ct);
+        using var environment = new SemanticProducerPostgresTests.Admission();
+        environment.Set("Sli__Storage__ShortEventReads", "true");
+        await using var ingest = await VolumeIngest.CreateAsync(fixture, owner, environment, ct);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var station = await ingest.EnrollVolumeWorkstationAsync(fixture, owner, key, ct);
+        using var certificate = station.Certificate;
+        using var client = station.Client;
+        var start = DateTimeOffset.UtcNow;
+        var clock = Stopwatch.StartNew();
+        if (fullImport)
+        {
+            for (int chunk = 0; chunk < 30; chunk++)
+            {
+                var day = start.AddHours(-8).AddMilliseconds(chunk * 10);
+                Assert.Equal(10_000, await ingest.WriteVolumeWorkstationDayAsync(station, key, day, 10_000, ct, dense: true));
+                VolumeProgress($"Workstation 4688 accepted {(chunk + 1) * 10_000} in {clock.Elapsed}.");
+            }
+        }
+        else
+        {
+            Assert.Equal(1, await ingest.WriteVolumeWorkstationDayAsync(station, key, start.AddHours(-8), 1, ct, dense: true));
+            // Replay only the statement trigger on a private table. Never write
+            // the repeated test rows into the journal or disable admission.
+            await PostCollectionPostgres.Sql(owner, """
+                create temporary table sample724 as select * from public.event_hot where event_kind=4688 limit 1;
+                create temporary table measured724 as select * from sample724 with no data;
+                do $$ begin
+                    execute (select replace(prior,'public.catalog_detection_hot_stmt570()', 'pg_temp.previous570()')
+                        from public.workstation_restore724 where signature='public.catalog_detection_hot_stmt570()'::regprocedure);
+                end $$;
+                create trigger before724 after insert on measured724 referencing new table as new_rows
+                    for each statement execute function pg_temp.previous570();
+                """, ct);
+            await MeasureTrigger("before724");
+            await PostCollectionPostgres.Sql(owner, """
+                truncate measured724;
+                drop trigger before724 on measured724;
+                create trigger after724 after insert on measured724 referencing new table as new_rows
+                    for each statement execute function public.catalog_detection_hot_stmt570();
+                """, ct);
+            await MeasureTrigger("after724");
+
+            async Task MeasureTrigger(string name)
+            {
+                await using var cmd = new NpgsqlCommand("""
+                    explain (analyze, buffers, format json)
+                    insert into measured724 select s.* from sample724 s cross join generate_series(1,300000)
+                    """, owner) { CommandTimeout = 0 };
+                var plan = System.Text.Json.Nodes.JsonNode.Parse((string)(await cmd.ExecuteScalarAsync(ct))!)![0]!;
+                Assert.Equal(300_000, plan["Plan"]!["Plans"]![0]!["Actual Rows"]!.GetValue<double>());
+                var trigger = Assert.Single(plan["Triggers"]!.AsArray())!;
+                Assert.Equal(name, trigger["Trigger Name"]!.ToString());
+                output.WriteLine($"{name} trigger {trigger["Time"]} ms for 300,000 rows");
+            }
+        }
+        await using var runtime = PasswordThresholdPostgresTests.Runtime(fixture);
+        await using var worker = await runtime.OpenAsync(ct);
+        var discovery = Stopwatch.StartNew();
+        await using var sources = new NpgsqlCommand("""
+            select count(*) from public.default_detection_sources()
+            where source#>>'{scope,plugin_id}'='sli.workstations'
+            """, worker);
+        Assert.Equal(0L, await sources.ExecuteScalarAsync(ct));
+        output.WriteLine($"Discovery after 300,000 workstation events took {discovery.Elapsed}.");
+        await using var empty = new NpgsqlCommand("""
+            select not exists(select from workstation_pending724)
+               and not exists(select from workstation_scopes724)
+               and not exists(select from finding_evidence_source_bindings where plugin_id='sli.workstations' and storage_kind='core_event')
+               and not exists(select from semantic_risk_policies where definition_json->>'scenario_kind'='qw.workstation-local-admin')
+            """, owner);
+        Assert.Equal(true, await empty.ExecuteScalarAsync(ct));
+        Assert.Equal(1, await ingest.WriteVolumeWorkstationDayAsync(station, key, DateTimeOffset.UtcNow.AddHours(-8),
+            1, ct, dense: true, localAdmin: true));
+        Assert.Equal(1L, await sources.ExecuteScalarAsync(ct));
+        await using var count = new NpgsqlCommand("select count(*) from workstation_pending724", owner);
+        Assert.Equal(1L, await count.ExecuteScalarAsync(ct));
+    }
+
+    [Fact(Explicit = true)]
     public async Task Rolling_storage_plateau_stor12()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -252,17 +342,19 @@ public sealed partial class AdDcImportPerformanceTests
         }
 
         internal async Task<int> WriteVolumeWorkstationDayAsync(RollingStation station, ECDsa key, DateTimeOffset day, int count,
-            CancellationToken ct)
+            CancellationToken ct, bool dense = false, bool localAdmin = false)
         {
             var signer = new EcdsaPacketSigner(key);
             int accepted = 0;
             while (accepted < count)
             {
                 var events = Enumerable.Range(0, Math.Min(station.Policy.BatchSize, count - accepted))
-                    .Select(index => RollingStationEvent(rollingStationRecord + 1 + index, day.AddHours(8).AddSeconds(accepted + index)))
+                    .Select(index => RollingStationEvent(rollingStationRecord + 1 + index, dense
+                        ? day.AddHours(8).AddTicks((accepted + index) * 10L)
+                        : day.AddHours(8).AddSeconds(accepted + index), localAdmin))
                     .ToArray();
                 var collector = new WorkstationsModule(station.Host.ToString("D"), station.Policy, new VolumeLog(events));
-                var sample = Assert.IsType<Sample>(collector.Collect(rollingStationCursor, day.AddHours(10), RollingStationChannel).Sample);
+                var sample = Assert.IsType<Sample>(collector.Collect(rollingStationCursor, dense ? DateTimeOffset.UtcNow : day.AddHours(10), RollingStationChannel).Sample);
                 var packet = Packets.Make(signer, station.Agent.ToString("D"), ++rollingStationSequence, sample, DateTimeOffset.UtcNow);
                 var receipt = await AgentPacketReportPostgresTests.PostAsync(station.Client, packet, ct);
                 Assert.True(receipt["status"]?.ToString() == "committed", receipt.ToJsonString());
@@ -277,7 +369,15 @@ public sealed partial class AdDcImportPerformanceTests
             return accepted;
         }
 
-        private static EventRow RollingStationEvent(int record, DateTimeOffset at) => new(FormattableString.Invariant($"""
+        private static EventRow RollingStationEvent(int record, DateTimeOffset at, bool localAdmin = false) => localAdmin
+            ? new(FormattableString.Invariant($"""
+                <Event xmlns="{EventXml.Namespace}"><System><Provider Name="Microsoft-Windows-Security-Auditing"/><EventID>4732</EventID>
+                <EventRecordID>{record}</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(at)}"/>
+                <Channel>{RollingStationChannel}</Channel><Computer>{RollingStationName.ToLowerInvariant()}.example.test</Computer>
+                </System><EventData><Data Name="TargetSid">S-1-5-32-544</Data>
+                <Data Name="MemberSid">S-1-5-21-100000001-200000002-300000003-1001</Data></EventData></Event>
+                """), $"bookmark-{record}")
+            : new(FormattableString.Invariant($"""
             <Event xmlns="{EventXml.Namespace}"><System><Provider Name="Microsoft-Windows-Security-Auditing"/><EventID>4688</EventID>
             <EventRecordID>{record}</EventRecordID><TimeCreated SystemTime="{Iso8601.Format(at)}"/>
             <Channel>{RollingStationChannel}</Channel><Computer>{RollingStationName.ToLowerInvariant()}.example.test</Computer>
