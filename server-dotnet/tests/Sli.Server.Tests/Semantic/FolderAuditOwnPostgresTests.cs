@@ -1,6 +1,16 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
+using Sli.Agent.Protocol;
+using Sli.Agent.Protocol.Compatibility;
+using Sli.Server.Access;
+using Sli.Server.Agents;
+using Sli.Server.Agents.Control;
+using Sli.Server.Agents.FileAudit;
+using Sli.Server.Agents.Ingress;
+using Sli.Server.Auth;
+using Sli.Server.Auth.Lifecycle.Security;
 using Sli.Server.Infrastructure;
 using Sli.Server.Notifications;
 using Sli.Server.Problems;
@@ -54,6 +64,13 @@ public sealed class FolderAuditOwnPostgresTests
     [InlineData("restore", Empty, Set, false)]
     [InlineData("restore", Set + Foreign, Empty, false)]
     [InlineData("check", Empty, Set, false)]
+    // Pairs recorded on a laboratory controller.
+    [InlineData("apply", "S:AI(AU;OICIIDFA;WO;;;WD)", "S:ARAI(AU;OICISA;DCLCDTSDWDWO;;;AU)(AU;OICIFA;CCDCLCDTSDWDWO;;;AU)(AU;OICIIDSA;DCLCDTSDWDWO;;;AU)(AU;OICIIDFA;CCDCLCDTSDWDWO;;;AU)(AU;OICIIDFA;WO;;;WD)", true)]
+    [InlineData("apply", "S:AI(AU;IDFA;WO;;;WD)", "S:ARAI(AU;SA;DCLCDTSDWDWO;;;AU)(AU;FA;CCDCLCDTSDWDWO;;;AU)(AU;IDSA;DCLCDTSDWDWO;;;AU)(AU;IDFA;CCDCLCDTSDWDWO;;;AU)(AU;IDFA;WO;;;WD)", true)]
+    [InlineData("restore", "S:ARAI(AU;OICISA;DCLCDTSDWDWO;;;AU)(AU;OICIFA;CCDCLCDTSDWDWO;;;AU)(AU;OICIIDSA;DCLCDTSDWDWO;;;AU)(AU;OICIIDFA;CCDCLCDTSDWDWO;;;AU)(AU;OICIIDFA;WO;;;WD)", "S:AI(AU;OICIIDFA;WO;;;WD)", true)]
+    [InlineData("restore", "S:AI(AU;IDSA;DCLCDTSDWDWO;;;AU)(AU;IDFA;CCDCLCDTSDWDWO;;;AU)", "S:ARAI", true)]
+    [InlineData("apply", "S:AI(AU;OICISA;DCLCDTSDWDWO;;;AU)(AU;OICIFA;CCDCLCDTSDWDWO;;;AU)", "S:PARAINO_ACCESS_CONTROL", false)]
+    [InlineData("restore", "S:AI(AU;OICISA;DCLCDTSDWDWO;;;AU)(AU;OICIFA;CCDCLCDTSDWDWO;;;AU)", "S:PARAINO_ACCESS_CONTROL", false)]
     public void Only_entries_SLI_sets_are_added_and_only_those_are_taken_back(string action, string before, string after, bool ours)
         => Assert.Equal(ours, FolderAuditOwn.Ours(action, before, after, Sacl(), false));
 
@@ -133,10 +150,11 @@ public sealed class FolderAuditOwnPostgresTests
         await using var lab = await Lab.Start(ct);
         var now = DateTimeOffset.UtcNow;
         var at = now.AddMinutes(-10);
-        await lab.Command("apply", now.AddMinutes(-60), @"C:\Data");
         await lab.Command("check", now.AddMinutes(-60), @"C:\Checked");
         await lab.OtherComputerCommand("apply", now.AddMinutes(-60), @"C:\Elsewhere");
-        await lab.Command("apply", now.AddMinutes(-60), @"C:\Restored");
+        await lab.Command("apply", now.AddMinutes(-60), @"C:\Data");
+        var applied = await lab.Command("apply", now.AddMinutes(-60), @"C:\Restored");
+        await lab.Confirm(applied, now.AddMinutes(-55));
         var restore = await lab.Command("restore", now.AddMinutes(-50), @"C:\Restored");
         await lab.Confirm(restore, now.AddMinutes(-40));
         Change[] foreign = [
@@ -172,12 +190,9 @@ public sealed class FolderAuditOwnPostgresTests
         var ct = TestContext.Current.CancellationToken;
         await using var lab = await Lab.Start(ct);
         var now = DateTimeOffset.UtcNow;
-        foreach (string root in new[] { @"C:\Again", @"C:\Stuck" })
-        {
-            await lab.Command("apply", now.AddMinutes(-60), root);
-            await lab.Command("restore", now.AddMinutes(-50), root);
-        }
-        await lab.Command("apply", now.AddMinutes(-30), @"C:\Again");
+        await lab.Command("apply", now.AddMinutes(-60), @"C:\Again", @"C:\Stuck");
+        await lab.Command("restore", now.AddMinutes(-50), @"C:\Again", @"C:\Stuck");
+        await lab.Reapply(now.AddMinutes(-30), @"C:\Again");
         await lab.Write([
             new(@"C:\Again\soon", now.AddMinutes(-28), Set, Empty),
             new(@"C:\Again\removed", now.AddMinutes(-20), Set, Empty),
@@ -194,7 +209,7 @@ public sealed class FolderAuditOwnPostgresTests
     public async Task Upgrade_keeps_a_problem_that_gets_a_foreign_event_while_it_waits()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var lab = await Lab.Start(ct, 751);
+        await using var lab = await Lab.Start(ct, 752);
         var now = DateTimeOffset.UtcNow;
         await lab.Command("apply", now.AddHours(-3), @"C:\Data");
         await lab.Write([new(@"C:\Data\a", now.AddMinutes(-100), "", ""), new(@"C:\Outside\d", now.AddMinutes(-60), "", "")]);
@@ -213,7 +228,7 @@ public sealed class FolderAuditOwnPostgresTests
             from finding_event_copies337 where fields->>'ObjectName'='C:\Outside\d'
             """, publisher, tx))
             await add.ExecuteNonQueryAsync(ct);
-        var upgrade = lab.Apply(MigrationDirectory.Read(752).Single(m => m.Version == 752).Path);
+        var upgrade = lab.Apply(Migration753);
         while (0L.Equals(await lab.Scalar("select count(*) from pg_stat_activity where wait_event_type='Lock'")))
         {
             Assert.False(upgrade.IsCompleted);
@@ -274,7 +289,7 @@ public sealed class FolderAuditOwnPostgresTests
     public async Task Upgrade_closes_only_proven_own_problems_without_messages()
     {
         var ct = TestContext.Current.CancellationToken;
-        await using var lab = await Lab.Start(ct, 751);
+        await using var lab = await Lab.Start(ct, 752);
         var now = DateTimeOffset.UtcNow;
         await lab.Command("apply", now.AddHours(-3), @"C:\Data");
         // Events stored before this release have no descriptors.
@@ -283,14 +298,15 @@ public sealed class FolderAuditOwnPostgresTests
         Assert.Equal(4, await lab.Run());
         await lab.Publish();
         Assert.Equal(2L, await lab.Scalar("select count(*) from findings where status='new'"));
-        var path = MigrationDirectory.Read(752).Single(m => m.Version == 752).Path;
+        const string grants = "select proacl::text from pg_proc where oid='public.folder_audit_own752(bigint[])'::regprocedure";
+        var acl = await lab.Text(grants);
         async Task Check()
         {
-            await lab.Apply(path);
+            await lab.Apply(Migration753);
             Assert.Equal(1L, await lab.Scalar("""
                 select count(*) from findings f where status='closed' and status_reason='Действие SLI' and not exists(select from finding_event_copies337 e
                     where e.finding_id=f.id and e.fields->>'ObjectName' not like 'C:\\Data\\%')
-                  and exists(select from finding_status_history h where h.finding_id=f.id and h.changed_by='migration:752')
+                  and exists(select from finding_status_history h where h.finding_id=f.id and h.changed_by='migration:753')
                 """));
             Assert.Equal(1L, await lab.Scalar("select count(*) from findings where status='new'"));
             Assert.Equal(0L, await lab.Scalar("""
@@ -298,11 +314,39 @@ public sealed class FolderAuditOwnPostgresTests
                 join findings f on f.id=p.finding_id where f.status='closed' and o.state<>'cancelled'
                 """));
             Assert.Equal(2L, await lab.Scalar("select count(*) from notification_outbox"));
+            Assert.Equal(acl, await lab.Text(grants));
+            Assert.Equal(true, await lab.Scalar(
+                "select has_function_privilege('adlog_semantic_worker','public.folder_audit_own752(bigint[])','execute')"));
         }
         await Check();
-        await lab.Apply(Path.ChangeExtension(path, ".rollback.sql"));
+        await lab.Apply(Path.ChangeExtension(Migration753, ".rollback.sql"));
+        Assert.Equal(0L, await lab.Scalar("select count(*) from schema_migrations where version=753"));
+        Assert.Equal(acl, await lab.Text(grants));
         await Check();
+        // The live rule uses the replaced function: of the new events only the foreign one is a signal.
+        await lab.Write([new(@"C:\Data\live", now.AddMinutes(-5)), new(@"C:\Outside\live", now.AddMinutes(-5))]);
+        Assert.Equal(1, await lab.Run());
     }
+
+    // The agent registers its short computer name; the server row may spell it
+    // differently or know it only as the full name. Another computer is not ours.
+    [Theory]
+    [InlineData("SRV-DC01", "srv-dc01", null, 1)]
+    [InlineData("SRV-DC01.EXAMPLE.TEST", "dc-row", "srv-dc01.example.test", 1)]
+    [InlineData(null, "dc.example.test", null, 1)]
+    [InlineData("SRV-DC02", "srv-dc01", "srv-dc01.example.test", 2)]
+    public async Task The_server_of_the_event_is_the_agents_own_computer(string? registered, string hostname, string? fqdn, int signals)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var lab = await Lab.Start(ct);
+        var now = DateTimeOffset.UtcNow;
+        await lab.Command("apply", now.AddMinutes(-60), @"C:\Data");
+        await lab.Write([new(@"C:\Data\a", now.AddMinutes(-10)), new(@"C:\Outside\b", now.AddMinutes(-10))]);
+        await lab.Names(registered, hostname, fqdn);
+        Assert.Equal(signals, await lab.Run());
+    }
+
+    private static string Migration753 => MigrationDirectory.Read(753).Single(m => m.Version == 753).Path;
 
     private sealed class Lab : IAsyncDisposable
     {
@@ -312,7 +356,11 @@ public sealed class FolderAuditOwnPostgresTests
         private NpgsqlConnection owner = null!, worker = null!;
         private PasswordProducerRuntime runtime = null!;
         private CancellationToken ct;
-        private int sequence, record = 1, revision;
+        private int sequence, record = 1;
+        private readonly Dictionary<Guid, JsonArray> shares = [];
+        private static readonly Principal Admin = new("session", 1, "admin");
+        private static readonly CapabilityDecisionSet Permissions = new(true, new HashSet<string>(), new HashSet<string>(), [],
+            new Dictionary<string, JsonElement>());
 
         internal static async Task<Lab> Start(CancellationToken ct, int? through = null)
         {
@@ -329,6 +377,7 @@ public sealed class FolderAuditOwnPostgresTests
                 insert into sli_agents(id,host_id,key_fingerprint,registration_host_name,assigned_modules)
                 values('{Second}','{Second}',repeat('d',64),'other.example.test','[]')
                 """);
+            await lab.Sql("update sli_agents set collection_policy=jsonb_set(collection_policy,'{manage_windows_audit}','true')");
             lab.runtime = PasswordProducerRuntime.Create(
                 key => key == "ADLOG_SEMANTIC_WORKER_DSN" ? lab.fixture.Dsn("sli_semantic_login") : null,
                 _ => throw new InvalidOperationException());
@@ -346,40 +395,129 @@ public sealed class FolderAuditOwnPostgresTests
         internal Task Apply(string path) => fixture.Pg.ApplyFileAsync(path, null, ct);
         internal Task<NpgsqlConnection> Connect() => fixture.Pg.OpenAsync(ct);
 
-        internal Task<string> Command(string action, DateTimeOffset at, string root) => Command(Dc, action, at, root);
-        internal Task<string> OtherComputerCommand(string action, DateTimeOffset at, string root) => Command(Second, action, at, root);
-        private async Task<string> Command(Guid agent, string action, DateTimeOffset at, string root)
+        // The requests the screen sends; the product builds and stores the policy and the command.
+        internal Task<string> Command(string action, DateTimeOffset at, params string[] folders) => Command(Dc, action, at, folders);
+        internal Task<string> OtherComputerCommand(string action, DateTimeOffset at, string folder) => Command(Second, action, at, [folder]);
+        private async Task<string> Command(Guid agent, string action, DateTimeOffset at, string[] folders)
         {
-            string id = Guid.NewGuid().ToString("D");
-            var policy = new JsonObject { ["source_name"] = "dc.example.test", ["roots"] = new JsonArray(new JsonObject
-                { ["collection_scope_id"] = root, ["path"] = root, ["important"] = false, ["sacl"] = Sacl() }) };
-            await using var batch = new NpgsqlBatch(owner);
-            var first = new NpgsqlBatchCommand($"""
-                insert into sli_plugin_file_audit.policy_revisions
-                values('{agent}','{agent}',$1,$2,'session',1,$3::jsonb,repeat('a',64))
+            var scopes = new List<string>();
+            foreach (string path in folders) scopes.Add(await Share(agent, path));
+            var body = new JsonObject
+            {
+                ["agent_id"] = agent.ToString(), ["source_instance_id"] = agent.ToString(),
+                ["expected_revision"] = await Revision(agent)
+            };
+            if (action == "check")
+            {
+                body["collection_scope_id"] = Assert.Single(scopes);
+                return await Request(at, (service, db, tx) => service.CheckResource(db, tx, body, Admin, Permissions, ct));
+            }
+            body["action"] = action;
+            body["collection_scope_ids"] = new JsonArray([.. scopes.Select(scope => (JsonNode?)scope)]);
+            return await Request(at, (service, db, tx) => service.ChangeResources(db, tx, body, Admin, Permissions, ct));
+        }
+
+        // Applying a folder again with the retained configuration, as a single management request.
+        internal async Task<string> Reapply(DateTimeOffset at, string folder)
+        {
+            long revision = await Revision(Dc);
+            var body = new JsonObject
+            {
+                ["agent_id"] = Dc.ToString(), ["expected_revision"] = revision,
+                ["config"] = JsonNode.Parse(await Text($"select (file_audit#>'{{request,config}}')::text from sli_agents where id='{Dc}'")),
+                ["command"] = new JsonObject
+                {
+                    ["contract_id"] = "sli.file-audit.audit-command.v1", ["command_id"] = Guid.NewGuid().ToString("D"),
+                    ["action"] = "apply", ["policy_revision"] = (revision + 1).ToString(CultureInfo.InvariantCulture),
+                    ["collection_scope_ids"] = new JsonArray(await Share(Dc, folder))
+                }
+            };
+            return await Request(at, (service, db, tx) => service.Enqueue(db, tx, body, Admin, Permissions, ct));
+        }
+
+        private async Task<long> Revision(Guid agent) => (long)(await Scalar($"select policy_revision from sli_agents where id='{agent}'"))!;
+
+        // The share list is what the agent reports about its computer.
+        private async Task<string> Share(Guid agent, string path)
+        {
+            var known = shares.TryGetValue(agent, out var list) ? list : shares[agent] = new JsonArray();
+            string name = path[(path.LastIndexOf('\\') + 1)..];
+            if (!known.Any(share => share!["Path"]!.GetValue<string>() == path))
+                known.Add(new JsonObject { ["Name"] = name, ["Path"] = path });
+            await Sql($"""
+                insert into sli_file_audit_smb_catalog(agent_id,source_id,supported_until,request_id,expires_at,cached_at,cached_shares)
+                values('{agent}','{agent}',now()+interval '15 minutes','{agent}',now()-interval '1 minute',now(),'{known.ToJsonString()}')
+                on conflict(agent_id) do update set supported_until=excluded.supported_until,
+                    cached_at=excluded.cached_at,cached_shares=excluded.cached_shares
                 """);
-            revision++;
-            first.Parameters.Add(new() { Value = (long)revision });
-            first.Parameters.Add(new() { Value = at.UtcDateTime });
-            first.Parameters.Add(new() { Value = policy.ToJsonString() });
-            var second = new NpgsqlBatchCommand($"""
-                insert into sli_plugin_file_audit.audit_commands
-                values($1,'{agent}','{agent}',$2,$3,array[$4],$5,'session',1,repeat('a',64))
-                """);
-            foreach (object value in new object[] { id, (long)revision, action, root, at.UtcDateTime })
-                second.Parameters.Add(new() { Value = value });
-            batch.BatchCommands.Add(first);
-            batch.BatchCommands.Add(second);
-            await batch.ExecuteNonQueryAsync(ct);
+            return FileAuditCatalog.ScopeId(agent.ToString(), name, path);
+        }
+
+        private async Task<string> Request(DateTimeOffset at,
+            Func<FileAuditControlService, NpgsqlConnection, NpgsqlTransaction, Task<JsonElement>> send)
+        {
+            await using var app = await fixture.Pg.OpenAsync(ct, "adlog_user");
+            await using var tx = await app.BeginTransactionAsync(ct);
+            string id = (await send(new FileAuditControlService(new AgentControlAudit()), app, tx))
+                .GetProperty("command_id").GetString()!;
+            await tx.CommitAsync(ct);
+            // The server stamps the current time; the tests place the request in the past.
+            await Sql($"update sli_plugin_file_audit.audit_commands set requested_at='{at.UtcDateTime:O}' where command_id='{id}'");
             return id;
         }
 
-        internal Task Confirm(string command, DateTimeOffset at) => Sql($"""
-            insert into sli_plugin_file_audit.audit_receipts(receipt_id,command_id,agent_id,source_instance_id,
-                policy_revision,action,collection_scope_id,state,observed_at,result_sha256)
-            select gen_random_uuid(),command_id,agent_id,source_instance_id,policy_revision,action,
-                collection_scope_ids[1],'verified','{at.UtcDateTime:O}',repeat('b',64)
-            from sli_plugin_file_audit.audit_commands where command_id='{command}'
+        // The agent's verified report for the current command, one folder per report.
+        internal async Task Confirm(string command, DateTimeOffset at)
+        {
+            var request = JsonNode.Parse(await Text($"select (file_audit->'request')::text from sli_agents where id='{Dc}'"))!;
+            var sent = request["command"]!;
+            Assert.Equal(command, sent["command_id"]!.GetValue<string>());
+            var policy = AgentFileAuditPolicy.Parse(request["config"]!.DeepClone().AsObject());
+            string action = sent["action"]!.GetValue<string>(), revision = sent["policy_revision"]!.GetValue<string>();
+            var masks = new JsonObject(policy.RequiredMasks().Select(x =>
+                new KeyValuePair<string, JsonNode?>(x.Key, JsonValue.Create(x.Value))));
+            foreach (var scope in sent["collection_scope_ids"]!.AsArray().Select(x => x!.GetValue<string>()))
+            {
+                // Each report of one command must be newer than the previous one.
+                string observed = Iso8601.Format(at = at.AddSeconds(1));
+                var root = request["config"]!["roots"]!.AsArray().Single(x => x!["collection_scope_id"]!.GetValue<string>() == scope)!;
+                var snapshot = new JsonObject
+                {
+                    ["contract_id"] = "sli.file-audit.inventory.v1", ["collection_scope_id"] = scope, ["policy_revision"] = revision,
+                    ["observed_at_utc"] = observed, ["scan_id"] = AuthAudit.Uuid5(command + scope).ToString(), ["page_number"] = 0,
+                    ["has_more"] = false, ["completeness"] = "complete", ["unread_objects"] = 0,
+                    ["share"] = new JsonObject { ["name"] = root["share_name"]!.DeepClone(), ["path"] = root["path"]!.DeepClone(),
+                        ["dacl"] = "", ["complete"] = true },
+                    ["local_groups"] = new JsonObject { ["complete"] = true, ["groups"] = new JsonArray() },
+                    ["objects"] = new JsonArray(new JsonObject { ["path"] = root["path"]!.DeepClone(), ["object_id"] = "fixture",
+                        ["object_type"] = "directory", ["owner_sid"] = System18, ["dacl"] = "", ["sacl"] = "",
+                        ["sacl_protected"] = false, ["sacl_missing"] = false })
+                };
+                string digest = Packets.Digest(snapshot);
+                snapshot["snapshot_sha256"] = digest;
+                snapshot["snapshot_id"] = AuthAudit.Uuid5(command + digest).ToString();
+                var report = new JsonObject
+                {
+                    ["contract_id"] = "sli.file-audit.audit-result.v1", ["command_id"] = command, ["action"] = action,
+                    ["policy_revision"] = revision, ["observed_at_utc"] = observed, ["ownership_remaining"] = action == "apply",
+                    ["snapshots"] = new JsonArray(snapshot),
+                    ["scopes"] = new JsonArray(new JsonObject { ["collection_scope_id"] = scope, ["state"] = "verified",
+                        ["reason_code"] = "ok", ["required_masks"] = masks.DeepClone(), ["actual_masks"] = masks.DeepClone() })
+                };
+                await using var app = await fixture.Pg.OpenAsync(ct, "adlog_user");
+                await using var tx = await app.BeginTransactionAsync(ct);
+                var result = await new FileAuditIngestService(null!).Ingest(app, tx,
+                    new AgentIdentity(Dc, Dc, new string('c', 64), "active"), report, ct, () => new MemoryStream());
+                Assert.Equal("accepted", result["status"]!.ToString());
+                await tx.CommitAsync(ct);
+            }
+            Assert.Equal("verified", await Text($"select file_audit->>'state' from sli_agents where id='{Dc}'"));
+        }
+
+        internal Task Names(string? registered, string hostname, string? fqdn) => Sql($"""
+            update sli_agents set registration_host_name={(registered is null ? "null" : $"'{registered}'")} where id='{Dc}';
+            update servers set hostname='{hostname}',fqdn={(fqdn is null ? "null" : $"'{fqdn}'")} where id=900001;
+            insert into servers(id,domain_id,hostname,role,is_active) values(900002,1,'srv-dc02','domain_controller',true)
             """);
 
         internal async Task Write(Change[] changes)
