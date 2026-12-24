@@ -336,10 +336,10 @@ jobs:
       - name: Run and verify server test shard
         shell: bash
         env:
-          # Leave room in the 2 GiB runner for the CLI and owned PostgreSQL clusters.
+          # Leave room for the CLI and owned PostgreSQL clusters. Hexadecimal bytes:
+          # 3 GiB on 16 GB GitHub-hosted runners, 1 GiB on the 2 GiB own runner.
           DOTNET_gcServer: "0"
-          # Environment GC limits are hexadecimal bytes: 0x40000000 = 1 GiB.
-          DOTNET_GCHeapHardLimit: "40000000"
+          DOTNET_GCHeapHardLimit: ${{ runner.environment == 'github-hosted' && 'C0000000' || '40000000' }}
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ strategy.job-total }}
           PROFILE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'nightly' || 'pr' }}
