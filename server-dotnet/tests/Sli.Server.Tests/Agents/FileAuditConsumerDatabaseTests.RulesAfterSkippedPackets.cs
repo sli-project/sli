@@ -65,15 +65,9 @@ public partial class FileAuditConsumerDatabaseTests
                     new AgentInboxLimits(4096,268435456,32768,2147483648,65536,4294967296,17179869184),
                     new AgentIngressDiagnostics(fixture.Pg.Root, NullLogger<AgentIngressDiagnostics>.Instance, clock)),
             };
+            stream._policy = policy.Value;
             await using var tx = await app.BeginTransactionAsync(ct);
-            var access = new CapabilityDecisionSet(true, new HashSet<string>(), new HashSet<string>(), [],
-                new Dictionary<string, System.Text.Json.JsonElement>());
-            await new FileAuditControlService(new AgentControlAudit()).Enqueue(app, tx, new JsonObject {
-                ["agent_id"] = Agent.ToString("D"), ["expected_revision"] = 1, ["config"] = policy.Value.DeepClone(),
-                ["enabled"] = true, ["activate_collection"] = true,
-                ["command"] = new JsonObject { ["contract_id"] = "sli.file-audit.audit-command.v1", ["command_id"] = "explicit-apply",
-                    ["action"] = "apply", ["policy_revision"] = "2", ["collection_scope_ids"] = new JsonArray("scope:files") }
-            }, new Principal("session", 1, "admin"), access, ct);
+            await stream.Enqueue(tx, 1, ct);
             var report = ReportForRoot(policy, "directory", now.AddMinutes(-30));
             var snapshot = report["snapshots"]![0]!.AsObject();
             var objects = snapshot["objects"]!.AsArray();
@@ -92,6 +86,45 @@ public partial class FileAuditConsumerDatabaseTests
             await tx.CommitAsync(ct);
             return stream;
         }
+
+        private JsonObject _policy = null!;
+        private static readonly CapabilityDecisionSet Access = new(true, new HashSet<string>(), new HashSet<string>(), [],
+            new Dictionary<string, System.Text.Json.JsonElement>());
+
+        private Task Enqueue(NpgsqlTransaction tx, int revision, CancellationToken ct, string action = "apply") =>
+            new FileAuditControlService(new AgentControlAudit()).Enqueue(App, tx, Activating(action, new JsonObject {
+                ["agent_id"] = Agent.ToString("D"), ["expected_revision"] = revision, ["config"] = _policy.DeepClone(),
+                ["command"] = new JsonObject { ["contract_id"] = "sli.file-audit.audit-command.v1",
+                    ["command_id"] = revision == 1 ? "explicit-apply" : $"{action}-{revision}", ["action"] = action,
+                    ["policy_revision"] = (revision + 1).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["collection_scope_ids"] = new JsonArray("scope:files") }
+            }), new Principal("session", 1, "admin"), Access, ct);
+
+        private static JsonObject Activating(string action, JsonObject body)
+        {
+            if (action == "apply") { body["enabled"] = true; body["activate_collection"] = true; }
+            return body;
+        }
+
+        // An administrator applies the same folders again, restores the audit settings, or switches file auditing off.
+        internal async Task Apply(int revision, CancellationToken ct, string action = "apply")
+        {
+            await using var tx = await App.BeginTransactionAsync(ct);
+            await Enqueue(tx, revision, ct, action);
+            await tx.CommitAsync(ct);
+        }
+
+        internal async Task Disable(int revision, CancellationToken ct)
+        {
+            await using var tx = await App.BeginTransactionAsync(ct);
+            await new FileAuditControlService(new AgentControlAudit()).Enqueue(App, tx, new JsonObject {
+                ["agent_id"] = Agent.ToString("D"), ["expected_revision"] = revision, ["enabled"] = false
+            }, new Principal("session", 1, "admin"), Access, ct);
+            await tx.CommitAsync(ct);
+        }
+
+        // A packet of a quiet server: nothing happened since the previous one.
+        internal Task<Guid> Idle(CancellationToken ct) => Send([], ct);
 
         internal static string Existing(int index) => $@"C:\Files\item-{index}.txt";
 
@@ -343,6 +376,50 @@ public partial class FileAuditConsumerDatabaseTests
         await stream.Import(ct);
         Assert.Null(await stream.Text(BlockedSince, ct));
         Assert.Equal(1, await stream.Count("select count(*) from sli_agents where file_audit ? 'request' and file_audit ? 'last_event'", ct));
+    }
+
+    [Theory]
+    [InlineData("imported")]
+    [InlineData("quarantined")]
+    public async Task Quiet_server_is_not_reported_after_the_waiting_packet_is_gone(string outcome)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var stream = await FileServer.Start(ct);
+        await stream.Write(150, 1, ct);
+        await stream.Import(ct);
+        var waiting = await stream.Idle(ct);
+        var write = await stream.Write(0, 1, ct);
+        await stream.Import(ct, after: waiting);
+        string first = (await stream.Text(BlockedSince, ct))!;
+        Assert.NotNull(first);
+        // While the earlier packet still waits, a quiet packet proves nothing.
+        await stream.Idle(ct);
+        await stream.Import(ct, after: write);
+        Assert.Equal(first, await stream.Text(BlockedSince, ct));
+        if (outcome == "quarantined")
+        {
+            await stream.Quarantine(waiting, ct);
+            await stream.Idle(ct);
+        }
+        await stream.Import(ct, after: outcome == "quarantined" ? write : null);
+        Assert.Null(await stream.Text(BlockedSince, ct));
+        await stream.Fixture.AssertNoSqlErrorsAsync(ct);
+    }
+
+    [Fact]
+    public async Task Applying_the_folders_again_keeps_the_first_time_and_restoring_forgets_it()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var stream = await FileServer.Start(ct);
+        const string since = "2026-12-23T07:48:39.000000Z";
+        Task Block() => PostCollectionPostgres.Sql(stream.Owner,
+            $"update sli_agents set file_audit=jsonb_set(file_audit,'{{rules_blocked_since}}','\"{since}\"')", ct);
+        await Block();
+        await stream.Apply(2, ct);
+        Assert.Equal(since, await stream.Text(BlockedSince, ct));
+        await stream.Disable(3, ct);
+        await stream.Apply(4, ct, "restore");
+        Assert.Null(await stream.Text(BlockedSince, ct));
     }
 
     [Fact]

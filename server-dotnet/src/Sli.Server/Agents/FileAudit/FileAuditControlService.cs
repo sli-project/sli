@@ -385,6 +385,10 @@ internal sealed class FileAuditControlService(IAgentControlAudit audit)
         if (acceptAfter is not null) state["previous_resource_command"]=CommandReference(priorRequest!["command"]!.AsObject());
         if (prior["last_event"] is JsonObject lastEvent && JsonNode.DeepEquals(config["roots"],priorRequest?["config"]?["roots"]))
             state["last_event"]=lastEvent.DeepClone();
+        // Applying folders again while collection runs does not restart the time the rules have been blocked.
+        if (action=="apply" && prior["request"]?["command"]?["action"]?.ToString()=="apply"
+            && prior["rules_blocked_since"] is JsonNode blockedSince)
+            state["rules_blocked_since"]=blockedSince.DeepClone();
         if (permissionsScope is not null)
         {
             state["permissions_scope"] = permissionsScope;
