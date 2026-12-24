@@ -19,7 +19,7 @@ export type GpoPeriod = typeof periods[number];
 export type LinkRow = {
   id: string; link_id?: string; gpo_guid?: string; gpo_name?: string; scope_name?: string; scope_type?: string;
   scope_dn?: string; path?: string; inherited?: boolean; inheritance_blocked?: boolean;
-  order?: number; enabled?: boolean; enforced?: boolean; outcome?: string; wmi_filter_id?: string; wmi_name?: string;
+  order?: number; enabled?: boolean; enforced?: boolean; outcome?: string; gpo_status?: string; wmi_filter_id?: string; wmi_name?: string;
   wmi_queries?: string[];
 };
 
@@ -76,7 +76,18 @@ export function PolicyLinks({ rows, policy, unavailable, truncated }: {
   rows: LinkRow[]; policy: (row: LinkRow) => ReactNode; unavailable?: boolean; truncated?: boolean;
 }) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const columns: TableColumn<LinkRow>[] = [
+  const orderColumn = (ranks: Map<string, number | null>): TableColumn<LinkRow> => ({
+    key: "order",
+    label: t("reports.gpo.order"),
+    kind: "number",
+    value: (row) => ranks.get(row.id) ?? undefined,
+    render: (row) => {
+      const rank = ranks.get(row.id);
+      // Wrap dash in <span> so DataTable does not auto-hide the Order column when every row in the group is unknown/truncated.
+      return rank == null ? <span>—</span> : formatNumber(rank);
+    },
+  });
+  const baseColumns: TableColumn<LinkRow>[] = [
     { key: "gpo", label: t("reports.gpo.policy"), render: policy },
     { key: "scope_name", label: t("reports.gpo.scope"), render: scopeName },
     { key: "scope_type", label: t(`${prefix}.type.label`), render: (row) => {
@@ -90,8 +101,12 @@ export function PolicyLinks({ rows, policy, unavailable, truncated }: {
     { key: "inheritance_blocked", label: t(`${prefix}.blocked.label`), kind: "boolean" },
     { key: "enabled", label: t("reports.gpo.enabled"), kind: "boolean" },
     { key: "enforced", label: t("reports.gpo.enforced"), kind: "boolean" },
-    { key: "order", label: t("reports.gpo.order"), kind: "number" },
     { key: "wmi_name", label: t(`${prefix}.wmi.label`), wrap: true, render: wmiFilter },
+  ];
+  const columnsFor = (ranks: Map<string, number | null>): TableColumn<LinkRow>[] => [
+    ...baseColumns.slice(0, 8),
+    orderColumn(ranks),
+    baseColumns[8],
   ];
   const groups = new Map<string, LinkRow[]>();
   for (const row of rows) {
@@ -103,6 +118,7 @@ export function PolicyLinks({ rows, policy, unavailable, truncated }: {
   if (groups.size) return <>
     {Array.from(groups, ([key, links]) => {
       const ordered = sortWinningLinks(links);
+      const ranks = computeGroupLinkOrders(ordered, truncated);
       return <details key={key} onToggle={event => {
       const open = event.currentTarget.open;
       setExpanded(current => {
@@ -113,13 +129,13 @@ export function PolicyLinks({ rows, policy, unavailable, truncated }: {
       });
     }}>
       <summary>{scopeName(ordered[0])} · {formatNumber(ordered.length)}</summary>
-      {expanded.has(key) && <DataTable caption={t("reports.gpo.linked_scopes")} rows={ordered} columns={columns}
+      {expanded.has(key) && <DataTable caption={t("reports.gpo.linked_scopes")} rows={ordered} columns={columnsFor(ranks)}
         rowKey={row => row.id} localPagination/>}
     </details>;
     })}
     {truncated && <span>{t("reports.gpo.links_truncated")}</span>}
   </>;
-  return <DataTable caption={t("reports.gpo.linked_scopes")} rows={rows} columns={columns}
+  return <DataTable caption={t("reports.gpo.linked_scopes")} rows={rows} columns={columnsFor(computeGroupLinkOrders(rows, truncated))}
     rowKey={(row) => row.id} localPagination emptyContent={t(unavailable ? "reports.gpo.links_not_collected" : "reports.gpo.links_empty")}
     footerControls={truncated ? <span>{t("reports.gpo.links_truncated")}</span> : undefined}/>;
 }
@@ -158,10 +174,27 @@ function linkPathDepth(row: LinkRow) {
   return (row.path ?? "").split(" → ").filter(Boolean).length;
 }
 
+function isActiveLink(row: LinkRow) {
+  return row.enabled !== false && !isBlockedLink(row) && row.gpo_status !== "AllSettingsDisabled";
+}
+
+export function computeGroupLinkOrders(rows: LinkRow[], truncated?: boolean): Map<string, number | null> {
+  const result = new Map<string, number | null>();
+  if (truncated || rows.some((row) => row.outcome === "unknown")) {
+    for (const row of rows) result.set(row.id, null);
+    return result;
+  }
+  let rank = 1;
+  for (const row of sortWinningLinks(rows)) {
+    result.set(row.id, isActiveLink(row) ? rank++ : null);
+  }
+  return result;
+}
+
 export function sortWinningLinks(rows: LinkRow[]) {
   return [...rows].sort((a, b) => {
-    const aActive = a.enabled !== false && !isBlockedLink(a);
-    const bActive = b.enabled !== false && !isBlockedLink(b);
+    const aActive = isActiveLink(a);
+    const bActive = isActiveLink(b);
     if (aActive !== bActive) return aActive ? -1 : 1;
     if (aActive) {
       const aEnforced = a.enforced === true;
