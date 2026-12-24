@@ -1,141 +1,517 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api/client";
-import type { SettingsSchema } from "../../api/plugin-settings-types";
 import { Button, DetailDrawer } from "../../design-system";
-import { Checkbox } from "../../design-system/Checkbox";
-import { Select } from "../../design-system/Select";
-import { t, type MessageKey } from "../../i18n";
+import { t } from "../../i18n";
+import { fetchWorkstationControls } from "../../plugins/workstations/controls-api";
 import { EMPTY_VALUE } from "../../shared/format";
-import { initialSetting, schemaTypes, validSetting, workstationLogonPolicy } from "./plugin-settings-model";
-import { weekdays } from "./working-time";
+import { scheduleLabel, workstationLogonPolicy } from "./plugin-settings-model";
+import { effectiveWorkingTime, weekdays, workingTimeHref } from "./working-time";
+import {
+  buildScopeOptions,
+  countHourChanges,
+  draftToEntry,
+  entryToDraft,
+  isOvernightShift,
+  labelForScope,
+  sortHourRows,
+  validateHourRows,
+  type DraftHourRow,
+  type HourFieldKey,
+  type HourRowErrors,
+  type ScopeOption,
+  type WorkstationLogonEntry,
+  type WorkstationLogonPolicy,
+} from "./workstation-hours-model";
+import "./plugin-workstation-rule.css";
 
-const text = (key: string | undefined, fallback: string) => key ? t(key as MessageKey) : fallback;
-const serialized = (value: unknown) => JSON.stringify(value);
+function parseEntries(value: unknown): WorkstationLogonPolicy | null {
+  const raw = workstationLogonPolicy(value);
+  if (!raw) return null;
+  const policies = raw.policies.filter(
+    (entry): entry is WorkstationLogonEntry =>
+      entry !== null && typeof entry === "object" && "scope" in entry && "weekdays" in entry,
+  );
+  return { version: raw.version, ...(raw.enabled !== undefined ? { enabled: raw.enabled } : {}), policies };
+}
 
-export function WorkstationRule({ node, value, disabled, onChange }: {
-  node: SettingsSchema; value: unknown; disabled: boolean; onChange: (value: unknown) => void;
+function formatDaySummary(days: number[]): string {
+  const sorted = [...days].sort((a, b) => a - b);
+  if (!sorted.length) return EMPTY_VALUE;
+  const label = (day: number) => t(`platformSettings.day.${weekdays[day]}`);
+  const first = sorted[0];
+  const last = sorted.at(-1) ?? first;
+  return sorted.length > 2 && last - first + 1 === sorted.length
+    ? `${label(first)}–${label(last)}`
+    : sorted.map(label).join(", ");
+}
+
+export function WorkstationRule({ value, disabled, readOnly = disabled, onSave }: {
+  value: unknown;
+  disabled: boolean;
+  readOnly?: boolean;
+  onSave: (next: WorkstationLogonPolicy) => Promise<{ ok: true; savedText: string } | { ok: false; error: string }>;
 }) {
   const [open, setOpen] = useState(false);
-  const id = useId();
   const label = t("plugins.sli.workstations.rules.C07.name");
-  const policy = workstationLogonPolicy(value);
-  const editor = { ...node, required: ["policies"], properties: { policies: node.properties!.policies } };
   return <>
-    {disabled ? label : <Button variant="ghost" onClick={() => setOpen(true)}>{label}</Button>}
-    {open && !disabled ? <DetailDrawer open title={label} onClose={() => setOpen(false)}>
-      <div className="sli-ds-form">
-        <ValueEditor node={editor} value={value} label={label} id={id} onChange={next => {
-          const edited = next && typeof next === "object" ? next : { policies: [] };
-          onChange({ ...policy, ...edited, version: policy?.version ?? 0 });
-        }}/>
-        <Button onClick={() => setOpen(false)}>{t("pluginPage.checks.done")}</Button>
-      </div>
-    </DetailDrawer> : null}
+    {readOnly ? label : <Button variant="ghost" disabled={disabled} onClick={() => setOpen(true)}>{label}</Button>}
+    {open && !readOnly ? <StationHoursDrawer value={value} title={label} onSave={onSave} onClose={() => setOpen(false)}/> : null}
   </>;
 }
 
-function WorkstationScopeField({ id, field, value, onChange }: {
-  id: string; field: "station_id" | "domain_id"; value: unknown; onChange: (value: unknown) => void;
+function StationHoursDrawer({ value, title, onSave, onClose }: {
+  value: unknown;
+  title: string;
+  onSave: (next: WorkstationLogonPolicy) => Promise<{ ok: true; savedText: string } | { ok: false; error: string }>;
+  onClose: () => void;
 }) {
-  const station = field === "station_id";
-  const [search, setSearch] = useState("");
-  const needle = search.trim();
-  const stations = useQuery({ queryKey: ["report-v2", "workstation-names", needle], enabled: station, retry: false,
-    queryFn: ({ signal }) => api.reportV2Data("workstations.overview",
-      new URLSearchParams({ limit: "200", period: "24h", ...(needle ? { search: needle } : {}) }), signal) });
-  const domains = useQuery({ queryKey: ["workspace-domains"], queryFn: api.domains, enabled: !station, retry: false });
-  const domainOptions = domains.data?.items.filter(item => !item.is_archived)
-    .map(item => ({ value: item.id, label: item.display_name })) ?? [];
-  const stationOptions = stations.data?.items.flatMap(item => {
-    const name = item.display_name || item.host_name;
-    return typeof item.station_id === "string" && typeof name === "string" && name.trim()
-      ? [{ value: item.station_id, label: name }] : [];
-  }) ?? [];
-  const options = station ? stationOptions : domainOptions;
-  const selected = value ? String(value) : "";
-  const label = t(`pluginPage.field.${field}`);
-  const query = station ? stations : domains;
-  return <>
-    {station && (stations.data?.has_more || search) ? <>
-      <label htmlFor={`${id}-search`}>{t("pluginPage.searchStations")}</label>
-      <input id={`${id}-search`} type="search" value={search} maxLength={128} onChange={event => setSearch(event.target.value)}/>
-    </> : null}
-    <label htmlFor={id}>{label}</label>
-    <Select label={label} id={id} value={selected} onChange={next => onChange(station ? next : Number(next))}
-      options={[
-        { value: "", label: EMPTY_VALUE },
-        ...(selected && !options.some(option => String(option.value) === selected)
-          ? [{ value: selected, label: t("pluginPage.savedScope"), disabled: true }] : []),
-        ...options,
-      ]}/>
-    {query.isError ? <p role="alert">
-      {t(station ? "pluginPage.stationsFailed" : "pluginPage.domainsFailed")} <Button onClick={() => void query.refetch()}>{t("state.retry")}</Button>
-    </p> : null}
-  </>;
-}
+  const uidCounter = useRef(0);
+  const nextUid = () => `row-${++uidCounter.current}`;
+  const listboxId = useId();
 
-/** Forms for nested schema values, without making users edit JSON. */
-function ValueEditor({ node, value, onChange, label, id, describedBy, field }: {
-  node: SettingsSchema; value: unknown; onChange: (value: unknown) => void; label: string; id: string; describedBy?: string; field?: string;
-}) {
-  if (field === "station_id" || field === "domain_id") return <WorkstationScopeField id={id} field={field} value={value} onChange={onChange}/>;
-  if (field === "weekdays") {
-    const selected = Array.isArray(value) ? value as number[] : [];
-    return <fieldset><legend>{label}</legend><div className="sli-ds-form__weekdays">
-      {weekdays.map((day, index) => <Checkbox key={day} checked={selected.includes(index)}
-        onChange={event => onChange(event.target.checked ? [...selected, index].sort() : selected.filter(value => value !== index))}>
-        {t(`platformSettings.day.${day}`)}
-      </Checkbox>)}
-    </div></fieldset>;
+  const controls = useQuery({
+    queryKey: ["workstations.overview", "station-hours-controls"],
+    queryFn: ({ signal }) => fetchWorkstationControls(null, "24h", signal, "all"),
+    retry: false,
+    staleTime: 30_000,
+  });
+  const platform = useQuery({
+    queryKey: ["platform-settings"],
+    queryFn: api.platformSettings,
+    retry: false,
+  });
+
+  const shared = effectiveWorkingTime(platform.data?.items);
+  const defaultTimezone = shared?.timezone || "UTC";
+  const defaultWeekdays = shared?.weekdays?.length ? [...shared.weekdays].sort((a, b) => a - b) : [0, 1, 2, 3, 4];
+  const defaultStart = shared?.start || "09:00";
+  const defaultEnd = shared?.end || "18:00";
+
+  const scopeData = useMemo(
+    () => buildScopeOptions(controls.data?.fleet_posture ?? []),
+    [controls.data],
+  );
+
+  const savedPolicy = useMemo(() => parseEntries(value), [value]);
+  const [savedSnapshot, setSavedSnapshot] = useState<{
+    entries: WorkstationLogonEntry[];
+    byId: Map<string, WorkstationLogonEntry>;
+    rows: DraftHourRow[];
+  }>(() => {
+    const entries = savedPolicy?.policies ?? [];
+    const byId = new Map<string, WorkstationLogonEntry>();
+    const rows = entries.map((entry) => {
+      const uid = nextUid();
+      byId.set(uid, entry);
+      return entryToDraft(entry, uid, scopeData.byKey);
+    });
+    return { entries, byId, rows: sortHourRows(rows) };
+  });
+
+  const [draft, setDraft] = useState<DraftHourRow[]>(savedSnapshot.rows);
+  const [errors, setErrors] = useState<Map<string, HourRowErrors>>(new Map());
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [savedText, setSavedText] = useState("");
+  const [pendingFocusUid, setPendingFocusUid] = useState<string | null>(null);
+
+  const [openListUid, setOpenListUid] = useState<string | null>(null);
+  const [filterText, setFilterText] = useState("");
+  const [cursorIndex, setCursorIndex] = useState(-1);
+  const [listRect, setListRect] = useState<{ left: number; width: number; top?: number; bottom?: number; maxHeight: number } | null>(null);
+
+  const fieldRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const addBtnRef = useRef<HTMLButtonElement>(null);
+
+  // Refresh untouched saved labels once controls arrive without overwriting user edits.
+  useEffect(() => {
+    if (!controls.data) return;
+    setDraft((prev) => prev.map((row) => {
+      if (!row.fromSaved || !row.scope) return row;
+      const nextLabel = labelForScope(row.scope, scopeData.byKey);
+      return nextLabel === row.label ? row : { ...row, label: nextLabel };
+    }));
+  }, [controls.data, scopeData.byKey]);
+
+  useEffect(() => {
+    if (!pendingFocusUid) return;
+    const target = fieldRefs.current.get(`${pendingFocusUid}:who`);
+    target?.focus();
+    setPendingFocusUid(null);
+  }, [pendingFocusUid, draft]);
+
+  const diffCount = useMemo(
+    () => countHourChanges(savedSnapshot.entries, draft, savedSnapshot.byId),
+    [savedSnapshot, draft],
+  );
+
+  const closeList = () => {
+    setOpenListUid(null);
+    setCursorIndex(-1);
+    setListRect(null);
+  };
+
+  useEffect(() => {
+    if (!openListUid) return;
+    const onResize = () => closeList();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [openListUid]);
+
+  const filteredGroups = useMemo(() => {
+    const query = filterText.trim().toLowerCase();
+    const match = (opt: ScopeOption) => !query || opt.displayLabel.toLowerCase().includes(query) || opt.searchText.includes(query);
+    return [
+      { label: t("stationHours.groupComputers"), items: scopeData.computers.filter(match) },
+      { label: t("stationHours.groupOus"), items: scopeData.ous.filter(match) },
+    ].filter((group) => group.items.length > 0);
+  }, [filterText, scopeData]);
+
+  const flatOptions = useMemo(() => filteredGroups.flatMap((group) => group.items), [filteredGroups]);
+
+  function openListFor(uid: string, query: string, input: HTMLInputElement) {
+    const rect = input.getBoundingClientRect();
+    const below = window.innerHeight - rect.bottom;
+    const openUp = below < 200 && rect.top > below;
+    setOpenListUid(uid);
+    setFilterText(query);
+    setCursorIndex(-1);
+    setListRect({
+      left: rect.left,
+      width: Math.max(rect.width, 220),
+      maxHeight: Math.min(280, Math.max(120, (openUp ? rect.top : below) - 16)),
+      ...(openUp ? { bottom: window.innerHeight - rect.top } : { top: rect.bottom }),
+    });
   }
-  const types = schemaTypes(node);
-  if (node.oneOf) {
-    const record = (value ?? {}) as Record<string, unknown>;
-    const branch = node.oneOf.find((item) => Object.entries(item.properties ?? {}).every(([key, child]) => !child.enum || child.enum.includes(record[key]))) ?? node.oneOf[0];
-    return <>
-      <label htmlFor={`${id}-kind`}>{t("pluginPage.scope")}</label>
-      <Select label={t("pluginPage.scope")} id={`${id}-kind`} value={node.oneOf.indexOf(branch)} onChange={selectedValue => {
-        const next = initialSetting(node.oneOf![Number(selectedValue)]) as Record<string, unknown>;
-        onChange(Object.hasOwn(next, "domain_id") ? { ...next, domain_id: 0 } : next);
-      }}
-        options={node.oneOf.map((item, index) => ({ value: index, label: text(`pluginPage.field.${String(item.properties?.kind?.enum?.[0])}`, String(index + 1)) }))}/>
-      <ValueEditor node={{ ...branch, properties: Object.fromEntries(Object.entries(branch.properties ?? {}).filter(([key]) => key !== "kind")) }} value={value}
-        onChange={onChange} label={label} id={id}/>
-    </>;
+
+  function clearFieldError(uid: string, field: HourFieldKey) {
+    setErrors((prev) => {
+      const rowErr = prev.get(uid);
+      if (!rowErr || !rowErr[field]) return prev;
+      const next = new Map(prev);
+      const copy = { ...rowErr };
+      delete copy[field];
+      if (Object.keys(copy).length) next.set(uid, copy);
+      else next.delete(uid);
+      return next;
+    });
   }
-  if (types.includes("object")) {
-    const record = (value ?? {}) as Record<string, unknown>;
-    return <fieldset><legend>{label}</legend>
-      {value === null ? <Button onClick={() => onChange(initialSetting({ ...node, default: undefined }))}>{t("pluginPage.configure")}</Button> : <>
-        {Object.entries(node.properties ?? {}).map(([key, child]) => <div className="sli-ds-field" key={key}>
-          <ValueEditor node={child} value={record[key] ?? initialSetting(child)} id={`${id}-${key}`} field={key} label={text(child["x-label"], text(`pluginPage.field.${key}`, key))}
-            onChange={(next) => onChange({ ...record, [key]: next })}/>
-        </div>)}
-        {types.includes("null") ? <Button onClick={() => onChange(null)}>{t("pluginPage.clear")}</Button> : null}
-      </>}
-    </fieldset>;
+
+  function chooseOption(uid: string, option: ScopeOption) {
+    setDraft((prev) => sortHourRows(prev.map((row) =>
+      row.uid === uid ? { ...row, scope: option.scope, label: option.displayLabel, fromSaved: false } : row,
+    )));
+    clearFieldError(uid, "who");
+    setSavedText("");
+    setSaveError("");
+    closeList();
+    requestAnimationFrame(() => fieldRefs.current.get(`${uid}:who`)?.focus());
   }
-  if (types.includes("array")) {
-    const entries = Array.isArray(value) ? value : [];
-    // AD exceptions can carry server attribution. Preserve it unless this field is edited.
-    if (node.items && schemaTypes(node.items).includes("string")) {
-      const lines = entries.map((entry: unknown) => typeof entry === "object" && entry !== null ? (entry as { sid?: string }).sid ?? "" : String(entry)).join("\n");
-      return <><label htmlFor={id}>{label}</label><textarea id={id} value={lines} aria-describedby={describedBy} rows={4}
-        onChange={(event) => onChange(event.target.value.split(/\r?\n/).filter(Boolean))}/></>;
+
+  function updateRow(uid: string, patch: Partial<DraftHourRow>, clearFields: HourFieldKey[] = []) {
+    setDraft((prev) => prev.map((row) => (row.uid === uid ? { ...row, ...patch } : row)));
+    for (const field of clearFields) clearFieldError(uid, field);
+    setSavedText("");
+    setSaveError("");
+  }
+
+  function addRow() {
+    closeList();
+    const uid = nextUid();
+    const newRow: DraftHourRow = {
+      uid,
+      savedId: null,
+      scope: null,
+      label: "",
+      fromSaved: false,
+      timezone: defaultTimezone,
+      weekdays: [...defaultWeekdays],
+      start: defaultStart,
+      end: defaultEnd,
+      include_cached_interactive: false,
+    };
+    setDraft((prev) => [newRow, ...prev]);
+    setSavedText("");
+    setSaveError("");
+    setPendingFocusUid(uid);
+  }
+
+  function removeRow(uid: string, index: number) {
+    closeList();
+    setDraft((prev) => {
+      const next = prev.filter((row) => row.uid !== uid);
+      const focusTarget = next[index] ?? next[index - 1];
+      requestAnimationFrame(() => {
+        if (focusTarget) fieldRefs.current.get(`${focusTarget.uid}:who`)?.focus();
+        else addBtnRef.current?.focus();
+      });
+      return next;
+    });
+    setErrors((prev) => {
+      if (!prev.has(uid)) return prev;
+      const next = new Map(prev);
+      next.delete(uid);
+      return next;
+    });
+    setSavedText("");
+    setSaveError("");
+  }
+
+  function handleUndo() {
+    closeList();
+    setDraft(savedSnapshot.rows.map((row) => ({ ...row, weekdays: [...row.weekdays] })));
+    setErrors(new Map());
+    setSaveError("");
+    setSavedText("");
+  }
+
+  async function handleSave() {
+    closeList();
+    if (saving || diffCount === 0) return;
+    const { errors: nextErrors, firstInvalid } = validateHourRows(draft, scopeData.byKey);
+    if (firstInvalid) {
+      setErrors(nextErrors);
+      const el = fieldRefs.current.get(`${firstInvalid.uid}:${firstInvalid.field}`);
+      el?.scrollIntoView?.({ block: "nearest" });
+      el?.focus();
+      return;
     }
-    return <fieldset><legend>{label}</legend>{entries.map((entry, index) => <div className="sli-ds-field" key={index}>
-      <ValueEditor node={node.items!} value={entry} label={`${label} ${index + 1}`} id={`${id}-${index}`} onChange={(next) => onChange(entries.map((item, position) => position === index ? next : item))}/>
-      <Button onClick={() => onChange(entries.filter((_, position) => position !== index))}>{t("pluginPage.removeItem", { index: index + 1 })}</Button>
-    </div>)}<Button disabled={!node.items || entries.length >= (node.maxItems ?? 1000)} onClick={() => onChange([...entries, initialSetting(node.items!)])}>{t("pluginPage.addItem")}</Button></fieldset>;
+    setErrors(new Map());
+    setSaving(true);
+    setSaveError("");
+    const orderedEntries = sortHourRows(draft).map(draftToEntry);
+    const keepEnabled = orderedEntries.length === 0 && (savedSnapshot.entries.length > 0 || savedPolicy?.enabled === true) && savedPolicy?.enabled !== false;
+    const nextPolicy: WorkstationLogonPolicy = {
+      version: (savedPolicy?.version ?? 0) + 1,
+      ...(savedPolicy?.enabled !== undefined ? { enabled: savedPolicy.enabled } : keepEnabled ? { enabled: true } : {}),
+      policies: orderedEntries,
+    };
+    const result = await onSave(nextPolicy);
+    setSaving(false);
+    if (!result.ok) {
+      setSaveError(result.error);
+      return;
+    }
+    const nextById = new Map<string, WorkstationLogonEntry>();
+    const nextRows = orderedEntries.map((entry) => {
+      const uid = nextUid();
+      nextById.set(uid, entry);
+      return entryToDraft(entry, uid, scopeData.byKey);
+    });
+    setSavedSnapshot({ entries: orderedEntries, byId: nextById, rows: nextRows });
+    setDraft(nextRows);
+    setSavedText(result.savedText);
   }
-  if (node.enum) return <><label htmlFor={id}>{label}</label><Select label={label} id={id} value={serialized(value)} aria-describedby={describedBy} onChange={(selectedValue) => onChange(JSON.parse(selectedValue))}
-    options={node.enum.map((entry) => ({ value: serialized(entry), label: String(entry) }))}/></>;
-  if (types.includes("boolean")) return <Checkbox id={id} checked={value === true} onChange={(event) => onChange(event.target.checked)}>{label}</Checkbox>;
-  const numeric = types.includes("integer") || types.includes("number");
-  return <><label htmlFor={id}>{label}</label><input id={id} type={node["x-secret"] ? "password" : numeric ? "number" : "text"}
-    autoComplete={node["x-secret"] ? "new-password" : "off"} aria-describedby={describedBy} aria-invalid={!validSetting(value, node)}
-    value={value == null ? "" : String(value)} min={node.minimum} max={node.maximum} step={types.includes("integer") ? 1 : "any"}
-    onChange={(event) => onChange(numeric ? event.target.value === "" ? "" : Number(event.target.value) : event.target.value === "" && types.includes("null") && !node["x-secret"] ? null : event.target.value)}/></>;
+
+  const showFooter = diffCount > 0 || Boolean(savedText) || Boolean(saveError);
+
+  return <DetailDrawer
+    open
+    size="wide"
+    className="sli-station-hours"
+    title={title}
+    onClose={() => {
+      if (openListUid) {
+        closeList();
+        return;
+      }
+      onClose();
+    }}
+    footer={showFooter ? <div className="sli-station-hours__footer" aria-live="polite">
+      {saveError ? <div role="alert" className="sli-station-hours__save-error">{saveError}</div> : null}
+      {diffCount > 0 ? <>
+        <span>{t("pluginPage.checks.changed", { count: diffCount })}</span>
+        <span className="sli-station-hours__push"/>
+        <Button disabled={saving} onClick={handleUndo}>{t("agents.cancel")}</Button>
+        <Button variant="primary" disabled={saving} onClick={() => void handleSave()}>
+          {t(saving ? "plugins.saving" : "platformSettings.save")}
+        </Button>
+      </> : savedText ? <span>{savedText}</span> : null}
+    </div> : undefined}
+  >
+    <div className="sli-ds-table" onScroll={closeList}>
+      <table>
+        <thead>
+          <tr>
+            <th>{t("stationHours.colWho")}</th>
+            <th>{t("stationHours.colDays")}</th>
+            <th>{t("stationHours.colStart")}</th>
+            <th>{t("stationHours.colEnd")}</th>
+            <th aria-label={t("stationHours.colActions")}/>
+          </tr>
+        </thead>
+        <tbody>
+          {draft.map((row, index) => {
+            const rowErr = errors.get(row.uid) ?? {};
+            const whoErrId = `${row.uid}-err-who`;
+            const daysErrId = `${row.uid}-err-days`;
+            const startErrId = `${row.uid}-err-start`;
+            const endErrId = `${row.uid}-err-end`;
+            const overnight = isOvernightShift(row.start, row.end);
+            const activeExpanded = openListUid === row.uid && flatOptions.length > 0;
+            const activeOptionId = activeExpanded && cursorIndex >= 0 && flatOptions[cursorIndex]
+              ? `${listboxId}-${cursorIndex}` : undefined;
+            return <tr key={row.uid}>
+              <td>
+                <div className="sli-station-hours__who-wrap">
+                  <input
+                    ref={(el) => { if (el) fieldRefs.current.set(`${row.uid}:who`, el); else fieldRefs.current.delete(`${row.uid}:who`); }}
+                    className="sli-station-hours__who"
+                    role="combobox"
+                    aria-label={t("stationHours.colWho")}
+                    aria-controls={listboxId}
+                    aria-expanded={activeExpanded}
+                    aria-autocomplete="list"
+                    aria-activedescendant={activeOptionId}
+                    aria-invalid={Boolean(rowErr.who) || undefined}
+                    aria-describedby={rowErr.who ? whoErrId : undefined}
+                    autoComplete="off"
+                    value={row.label}
+                    onClick={(event) => {
+                      event.currentTarget.select();
+                      openListFor(row.uid, row.scope ? "" : row.label, event.currentTarget);
+                    }}
+                    onChange={(event) => {
+                      const nextLabel = event.target.value;
+                      updateRow(row.uid, { label: nextLabel, scope: null, fromSaved: false }, ["who"]);
+                      openListFor(row.uid, nextLabel, event.currentTarget);
+                    }}
+                    onBlur={() => closeList()}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape" && openListUid === row.uid) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        closeList();
+                        return;
+                      }
+                      if (event.key === "Enter" && activeExpanded) {
+                        event.preventDefault();
+                        const chosen = flatOptions[cursorIndex >= 0 ? cursorIndex : 0];
+                        if (chosen) chooseOption(row.uid, chosen);
+                        return;
+                      }
+                      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                        event.preventDefault();
+                        if (openListUid !== row.uid) {
+                          openListFor(row.uid, row.scope ? "" : row.label, event.currentTarget);
+                          return;
+                        }
+                        if (!flatOptions.length) return;
+                        const delta = event.key === "ArrowDown" ? 1 : -1;
+                        setCursorIndex((prev) => (prev < 0 ? (delta > 0 ? 0 : flatOptions.length - 1) : (prev + flatOptions.length + delta) % flatOptions.length));
+                      }
+                    }}
+                  />
+                  {rowErr.who ? <div id={whoErrId} className="sli-station-hours__error">{rowErr.who}</div> : null}
+                </div>
+              </td>
+              <td>
+                <div
+                  className="sli-station-hours__days"
+                  role="group"
+                  aria-label={t("stationHours.colDays")}
+                  aria-invalid={Boolean(rowErr.weekdays) || undefined}
+                  aria-describedby={rowErr.weekdays ? daysErrId : undefined}
+                >
+                  {weekdays.map((day, dayIndex) => {
+                    const active = row.weekdays.includes(dayIndex);
+                    return <button
+                      key={day}
+                      type="button"
+                      className="sli-ds-button"
+                      data-variant={active ? "primary" : "secondary"}
+                      ref={dayIndex === 0 ? (el) => { if (el) fieldRefs.current.set(`${row.uid}:weekdays`, el); else fieldRefs.current.delete(`${row.uid}:weekdays`); } : undefined}
+                      aria-pressed={active}
+                      onClick={() => {
+                        const nextDays = active
+                          ? row.weekdays.filter((d) => d !== dayIndex)
+                          : [...row.weekdays, dayIndex].sort((a, b) => a - b);
+                        updateRow(row.uid, { weekdays: nextDays }, ["weekdays"]);
+                      }}
+                    >
+                      {t(`platformSettings.day.${day}`)}
+                    </button>;
+                  })}
+                </div>
+                {rowErr.weekdays ? <div id={daysErrId} className="sli-station-hours__error">{rowErr.weekdays}</div> : null}
+              </td>
+              <td>
+                <input
+                  ref={(el) => { if (el) fieldRefs.current.set(`${row.uid}:start`, el); else fieldRefs.current.delete(`${row.uid}:start`); }}
+                  className="sli-station-hours__clock"
+                  aria-label={t("stationHours.colStart")}
+                  maxLength={5}
+                  value={row.start}
+                  aria-invalid={Boolean(rowErr.start) || undefined}
+                  aria-describedby={rowErr.start ? startErrId : undefined}
+                  onChange={(event) => updateRow(row.uid, { start: event.target.value }, ["start", "end"])}
+                />
+                {rowErr.start ? <div id={startErrId} className="sli-station-hours__error">{rowErr.start}</div> : null}
+              </td>
+              <td>
+                <div className="sli-station-hours__end">
+                  <input
+                    ref={(el) => { if (el) fieldRefs.current.set(`${row.uid}:end`, el); else fieldRefs.current.delete(`${row.uid}:end`); }}
+                    className="sli-station-hours__clock"
+                    aria-label={t("stationHours.colEnd")}
+                    maxLength={5}
+                    value={row.end}
+                    aria-invalid={Boolean(rowErr.end) || undefined}
+                    aria-describedby={rowErr.end ? endErrId : undefined}
+                    onChange={(event) => updateRow(row.uid, { end: event.target.value }, ["end"])}
+                  />
+                  {overnight ? <span className="sli-station-hours__next-day">{t("stationHours.nextDay")}</span> : null}
+                </div>
+                {rowErr.end ? <div id={endErrId} className="sli-station-hours__error">{rowErr.end}</div> : null}
+              </td>
+              <td>
+                <Button variant="ghost" onClick={() => removeRow(row.uid, index)}>{t("stationHours.delete")}</Button>
+              </td>
+            </tr>;
+          })}
+          <tr className="sli-station-hours__base">
+            <td>{t("stationHours.allOther")}</td>
+            <td>{formatDaySummary(defaultWeekdays)}</td>
+            <td>{defaultStart}</td>
+            <td>{defaultEnd}</td>
+            <td><a href={workingTimeHref}>{t("stationHours.sharedLink")}</a></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <button type="button" ref={addBtnRef} className="sli-ds-button sli-station-hours__add" onClick={addRow}>{t("stationHours.addException")}</button>
+    {openListUid && listRect && flatOptions.length > 0 ? <div
+      id={listboxId}
+      role="listbox"
+      className="sli-station-hours__options"
+      style={{
+        left: `${listRect.left}px`,
+        width: `${listRect.width}px`,
+        maxHeight: `${listRect.maxHeight}px`,
+        ...(listRect.top !== undefined ? { top: `${listRect.top}px` } : { bottom: `${listRect.bottom}px` }),
+      }}
+      onMouseDown={(event) => event.preventDefault()}
+    >
+      {filteredGroups.map((group) => {
+        return <div key={group.label} role="group" aria-label={group.label}>
+          <strong>{group.label}</strong>
+          {group.items.map((option) => {
+            const idx = flatOptions.indexOf(option);
+            return <div
+              key={option.key}
+              id={`${listboxId}-${idx}`}
+              role="option"
+              aria-selected={cursorIndex === idx}
+              onClick={() => chooseOption(openListUid, option)}
+            >
+              {option.optionLabel}
+            </div>;
+          })}
+        </div>;
+      })}
+    </div> : null}
+  </DetailDrawer>;
 }
 
+export { scheduleLabel };
