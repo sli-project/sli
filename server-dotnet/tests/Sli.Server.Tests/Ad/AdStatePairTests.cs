@@ -243,7 +243,7 @@ public sealed class AdStatePairTests
         var visible = Export("службы");
         Assert.Contains("'=DC", visible);
         Assert.Contains("Работают · 21.12, 16:05", visible);
-        Assert.Contains("not_evaluated", visible);
+        Assert.Contains("Не оценено", visible);
         Assert.Equal(visible, Export("16:05"));
         request.Params["row_id"] = "1:domain.spn";
         Assert.Empty(AdInfrastructure.Export(AdV2Store.Result(request.Key, "empty"), request).Rows);

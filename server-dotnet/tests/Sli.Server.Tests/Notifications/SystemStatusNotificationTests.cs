@@ -18,6 +18,64 @@ public sealed class SystemStatusNotificationTests
             ? "systemStatus.service.detection" : "systemStatus.service.processing"
     };
 
+    [Theory]
+    [InlineData(0, 1, -1)]
+    [InlineData(0, 61, 5)]
+    [InlineData(60, 61, 60)]
+    public void New_service_failure_waits_only_during_startup(int first, int end, int alarm)
+    {
+        using var observer = new SystemStatusNotifications(null!, TimeProvider.System,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<SystemStatusNotifications>.Instance);
+        bool open = false;
+        var alarms = new List<int>();
+        for (int i = 0; i <= 60; i++)
+        {
+            var now = Start.AddMinutes(i);
+            observer.BeginObservation(now);
+            bool failed = i >= first && i < end;
+            JsonArray rows = failed ? [] : [new JsonObject { ["worker_name"] = "semantic",
+                ["state"] = "active", ["status"] = "ok", ["heartbeat_at"] = now.ToString("O") }];
+            var incidents = observer.ObserveWorkers(rows, failed ? [Problem("semantic")] : [], now, 0);
+            if (incidents.Count > 0 && !open) alarms.Add(i);
+            open = incidents.Count > 0;
+        }
+        if (alarm < 0) Assert.Empty(alarms);
+        else Assert.Equal(alarm, Assert.Single(alarms));
+    }
+
+    [Fact]
+    public void Recovered_cycle_during_startup_is_not_replayed_and_delivery_is_never_delayed()
+    {
+        using var observer = new SystemStatusNotifications(null!, TimeProvider.System,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<SystemStatusNotifications>.Instance);
+        for (int minute = 0; minute <= 5; minute++)
+        {
+            var now = Start.AddMinutes(minute);
+            observer.BeginObservation(now);
+            var outcome = new JsonObject { ["completed_at"] = now.ToString("O"),
+                ["last_failure_at"] = minute < 4 ? null : Start.AddMinutes(4).ToString("O"),
+                ["consecutive_successes"] = minute == 4 ? 0 : 1 };
+            var worker = new JsonObject { ["worker_name"] = "semantic", ["state"] = "active", ["cycle_outcome"] = outcome };
+            var incidents = observer.ObserveWorkers([worker], [Problem("notification_delivery")], now, 0);
+            Assert.Equal("notification_delivery", Assert.Single(incidents)!["row_key"]!.ToString());
+        }
+    }
+
+    [Theory]
+    [InlineData("packet_missing", true)]
+    [InlineData("packet_stale", true)]
+    [InlineData("import_overdue", true)]
+    [InlineData("read_error", false)]
+    [InlineData("import_rejected", false)]
+    public void Collection_grace_requires_only_age_failures(string reason, bool expected)
+    {
+        var health = JsonNode.Parse("""
+            {"items":[{"modules":[{"channels":[{"state":"error","failure_reason":"packet_stale"},{"state":"error"}]}]}]}
+            """)!.AsObject();
+        health["items"]![0]!["modules"]![0]!["channels"]![1]!["failure_reason"] = reason;
+        Assert.Equal(expected, SystemStatusNotifications.AgeOnly(Problem("dc", "collection_failed"), health));
+    }
+
     [Fact]
     public void Alternating_cycles_hold_one_incident_then_require_a_full_stable_streak()
     {

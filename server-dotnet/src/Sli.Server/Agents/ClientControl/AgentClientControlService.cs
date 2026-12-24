@@ -241,7 +241,11 @@ public sealed class AgentClientControlService(IAgentControlAudit audit,TimeProvi
             && body?["windows_product_type"]?.ToString() == "LanmanNT"
             && body?["applied_policy_revision"]?.ToString() == agent["policy_revision"]?.ToString())
             change.Probe[AgentDcRoleConfirmation.Pending] = "report";
-        (change.Output["rights_probe"] as JsonObject)?.Remove(AgentDcRoleConfirmation.Pending);
+        if (change.Output["rights_probe"] is JsonObject outputProbe)
+        {
+            outputProbe.Remove(AgentDcRoleConfirmation.Pending);
+            outputProbe.Remove(WorkstationDefender.FirewallState);
+        }
         await using(var command=new NpgsqlCommand(change.AppliedRevision is null ? "update sli_agents set rights_probe=@probe where id=@id" :
             "update sli_agents set rights_probe=@probe,applied_policy_revision=@revision where id=@id",db,tx)) {
             command.Parameters.AddWithValue("probe",NpgsqlDbType.Jsonb,change.Probe.ToJsonString());

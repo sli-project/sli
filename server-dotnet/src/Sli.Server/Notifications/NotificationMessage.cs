@@ -192,7 +192,7 @@ public static class NotificationMessage
             {
                 subject = host;
                 if (ProblemJson.Stamp(details["last_seen"], out var last))
-                    title = M("system.offline_since", new() { ["time"] = last.UtcDateTime.ToString("dd.MM HH:mm 'UTC'", CultureInfo.InvariantCulture) });
+                    title = M("system.offline_since", new() { ["time"] = FormatTime(last, zone) });
                 if (details["failed"] is JsonArray failed)
                 {
                     var names = failed.OfType<JsonObject>().Select(row => ProblemJson.Text(row["module"]) switch

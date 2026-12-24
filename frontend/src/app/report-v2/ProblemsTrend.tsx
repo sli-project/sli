@@ -45,13 +45,12 @@ function Controllers({ domain, onObject }: { domain?: string; onObject?: (value:
     .filter(agent => agent.modules.some(m => m.module_id === "sli.windows.ad-dc")
       && (!domain || agent.domains.some(name => name.toLowerCase() === domain.toLowerCase())));
   return <table className="sli-ds-dc-table">
-    <thead><tr>{(["controller", "lag", "rate", "issues"] as const).map(key =>
+    <thead><tr>{(["controller", "lag"] as const).map(key =>
       <th key={key}>{t(`problems.trend.${key}`)}</th>)}</tr></thead>
     <tbody>{hosts.length ? hosts.map(agent => <tr key={agent.id}>
       <td><button onClick={() => onObject?.(agent.name)}>{agent.name}</button></td>
       <td>{agentAvailability(agent).state === "online" && <span className="sli-ds-dot-ok"/>}{packetAge(agent.last_packet_at, health?.checked_at_utc)}</td>
-      <td>—</td><td>—</td>
-    </tr>) : <tr><td colSpan={4}>—</td></tr>}</tbody>
+    </tr>) : <tr><td colSpan={2}>—</td></tr>}</tbody>
   </table>;
 }
 

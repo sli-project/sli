@@ -65,14 +65,27 @@ public sealed partial class DetectionProducer(IdentityAttackProducer identities,
             var sql=new DetectionSql(db,tx,diagnostics);
             var schema = (await sql.Rows("""
                 select to_regprocedure('public.password_threshold_pass418(jsonb,text,timestamptz)') is not null as password_thresholds,
-                       to_regprocedure('public.read_live_kerberos530(jsonb,timestamptz,timestamptz)') is not null as kerberos_live
+                       to_regprocedure('public.read_live_kerberos530(jsonb,timestamptz,timestamptz)') is not null as kerberos_live,
+                       to_regprocedure('public.workstation_claim724(jsonb)') is not null as workstation_queue
                 """, ct)).Single();
             passwordThresholds = schema.Flag("password_thresholds");
             kerberosLive = schema.Flag("kerberos_live");
             defaultSources = discovered ?? new JsonArray((await sql.Rows("select source from public.default_detection_sources()", ct)).ToArray());
             foreach(var row in defaultSources){var source=row!["source"]!.AsObject();var plugin=D.Text(source["scope"]?["plugin_id"]);if(plugin=="sli.windows.ad-dc" || live!=false && plugin=="sli.ad-snapshot")sources.Add((source,true));}
-            if(live!=false)
-                foreach(var row in await sql.Rows("select source from public.t109_detection_sources()",ct))sources.Add((row["source"]!.AsObject(),false));
+            if (live != false)
+            {
+                // Both readers use short_detection_sources337. Discovering twice would
+                // rotate workstation scopes without ever evaluating the second page.
+                if (schema.Flag("workstation_queue"))
+                {
+                    foreach (var row in defaultSources)
+                        if (row!["source"]!["scope"].Text("plugin_id") == "sli.windows.ad-dc")
+                            sources.Add((row["source"]!.AsObject(), false));
+                }
+                else
+                    foreach (var row in await sql.Rows("select source from public.t109_detection_sources()", ct))
+                        sources.Add((row["source"]!.AsObject(), false));
+            }
             importSummary=await ReadImportProgress(sql,ct);await tx.CommitAsync(ct);
         }}catch(OperationCanceledException)when(ct.IsCancellationRequested){throw;}
         catch(Exception error){diagnostics.Add(error);diagnostics.Write("detections");D.Require(db.FullState==ConnectionState.Open,"detection_session_lost");return new(0,0,1){FailureReasons=diagnostics.Counts,ImportSummary=importSummary};}

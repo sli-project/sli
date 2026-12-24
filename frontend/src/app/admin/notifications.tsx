@@ -267,10 +267,10 @@ function DeliveryDrawer({ delivery, filters, onClose, onEdit }: {
     ]}/>
     {grouped ? occurrences.isPending ? <StateView state="loading"/>
       : occurrences.isError ? <StateView state="unavailable" detail={t("notify.occurrencesFailed")} onRetry={() => void occurrences.refetch()}/>
-        : rows.length ? <DataTable rows={rows} rowKey={(row) => row.id} caption={t("journal.records")} columns={[
-          { key: "time", label: t("notify.time"), render: (row) => <Button variant="ghost" aria-pressed={selected.id === row.id} onClick={() => setOriginal(row)}>{stamp(row.created_at)}</Button> },
+        : rows.length ? <DataTable wrapCells="all" rows={rows} rowKey={(row) => row.id} caption={t("journal.records")} columns={[
+          { key: "time", label: t("notify.time"), width: "140px", render: (row) => <Button variant="ghost" style={{ whiteSpace: "nowrap" }} aria-pressed={selected.id === row.id} onClick={() => setOriginal(row)}>{stamp(row.created_at)}</Button> },
           { key: "problem", label: t("notify.problemColumn"), render: problemLabel },
-          { key: "result", label: t("notify.result"), render: row => deliveryResult(row, stamp) },
+          { key: "result", label: t("notify.result"), render: row => <span style={{ overflowWrap: "anywhere" }}>{deliveryResult(row, stamp)}</span> },
         ]}/> : <p role="status">{t("notify.emptyJournal")}</p> : null}
     {occurrences.hasNextPage ? <Button disabled={occurrences.isFetchingNextPage} onClick={() => void occurrences.fetchNextPage()}>
       {t(occurrences.isFetchingNextPage ? "table.loadingMore" : "table.loadMore")}

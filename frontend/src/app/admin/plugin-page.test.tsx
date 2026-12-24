@@ -82,7 +82,8 @@ beforeEach(() => {
       return declaration ? json({ plugin_id: declaration.plugin_id, schema: declaration.settings, rules: declaration.rules.map(rule => ({
         ...rule, problem: rule.rule_id === "file-audit.broad-write" ? { rule_code: "semantic.qw.file-acl-broad-write" }
           : rule.rule_id === "file-audit.mass-write" ? { rule_code: "semantic.qw.file-ransom", file_check: "write" }
-          : rule.rule_id === "file-audit.mass-delete" ? { rule_code: "semantic.qw.file-ransom", file_check: "delete" } : null,
+          : rule.rule_id === "file-audit.mass-delete" ? { rule_code: "semantic.qw.file-ransom", file_check: "delete" }
+          : rule.rule_id === "C02" ? { rule_code: "semantic.qw.workstation-local-admin" } : null,
       })), values: {}, sources: {} })
         : json({ error: "plugin_not_found" }, 404);
     }
@@ -100,7 +101,7 @@ beforeEach(() => {
     });
     if (path.startsWith("/api/v2/reports/security.problems/data?")) {
       const code = new URL(path, "https://example.test").searchParams.get("rule_code");
-      const count = code === "semantic.qw.file-acl-broad-write" ? 4 : path.includes("file_check=write") ? 1
+      const count = code === "semantic.qw.workstation-local-admin" ? 3 : code === "semantic.qw.file-acl-broad-write" ? 4 : path.includes("file_check=write") ? 1
         : code === "semantic.qw.password-spray" ? 2 : code === "semantic.qw.password-brute-force" ? 9 : 0;
       return json({ state: count ? "ok" : "empty", filtered_count: count });
     }
@@ -408,6 +409,18 @@ it("searches for AD accounts by name and saves only the selected SID", async () 
   }]));
 });
 
+it("T67: shows type-to-search hint instead of 'No matches' before typing in exclusions picker", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("CSS", { ...globalThis.CSS, escape: (value: string) =>
+    Array.from(value, character => "\\" + character.codePointAt(0)!.toString(16) + " ").join("") });
+  mount("sli.file-audit");
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  await userEvent.click(await screen.findByRole("button", { name: "+ Добавить" }));
+  await screen.findByRole("combobox", { name: t("pluginPage.checks.searchAccounts") });
+  expect(screen.queryByText(t("filters.no_matches"))).toBeNull();
+  expect(await screen.findByText(/Введите не менее 2 символов/i)).toBeTruthy();
+});
+
 it("shows the workstation state consistently even when the legacy source pack is disabled", async () => {
   setupSources = [{ pack_id: "sli.windows.workstations", enabled: false, data_state: "unavailable" }];
   pluginStates["sli.workstations"] = { source_count: 0, source_names: [], status: {
@@ -481,10 +494,6 @@ it.each(["sli.ad", "sli.file-audit", "sli.workstations"])("%s only counts checks
   fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
   const checks = await screen.findByRole("list", { name: "Проверки" });
   const rows = within(checks).getAllByRole("listitem");
-  if (id === "sli.workstations") {
-    expect(within(checks).queryByText(/Открытых проблем/)).toBeNull();
-    expect(requests.some(item => item.path.includes("/security.problems/data?"))).toBe(false);
-  }
   if (id === "sli.ad") {
     expect(rows.find(row => /Перебор паролей.*5.*10 мин/.test(row.textContent ?? ""))).toBeTruthy();
     expect(requests.some(item => item.path.includes("rule_code=password_age"))).toBe(false);
@@ -493,6 +502,11 @@ it.each(["sli.ad", "sli.file-audit", "sli.workstations"])("%s only counts checks
     expect(brute.getAttribute("href")).toContain("rule_code=semantic.qw.password-brute-force");
     expect(within(checks).getByRole("spinbutton", { name: "Максимальный возраст пароля, дней" })).toHaveProperty("value", "180");
     expect(within(checks).getByRole("spinbutton", { name: "Порог неактивности, дней" })).toHaveProperty("value", "90");
+  }
+  if (id === "sli.workstations") {
+    const link = await within(checks).findByRole("link", { name: "Открытых проблем: 3" });
+    expect(link.closest('[role="listitem"]')?.textContent).toContain("Новый локальный администратор");
+    expect(link.getAttribute("href")).toContain("rule_code=semantic.qw.workstation-local-admin");
   }
   if (id === "sli.file-audit") {
     const acl = await within(checks).findByRole("link", { name: "Открытых проблем: 4" });

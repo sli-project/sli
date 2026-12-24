@@ -158,7 +158,9 @@ public sealed class EventsJournalV2Tests
         var f = new Fixture(); f.Db.Rows = Enumerable.Range(1, rows).Select(Row).ToArray();
         var document = await f.Reader.ExportAsync(f.Context(cursor: "ignored", limit: 1, action: "export"), Ct);
         Assert.Equal(Math.Min(rows, 200), document.Rows); Assert.Equal(truncated, document.Truncated);
-        Assert.StartsWith(string.Join(',', Fields) + "\r\n1,4728,admin,ivanov,Security," + At + "\r\n", document.Body);
+        string expectedAt = DateTimeOffset.Parse(At, System.Globalization.CultureInfo.InvariantCulture)
+            .ToString("dd.MM.yyyy HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+        Assert.StartsWith(string.Join(';', Fields) + "\r\n1;4728;admin;ivanov;Security;" + expectedAt + "\r\n", document.Body);
         Assert.DoesNotContain("title_text", document.Body); Assert.DoesNotContain("participant", document.Body);
         Assert.Equal(Math.Min(rows, 200) + 1, document.Body.Split("\r\n", StringSplitOptions.RemoveEmptyEntries).Length);
         var (sql, values) = f.Db.Page;
