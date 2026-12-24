@@ -1,4 +1,4 @@
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 function Get-SLIGpoReportContract {
@@ -277,6 +277,40 @@ function Test-SLIPasswordAccount {
         $value[0].InnerText -match '\A(?:-?[0-9]{1,10}|true|false)\z'
 }
 
+$script:SLIUserRightNames = [Collections.Generic.HashSet[string]]::new([string[]]@(
+    'SeAssignPrimaryTokenPrivilege', 'SeAuditPrivilege', 'SeBackupPrivilege', 'SeBatchLogonRight',
+    'SeChangeNotifyPrivilege', 'SeCreateGlobalPrivilege', 'SeCreatePagefilePrivilege',
+    'SeCreatePermanentPrivilege', 'SeCreateSymbolicLinkPrivilege', 'SeCreateTokenPrivilege',
+    'SeDebugPrivilege', 'SeDelegateSessionUserImpersonatePrivilege', 'SeDenyBatchLogonRight',
+    'SeDenyInteractiveLogonRight', 'SeDenyNetworkLogonRight', 'SeDenyRemoteInteractiveLogonRight',
+    'SeDenyServiceLogonRight', 'SeEnableDelegationPrivilege', 'SeImpersonatePrivilege',
+    'SeIncreaseBasePriorityPrivilege', 'SeIncreaseQuotaPrivilege', 'SeIncreaseWorkingSetPrivilege',
+    'SeInteractiveLogonRight', 'SeLoadDriverPrivilege', 'SeLockMemoryPrivilege',
+    'SeMachineAccountPrivilege', 'SeManageVolumePrivilege', 'SeNetworkLogonRight',
+    'SeProfileSingleProcessPrivilege', 'SeRelabelPrivilege', 'SeRemoteInteractiveLogonRight',
+    'SeRemoteShutdownPrivilege', 'SeRestorePrivilege', 'SeSecurityPrivilege',
+    'SeServiceLogonRight', 'SeShutdownPrivilege', 'SeSyncAgentPrivilege',
+    'SeSystemEnvironmentPrivilege', 'SeSystemProfilePrivilege', 'SeSystemtimePrivilege',
+    'SeTakeOwnershipPrivilege', 'SeTcbPrivilege', 'SeTimeZonePrivilege',
+    'SeTrustedCredManAccessPrivilege', 'SeUndockPrivilege', 'SeUnsolicitedInputPrivilege'
+), [StringComparer]::OrdinalIgnoreCase)
+
+function Test-SLIUserRightNode {
+    param($Node)
+    if ($null -eq $Node -or $Node.LocalName -cne 'UserRightsAssignment' -or
+        $null -eq $Node.ParentNode -or $Node.ParentNode.LocalName -cne 'Extension') { return $false }
+    $name = $Node.SelectNodes("./*[local-name()='Name']")
+    if ($name.Count -ne 1 -or $name[0].SelectSingleNode('./*')) { return $false }
+    if ($Node.SelectSingleNode("./*[local-name()!='Name' and local-name()!='Member'] | ./text()[normalize-space()]")) { return $false }
+    foreach ($attribute in $Node.SelectNodes('.//@*')) {
+        if ($attribute.Value.Length -gt 0) { return $false }
+    }
+    foreach ($member in $Node.SelectNodes("./*[local-name()='Member']")) {
+        if ($member.SelectSingleNode("./*[local-name()!='Name' and local-name()!='SID' and local-name()!='Sid'] | ./*/* | ./text()[normalize-space()]")) { return $false }
+    }
+    return $script:SLIUserRightNames.Contains(([string]$name[0].InnerText).Trim())
+}
+
 function Protect-SLIGpoXmlValues {
     param(
         [Parameter(Mandatory = $true)]$Node,
@@ -289,6 +323,7 @@ function Protect-SLIGpoXmlValues {
     $hidden = 'значение скрыто'
     $sensitive = $SensitiveContext
     $passwordAccount = $V2Settings -and -not $SensitiveContext -and (Test-SLIPasswordAccount $Node)
+    $userRightNode = $V2Settings -and -not $SensitiveContext -and (Test-SLIUserRightNode $Node)
     if ($V2Settings -and $Node.LocalName -ceq 'Account') {
         $accountName = $Node.SelectSingleNode("./*[local-name()='Name']")
         if ($accountName -and [string]::IsNullOrWhiteSpace($accountName.InnerText)) { $sensitive = $true }
@@ -308,7 +343,7 @@ function Protect-SLIGpoXmlValues {
             }
         }
         foreach ($child in @($context.SelectNodes('./*'))) {
-            if ($passwordAccount -and $child.LocalName -ceq 'Name') { continue }
+            if (($passwordAccount -or $userRightNode) -and $child.LocalName -ceq 'Name') { continue }
             if ($child.LocalName -in @('Name', 'PolicyName', 'SystemAccessPolicyName', 'DisplayName', 'Key', 'KeyPath', 'KeyName', 'ValueName', 'Property') -and
                 (Test-SLIGpoSensitiveFieldName $child.InnerText)) {
                 $sensitive = $true
@@ -1000,4 +1035,4 @@ function ConvertTo-SLIGpoV2Settings {
 }
 
 
-Export-ModuleMember -Function Test-SLIPasswordAccount, ConvertTo-SLIGpoV2Settings, Get-SLIGpoAuditMode
+Export-ModuleMember -Function Test-SLIPasswordAccount, Test-SLIUserRightNode, ConvertTo-SLIGpoV2Settings, Get-SLIGpoAuditMode

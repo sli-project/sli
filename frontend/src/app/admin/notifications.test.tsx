@@ -211,8 +211,8 @@ it.each(["ru", "en"] as const)("preserves unavailable status despite cached prer
   mock.list.mockResolvedValue(telegramFixture());
   let failStatus = false;
   let finishTest: (value: { job_id: string; state: string }) => void = () => undefined;
-  mock.telegram.mockImplementation(async (action: string) => {
-    if (action === "test") return new Promise((resolve) => { finishTest = resolve; });
+  mock.test.mockImplementation(() => new Promise((resolve) => { finishTest = resolve; }));
+  mock.telegram.mockImplementation(async () => {
     if (failStatus) throw new ApiResponseError(503, "telegram_setup_unavailable", "synthetic-private");
     return { secret_set: true, chat_bound: true, chat_name: null };
   });
@@ -224,7 +224,7 @@ it.each(["ru", "en"] as const)("preserves unavailable status despite cached prer
   await waitFor(() => expect(control).toHaveProperty("disabled", false));
   expect(panel.textContent).toContain(`${t("notify.destination")}: —`);
   fireEvent.click(within(panel).getByRole("button", { name: t("notify.sendTest") }));
-  await waitFor(() => expect(mock.telegram).toHaveBeenCalledWith("test"));
+  await waitFor(() => expect(mock.test).toHaveBeenCalledWith("telegram"));
   failStatus = true;
   await act(async () => { await client.refetchQueries({ queryKey: ["telegram-setup"] }); });
   expect(client.getQueryData(["telegram-setup"])).toEqual({ secret_set: true, chat_bound: true, chat_name: null });
@@ -357,11 +357,11 @@ it.each(["ru", "en"] as const)("connects Telegram and waits for worker acceptanc
   let secret = false;
   let chat: string | null = null;
   let sent = false;
+  mock.test.mockImplementation(async () => { sent = true; data.items = [{ ...data.items[0], id: "fixture-test", channel: "telegram", state: "accepted", result_code: "accepted", updated_at: "2026-11-14T15:41:00Z" }]; return { job_id: "fixture-test", state: "pending" }; });
   mock.telegram.mockImplementation(async (action: string) => {
     if (action === "token") { secret = true; return { secret_set: true, bot_name: "Fixture bot" }; }
     if (action === "chats") return { chats: [{ choice: "fixture-choice", name: "Fixture chat" }] };
     if (action === "bind") { chat = "Fixture chat"; data.channels[0].enabled = true; return { chat_name: chat, secret_set: true }; }
-    if (action === "test") { sent = true; data.items = [{ ...data.items[0], id: "fixture-test", channel: "telegram", state: "accepted", result_code: "accepted", updated_at: "2026-11-14T15:41:00Z" }]; return { job_id: "fixture-test", state: "pending" }; }
     return { secret_set: secret, chat_bound: !!chat, chat_name: chat, test_job_id: sent ? "fixture-test" : null, test_state: sent ? "accepted" : null };
   });
   setLocale(locale); mount();
@@ -398,7 +398,7 @@ beforeEach(() => {
       schedule: "always", outside: "digest", digest_time: "09:00" },
   }] })));
   mock.list.mockResolvedValue(fixture()); mock.update.mockResolvedValue({}); mock.save.mockResolvedValue({});
-  mock.test.mockResolvedValue({ item: fixture().items[0] });
+  mock.test.mockResolvedValue({ job_id: fixture().items[0].id, state: "pending" });
   mock.telegram.mockResolvedValue({ secret_set: false, chat_bound: false, chat_name: null });
   mock.smtpStatus.mockResolvedValue({ host: "mail.example.test", port: 587, username: "fixture-login", sender: "sender@example.test",
     secret_set: true, self_user_id: 2, needs_save: false, recipients: [{ user_id: 2, mailbox: "recipient@example.test" }], revision: 3, tls_mode: "starttls", enabled: true });
@@ -646,15 +646,49 @@ it("requests server filters and never treats a page length as the total", async 
   await waitFor(() => expect(mock.list.mock.calls.at(-1)?.[0].get("days")).toBe("30"));
 });
 
+it.each(["telegram", "smtp"] as const)("retries %s severity against the refreshed minimum after a conflict", async kind => {
+  const data = kind === "smtp" ? fixture() : telegramFixture();
+  data.channels[0].minimum_severity = "high";
+  mock.list.mockImplementation(async () => structuredClone(data));
+  mock.update.mockImplementationOnce(async () => {
+    data.channels[0].minimum_severity = "medium";
+    throw new ApiResponseError(409, "notification_channel_revision_conflict");
+  }).mockImplementation(async () => { data.channels[0].minimum_severity = "critical"; });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: t("notify.edit") }));
+  const severity = () => screen.getByLabelText(t("notify.severityFrom"), { selector: "button" });
+  const save = () => within(screen.getByRole("dialog")).getByRole("button", { name: t("notify.save") });
+  await waitFor(() => expect(severity()).toHaveProperty("disabled", false));
+  expect(severity().textContent).toContain(t("shell.severity.high"));
+  await chooseOption(severity(), "critical");
+  fireEvent.click(save());
+  await screen.findByText(kind === "smtp" ? t("pluginPage.saveFailed", { label: t("notify.minimumSeverity") }) : t("notify.conflict"));
+  expect(mock.update).toHaveBeenNthCalledWith(1, kind, expect.objectContaining({
+    minimum_severity: "critical", previous_minimum_severity: "high"
+  }));
+  await waitFor(() => expect(save()).toHaveProperty("disabled", false));
+  expect(severity().textContent).toContain(t("shell.severity.critical"));
+  fireEvent.click(save());
+  await waitFor(() => expect(mock.update).toHaveBeenNthCalledWith(2, kind, expect.objectContaining({
+    minimum_severity: "critical", previous_minimum_severity: "medium"
+  })));
+  await waitFor(() => {
+    expect(severity()).toHaveProperty("disabled", false);
+    expect(severity().textContent).toContain(t("shell.severity.critical"));
+    expect(save()).toHaveProperty("disabled", true);
+  });
+});
+
 it.each(["telegram", "smtp"] as const)("saves the minimum in the %s dialog without changing the binding", async kind => {
   const data = kind === "smtp" ? fixture() : telegramFixture();
+  if (kind === "smtp") mock.smtpStatus.mockResolvedValue({ ...await mock.smtpStatus(), secret_set: false });
   data.channels[0].minimum_severity = "medium";
   mock.list.mockImplementation(async () => structuredClone(data));
   mock.update.mockImplementation(async () => { data.channels[0].minimum_severity = "critical"; });
   mount();
   fireEvent.click(await screen.findByRole("button", { name: t("notify.edit") }));
+  const threshold = await screen.findByLabelText(t("notify.severityFrom"), { selector: "button" });
   const dialog = within(screen.getByRole("dialog"));
-  const threshold = await dialog.findByLabelText(t("notify.severityFrom"), { selector: "button" });
   await waitFor(() => expect(threshold).toHaveProperty("disabled", false));
   expect(threshold.textContent).toContain(t("shell.severity.medium"));
   await chooseOption(threshold, "critical");
@@ -663,18 +697,17 @@ it.each(["telegram", "smtp"] as const)("saves the minimum in the %s dialog witho
   await waitFor(() => expect(mock.update).toHaveBeenCalledWith(kind, expect.objectContaining({
     minimum_severity: "critical", previous_minimum_severity: "medium", revision: 3
   })));
-  await waitFor(() => expect(threshold.textContent).toContain(t("shell.severity.critical")));
+  await waitFor(() => {
+    // SMTP remounts the form after refreshing its saved settings.
+    const savedThreshold = screen.getByLabelText(t("notify.severityFrom"), { selector: "button" });
+    expect(savedThreshold).toHaveProperty("disabled", false);
+    expect(savedThreshold.textContent).toContain(t("shell.severity.critical"));
+  });
   expect(mock.save).not.toHaveBeenCalled();
   expect(mock.smtpSave).not.toHaveBeenCalled();
-  if (kind === "smtp") {
-    const connection = dialog.getByRole("button", { name: t("notify.smtp.connection") });
-    await waitFor(() => expect(connection).toHaveProperty("disabled", false));
-    fireEvent.click(connection);
-    expect(await screen.findByLabelText(t("notify.smtp.host"))).toBeTruthy();
-  }
 });
 
-it("does not label a dry run as delivered and reuses the test identity on retry", async () => {
+it("retries a failed email test on the same channel", async () => {
   mock.test.mockRejectedValue(new ApiResponseError(503));
   mount(); await screen.findByRole("button", { name: t("notify.test") });
   fireEvent.click(screen.getByRole("button", { name: t("notify.test") }));
@@ -683,7 +716,7 @@ it("does not label a dry run as delivered and reuses the test identity on retry"
   await screen.findByText(t("notify.testFailed", { channel: t("notify.smtp.title") }));
   fireEvent.click(screen.getByRole("button", { name: t("notify.sendTest") }));
   await waitFor(() => expect(mock.test).toHaveBeenCalledTimes(2));
-  expect(mock.test.mock.calls[0]).toEqual(mock.test.mock.calls[1]);
+  expect(mock.test.mock.calls).toEqual([["smtp"], ["smtp"]]);
 });
 
 
@@ -750,7 +783,7 @@ it("keeps journal day and timestamp in the selected zone across midnight", async
 
 it("refreshes the workspace after sending a test email from the SMTP panel", async () => {
   const item = { id: "fixture-test", channel: "smtp", state: "pending", result_code: null, updated_at: "2026-11-14T15:41:00Z" };
-  mock.test.mockResolvedValue({ item });
+  mock.test.mockResolvedValue({ job_id: item.id, state: item.state });
   mount();
   fireEvent.click(await screen.findByRole("button", { name: t("notify.test") }));
   await screen.findByLabelText(t("notify.smtp.host"));
@@ -779,4 +812,79 @@ it.each(["en", "ru"] as const)("filters retry errors and shows completion in the
   expect(await drawer.findByText(new RegExp(label + ".*6:17"))).toBeTruthy();
   expect(mock.list.mock.calls.some(([p]) => p.get("group_id") === head.id && p.get("status") === "errors")).toBe(true);
   expect(within(drawer.getByRole("table")).getByText(label)).toBeTruthy();
+});
+
+it("focuses Send test after a delayed mail status loads without subscriptions", async () => {
+  const data = fixture();
+  data.subscriptions = [];
+  data.channels[0].minimum_severity = "medium";
+  mock.list.mockResolvedValue(data);
+  const status = await mock.smtpStatus();
+  let resolve!: () => void;
+  const waiting = new Promise<void>(done => { resolve = done; });
+  mock.smtpStatus.mockImplementation(() => waiting.then(() => status));
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: t("notify.test") }));
+  await screen.findByText(t("notify.smtp.loading"));
+  resolve();
+  const button = await screen.findByRole("button", { name: t("notify.sendTest") });
+  expect(button).toHaveProperty("disabled", false);
+  await waitFor(() => expect(document.activeElement).toBe(button));
+  fireEvent.click(button);
+  await waitFor(() => expect(mock.test).toHaveBeenCalledWith("smtp"));
+});
+
+it.each([true, false])("saves the connection before severity and retries only severity (failure %s)", async fail => {
+  const data = fixture();
+  data.channels[0].minimum_severity = "medium";
+  data.subscriptions = [];
+  mock.list.mockImplementation(async () => structuredClone(data));
+  const status = await mock.smtpStatus();
+  mock.smtpStatus.mockImplementation(async () => structuredClone(status));
+  mock.smtpSave.mockImplementation(async () => {
+    status.host = "updated.example.test";
+    status.revision = data.channels[0].revision = 5;
+    return { revision: 5, secret_set: true, needs_save: false };
+  });
+  if (fail) mock.update.mockRejectedValueOnce(new ApiResponseError(503));
+  mock.update.mockImplementation(async () => { data.channels[0].minimum_severity = "critical"; });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: t("notify.edit") }));
+  const host = await screen.findByLabelText(t("notify.smtp.host"));
+  expect(screen.getByLabelText(t("notify.smtp.username"))).toBeTruthy();
+  expect(screen.getByLabelText(t("notify.smtp.password"))).toBeTruthy();
+  expect(screen.queryByText(t("notify.emptyRules"))).toBeNull();
+  const severity = () => screen.getByLabelText(t("notify.severityFrom"), { selector: "button" });
+  const send = () => screen.getByRole("button", { name: t("notify.sendTest") });
+  const save = () => within(screen.getByRole("dialog")).getByRole("button", { name: t("notify.save") });
+  await chooseOption(severity(), "critical");
+  expect(send()).toHaveProperty("disabled", true);
+  fireEvent.change(host, { target: { value: "updated.example.test" } });
+  fireEvent.click(save());
+  if (fail) {
+    await screen.findByText(t("pluginPage.saveFailed", { label: t("notify.minimumSeverity") }));
+    await waitFor(() => expect(save()).toHaveProperty("disabled", false));
+    expect(severity().textContent).toContain(t("shell.severity.critical"));
+    expect(send()).toHaveProperty("disabled", true);
+    fireEvent.click(save());
+  }
+  await waitFor(() => expect(send()).toHaveProperty("disabled", false));
+  expect(mock.update).toHaveBeenCalledTimes(fail ? 2 : 1);
+  expect(mock.update).toHaveBeenLastCalledWith("smtp", expect.objectContaining({ revision: 5, minimum_severity: "critical" }));
+  expect(mock.smtpSave).toHaveBeenCalledTimes(1);
+});
+
+it.each(["syslog", "webhook"] as const)("tests saved %s without a rule or signing secret", async kind => {
+  const data = fixture();
+  data.subscriptions = [];
+  data.channels = [{ ...data.channels[0], kind, tls_mode: "tls", minimum_severity: "low" }];
+  mock.list.mockResolvedValue(data);
+  vi.spyOn(api, "outboundStatus").mockImplementation(async () =>
+    kind === "syslog" ? { host: "logs.example.test", port: 6514 } : { url: "https://example.test/hook", secret_set: false });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: t("notify.test") }));
+  const send = await screen.findByRole("button", { name: t("notify.sendTest") });
+  await waitFor(() => expect(document.activeElement).toBe(send));
+  fireEvent.click(send);
+  await waitFor(() => expect(mock.test).toHaveBeenCalledWith(kind));
 });

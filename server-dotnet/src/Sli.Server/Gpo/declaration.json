@@ -1,56 +1,28 @@
 {
   "setting_presentation": {
     "registry": {
-      "system\\currentcontrolset\\control\\lsa\\nolmhash": [
-        "reports.gpo.registry.no_lm_hash",
-        "flag"
-      ],
-      "system\\currentcontrolset\\control\\lsa\\scenoapplylegacyauditpolicy": [
-        "reports.gpo.registry.use_audit_subcategories",
-        "flag"
-      ],
-      "software\\microsoft\\windows\\currentversion\\policies\\system\\inactivitytimeoutsecs": [
-        "reports.gpo.registry.inactivity_timeout",
-        "seconds",
-        "reports.gpo.registry.inactivity_timeout_description"
-      ],
-      "software\\policies\\microsoft\\windowsfirewall\\domainprofile\\enablefirewall": [
-        "reports.gpo.registry.domain_firewall",
-        "flag"
-      ],
-      "software\\policies\\microsoft\\windows nt\\terminal services\\fdenytsconnections": [
-        "reports.gpo.registry.remote_desktop",
-        "inverted"
-      ],
-      "software\\policies\\microsoft\\windows\\personalization\\nolockscreencamera": [
-        "reports.gpo.registry.lock_screen_camera",
-        "flag"
-      ],
-      "software\\policies\\microsoft\\windows\\windowsupdate\\au\\noautorebootwithloggedonusers": [
-        "reports.gpo.registry.suppress_restart",
-        "flag"
-      ],
-      "software\\policies\\microsoft\\windows\\powershell\\scriptblocklogging\\enablescriptblocklogging": [
-        "reports.gpo.registry.script_block_logging",
-        "flag",
-        "reports.gpo.registry.script_block_logging_description"
-      ],
-      "system\\currentcontrolset\\services\\lanmanserver\\parameters\\enablesecuritysignature": [
-        "reports.gpo.registry.server_sign_if_agreed",
-        "flag"
-      ],
-      "system\\currentcontrolset\\services\\lanmanserver\\parameters\\requiresecuritysignature": [
-        "reports.gpo.registry.server_sign_always",
-        "flag"
-      ],
-      "system\\currentcontrolset\\services\\lanmanworkstation\\parameters\\enablesecuritysignature": [
-        "reports.gpo.registry.client_sign_if_agreed",
-        "flag"
-      ],
-      "system\\currentcontrolset\\services\\lanmanworkstation\\parameters\\requiresecuritysignature": [
-        "reports.gpo.registry.client_sign_always",
-        "flag"
-      ]
+      "system\\currentcontrolset\\control\\lsa\\nolmhash": ["reports.gpo.registry.no_lm_hash", "flag"],
+      "system\\currentcontrolset\\control\\lsa\\scenoapplylegacyauditpolicy": ["reports.gpo.registry.use_audit_subcategories", "flag"],
+      "software\\microsoft\\windows\\currentversion\\policies\\system\\inactivitytimeoutsecs": ["reports.gpo.registry.inactivity_timeout", "seconds", "reports.gpo.registry.inactivity_timeout_description"],
+      "software\\policies\\microsoft\\windowsfirewall\\domainprofile\\enablefirewall": ["reports.gpo.registry.domain_firewall", "flag"],
+      "software\\policies\\microsoft\\windowsfirewall\\privateprofile\\enablefirewall": ["reports.gpo.registry.private_firewall", "flag"],
+      "software\\policies\\microsoft\\windowsfirewall\\publicprofile\\enablefirewall": ["reports.gpo.registry.public_firewall", "flag"],
+      "system\\currentcontrolset\\services\\ntds\\parameters\\ldapserverintegrity": ["reports.gpo.registry.ldap_server_integrity", "ldap_server"],
+      "system\\currentcontrolset\\services\\ldap\\ldapclientintegrity": ["reports.gpo.registry.ldap_client_integrity", "ldap_client"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\requiresignorseal": ["reports.gpo.registry.require_sign_or_seal", "flag"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\sealsecurechannel": ["reports.gpo.registry.seal_secure_channel", "flag"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\signsecurechannel": ["reports.gpo.registry.sign_secure_channel", "flag"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\requirestrongkey": ["reports.gpo.registry.require_strong_key", "flag"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\disablepasswordchange": ["reports.gpo.registry.disable_password_change", "flag"],
+      "system\\currentcontrolset\\services\\netlogon\\parameters\\maximumpasswordage": ["reports.gpo.registry.netlogon_max_password_age", "day"],
+      "software\\policies\\microsoft\\windows nt\\terminal services\\fdenytsconnections": ["reports.gpo.registry.remote_desktop", "inverted"],
+      "software\\policies\\microsoft\\windows\\personalization\\nolockscreencamera": ["reports.gpo.registry.lock_screen_camera", "flag"],
+      "software\\policies\\microsoft\\windows\\windowsupdate\\au\\noautorebootwithloggedonusers": ["reports.gpo.registry.suppress_restart", "flag"],
+      "software\\policies\\microsoft\\windows\\powershell\\scriptblocklogging\\enablescriptblocklogging": ["reports.gpo.registry.script_block_logging", "flag", "reports.gpo.registry.script_block_logging_description"],
+      "system\\currentcontrolset\\services\\lanmanserver\\parameters\\enablesecuritysignature": ["reports.gpo.registry.server_sign_if_agreed", "flag"],
+      "system\\currentcontrolset\\services\\lanmanserver\\parameters\\requiresecuritysignature": ["reports.gpo.registry.server_sign_always", "flag"],
+      "system\\currentcontrolset\\services\\lanmanworkstation\\parameters\\enablesecuritysignature": ["reports.gpo.registry.client_sign_if_agreed", "flag"],
+      "system\\currentcontrolset\\services\\lanmanworkstation\\parameters\\requiresecuritysignature": ["reports.gpo.registry.client_sign_always", "flag"]
     },
     "account": {
       "MinimumPasswordLength": [
