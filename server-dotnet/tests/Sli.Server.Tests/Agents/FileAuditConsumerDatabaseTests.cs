@@ -28,7 +28,7 @@ using FileAuditPolicy = Sli.Agent.Core.FileAuditPolicy;
 
 namespace Sli.Server.Tests.Agents;
 
-public class FileAuditConsumerDatabaseTests
+public partial class FileAuditConsumerDatabaseTests
 {
     private sealed class Clock(DateTimeOffset now):TimeProvider { public override DateTimeOffset GetUtcNow()=>now; }
     private static readonly Guid Agent=Guid.Parse("00000000-0000-4000-8000-000000000227");
