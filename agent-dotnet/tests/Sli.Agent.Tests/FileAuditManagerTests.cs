@@ -871,14 +871,17 @@ public sealed class FileAuditManagerTests : IDisposable
     [InlineData("inventory_depth",0,false)]
     [InlineData("inventory_objects",1,false)]
     [InlineData("inventory_depth",16,true)]
-    public void DepthObjectAndNativePathLimitsAreReportedAsCoverageGaps(string limit,int value,bool denyChild)
+    public void OnlyUnreadableChildrenAreCoverageGaps(string limit,int value,bool denyChild)
     {
         var api=new FakeFileApi(_dir) { ChildNames=["child"],RejectChildren=denyChild };
         var config=Config(); config[limit]=value;
         var report=new FileAuditManager(_dir,_files,api).Reconcile(Policy(Request("check",config:config)),new FakeAudit(),Helpers.Now).Report!;
-        Assert.Single(report["snapshots"]![0]!["objects"]!.AsArray());
-        Assert.Equal(denyChild ? "directory_reparse_point" : "coverage_incomplete",report["scopes"]![0]!["reason_code"]!.ToString());
-        Assert.Equal(1,report["snapshots"]![0]!["unread_objects"]!.GetValue<int>()); Assert.Equal(0,api.Writes);
+        var snapshot = report["snapshots"]![0]!;
+        Assert.Equal(limit == "inventory_objects",snapshot["has_more"]!.GetValue<bool>());
+        Assert.Equal(denyChild ? 1 : 0,snapshot["unread_objects"]!.GetValue<int>());
+        if (denyChild) Assert.Equal("directory_reparse_point",report["scopes"]![0]!["reason_code"]!.ToString());
+        else if (limit == "inventory_depth") Assert.Equal(2,snapshot["objects"]!.AsArray().Count);
+        Assert.Equal(0,api.Writes);
     }
 
     [Fact]
@@ -954,6 +957,215 @@ public sealed class FileAuditManagerTests : IDisposable
         Assert.Equal("sacl_missing",last["scopes"]![0]!["reason_code"]!.ToString()); Assert.Equal("partial",last["scopes"]![0]!["state"]!.ToString());
     }
 
+    [Theory]
+    [InlineData(1,25000)]
+    [InlineData(500,199)]
+    [InlineData(0,25)]
+    [InlineData(0,90)]
+    public void WholeTree(int width,int size)
+    {
+        var api = new FakeFileApi(_dir) { Tree = path => Enumerable.Range(0,
+            width == 0 ? (path.Count(c => c == '\\') <= size ? 1 : 0) :
+            path.Count(c => c == '\\') switch { 1 => width, 2 => size, _ => 0 }).Select(i => $"d{i:D5}") };
+        var config = Config();
+        if (size == 90) config["inventory_objects"] = 20;
+        var policy = Policy(Request("check",config:config));
+        var manager = new FileAuditManager(_dir,_files,api);
+        var paths = new HashSet<string>();
+        int pages=0,gaps=0;
+        while (true)
+        {
+            var report = manager.Reconcile(policy,new FakeAudit(),Helpers.Now).Report!;
+            var snapshot = report["snapshots"]![0]!;
+            foreach (var row in snapshot["objects"]!.AsArray()) Assert.True(paths.Add(row!["path"]!.ToString()));
+            gaps+=snapshot["unread_objects"]!.GetValue<int>();
+            Assert.True(_files.Length(Path.Combine(_dir,"state.json")) < 8*1024*1024);
+            manager.Acknowledge(report);
+            if (++pages <= 4) manager = new FileAuditManager(_dir,_files,api);
+            if (!snapshot["has_more"]!.GetValue<bool>()) break;
+        }
+        Assert.Equal(1+(width==0 ? size : width*(size+1)),paths.Count);
+        Assert.Equal(0,gaps);
+    }
+
+    [Fact]
+    public void ResumeUsesNamesAcrossInsertionsAndDeletionsAndSkipsInvalidChildren()
+    {
+        var api = new FakeFileApi(_dir) { ChildNames = ["gone","b","d"] };
+        var config = Config();
+        config["inventory_objects"] = 2;
+        var policy = Policy(Request("check",config:config));
+        var paths = new List<string>();
+        var gaps = 0;
+        bool Page()
+        {
+            var manager = new FileAuditManager(_dir,_files,api);
+            var report = manager.Reconcile(policy,new FakeAudit(),Helpers.Now).Report!;
+            var page = report["snapshots"]![0]!;
+            paths.AddRange(page["objects"]!.AsArray().Select(row => row!["path"]!.ToString()));
+            gaps += page["unread_objects"]!.GetValue<int>();
+            manager.Acknowledge(report);
+            return page["has_more"]!.GetValue<bool>();
+        }
+        Assert.True(Page());
+        api.ChildNames = ["d","a","b","C","unreadable"];
+        api.DeniedName = "unreadable";
+        Assert.True(Page());
+        Assert.False(Page());
+        Assert.Equal(new[] { @"C:\synthetic", @"C:\synthetic\b", @"C:\synthetic\C", @"C:\synthetic\d" },paths);
+        Assert.Equal(1,gaps);
+    }
+
+    [Fact]
+    public void ExpiringDuringEnumerationLeavesTheDirectoryForTheNextPage()
+    {
+        var expired = false;
+        IEnumerable<string> Names()
+        {
+            yield return "z";
+            expired = true;
+            yield return "a";
+            throw new InvalidOperationException();
+        }
+        var api = new FakeFileApi(_dir) { Tree = _ => Names() };
+        var policy = Policy(Request("check"));
+        var manager = new FileAuditManager(_dir,_files,api);
+        var first = manager.Reconcile(policy,new FakeAudit(),Helpers.Now,budgetExpired: () => expired).Report!;
+        Assert.True(first["snapshots"]![0]!["has_more"]!.GetValue<bool>());
+        Assert.Equal(0,first["snapshots"]![0]!["unread_objects"]!.GetValue<int>());
+        manager.Acknowledge(first);
+        api.Tree = null;
+        api.ChildNames = ["z","a"];
+        var last = new FileAuditManager(_dir,_files,api).Reconcile(policy,new FakeAudit(),Helpers.Now).Report!;
+        Assert.Equal(new[] { @"C:\synthetic\a", @"C:\synthetic\z" },
+            last["snapshots"]![0]!["objects"]!.AsArray().Select(row => row!["path"]!.ToString()));
+        Assert.False(last["snapshots"]![0]!["has_more"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void LegacyStackAndExpiredPageKeepUnvisitedFolders()
+    {
+        var api = new FakeFileApi(_dir) { ChildNames = ["child"] };
+        var policy = Policy(Request("check"));
+        var manager = new FileAuditManager(_dir,_files,api);
+        int calls = 0;
+        var first = manager.Reconcile(policy,new FakeAudit(),Helpers.Now,budgetExpired: () => ++calls > 1).Report!;
+        Assert.True(first["snapshots"]![0]!["has_more"]!.GetValue<bool>());
+        Assert.Equal(0,first["snapshots"]![0]!["unread_objects"]!.GetValue<int>());
+        manager.Acknowledge(first);
+        var file = Path.Combine(_dir,"state.json");
+        var state = JsonNode.Parse(File.ReadAllBytes(file))!;
+        state["walks"]!["scope:one"]!["stack"] = new JsonArray(new JsonArray(@"C:\synthetic\child",1));
+        File.WriteAllBytes(file,CanonicalJson.ToBytes(state));
+        var next = new FileAuditManager(_dir,_files,api).Reconcile(policy,new FakeAudit(),Helpers.Now).Report!;
+        Assert.Equal(@"C:\synthetic\child",Assert.Single(next["snapshots"]![0]!["objects"]!.AsArray())!["path"]!.ToString());
+        Assert.False(next["snapshots"]![0]!["has_more"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void ReservedNameEventKeepsItsScopedPath()
+    {
+        const string path = @"C:\synthetic\aux.txt";
+        var paths = new List<string>();
+        var module = new FileAuditModule(Helpers.HostId,FileAuditPolicy.Parse(Config()),
+            new FileAuditTests.RowsSource([FileAuditTests.NativeRow(1,4663,path,10)]),
+            (value,_) => paths.Add(value));
+        var record = Assert.Single(module.Collect(null,Helpers.Now).Payload["records"]!.AsArray());
+        Assert.Equal(4663,record!["payload"]!["event_id"]!.GetValue<int>());
+        Assert.Equal(path,Assert.Single(paths));
+    }
+
+    [Fact]
+    public void ReservedNameInSavedOwnershipAllowsCrawlToResume()
+    {
+        var api = new FakeFileApi(_dir) { ChildNames = ["child"] };
+        var config = Config();
+        config["inventory_objects"] = 1;
+        var policy = Policy(Request("check",config:config));
+        var manager = new FileAuditManager(_dir,_files,api);
+        manager.Acknowledge(manager.Reconcile(policy,new FakeAudit(),Helpers.Now).Report!);
+        var file = Path.Combine(_dir,"state.json");
+        var state = JsonNode.Parse(File.ReadAllBytes(file))!;
+        state["objects"]![@"C:\synthetic\aux.txt"] = new JsonObject
+        {
+            ["root"]=@"C:\synthetic", ["object_id"]="1:2:4", ["previous"]="S:old",
+            ["applied"]="S:exact-inheritance", ["phase"]="confirmed"
+        };
+        File.WriteAllBytes(file,CanonicalJson.ToBytes(state));
+        var next = new FileAuditManager(_dir,_files,api).Reconcile(policy,new FakeAudit(),Helpers.Now).Report!;
+        Assert.Equal(@"C:\synthetic\child",Assert.Single(next["snapshots"]![0]!["objects"]!.AsArray())!["path"]!.ToString());
+    }
+
+    [Fact]
+    public void SlowEnumerationMakesProgressOnEveryPage()
+    {
+        const string root = @"C:\synthetic";
+        var expired = false;
+        IEnumerable<string> Names(string path)
+        {
+            if (path != root) yield break;
+            expired = true;
+            foreach (var name in new[] { "e","c","a","b","d" }) yield return name;
+        }
+        var api = new FakeFileApi(_dir) { Tree = Names };
+        var manager = new FileAuditManager(_dir,_files,api);
+        var policy = Policy(Request("check"));
+        var paths = new List<string>();
+        bool more;
+        do
+        {
+            expired = false;
+            var report = manager.Reconcile(policy,new FakeAudit(),Helpers.Now,budgetExpired: () => expired).Report!;
+            var page = report["snapshots"]![0]!;
+            var rows = page["objects"]!.AsArray();
+            more = page["has_more"]!.GetValue<bool>();
+            if (more) Assert.NotEmpty(rows);
+            paths.AddRange(rows.Select(row => row!["path"]!.ToString()));
+            Assert.True(paths.Count <= 6);
+            manager.Acknowledge(report);
+        } while (more);
+        Assert.Equal(new[] { root,root+@"\a",root+@"\b",root+@"\c",root+@"\d",root+@"\e" },paths);
+    }
+
+    [Fact]
+    public void UnsafeNamesAreGapsAndDoNotHideTheirSiblings()
+    {
+        var api = new FakeFileApi(_dir) { ChildNames = ["good.", "good ", "NUL.txt", "com1", "good"] };
+        var report = new FileAuditManager(_dir,_files,api).Reconcile(Policy(Request("check")),new FakeAudit(),Helpers.Now).Report!;
+        Assert.Equal(4,report["snapshots"]![0]!["unread_objects"]!.GetValue<int>());
+        Assert.Equal(@"C:\synthetic\good",report["snapshots"]![0]!["objects"]![1]!["path"]!.ToString());
+        var path = @"C:\" + string.Join('\\',Enumerable.Repeat(new string('x',100),324)) + @"\end";
+        path = path.PadRight(32767,'x');
+        Assert.Equal(path,FileAuditPolicy.LocalPath(path));
+        Assert.Throws<AgentException>(() => FileAuditPolicy.LocalPath(path+"x"));
+    }
+
+    [Fact]
+    public void LongLocalPathsEnumerateAndPinButRejectAliasesAndJunctions()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var parent = Path.Combine(_dir,new string('p',140),new string('q',140));
+        var child = Directory.CreateDirectory(Path.Combine(parent,"good")).FullName;
+        var api = new NativeFileAuditApi();
+        Assert.Contains("good",NativeFileAuditApi.ChildNames(parent));
+        Assert.Equal("directory",api.CheckPathKind(child,_dir));
+        void Open(string path)
+        {
+            if (OperatingSystem.IsWindows()) api.CheckPathKind(path,_dir);
+        }
+        Assert.Throws<AgentException>(() => Open(child+"."));
+        Directory.CreateDirectory(Path.Combine(_dir,"target"));
+        var start = new System.Diagnostics.ProcessStartInfo("cmd.exe","/d /c mklink /J link target")
+            { WorkingDirectory = _dir, UseShellExecute = false, CreateNoWindow = true };
+        using var process = System.Diagnostics.Process.Start(start)!;
+        process.WaitForExit();
+        Assert.Equal(0,process.ExitCode);
+        var junction = Path.Combine(parent,"link");
+        Directory.Move(Path.Combine(_dir,"link"),junction);
+        try { Assert.Equal("file_audit_reparse_point",Assert.Throws<AgentException>(() => Open(junction)).Code); }
+        finally { Directory.Delete(junction); }
+    }
+
     private sealed class FakeAudit(string state="applied") : IWindowsAudit
     { public JsonObject Reconcile(AgentPolicy policy, DateTimeOffset now) => new() { ["windows_audit"]=new JsonObject { ["management_state"]=state } }; }
 
@@ -972,7 +1184,9 @@ public sealed class FileAuditManagerTests : IDisposable
         public string AuditOwner { get; set; } = "ok";
         public string AuditOwnership => AuditOwner;
         public bool ChangeDacl { get; set; }
+        public Func<string,IEnumerable<string>>? Tree { get; set; }
         public string[] ChildNames { get; set; } = [];
+        public string? DeniedName { get; set; }
         public bool RejectChildren { get; set; }
         public string ChildSacl { get; set; } = "S:old";
         public string? ChildDacl { get; set; }
@@ -1015,7 +1229,8 @@ public sealed class FileAuditManagerTests : IDisposable
         {
             FailRead("directory");
             if (path == root) return AdditionalRoots.GetValueOrDefault(path, Object);
-            if (RejectChildren) throw new AgentException("file_audit_reparse_point");
+            if (Tree != null) return new FakeObject(this,path);
+            if (RejectChildren || DeniedName != null && path.EndsWith(DeniedName,StringComparison.Ordinal)) throw new AgentException("file_audit_reparse_point");
             var child=new FakeObject(this); child.Row["object_type"]="file"; child.Row["sacl"]=ChildSacl; child.Row["dacl"]=ChildDacl ?? Object.Row["dacl"]!.ToString();
             return child;
         }
@@ -1050,7 +1265,7 @@ public sealed class FileAuditManagerTests : IDisposable
                 if (api.ChangeDacl) Row["dacl"]="D:foreign";
                 if (api.FailAfterWrite) { api.FailAfterWrite=false; throw new IOException("private-native-error"); }
             }
-            public IEnumerable<string> Children() => Row["object_type"]!.ToString() == "directory" ? api.ChildNames : [];
+            public IEnumerable<string> Children() => Row["object_type"]!.ToString() == "directory" ? api.Tree?.Invoke(auditPath) ?? api.ChildNames : [];
             public bool InheritedFrom(string previous,string applied) => false;
             public void Dispose() { }
         }

@@ -176,11 +176,11 @@ public sealed class GpoSnapshotPostgresTests
         Assert.Equal(latest.ToString("D"), pair.Text("snapshot_id"));
     }
 
-    private static async Task<Guid> PublishVersionAsync(NpgsqlConnection db, long target, int day, string value, CancellationToken ct,
+    internal static async Task<Guid> PublishVersionAsync(NpgsqlConnection db, long target, int day, string value, CancellationToken ct,
         string collection = "complete", string report = "observed", string policy = "synthetic-policy",
-        int version = 1, string? scopeName = null, int size = 230)
+        int version = 1, string? scopeName = null, int size = 230, DateTime? observed = null)
     {
-            string stamp = $"2026-10-{day:D2}T12:00:00Z";
+            string stamp = observed?.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") ?? $"2026-10-{day:D2}T12:00:00Z";
             var snapshot = JsonNode.Parse("""
                 {"schema_version":"sli.ad-gpo.snapshot/1.0","collector_version":"synthetic-gpo","demo":false,
                  "domain":{},"scope":{},"source_states":{

@@ -25,7 +25,7 @@ internal static class AgentFileAuditPolicy
             bool wider=input["source_name"] is JsonValue n && JsonRead.TryString(n,out var s) && s.Length>255 && JsonRead.CodePoints(s)<=255;
             if (input["roots"] is JsonArray list) foreach(var root in list.OfType<JsonObject>())
             {
-                if (JsonRead.TryString(root["path"],out var path) && path.Length>4096 && JsonRead.CodePoints(path)<=4096) wider=true;
+                if (JsonRead.TryString(root["path"],out var path) && path.Length>32767 && JsonRead.CodePoints(path)<=32767) wider=true;
                 if (JsonRead.TryString(root["share_name"],out var share) && share.Length>80 && JsonRead.CodePoints(share)<=80) wider=true;
             }
             if (!wider) throw;
@@ -77,7 +77,7 @@ internal static class AgentFileAuditPolicy
         && array.Select(x=>x!.GetValue<string>()).Distinct().Count()==array.Count;
     public static string NormalizePath(string path)
     {
-        if (JsonRead.CodePoints(path) is < 3 or > 4096 || !char.IsAsciiLetter(path[0]) || path[1]!=':' || path[2] is not ('\\' or '/')
+        if (JsonRead.CodePoints(path) is < 3 or > 32767 || !char.IsAsciiLetter(path[0]) || path[1]!=':' || path[2] is not ('\\' or '/')
             || path.Any(c=>c<32 || "*?\"<>|".Contains(c)) || path[2..].Contains(':')) throw new AgentException("file_audit_path_invalid");
         var parts=path[3..].Replace('/','\\').Split('\\');
         if (parts.Any(part=>part is "." or ".." || part.TrimEnd(' ','.')!=part)) throw new AgentException("file_audit_path_invalid");

@@ -7,6 +7,7 @@ namespace Sli.Server.Storage.Lifecycle;
 internal interface ILifecycleSession : IAsyncDisposable
 {
     Task<(long Bytes, long? HotBytes, DateTime? OldestHot)> ReadDatabaseSizeAsync(CancellationToken ct);
+
     Task<JsonObject> ExpirePartitionsAsync(DateTime now, int batch, CancellationToken ct,
         TimeSpan? processingBudget = null, Action<JsonObject>? progress = null);
     Task PruneJournalHoursAsync(DateTime now, CancellationToken ct) => Task.CompletedTask;
@@ -130,9 +131,9 @@ internal sealed class StorageLifecycleWorker(ILifecycleSession session, Lifecycl
         }
         else state["agent_inbox_retention"] = lastInboxDrain?.DeepClone();
         if (!inboxOnly) {
+            var retentionTime = Now;
             ReportProgress("partition_retention", state, advanced: false);
             await session.EnsureLocksAsync(ct);
-            var retentionTime = Now;
             state["partitions"] = await session.ExpirePartitionsAsync(retentionTime, batch, ct,
                 TimeSpan.FromSeconds(options.IntervalSeconds) - System.Diagnostics.Stopwatch.GetElapsedTime(cycleStart),
                 partitions =>
