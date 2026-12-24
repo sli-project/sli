@@ -959,6 +959,6 @@
     "config/postgres_migrations/storage_v2_roles.sql": "089efe6f1c62819be1445eee3bdb14ad91ce9c06fe6a023182cc7818033cff2c",
     "config/postgres_schema_v8.sql": "98a9a5e23061cfb773a923ded62515c049b08b0d585bed9e9e603ef4e5c23e80",
     "config/postgres_migrations/750_file_actions_fast_page.sql": "f23bddbdd4b4c12a4c9776ca973d881560939ba566a8ccf116d1d0b103063368",
-    "config/postgres_migrations/750_file_actions_fast_page.rollback.sql": "119a26bc4e7cd665ab6e8c95d2a1a90e23b996af0f2d60eed68c15b1f22a4ea2"
+    "config/postgres_migrations/750_file_actions_fast_page.rollback.sql": "b9fe1ca091ddb7b1da9fec1187db8ea1338579dab7922ec2fc7bdbaa0fc9c373"
   }
 }
