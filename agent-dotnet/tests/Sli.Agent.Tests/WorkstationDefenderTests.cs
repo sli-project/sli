@@ -49,13 +49,20 @@ public sealed class WorkstationDefenderTests
     }
 
     [Fact]
-    public void Only_active_non_default_firewall_replaces_windows_protection()
+    public void Only_active_firewall_with_a_product_guid_replaces_windows_protection()
     {
-        Assert.False(Windows.WindowsFirewallReader.ActiveReplacement(0, true));
-        Assert.True(Windows.WindowsFirewallReader.ActiveReplacement(0, false));
+        const string guid = "{11111111-2222-3333-4444-555555555555}";
+        // Security Center returned the literal "NULL" for the built-in firewall on Windows 10.
+        Assert.False(Windows.WindowsFirewallReader.ActiveReplacement(0, "NULL"));
+        Assert.False(Windows.WindowsFirewallReader.ActiveReplacement(0, "null"));
+        Assert.False(Windows.WindowsFirewallReader.ActiveReplacement(0, ""));
+        Assert.False(Windows.WindowsFirewallReader.ActiveReplacement(0, null));
+        Assert.False(Windows.WindowsFirewallReader.ActiveReplacement(0, " "));
+        Assert.True(Windows.WindowsFirewallReader.ActiveReplacement(0, guid));
+        Assert.Throws<InvalidOperationException>(() => Windows.WindowsFirewallReader.ActiveReplacement(0, "abc"));
         foreach (var inactive in new[] { 1, 2, 3 })
-            Assert.False(Windows.WindowsFirewallReader.ActiveReplacement(inactive, false));
-        Assert.Throws<InvalidOperationException>(() => Windows.WindowsFirewallReader.ActiveReplacement(4, false));
+            Assert.False(Windows.WindowsFirewallReader.ActiveReplacement(inactive, guid));
+        Assert.Throws<InvalidOperationException>(() => Windows.WindowsFirewallReader.ActiveReplacement(4, guid));
     }
 
     [Fact]
