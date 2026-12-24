@@ -16,30 +16,7 @@ public sealed class AdInventoryTests
         await using var fixture = new SqlPostgresFixture();
         await fixture.StartAsync(ct);
         await using var db = await fixture.Pg.OpenAsync(ct);
-        await PostCollectionPostgres.Sql(db, """
-            insert into storage_v2_entity_type(value) values ('domain'),('ad_computer'),('ad_user'),('certificate_template') on conflict do nothing;
-            insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
-                select id,'history-'||value,value,1,sha256(value::bytea) from storage_v2_entity_type
-                where value in ('domain','ad_computer','ad_user','certificate_template');
-            insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status)
-                select md5(n::text)::uuid,'synthetic','1',1,'full',now()-n*interval '1 day',sha256(convert_to(n::text,'UTF8')),'completed'
-                from unnest(array[0,1,2,32]) n;
-            insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,valid_to_utc,last_observed_at_utc,
-                content_sha256,attributes_json,source_run_id)
-            select e.id,case e.display_name when 'domain' then 'domain_posture' when 'certificate_template' then 'domain_posture' when 'ad_user' then 'directory_accounts' else 'domain_health' end,
-                r.observed_at_utc,case when n>0 then r.observed_at_utc+interval '1 day' end,r.observed_at_utc,r.bundle_sha256,
-                jsonb_build_object('identity',jsonb_build_object('object_sid','S-1-5-21-100000001-200000002-300000003-502'),
-                'attributes',case e.display_name
-                  when 'ad_computer' then jsonb_build_object('infrastructure_role','domain_controller','dc_diagnostic_source','windows_dc') ||
-                    case n when 2 then '{"dc_patch":{"build":20348,"ubr":1234},"services_state":"passed"}'::jsonb
-                           when 32 then '{"dns_state":"passed"}'::jsonb else '{"services_state":"not_collected"}'::jsonb end
-                  when 'certificate_template' then case when n=2 then '{"publishing_cas":["CA"],"write_trustees":["Operators"]}'::jsonb
-                      else '{"publishing_cas":["CA"]}'::jsonb end
-                  when 'ad_user' then jsonb_build_object('password_last_set_utc',case when n=2 then r.observed_at_utc-interval '185 days' end)
-                  else '{}'::jsonb end),r.run_id
-            from entities_v2 e cross join unnest(array[0,1,2,32]) n join ad_context_runs r on r.run_id=md5(n::text)::uuid
-            where e.natural_key in ('history-domain','history-ad_user','history-ad_computer','history-certificate_template');
-            """, ct);
+        await SeedRecentFactsAsync(db, ct);
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             { ["ConnectionStrings:Sli"] = fixture.Pg.ConnectionString }).Build();
         var store = new AdV2Store(new PostgresConnectionFactory(config), config);
@@ -79,6 +56,34 @@ public sealed class AdInventoryTests
         Assert.DoesNotContain((await Read(1)).OfType<JsonObject>(), row => row.Text("entity_type") == "certificate_template");
         Assert.Empty(await Read(2));
         Assert.Empty(await Read(1, false));
+    }
+
+    internal static async Task SeedRecentFactsAsync(Npgsql.NpgsqlConnection db, CancellationToken ct)
+    {
+        await PostCollectionPostgres.Sql(db, """
+            insert into storage_v2_entity_type(value) values ('domain'),('ad_computer'),('ad_user'),('certificate_template') on conflict do nothing;
+            insert into entities_v2(entity_type_id,natural_key,display_name,domain_id,source_core_sha256)
+                select id,'history-'||value,value,1,sha256(value::bytea) from storage_v2_entity_type
+                where value in ('domain','ad_computer','ad_user','certificate_template');
+            insert into ad_context_runs(run_id,source_pack_id,source_pack_version,domain_id,mode,observed_at_utc,bundle_sha256,status)
+                select md5(n::text)::uuid,'synthetic','1',1,'full',now()-n*interval '1 day',sha256(convert_to(n::text,'UTF8')),'completed'
+                from unnest(array[0,1,2,32]) n;
+            insert into ad_context_entity_versions(entity_id,source_section,valid_from_utc,valid_to_utc,last_observed_at_utc,
+                content_sha256,attributes_json,source_run_id)
+            select e.id,case e.display_name when 'domain' then 'domain_posture' when 'certificate_template' then 'domain_posture' when 'ad_user' then 'directory_accounts' else 'domain_health' end,
+                r.observed_at_utc,case when n>0 then r.observed_at_utc+interval '1 day' end,r.observed_at_utc,r.bundle_sha256,
+                jsonb_build_object('identity',jsonb_build_object('object_sid','S-1-5-21-100000001-200000002-300000003-502'),
+                'attributes',case e.display_name
+                  when 'ad_computer' then jsonb_build_object('infrastructure_role','domain_controller','dc_diagnostic_source','windows_dc') ||
+                    case n when 2 then '{"dc_patch":{"build":20348,"ubr":1234},"services_state":"passed"}'::jsonb
+                           when 32 then '{"dns_state":"passed"}'::jsonb else '{"services_state":"not_collected"}'::jsonb end
+                  when 'certificate_template' then case when n=2 then '{"publishing_cas":["CA"],"write_trustees":["Operators"]}'::jsonb
+                      else '{"publishing_cas":["CA"]}'::jsonb end
+                  when 'ad_user' then jsonb_build_object('password_last_set_utc',case when n=2 then r.observed_at_utc-interval '185 days' end)
+                  else '{}'::jsonb end),r.run_id
+            from entities_v2 e cross join unnest(array[0,1,2,32]) n join ad_context_runs r on r.run_id=md5(n::text)::uuid
+            where e.natural_key in ('history-domain','history-ad_user','history-ad_computer','history-certificate_template');
+            """, ct);
     }
 
     [Fact] public void User_rows_keep_known_observations_separate_from_unavailable_facts()

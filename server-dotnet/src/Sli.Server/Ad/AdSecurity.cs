@@ -227,14 +227,18 @@ public static class AdSecurity
         ["account_lock"] = "Блокировки учётных записей", ["account_change"] = "Изменения учётных записей",
         ["group_membership"] = "Членство в группах", ["audit_configuration"] = "Политика аудита",
         ["directory_change"] = "Изменения каталога", ["domain_configuration"] = "Политика домена",
-        ["password_change"] = "Смена паролей", ["authentication"] = "Входы"
+        ["password_change"] = "Смена паролей", ["authentication"] = "Входы",
+        ["password_operation"] = "Изменение пароля", ["account_lifecycle"] = "Жизненный цикл учётной записи",
+        ["group_lifecycle"] = "Изменение групп"
     };
     static readonly Dictionary<string, string> CsvFamiliesEn = new(StringComparer.OrdinalIgnoreCase)
     {
         ["account_lock"] = "Account lockouts", ["account_change"] = "Account changes",
         ["group_membership"] = "Group membership", ["audit_configuration"] = "Audit policy",
         ["directory_change"] = "Directory changes", ["domain_configuration"] = "Domain policy",
-        ["password_change"] = "Password changes", ["authentication"] = "Sign-ins"
+        ["password_change"] = "Password changes", ["authentication"] = "Sign-ins",
+        ["password_operation"] = "Password change", ["account_lifecycle"] = "Account lifecycle",
+        ["group_lifecycle"] = "Group change"
     };
     static readonly Dictionary<string, string> CsvKindsRu = new(StringComparer.OrdinalIgnoreCase)
     {

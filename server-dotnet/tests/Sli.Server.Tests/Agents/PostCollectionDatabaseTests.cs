@@ -402,10 +402,15 @@ public sealed partial class PostCollectionDatabaseTests
         await Publish(next);
     }
 
-    internal static async Task SeedAsync(NpgsqlConnection db, Guid agent, Guid cycle, string module, JsonObject config, IReadOnlyDictionary<string, JsonObject> families, string slot, CancellationToken ct)
+    internal static async Task SeedAsync(NpgsqlConnection db, Guid agent, Guid cycle, string module, JsonObject config, IReadOnlyDictionary<string, JsonObject> families, string slot, CancellationToken ct, bool canonicalSchema = false)
     {
         var policy = new SnapshotPolicy(module, config); var assignments = new JsonArray(new JsonObject { ["module_id"] = module, ["enabled"] = true, ["config"] = config.DeepClone() });
-        await using (var c = new NpgsqlCommand("insert into sli_agents(id,assigned_modules) values(@agent,@assignments); insert into sli_agent_snapshot_bindings values(@agent,@module); insert into sli_agent_snapshot_cycles(cycle_id,agent_id,module_id,slot_start_utc,domain_sid,policy) values(@cycle,@agent,@module,@slot,@sid,@policy)", db)) {
+        await using (var c = new NpgsqlCommand(canonicalSchema ? """
+            insert into sli_agents(id,host_id,key_fingerprint,assigned_modules) values(@agent,@agent,encode(sha256(uuid_send(@agent)),'hex'),@assignments);
+            insert into sli_agent_snapshot_bindings(agent_id,module_id,config) values(@agent,@module,@policy);
+            insert into sli_agent_snapshot_cycles(cycle_id,agent_id,module_id,slot_start_utc,domain_sid,policy)
+              values(@cycle,@agent,@module,@slot,@sid,@policy)
+            """ : "insert into sli_agents(id,assigned_modules) values(@agent,@assignments); insert into sli_agent_snapshot_bindings values(@agent,@module); insert into sli_agent_snapshot_cycles(cycle_id,agent_id,module_id,slot_start_utc,domain_sid,policy) values(@cycle,@agent,@module,@slot,@sid,@policy)", db)) {
             c.Parameters.AddWithValue("agent", agent); c.Parameters.AddWithValue("module", module); c.Parameters.AddWithValue("cycle", cycle); c.Parameters.AddWithValue("slot", slot); c.Parameters.AddWithValue("sid", config["domain_sid"]!.GetValue<string>());
             c.Parameters.AddWithValue("assignments", NpgsqlDbType.Jsonb, assignments.ToJsonString()); c.Parameters.AddWithValue("policy", NpgsqlDbType.Jsonb, config.ToJsonString()); await c.ExecuteNonQueryAsync(ct);
         }
@@ -416,7 +421,12 @@ public sealed partial class PostCollectionDatabaseTests
                 var payload = new JsonObject { ["contract"] = module + ".chunk.v1", ["cycle_id"] = cycle.ToString("D"), ["family"] = family, ["slot_start_utc"] = slot, ["chunk_index"] = i, ["chunk_count"] = chunks, ["cycle_families"] = config["families"]!.DeepClone(), ["total_objects"] = families[family][family == "computers_v6" ? "objects" : family == "gpo_v2" ? "gpos" : "records"]!.AsArray().Count, ["total_bytes"] = bytes.Length, ["family_sha256"] = Convert.ToHexStringLower(SHA256.HashData(bytes)), ["records"] = new JsonArray(new JsonObject { ["data_b64"] = Convert.ToBase64String(bytes.AsSpan(i * SnapshotStream.FragmentBytes, Math.Min(SnapshotStream.FragmentBytes, bytes.Length - i * SnapshotStream.FragmentBytes))) }), ["domain_sid"] = config["domain_sid"]!.DeepClone(), ["domain_dns"] = config["domain_dns"]!.DeepClone(), ["scope"] = config["scope"]!.DeepClone() };
                 var after = SnapshotStream.MakeCursor(payload); Guid packet = Guid.NewGuid();
                 var envelope = new Envelope(packet.ToString("D"), agent.ToString("D"), policy.SourceId, module, "1.0.0", policy.Revision, "snapshot", policy.SourceId, ++sequence, before, after, module + ".chunk.v1", Packets.Digest(payload), 1, CanonicalJson.Length(payload), "2026-10-08T12:00:00+00:00", "complete", 0, 0).ToJson();
-                await using var c = new NpgsqlCommand("insert into sli_agent_receipts values(@packet,@agent,@module,@sequence,@envelope,@hash); insert into sli_agent_snapshot_chunks values(@packet,@cycle,@family,@index,@payload)", db);
+                await using var c = new NpgsqlCommand(canonicalSchema ? """
+                    insert into sli_agent_receipts(packet_id,agent_id,module_id,sequence,envelope,envelope_sha256,receipt)
+                      values(@packet,@agent,@module,@sequence,@envelope,@hash,'{"status":"committed"}');
+                    insert into sli_agent_snapshot_chunks(packet_id,cycle_id,family,chunk_index,payload)
+                      values(@packet,@cycle,@family,@index,@payload)
+                    """ : "insert into sli_agent_receipts values(@packet,@agent,@module,@sequence,@envelope,@hash); insert into sli_agent_snapshot_chunks values(@packet,@cycle,@family,@index,@payload)", db);
                 c.Parameters.AddWithValue("packet", packet); c.Parameters.AddWithValue("agent", agent); c.Parameters.AddWithValue("module", module); c.Parameters.AddWithValue("sequence", (long)sequence); c.Parameters.AddWithValue("envelope", NpgsqlDbType.Jsonb, envelope.ToJsonString()); c.Parameters.AddWithValue("hash", Packets.Digest(envelope)); c.Parameters.AddWithValue("cycle", cycle); c.Parameters.AddWithValue("family", family); c.Parameters.AddWithValue("index", i); c.Parameters.AddWithValue("payload", NpgsqlDbType.Jsonb, payload.ToJsonString()); await c.ExecuteNonQueryAsync(ct); before = after;
             }
         }
