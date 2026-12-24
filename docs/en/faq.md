@@ -4,8 +4,8 @@
 
 ## Which installer should I use?
 
-Use the [Debian beta archive](install.md#install-from-the-archive) for a
-native installation. For an existing server, [verify and install the new kit](upgrade.md#upgrade).
+Use the [signed APT repository](../install/SERVER_INSTALL.en.md). [Upgrades](upgrade.md#upgrade)
+come from it too. The kit is only for a [server without internet access](../install/SERVER_INSTALL.en.md#offline-server).
 
 ## Why is a page or action missing?
 
