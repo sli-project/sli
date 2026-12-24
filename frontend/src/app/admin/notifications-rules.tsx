@@ -124,6 +124,7 @@ export function NotificationRules({ onRefresh, onTemplates, ...directory }: Dire
       </>}
     </div>
     {editing && list.isSuccess && <RulePanel key={selected?.id ?? "new"} item={selected} directory={directory}
-      catalog={list.data} onTemplates={onTemplates} inline={!overlay} onClose={() => setEditing(null)} onSave={async () => { setEditing(null); await refresh(); }}/>}
+      catalog={list.data} onTemplates={onTemplates} inline={!overlay} onClose={() => setEditing(null)}
+      onConflictRefresh={() => void refresh()} onSave={async () => { setEditing(null); await refresh(); }}/>}
   </div>;
 }

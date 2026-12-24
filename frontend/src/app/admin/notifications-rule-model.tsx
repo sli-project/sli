@@ -16,7 +16,7 @@ export type Directory = {
 };
 export type Preview = { count: number; items: { time: string; problem_title: string; object?: string }[] };
 
-export async function requestRules<T>(suffix: string, body?: (Options & { revision?: number }) | Template, signal?: AbortSignal): Promise<T> {
+export async function requestRules<T>(suffix: string, body?: (Options & { revision?: number }) | Template | { revision: number }, signal?: AbortSignal): Promise<T> {
   const response = await fetch("/api/v1/notification-rules" + suffix, {
     method: body ? "POST" : "GET", credentials: "same-origin", signal,
     headers: { Accept: "application/json", "Accept-Language": getLocale(), ...(body && { "Content-Type": "application/json" }) },
@@ -46,6 +46,8 @@ export const ruleName = (rule: Rule) => rule.legacy || rule.migrated ? migratedN
 export const saveRule = (item: Rule | null, options: Options) => item
   ? requestRules("/" + encodeURIComponent(item.id), { ...options, revision: item.revision })
   : requestRules("", options);
+export const deleteRule = (item: Rule) =>
+  requestRules("/" + encodeURIComponent(item.id) + "/delete", { revision: item.revision });
 export const ruleError = (error: Error, fallback: MessageKey = "notify.ruleSaveFailed") =>
   t(error instanceof ApiResponseError && error.status === 409 ? "notify.conflict"
     : error instanceof ApiResponseError && error.status === 403 ? "notify.denied" : fallback);

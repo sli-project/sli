@@ -1,13 +1,13 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { api } from "../../api/client";
+import { api, ApiResponseError } from "../../api/client";
 import type { NotificationKind, NotificationSeverity } from "../../api/notification-types";
-import { Button, DetailDrawer, Select } from "../../design-system";
+import { Button, DetailDrawer, Select, useOverlays } from "../../design-system";
 import { Checkbox } from "../../design-system/Checkbox";
 import { pluralKey, t } from "../../i18n";
 import { formatDateTime } from "../../shared/date-time";
 import { useTimeZone } from "../../shared/time-zone";
-import { catalogLabel, channelLabel, choices, recipientLabel, requestRules, ruleError, ruleName, saveRule,
+import { catalogLabel, channelLabel, choices, deleteRule, recipientLabel, requestRules, ruleError, ruleName, saveRule,
   type Catalog, type Directory, type Options, type Preview, type Recipient, type Rule } from "./notifications-rule-model";
 
 const gap = "var(--sli-space-2)";
@@ -89,10 +89,11 @@ function KindPicker({ catalog, options, edit, disabled }: {
 function initialRule(directory: Directory): Options {
   const configured = directory.data.channels.filter(c => c.state === "configured");
   const channel = configured.find(c => choices(directory, c.kind).length)?.kind ?? configured[0]?.kind ?? "smtp";
+  const list = choices(directory, channel);
   return {
     name: "", enabled: true, object_kind: "semantic_finding", minimum_severity: "low",
     categories: [], kinds: [], subtypes: [], domains: [], objects: [],
-    recipients: [{ channel, recipient_user_id: 0 }], schedule: "always", outside: "digest",
+    recipients: [{ channel, recipient_user_id: list.length === 1 ? list[0].value : 0 }], schedule: "always", outside: "digest",
     digest_time: "09:00", reminder_hours: null, escalation: null,
   };
 }
@@ -115,10 +116,12 @@ function PreviewResult({ result }: { result: Preview }) {
   </div>;
 }
 
-export function RulePanel({ item, directory, catalog, inline, onClose, onSave, onTemplates }: {
+export function RulePanel({ item, directory, catalog, inline, onClose, onSave, onConflictRefresh, onTemplates }: {
   onTemplates?: (kind: string) => void;
+  onConflictRefresh?: () => void;
   item: Rule | null; directory: Directory; catalog: Catalog; inline: boolean; onClose: () => void; onSave: () => Promise<void>;
 }) {
+  const overlays = useOverlays();
   const [draft, setDraft] = useState(() => item ? { ...item.options, name: ruleName(item) } : initialRule(directory));
   const [objects, setObjects] = useState(() => draft.objects.join("; "));
   const { recipients, escalation, reminder_hours } = draft;
@@ -126,14 +129,30 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
   const available = domains.data?.items.filter(d => !d.is_archived).map(d => d.display_name) ?? [];
   const options = { ...draft, name: item && draft.name === ruleName(item) ? item.options.name : draft.name.trim(),
     objects: objects === item?.options.objects.join("; ") ? item.options.objects : objects.split(";").map(s => s.trim()).filter(Boolean) };
-  const save = useMutation({ mutationFn: () => saveRule(item, options), onSuccess: onSave });
+  const save = useMutation({ mutationFn: () => saveRule(item, options), onSuccess: onSave, onError: error => {
+    if (error instanceof ApiResponseError && error.status === 409) onConflictRefresh?.();
+  } });
+  const remove = useMutation({ mutationFn: () => deleteRule(item!), onSuccess: onSave, onError: error => {
+    if (error instanceof ApiResponseError && error.status === 409) onConflictRefresh?.();
+  } });
   const preview = useMutation({ mutationFn: () => requestRules<Preview>("/preview", options) });
-  const busy = save.isPending || preview.isPending;
+  const busy = save.isPending || preview.isPending || remove.isPending;
   const disabled = !directory.data.can_configure || busy;
   const edit = (patch: Partial<Options>) => {
     setDraft(previous => ({ ...previous, ...patch }));
     preview.reset();
     save.reset();
+    remove.reset();
+  };
+  const confirmRemove = () => {
+    if (!item) return;
+    overlays.openModal({
+      title: t("notify.confirmDelete", { name: ruleName(item) }), body: null,
+      footer: <>
+        <Button onClick={overlays.closeModal}>{t("notify.cancel")}</Button>
+        <Button variant="primary" data-danger="true" onClick={() => { overlays.closeModal(); remove.mutate(); }}>{t("notify.deleteRule")}</Button>
+      </>,
+    });
   };
   const channels = directory.data.channels.map(({ kind, state }) => ({
     value: kind, disabled: state !== "configured",
@@ -143,13 +162,16 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
     ({ channel: c.value, recipient_user_id: row.value })));
   const all = escalation ? [...recipients, escalation] : recipients;
   const duplicate = all.some((r, i) => r.recipient_user_id && all.slice(0, i).some(other => destinationKey(other) === destinationKey(r)));
-  const valid = !!options.name && recipients.length > 0 && !duplicate && all.every(r => r.recipient_user_id > 0 && (
+  const validRecipient = (r: Recipient) => r.recipient_user_id > 0 && (
     destinations.some(d => d.channel === r.channel && d.recipient_user_id === r.recipient_user_id)
     || item?.options.recipients.some(d => d.channel === r.channel && d.recipient_user_id === r.recipient_user_id)
     || item?.options.escalation?.channel === r.channel && item.options.escalation.recipient_user_id === r.recipient_user_id
-  ))
-    && (reminder_hours == null || Number.isInteger(reminder_hours) && reminder_hours >= 1 && reminder_hours <= 8760)
-    && (!escalation || Number.isInteger(escalation.minutes) && escalation.minutes >= 1 && escalation.minutes <= 525600);
+  );
+  const missingRecipient = !recipients.length || recipients.some(r => !validRecipient(r));
+  const missingEscalation = Boolean(escalation && !validRecipient(escalation));
+  const badReminderHours = reminder_hours != null && !(Number.isInteger(reminder_hours) && reminder_hours >= 1 && reminder_hours <= 8760);
+  const badEscalationMinutes = Boolean(escalation && !(Number.isInteger(escalation.minutes) && escalation.minutes >= 1 && escalation.minutes <= 525600));
+  const valid = !!options.name && !missingRecipient && !missingEscalation && !duplicate && !badReminderHours && !badEscalationMinutes;
   const dirty = !item || JSON.stringify(options) !== JSON.stringify(item.options);
   const update = (index: number, recipient: Recipient) => edit({ recipients: recipients.map((row, i) => i === index ? recipient : row) });
   const escalationChoices = destinations.filter(r => !recipients.some(other => destinationKey(other) === destinationKey(r)));
@@ -157,13 +179,18 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
     escalationChoices.push(escalation);
   }
   return <DetailDrawer open inline={inline} inlineDialog title={item ? ruleName(item) : t("notify.addRule")} closeIcon="×"
-    onClose={() => { if (!save.isPending) onClose(); }} footer={<>
+    onClose={() => { if (!save.isPending && !remove.isPending) onClose(); }} footer={<>
       <Button variant="primary" style={{ whiteSpace: "nowrap" }} disabled={disabled || !valid || !dirty}
         onClick={() => save.mutate()}>{t("notify.save")}</Button>
       <Button style={{ whiteSpace: "nowrap" }} disabled={disabled || !valid} onClick={() => preview.mutate()}>{t("notify.preview")}</Button>
+      {item && directory.data.can_configure && <Button data-danger="true" style={{ whiteSpace: "nowrap", marginInlineStart: "auto" }} disabled={disabled}
+        onClick={confirmRemove}>{t("notify.deleteRule")}</Button>}
     </>}>
-    <Field label={t("notify.name")}><input aria-label={t("notify.name")} value={draft.name} maxLength={128}
-      disabled={disabled} onChange={event => edit({ name: event.target.value })}/></Field>
+    <Field label={t("notify.name")}>
+      <input aria-label={t("notify.name")} value={draft.name} maxLength={128}
+        disabled={disabled} onChange={event => edit({ name: event.target.value })}/>
+      {!options.name && <span className="sli-ds-muted">{t("notify.nameRequired")}</span>}
+    </Field>
     <section style={stack}>
       <h3 style={heading}>{t("notify.trigger")}</h3>
       <Field label={t("notify.type")}>
@@ -202,7 +229,12 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
         if (r.recipient_user_id && !users.some(u => u.value === r.recipient_user_id)) users.push({ value: r.recipient_user_id, label: "—" });
         return <div key={index} style={{ ...stack, gridTemplateColumns: "minmax(0,1fr) minmax(0,1.3fr) auto" }}>
           <Select label={t("notify.channel")} options={channels} value={r.channel} disabled={disabled}
-            onChange={channel => { if (channel !== r.channel) update(index, { channel: channel as NotificationKind, recipient_user_id: 0 }); }}/>
+            onChange={channel => {
+              if (channel !== r.channel) {
+                const nextUsers = choices(directory, channel as NotificationKind);
+                update(index, { channel: channel as NotificationKind, recipient_user_id: nextUsers.length === 1 ? nextUsers[0].value : 0 });
+              }
+            }}/>
           <Select label={t("notify.destination")} value={r.recipient_user_id} disabled={disabled}
             options={[{ value: 0, label: "—" }, ...users]} onChange={value => update(index, { ...r, recipient_user_id: Number(value) })}/>
           <Button variant="ghost" aria-label={t("filters.remove", { label: recipientLabel(directory, r) })} disabled={disabled}
@@ -210,6 +242,7 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
         </div>;
       })}
       {duplicate && <span role="alert">{t("notify.duplicate")}</span>}
+      {missingRecipient && <span className="sli-ds-muted">{t("notify.recipientRequired")}</span>}
       <div><Button disabled={disabled || recipients.length >= 64}
         onClick={() => edit({ recipients: [...recipients, ...initialRule(directory).recipients] })}>{t("notify.addRecipient")}</Button></div>
     </section>
@@ -237,6 +270,7 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
             disabled={disabled || reminder_hours == null} onChange={event => edit({ reminder_hours: Number(event.target.value) })}/>
         </div>{t("notify.hours")}
       </div>
+      {badReminderHours && <span className="sli-ds-muted">{t("notify.invalidHours")}</span>}
       <div style={line}>
         <Checkbox checked={!!escalation} disabled={disabled} onChange={event => edit({
           escalation: event.target.checked ? { channel: "smtp", recipient_user_id: 0, minutes: 30 } : null,
@@ -255,6 +289,8 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
         </div>
       </div>
     </section>
+    {missingEscalation && <span className="sli-ds-muted">{t("notify.escalationRequired")}</span>}
+    {badEscalationMinutes && <span className="sli-ds-muted">{t("notify.invalidMinutes")}</span>}
     <section style={stack}><h3 style={heading}>{t("notify.template")}</h3>{t("notify.defaultTemplate")}
       {onTemplates && <Button disabled={busy} onClick={() => onTemplates(draft.kinds[0] ?? draft.subtypes[0] ?? "default")}>
         {t("notify.templates")}
@@ -263,5 +299,6 @@ export function RulePanel({ item, directory, catalog, inline, onClose, onSave, o
     {preview.data && <PreviewResult result={preview.data}/>}
     {preview.isError && <div role="alert">{ruleError(preview.error, "notify.previewFailed")}</div>}
     {save.isError && <div role="alert">{ruleError(save.error)}</div>}
+    {remove.isError && <div role="alert">{ruleError(remove.error, "notify.ruleDeleteFailed")}</div>}
   </DetailDrawer>;
 }

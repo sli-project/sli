@@ -408,6 +408,18 @@ it("searches for AD accounts by name and saves only the selected SID", async () 
   }]));
 });
 
+it("T67: shows type-to-search hint instead of 'No matches' before typing in exclusions picker", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("CSS", { ...globalThis.CSS, escape: (value: string) =>
+    Array.from(value, character => "\\" + character.codePointAt(0)!.toString(16) + " ").join("") });
+  mount("sli.file-audit");
+  fireEvent.click(await screen.findByRole("tab", { name: "Проверки" }));
+  await userEvent.click(await screen.findByRole("button", { name: "+ Добавить" }));
+  await screen.findByRole("combobox", { name: t("pluginPage.checks.searchAccounts") });
+  expect(screen.queryByText(t("filters.no_matches"))).toBeNull();
+  expect(await screen.findByText(/Введите не менее 2 символов/i)).toBeTruthy();
+});
+
 it("shows the workstation state consistently even when the legacy source pack is disabled", async () => {
   setupSources = [{ pack_id: "sli.windows.workstations", enabled: false, data_state: "unavailable" }];
   pluginStates["sli.workstations"] = { source_count: 0, source_names: [], status: {
