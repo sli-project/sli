@@ -50,6 +50,8 @@ Since the release of 18 December 2026.
 - Большинство проверок ещё не испытано на настоящей атаке. Состояние каждой указано в списке угроз. Silver Ticket не выявляется.
 - Восстановить базу из копии можно только командой на сервере. Кнопки на экране нет.
 - На рабочей станции с очень частыми событиями часть журнала Security может потеряться.
+- О части проблем оповещение не приходит, они видны только в очереди.
+- На файловых серверах записываются изменение, удаление и смена прав. Успешное чтение файлов не записывается.
 - Правила Sigma по умолчанию выключены.
 
 ## Known limitations
@@ -59,6 +61,8 @@ Since the release of 18 December 2026.
 - Most checks have not been tested against a real attack yet. The threat list shows the state of each one. Silver Ticket is not detected.
 - The database can be restored from a backup only with a command on the server. There is no button for it.
 - A workstation with very frequent events may lose part of its Security log.
+- Some problems do not send a notification and appear only in the queue.
+- File servers record changes, deletions and changes of rights. Successful file reads are not recorded.
 - Sigma rules are off by default.
 
 ## До беты
