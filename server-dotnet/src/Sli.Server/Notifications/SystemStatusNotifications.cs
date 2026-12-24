@@ -30,6 +30,8 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
     private readonly Dictionary<string, string> published = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset?> lastWorkerFailure = new(StringComparer.Ordinal);
     private const string StateFile = "system-status-notification-incidents.json";
+    private DateTimeOffset listeningSince;
+    private DateTimeOffset? previousObservation;
     private bool stateLoaded;
     private string? savedState;
     private bool counterRaised;
@@ -93,6 +95,13 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         await ObserveAsync(services, db, ct);
     }
 
+    internal void BeginObservation(DateTimeOffset observed)
+    {
+        if (previousObservation is null || observed - previousObservation.Value > 3 * StatusInterval)
+            listeningSince = observed;
+        previousObservation = observed;
+    }
+
     private async Task ObserveAsync(IServiceProvider services, NpgsqlConnection db, CancellationToken ct)
     {
         await using (var check = new NpgsqlCommand(EnabledSql, db))
@@ -110,6 +119,7 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
         var files = services.GetRequiredService<OperationsFiles>();
         if (!stateLoaded) Restore(files);
         var observed = clock.GetUtcNow();
+        BeginObservation(observed);
         if (await AgentProblemsAsync(queries, observed, ct) is { } agentProblems)
             await PublishAsync(db, files, "agents", agentProblems, observed, ct);
         else agents.InterruptRecovery();
@@ -132,7 +142,17 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
             return;
         }
 
-        var items = ((JsonArray)workerStatus["items"]!).OfType<JsonObject>()
+        long? dropped = await operations.NotificationIntentsDroppedAsync(ct);
+        var incidents = ObserveWorkers(workerStatus["items"]!.AsArray(), workerProblems, observed, dropped);
+        if (AddUpdates(incidents, "/var/lib/sli-upgrade/incident.json",
+                services.GetRequiredService<IConfiguration>().GetValue<bool>("Sli:Notifications:UpdateAvailable")))
+            await PublishAsync(db, files, "workers", incidents, observed, ct);
+        Save(files);
+    }
+
+    internal JsonArray ObserveWorkers(JsonArray rows, JsonArray workerProblems, DateTimeOffset observed, long? dropped)
+    {
+        var items = rows.OfType<JsonObject>()
             .ToDictionary(row => S(row["worker_name"]), StringComparer.Ordinal);
         foreach (var component in OperationsService.Components)
         {
@@ -145,7 +165,16 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
                 && !workerProblems.Any(problem => S(problem?["row_key"]) == component.Name))
                 workerProblems.Add(new JsonObject { ["row_key"] = component.Name, ["title"] = "worker_failed", ["subject"] = title });
         }
-        long? dropped = await operations.NotificationIntentsDroppedAsync(ct);
+        if (observed - listeningSince < TimeSpan.FromSeconds(SetupCollectionHealth.ContactBudgetSeconds(60)))
+        {
+            for (int i = workerProblems.Count - 1; i >= 0; i--)
+            {
+                var problem = workerProblems[i];
+                string key = S(problem?["row_key"]);
+                if (S(problem?["title"]) == "worker_failed" && key != "notification_delivery" && !workers.IsOpen(key))
+                    workerProblems.RemoveAt(i);
+            }
+        }
         if (dropped > 0) counterRaised = true;
         SystemStatusProblems.AddNotificationCounterProblem(workerProblems, dropped);
 
@@ -157,11 +186,7 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
             return WorkerRecovery(worker);
         });
         if (!open.Any(problem => S(problem?["row_key"]) == "notification_delivery")) counterRaised = false;
-        var incidents = GroupWorkers(open, ref workerIncidentSubject);
-        if (AddUpdates(incidents, "/var/lib/sli-upgrade/incident.json",
-                services.GetRequiredService<IConfiguration>().GetValue<bool>("Sli:Notifications:UpdateAvailable")))
-            await PublishAsync(db, files, "workers", incidents, observed, ct);
-        Save(files);
+        return GroupWorkers(open, ref workerIncidentSubject);
     }
 
     internal static bool AddUpdates(JsonArray rows, string path, bool notifyAvailable)
@@ -308,7 +333,14 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
                     var health = SetupCollectionHealth.View(agent, A(byAgent[id]), observed);
                     var incidents = AgentIncidents(domains, health);
                     if (incidents is null) return null;
-                    foreach (var incident in incidents) problems.Add(incident?.DeepClone());
+                    var interval = N(agent[0]?["collection_policy"]?["interval_seconds"], 60);
+                    foreach (var incident in incidents.OfType<JsonObject>())
+                    {
+                        if (observed - listeningSince <= TimeSpan.FromSeconds(SetupCollectionHealth.ContactBudgetSeconds(interval))
+                            && AgeOnly(incident, health))
+                            unavailable.Add(id);
+                        else problems.Add(incident.DeepClone());
+                    }
                 }
                 catch (Exception error) when (!ct.IsCancellationRequested) { Invalid(id, error); }
             }
@@ -324,6 +356,17 @@ internal sealed class SystemStatusNotifications(IServiceScopeFactory scopes, Tim
             agentReadError = reason;
             return null;
         }
+    }
+
+    internal static bool AgeOnly(JsonObject incident, JsonObject health)
+    {
+        if (S(incident["title"]) == "agent_offline") return true;
+        if (S(incident["title"]) != "collection_failed") return false;
+        // AgentProblemsAsync builds one health view per agent, limited to source modules.
+        return health["items"]!.AsArray().SelectMany(agent => agent!["modules"]!.AsArray())
+            .SelectMany(module => module!["channels"]!.AsArray())
+            .Where(channel => S(channel!["state"]) == "error")
+            .All(channel => S(channel!["failure_reason"]) is "packet_missing" or "packet_stale" or "import_overdue");
     }
 
     internal static JsonArray? AgentIncidents(JsonArray? domains, JsonObject health)
