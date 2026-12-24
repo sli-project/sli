@@ -8,7 +8,25 @@ namespace Sli.Server.Problems;
 
 public sealed record QueueDecision(long[] Ids, string? State, long? Assignee, bool Assign, DateTimeOffset? Until, string? Classification, string? Comment)
 {
+    internal const int MaxExpandedIds = 10_000;
     internal Dictionary<long, long[]> PasswordGuessGroups { get; init; } = new();
+    internal Dictionary<long, long[]> CohortGroups { get; init; } = new();
+
+    static Dictionary<long, long[]> ParseGroups(JsonObject body, string property, long[] findingIds, string invalid)
+    {
+        var groups = new Dictionary<long, long[]>();
+        if (!body.TryGetPropertyValue(property, out var suppliedGroups)) return groups;
+        if (suppliedGroups is not JsonObject groupObject || groupObject.Count > findingIds.Length) throw new ProblemException(invalid);
+        foreach (var (key, value) in groupObject)
+        {
+            if (!long.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out long representative) ||
+                !findingIds.Contains(representative) || value is not JsonArray members) throw new ProblemException(invalid);
+            var memberIds = members.Select(id => ProblemJson.Id(id, invalid, ProblemJson.SafeInteger - 1)).Distinct().ToArray();
+            if (memberIds.Length < 2 || memberIds.Length > MaxExpandedIds || !memberIds.Contains(representative) || !groups.TryAdd(representative, memberIds))
+                throw new ProblemException(invalid);
+        }
+        return groups;
+    }
 
     public static QueueDecision Parse(JsonObject body, DateTimeOffset now)
     {
@@ -16,19 +34,11 @@ public sealed record QueueDecision(long[] Ids, string? State, long? Assignee, bo
         var ids = ProblemJson.Array(body["ids"]);
         if (ids.Count is < 1 or > 200) throw new ProblemException(invalid);
         var findingIds = ids.Select(id => ProblemJson.Id(id, invalid, ProblemJson.SafeInteger - 1)).Distinct().Order().ToArray();
-        var groups = new Dictionary<long, long[]>();
-        if (body.TryGetPropertyValue("password_guess_groups", out var suppliedGroups))
-        {
-            if (suppliedGroups is not JsonObject groupObject || groupObject.Count > findingIds.Length) throw new ProblemException(invalid);
-            foreach (var (key, value) in groupObject)
-            {
-                if (!long.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out long representative) ||
-                    !findingIds.Contains(representative) || value is not JsonArray members) throw new ProblemException(invalid);
-                var memberIds = members.Select(id => ProblemJson.Id(id, invalid, ProblemJson.SafeInteger - 1)).Distinct().ToArray();
-                if (memberIds.Length < 2 || !memberIds.Contains(representative) || !groups.TryAdd(representative, memberIds))
-                    throw new ProblemException(invalid);
-            }
-        }
+        var groups = ParseGroups(body, "password_guess_groups", findingIds, invalid);
+        var cohorts = ParseGroups(body, "cohort_groups", findingIds, invalid);
+        if (groups.Keys.Any(cohorts.ContainsKey)) throw new ProblemException(invalid);
+        if (findingIds.Union(groups.Values.SelectMany(members => members)).Union(cohorts.Values.SelectMany(members => members)).Count() > MaxExpandedIds)
+            throw new ProblemException(invalid);
         string? state = body.ContainsKey("state") ? ProblemJson.StrictText(body["state"], 24, invalid) : null;
         bool assign = body.ContainsKey("assignee_id");
         long? assignee = body["assignee_id"] is {} user ? ProblemJson.Id(user, invalid) : null;
@@ -48,7 +58,7 @@ public sealed record QueueDecision(long[] Ids, string? State, long? Assignee, bo
         string? comment = body["comment"] is null ? null : ProblemJson.Text(body["comment"]).Trim();
         if (comment is not null && (comment.Length == 0 || comment.EnumerateRunes().Count() > 2000 || comment.Contains('\0')))
             throw new ProblemException(invalid);
-        return new(findingIds, state, assignee, assign, until, classification, comment) { PasswordGuessGroups = groups };
+        return new(findingIds, state, assignee, assign, until, classification, comment) { PasswordGuessGroups = groups, CohortGroups = cohorts };
     }
 }
 
@@ -64,7 +74,10 @@ public sealed partial class ProblemRepository
 
         await using var db = await connections.OpenAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
-        var ids = input.Ids.Union(input.PasswordGuessGroups.Values.SelectMany(members => members)).Order().ToArray();
+        var ids = input.Ids
+            .Union(input.PasswordGuessGroups.Values.SelectMany(members => members))
+            .Union(input.CohortGroups.Values.SelectMany(members => members))
+            .Order().ToArray();
         var args = new Dictionary<string, object?> { ["ids"] = ids, ["domains"] = domains, ["actor"] = actor, ["until"] = input.Until };
         string? assignee = null;
         if (input.Assignee is {} user)
@@ -99,6 +112,27 @@ public sealed partial class ProblemRepository
             foreach (var (representative, members) in input.PasswordGuessGroups)
                 if (!keys.TryGetValue(representative, out var expected) || members.Any(id => keys.GetValueOrDefault(id) != expected))
                     throw new ProblemException("invalid_queue_decision", 409);
+        }
+        if (input.CohortGroups.Count > 0)
+        {
+            args["cohort_ids"] = input.CohortGroups.Values.SelectMany(members => members).Distinct().ToArray();
+            var cohortRows = await Rows(tx, """
+                select f.id, f.rule_code,
+                    coalesce((select array_agg(distinct c.domain_id order by c.domain_id)::text
+                              from finding_event_copies337 c where c.finding_id=f.id), '{}') as domain_key,
+                    case when f.status in ('active','review') then 'active'
+                         when f.status in ('new','confirmed','repeated') and d.until_at>statement_timestamp() then 'deferred'
+                         when f.status in ('new','confirmed','repeated') then 'open'
+                         else f.status end as queue_state
+                from findings f left join finding_queue_deferrals d on d.finding_id=f.id
+                where f.id=any(@cohort_ids)
+                """, args, ct);
+            var cohortKeys = cohortRows.OfType<JsonObject>().ToDictionary(
+                row => ProblemJson.Long(row["id"]),
+                row => (ProblemJson.Text(row["rule_code"]), ProblemJson.Text(row["domain_key"]), ProblemJson.Text(row["queue_state"])));
+            foreach (var (representative, members) in input.CohortGroups)
+                if (!cohortKeys.TryGetValue(representative, out var expected) || members.Any(id => !cohortKeys.TryGetValue(id, out var actual) || actual != expected))
+                    throw new ProblemException("cohort_changed", 409);
         }
         var deferrals = (await Rows(tx, "select finding_id,until_at from finding_queue_deferrals where finding_id=any(@ids)", args, ct))
             .OfType<JsonObject>().ToDictionary(row => ProblemJson.Long(row["finding_id"]));

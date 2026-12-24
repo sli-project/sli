@@ -14,7 +14,7 @@ test('agents list, computer card and registration panel', async ({ page }, testI
   const items: AgentItem[] = Array.from({ length: 20 }, (_, index) => ({
     id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
     host_id: `00000000-0000-4000-8001-${String(index + 1).padStart(12, '0')}`,
-    host_name: `dc${index + 1}.example.test`, status: index === 19 ? 'disabled' : 'active', last_seen: observed, created_at: observed,
+    host_name: `dc${index + 1}.example.test`, status: index === 19 ? 'disabled' : 'active', last_seen: observed, checked_at_utc: observed, created_at: observed,
     windows_product_type: index === 3 ? 'WinNT' : 'LanmanNT',
     machine_role: index === 3 ? 'workstation' : 'domain_controller',
     agent_version: index === 1 ? '26.0.185' : '26.0.136',
@@ -312,7 +312,7 @@ test('agents list, computer card and registration panel', async ({ page }, testI
   await page.screenshot({ path: '.beta1_screens/after-add-waiting.png' });
   const registered = new Date().toISOString();
   items.unshift({ ...items[0], id: '00000000-0000-4000-8000-000000000021', host_id: '00000000-0000-4000-8001-000000000021',
-    host_name: 'new.example.test', created_at: registered, last_seen: registered });
+    host_name: 'new.example.test', created_at: registered, last_seen: registered, checked_at_utc: registered });
   const connected = panel.getByRole('link', { name: 'new.example.test подключился' });
   await expect(connected).toHaveAttribute('href', '/app/agents/' + items[0].id, { timeout: 8_000 });
   await page.screenshot({ path: '.beta1_screens/after-add-connected.png' });

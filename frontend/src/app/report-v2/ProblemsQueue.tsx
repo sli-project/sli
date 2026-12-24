@@ -557,7 +557,8 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     : <StateView state="error" detail={t("problems.queue.detailsFailed")} onRetry={() => void details.refetch()}/>;
   const active = detailRow && listed && groupedDetails && !details.data?.grouped
     ? { ...listed, links: detailRow.links, related: detailRow.related, history: detailRow.history, originalIdentities: detailRow.originalIdentities,
-      description: detailRow.description || listed.description, why: detailRow.why || listed.why, own: detailRow.own || listed.own, action: detailRow.action || listed.action }
+      description: detailRow.description || listed.description, why: detailRow.why || listed.why, own: detailRow.own || listed.own, action: detailRow.action || listed.action,
+      cohort: detailRow.cohort || listed.cohort, occurrences: Math.max(detailRow.occurrences, listed.occurrences) }
     : detailRow ?? listed;
   const position = listed ? detailRows.indexOf(listed) : -1;
   const denied = list.error instanceof ApiResponseError && [401, 403].includes(list.error.status) || result?.state === "denied";
@@ -696,34 +697,73 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     closeModal(); setChecked([]);
     await Promise.all([client.invalidateQueries({ queryKey: ["report-v2", "data", definition.key] }), client.invalidateQueries({ queryKey: ["home"] })]);
   } });
+  const isCollapsedCohort = (row: Problem) => fold && !row.isMember && Boolean(row.cohort) && row.occurrences > 1;
+  const countSelectedProblems = (selectedIds: number[], candidates: Problem[], respectFold = true) => {
+    const parentChecked = representative ? selectedIds.includes(representative.id) : false;
+    const expandedMemberIds = new Set(expandedRows.map((row) => row.id));
+    let total = 0;
+    for (const id of new Set(selectedIds)) {
+      const row = candidates.find((item) => item.id === id);
+      if (!row) { total += 1; continue; }
+      if (row.isMember && parentChecked && expandedMemberIds.has(row.id)) continue;
+      if ((respectFold ? isCollapsedCohort(row) : !row.isMember && Boolean(row.cohort) && row.occurrences > 1)) {
+        total += row.occurrences;
+      } else {
+        total += 1;
+      }
+    }
+    return total;
+  };
+  const selectedProblemCount = countSelectedProblems(visibleChecked, visibleRows, true);
   const decide = (kind: "state" | "assign" | "defer", ids: number[], choose?: State, groupCandidates?: Problem[]) => {
     if (!canManage || !ids.length) return;
     update.reset();
-    const groups = (groupCandidates ?? rows).filter((row) => row.guessGroup && ids.includes(row.id));
-    const save = async (decision: Decision) => {
+    const pool = groupCandidates ?? rows;
+    const groups = pool.filter((row) => (groupCandidates
+      ? !row.isMember && Boolean(row.cohort) && row.occurrences > 1
+      : isCollapsedCohort(row)) && ids.includes(row.id));
+    const decisionCount = countSelectedProblems(ids, groupCandidates ?? visibleRows, !groupCandidates);
+    const save = async (decision: Decision): Promise<string | null> => {
       try {
-        if (groups.length) decision.password_guess_groups = Object.fromEntries(await Promise.all(groups.map(async (row) => {
-          const ids = new Set<number>();
-          const cursors = new Set<string>();
-          let cursor: string | null = null;
-          do {
-            const page = await api.reportV2Data(definition.key, memberParams(row, cursor));
-            for (const item of page.items) if (stateOf(asText(item.status)) === row.state) ids.add(Number(item.id));
-            cursor = page.has_more ? page.next_cursor : null;
-            if (page.has_more && (!cursor || cursors.has(cursor))) throw new Error();
-            if (cursor) cursors.add(cursor);
-          } while (cursor);
-          if (!ids.has(row.id) || ids.size !== row.occurrences) throw new Error();
-          return [row.id, Array.from(ids)] as const;
-        })));
-        if (!groupCandidates && decision.ids.some((id) => !currentSelection.current.includes(id))) return false;
+        if (groups.length) {
+          const passwordGroups: Record<string, number[]> = {};
+          const cohortGroups: Record<string, number[]> = {};
+          const resolved = await Promise.all(groups.map(async (row) => {
+            const memberIds = new Set<number>();
+            const cursors = new Set<string>();
+            let cursor: string | null = null;
+            do {
+              const page = await api.reportV2Data(definition.key, memberParams(row, cursor));
+              for (const item of page.items) if (stateOf(asText(item.status)) === row.state) memberIds.add(Number(item.id));
+              cursor = page.has_more ? page.next_cursor : null;
+              if (page.has_more && (!cursor || cursors.has(cursor))) throw new Error("cohort_changed");
+              if (cursor) cursors.add(cursor);
+            } while (cursor);
+            if (!memberIds.has(row.id) || memberIds.size !== row.occurrences) return { row, error: true as const, ids: [] as number[] };
+            return { row, error: false as const, ids: Array.from(memberIds) };
+          }));
+          if (resolved.some((entry) => entry.error)) return t("problems.queue.cohortChanged");
+          for (const entry of resolved) {
+            if (entry.row.guessGroup) passwordGroups[String(entry.row.id)] = entry.ids;
+            else cohortGroups[String(entry.row.id)] = entry.ids;
+          }
+          if (Object.keys(passwordGroups).length) decision.password_guess_groups = passwordGroups;
+          if (Object.keys(cohortGroups).length) decision.cohort_groups = cohortGroups;
+        }
+        if (!groupCandidates && decision.ids.some((id) => !currentSelection.current.includes(id))) return t("problems.queue.cohortChanged");
         await update.mutateAsync(decision);
-        return true;
-      } catch {
-        return false;
+        return null;
+      } catch (err) {
+        if (err instanceof ApiResponseError && (err.status === 409 && err.code === "cohort_changed")) {
+          return t("problems.queue.cohortChanged");
+        }
+        if (err instanceof Error && err.message === "cohort_changed") {
+          return t("problems.queue.cohortChanged");
+        }
+        return t("problems.queue.saveFailedAtomic");
       }
     };
-    openModal({ title: t(`problems.queue.action.${kind}`), bodyOwnsForm: true, body: <DecisionForm kind={kind} choose={choose} ids={ids}
+    openModal({ title: t(`problems.queue.action.${kind}`), bodyOwnsForm: true, body: <DecisionForm kind={kind} choose={choose} ids={ids} count={decisionCount}
       current={ids.length === 1 && ids[0] === active?.id ? active?.assignee : undefined} zone={timeZone} onSave={save}/> });
   };
   const listSearch = new URLSearchParams(route);
@@ -909,7 +949,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
     </form>
   </div>;
   const bulk = startScreen && visibleChecked.length > 0 && <div data-queue-bulk role="group" aria-label={t("problems.queue.bulk")}>
-    <span>{t("problems.queue.selection")} <strong>{visibleChecked.length}</strong></span>
+    <span>{t("problems.queue.selection")} <strong>{formatNumber(selectedProblemCount)}</strong></span>
     <Button onClick={() => decide("state", visibleChecked, "active")}>{t("problems.queue.work")}</Button>
     <Button onClick={() => decide("defer", visibleChecked)}>{t("problems.queue.snooze")}</Button>
     <Button variant="primary" onClick={() => decide("state", visibleChecked, "closed")}>{t("problems.queue.resolve")}</Button>
@@ -943,7 +983,7 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
       </div>
     </form>
     {visibleChecked.length ? <div className="sli-ds-list-toolbar" role="group" aria-label={t("problems.queue.bulk")}>
-      <span>{t("problems.queue.selected", { count: visibleChecked.length })}</span><div className="sli-ds-header__actions">
+      <span>{t("problems.queue.selected", { count: selectedProblemCount })}</span><div className="sli-ds-header__actions">
         <Button onClick={() => decide("state", visibleChecked)}>{t("problems.queue.action.state")}</Button>
         {showAssignment ? <Button onClick={() => decide("assign", visibleChecked)}>{t("problems.queue.action.assign")}</Button> : null}
         <Button onClick={() => decide("defer", visibleChecked)}>{t("problems.queue.action.defer")}</Button>
@@ -1104,9 +1144,9 @@ export function ProblemsQueue({ definition, initialSearch, startScreen: showOver
   </>;
 }
 
-function DecisionForm({ kind, choose, ids, current, zone, onSave }: {
-  kind: "state" | "assign" | "defer"; choose?: State; ids: number[]; current?: string;
-  zone: string; onSave: (input: Decision) => Promise<boolean>;
+function DecisionForm({ kind, choose, ids, count, current, zone, onSave }: {
+  kind: "state" | "assign" | "defer"; choose?: State; ids: number[]; count: number; current?: string;
+  zone: string; onSave: (input: Decision) => Promise<string | null>;
 }) {
   const [state, setState] = useState<State>(kind === "defer" ? "deferred" : choose ?? "active");
   const [saving, setSaving] = useState(false);
@@ -1135,9 +1175,11 @@ function DecisionForm({ kind, choose, ids, current, zone, onSave }: {
       }
     }
     setError(""); setSaving(true);
-    if (!await onSave(payload)) { setError(t("problems.queue.saveFailed")); setSaving(false); }
+    const failure = await onSave(payload);
+    if (failure) { setError(failure); setSaving(false); }
   };
   return <form className="sli-ds-report__views" onSubmit={(event) => void submit(event)}>
+    <p data-decision-count>{t("problems.queue.selection")} <strong>{formatNumber(count)}</strong></p>
     {kind === "state" ? <div className="sli-ds-field">{t("problems.queue.status")}<Select label={t("problems.queue.status")} value={state} onChange={(selectedValue) => setState(stateOf(selectedValue))}
       options={states.map((item) => ({ value: item, label: stateName(item) }))}/></div> : null}
     {kind === "assign" ? responsibles.isError ? <StateView state="error" detail={t("problems.queue.usersFailed")} onRetry={() => void responsibles.refetch()}/>
