@@ -29,7 +29,8 @@ internal static class CertificateTemplateChange
         union all
         select min(event_db_id) filter(where op_type='%%14675') as side_id,
                min(event_db_id) filter(where op_type='%%14674') as main_id,
-               null::text as old_value
+               null::text as old_value,
+               null::text as new_value
         from candidates
         where exists(select 1 from candidates where template_origin is not null)
           and event_id=5136 and op_correlation is not null and op_object_guid is not null and object_field is not null

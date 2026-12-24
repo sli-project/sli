@@ -144,6 +144,12 @@ public static class AdSecurity
             foreach (string k in new[] { "event_db_id", "event_record_id", "event_id" }) row[k] = e[k]?.DeepClone();
             row["domain_id"] = e["domain_id"]?.DeepClone() ?? JsonValue.Create(request.Domain);
             row["event_family"] = family; row["time_created_utc"] = Iso(e.Time("time_created_utc"));
+            if (e.WindowsText("side_member_name") is {} sideMember)
+            {
+                string? existingMember = e.WindowsText("membership_member_name");
+                if (existingMember is null || System.Text.RegularExpressions.Regex.IsMatch(existingMember, @"^S-1-(?:\d+-)*\d+$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    e["membership_member_name"] = sideMember;
+            }
             row["actor"] = Principal(e, "subject_user_sid", "subject_user_name");
             row["member"] = Principal(e, "membership_member_sid", "membership_member_name");
             row["group"] = group ? Principal(e, "target_user_sid", "target_user_name") : Unknown();
@@ -372,7 +378,7 @@ public static class AdSecurity
                 directoryChange["operation"] = row["directory_pair"]?.GetValue<bool>() == true ? "pair"
                     : DomainChangeNames.Operation(fields.Text("OperationType"));
                 if (key is "description" or "display_name" or "user_principal_name" or "version_number"
-                    or "sam_account_name" or "group_type" or "gpo_options" or "user_account_control")
+                    or "sam_account_name" or "group_type" or "gpo_options" or "user_account_control" or "members")
                 {
                     directoryChange["observed_value"] = DomainChangeNames.DisplayText(fields.WindowsText("AttributeValue"));
                     if (row.WindowsText("directory_previous_value") is {} previous)
