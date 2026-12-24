@@ -1,7 +1,10 @@
 using System.Runtime.ExceptionServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Sli.Agent.Core;
 using Sli.Agent.Protocol;
 
@@ -714,9 +717,11 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         var previous = Text(saved,"previous");
         var actual = Text(row,"sacl");
         // Windows can return either an empty or a null SACL after removing the last ACE.
-        // Only the auto-inherited flag may differ. Never normalize a protected ACL or any ACE.
+        // Only the auto-inherited flags may differ. Never normalize a protected ACL or any ACE.
+        static string WithoutAutoInherited(string value) => Regex.Replace(value,
+            @"^S:(?:P|AR|AI)+(?=\(|$|NO_ACCESS_CONTROL)", flags => flags.Value.Contains('P') ? "S:P" : "S:");
         static bool Empty(string value) => value is "" or "S:" or "S:AI" or "S:NO_ACCESS_CONTROL" or "S:AINO_ACCESS_CONTROL";
-        return actual == previous || Empty(previous) && Empty(actual)
+        return WithoutAutoInherited(actual) == WithoutAutoInherited(previous) || Empty(previous) && Empty(actual)
             && row["sacl_protected"]?.GetValue<bool>() == false;
     }
 
@@ -762,12 +767,25 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
 
         var sources = state["restore_sources"] as JsonObject ?? new JsonObject();
         if (state["restore_sources"] is null) state["restore_sources"]=sources;
-        foreach (var pair in ordered)
+        // Only a directory hands entries down, so a file's record is never the model
+        // for objects without a record. A source saved from a file is replaced.
+        foreach (var root in ordered.Select(p => Text(p.Value!,"root"))
+            .Concat(sources.Select(p => p.Key).Where(selected.Contains)).Distinct().ToArray())
         {
-            var saved = pair.Value!;
-            var root = Text(saved,"root");
-            if (!sources.ContainsKey(root) && objects.ContainsKey(pair.Key) && Text(saved,"previous") != Text(saved,"applied"))
-                sources[root]=new JsonObject { ["previous"]=Text(saved,"previous"),["applied"]=Text(saved,"applied") };
+            var records = ordered.Where(p => Text(p.Value!,"root") == root && objects.ContainsKey(p.Key)
+                && Text(p.Value!,"previous") != Text(p.Value!,"applied")).ToArray();
+            var source = sources[root] as JsonObject;
+            if (source is null ? records.Length == 0
+                : AddsContainerInherit(Text(source,"previous"),Text(source,"applied")) != false) continue;
+            var model = records.Where(Root).Concat(records.Where(p =>
+                AddsContainerInherit(Text(p.Value!,"previous"),Text(p.Value!,"applied")) == true))
+                .Select(p => p.Value).FirstOrDefault();
+            var configured = (state["active"] as JsonArray)?.OfType<JsonObject>()
+                .FirstOrDefault(r => Text(r,"path").Equals(root,StringComparison.OrdinalIgnoreCase));
+            if (model is null && configured is null) continue;
+            if (source is null) sources[root]=source=new JsonObject();
+            source["previous"]=model is null ? "S:" : Text(model,"previous");
+            source["applied"]=model is null ? PolicySacl(configured!) : Text(model,"applied");
         }
 
         // Bind acceptance to the identities already in conflict, even when the
@@ -815,6 +833,9 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
                     { objects.Remove(pair.Key); continue; }
                     if (!Root(pair) && Text(saved,"phase") == "conflict"
                         && (accept || sources[Text(saved,"root")]?["accepted"]?[pair.Key]?.ToString() == Text(row,"object_id")))
+                    { objects.Remove(pair.Key); continue; }
+                    // Already back to what it was: nothing is left to write or to accept.
+                    if (!Root(pair) && Text(saved,"phase") == "conflict" && RestoredSacl(row,saved))
                     { objects.Remove(pair.Key); continue; }
                     if (!CanRestore(row,saved))
                     {
@@ -887,6 +908,40 @@ public sealed class FileAuditManager(string directory, IDurableFiles files, IFil
         if (remaining.Length == 0) { state.Remove("restore_cursor"); return "ok"; }
         return retry || remaining.Any(p => Text(p.Value!,"phase") != "conflict")
             ? "restore_incomplete" : "restore_conflict";
+    }
+
+    // Null when the text is not SDDL and nothing can be said about its entries.
+    private static bool? AddsContainerInherit(string previous,string applied)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        try
+        {
+            var before = previous == "" ? null : new RawSecurityDescriptor(previous).SystemAcl;
+            var after = applied == "" ? null : new RawSecurityDescriptor(applied).SystemAcl;
+            var original = new List<GenericAce>();
+            for (int i=0;i<(before?.Count ?? 0);i++) original.Add(before![i]);
+            var adds = false;
+            for (int i=0;i<(after?.Count ?? 0);i++)
+                if (!original.Remove(after![i]))
+                    adds |= after[i].AceType == AceType.SystemAudit && (after[i].AceFlags & AceFlags.ContainerInherit) != 0;
+            return adds;
+        }
+        catch (ArgumentException) { return null; }
+    }
+
+    private static string PolicySacl(JsonObject root)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        var acl = new RawAcl(GenericAcl.AclRevision,0);
+        var specs = FileAuditPolicy.DesiredAces(root);
+        for (int i=0;i<specs.Count;i++)
+        {
+            var spec = specs[i]!;
+            acl.InsertAce(acl.Count,new CommonAce((AceFlags)spec["flags"]!.GetValue<int>(),AceQualifier.SystemAudit,
+                spec["mask"]!.GetValue<int>(),new SecurityIdentifier(Text(spec,"sid")),false,null));
+        }
+        return new RawSecurityDescriptor(ControlFlags.SystemAclPresent | ControlFlags.SelfRelative,null,null,acl,null)
+            .GetSddlForm(AccessControlSections.Audit);
     }
 
     public static string Uuid5(string text)
