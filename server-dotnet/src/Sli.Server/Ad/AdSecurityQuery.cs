@@ -326,6 +326,7 @@ internal sealed class AdSecurityQuery
                     min(btrim(operation_values->>'AttributeValue',{attributeWhitespace})) filter(where op_type='%%14674') as new_value
                 from candidates
                 where event_id=5136 and op_correlation is not null and op_object_guid is not null and object_field is not null
+                  and object_field <> 'member'
                 group by domain_id,server_id,op_correlation,op_object_guid,object_field
                 having count(*)=2 and bool_and(matches_filter is true and template_marker is null and initiator_key is not null)
                     and count(distinct initiator_key)=1
@@ -499,7 +500,7 @@ internal sealed class AdSecurityQuery
             ), noop_directory_pairs as materialized (
                 select side_id, main_id from directory_pairs
                 where old_value is not null and new_value is not null
-                  and lower(btrim(old_value)) = lower(btrim(new_value))
+                  and btrim(old_value) = btrim(new_value)
             ), directory_sam_pairs as materialized ({directorySamPairs}
             ), membership_groups as materialized ({membershipGroups}
             ), membership_pairs as materialized (
