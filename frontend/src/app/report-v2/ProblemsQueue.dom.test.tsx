@@ -919,7 +919,9 @@ it("T79 return: ignores review_hint_text/is_own_text in quick view, preserves po
   expect(within(card).getByRole("button", { name: "К списку" })).toBeTruthy();
   expect(within(card).queryByRole("button", { name: "Закрыть карточку" })).toBeNull();
   expect(within(card).queryByText("Своё ли это")).toBeNull();
-  expect(card.querySelectorAll("dt")).toHaveLength(0);
+  expect(within(card).queryByText(t("problems.queue.first"), { selector: "dt" })).toBeNull();
+  expect(within(card).queryByText(t("problems.queue.latest"), { selector: "dt" })).toBeNull();
+  expect(within(card).queryByText(t("problems.queue.observations"), { selector: "dt" })).toBeNull();
   expect([...card.querySelectorAll("ol li")].map((li) => li.textContent?.trim()))
     .toEqual(["Проверьте порт 443.", "Закройте доступ."]);
   const eventsTable = await within(card).findByRole("table", { name: "События" });
@@ -927,6 +929,63 @@ it("T79 return: ignores review_hint_text/is_own_text in quick view, preserves po
   expect(headers).toContain("Источник");
   expect(headers).not.toContain("Откуда");
   expect(within(card).getByRole("link", { name: "Все в Журнале →" })).toBeTruthy();
+});
+
+it("T79 return (round 4): keeps missing attack accounts, addresses and counts on full page with generic text, omits when already named", async () => {
+  setLocale("ru");
+  const multiAttack = {
+    ...problem, id: 796, rule_code: "semantic.qw.password-spray",
+    title_text: "Подбор паролей",
+    what_happened: "С нескольких адресов пытались войти в разные учётные записи.",
+    queue_attack: {
+      accounts: ["alice", "bob"], account_count: 2,
+      addresses: ["203.0.113.5", "198.51.100.12", "192.0.2.99"], address_count: 3,
+      address_counts: [
+        { address: "203.0.113.5", count: 40 },
+        { address: "198.51.100.12", count: 15 },
+        { address: "192.0.2.99", count: 9 },
+      ],
+      event_count: 64,
+    },
+    presentation_messages: {
+      what_happened: { code: "security.problems.presentation.spray_threshold_what", rendered: true },
+    },
+  };
+  const namedSingle = {
+    ...problem, id: 797, rule_code: "semantic.qw.password-brute-force",
+    title_text: "Подбор пароля",
+    what_happened: "С адреса 203.0.113.5 пытались войти под alice: 64 попытки.",
+    queue_attack: {
+      accounts: ["alice"], account_count: 1,
+      addresses: ["203.0.113.5"], address_count: 1,
+      event_count: 64,
+    },
+    presentation_messages: {},
+  };
+  vi.spyOn(api, "reportV2Detail").mockResolvedValue(page([evidence]));
+  vi.spyOn(api, "reportV2Data").mockImplementation(async (_, params) =>
+    params.get("id") === "797" ? page([namedSingle]) : page([multiAttack]));
+
+  const c1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const { unmount } = render(<QueryClientProvider client={c1}><OverlayProvider>
+    <ProblemsQueue definition={definition} initialSearch="id=796"/>
+  </OverlayProvider></QueryClientProvider>);
+  const multiCard = (await screen.findByText(multiAttack.what_happened)).closest<HTMLElement>("[data-problem-card]")!;
+  expect(within(multiCard).getByText(t("problems.queue.accounts"), { selector: "dt" }).nextElementSibling?.textContent).toBe("alice, bob");
+  expect(within(multiCard).getByText(t("problems.queue.sourceCount", { address: "203.0.113.5", count: "40" }))).toBeTruthy();
+  expect(within(multiCard).getByText(t("problems.queue.sourceCount", { address: "198.51.100.12", count: "15" }))).toBeTruthy();
+  expect(within(multiCard).getByText(t("problems.queue.sourceCount", { address: "192.0.2.99", count: "9" }))).toBeTruthy();
+  expect(within(multiCard).queryByText(t("problems.queue.first"), { selector: "dt" })).toBeNull();
+  expect(within(multiCard).queryByText(t("problems.queue.latest"), { selector: "dt" })).toBeNull();
+  expect(within(multiCard).queryByText(t("problems.queue.observations"), { selector: "dt" })).toBeNull();
+  unmount();
+
+  const c2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={c2}><OverlayProvider>
+    <ProblemsQueue definition={definition} initialSearch="id=797"/>
+  </OverlayProvider></QueryClientProvider>);
+  const singleCard = (await screen.findByText(namedSingle.what_happened)).closest<HTMLElement>("[data-problem-card]")!;
+  expect(singleCard.querySelectorAll("dt")).toHaveLength(0);
 });
 
 it("T79+T78: decides collapsed ×4 cohort from new full-page ProblemPanel with group=1", async () => {

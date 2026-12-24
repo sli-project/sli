@@ -342,8 +342,9 @@ it.each(["en", "ru"] as const)("shows problem facts and expandable Windows event
     first_seen_utc: "2026-11-26T03:00:00Z", last_seen_utc: "2026-11-26T03:09:00Z", evidence_total: 1,
     queue_attack: { accounts: ["Tatiana", "backup", "Victoria", "admins", unreadableAccount],
       account_count: 6, addresses: ["203.0.113.5"], event_count: 64 },
-    next_text: "Check the affected accounts.",
+    what_happened: "Failed sign-ins were recorded.", next_text: "Check the affected accounts.",
     presentation_messages: {
+      what_happened: { code: "security.problems.presentation.spray_threshold_what", rendered: true, text: "Failed sign-ins were recorded." },
       next_text: { code: "security.problems.presentation.password_next", rendered: true, text: "Check the affected accounts." },
     },
     status_history: [{ id: 1, changed_by: "semantic-worker", new_status: "new", note: "created from enabled semantic scenario" }],
@@ -367,9 +368,9 @@ it.each(["en", "ru"] as const)("shows problem facts and expandable Windows event
   const detail = within(heading.closest("section")!);
   const accounts = detail.getByText(t("problems.queue.accounts"), { selector: "dt" }).nextElementSibling;
   expect(accounts?.textContent).toBe(`Tatiana, backup, Victoria, admins, ${unreadableAccount} ${locale === "en" ? "and 1 more" : "и ещё 1"}`);
-  expect(detail.getByText("203.0.113.5", { selector: "div" })).toBeTruthy();
-  expect(detail.getByText(t("problems.queue.first"), { selector: "dt" }).nextElementSibling?.textContent).toContain("10:00:00");
-  expect(detail.getByText(t("problems.queue.latest"), { selector: "dt" }).nextElementSibling?.textContent).toContain("10:09:00");
+  expect(detail.getByRole("heading", { level: 1 }).textContent).toContain("203.0.113.5");
+  expect(detail.queryByText(t("problems.queue.first"), { selector: "dt" })).toBeNull();
+  expect(detail.queryByText(t("problems.queue.latest"), { selector: "dt" })).toBeNull();
   const journal = await detail.findByRole("link", { name: t("problems.drawer.journal") });
   expect(journal.getAttribute("href")).toBe("/app/report/events.journal?finding=1700&hide_open_problem_evidence=off");
   const events = within(await detail.findByRole("table", { name: t("problems.card.events") }));

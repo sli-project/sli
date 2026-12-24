@@ -1439,6 +1439,32 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
     </details>}
   </>;
   const description = row.description && row.description !== row.title ? formatDescription(row.description, zone) : "";
+  const mentioned = `${description}\n${row.cardTitle}`.toLowerCase();
+  const hasUnmentioned = (values: string[]) => values.some((value) => value && !mentioned.includes(value.toLowerCase()));
+  const showAccountsOrObject = !description || (row.isAttack
+    ? hasUnmentioned(row.accounts) || (row.accountCount != null && row.accountCount > row.accounts.length)
+    : hasUnmentioned(row.objects));
+  const showSourcesOrActor = !description || (row.isAttack
+    ? hasUnmentioned(row.actors)
+      || (row.addressCount != null && row.addressCount > row.actors.length)
+      || row.actors.some((address) => {
+        const count = row.sourceCounts.get(address);
+        return count != null && !mentioned.includes(formatNumber(count).toLowerCase());
+      })
+    : hasUnmentioned(row.actors));
+  const showRelated = row.related.length > 0 && (!description || hasUnmentioned(row.related));
+  const facts = [
+    ...(showAccountsOrObject ? [{ label: t(row.isAttack ? "problems.queue.accounts" : "problems.queue.object"),
+      value: row.isAttack ? cardValues(row, row.accounts, row.accountCount) : cardValues(row, row.objects) }] : []),
+    ...(showSourcesOrActor ? [{ label: t(row.isAttack ? "problems.queue.sources" : "problems.queue.actor"),
+      value: row.isAttack && (row.actors.length > 0 || row.addressCount != null) ? attackSources : cardValues(row, row.actors) }] : []),
+    ...(showRelated ? [{ label: t("problems.queue.source"), value: cardValues(row, row.related) }] : []),
+    ...(!description ? [
+      { label: t("problems.queue.first"), value: first },
+      { label: t("problems.queue.latest"), value: last },
+      ...(observations ? [{ label: t("problems.queue.observations"), value: observations }] : []),
+    ] : []),
+  ];
   const hasWhat = Boolean(description || row.isAttack || row.objects.length || row.actors.length || row.related.length);
   const actions = [
     ["active", t("problems.drawer.take")],
@@ -1469,16 +1495,7 @@ function ProblemPanel({ row, detailError, retryDetails, domain, zone, openEntity
       <div className="sli-problem-card__box">
         {hasWhat && <section className="sli-problem-card__section"><h3>{t("problems.card.what")}</h3>
           {description && <p>{description}</p>}
-          {!description && <FactList facts={[
-            { label: t(row.isAttack ? "problems.queue.accounts" : "problems.queue.object"),
-              value: row.isAttack ? cardValues(row, row.accounts, row.accountCount) : cardValues(row, row.objects) },
-            { label: t(row.isAttack ? "problems.queue.sources" : "problems.queue.actor"),
-              value: row.isAttack && (row.actors.length > 0 || row.addressCount != null) ? attackSources : cardValues(row, row.actors) },
-            ...(row.related.length ? [{ label: t("problems.queue.source"), value: cardValues(row, row.related) }] : []),
-            { label: t("problems.queue.first"), value: first },
-            { label: t("problems.queue.latest"), value: last },
-            ...(observations ? [{ label: t("problems.queue.observations"), value: observations }] : []),
-          ]}/>}
+          {facts.length > 0 && <FactList facts={facts}/>}
           {canHistory && row.originalIdentities && <details>
             <summary>{t("events.card.tabRaw")}</summary>
             <div>{row.originalIdentities}</div>
