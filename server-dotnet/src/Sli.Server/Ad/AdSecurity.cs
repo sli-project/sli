@@ -267,7 +267,7 @@ public static class AdSecurity
     public static string Csv(JsonObject payload, string? timezone = null, bool english = false)
     {
         var output = new StringBuilder(); var items = payload["items"]!.AsArray(); bool more = payload["has_more"]!.GetValue<bool>();
-        bool incomplete = more || payload.Text("state") != "available" || items.Any(i => i!["evidence"]!.Text("state") != "complete");
+        bool incomplete = more || payload.Text("state") is not ("available" or "empty") || items.Any(i => i!["evidence"]!.Text("state") != "complete");
         string yes = english ? "Yes" : "Да";
         string no = english ? "No" : "Нет";
         var ops = english ? CsvOperationsEn : CsvOperationsRu;

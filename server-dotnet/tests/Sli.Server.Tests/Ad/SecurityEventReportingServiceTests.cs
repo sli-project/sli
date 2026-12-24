@@ -190,7 +190,7 @@ public sealed partial class SecurityEventReportingTests
         using var response = await client.GetAsync(url,Ct); Assert.Equal(HttpStatusCode.OK,response.StatusCode);
         var request = Assert.Single(store.Reads); Assert.Equal(period,request.Period); Assert.Equal(export ? 500 : 200,request.Limit); Assert.Equal(export,request.Export); Assert.Equal(export ? null : cursor,request.Cursor);
         Assert.True(JsonNode.DeepEquals(filters,request.Filters));
-        if(export) { Assert.Equal("text/csv",response.Content.Headers.ContentType!.MediaType); Assert.Equal("false",response.Headers.GetValues("X-Sli-Export-Truncated").Single()); Assert.Equal("1",response.Headers.GetValues("X-Sli-Export-Rows").Single()); Assert.Equal("attachment; filename=\"sli-security-events-complete-1-rows.csv\"",response.Content.Headers.ContentDisposition!.ToString()); Assert.EndsWith(";Да\r\n",await response.Content.ReadAsStringAsync(Ct)); }
+        if(export) { Assert.Equal("text/csv",response.Content.Headers.ContentType!.MediaType); Assert.Equal("true",response.Headers.GetValues("X-Sli-Export-Truncated").Single()); Assert.Equal("1",response.Headers.GetValues("X-Sli-Export-Rows").Single()); Assert.Equal("attachment; filename=\"sli-security-events-INCOMPLETE-first-1-rows.csv\"",response.Content.Headers.ContentDisposition!.ToString()); Assert.EndsWith(";Да\r\n",await response.Content.ReadAsStringAsync(Ct)); }
     }
 
     [Fact]
@@ -208,11 +208,47 @@ public sealed partial class SecurityEventReportingTests
         var payload = Compose(Event(77,4728)); payload["has_more"] = more; payload["items"]![0]!["evidence"]!["state"] = "hidden";
         var store = new Store { Payload = payload }; using var host = await Host(store); using var client = host.GetTestClient();
         using var response = await client.GetAsync("/api/v1/reports/ad.state/security-events.csv?domain_id=7&time_from=2026-09-01T10:00:00Z&time_to=2026-09-01T11:00:00Z",Ct);
-        Assert.Equal(HttpStatusCode.OK,response.StatusCode); Assert.Equal(more ? "true" : "false",response.Headers.GetValues("X-Sli-Export-Truncated").Single());
+        Assert.Equal(HttpStatusCode.OK,response.StatusCode); Assert.Equal("true",response.Headers.GetValues("X-Sli-Export-Truncated").Single());
         Assert.Equal("1",response.Headers.GetValues("X-Sli-Export-Rows").Single());
-        Assert.Contains(more ? "INCOMPLETE-first-1-rows.csv" : "complete-1-rows.csv",response.Content.Headers.ContentDisposition!.ToString());
+        Assert.Contains("INCOMPLETE-first-1-rows.csv",response.Content.Headers.ContentDisposition!.ToString());
         string body = await response.Content.ReadAsStringAsync(Ct); Assert.Contains("Полнота данных",body); Assert.Contains("hidden",body); Assert.EndsWith(";Да\r\n",body);
         Assert.Single(store.Reads);
+    }
+
+    [Fact]
+    public async Task Http_csv_uses_english_headers_and_marks_partial_empty_payload_incomplete()
+    {
+        var payload = Compose();
+        payload["state"] = "partial";
+        payload["has_more"] = false;
+        var store = new Store { Payload = payload };
+        using var host = await Host(store);
+        using var client = host.GetTestClient();
+        client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en");
+        using var response = await client.GetAsync("/api/v1/reports/ad.state/security-events.csv?domain_id=7&time_from=2026-09-01T10:00:00Z&time_to=2026-09-01T11:00:00Z", Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("true", response.Headers.GetValues("X-Sli-Export-Truncated").Single());
+        Assert.Equal("0", response.Headers.GetValues("X-Sli-Export-Rows").Single());
+        Assert.Contains("INCOMPLETE-first-0-rows.csv", response.Content.Headers.ContentDisposition!.ToString());
+        string body = await response.Content.ReadAsStringAsync(Ct);
+        Assert.StartsWith("Event ID;Code;Category;", body);
+        Assert.Contains("Partial", body);
+        Assert.EndsWith(";Yes\r\n", body);
+    }
+
+    [Fact]
+    public async Task Builtin_export_keeps_observed_empty_window_complete_and_not_labeled_uncollected()
+    {
+        var payload = Compose();
+        payload["state"] = "empty";
+        payload["has_more"] = false;
+        var store = new Store { Payload = payload };
+        var export = new BuiltinReportExports(null!, null!, store, null!);
+        var result = await export.ExportAsync(Context(Access([7])) with { Action = "export", Language = "ru" }, Ct);
+        Assert.Equal(0, result.Rows);
+        Assert.False(result.Truncated);
+        Assert.DoesNotContain("Не собрано", result.Body);
+        Assert.DoesNotContain("Неполная выгрузка", result.Body.Split("\r\n", 2)[1]);
     }
 
     [Theory]

@@ -75,7 +75,7 @@ public sealed partial class BuiltinReportExports(ReportRunner runner, IAccessFac
             }
             if (domains.Count == 0) throw new ReportRequestException("report_export_not_authorized", 403);
         }
-        var rows = new List<JsonObject>(); bool more = false; var coverage = new JsonObject(); bool available = false, limited = false, authorized = false;
+        var rows = new List<JsonObject>(); bool more = false; var coverage = new JsonObject(); bool available = false, empty = false, uncollected = false, limited = false, authorized = false;
         foreach (long id in domains) {
             var raw = await security.ReadAsync(new("security", false, true, id, period, 500, filters, null)
                 { SecurityAccess = c.Access }, false, ct);
@@ -91,7 +91,11 @@ public sealed partial class BuiltinReportExports(ReportRunner runner, IAccessFac
                 more = true;
                 rows = rows.OrderByDescending(r => r["time_created_utc"]!.ToString(), StringComparer.Ordinal).ThenByDescending(r => long.Parse(r["event_db_id"]!.ToString(), CultureInfo.InvariantCulture)).Take(500).ToList();
             }
-            more |= raw["has_more"]?.GetValue<bool>() == true; available |= raw["state"]?.ToString() == "available";
+            more |= raw["has_more"]?.GetValue<bool>() == true;
+            string? rawState = raw["state"]?.ToString();
+            available |= rawState == "available";
+            empty |= rawState == "empty";
+            uncollected |= rawState is not ("available" or "empty");
             limited |= raw["collection_coverage"]?["scope_limited"]?.GetValue<bool>() == true;
             if (raw["category_coverage"] is JsonObject categories) foreach (var (family, state) in categories) {
                 int Rank(JsonNode? value) => value?["state"]?.ToString() switch { "processing_unfinished" => 3, "retained_match_present" => 2, "no_retained_match" => 1, _ => 0 };
@@ -101,10 +105,11 @@ public sealed partial class BuiltinReportExports(ReportRunner runner, IAccessFac
         if (!authorized) throw new ReportRequestException("report_export_not_authorized", 403);
         var page = rows.OrderByDescending(r => r["time_created_utc"]!.ToString(), StringComparer.Ordinal).ThenByDescending(r => long.Parse(r["event_db_id"]!.ToString(), CultureInfo.InvariantCulture)).Take(500).ToArray();
         more |= rows.Count > 500;
-        bool incomplete = more || limited || !available;
+        bool observedEmpty = !available && empty && !uncollected && !limited && !more;
+        bool incomplete = more || limited || (!available && !observedEmpty);
         bool english = Domains.DomainHttp.SelectEnglish(c.Language);
         var payload = new JsonObject { ["items"] = new JsonArray(page.Select(r => (JsonNode)r).ToArray()), ["has_more"] = more,
-            ["state"] = limited ? "partial" : available ? "available" : "not_collected", ["category_coverage"] = coverage };
+            ["state"] = limited ? "partial" : available ? "available" : observedEmpty ? "empty" : "not_collected", ["category_coverage"] = coverage };
         return new(AdSecurity.Csv(payload, c.Paging.Timezone, english), page.Length, incomplete);
     }
 }
