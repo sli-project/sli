@@ -388,14 +388,61 @@ public sealed class NativeFileAuditApi : IFileAuditApi
         public IEnumerable<string> Children() => ChildNames(_path);
         public bool InheritedFrom(string previous,string applied)
         {
-            static CommonAce[] Aces(string s) { var a=string.IsNullOrEmpty(s) ? null : new RawSecurityDescriptor(s).SystemAcl; return a is null ? [] : Enumerable.Range(0,a.Count).Select(i => a[i]).OfType<CommonAce>().ToArray(); }
-            static string Key(CommonAce a) => $"{a.AceType}:{a.AceFlags}:{a.AccessMask}:{a.SecurityIdentifier.Value}";
-            var prior=Aces(previous).GroupBy(Key).ToDictionary(g => g.Key,g => g.Count());
-            var added=new List<CommonAce>(); foreach (var a in Aces(applied)) { var key=Key(a); if (prior.GetValueOrDefault(key)>0) prior[key]--; else added.Add(a); }
-            return Aces(Describe()["sacl"]!.ToString()).Any(a => a.AceType == AceType.SystemAudit && (a.AceFlags&AceFlags.Inherited) != 0 && added.Any(b => ((int)b.AceFlags&3) != 0 && ((int)a.AceFlags&192) == ((int)b.AceFlags&192) && a.AccessMask == b.AccessMask && a.SecurityIdentifier.Equals(b.SecurityIdentifier)));
+            var current = Describe()["sacl"]!.ToString();
+            return WithoutInherited(current,previous,applied) != current;
+        }
+        public string WithoutInherited(string current,string previous,string applied)
+        {
+            if (string.IsNullOrEmpty(current) || !current.Contains("ID",StringComparison.Ordinal)) return current;
+            return RemoveInherited(current,previous,applied,ExpectedSacl(current),
+                Describe()["object_type"]!.ToString() == "directory");
         }
         public void Dispose() => _pin.Dispose();
     }
+    // ExpectedSacl can also recalculate unrelated inheritance. Only subtract
+    // exact inherited copies of audit ACEs added by the journaled operation.
+    internal static string RemoveInherited(string current,string previous,string applied,string expected,bool directory)
+    {
+        static List<GenericAce> Entries(string value) =>
+            string.IsNullOrEmpty(value) || new RawSecurityDescriptor(value).SystemAcl is not { } acl
+                ? [] : acl.Cast<GenericAce>().ToList();
+
+        var original = Entries(previous);
+        var added = Entries(applied).Where(ace => !original.Remove(ace)).OfType<CommonAce>()
+            .Where(ace => ace.AceType == AceType.SystemAudit && !ace.IsCallback).ToList();
+        var retained = Entries(expected);
+        var descriptor = new RawSecurityDescriptor(current);
+        var acl = descriptor.SystemAcl;
+        if (acl is null) return current;
+        var changed = false;
+        for (int i=acl.Count-1;i>=0;i--)
+        {
+            if (acl[i] is not CommonAce ace || ace.AceType != AceType.SystemAudit || !ace.IsInherited
+                || ace.IsCallback || retained.Remove(ace)) continue;
+            var match = added.FindIndex(source =>
+            {
+                var flags = source.AceFlags;
+                if (directory && (flags & AceFlags.ContainerInherit) == 0)
+                {
+                    if ((flags & AceFlags.ObjectInherit) == 0) return false;
+                    flags |= AceFlags.InheritOnly;
+                }
+                if (!directory)
+                {
+                    if ((flags & AceFlags.ContainerInherit) != 0 && (flags & AceFlags.ObjectInherit) == 0) return false;
+                    flags &= ~(AceFlags.ContainerInherit | AceFlags.ObjectInherit | AceFlags.InheritOnly);
+                }
+                return ace.AceFlags == (flags | AceFlags.Inherited) && ace.AccessMask == source.AccessMask
+                    && ace.SecurityIdentifier.Equals(source.SecurityIdentifier);
+            });
+            if (match < 0) continue;
+            added.RemoveAt(match);
+            acl.RemoveAce(i);
+            changed = true;
+        }
+        return changed ? Format(Binary(descriptor),8) : current;
+    }
+
     private static byte[] Binary(RawSecurityDescriptor sd) { var bytes=new byte[sd.BinaryLength]; sd.GetBinaryForm(bytes,0); return bytes; }
     private static string Format(byte[] sd,uint parts)
     {
