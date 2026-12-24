@@ -88,7 +88,7 @@ internal static class GpoPolicyCard
         bool historyRequested = request.Tab == "changes";
         var linkPaths = historyRequested ? null : GpoEffectiveAccess.LinkedScopes(snapshot, policyId: policyId);
         var winningOrders = linkPaths is null ? null : GpoEffectiveAccess.WinningOrders(snapshot,
-            linkPaths.Rows("items").Select(GpoEffectiveAccess.TargetScopeId).Where(id => id.Length > 0).ToHashSet(StringComparer.Ordinal));
+            linkPaths.Rows("items").Where(row => !row.True("inherited")).Select(GpoEffectiveAccess.TargetScopeId).Where(id => id.Length > 0).ToHashSet(StringComparer.Ordinal));
         var links = linkPaths is null ? new JsonArray() : Links(linkPaths, rawLinks, policy, winningOrders!);
         var data = historyRequested ? new JsonObject() : new JsonObject
         {

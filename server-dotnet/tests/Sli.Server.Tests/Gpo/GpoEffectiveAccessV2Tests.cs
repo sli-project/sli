@@ -269,4 +269,64 @@ public sealed class GpoEffectiveAccessV2Tests
         Assert.True(disabledRow.ContainsKey("winning_order"));
         Assert.Null(disabledRow["winning_order"]);
     }
+
+    [Fact]
+    public async Task Policy_card_for_large_domain_only_evaluates_direct_scope_and_keeps_inherited_null()
+    {
+        const int linkCount=500,childCount=2000;
+        var gpos=new JsonArray(Enumerable.Range(1,linkCount).Select(i=>(JsonNode)GpoNode($"gpo-{i}")).ToArray());
+        var scopes=new JsonArray(ScopeNode("dom","example.test","domain","DC=example,DC=test"));
+        for(int i=1;i<=childCount;i++)
+            scopes.Add(ScopeNode($"ou-{i}",$"OU-{i}","ou",$"OU=OU-{i},DC=example,DC=test"));
+        var links=new JsonArray(Enumerable.Range(1,linkCount).Select(i=>(JsonNode)LinkNode($"l-{i}",$"gpo-{i}","dom",i)).ToArray());
+        var snapshot=WinningOrderSnapshot(gpos,scopes,links);
+
+        var store=new Store();
+        var pair=new JsonObject { ["domain_id"]=7,["snapshot_id"]="10000000-0000-0000-0000-000000000001" };
+        var card=await GpoPolicyCard.QueryAsync(store,pair,snapshot,"gpo-1",Request("links"),TestContext.Current.CancellationToken);
+        var cardLinks=card["collections"].Rows("links").ToArray();
+        var direct=Assert.Single(cardLinks,row=>!row.True("inherited"));
+        Assert.Equal("example.test",direct.Text("scope_name"));
+        Assert.Equal(1,direct.Number("order"));
+        Assert.Equal(linkCount,direct.Number("winning_order"));
+
+        var inherited=cardLinks.Where(row=>row.True("inherited")).ToArray();
+        Assert.NotEmpty(inherited);
+        Assert.All(inherited,row=>
+        {
+            Assert.True(row.ContainsKey("winning_order"));
+            Assert.Null(row["winning_order"]);
+        });
+    }
+
+    [Fact]
+    public async Task Policy_card_sets_winning_order_on_direct_row_and_null_on_inherited_rows()
+    {
+        var snapshot=WinningOrderSnapshot(
+            new JsonArray(GpoNode("first-dom"),GpoNode("second-dom")),
+            new JsonArray(
+                ScopeNode("dom","example.test","domain","DC=example,DC=test"),
+                ScopeNode("parent","Parent","ou","OU=Parent,DC=example,DC=test"),
+                ScopeNode("child","Child","ou","OU=Child,OU=Parent,DC=example,DC=test")),
+            new JsonArray(
+                LinkNode("l-first","first-dom","dom",1),
+                LinkNode("l-second","second-dom","dom",2)));
+
+        var store=new Store();
+        var pair=new JsonObject { ["domain_id"]=7,["snapshot_id"]="10000000-0000-0000-0000-000000000001" };
+        var card=await GpoPolicyCard.QueryAsync(store,pair,snapshot,"first-dom",Request("links"),TestContext.Current.CancellationToken);
+        var cardLinks=card["collections"].Rows("links").ToArray();
+
+        var direct=Assert.Single(cardLinks,row=>!row.True("inherited"));
+        Assert.Equal("example.test",direct.Text("scope_name"));
+        Assert.Equal(2,direct.Number("winning_order"));
+
+        var inherited=cardLinks.Where(row=>row.True("inherited")).ToArray();
+        Assert.Equal(2,inherited.Length);
+        Assert.All(inherited,row=>
+        {
+            Assert.True(row.ContainsKey("winning_order"));
+            Assert.Null(row["winning_order"]);
+        });
+    }
 }
