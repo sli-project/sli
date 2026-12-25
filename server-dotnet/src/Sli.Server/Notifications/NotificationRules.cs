@@ -16,6 +16,16 @@ public sealed partial class NotificationAdministrationRepository
     private static NotificationException InvalidRule() => new("invalid_notification_rule");
     private static NotificationException RuleConflict() => new("notification_rule_conflict", 409);
 
+    // Two legacy kinds come only from policies that new installations do not have.
+    // Saved rules and templates are still validated against the whole catalog.
+    private static Task<JsonArray> OfferedKinds(NpgsqlConnection db, CancellationToken ct) => Rows(db, null, """
+        select k.kind,k.category from notification_kinds681 k
+        where k.kind not in ('security.privileged_group_member_added','security.scheduled_task_created')
+           or exists(select 1 from public.semantic_risk_policies p
+                     where p.definition_json->>'scenario_kind'=k.kind and p.lifecycle_status<>'deprecated')
+        order by k.category,k.kind
+        """, ct);
+
     private static void ValidateRule(JsonObject rule, JsonArray catalog)
     {
         foreach (string field in new[] { "kinds", "categories", "subtypes", "domains", "objects" })
@@ -125,7 +135,7 @@ public sealed partial class NotificationAdministrationRepository
                     item.Remove("smtp_failure_at");
                 }
             }
-            return new JsonObject { ["items"] = rules, ["catalog"] = catalog,
+            return new JsonObject { ["items"] = rules, ["catalog"] = await OfferedKinds(db, ct),
                 ["subtypes"] = new JsonArray(FailureKinds.Select(x => (JsonNode?)x).ToArray()) };
         }
         if (action == "reorder")

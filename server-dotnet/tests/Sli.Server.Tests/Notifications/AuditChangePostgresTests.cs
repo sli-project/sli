@@ -262,7 +262,15 @@ public sealed class AuditChangePostgresTests
     [InlineData(false)]
     [InlineData(true, true)]
     [InlineData(true, false, true)]
-    public async Task Mixed_flags_still_disable_and_a_separate_enable_is_not_hidden(bool canonicalFirst, bool reset = false, bool rollback = false)
+    [InlineData(true, false, false, "sending")]
+    [InlineData(true, false, false, "accepted")]
+    [InlineData(true, false, false, "delivery_unknown")]
+    [InlineData(true, false, false, "retry")]
+    [InlineData(true, false, false, "deferred")]
+    [InlineData(true, false, false, "digest")]
+    [InlineData(false, false, false, "digest")]
+    public async Task Mixed_flags_still_disable_and_a_separate_enable_is_not_hidden(bool canonicalFirst, bool reset = false, bool rollback = false,
+        string canonicalState = "pending")
     {
         var ct = TestContext.Current.CancellationToken;
         using var environment = new SemanticProducerPostgresTests.Admission();
@@ -276,29 +284,7 @@ public sealed class AuditChangePostgresTests
         var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         var at = now.AddMinutes(-2);
         // Clean fixtures do not seed the legacy policy present on upgraded installations.
-        var definition = JsonNode.Parse("""
-            {"type":"scenario_policy","source_selector":{"action_kind":"audit.policy.changed"},
-             "scenario_kind":"security.audit_controls_changed","result_class":"security_incident",
-             "strict_roles":["source_host","actor"],"merge_window_seconds":300,
-             "title":"Audit policy was changed","explanation":"Exact named EventData from Event 4719 was observed",
-             "required_controls":[],"expected_evidence_count":1,"allowed_lateness_seconds":60,
-             "risk":{"class":"high","display_points":75,"hard_critical":false,"rationale":"Audit change","raw_score":"75"}}
-            """)!.AsObject();
-        await using (var insert = new NpgsqlCommand("""
-            insert into semantic_risk_policies(policy_id,policy_version,source_kind,lifecycle_status,definition_json,definition_sha256)
-            values('l1-audit-policy-changed',2,'canonical_action','draft',@doc::jsonb,@hash);
-            insert into semantic_risk_policy_subscriptions(policy_id,policy_version,source_kind,selector_value,definition_sha256)
-            select policy_id,policy_version,source_kind,'audit.policy.changed',definition_sha256 from semantic_risk_policies
-            where policy_id='l1-audit-policy-changed' and policy_version=2;
-            update semantic_risk_policies set lifecycle_status='shadow' where policy_id='l1-audit-policy-changed' and policy_version=2;
-            insert into semantic_policy_admission(policy_id,policy_version,enabled,updated_by)
-            values('l1-audit-policy-changed',2,true,'fixture');
-            """, owner))
-        {
-            insert.Parameters.AddWithValue("doc", definition.ToJsonString());
-            insert.Parameters.AddWithValue("hash", Convert.FromHexString(SemanticJson.Hash(definition)));
-            await insert.ExecuteNonQueryAsync(ct);
-        }
+        await CanonicalProblemNotificationPostgresTests.PolicyAsync(owner, "l1-audit-policy-changed", ct);
         if (rollback)
         {
             await fixture.RollbackAfterAsync(722, ct);
@@ -337,10 +323,24 @@ public sealed class AuditChangePostgresTests
                     : i == 0 ? enabledAt : at.AddSeconds(i));
             await ShortEventAdmissionPostgresTests.WriteAsync(fixture, input, ct);
         }
-        await PostCollectionPostgres.Sql(owner, """
-            insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
-            values(gen_random_uuid(),1,1,'telegram',true)
-            """, ct);
+        if (canonicalState != "digest")
+            await PostCollectionPostgres.Sql(owner, """
+                insert into notification_subscriptions(id,owner_user_id,recipient_user_id,channel,enabled)
+                values(gen_random_uuid(),1,1,'telegram',true)
+                """, ct);
+        else
+        {
+            // Today is a day off, so the rule for the weakening waits for the morning digest.
+            await PostCollectionPostgres.Sql(owner, $$"""
+                insert into platform_settings(key,value,updated_by) values('security.working_time',
+                    '{"timezone":"UTC","weekdays":[0,1,2,3,4,5,6],"start":"00:00","end":"23:59","excluded_dates":["{{now.UtcDateTime:yyyy-MM-dd}}"],"exceptions":[]}','test')
+                """, ct);
+            await CanonicalProblemNotificationPostgresTests.Rules(fixture, "",
+                CanonicalProblemNotificationPostgresTests.Rule("Now", "telegram", "security.audit_controls_changed"));
+            var morning = CanonicalProblemNotificationPostgresTests.Rule("Morning", "telegram", "qw.audit-disabled");
+            morning["schedule"] = "working_hours";
+            await CanonicalProblemNotificationPostgresTests.Rules(fixture, "", morning);
+        }
         await using var runtime = PasswordProducerRuntime.Create(
             key => key == "ADLOG_SEMANTIC_WORKER_DSN" ? fixture.Dsn("sli_semantic_login") : null,
             _ => throw new InvalidOperationException());
@@ -354,6 +354,19 @@ public sealed class AuditChangePostgresTests
             Assert.Equal(0, (await production.ProcessRisk(worker, ct)).Number("failed"));
         }
         if (canonicalFirst) await Canonical();
+        if (canonicalState == "deferred")
+            await PostCollectionPostgres.Sql(owner, """
+                with moved as (delete from notification_outbox where state='pending' returning *)
+                insert into notification_deferred560(id,object_kind,object_id,recipient_user_id,channel,change_key,created_at,row_json)
+                select id,object_kind,object_id,recipient_user_id,channel,change_key,created_at,to_jsonb(moved) from moved
+                """, ct);
+        else if (canonicalState is not ("pending" or "digest"))
+            await PostCollectionPostgres.Sql(owner, $"update notification_outbox set state='{canonicalState}'" + (canonicalState switch
+            {
+                "accepted" => ",result_code='accepted'",
+                "sending" => ",lease_token=gen_random_uuid(),lease_until=now()+interval '5 minutes'",
+                _ => ""
+            }) + " where state='pending'", ct);
         if (rollback)
         {
             await using var check = new NpgsqlCommand("""
@@ -392,9 +405,21 @@ public sealed class AuditChangePostgresTests
         {
             query.CommandText = "select count(*) from findings";
             Assert.Equal(2L, await query.ExecuteScalarAsync(ct));
-            query.CommandText = "select count(*) from notification_outbox";
-            Assert.Equal(1L, await query.ExecuteScalarAsync(ct));
         }
+        // Two operations 299 seconds apart: the separate enable, then the one
+        // joined operation, which the weakening check owns unless already sent.
+        bool sent = canonicalState is "sending" or "accepted" or "delivery_unknown";
+        query.CommandText = """
+            select array_agg(f.rule_code order by j.evidence_at) from (
+                select object_id,evidence_at,state from notification_outbox
+                union all select object_id,(row_json->>'evidence_at')::timestamptz,'pending' from notification_deferred560) j
+            join semantic_finding_publications p on p.scenario_id=j.object_id join findings f on f.id=p.finding_id
+            where j.state<>'cancelled'
+            """;
+        Assert.Equal(new[] { "semantic.security.audit_controls_changed",
+            sent && !reset || canonicalState == "digest"
+                ? "semantic.security.audit_controls_changed" : "semantic.qw.audit-disabled" },
+            Assert.IsType<string[]>(await query.ExecuteScalarAsync(ct)));
     }
 
     [Theory]

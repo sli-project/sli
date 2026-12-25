@@ -18,6 +18,12 @@ public sealed class AgentClientPolicyTests
         var wire = AgentClientPolicy.CheckIn(agent, false);
         var policy = AgentPolicy.Parse(wire, agent["id"]!.GetValue<string>(), EventCatalog.Load());
         var report = policy.Report("paused", reportModules: true);
+        var supported = report["supported_modules"]!.AsArray();
+        Assert.Contains(supported, item => item?.GetValue<string>() == history);
+        Assert.False(report["module_errors"]!.AsObject().ContainsKey(history));
+        // Rewrite the report as one from an agent released before the history module existed.
+        supported.RemoveAt(Enumerable.Range(0, supported.Count).Single(i => supported[i]?.GetValue<string>() == history));
+        report["module_errors"] = new JsonObject { [history] = AgentPolicy.UnsupportedModuleCode };
         var change = AgentClientPolicy.Report(agent, report, Now);
         agent["rights_probe"] = change.Probe;
         agent["applied_policy_revision"] = change.AppliedRevision!.Value;
